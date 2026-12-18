@@ -1,0 +1,19 @@
+# Security
+
+**Status, Milestone 0: there is no server or parser yet.** These are the rules that later milestones have to meet.
+
+- **Research preview.** Rattle and AnTT are unaudited, and may have soundness holes. Don't expose this engine to a
+  network or to untrusted users on the strength of its proofs. See `TRUST.md`.
+- **Network:** bind to `127.0.0.1` by default, check the `Host` header against DNS rebinding, cap header, body and
+  nesting sizes, and never fetch a URL from a request. There is no authentication in v1, so any local user can connect.
+- **Model files are untrusted input.** The parser refuses truncated, overlapping, out-of-range or oversized headers
+  before it allocates, and names any unsupported quant type. Parsers get proofs and fuzzing.
+- **Chat input is untrusted text.** It must never turn into control tokens. Qwen4's official encoder separates the two,
+  and its Jinja template doesn't promise to.
+- **Foreign code:** CUDA and the C shim can break every guarantee. All lengths, alignments and budgets are checked in
+  Rattle before a call.
+- **Unproved builds** (`--unproved`, `proved = False`) don't check bounds or overflow at all. Use them for speed tests
+  and never on untrusted input.
+- **No `seccomp`:** Rattle's model refuses that call, so sandboxing has to come from outside, such as systemd.
+
+There is no contact for reports yet, since the project is private.
