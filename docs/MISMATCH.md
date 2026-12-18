@@ -3,7 +3,7 @@
 Sources: (1) the metadata and tensors of the two GGUFs (`docs/inventory/`), (2) the official code and configs:
 transformers `models/qwen4_moe` at `6368664f` with `Qwen/Qwen4-35B-A3B`'s config, and
 `mistral/Mistral5-NemoChonk-Preview` at `16916ca8` with `params.json`. "Adds" means that PROMPT.md is silent.
-**No model-specific code is to be written until the owner has acknowledged this page.**
+**Acknowledged by the owner on 2026-12-18, with the recommendations in A1 to A4 and the NemoChonk reference plan in D.**
 
 ## A. Choices for the owner
 | # | PROMPT.md | What Rattle allows | Recommendation |
@@ -66,7 +66,7 @@ assert CUDA, MXFP4 experts are built for compute capability 9.0 and newer, and t
 the code and did not try to run it.
 
 llama.cpp (`0e66caddc` plus three locally changed files) does run this GGUF on the CPU, and gives " Rome" for the same prompt
-(logit 20.0, next 12.9). So I propose, for the owner's agreement:
+(logit 20.0, next 12.9). The agreed plan:
 1. Write a small FP32 layer-by-layer port of the official math in PyTorch, like the Qwen4 script, at the start of 5b.
 2. Use llama.cpp as a second, independent reference, as PROMPT.md allows for tests.
 3. Set the gates against the port, and treat any clear disagreement between the two as a bug to explain.

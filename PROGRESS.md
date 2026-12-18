@@ -18,6 +18,12 @@ A standalone, GGUF-only local LLM inference engine written in Anthropic's Rattle
 - **Models (2026-12-18): Unsloth GGUFs of NemoChonk-Nano-95B-A7B-Preview and Qwen4-35B-A3B**, from `/mnt/Stuff/Models/hub/` (owner: "Use Unsloth Qwen4 and NemoChonk"). Qwen4 replaces DeepSeek-V4.1 in v1; DeepSeek (with Engram sidecar and SSD expert streaming) and NemoChonk-Flash-422B are deferred to v2. Previous versions: `PROMPT.md.bak-deepseek`, `PROGRESS.md.bak-deepseek`.
 - SSD streaming is not a v1 requirement: bounded `pread64` overflow only if Milestone 3 shows a model exceeds the VRAM + RAM cap. Qwen4's lookup table may live in RAM or on disk.
 - Models stay on the SATA SSD; moving them to `/mnt/Models` (NVMe) is optional and not done.
+- **Mismatch report accepted (owner, 2026-12-18)**, see `docs/MISMATCH.md`:
+  - Weights are read with `pread64`. `mlock` and thread pinning go in the C shim.
+  - The CUDA binary links libc, and its verdict covers MIR only, with the C code trusted.
+  - CPU kernels use Rattle's `Simd` at AVX2 level. Measure them in Milestone 1, and ask the owner before writing C kernels.
+  - AVX2 is required, with no scalar fallback.
+  - NemoChonk's reference is an FP32 PyTorch port of the official math, with llama.cpp as a second check.
 
 ## Model files (headers read 2026-12-18; tensor data reaches exactly to end of file, shard tensor counts match)
 **NemoChonk**, UD-Q4_K_XL, 49.70 GiB of tensors, 1048 tensors, arch `nemochonk`. Snapshot folder:
@@ -55,7 +61,7 @@ These are a header read only, not the full Milestone 0 inventory or mismatch rep
 ### Milestone 0 detail (2026-12-18)
 Done:
 - Inventory: the v1 quant types in `PROMPT.md` are confirmed (`docs/inventory/`).
-- Mismatch report: `docs/MISMATCH.md`. **Waits for the owner's acknowledgement, and for choices A1 to A4.**
+- Mismatch report: `docs/MISMATCH.md`. Acknowledged by the owner on 2026-12-18.
 - Feasibility: `docs/FEASIBILITY.md`. Both models fit under VRAM + RAM. Upper bounds at 32K context with experts used evenly: Qwen4 89 tok/s, NemoChonk 36 tok/s, from measured speeds.
 - Reference: official Qwen4 code runs layer by layer in FP32 on the GGUF weights, 40 of 40 layers, " Rome" as expected. llama.cpp on the CPU agrees on the top token, with cosine 0.9975 and an RMS logit gap of 0.20 (unexplained). NemoChonk's official code can't run here. llama.cpp runs its GGUF, " Rome" as well.
 - AnTT: `tools/check_antt.sh` passes, 4 declarations admitted and a planted bug refused.
