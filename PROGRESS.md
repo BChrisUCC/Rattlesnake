@@ -62,14 +62,14 @@ Done:
 - `TRUST.md`, `SECURITY.md`, `docs/BUILD.md`, and a first `docs/RATTLE_CHEATSHEET.md`.
 
 Not done:
-- The Rattle compiler is still building (`systemctl --user status rattle-bootstrap`, log in `logs/rattle-bootstrap.log`). It started at 16:01 and a reboot restarts it from the beginning.
+- The Rattle compiler isn't built. The build was stopped on 2026-12-18 so that the owner could restart the PC. Start it again with the `systemd-run` command in `docs/BUILD.md`. It begins at stage 1 again.
 - A Rattle sample, proved and run. Until then, most of the cheat sheet is marked D, for "from the docs, not compiled here".
 - GPU probe: peer access, free VRAM, PCIe and VRAM bandwidth. Needs the reboot. Then rerun `tools/probe/feasibility.py` with the measured values.
 
 ## Open issues / blockers
-- Reboot needed for the GPU driver, best after the Rattle build ends.
+- The GPU driver needs the reboot. Check `nvidia-smi` first afterwards.
 - Rattle refuses `mmap`, `madvise`, `mlock` and `sched_setaffinity`, and has no AVX-VNNI or F16C. No verdict covers a program with both CUDA and an `asm fn`. See `docs/MISMATCH.md`, part A.
 - RMS logit gap of 0.20 between the official Qwen4 code and llama.cpp: compare per layer in Milestone 2.
 
 ## Next step
-Finish Milestone 0: sample Rattle program, GPU probe, final report. Then wait for the owner's confirmation before Milestone 1.
+After the restart: check `nvidia-smi`, restart the Rattle build, run the GPU probe. Then finish Milestone 0: sample Rattle program, GPU probe, final report. Then wait for the owner's confirmation before Milestone 1.
