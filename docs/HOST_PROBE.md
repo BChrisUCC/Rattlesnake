@@ -16,15 +16,17 @@
 
 Swap being in use at the start means that telemetry has to report the *change* in swap, as PROMPT.md says.
 
-## Not measured: everything that needs the GPU driver
-```
-$ nvidia-smi
-Failed to initialize NVML: Driver/library version mismatch
-NVML library version: 580.196
-```
-The loaded kernel module is 580.196.07 and the libraries are 580.196.11, after a system update on
-2026-12-18 at 12:55. The matching module is already built, so a reboot should fix it. Until then these are open:
-`cudaDeviceCanAccessPeer`, free VRAM, PCIe bandwidth, VRAM bandwidth, and any CUDA test.
+## GPUs (`tools/probe/gpuprobe.cu`, after the reboot, driver 580.196.11, nothing else running)
+| | 3060 Ti (cc 8.6) | P100 (cc 6.0) |
+|---|---|---|
+| Free VRAM with a CUDA context | 7,699 MiB | 11,929 MiB |
+| Pinned host to device / device to host | 24.3 / 26.3 GB/s | **3.3 / 3.3 GB/s** |
+| The same, both cards at once, to device | 23.5 GB/s | 3.3 GB/s |
+| VRAM read | 580 GB/s | 454 GB/s |
+| Kernel, 8 KiB out, 8 KiB in, kernel: p50 / p99 | 18 / 22 us | 24 / 33 us |
+
+`cudaDeviceCanAccessPeer` is 0 in both directions, so traffic between the cards goes through host RAM, as PROMPT.md
+assumes. All VRAM is free because the desktop runs on the Intel GPU. If that changes, the 3060 Ti has less.
 
 ## Disk (`tools/probe/diskbench.c`, O_DIRECT, read only)
 MB/s, and the median latency of one read. `fio` is not installed.
@@ -37,5 +39,6 @@ MB/s, and the median latency of one read. `fio` is not installed.
 | 64 KiB random, 1 / 8 / 32 | 297 / 548 / 546 | 466 / 2818 / 4958 |
 
 ## RAM (`tools/probe/membench.c`, AVX2 streaming read)
-28.5 GB/s with 1 thread, 35.8 with 8 P cores, 35.5 with all 16 P threads, 38.3 with all 24.
+31.8 GB/s with 1 thread, 39.3 with 8 P cores, 39.0 with all 16 P threads, 39.5 with all 24, after the reboot. Before it,
+with more programs open: 28.5, 35.8, 35.5 and 38.3.
 One thread already gets 80% of the 8-thread figure, so RAM limits the CPU experts and more threads do not help.

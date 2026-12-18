@@ -7,8 +7,8 @@ INVENTORY.json is the output of gguf_inventory.py --json. Every weight byte that
 is charged to the memory that holds it. Nothing else is charged except the fixed overhead printed
 below, so the results are bounds and not predictions.
 
-Measured on this machine (docs/HOST_PROBE.md): RAM and disk. NOT measured yet: both GPU bandwidths
-(vendor figures), free VRAM and the cost of a GPU/CPU round trip (assumptions, marked with *).
+All speeds and free memory were measured on this machine on 2026-12-18 (docs/HOST_PROBE.md). The VRAM
+reserve and the cost of handing a layer's misses to the CPU threads are assumptions, marked with *.
 """
 import json
 import re
@@ -16,12 +16,12 @@ import sys
 
 MIB = 1 << 20
 GIB = 1 << 30
-RAM_BW = 35.8e9          # membench, 8 P cores, read
-GPU_BW = {'3060 Ti': 608e9, 'P100': 549e9}        # * vendor figures
-VRAM = {'3060 Ti': 8 * GIB, 'P100': 12 * GIB}
-VRAM_RESERVE = {'3060 Ti': 1.5 * GIB, 'P100': 0.5 * GIB}  # * desktop, CUDA context, scratch
-ROUND_TRIP = 50e-6       # * one GPU -> CPU -> GPU hop for a layer's activations
-RAM_CAP = 47 * GIB       # MemAvailable (51 GiB when probed) minus the 4 GiB of PROMPT.md
+RAM_BW = 39.3e9          # membench, 8 P cores, read
+GPU_BW = {'3060 Ti': 580e9, 'P100': 454e9}        # gpuprobe, read
+VRAM = {'3060 Ti': 7699 * MIB, 'P100': 11929 * MIB}       # gpuprobe, free with a CUDA context
+VRAM_RESERVE = {'3060 Ti': 512 * MIB, 'P100': 512 * MIB}  # * scratch, recurrent state
+ROUND_TRIP = 50e-6       # * a hop by gpuprobe is 18 us (3060 Ti) or 24 us (P100), plus waking CPU threads
+RAM_CAP = 47 * GIB       # MemAvailable (51 GiB with the desktop in use) minus the 4 GiB of PROMPT.md
 DISK_READ = {'SATA': 16 / 62e3, 'NVMe': 16 / 116e3}   # 16 random 4 KiB reads at 8 threads, s
 
 MODELS = {
@@ -76,8 +76,8 @@ def main():
     print(f'all experts on the CPU, dense on GPU: at most '
           f'{1/(dense/vram_bw + touched/RAM_BW + model["moe_layers"]*ROUND_TRIP):.0f} tok/s')
     print(f'CPU only: at most {1/((dense + touched)/RAM_BW):.0f} tok/s')
-    print(f'uploading every missed expert over PCIe instead, at 24 and 3.3 GB/s (older notes): '
-          f'{touched/24e9*1e3:.0f} ms and {touched/3.3e9*1e3:.0f} ms for a token with no hits')
+    print(f'uploading every missed expert over PCIe instead, at 24.3 and 3.3 GB/s: '
+          f'{touched/24.3e9*1e3:.0f} ms and {touched/3.3e9*1e3:.0f} ms for a token with no hits')
     if table:
         for disk, seconds in DISK_READ.items():
             print(f'table on {disk}: 16 random reads add about {seconds*1e3:.2f} ms a token')

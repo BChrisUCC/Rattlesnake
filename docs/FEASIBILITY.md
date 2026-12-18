@@ -2,33 +2,33 @@
 
 Made by `tools/probe/feasibility.py` from the two GGUF inventories. **These are upper bounds, not predictions.**
 Each weight byte that a token touches is charged to the memory that holds it, and compute, synchronisation and
-attention over the KV cache are free. RAM and disk speeds were measured. The GPU figures are vendor bandwidths
-(608 and 549 GB/s), free VRAM is assumed to be 18 of 20 GiB, and a GPU-CPU-GPU hop is assumed to cost 50 us, because
-the driver does not work until a reboot.
+attention over the KV cache are free. RAM, disk, VRAM and PCIe speeds and free VRAM were measured (`HOST_PROBE.md`).
+Two inputs are assumptions: 512 MiB of VRAM kept free on each card, and 50 us to hand a layer's misses to the CPU and back
+(the bare hop measures 18 to 27 us).
 
 | | Qwen4 | NemoChonk |
 |---|---|---|
 | Loaded (without MTP) | 32.2 GiB | 49.7 GiB |
 | Routed experts / dense / token embedding / table, GiB | 18.8 / 2.4 / 0.3 / 10.7 | 44.6 / 4.3 / 0.8 / none |
 | Expert bytes a token reads | 600 MiB | 892 MiB |
-| Experts that fit in VRAM at 32K context | 15.0 GiB, 80% | 13.5 GiB, 30% |
-| RAM needed at 32K, of a cap of about 47 GiB | 14.8 GiB | 32.0 GiB |
+| Experts that fit in VRAM at 32K context | 15.2 GiB, 81% | 13.6 GiB, 31% |
+| RAM needed at 32K, of a cap of about 47 GiB | 14.7 GiB | 31.8 GiB |
 | **Fits under VRAM + RAM** | **yes** | **yes** |
 
 | Decode, at most | Qwen4 | NemoChonk |
 |---|---|---|
-| 32K context, experts used evenly | 92 tok/s | 35 tok/s |
-| The same, if the cache hits 90% | 108 | 74 |
-| 262K context, experts used evenly | 68 | 34 |
-| All experts on the CPU, dense on the GPUs | 42 | 28 |
-| CPU only | 11 | 6 |
+| 32K context, experts used evenly | 89 tok/s | 36 tok/s |
+| The same, if the cache hits 90% | 101 | 68 |
+| 262K context, experts used evenly | 68 | 35 |
+| All experts on the CPU, dense on the GPUs | 43 | 29 |
+| CPU only | 12 | 7 |
 
 What bounds each one:
-- **RAM** is the main limit for NemoChonk (18 of 28 ms), and a large one for Qwen4. At 35.8 GB/s, more threads do not help.
-- **VRAM** holds most of Qwen4's experts at 32K, but only 30% of NemoChonk's. How far a cache beats that depends on how
+- **RAM** is the main limit for NemoChonk (17 of 28 ms), and a large one for Qwen4. At 39 GB/s, more threads do not help.
+- **VRAM** holds most of Qwen4's experts at 32K, but only 31% of NemoChonk's. How far a cache beats that depends on how
   skewed the routing is, which Milestone 3 measures.
 - **PCIe** rules out uploading missed experts: a token with no hits would take 26 ms (Qwen4) or 39 ms (NemoChonk) on
-  the 3060 Ti's link and 191 or 284 ms on the P100's x4 link, using speeds from older notes. So misses are computed on the CPU.
+  the 3060 Ti's link and 191 or 284 ms on the P100's x4 link. So misses are computed on the CPU.
 - **Disk** is not needed for experts. Qwen4's table needs 16 random reads a token, about 0.26 ms from SATA and 0.14 ms
   from NVMe, so it can stay on disk at little cost. It also fits in RAM.
 

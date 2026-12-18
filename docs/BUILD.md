@@ -16,7 +16,7 @@ There is no prebuilt compiler: the GitHub releases list was empty on 2026-12-18.
 ```sh
 (cd /mnt/Stuff/rattle/antt && rustup target add x86_64-unknown-linux-musl)
 systemd-run --user --unit=rattle-bootstrap -p MemoryMax=46G -p Nice=10 \
-  -p Environment="PATH=$HOME/.cargo/bin:/usr/bin:/bin JOBS=9" \
+  -p Environment="PATH=$HOME/.cargo/bin:/usr/bin:/bin JOBS=12" \
   -p StandardOutput=append:/mnt/Stuff/Engine/logs/rattle-bootstrap.log \
   -p StandardError=append:/mnt/Stuff/Engine/logs/rattle-bootstrap.log \
   /mnt/Stuff/rattle/rattle/bootstrap.sh
@@ -37,6 +37,10 @@ Python 3.12, torch 2.16.0+cpu, transformers at `6368664fd8ed7853c222ca878bb32108
 ref/.venv/bin/python tools/reference/qwen4_layerwise.py SHARD1 SHARD2 ref/qwen4-config.json ref/qwen4-tokenizer.json OUT.npz "PROMPT"
 ```
 
-## CUDA (not run yet)
-CUDA 12.9 refuses GCC 16, so use `-ccbin gcc-14`, with
-`-gencode arch=compute_60,code=sm_60 -gencode arch=compute_86,code=sm_86`.
+## CUDA
+CUDA 12.9 refuses GCC 16. With `-ccbin gcc-14` the C++ library isn't linked, so use `g++-14`.
+```sh
+nvcc -O3 -Wno-deprecated-gpu-targets -ccbin g++-14 -gencode arch=compute_60,code=sm_60 -gencode arch=compute_86,code=sm_86 \
+  -o /tmp/gpuprobe tools/probe/gpuprobe.cu
+CUDA_DEVICE_ORDER=PCI_BUS_ID /tmp/gpuprobe
+```

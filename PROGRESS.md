@@ -35,9 +35,9 @@ These are a header read only, not the full Milestone 0 inventory or mismatch rep
 
 ## Environment facts
 - `/mnt/Stuff` (model files) is a **SATA** SSD (Samsung 870 EVO), not NVMe. `/mnt/Models` is NVMe (980 PRO 1TB, 162 GB free on 2026-12-18).
-- Probed 2026-12-18, details in `docs/HOST_PROBE.md`: RAM reads at 35.8 GB/s with 8 P cores (low, and the limit for CPU experts). SATA 567 MB/s sequential, NVMe 6.7 GB/s. P100 sits on a PCIe 3 **x4** link.
-- **GPU driver unusable until a reboot**: kernel module 580.196.07, libraries 580.196.11.
-- CUDA 12.9.86 is first on PATH. It refuses GCC 16, so use gcc-14.
+- Probed 2026-12-18, details in `docs/HOST_PROBE.md`: RAM reads at 39 GB/s with 8 P cores (low, and the limit for CPU experts). SATA 567 MB/s sequential, NVMe 6.7 GB/s. P100 sits on a PCIe 3 **x4** link.
+- GPUs work since the reboot (driver 580.196.11). Free VRAM 7.5 + 11.6 GiB, no peer access, VRAM reads 580 and 454 GB/s, PCIe 24.3 and 3.3 GB/s. The desktop runs on the Intel GPU.
+- CUDA 12.9.86 is first on PATH. It refuses GCC 16, so use g++-14.
 - Rattle: `/mnt/Stuff/rattle` at `3237c1496`. Bazelisk: `ref/bin/bazel`. Reference Python: `ref/.venv`. `ref/` and `logs/` are not in git.
 
 ## Milestone status
@@ -56,20 +56,18 @@ These are a header read only, not the full Milestone 0 inventory or mismatch rep
 Done:
 - Inventory: the v1 quant types in `PROMPT.md` are confirmed (`docs/inventory/`).
 - Mismatch report: `docs/MISMATCH.md`. **Waits for the owner's acknowledgement, and for choices A1 to A4.**
-- Feasibility: `docs/FEASIBILITY.md`. Both models fit under VRAM + RAM. Upper bounds at 32K context with experts used evenly: Qwen4 92 tok/s, NemoChonk 35 tok/s. GPU inputs are vendor figures and assumptions.
+- Feasibility: `docs/FEASIBILITY.md`. Both models fit under VRAM + RAM. Upper bounds at 32K context with experts used evenly: Qwen4 89 tok/s, NemoChonk 36 tok/s, from measured speeds.
 - Reference: official Qwen4 code runs layer by layer in FP32 on the GGUF weights, 40 of 40 layers, " Rome" as expected. llama.cpp on the CPU agrees on the top token, with cosine 0.9975 and an RMS logit gap of 0.20 (unexplained). NemoChonk's official code can't run here. llama.cpp runs its GGUF, " Rome" as well.
 - AnTT: `tools/check_antt.sh` passes, 4 declarations admitted and a planted bug refused.
 - `TRUST.md`, `SECURITY.md`, `docs/BUILD.md`, and a first `docs/RATTLE_CHEATSHEET.md`.
 
 Not done:
-- The Rattle compiler isn't built. The build was stopped on 2026-12-18 so that the owner could restart the PC. Start it again with the `systemd-run` command in `docs/BUILD.md`. It begins at stage 1 again.
+- The Rattle compiler is building (`systemctl --user status rattle-bootstrap`, log in `logs/rattle-bootstrap.log`), restarted on 2026-12-18 at 17:17. If it is gone, the `systemd-run` command is in `docs/BUILD.md`.
 - A Rattle sample, proved and run. Until then, most of the cheat sheet is marked D, for "from the docs, not compiled here".
-- GPU probe: peer access, free VRAM, PCIe and VRAM bandwidth. Needs the reboot. Then rerun `tools/probe/feasibility.py` with the measured values.
 
 ## Open issues / blockers
-- The GPU driver needs the reboot. Check `nvidia-smi` first afterwards.
 - Rattle refuses `mmap`, `madvise`, `mlock` and `sched_setaffinity`, and has no AVX-VNNI or F16C. No verdict covers a program with both CUDA and an `asm fn`. See `docs/MISMATCH.md`, part A.
 - RMS logit gap of 0.20 between the official Qwen4 code and llama.cpp: compare per layer in Milestone 2.
 
 ## Next step
-After the restart: check `nvidia-smi`, restart the Rattle build, run the GPU probe. Then finish Milestone 0: sample Rattle program, GPU probe, final report. Then wait for the owner's confirmation before Milestone 1.
+Finish Milestone 0: sample Rattle program, cheat sheet, final report. Then wait for the owner's confirmation before Milestone 1.
