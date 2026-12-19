@@ -13,12 +13,13 @@ echo "ok: proved, and exits with 42"
 
 planted=tests/rattle_planted
 trap 'rm -rf "$planted"' EXIT
-plant() { # NAME SED-SCRIPT EXPECTED-TEXT
+plant() { # NAME SED-SCRIPT EXPECTED-TEXT [PROGRAM]
+  local program=${4:-rattle_smoke}
   rm -rf "$planted"; mkdir -p "$planted"
-  cp -r tests/rattle_smoke "$planted/$1"
+  cp -r "tests/$program" "$planted/$1"
   sed -i "$2" "$planted/$1/src/main.rt"
-  ! cmp -s "$planted/$1/src/main.rt" tests/rattle_smoke/src/main.rt || { echo "error: no bug was planted" >&2; exit 1; }
-  if "$BAZEL" build "${options[@]}" "//$planted/$1:rattle_smoke" > "$planted/log" 2>&1; then
+  ! cmp -s "$planted/$1/src/main.rt" "tests/$program/src/main.rt" || { echo "error: no bug was planted" >&2; exit 1; }
+  if "$BAZEL" build "${options[@]}" "//$planted/$1:$program" > "$planted/log" 2>&1; then
     echo "error: $1 was accepted" >&2; exit 1
   fi
   grep -q "$3" "$planted/log" || { cat "$planted/log" >&2; echo "error: $1 failed for another reason" >&2; exit 1; }
@@ -26,3 +27,9 @@ plant() { # NAME SED-SCRIPT EXPECTED-TEXT
 }
 plant overflow 's/if base > file {/if false {/' 'fits'
 plant smallest 's/if most < x {/if most > x {/' 'largest'
+
+# The same for a program that calls C. Its verdict takes the C function's contract as an axiom.
+"$BAZEL" build "${options[@]}" //tests/ffi_smoke
+bazel-bin/tests/ffi_smoke/ffi_smoke && echo "ok: proved with C behind it, and exits with 0"
+grep '^axiom' bazel-bin/tests/ffi_smoke/*.axioms
+plant ffi_unchecked 's/ || from.len() > to.len() - at {/ {/' 'copy' ffi_smoke

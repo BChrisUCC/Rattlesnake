@@ -30,7 +30,7 @@ fetched Bazel 9.3.1, the version in Rattle's `.bazelversion`.
 Bazel downloads a Rust toolchain. That was slow here, so its six archives are in `ref/distdir`, each checked against the
 SHA-256 in Rattle's `MODULE.bazel`. Checked proofs are cached in `~/.cache/rattle-disk`.
 ```sh
-tools/check_rattle.sh     # proves and runs tests/rattle_smoke, and checks that two planted bugs are refused
+tools/check_rattle.sh     # the same for tests/rattle_smoke and, with C code, tests/ffi_smoke, with three planted bugs
 # Rattle's own sample, from /mnt/Stuff/rattle/rattle. The first run checks the standard library, which took 2 minutes.
 echo hello | /mnt/Stuff/Engine/ref/bin/bazel run --distdir=/mnt/Stuff/Engine/ref/distdir \
   --disk_cache=$HOME/.cache/rattle-disk //tests/programs/cat

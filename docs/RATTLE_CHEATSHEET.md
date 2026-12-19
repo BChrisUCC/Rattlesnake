@@ -131,7 +131,7 @@ Wrapped: `openat`, `pread64`, `fstat`, `fadvise64`, `readahead`, `clock_gettime`
 `mprotect`, `clone`, `futex`, `sched_setaffinity`, `setrlimit`, `seccomp`, `kill`. The runtime makes some of these itself.
 The heap asks for huge pages for blocks that fill a 2 MiB segment (`rattle/library/heap/README.md`).
 
-## C and CUDA (`rattle/compiler/backend/abi/ffi/README.md`) D
+## C and CUDA (`rattle/compiler/backend/abi/ffi/README.md`) D, and C where `tests/ffi_smoke` does it
 ```rattle
 unsafe extern "C" {
     #[link_name = "htons"]
@@ -172,4 +172,4 @@ Seen here (C):
 ## Samples built here, for copying from
 `tests/programs/cat` (IO contracts), `tests/programs/counter` (threads) and `examples/ray_tracer/lanes` (`Simd`) build with
 proofs. `tests/ffi/libc` and `tests/ffi/arguments` (C calls) pass their tests but are `proved = False`. A proved
-binary with foreign axioms hasn't been tried yet. All are under `rattle/`. Snippets above that are marked D are still only copied from the docs.
+binary with a foreign axiom builds and runs (`tests/ffi_smoke`), and a C `cc_library` works as its `cc_deps`. All are under `rattle/`. Snippets above that are marked D are still only copied from the docs.

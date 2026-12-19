@@ -1,12 +1,89 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 //! Prints the plan for a model, for people and for tools/check_plan.py.
+//! `plan fit CONTEXT GPU0_FREE GPU1_FREE SCRATCH SHARD...` also reads everything that the plan keeps in RAM, and reports swap.
 //! `plan CONTEXT RAM GPU0_FREE GPU1_FREE SCRATCH table|notable SHARD...`: sizes in MiB. RAM 0 takes what is available less 4 GiB.
 
-use planner::{Gpu, Machine, needs, plan};
+use files::read_exact_at;
+use memory::Budget;
+use planner::{Gpu, Machine, Pool, needs, plan};
+use std::fs::File;
+use std::time::Instant;
+
+/// Pages that the whole machine wrote to swap since it started.
+fn swapped_out() -> u64 {
+    let text = std::fs::read_to_string("/proc/vmstat").unwrap();
+    let line = text.lines().find(|line| line.starts_with("pswpout ")).unwrap();
+    line.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+fn gpus(free: [u64; 2], scratch: u64) -> Vec<Gpu> {
+    let mut gpus = Vec::new();
+    // Speeds from docs/HOST_PROBE.md.
+    for (name, free, speed) in [("3060 Ti", free[0], 580e9), ("P100", free[1], 454e9)] {
+        if free > 0 {
+            gpus.push(Gpu { name: name.to_string(), free: free << 20, scratch: scratch << 20, speed });
+        }
+    }
+    gpus
+}
+
+/// Reads the token embedding and the experts that belong in RAM, and keeps them all until the end.
+fn fit(args: &[String]) {
+    let number = |at: usize| args[at].parse::<u64>().unwrap();
+    let files: Vec<(File, gguf::Gguf)> = args[7..].iter().map(|path| files::open_gguf(path).ok().unwrap()).collect();
+    let headers: Vec<&gguf::Gguf> = files.iter().map(|(_, header)| header).collect();
+    let needs = needs(&headers, number(3)).unwrap();
+    let free = cpu::available_memory().unwrap();
+    let limit = free.saturating_sub(4 << 30);
+    let machine = Machine {
+        gpus: gpus([number(4), number(5)], number(6)), ram: limit, ram_speed: 39.3e9, hop: 50e-6, table_in_ram: false,
+    };
+    let plan = plan(&needs, &machine).unwrap();
+    println!("available {free}, limit {limit}, planned in RAM {}, pool {:?}", plan.ram, plan.pool);
+    if plan.pool != Pool::All {
+        println!("not all experts fit in RAM, so nothing was read");
+        return;
+    }
+    let before = swapped_out();
+    let mut budget = Budget::new(limit as usize);
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    let mut read = 0;
+    let start = Instant::now();
+    for (file, header) in &files {
+        for tensor in header.tensors() {
+            let name = String::from_utf8(header.bytes_if_in(tensor.name).unwrap().to_vec()).unwrap();
+            let block: usize = name.strip_prefix("blk.").and_then(|rest| rest.split('.').next()).map_or(0, |n| n.parse().unwrap());
+            let wanted = name.starts_with("token_embd") || (name.contains("_exps.") && block < needs.blocks.len());
+            if !wanted {
+                continue;
+            }
+            if !budget.reserve(tensor.size as usize) {
+                println!("refused: {name} is over the limit");
+                return;
+            }
+            let mut bytes = vec![0u8; tensor.size as usize];
+            assert!(read_exact_at(file, &mut bytes, tensor.start).is_ok(), "{name} could not be read");
+            read += tensor.size;
+            held.push(bytes);
+        }
+    }
+    let seconds = start.elapsed().as_secs_f64();
+    println!("read {read} bytes in {seconds:.1} s, {:.2} GB/s, {} buffers", read as f64 / seconds / 1e9, held.len());
+    println!("matches the plan: {}", read == plan.ram);
+    println!("own bytes in swap {}, pages the machine swapped out meanwhile {}", cpu::own_swap().unwrap(), swapped_out() - before);
+    println!("still available {}", cpu::available_memory().unwrap());
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args[1] == "fit" {
+        // The arguments stand where the other mode has them, after one more.
+        let mut args = args.clone();
+        args.insert(2, String::new());
+        fit(&args);
+        return;
+    }
     let number = |at: usize| args[at].parse::<u64>().unwrap();
     let mut files = Vec::new();
     for path in &args[7..] {
@@ -21,13 +98,7 @@ fn main() {
         0 => cpu::available_memory().unwrap().saturating_sub(4 << 30),
         mib => mib << 20,
     };
-    let mut gpus = Vec::new();
-    // Speeds from docs/HOST_PROBE.md.
-    for (name, at, speed) in [("3060 Ti", 3, 580e9), ("P100", 4, 454e9)] {
-        if number(at) > 0 {
-            gpus.push(Gpu { name: name.to_string(), free: number(at) << 20, scratch: number(5) << 20, speed });
-        }
-    }
+    let gpus = gpus([number(3), number(4)], number(5));
     let machine = Machine { gpus, ram, ram_speed: 39.3e9, hop: 50e-6, table_in_ram: args[6] == "table" };
     let plan = match plan(&needs, &machine) {
         Ok(plan) => plan,
