@@ -1,6 +1,7 @@
 # Security
 
-**Status, start of Milestone 6.** `tools/check_server.py` checks the rules for the network on the running server.
+**Status, Milestone 6.** `tools/check_server.py` checks the rules for the network on the running server,
+`tools/fuzz_server.py` sends it damaged requests, and `tools/check_bad_models.py` gives the program damaged model files.
 
 - **Research preview.** Rattle and AnTT are unaudited, and may have soundness holes. Don't expose this engine to a
   network or to untrusted users on the strength of its proofs. See `TRUST.md`.

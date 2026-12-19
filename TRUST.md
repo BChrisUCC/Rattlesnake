@@ -1,6 +1,6 @@
 # What is proved, tested and trusted
 
-**Status, Milestones 2 to 5b, with the start of 6.** Update the first table at each milestone. "Proved" means that `tools/build.sh //engine/...`
+**Status, Milestones 2 to 6.** Update the first table at each milestone. "Proved" means that `tools/build.sh //engine/...`
 checks it. Every proved crate is also free of overflow, bad indices and other memory errors in our own code.
 
 | Part | Proved | Only tested |
