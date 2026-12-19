@@ -1,8 +1,9 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
-//! `write SHARD1 SHARD2 IDS COUNT SPLIT SLOTS0 SLOTS1 BATCH CONTEXT`: continues each text (a line of token numbers) with the most
+//! `write SHARD1 SHARD2 IDS COUNT SPLIT SLOTS0 SLOTS1 BATCH CONTEXT [time]`: continues each text (a line of token numbers) with the most
 //! likely tokens, on the cards, and prints them as tests/qwen4's `pass write` does. The first SPLIT blocks go to card 0, with
 //! SLOTS0 experts each, and the others to card 1 with SLOTS1. The speeds go to standard error.
+//! With `time` it measures each part of the pass after the first 8 new tokens of a text.
 
 use cards::{Cards, Place};
 use memory::Budget;
@@ -35,7 +36,7 @@ fn main() {
     let mut workers = Workers::new(8);
     let places: Vec<Place> = (0..model.config.blocks).map(|block| {
         let first = block < number(5);
-        Place { device: if first { 0 } else { 1 }, experts: (0..number(if first { 6 } else { 7 })).collect() }
+        Place { device: if first { 0 } else { 1 }, slots: number(if first { 6 } else { 7 }) }
     }).collect();
     let mut cards = Cards::load(&model, &places, number(8), number(9)).unwrap();
     eprintln!("loaded in {:.1} s, {:?} bytes in swap", start.elapsed().as_secs_f64(), cpu::own_swap());
@@ -53,13 +54,20 @@ fn main() {
         let mut tokens = vec![best(&scores)];
         let start = Instant::now();
         while tokens.len() < number(4) {
+            if args.len() > 10 && tokens.len() == 8 { cards.time(); }
             let last = [tokens[tokens.len() - 1]];
             scores = cards.read(&mut model, &mut workers, &mut sequence, &last, false, &mut Nothing).unwrap();
             tokens.push(best(&scores));
             written += 1;
         }
         writing += start.elapsed().as_secs_f64();
+        if let Some(timer) = cards.timer.take() {
+            for (part, seconds) in &timer.parts {
+                eprintln!("{part}: {:.2} ms a token", seconds * 1000.0 / (number(4) - 8) as f64);
+            }
+        }
         println!("{}", tokens.iter().map(|token| token.to_string()).collect::<Vec<String>>().join(" "));
     }
     eprintln!("read {read} tokens at {:.1}/s, wrote {written} at {:.1}/s", read as f64 / reading, written as f64 / writing);
+    eprintln!("{:.2}% of {} uses had a slot, where not all have one, {} copies to the cards", 100.0 - 100.0 * cards.misses as f64 / cards.uses.max(1) as f64, cards.uses, cards.copies);
 }

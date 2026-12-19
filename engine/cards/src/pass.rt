@@ -3,16 +3,18 @@
 
 use crate::block::{Attention, CardError, Loader, Mixer, Recurrent, State, Table, get, put, words};
 use crate::scratch::Scratch;
+use cache::Cache;
 use compute::{Share, Workers, factors};
 use gpu::{Buffer, Experts, Matrix, layers};
 use qwen4::{Config, Model, Trace, look_up};
 use std::collections::BTreeMap;
+use std::time::Instant;
 
-/// Where a block goes, and which of its experts get a slot there.
+/// Where a block goes, and how many experts have room there.
 #[derive(Clone)]
 pub struct Place {
     pub device: i32,
-    pub experts: Vec<usize>,
+    pub slots: usize,
 }
 
 enum Memory {
@@ -31,12 +33,37 @@ struct Block {
     shared_gate: Matrix,
     shared: Experts,
     experts: Option<Experts>,
-    /// The slot of each expert, or a number past all slots.
+    /// The slot of each expert, or a number past all slots, on the card.
     map: Buffer,
-    all_have_slots: bool,
+    /// The same here. None if every expert has a slot.
+    cache: Option<Cache>,
+}
+
+/// How long each part of the pass takes, summed over blocks. Waits for the card after each, so the whole is slower.
+pub struct Timer {
+    last: Instant,
+    pub parts: BTreeMap<String, f64>,
+}
+
+impl Timer {
+    #[unconfined]
+    fn tick(timer: &mut Option<Timer>, device: i32, part: &str) -> Result<(), CardError> {
+        if let Some(timer) = timer {
+            gpu::wait(device)?;
+            let now = Instant::now();
+            *timer.parts.entry(format!("card {device} {part}")).or_insert(0.0) += (now - timer.last).as_secs_f64();
+            timer.last = now;
+        }
+        Ok(())
+    }
 }
 
 pub struct Cards {
+    pub timer: Option<Timer>,
+    /// Uses of experts in the blocks where not all have a slot, those that had none, and copies to the cards.
+    pub uses: usize,
+    pub misses: usize,
+    pub copies: usize,
     pub config: Config,
     blocks: Vec<Block>,
     scratch: Vec<Scratch>,
@@ -59,6 +86,13 @@ pub struct CardSequence {
 }
 
 const NOWHERE: u32 = u32::MAX;
+/// A use counts half after this many tokens. Best or close to it for 60 to 240 slots in tools/cache_hits.py.
+const HALF_LIFE: f64 = 128.0;
+
+fn put_map(map: &mut Buffer, cache: &Cache, experts: usize) -> Result<(), CardError> {
+    let slots: Vec<f32> = (0..experts).map(|expert| f32::from_bits(cache.slot(expert).map_or(NOWHERE, |slot| slot as u32))).collect();
+    put(map, &slots)
+}
 
 impl Cards {
     /// `places` has one for each block. The model gives the experts that have no slot, so it has to stay loaded for speed.
@@ -81,12 +115,11 @@ impl Cards {
             let loader = Loader { files: &model.files, device: place.device };
             let name = |part: &str| format!("blk.{number}.{part}");
             let mixer = |part: &str| [name(&format!("{part}_norm.weight")), name(&format!("{part}_down_inject.weight")), name(&format!("{part}_up.weight"))];
-            let mut slots = vec![NOWHERE; config.experts];
-            for (slot, &expert) in place.experts.iter().enumerate() {
-                slots[expert] = slot as u32;
-            }
+            assert!(place.slots <= config.experts);
+            let cache = Cache::new(config.experts, place.slots, HALF_LIFE);
             let mut map = Buffer::floats(place.device, config.experts as u64)?;
-            put(&mut map, &slots.iter().map(|&slot| f32::from_bits(slot)).collect::<Vec<f32>>())?;
+            put_map(&mut map, &cache, config.experts)?;
+            let first: Vec<usize> = (0..place.slots).collect();
             let names = |end: &str| [name(&format!("ffn_gate_{end}.weight")), name(&format!("ffn_up_{end}.weight")), name(&format!("ffn_down_{end}.weight"))];
             blocks.push(Block {
                 card: devices.iter().position(|&device| device == place.device).unwrap(),
@@ -101,15 +134,19 @@ impl Cards {
                 router: loader.matrix(&name("ffn_gate_inp.weight"), config.hidden, config.experts)?,
                 shared_gate: loader.matrix(&name("ffn_gate_inp_shexp.weight"), config.hidden, 1)?,
                 shared: loader.experts(&config, names("shexp"), 1, &[0])?,
-                experts: if place.experts.is_empty() { None } else { Some(loader.experts(&config, names("exps"), config.experts, &place.experts)?) },
+                experts: if first.is_empty() { None } else { Some(loader.experts(&config, names("exps"), config.experts, &first)?) },
                 map,
-                all_have_slots: slots.iter().all(|&slot| slot != NOWHERE),
+                cache: if place.slots == config.experts { None } else { Some(cache) },
             });
         }
         let device = places[config.blocks - 1].device;
         let loader = Loader { files: &model.files, device };
         let last = ["output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"].map(|name| String::from(name));
         Ok(Cards {
+            timer: None,
+            uses: 0,
+            misses: 0,
+            copies: 0,
             last: Mixer::read(&config, &loader, last, 0)?,
             output: loader.matrix("output.weight", config.hidden, model.vocabulary())?,
             scores: Buffer::floats(device, (batch * model.vocabulary()) as u64)?,
@@ -120,6 +157,12 @@ impl Cards {
             batch,
             context,
         })
+    }
+
+    /// Starts to measure.
+    #[unconfined]
+    pub fn time(&mut self) {
+        self.timer = Some(Timer { last: Instant::now(), parts: BTreeMap::new() });
     }
 
     pub fn sequence(&self) -> Result<CardSequence, CardError> {
@@ -162,6 +205,8 @@ impl Cards {
         &mut self, model: &mut Model, workers: &mut Workers, sequence: &mut CardSequence, tokens: &[u32], wanted: usize, trace: &mut impl Trace,
     ) -> Result<Vec<f32>, CardError> {
         let config = &self.config;
+        let timer = &mut self.timer;
+        if let Some(timer) = timer { timer.last = Instant::now(); }
         let (n, before) = (tokens.len(), sequence.tokens);
         if before + n > self.context {
             return Err(CardError::TooLong);
@@ -191,8 +236,9 @@ impl Cards {
         let mut card = self.blocks[0].card;
         put(&mut self.scratch[card].streams, &streams)?;
         let watches = trace.watches();
+        Timer::tick(timer, 0, "0 read the token's rows from disk")?;
         let (h, s4) = (config.hidden as u32, config.streams as u32);
-        for (number, block) in self.blocks.iter().enumerate() {
+        for (number, block) in self.blocks.iter_mut().enumerate() {
             if block.card != card {
                 // Through the computer's memory, since the cards can't reach each other.
                 let streams = get(&self.scratch[card].streams, n * wide)?;
@@ -200,13 +246,17 @@ impl Cards {
                 put(&mut self.scratch[card].streams, &streams)?;
             }
             let s = &mut self.scratch[card];
+            let device = s.x.device();
+            Timer::tick(timer, device, "1 cross over")?;
             if let Some(table) = &block.table {
                 put(&mut s.found, &found)?;
                 table.run(config, s, &sequence.recent, n)?;
                 if watches { trace.see(0, number, "ple/out", &get(&s.gated, n * wide)?); }
                 layers::add(&s.streams, &s.gated, (n * wide) as u32)?;
             }
+            Timer::tick(timer, device, "2 table")?;
             block.before_memory.run(config, s, n)?;
+            Timer::tick(timer, device, "3 mixers")?;
             if watches {
                 trace.see(0, number, "hc_attn/out", &get(&s.x, n * config.hidden)?);
                 trace.see(0, number, "hc_attn/inject", &get(&s.shares, n * config.streams)?);
@@ -218,9 +268,11 @@ impl Cards {
                 }
                 _ => panic!("a block has another kind of state"),
             }
+            Timer::tick(timer, device, if config.is_recurrent[number] { "4 recurrent" } else { "5 attention" })?;
             if watches { trace.see(0, number, "mixer/out", &get(&s.y, n * config.hidden)?); }
             layers::inject(&s.streams, &s.y, &s.shares, n as u32, s4, h)?;
             block.before_experts.run(config, s, n)?;
+            Timer::tick(timer, device, "3 mixers")?;
             if watches {
                 trace.see(0, number, "hc_ffn/out", &get(&s.x, n * config.hidden)?);
                 trace.see(0, number, "hc_ffn/inject", &get(&s.shares, n * config.streams)?);
@@ -229,36 +281,69 @@ impl Cards {
             let used = config.experts_used;
             block.router.multiply(&s.x, 0, &mut s.router, 0, n as u64)?;
             layers::route(&s.router, &block.map, &s.experts, &s.slots, &s.expert_shares, n as u32, config.experts as u32, used as u32)?;
+            Timer::tick(timer, device, "6 router")?;
             block.shared_gate.multiply(&s.x, 0, &mut s.shared_scores, 0, n as u64)?;
             layers::gate_share(&s.shared_scores, &s.shared_shares, n as u32)?;
             block.shared.run(&s.zeros, &s.shared_shares, &s.x, &s.inner, &s.y, n as u32, 1, false)?;
+            Timer::tick(timer, device, "7 shared expert")?;
+            // What this computer needs for its share, before the card starts on its own.
+            let mut own: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
+            let mut inputs = None;
+            if block.cache.is_some() || watches {
+                let chosen: Vec<u16> = words(&s.experts, n * used)?.iter().map(|&expert| expert as u16).collect();
+                trace.chose(0, number, &chosen);
+                if let Some(cache) = &mut block.cache {
+                    self.uses += chosen.len();
+                    if chosen.iter().any(|&expert| cache.slot(expert as usize).is_none()) {
+                        let shares = get(&s.expert_shares, n * used)?;
+                        for (at, &expert) in chosen.iter().enumerate() {
+                            if cache.slot(expert as usize).is_none() {
+                                own.entry(expert as usize).or_default().push((at / used, shares[at]));
+                                self.misses += 1;
+                            }
+                        }
+                        inputs = Some(get(&s.x, n * config.hidden)?);
+                    }
+                    for token in chosen.chunks_exact(used) {
+                        cache.used(token);
+                    }
+                }
+            }
+            Timer::tick(timer, device, "8 choices sent back")?;
             if let Some(experts) = &block.experts {
                 experts.run(&s.slots, &s.expert_shares, &s.x, &s.inner, &s.y, n as u32, used as u32, true)?;
             }
-            if !block.all_have_slots || watches {
-                let chosen = words(&s.experts, n * used)?;
-                trace.chose(0, number, &chosen.iter().map(|&expert| expert as u16).collect::<Vec<u16>>());
-                let slots = words(&s.slots, n * used)?;
-                if slots.contains(&NOWHERE) {
-                    let shares = get(&s.expert_shares, n * used)?;
-                    let x = get(&s.x, n * config.hidden)?;
-                    let mut own: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
-                    for (at, &slot) in slots.iter().enumerate() {
-                        if slot == NOWHERE {
-                            own.entry(chosen[at] as usize).or_default().push((at / used, shares[at]));
-                        }
+            Timer::tick(timer, device, "8 experts")?;
+            if let Some(x) = inputs {
+                let source = model.block(number)?;
+                let mut work = Vec::new();
+                for (expert, inputs) in own {
+                    work.push(Share { expert: source.experts.expert(config, expert)?, inputs });
+                }
+                let mut out = vec![0.0; x.len()];
+                workers.add_experts(work, &factors(&x, config.hidden), &mut out, config.hidden);
+                put(&mut s.other, &out)?;
+                layers::add(&s.y, &s.other, (n * config.hidden) as u32)?;
+            }
+            Timer::tick(timer, device, "9 experts on the CPU")?;
+            if let (Some(cache), Some(experts)) = (&mut block.cache, &block.experts) {
+                let mut changes = 0;
+                while changes < n.min(8) {
+                    let Some(change) = cache.best_change(1.0) else { break };
+                    let source = model.block(number)?.experts.expert(config, change.expert)?;
+                    cache.start(change);
+                    if !experts.fill(change.slot as u32, source.gate.bytes(), source.up.bytes(), source.down.bytes())? {
+                        return Err(CardError::Place("a slot"));
                     }
-                    let source = model.block(number)?;
-                    let mut work = Vec::new();
-                    for (expert, inputs) in own {
-                        work.push(Share { expert: source.experts.expert(config, expert)?, inputs });
-                    }
-                    let mut out = vec![0.0; x.len()];
-                    workers.add_experts(work, &factors(&x, config.hidden), &mut out, config.hidden);
-                    put(&mut s.other, &out)?;
-                    layers::add(&s.y, &s.other, (n * config.hidden) as u32)?;
+                    cache.finish(change);
+                    changes += 1;
+                }
+                if changes > 0 {
+                    put_map(&mut block.map, cache, config.experts)?;
+                    self.copies += changes;
                 }
             }
+            Timer::tick(timer, device, "9 moving experts")?;
             if watches { trace.see(0, number, "ffn/out", &get(&s.y, n * config.hidden)?); }
             layers::inject(&s.streams, &s.y, &s.shares, n as u32, s4, h)?;
             if watches { trace.see(0, number, "hidden", &get(&s.streams, n * wide)?); }
@@ -271,6 +356,8 @@ impl Cards {
         self.last.run(config, s, n)?;
         if watches { trace.see(0, config.blocks, "final", &get(&s.x, n * config.hidden)?); }
         self.output.multiply(&s.x, ((n - wanted) * config.hidden) as u64, &mut self.scores, 0, wanted as u64)?;
-        get(&self.scores, wanted * self.vocabulary)
+        let scores = get(&self.scores, wanted * self.vocabulary);
+        Timer::tick(timer, 0, "a output")?;
+        scores
     }
 }
