@@ -1,0 +1,136 @@
+#![dialect(Rust)]
+//! The thread that runs the model. It takes one job after another.
+
+use cards::Engine;
+use compute::Workers;
+use sampling::{Sampler, Settings};
+use shards::Trace;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+pub struct Job {
+    pub tokens: Vec<u32>,
+    pub settings: Settings,
+    pub seed: u64,
+    /// The most tokens to write.
+    pub most: usize,
+    /// Tokens that end the answer.
+    pub ends: Vec<u32>,
+    pub events: Sender<Event>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum End {
+    /// The model ended its answer.
+    Finished,
+    /// The answer has as many tokens as it may have.
+    Full,
+}
+
+pub enum Event {
+    Token(u32),
+    End(End),
+    Failed(String),
+}
+
+/// What `/metrics` shows.
+#[derive(Clone, Default)]
+pub struct Numbers {
+    pub requests: u64,
+    pub failed: u64,
+    pub read: u64,
+    pub written: u64,
+    /// Sums of seconds.
+    pub reading: f64,
+    pub writing: f64,
+    /// Of the last answer: seconds to the first token, and tokens a second.
+    pub first: f64,
+    pub read_speed: f64,
+    pub write_speed: f64,
+    /// Uses of experts where not all have a slot, and those that the CPU computed.
+    pub uses: u64,
+    pub misses: u64,
+    pub copies: u64,
+    /// Bytes that each token takes from one card to another.
+    pub crossing: u64,
+    /// Bytes of this program in swap when it was ready. Any more since then is the engine's fault.
+    pub swap_before: u64,
+    pub threads: u64,
+}
+
+struct Nothing;
+
+impl Trace for Nothing {
+    fn watches(&self) -> bool { false }
+    fn see(&mut self, _: usize, _: usize, _: &str, _: &[f32]) {}
+    fn chose(&mut self, _: usize, _: usize, _: &[u16]) {}
+}
+
+/// Takes jobs until nobody can send one any more.
+#[unconfined]
+pub fn work<E: Engine>(engine: &mut E, workers: &mut Workers, jobs: Receiver<Job>, numbers: Arc<Mutex<Numbers>>) {
+    while let Ok(job) = jobs.recv() {
+        let failed = match answer(engine, workers, &job, &numbers) {
+            Ok(()) => 0,
+            Err(reason) => {
+                eprintln!("a request failed: {reason}");
+                let _ = job.events.send(Event::Failed(reason));
+                1
+            }
+        };
+        let counts = engine.counts();
+        let mut numbers = numbers.lock().unwrap();
+        numbers.requests += 1;
+        numbers.failed += failed;
+        (numbers.uses, numbers.misses, numbers.copies) = (counts.uses as u64, counts.misses as u64, counts.copies as u64);
+    }
+}
+
+#[unconfined]
+fn answer<E: Engine>(engine: &mut E, workers: &mut Workers, job: &Job, numbers: &Arc<Mutex<Numbers>>) -> Result<(), String> {
+    let (uses, misses) = (engine.counts().uses, engine.counts().misses);
+    let start = Instant::now();
+    let mut sequence = engine.sequence().map_err(|error| format!("{error:?}"))?;
+    let mut scores = engine.read(workers, &mut sequence, &job.tokens, false, &mut Nothing).map_err(|error| format!("{error:?}"))?;
+    let first = start.elapsed().as_secs_f64();
+    let begun = Instant::now();
+    let mut sampler = Sampler::new(job.settings, job.seed);
+    let mut text = job.tokens.clone();
+    let mut passes = 0;
+    let mut end = End::Full;
+    let most = job.most.min(engine.context().saturating_sub(text.len()));
+    for written in 0..most {
+        let Some(token) = sampler.pick(&scores, &text) else { return Err(String::from("no score is a number")) };
+        if job.ends.contains(&token) {
+            end = End::Finished;
+            break;
+        }
+        text.push(token);
+        // If nobody listens any more, the answer ends here.
+        if job.events.send(Event::Token(token)).is_err() {
+            break;
+        }
+        if written + 1 < most {
+            scores = engine.read(workers, &mut sequence, &[token], false, &mut Nothing).map_err(|error| format!("{error:?}"))?;
+            passes += 1;
+        }
+    }
+    let writing = begun.elapsed().as_secs_f64();
+    let _ = job.events.send(Event::End(end));
+    let (uses, misses) = (engine.counts().uses - uses, engine.counts().misses - misses);
+    let mut numbers = numbers.lock().unwrap();
+    numbers.read += job.tokens.len() as u64;
+    numbers.written += (text.len() - job.tokens.len()) as u64;
+    numbers.reading += first;
+    numbers.writing += writing;
+    numbers.first = first;
+    numbers.read_speed = job.tokens.len() as f64 / first;
+    numbers.write_speed = if passes > 0 { passes as f64 / writing } else { 0.0 };
+    let hits = if uses > 0 { format!(", {:.1}% of the experts on the cards", 100.0 - 100.0 * misses as f64 / uses as f64) } else { String::new() };
+    eprintln!(
+        "read {} tokens at {:.1}/s, first token after {:.2} s, wrote {} at {:.1}/s{hits}, {} bytes in swap", job.tokens.len(),
+        numbers.read_speed, first, text.len() - job.tokens.len(), numbers.write_speed, cpu::own_swap().unwrap_or(0),
+    );
+    Ok(())
+}

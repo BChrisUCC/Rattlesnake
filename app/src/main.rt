@@ -1,0 +1,269 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! `rattlenode`: answers one prompt, or serves OpenAI's and Anthropic's interfaces on this computer.
+
+use cards::{Engine, NemoChonk, Qwen4, Split};
+use chat::{Effort, Message, Role};
+use compute::Workers;
+use host::{HostNemoChonk, HostQwen4};
+use sampling::Settings;
+use serve::{End, Event, Family, Job, Numbers, Output, Piece, Speaker, listen, work};
+use shards::Files;
+use std::io::Write;
+use std::net::TcpListener;
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const HELP: &str = "\
+rattlenode -m MODEL.gguf -p PROMPT [options]     answers one prompt
+rattlenode -m MODEL.gguf --serve [options]       serves on this computer
+
+  -m, --model FILE        the first file of the model. The others are found by their numbers
+  -p, --prompt TEXT       the user's message
+      --system TEXT       a system message before it
+      --raw               continues the prompt as plain text, without the chat format
+  -n, --predict N         the most tokens to write (default 1024)
+      --think LEVEL       off, low, high or max (default high). NemoChonk can't turn it off
+      --temp, --top-k, --top-p, --min-p, --repeat-penalty, --seed
+                          how tokens are drawn. The model file gives the defaults. --temp 0 takes the best token
+      --backend B         auto, cuda or cpu (default auto: the cards, if there are any)
+      --gpu N             only this card
+      --ctx-size N        the most tokens in a text, a multiple of 128 (default 8192)
+      --batch-size N      tokens read at once (default 32)
+      --ram-gib N         the most RAM to take (default: what is free, less 4)
+      --threads N         threads that compute (default 8)
+      --serve             starts the server
+      --host ADDRESS      127.0.0.1, ::1 or localhost. Others are refused
+      --port N            (default 8080)
+      --bench FILE        reads each line of token numbers and writes N tokens, and prints the speeds
+";
+
+struct Options {
+    model: String,
+    prompt: Option<String>,
+    system: Option<String>,
+    raw: bool,
+    most: usize,
+    effort: Effort,
+    temperature: Option<f32>,
+    top_k: Option<usize>,
+    top_p: Option<f32>,
+    min_p: Option<f32>,
+    penalty: Option<f32>,
+    seed: Option<u64>,
+    backend: String,
+    gpu: Option<i32>,
+    context: usize,
+    batch: usize,
+    ram: Option<u64>,
+    threads: usize,
+    serves: bool,
+    host: String,
+    port: u16,
+    bench: Option<String>,
+}
+
+fn stop(message: &str) -> ! {
+    eprintln!("rattlenode: {message}");
+    std::process::exit(1)
+}
+
+fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
+    match value.parse::<T>() { Ok(value) => value, Err(_) => stop(&format!("`{value}` is no value for {name}")) }
+}
+
+fn options() -> Options {
+    let mut out = Options {
+        model: String::new(), prompt: None, system: None, raw: false, most: 1024, effort: Effort::High, temperature: None, top_k: None, top_p: None,
+        min_p: None, penalty: None, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 32, ram: None, threads: 8,
+        serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(name) = args.next() {
+        match name.as_str() {
+            "-h" | "--help" => {
+                print!("{HELP}");
+                std::process::exit(0)
+            }
+            "--raw" => { out.raw = true; continue; }
+            "--serve" => { out.serves = true; continue; }
+            _ => {}
+        }
+        let Some(value) = args.next() else { stop(&format!("{name} needs a value, or isn't known. See --help")) };
+        match name.as_str() {
+            "-m" | "--model" => out.model = value,
+            "-p" | "--prompt" => out.prompt = Some(value),
+            "--system" => out.system = Some(value),
+            "-n" | "--predict" => out.most = parsed(&name, value),
+            "--think" => out.effort = match value.as_str() {
+                "off" => Effort::Off,
+                "low" => Effort::Low,
+                "high" => Effort::High,
+                "max" => Effort::Highest,
+                _ => stop("--think is off, low, high or max"),
+            },
+            "--temp" => out.temperature = Some(parsed(&name, value)),
+            "--top-k" => out.top_k = Some(parsed(&name, value)),
+            "--top-p" => out.top_p = Some(parsed(&name, value)),
+            "--min-p" => out.min_p = Some(parsed(&name, value)),
+            "--repeat-penalty" => out.penalty = Some(parsed(&name, value)),
+            "--seed" => out.seed = Some(parsed(&name, value)),
+            "--backend" => out.backend = value,
+            "--gpu" => out.gpu = Some(parsed(&name, value)),
+            "--ctx-size" => out.context = parsed(&name, value),
+            "--batch-size" => out.batch = parsed(&name, value),
+            "--ram-gib" => out.ram = Some(parsed::<u64>(&name, value).saturating_mul(1 << 30)),
+            "--threads" => out.threads = parsed(&name, value),
+            "--host" => out.host = value,
+            "--port" => out.port = parsed(&name, value),
+            "--bench" => out.bench = Some(value),
+            _ => stop(&format!("{name} isn't known. See --help")),
+        }
+    }
+    if out.model.is_empty() { stop("which model? See --help"); }
+    if !out.serves && out.prompt.is_none() && out.bench.is_none() { stop("give a prompt with -p, or --serve. See --help"); }
+    if !["auto", "cuda", "cpu"].contains(&out.backend.as_str()) { stop("--backend is auto, cuda or cpu"); }
+    if out.context == 0 || out.context % 128 != 0 || out.context > 1 << 20 { stop("--ctx-size has to be a multiple of 128, up to 1048576"); }
+    if out.batch == 0 || out.batch > 1024 { stop("--batch-size goes from 1 to 1024"); }
+    if out.threads == 0 || out.threads > 64 { stop("--threads goes from 1 to 64"); }
+    if !["127.0.0.1", "::1", "localhost"].contains(&out.host.as_str()) { stop("--host can only be this computer: 127.0.0.1, ::1 or localhost"); }
+    out
+}
+
+/// All files of a model whose first one this is.
+fn shards(first: &str) -> Vec<String> {
+    if let Some((start, end)) = first.rsplit_once("-00001-of-") {
+        if let Some(count) = end.strip_suffix(".gguf").and_then(|count| count.parse::<usize>().ok()) {
+            if count >= 1 && count <= 999 {
+                return (1..=count).map(|number| format!("{start}-{number:05}-of-{end}")).collect();
+            }
+        }
+    }
+    vec![String::from(first)]
+}
+
+fn main() {
+    let options = options();
+    let paths = shards(&options.model);
+    let speaker = {
+        let files = match Files::open(&paths) { Ok(files) => files, Err(error) => stop(&format!("can't open the model: {error:?}")) };
+        match Speaker::new(files.header(), options.context) { Some(speaker) => speaker, None => stop("this model isn't supported. Only Qwen4-35B-A3B and NemoChonk-Nano-95B-A7B are") }
+    };
+    let on_cards = match options.backend.as_str() {
+        "cpu" => false,
+        "cuda" => true,
+        _ => gpu::cards().map_or(false, |cards| !cards.is_empty()),
+    };
+    match (speaker.family, on_cards) {
+        (Family::Qwen4, true) => run::<Qwen4>(&options, &paths, speaker),
+        (Family::NemoChonk, true) => run::<NemoChonk>(&options, &paths, speaker),
+        (Family::Qwen4, false) => run::<HostQwen4>(&options, &paths, speaker),
+        (Family::NemoChonk, false) => run::<HostNemoChonk>(&options, &paths, speaker),
+    }
+}
+
+#[unconfined]
+fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
+    let start = Instant::now();
+    // The port first, so that a taken one is known before the model is loaded.
+    let listener = if options.serves {
+        match TcpListener::bind((options.host.as_str(), options.port)) {
+            Ok(listener) => Some(listener),
+            Err(error) => stop(&format!("can't listen on port {}: {error}", options.port)),
+        }
+    } else { None };
+    let ram = options.ram.unwrap_or_else(|| cpu::available_memory().unwrap_or(0).saturating_sub(4 << 30));
+    let (mut engine, plan) = match E::open(paths, Split::Planned { only: options.gpu }, options.batch, options.context, ram) {
+        Ok(opened) => opened,
+        Err(error) => stop(&format!("can't load the model: {error:?}")),
+    };
+    let mut workers = Workers::new(options.threads);
+    eprintln!("{} loaded in {:.1} s, at most {} tokens in a text", speaker.name, start.elapsed().as_secs_f64(), options.context);
+    if let Some(plan) = &plan {
+        let mut devices: Vec<i32> = engine.places().iter().map(|place| place.device).collect();
+        devices.dedup();
+        for device in devices {
+            let own: Vec<usize> = engine.places().iter().filter(|place| place.device == device).map(|place| place.slots).collect();
+            eprintln!("card {device}: {} blocks, {} slots for experts", own.len(), own.iter().sum::<usize>());
+        }
+        eprintln!("planned RAM {:.1} GiB, {:?}, {} bytes a token between the cards", plan.ram as f64 / (1u64 << 30) as f64, plan.pool, engine.crossing());
+    }
+    let numbers = Arc::new(Mutex::new(Numbers {
+        crossing: engine.crossing() as u64, swap_before: cpu::own_swap().unwrap_or(0), threads: options.threads as u64, ..Numbers::default()
+    }));
+    let speaker = Arc::new(speaker);
+    let (jobs, waiting) = channel::<Job>();
+    if let Some(listener) = listener {
+        eprintln!("listening on http://{}:{}", options.host, options.port);
+        let (speaker, shown, port) = (speaker.clone(), numbers.clone(), options.port);
+        std::thread::spawn(move || listen(listener, port, speaker, jobs, shown));
+        work(&mut engine, &mut workers, waiting, numbers);
+        return;
+    }
+
+    let own = speaker.settings;
+    let settings = Settings {
+        temperature: options.temperature.unwrap_or(own.temperature),
+        top_k: options.top_k.unwrap_or(own.top_k),
+        top_p: options.top_p.unwrap_or(own.top_p),
+        min_p: options.min_p.unwrap_or(own.min_p),
+        repetition_penalty: options.penalty.unwrap_or(own.repetition_penalty),
+    };
+    let seed = options.seed.unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos() as u64));
+    if let Some(path) = &options.bench {
+        let lines = match std::fs::read_to_string(path) { Ok(lines) => lines, Err(error) => stop(&format!("can't read {path}: {error}")) };
+        let mut unheard = Vec::new();
+        for line in lines.lines() {
+            let tokens: Vec<u32> = line.split_whitespace().map(|word| parsed("--bench", String::from(word))).collect();
+            let (events, heard) = channel();
+            let _ = jobs.send(Job { tokens, settings, seed, most: options.most, ends: Vec::new(), events });
+            unheard.push(heard);
+        }
+        drop(jobs);
+        work(&mut engine, &mut workers, waiting, numbers.clone());
+        let sum = numbers.lock().unwrap().clone();
+        println!("read {} tokens at {:.1}/s, wrote {} at {:.1}/s, {:.2}% hits, {} bytes in swap", sum.read, sum.read as f64 / sum.reading, sum.written,
+            (sum.written - sum.requests) as f64 / sum.writing, 100.0 - 100.0 * sum.misses as f64 / sum.uses.max(1) as f64, cpu::own_swap().unwrap_or(0));
+        return;
+    }
+
+    let prompt = options.prompt.clone().unwrap_or_default();
+    let tokens = if options.raw { speaker.plain(&prompt) } else {
+        let message = |role: Role, text: &str| Message { role, content: vec![String::from(text)], reasoning: String::new(), calls: Vec::new(), call_id: None };
+        let mut messages = Vec::new();
+        if let Some(system) = &options.system { messages.push(message(Role::System, system)); }
+        messages.push(message(Role::User, &prompt));
+        match speaker.conversation(&messages, options.effort) { Some(tokens) => tokens, None => stop("NemoChonk always thinks. Use --think low, high or max") }
+    };
+    if tokens.is_empty() || tokens.len() >= options.context { stop(&format!("the prompt has {} tokens, and the context {}", tokens.len(), options.context)); }
+    let thinking = !options.raw && speaker.starts_thinking(&tokens);
+    let (events, heard) = channel();
+    let _ = jobs.send(Job { tokens, settings, seed, most: options.most, ends: speaker.ends.clone(), events });
+    drop(jobs);
+    let (splits, teller) = (!options.raw, speaker.clone());
+    // The thoughts go to standard error, so that standard output has only the answer.
+    let printer = std::thread::spawn(move || {
+        let mut output = Output::new(&teller, Vec::new(), thinking, splits);
+        let show = |pieces: Vec<Piece>| for piece in pieces {
+            match piece {
+                Piece::Thought(text) => eprint!("{text}"),
+                Piece::Text(text) => print!("{text}"),
+            }
+            let _ = std::io::stdout().flush();
+        };
+        while let Ok(event) = heard.recv() {
+            match event {
+                Event::Token(token) => show(output.push(token)),
+                Event::End(end) => {
+                    show(output.finish());
+                    println!();
+                    if end == End::Full { eprintln!("(stopped after the most tokens, see -n)"); }
+                }
+                Event::Failed(_) => std::process::exit(1),
+            }
+        }
+    });
+    work(&mut engine, &mut workers, waiting, numbers);
+    let _ = printer.join();
+}

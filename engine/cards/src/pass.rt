@@ -4,7 +4,7 @@
 use crate::arrange::arrange;
 use crate::block::{Attention, CardError, Loader, Mixer, Recurrent, State, Table, get, put, words};
 use crate::cached::{Cached, Source};
-use crate::engine::{Counts, Engine, Place, Split};
+use crate::engine::{Counts, Engine, Place, Split, crossings};
 use crate::scratch::Scratch;
 use compute::{Expert, Share, Workers, factors};
 use gpu::{Buffer, Experts, Matrix, layers};
@@ -322,7 +322,7 @@ impl Engine for Qwen4 {
                 let states: Vec<u64> = config.is_recurrent.iter().map(|&recurrent| State::bytes(config, recurrent, context)).collect();
                 let scores = (batch * model.vocabulary() * 4) as u64;
                 let (places, plan) =
-                    arrange(&model.files.headers(), &states, context, scores, ram, |device| Scratch::new(config, device, batch, context))?;
+                    arrange(&model.files.headers(), &states, context, scores, ram, split.only(), |device| Scratch::new(config, device, batch, context))?;
                 (places, Some(plan))
             }
         };
@@ -331,6 +331,8 @@ impl Engine for Qwen4 {
     }
 
     fn places(&self) -> &[Place] { &self.places }
+    fn context(&self) -> usize { self.cards.context }
+    fn crossing(&self) -> usize { crossings(&self.places) * self.cards.config.hidden * self.cards.config.streams * 4 }
     fn vocabulary(&self) -> usize { self.model.vocabulary() }
     fn counts(&mut self) -> &mut Counts { &mut self.cards.counts }
     fn sequence(&self) -> Result<CardSequence, CardError> { self.cards.sequence() }

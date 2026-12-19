@@ -1,0 +1,134 @@
+#![dialect(Rust)]
+//! Turns the model's tokens into text, as they come.
+
+use crate::speaker::Speaker;
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Piece {
+    Thought(String),
+    Text(String),
+}
+
+pub struct Output<'a> {
+    speaker: &'a Speaker,
+    stops: Vec<String>,
+    thinking: bool,
+    /// Without this, marks of thoughts are left out like other control tokens.
+    splits: bool,
+    /// Bytes that don't make a whole character yet.
+    bytes: Vec<u8>,
+    /// Text that may be the start of a stop.
+    held: String,
+    /// Whether white space comes next that separates the thoughts from the answer.
+    trims: bool,
+    /// The stop that was found. Nothing comes after it.
+    pub stopped: Option<String>,
+}
+
+impl<'a> Output<'a> {
+    pub fn new(speaker: &'a Speaker, stops: Vec<String>, thinking: bool, splits: bool) -> Output<'a> {
+        let stops = stops.into_iter().filter(|stop| !stop.is_empty()).collect();
+        Output { speaker, stops, thinking, splits, bytes: Vec::new(), held: String::new(), trims: false, stopped: None }
+    }
+
+    pub fn push(&mut self, token: u32) -> Vec<Piece> {
+        let mut out = Vec::new();
+        if self.stopped.is_some() {
+            return out;
+        }
+        if self.splits && (token == self.speaker.opens || token == self.speaker.closes) {
+            self.flush(&mut out);
+            self.thinking = token == self.speaker.opens;
+            self.trims = true;
+            return out;
+        }
+        if self.speaker.tokenizer.is_control(token) {
+            return out;
+        }
+        self.bytes.extend_from_slice(self.speaker.tokenizer.bytes(token));
+        let text = self.characters(false);
+        self.add(text, &mut out);
+        out
+    }
+
+    /// What is left when no more tokens come.
+    pub fn finish(&mut self) -> Vec<Piece> {
+        let mut out = Vec::new();
+        if self.stopped.is_none() {
+            self.flush(&mut out);
+        }
+        out
+    }
+
+    fn flush(&mut self, out: &mut Vec<Piece>) {
+        let text = self.characters(true);
+        self.add(text, out);
+        let held = std::mem::take(&mut self.held);
+        self.give(held, out);
+    }
+
+    /// The whole characters so far. Bytes that can't be one become the replacement character.
+    fn characters(&mut self, all: bool) -> String {
+        let mut text = String::new();
+        loop {
+            match std::str::from_utf8(&self.bytes) {
+                Ok(rest) => {
+                    text.push_str(rest);
+                    self.bytes.clear();
+                    return text;
+                }
+                Err(error) => {
+                    let good = error.valid_up_to();
+                    text.push_str(&String::from_utf8_lossy(&self.bytes[..good]));
+                    let bad = match error.error_len() {
+                        Some(bad) => bad,
+                        None if all => self.bytes.len() - good,
+                        None => {
+                            self.bytes.drain(..good);
+                            return text;
+                        }
+                    };
+                    text.push('\u{fffd}');
+                    self.bytes.drain(..good + bad);
+                }
+            }
+        }
+    }
+
+    fn add(&mut self, text: String, out: &mut Vec<Piece>) {
+        if self.thinking || self.stops.is_empty() {
+            self.give(text, out);
+            return;
+        }
+        self.held.push_str(&text);
+        let first = self.stops.iter().filter_map(|stop| self.held.find(stop.as_str()).map(|at| (at, stop.clone()))).min();
+        if let Some((at, stop)) = first {
+            self.held.truncate(at);
+            self.stopped = Some(stop);
+            let held = std::mem::take(&mut self.held);
+            self.give(held, out);
+            return;
+        }
+        // The longest end of the text that a stop starts with has to wait.
+        let mut keep = 0;
+        for (at, _) in self.held.char_indices() {
+            let end = &self.held[at..];
+            if self.stops.iter().any(|stop| stop.starts_with(end)) {
+                keep = end.len();
+                break;
+            }
+        }
+        let rest = self.held.split_off(self.held.len() - keep);
+        let ready = std::mem::replace(&mut self.held, rest);
+        self.give(ready, out);
+    }
+
+    fn give(&mut self, text: String, out: &mut Vec<Piece>) {
+        let text = if self.trims { String::from(text.trim_start()) } else { text };
+        if text.is_empty() {
+            return;
+        }
+        self.trims = false;
+        out.push(if self.thinking { Piece::Thought(text) } else { Piece::Text(text) });
+    }
+}

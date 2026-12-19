@@ -1,0 +1,398 @@
+#![dialect(Rust)]
+//! The server. Each connection has a thread and brings one request.
+
+use crate::api::{Ask, Form, failure, quoted, understand};
+use crate::output::{Output, Piece};
+use crate::run::{End, Event, Job, Numbers};
+use crate::speaker::Speaker;
+use http::{Head, Read as Request, bytes_of, is_local, is_word, read};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MOST_BODY: usize = 16 << 20;
+const MOST_CONNECTIONS: usize = 32;
+
+struct Shared {
+    speaker: Arc<Speaker>,
+    numbers: Arc<Mutex<Numbers>>,
+    port: u16,
+    open: AtomicUsize,
+    answers: AtomicUsize,
+}
+
+/// Takes connections until the program ends.
+#[unconfined]
+pub fn listen(listener: TcpListener, port: u16, speaker: Arc<Speaker>, jobs: Sender<Job>, numbers: Arc<Mutex<Numbers>>) {
+    let shared = Arc::new(Shared { speaker, numbers, port, open: AtomicUsize::new(0), answers: AtomicUsize::new(0) });
+    loop {
+        let Ok((mut stream, _)) = listener.accept() else {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_nodelay(true);
+        if shared.open.fetch_add(1, Ordering::SeqCst) >= MOST_CONNECTIONS {
+            let _ = respond(&mut stream, 503, "application/json", &failure(Form::Chat, "too many connections", true));
+            shared.open.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        let (shared, jobs) = (shared.clone(), jobs.clone());
+        std::thread::spawn(move || {
+            let _ = connection(&mut stream, &shared, &jobs);
+            let _ = stream.shutdown(Shutdown::Both);
+            shared.open.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+}
+
+#[unconfined]
+fn respond(stream: &mut TcpStream, status: u16, kind: &str, body: &str) -> std::io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        body.len(),
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body.as_bytes())
+}
+
+/// The bytes of a request with its whole body, or the status to refuse it with. None if the client went away.
+#[unconfined]
+fn receive(stream: &mut TcpStream) -> Option<Result<(Vec<u8>, Head), u16>> {
+    let mut bytes = Vec::new();
+    let mut part = vec![0u8; 65536];
+    let start = std::time::Instant::now();
+    let head = loop {
+        match read(&bytes, MOST_BODY) {
+            Request::Whole(head) => break head,
+            Request::Bad(status) => return Some(Err(status)),
+            Request::Part => {}
+        }
+        let count = stream.read(&mut part).ok()?;
+        // A client that sends a byte now and then can't hold a connection for long.
+        if count == 0 || start.elapsed() > Duration::from_secs(20) {
+            return None;
+        }
+        bytes.extend_from_slice(&part[..count]);
+    };
+    if head.waits {
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").ok()?;
+    }
+    while bytes.len() < head.body + head.length {
+        let count = stream.read(&mut part).ok()?;
+        if count == 0 || start.elapsed() > Duration::from_secs(60) {
+            return None;
+        }
+        bytes.extend_from_slice(&part[..count]);
+    }
+    Some(Ok((bytes, head)))
+}
+
+#[unconfined]
+fn connection(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>) -> std::io::Result<()> {
+    let refuse = |status: u16, message: &str| (status, failure(Form::Chat, message, false));
+    let (status, body) = match receive(stream) {
+        None => return Ok(()),
+        Some(Err(status)) => refuse(status, "the request can't be read"),
+        Some(Ok((bytes, head))) => {
+            let local = |host: &[u8]| is_local(host, shared.port);
+            let host = head.host.map_or(false, |host| local(bytes_of(&bytes, host)));
+            // Only pages from this computer may ask.
+            let origin = head.origin.map_or(true, |origin| {
+                let own = bytes_of(&bytes, origin);
+                match own.strip_prefix(b"http://") { Some(host) => local(host), None => false }
+            });
+            let method = String::from_utf8_lossy(bytes_of(&bytes, head.method)).into_owned();
+            let path = String::from_utf8_lossy(bytes_of(&bytes, head.path)).into_owned();
+            let form = match path.as_str() {
+                "/v1/chat/completions" => Some(Form::Chat),
+                "/v1/completions" => Some(Form::Completion),
+                "/v1/messages" => Some(Form::Messages),
+                _ => None,
+            };
+            let is_json = head.kind.map_or(false, |mut kind| {
+                let own = bytes_of(&bytes, kind);
+                kind.end = kind.start + own.iter().position(|&byte| byte == b';').unwrap_or(own.len());
+                is_word(&bytes, kind, b"application/json")
+            });
+            if !host || !origin {
+                refuse(403, "only for programs on this computer")
+            } else if let Some(form) = form {
+                if method != "POST" {
+                    refuse(405, "use POST here")
+                } else if !is_json {
+                    refuse(415, "the Content-Type has to be application/json")
+                } else {
+                    match understand(form, &bytes[head.body..head.body + head.length], &shared.speaker) {
+                        Ok(ask) => return answer(stream, shared, jobs, ask),
+                        Err(message) => (400, failure(form, &message, false)),
+                    }
+                }
+            } else if method != "GET" {
+                refuse(if matches!(path.as_str(), "/health" | "/metrics" | "/v1/models") { 405 } else { 404 }, "nothing here for this method")
+            } else {
+                match path.as_str() {
+                    "/health" => (200, String::from("{\"status\":\"ok\"}")),
+                    "/metrics" => return respond(stream, 200, "text/plain; version=0.0.4", &metrics(&shared.numbers)),
+                    "/v1/models" => {
+                        let name = quoted(&shared.speaker.name);
+                        (200, format!("{{\"object\":\"list\",\"data\":[{{\"id\":{name},\"object\":\"model\",\"created\":0,\"owned_by\":\"local\"}}]}}"))
+                    }
+                    _ => refuse(404, "nothing here"),
+                }
+            }
+        }
+    };
+    respond(stream, status, "application/json", &body)
+}
+
+#[unconfined]
+fn metrics(numbers: &Arc<Mutex<Numbers>>) -> String {
+    let own = numbers.lock().unwrap().clone();
+    let mut out = String::new();
+    let mut line = |name: &str, kind: &str, help: &str, value: String| {
+        out.push_str(&format!("# HELP rattlenode_{name} {help}\n# TYPE rattlenode_{name} {kind}\nrattlenode_{name} {value}\n"));
+    };
+    line("requests_total", "counter", "Answers, also those that failed", own.requests.to_string());
+    line("requests_failed_total", "counter", "Answers that failed", own.failed.to_string());
+    line("prompt_tokens_total", "counter", "Tokens read", own.read.to_string());
+    line("generated_tokens_total", "counter", "Tokens written", own.written.to_string());
+    line("prompt_seconds_total", "counter", "Seconds spent on reading", format!("{:.6}", own.reading));
+    line("generation_seconds_total", "counter", "Seconds spent on writing", format!("{:.6}", own.writing));
+    line("first_token_seconds", "gauge", "Time to the last answer's first token", format!("{:.6}", own.first));
+    line("prompt_tokens_per_second", "gauge", "For the last answer", format!("{:.3}", own.read_speed));
+    line("generated_tokens_per_second", "gauge", "For the last answer", format!("{:.3}", own.write_speed));
+    let hits = if own.uses > 0 { 1.0 - own.misses as f64 / own.uses as f64 } else { 0.0 };
+    line("expert_hits_vram_ratio", "gauge", "Uses of experts in VRAM, in blocks that don't have all there", format!("{hits:.6}"));
+    line("expert_hits_ram_ratio", "gauge", "Uses of experts in RAM, in those blocks", format!("{:.6}", if own.uses > 0 { 1.0 - hits } else { 0.0 }));
+    line("expert_copies_total", "counter", "Experts copied to a card", own.copies.to_string());
+    line("cross_gpu_bytes_per_token", "gauge", "Bytes that a token takes from card to card", own.crossing.to_string());
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kib = |name: &str| cpu::kib_of(&status, name).unwrap_or(0) * 1024;
+    line("ram_bytes", "gauge", "RAM that this program uses", kib("VmRSS").to_string());
+    line("swap_delta_bytes", "gauge", "Own bytes in swap since the start. Should be 0", (kib("VmSwap") as i64 - own.swap_before as i64).to_string());
+    line("cpu_threads", "gauge", "Threads that compute", own.threads.to_string());
+    if let Ok(cards) = gpu::cards() {
+        out.push_str("# HELP rattlenode_vram_used_bytes VRAM in use on a card, by all programs\n# TYPE rattlenode_vram_used_bytes gauge\n");
+        for card in cards {
+            out.push_str(&format!("rattlenode_vram_used_bytes{{gpu=\"{}\"}} {}\n", card.device, card.total - card.free));
+        }
+    }
+    out
+}
+
+/// The parts of an answer, in the form that was asked for.
+struct Teller<'a> {
+    form: Form,
+    id: String,
+    /// The model's name in JSON.
+    name: String,
+    created: u64,
+    stream: &'a mut TcpStream,
+    read: usize,
+    /// For Anthropic's form: how many blocks were begun, and whether the open one has thoughts.
+    blocks: usize,
+    open: Option<bool>,
+}
+
+impl Teller<'_> {
+    #[unconfined]
+    fn send(&mut self, event: &str, data: &str) -> std::io::Result<()> {
+        let text = if self.form == Form::Messages { format!("event: {event}\ndata: {data}\n\n") } else { format!("data: {data}\n\n") };
+        self.stream.write_all(text.as_bytes())
+    }
+
+    fn chunk(&self, choices: &str, usage: &str) -> String {
+        let object = if self.form == Form::Chat { "chat.completion.chunk" } else { "text_completion" };
+        format!("{{\"id\":\"{}\",\"object\":\"{object}\",\"created\":{},\"model\":{},\"choices\":[{choices}]{usage}}}", self.id, self.created, self.name)
+    }
+
+    #[unconfined]
+    fn start(&mut self) -> std::io::Result<()> {
+        self.stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")?;
+        match self.form {
+            Form::Chat => {
+                let data = self.chunk("{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}", "");
+                self.send("", &data)
+            }
+            Form::Completion => Ok(()),
+            Form::Messages => {
+                let data = format!(
+                    "{{\"type\":\"message_start\",\"message\":{{\"id\":\"{}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":{},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{},\"output_tokens\":0}}}}}}",
+                    self.id, self.name, self.read,
+                );
+                self.send("message_start", &data)
+            }
+        }
+    }
+
+    #[unconfined]
+    fn piece(&mut self, piece: &Piece) -> std::io::Result<()> {
+        let (text, thinks) = match piece { Piece::Thought(text) => (quoted(text), true), Piece::Text(text) => (quoted(text), false) };
+        match self.form {
+            Form::Chat => {
+                let name = if thinks { "reasoning_content" } else { "content" };
+                let data = self.chunk(&format!("{{\"index\":0,\"delta\":{{\"{name}\":{text}}},\"finish_reason\":null}}"), "");
+                self.send("", &data)
+            }
+            Form::Completion => {
+                let data = self.chunk(&format!("{{\"index\":0,\"text\":{text},\"logprobs\":null,\"finish_reason\":null}}"), "");
+                self.send("", &data)
+            }
+            Form::Messages => {
+                if self.open != Some(thinks) {
+                    self.close()?;
+                    let block = if thinks { "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}" } else { "{\"type\":\"text\",\"text\":\"\"}" };
+                    let data = format!("{{\"type\":\"content_block_start\",\"index\":{},\"content_block\":{block}}}", self.blocks);
+                    self.send("content_block_start", &data)?;
+                    self.open = Some(thinks);
+                    self.blocks += 1;
+                }
+                let (kind, name) = if thinks { ("thinking_delta", "thinking") } else { ("text_delta", "text") };
+                let data = format!("{{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"{kind}\",\"{name}\":{text}}}}}", self.blocks - 1);
+                self.send("content_block_delta", &data)
+            }
+        }
+    }
+
+    #[unconfined]
+    fn close(&mut self) -> std::io::Result<()> {
+        if self.open.take().is_some() {
+            let data = format!("{{\"type\":\"content_block_stop\",\"index\":{}}}", self.blocks - 1);
+            self.send("content_block_stop", &data)?;
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn finish(&mut self, reason: &str, stop: &str, written: usize, counts: bool) -> std::io::Result<()> {
+        match self.form {
+            Form::Chat | Form::Completion => {
+                let empty = if self.form == Form::Chat { "\"delta\":{}" } else { "\"text\":\"\",\"logprobs\":null" };
+                let data = self.chunk(&format!("{{\"index\":0,{empty},\"finish_reason\":\"{reason}\"}}"), "");
+                self.send("", &data)?;
+                if counts {
+                    let data = self.chunk("", &format!(",\"usage\":{}", usage(self.read, written)));
+                    self.send("", &data)?;
+                }
+                self.send("", "[DONE]")
+            }
+            Form::Messages => {
+                self.close()?;
+                let data = format!("{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{reason}\",\"stop_sequence\":{stop}}},\"usage\":{{\"output_tokens\":{written}}}}}");
+                self.send("message_delta", &data)?;
+                self.send("message_stop", "{\"type\":\"message_stop\"}")
+            }
+        }
+    }
+}
+
+fn usage(read: usize, written: usize) -> String {
+    format!("{{\"prompt_tokens\":{read},\"completion_tokens\":{written},\"total_tokens\":{}}}", read + written)
+}
+
+#[unconfined]
+fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask) -> std::io::Result<()> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let number = shared.answers.fetch_add(1, Ordering::SeqCst);
+    let kind = match ask.form { Form::Chat => "chatcmpl", Form::Completion => "cmpl", Form::Messages => "msg" };
+    let read = ask.tokens.len();
+    let mut teller = Teller {
+        form: ask.form, id: format!("{kind}_{:x}{number:x}", now.as_micros()), name: quoted(&shared.speaker.name), created: now.as_secs(), stream, read,
+        blocks: 0, open: None,
+    };
+    let (events, heard): (Sender<Event>, Receiver<Event>) = channel();
+    let job = Job {
+        tokens: ask.tokens, settings: ask.settings, seed: ask.seed.unwrap_or(now.as_nanos() as u64), most: ask.most, ends: shared.speaker.ends.clone(), events,
+    };
+    if jobs.send(job).is_err() {
+        return respond(teller.stream, 500, "application/json", &failure(ask.form, "the engine has stopped", true));
+    }
+    let mut output = Output::new(&shared.speaker, ask.stops, ask.thinking, ask.form != Form::Completion);
+    let (mut written, mut begun, mut pieces, mut end) = (0, false, Vec::new(), End::Full);
+    loop {
+        let event = heard.recv().unwrap_or(Event::Failed(String::from("the engine has stopped")));
+        let new = match event {
+            Event::Token(token) => {
+                written += 1;
+                output.push(token)
+            }
+            Event::End(how) => {
+                end = how;
+                output.finish()
+            }
+            Event::Failed(message) => {
+                let text = failure(ask.form, &message, true);
+                return if begun { teller.send("error", &text) } else { respond(teller.stream, 500, "application/json", &text) };
+            }
+        };
+        if ask.streams {
+            if !begun {
+                teller.start()?;
+                begun = true;
+            }
+            for piece in &new {
+                teller.piece(piece)?;
+            }
+        } else {
+            pieces.extend(new);
+        }
+        // Once nobody listens, the model stops too.
+        if output.stopped.is_some() || matches!(event, Event::End(_)) {
+            break;
+        }
+    }
+    drop(heard);
+    let stop = output.stopped.as_ref().map_or(String::from("null"), |stop| quoted(stop));
+    let reason = match (ask.form, output.stopped.is_some(), end) {
+        (Form::Messages, true, _) => "stop_sequence",
+        (Form::Messages, _, End::Finished) => "end_turn",
+        (Form::Messages, _, End::Full) => "max_tokens",
+        (_, true, _) | (_, _, End::Finished) => "stop",
+        _ => "length",
+    };
+    if ask.streams {
+        return teller.finish(reason, &stop, written, ask.counts);
+    }
+    let (mut thoughts, mut text) = (String::new(), String::new());
+    for piece in &pieces {
+        match piece { Piece::Thought(part) => thoughts.push_str(part), Piece::Text(part) => text.push_str(part) }
+    }
+    let (id, name, created) = (&teller.id, &teller.name, teller.created);
+    let body = match ask.form {
+        Form::Chat => {
+            let reasoning = if thoughts.is_empty() { String::new() } else { format!(",\"reasoning_content\":{}", quoted(&thoughts)) };
+            format!("{{\"id\":\"{id}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":{name},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{reasoning}}},\"logprobs\":null,\"finish_reason\":\"{reason}\"}}],\"usage\":{}}}", quoted(&text), usage(read, written))
+        }
+        Form::Completion => format!("{{\"id\":\"{id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":{name},\"choices\":[{{\"index\":0,\"text\":{},\"logprobs\":null,\"finish_reason\":\"{reason}\"}}],\"usage\":{}}}", quoted(&text), usage(read, written)),
+        Form::Messages => {
+            let mut blocks = Vec::new();
+            if !thoughts.is_empty() {
+                blocks.push(format!("{{\"type\":\"thinking\",\"thinking\":{},\"signature\":\"\"}}", quoted(&thoughts)));
+            }
+            if !text.is_empty() {
+                blocks.push(format!("{{\"type\":\"text\",\"text\":{}}}", quoted(&text)));
+            }
+            format!("{{\"id\":\"{id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":{name},\"content\":[{}],\"stop_reason\":\"{reason}\",\"stop_sequence\":{stop},\"usage\":{{\"input_tokens\":{read},\"output_tokens\":{written}}}}}", blocks.join(","))
+        }
+    };
+    respond(teller.stream, 200, "application/json", &body)
+}

@@ -59,11 +59,16 @@ impl Counts {
 /// How the blocks are placed. By hand, the first blocks go to card 0 and the others to card 1, with so many slots each.
 #[derive(Clone, Copy)]
 pub enum Split {
-    Planned,
+    /// By the planner, on all cards or only on one.
+    Planned { only: Option<i32> },
     ByHand { first: usize, slots: [usize; 2] },
 }
 
 impl Split {
+    pub(crate) fn only(self) -> Option<i32> {
+        match self { Split::Planned { only } => only, Split::ByHand { .. } => None }
+    }
+
     pub(crate) fn by_hand(self, blocks: usize, has_experts: impl Fn(usize) -> bool) -> Option<Vec<Place>> {
         let Split::ByHand { first, slots } = self else { return None };
         Some((0..blocks).map(|block| {
@@ -81,7 +86,12 @@ pub trait Engine: Sized {
     /// `context` in a text. `LoadError::WrongModel` comes before anything is loaded.
     #[unconfined]
     fn open(paths: &[String], split: Split, batch: usize, context: usize, ram: u64) -> Result<(Self, Option<Plan>), CardError>;
+    /// Empty for a model on the CPU.
     fn places(&self) -> &[Place];
+    /// How many tokens a text may have.
+    fn context(&self) -> usize;
+    /// Bytes that each token takes from one card to another.
+    fn crossing(&self) -> usize;
     fn vocabulary(&self) -> usize;
     fn counts(&mut self) -> &mut Counts;
     fn sequence(&self) -> Result<Self::Sequence, CardError>;
@@ -94,4 +104,9 @@ pub trait Engine: Sized {
     /// slot in the card's map.
     #[unconfined]
     fn check_slots(&mut self) -> Result<(usize, usize, usize), CardError>;
+}
+
+/// How often neighbouring blocks lie on two cards.
+pub(crate) fn crossings(places: &[Place]) -> usize {
+    places.windows(2).filter(|pair| pair[0].device != pair[1].device).count()
 }

@@ -1,0 +1,237 @@
+#![dialect(Rust)]
+//! Requests and answers in the forms of OpenAI and Anthropic.
+
+use crate::speaker::{Family, Speaker};
+use chat::{Effort, Message, Role};
+use json::Value;
+use sampling::Settings;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    Chat,
+    Completion,
+    Messages,
+}
+
+/// A request that was understood.
+pub struct Ask {
+    pub form: Form,
+    pub tokens: Vec<u32>,
+    /// Whether the text ends inside the model's thoughts.
+    pub thinking: bool,
+    pub settings: Settings,
+    pub seed: Option<u64>,
+    pub most: usize,
+    pub stops: Vec<String>,
+    pub streams: bool,
+    /// Whether a stream ends with the counts of tokens.
+    pub counts: bool,
+}
+
+fn string(value: &Value) -> Option<String> {
+    String::from_utf8(value.text()?.to_vec()).ok()
+}
+
+/// A field, or nothing if it is missing or null.
+fn field<'a>(body: &'a Value, name: &str) -> Option<&'a Value> {
+    match body.get(name.as_bytes()) { Some(Value::Null) | None => None, found => found }
+}
+
+fn float(body: &Value, name: &str, low: f64, high: f64) -> Result<Option<f32>, String> {
+    let Some(value) = field(body, name) else { return Ok(None) };
+    let number = value.number().and_then(|digits| std::str::from_utf8(digits).ok()).and_then(|digits| digits.parse::<f64>().ok());
+    match number {
+        Some(number) if number >= low && number <= high => Ok(Some(number as f32)),
+        _ => Err(format!("`{name}` has to be a number from {low} to {high}")),
+    }
+}
+
+fn whole(body: &Value, name: &str) -> Result<Option<u64>, String> {
+    let Some(value) = field(body, name) else { return Ok(None) };
+    match value.number().and_then(|digits| std::str::from_utf8(digits).ok()).and_then(|digits| digits.parse::<u64>().ok()) {
+        Some(number) => Ok(Some(number)),
+        None => Err(format!("`{name}` has to be a whole number that isn't negative")),
+    }
+}
+
+fn truth(body: &Value, name: &str) -> Result<bool, String> {
+    match field(body, name) {
+        None => Ok(false),
+        Some(Value::Bool(is)) => Ok(*is),
+        _ => Err(format!("`{name}` has to be true or false")),
+    }
+}
+
+/// A string, or a list of strings.
+fn strings(body: &Value, name: &str) -> Result<Vec<String>, String> {
+    let wrong = || format!("`{name}` has to be a string or a list of strings");
+    match field(body, name) {
+        None => Ok(Vec::new()),
+        Some(value) => match value.list() {
+            Some(items) => items.iter().map(|item| string(item).ok_or_else(wrong)).collect(),
+            None => Ok(vec![string(value).ok_or_else(wrong)?]),
+        },
+    }
+}
+
+/// The parts of a message: its text, and its thoughts.
+fn content(value: Option<&Value>) -> Result<(Vec<String>, String), String> {
+    let (mut texts, mut thoughts) = (Vec::new(), String::new());
+    match value {
+        None | Some(Value::Null) => {}
+        Some(Value::Text(_)) => texts.push(string(value.unwrap()).ok_or("a text isn't UTF-8")?),
+        Some(Value::List(items)) => {
+            for item in items {
+                let part = |name: &str| field(item, name).and_then(string);
+                match part("type").as_deref() {
+                    Some("text") => texts.push(part("text").ok_or("a text part has no `text`")?),
+                    Some("thinking") => thoughts.push_str(&part("thinking").ok_or("a thinking part has no `thinking`")?),
+                    Some(kind) => return Err(format!("parts of the type `{kind}` aren't supported, only text")),
+                    None => return Err(String::from("a part of `content` has no `type`")),
+                }
+            }
+        }
+        _ => return Err(String::from("`content` has to be a string or a list of parts")),
+    }
+    Ok((texts, thoughts))
+}
+
+fn conversation(body: &Value) -> Result<Vec<Message>, String> {
+    let message = |role: Role, content: Vec<String>, reasoning: String| Message { role, content, reasoning, calls: Vec::new(), call_id: None };
+    let mut all = Vec::new();
+    if let Some(system) = field(body, "system") {
+        all.push(message(Role::System, content(Some(system))?.0, String::new()));
+    }
+    let Some(items) = field(body, "messages").and_then(|value| value.list()) else { return Err(String::from("`messages` has to be a list")) };
+    for item in items {
+        let role = match field(item, "role").and_then(string).as_deref() {
+            Some("system" | "developer") => Role::System,
+            Some("user") => Role::User,
+            Some("assistant") => Role::Assistant,
+            Some(other) => return Err(format!("the role `{other}` isn't supported")),
+            None => return Err(String::from("a message has no `role`")),
+        };
+        if field(item, "tool_calls").is_some() {
+            return Err(String::from("calls of tools aren't supported"));
+        }
+        let (texts, mut thoughts) = content(item.get(b"content"))?;
+        if let Some(reasoning) = field(item, "reasoning_content").and_then(string) {
+            thoughts = reasoning;
+        }
+        all.push(message(role, texts, thoughts));
+    }
+    match all.last() {
+        Some(last) if last.role == Role::User => Ok(all),
+        _ => Err(String::from("the last message has to be the user's")),
+    }
+}
+
+fn effort(form: Form, body: &Value, family: Family) -> Result<Effort, String> {
+    let mut effort = Effort::High;
+    if let Some(word) = field(body, "reasoning_effort").and_then(string) {
+        effort = match word.as_str() {
+            "none" | "off" => Effort::Off,
+            "minimal" | "low" => Effort::Low,
+            "medium" | "high" => Effort::High,
+            "xhigh" | "max" => Effort::Highest,
+            _ => return Err(String::from("`reasoning_effort` has to be none, low, medium, high or max")),
+        };
+    }
+    if form == Form::Messages {
+        match field(body, "thinking").and_then(|thinking| field(thinking, "type")).and_then(string).as_deref() {
+            Some("disabled") => effort = Effort::Off,
+            Some("enabled" | "adaptive") | None => {}
+            Some(_) => return Err(String::from("`thinking` has to be enabled, adaptive or disabled")),
+        }
+    }
+    if effort == Effort::Off && family == Family::NemoChonk {
+        return Err(String::from("this model always thinks, so thinking can't be turned off"));
+    }
+    Ok(effort)
+}
+
+/// Understands the body of a request, or says what is wrong with it.
+pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, String> {
+    if std::str::from_utf8(body).is_err() {
+        return Err(String::from("the body isn't UTF-8"));
+    }
+    let Some(body) = json::parse(body) else { return Err(String::from("the body isn't JSON")) };
+    let body = &body;
+    if !matches!(body, Value::Object(_)) {
+        return Err(String::from("the body has to be an object"));
+    }
+    // Better refused than silently left out.
+    for name in ["tools", "functions", "logprobs", "logit_bias", "suffix"] {
+        match field(body, name) {
+            None | Some(Value::Bool(false)) => {}
+            Some(Value::List(items)) if items.is_empty() => {}
+            _ => return Err(format!("`{name}` isn't supported")),
+        }
+    }
+    if let Some(kind) = field(body, "response_format").and_then(|format| field(format, "type")).and_then(string) {
+        if kind != "text" {
+            return Err(String::from("`response_format` can only be text"));
+        }
+    }
+    if whole(body, "n")?.unwrap_or(1) != 1 {
+        return Err(String::from("`n` can only be 1"));
+    }
+    let (tokens, thinking) = if form == Form::Completion {
+        let Some(prompt) = field(body, "prompt").and_then(string) else { return Err(String::from("`prompt` has to be a string")) };
+        (speaker.plain(&prompt), false)
+    } else {
+        let messages = conversation(body)?;
+        let tokens = speaker.conversation(&messages, effort(form, body, speaker.family)?).ok_or("the model can't be asked like that")?;
+        let thinking = speaker.starts_thinking(&tokens);
+        (tokens, thinking)
+    };
+    if tokens.is_empty() {
+        return Err(String::from("the prompt is empty"));
+    }
+    if tokens.len() >= speaker.context {
+        return Err(format!("the prompt has {} tokens, and the context only has room for {}", tokens.len(), speaker.context));
+    }
+    let most = match whole(body, "max_completion_tokens")? { Some(most) => Some(most), None => whole(body, "max_tokens")? };
+    if most == Some(0) || form == Form::Messages && most.is_none() {
+        return Err(String::from("`max_tokens` has to be at least 1"));
+    }
+    let room = speaker.context - tokens.len();
+    // OpenAI's older form has this default.
+    let most = most.unwrap_or(if form == Form::Completion { 16 } else { room as u64 }).min(room as u64) as usize;
+    let own = &speaker.settings;
+    Ok(Ask {
+        form,
+        tokens,
+        thinking,
+        settings: Settings {
+            temperature: float(body, "temperature", 0.0, 2.0)?.unwrap_or(own.temperature),
+            top_p: float(body, "top_p", 0.0, 1.0)?.unwrap_or(own.top_p),
+            top_k: whole(body, "top_k")?.map_or(own.top_k, |top| top as usize),
+            min_p: float(body, "min_p", 0.0, 1.0)?.unwrap_or(own.min_p),
+            repetition_penalty: float(body, "repetition_penalty", 0.1, 10.0)?.unwrap_or(own.repetition_penalty),
+        },
+        seed: whole(body, "seed")?,
+        most,
+        stops: strings(body, if form == Form::Messages { "stop_sequences" } else { "stop" })?,
+        streams: truth(body, "stream")?,
+        counts: match field(body, "stream_options") { Some(options) => truth(options, "include_usage")?, None => false },
+    })
+}
+
+/// A string in JSON.
+pub fn quoted(text: &str) -> String {
+    let mut out = Vec::new();
+    json::write_text(text.as_bytes(), &mut out);
+    String::from_utf8(out).unwrap()
+}
+
+pub fn failure(form: Form, message: &str, is_ours: bool) -> String {
+    let message = quoted(message);
+    if form == Form::Messages {
+        let kind = if is_ours { "api_error" } else { "invalid_request_error" };
+        format!("{{\"type\":\"error\",\"error\":{{\"type\":\"{kind}\",\"message\":{message}}}}}")
+    } else {
+        let kind = if is_ours { "server_error" } else { "invalid_request_error" };
+        format!("{{\"error\":{{\"message\":{message},\"type\":\"{kind}\",\"param\":null,\"code\":null}}}}")
+    }
+}

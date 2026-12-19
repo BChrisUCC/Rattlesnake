@@ -1,0 +1,80 @@
+#![dialect(Rust)]
+//! What the threads that read and write text need to know of the model.
+
+use chat::{Effort, Message};
+use gguf::Gguf;
+use sampling::Settings;
+use tokenizer::Tokenizer;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Family {
+    Qwen4,
+    NemoChonk,
+}
+
+pub struct Speaker {
+    pub family: Family,
+    pub name: String,
+    pub tokenizer: Tokenizer,
+    /// The tokens that end an answer.
+    pub ends: Vec<u32>,
+    /// The tokens around the model's thoughts.
+    pub opens: u32,
+    pub closes: u32,
+    /// How many tokens a text may have.
+    pub context: usize,
+    /// What the file recommends, or plain drawing.
+    pub settings: Settings,
+}
+
+impl Speaker {
+    /// `None` if the file isn't one of the two models, or lacks what they have.
+    pub fn new(file: &Gguf, context: usize) -> Option<Speaker> {
+        let text = |key: &[u8]| Some(String::from_utf8_lossy(file.bytes_if_in(file.text(key)?)?).into_owned());
+        let (family, opens, closes, ends) = match text(b"general.architecture")?.as_str() {
+            "qwen4exp" => (Family::Qwen4, "<think>", "</think>", vec!["<|im_end|>", "<|endoftext|>"]),
+            "nemochonk" => (Family::NemoChonk, "[THINK]", "[/THINK]", vec!["</s>"]),
+            _ => return None,
+        };
+        let tokenizer = Tokenizer::load(file).ok()?;
+        let one = |mark: &str| {
+            let mut tokens = Vec::new();
+            tokenizer.encode(mark, true, &mut tokens);
+            if tokens.len() == 1 { Some(tokens[0]) } else { None }
+        };
+        let (opens, closes) = (one(opens)?, one(closes)?);
+        let mut all = Vec::new();
+        for mark in ends {
+            all.push(one(mark)?);
+        }
+        let settings = Settings {
+            repetition_penalty: 1.0,
+            temperature: file.float(b"general.sampling.temp").unwrap_or(1.0),
+            top_k: file.number(b"general.sampling.top_k").unwrap_or(0) as usize,
+            top_p: file.float(b"general.sampling.top_p").unwrap_or(1.0),
+            min_p: 0.0,
+        };
+        let name = text(b"general.name")?;
+        Some(Speaker { family, name, tokenizer, ends: all, opens, closes, context, settings })
+    }
+
+    /// The conversation's tokens, up to where the model's answer starts. `None` if the model can't be asked like that.
+    pub fn conversation(&self, messages: &[Message], effort: Effort) -> Option<Vec<u32>> {
+        match self.family {
+            Family::Qwen4 => Some(chat::encode(&self.tokenizer, messages, &[], effort, true, false)),
+            Family::NemoChonk => chat::encode_nemochonk(&self.tokenizer, messages, &[], effort, None),
+        }
+    }
+
+    /// Whether the conversation's tokens end inside the model's thoughts.
+    pub fn starts_thinking(&self, tokens: &[u32]) -> bool {
+        tokens.last() == Some(&self.opens)
+    }
+
+    /// The tokens of a text that the model shall continue. Marks in it count as plain text.
+    pub fn plain(&self, text: &str) -> Vec<u32> {
+        let mut tokens = if self.family == Family::NemoChonk { vec![1] } else { Vec::new() };
+        self.tokenizer.encode(text, false, &mut tokens);
+        tokens
+    }
+}

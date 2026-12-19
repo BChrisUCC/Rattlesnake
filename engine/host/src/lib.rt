@@ -1,0 +1,73 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! The models on the CPU alone, with the same interface as on the cards.
+
+use cards::{CardError, Counts, Engine, Place, Split};
+use compute::{Matrix, Workers, factors};
+use memory::Budget;
+use planner::Plan;
+use shards::Trace;
+use std::sync::Arc;
+
+macro_rules! on_host {
+    ($name:ident, $model:ident) => {
+        pub struct $name {
+            model: $model::Model,
+            output: Arc<Matrix>,
+            counts: Counts,
+            batch: usize,
+            context: usize,
+        }
+
+        impl Engine for $name {
+            /// How many tokens it has, and what the blocks remember.
+            type Sequence = (usize, $model::Sequence);
+
+            #[unconfined]
+            fn open(paths: &[String], _: Split, batch: usize, context: usize, ram: u64) -> Result<($name, Option<Plan>), CardError> {
+                let mut model = $model::Model::open(paths)?;
+                let mut budget = Budget::new(ram as usize);
+                model.load(&mut budget)?;
+                let output = model.output()?;
+                Ok(($name { model, output, counts: Counts::default(), batch, context }, None))
+            }
+
+            fn places(&self) -> &[Place] { &[] }
+            fn context(&self) -> usize { self.context }
+            fn crossing(&self) -> usize { 0 }
+            fn vocabulary(&self) -> usize { self.model.vocabulary() }
+            fn counts(&mut self) -> &mut Counts { &mut self.counts }
+            fn sequence(&self) -> Result<(usize, $model::Sequence), CardError> { Ok((0, $model::Sequence::new(&self.model.config))) }
+
+            #[unconfined]
+            fn read(
+                &mut self, workers: &mut Workers, sequence: &mut (usize, $model::Sequence), tokens: &[u32], all: bool, trace: &mut impl Trace,
+            ) -> Result<Vec<f32>, CardError> {
+                if sequence.0 + tokens.len() > self.context {
+                    return Err(CardError::TooLong);
+                }
+                let hidden = self.model.config.hidden;
+                let mut last = Vec::new();
+                let mut scores = Vec::new();
+                for part in tokens.chunks(self.batch) {
+                    let out = self.model.read(workers, std::slice::from_mut(&mut sequence.1), &[part.to_vec()], false, trace)?;
+                    last = out.into_iter().next().unwrap_or_default();
+                    sequence.0 += part.len();
+                    if all {
+                        scores.extend_from_slice(&workers.multiply(&self.output, &factors(&last, hidden)));
+                    }
+                }
+                if !all && !last.is_empty() {
+                    scores = workers.multiply(&self.output, &factors(&last[last.len() - hidden..], hidden));
+                }
+                Ok(scores)
+            }
+
+            #[unconfined]
+            fn check_slots(&mut self) -> Result<(usize, usize, usize), CardError> { Ok((0, 0, 0)) }
+        }
+    };
+}
+
+on_host!(HostQwen4, qwen4);
+on_host!(HostNemoChonk, nemochonk);
