@@ -109,6 +109,12 @@ tools/capped.sh 28G bazel-bin/app/rattlenode -m MODEL-00001-of-00002.gguf -p "He
 tools/capped.sh 28G python3 tools/check_server.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf
 ```
 
+Requests for memory while writing, on the cards and on the CPU (should be 0):
+```sh
+tools/write.sh tests/golden/greedy/ids 32 plan 0 0 32 4096 > /dev/null
+ON=cpu tools/write.sh tests/golden/greedy/ids 32 plan 0 0 32 4096 > /dev/null
+```
+
 Each form of the KV cache, first the card's code alone and then a whole model (`KV` is `f32`, `f16` or `q8_0`):
 ```sh
 tools/build.sh //tests/gpu:kv //tests/cards:check && tools/capped.sh 4G bazel-bin/tests/gpu/kv

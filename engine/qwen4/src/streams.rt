@@ -5,7 +5,7 @@
 use crate::config::Config;
 use compute::{Matrix, Workers, factors};
 use shards::{Files, LoadError};
-use math::{add_scaled, rms_norm, scale, sigmoid, silu};
+use math::{Held, copy, room, zeros, add_scaled, rms_norm, scale, sigmoid, silu};
 use std::sync::Arc;
 
 pub struct Mixer {
@@ -38,15 +38,16 @@ impl Mixer {
     }
 
     /// The sublayer's input for each token, and the shares of each stream.
-    pub fn mix(&self, config: &Config, workers: &mut Workers, streams: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    pub fn mix(&self, config: &Config, workers: &mut Workers, streams: &[f32]) -> (Held<f32>, Held<f32>) {
         let wide = config.hidden * config.streams;
         let count = config.streams as f32;
-        let mut normed = streams.to_vec();
+        let mut normed = copy(streams);
         for token in normed.chunks_exact_mut(wide) {
             rms_norm(token, &self.norm, config.hidden, config.epsilon);
         }
-        let mut low = Vec::new();
-        let mut shares = Vec::new();
+        let tokens = streams.len() / wide;
+        let mut low = room(tokens * config.low_rank);
+        let mut shares = room(tokens * config.streams);
         for both in workers.multiply(&self.down, &factors(&normed, wide)).chunks_exact(self.down.rows) {
             let (own, inject) = both.split_at(config.low_rank);
             low.extend_from_slice(own);
@@ -57,9 +58,9 @@ impl Mixer {
         let mut gates = workers.apply(&self.up, &low);
         sigmoid(&mut gates);
         math::multiply_by(&mut gates, &normed);
-        let mut mixed = Vec::with_capacity(streams.len() / config.streams);
+        let mut mixed = room(streams.len() / config.streams);
         for token in gates.chunks_exact(wide) {
-            let mut sum = vec![0.0; config.hidden];
+            let mut sum = zeros(config.hidden);
             for stream in token.chunks_exact(config.hidden) {
                 add_scaled(&mut sum, stream, 1.0);
             }

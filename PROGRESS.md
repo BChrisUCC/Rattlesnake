@@ -56,7 +56,7 @@ These are a header read only, not the full Milestone 0 inventory or mismatch rep
 | 4 CUDA 12.9 backend | Gates pass, two planned paths open | `__dp4a` and Tensor Core products aren't built; the owner is asked whether to skip them for now |
 | 5a Qwen4 end to end | Runs, one gate open | The cosine limit is missed in long texts because of equal experts; the owner is asked. All other model gates pass on the cards |
 | 5b NemoChonk end to end | Runs, one gate open | The cosine limit is missed in one block of one long text, because of equal experts, as in 5a; the owner is asked. All other model gates pass on the cards, and all gates on the CPU |
-| 6 Server, hardening, benchmarks | Built, two gaps open | Program, server, hardening checks, benchmark report and README exist. Open: the KV cache in `f16` and `q8_0` fails the model gates, and the CPU backend asks for memory for each token |
+| 6 Server, hardening, benchmarks | Built, one gap open | Program, server, hardening checks, benchmark report and README exist. Open: the KV cache in `f16` and `q8_0` fails the model gates |
 
 ### Milestone 0 detail (2026-12-18)
 Done:
@@ -186,7 +186,7 @@ All on both cards, placed by the planner, batch 32, context 4096, against an FP3
 - `app:rattlenode` is one program for both models, the cards and the CPU, with a command line and a server. It has a conditional verdict. `tools/check_server.py`: all 33 checks pass with both models.
 - JSON and HTTP readers are proved, and agree with Python on 59,360 texts and 33 requests; 20,000 random requests didn't crash the HTTP reader.
 - Hardening, with the final program: 3,000 damaged requests were each answered or closed and the server went on; 214 damaged model files each ended with a message and no crash, those that only differ in a text at the 1 GiB limit of the test. `tools/check_planted.sh`: all 16 planted bugs are refused.
-- On the cards, writing a token asks for no new memory: 0 requests counted after the 8th new token, in the pass (`tests/cards:write`, 24 texts) and in the program's loop with sampling (4 texts). **Open: the CPU backend still asks for memory for each token.**
+- On the cards, writing a token asks for no new memory: 0 requests counted after the 8th new token, in the pass (`tests/cards:write`, 24 texts) and in the program's loop with sampling (4 texts). On the CPU backend it is also 0, in the pass, for both models: 3 short texts each, and one of 2,200 tokens each (`ON=cpu tools/write.sh`). The program's loop with sampling wasn't counted there. Lists come from a shelf and go back to it (`engine/math/src/held.rt`), and the model's last layer is no longer read from the file for each token. After the change both models pass the CPU gates with the same numbers as before (Qwen4: worst cosine of the last state 0.99895, top token 3,559 of 3,559; NemoChonk: 0.99559, 3,306 of 3,306), and the CPU speeds are the same.
 - Threads stay on the fast cores (`--cores`), memory is locked with `mlockall` where Linux allows it, and a placement table in bytes is printed before loading. Speeds: `docs/BENCHMARKS.md`.
 
 **KV cache formats** (`--cache-type-k`, `--cache-type-v`, only on the cards). Checked with keys and values in the same format, on the 24 prompts, last state only:

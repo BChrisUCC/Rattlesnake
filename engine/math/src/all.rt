@@ -1,5 +1,6 @@
 #![dialect(Rust)]
 
+use crate::held::{Held, copy, room, zeros};
 use std::simd::StdFloat;
 use std::simd::prelude::*;
 
@@ -116,26 +117,31 @@ pub fn layer_norm(x: &mut [f32], weights: &[f32], bias: &[f32], epsilon: f32) {
 
 /// Convolves each channel with its own weights over the tokens so far, `step` tokens apart. `recent` has the inputs of
 /// the tokens before, and is brought up to date.
-pub fn convolve(x: &[f32], recent: &mut Vec<f32>, weights: &[f32], kernel: usize, step: usize) -> Vec<f32> {
+pub fn convolve(x: &[f32], recent: &mut Vec<f32>, weights: &[f32], kernel: usize, step: usize) -> Held<f32> {
     let wide = weights.len() / kernel;
     let before = (kernel - 1) * step;
-    let mut all = std::mem::take(recent);
-    assert!(all.len() == before * wide);
+    assert!(recent.len() == before * wide);
+    let mut all = room(recent.len() + x.len());
+    all.extend_from_slice(recent);
     all.extend_from_slice(x);
-    // One vector for each place in the kernel.
-    let places: Vec<Vec<f32>> = (0..kernel).map(|k| (0..wide).map(|c| weights[c * kernel + k]).collect()).collect();
-    let mut out = Vec::with_capacity(x.len());
+    // The weights of one place in the kernel after another.
+    let mut places = room(weights.len());
+    for k in 0..kernel {
+        places.extend((0..wide).map(|c| weights[c * kernel + k]));
+    }
+    let mut out = room(x.len());
     for token in 0..x.len() / wide {
-        let mut sum = vec![0.0; wide];
-        for (k, weights) in places.iter().enumerate() {
+        let mut sum = zeros(wide);
+        for (k, weights) in places.chunks_exact(wide).enumerate() {
             let at = (token + k * step) * wide;
-            let mut part = all[at..at + wide].to_vec();
+            let mut part = copy(&all[at..at + wide]);
             multiply_by(&mut part, weights);
             add_scaled(&mut sum, &part, 1.0);
         }
         out.extend_from_slice(&sum);
     }
-    *recent = all[all.len() - before * wide..].to_vec();
+    recent.clear();
+    recent.extend_from_slice(&all[all.len() - before * wide..]);
     out
 }
 
@@ -189,8 +195,8 @@ impl Rope {
     }
 
     /// The cosines, and then the sines, for one position.
-    pub fn turn(&self, position: usize) -> Vec<f32> {
-        let mut turn = Vec::with_capacity(self.steps.len() * 2);
+    pub fn turn(&self, position: usize) -> Held<f32> {
+        let mut turn = room(self.steps.len() * 2);
         self.add_turn(position, &mut turn);
         turn
     }

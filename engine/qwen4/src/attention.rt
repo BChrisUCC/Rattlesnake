@@ -5,7 +5,7 @@
 use crate::config::Config;
 use compute::{Matrix, Workers, factors, product};
 use shards::{Files, LoadError};
-use math::{Rope, add_scaled, multiply_by, rms_norm, scale, sigmoid, softmax};
+use math::{Held, Rope, copy, room, zeros, add_scaled, multiply_by, rms_norm, scale, sigmoid, softmax};
 use std::sync::Arc;
 
 pub struct Attention {
@@ -33,12 +33,13 @@ pub struct AttentionState {
 }
 
 impl AttentionState {
-    pub fn new(config: &Config) -> AttentionState {
+    pub fn new(config: &Config, context: usize) -> AttentionState {
+        let heads = || (0..config.kv_heads).map(|_| Vec::with_capacity(context * config.head_size)).collect();
         AttentionState {
             tokens: 0,
-            keys: vec![Vec::new(); config.kv_heads],
-            values: vec![Vec::new(); config.kv_heads],
-            groups: Vec::new(),
+            keys: heads(),
+            values: heads(),
+            groups: Vec::with_capacity(context / config.group * config.indexer_size),
             sum: vec![0.0; config.indexer_size],
         }
     }
@@ -62,7 +63,7 @@ impl Attention {
         })
     }
 
-    pub fn run(&self, config: &Config, rope: &Rope, workers: &mut Workers, state: &mut AttentionState, x: &[f32]) -> Vec<f32> {
+    pub fn run(&self, config: &Config, rope: &Rope, workers: &mut Workers, state: &mut AttentionState, x: &[f32]) -> Held<f32> {
         let size = config.head_size;
         let inputs = factors(x, config.hidden);
         let mut queries = workers.multiply(&self.queries, &inputs);
@@ -71,7 +72,7 @@ impl Attention {
         let mut indexer_queries = workers.multiply(&self.indexer_queries, &inputs);
         let indexer_keys = workers.multiply(&self.indexer_keys, &inputs);
 
-        let mut out = Vec::with_capacity(inputs.len() * config.heads * size);
+        let mut out = room(inputs.len() * config.heads * size);
         for token in 0..inputs.len() {
             let position = state.tokens;
             let turn = rope.turn(position);
@@ -87,7 +88,8 @@ impl Attention {
             add_scaled(&mut state.sum, &indexer_keys[own..own + config.indexer_size], 1.0);
             state.tokens += 1;
             if state.tokens % config.group == 0 {
-                let mut key = std::mem::replace(&mut state.sum, vec![0.0; config.indexer_size]);
+                let mut key = copy(&state.sum);
+                state.sum.fill(0.0);
                 scale(&mut key, 1.0 / config.group as f32);
                 rms_norm(&mut key, &self.indexer_key_norm, config.indexer_size, config.epsilon);
                 // A group has the position of its first token.
@@ -104,11 +106,12 @@ impl Attention {
                 Rope::apply(query, &turn);
                 let shared = head / (config.heads / config.kv_heads);
                 let (keys, values) = (&state.keys[shared], &state.values[shared]);
-                let mut weights: Vec<f32> = chosen.iter().map(|&at| product(query, &keys[at * size..(at + 1) * size])).collect();
+                let mut weights = room(chosen.capacity());
+                weights.extend(chosen.iter().map(|&at| product(query, &keys[at * size..(at + 1) * size])));
                 scale(&mut weights, 1.0 / (size as f32).sqrt());
                 softmax(&mut weights);
-                let mut sum = vec![0.0; size];
-                for (&at, &weight) in chosen.iter().zip(&weights) {
+                let mut sum = zeros(size);
+                for (&at, &weight) in chosen.iter().zip(weights.iter()) {
                     add_scaled(&mut sum, &values[at * size..(at + 1) * size], weight);
                 }
                 sigmoid(gate);
@@ -120,13 +123,17 @@ impl Attention {
     }
 
     /// The tokens that the newest one attends to, itself included.
-    fn choose(&self, config: &Config, state: &AttentionState, queries: &mut [f32], turn: &[f32]) -> Vec<usize> {
+    fn choose(&self, config: &Config, state: &AttentionState, queries: &mut [f32], turn: &[f32]) -> Held<usize> {
         let groups = state.tokens / config.group;
         let most = config.indexer_budget / config.group;
-        let mut best: Vec<usize> = (0..groups).collect();
+        // Room for all groups that the text can have, so that a later token needs no more.
+        let all = groups.max(state.groups.capacity() / config.indexer_size);
+        let mut best = room(all);
+        best.extend(0..groups);
         if groups > most {
             let size = config.indexer_size;
-            let mut scores = vec![0.0f32; groups];
+            let mut scores = room(all);
+            scores.resize(groups, 0.0f32);
             for query in queries.chunks_exact_mut(size) {
                 rms_norm(query, &self.indexer_query_norm, size, config.epsilon);
                 Rope::apply(query, turn);
@@ -135,12 +142,12 @@ impl Attention {
                 }
             }
             // The earlier group wins a tie.
-            best.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+            best.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
             best.truncate(most);
-            best.sort();
+            best.sort_unstable();
         }
-        let mut chosen = Vec::with_capacity((best.len() + 1) * config.group);
-        for group in best {
+        let mut chosen = room((most + 1) * config.group);
+        for &group in best.iter() {
             chosen.extend(group * config.group..(group + 1) * config.group);
         }
         chosen.extend(groups * config.group..state.tokens);

@@ -2,7 +2,7 @@
 
 use gguf::Quant;
 use kernels::{Factor, decode, multiply};
-use math::{clamped_square, silu};
+use math::{Held, clamped_square, silu, zeros};
 use pool::{Pool, Work};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -158,24 +158,40 @@ fn refill(factors: &mut Vec<Factor>, x: &[f32], width: usize) {
     }
 }
 
+/// A matrix and what it is multiplied with.
+#[derive(Default)]
+struct Product {
+    matrix: Option<Arc<Matrix>>,
+    inputs: Option<Arc<Vec<Factor>>>,
+    /// How many of the inputs count.
+    count: usize,
+    at_once: usize,
+}
+
+/// The results of each task. The lists stay, so that later passes need no new memory.
+type Results = RwLock<Vec<Mutex<Vec<f32>>>>;
+
 enum Job {
     /// Some rows of a matrix with every input.
-    Rows { matrix: Arc<Matrix>, inputs: Arc<Vec<Factor>>, at_once: usize, results: Vec<Mutex<Vec<f32>>> },
+    Rows { product: RwLock<Product>, results: Results },
     /// Some rows of experts.
-    Experts { kept: RwLock<Kept>, results: RwLock<Vec<Mutex<Vec<f32>>>> },
+    Experts { kept: RwLock<Kept>, results: Results },
 }
 
 impl Work for Job {
     fn run(&self, task: usize) {
         match self {
-            Job::Rows { matrix, inputs, at_once, results } => {
-                let mut result = Vec::with_capacity(at_once * inputs.len());
-                for row in task * at_once..((task + 1) * at_once).min(matrix.rows) {
-                    for x in inputs.iter() {
+            Job::Rows { product, results } => {
+                let product = product.read().unwrap();
+                let (Some(matrix), Some(inputs)) = (&product.matrix, &product.inputs) else { return };
+                let results = results.read().unwrap();
+                let mut result = results[task].lock().unwrap();
+                result.clear();
+                for row in task * product.at_once..((task + 1) * product.at_once).min(matrix.rows) {
+                    for x in &inputs[..product.count] {
                         result.push(matrix.times(row, x));
                     }
                 }
-                *results[task].lock().unwrap() = result;
             }
             Job::Experts { kept, results } => {
                 kept.read().unwrap().compute(task, &mut results.read().unwrap()[task].lock().unwrap());
@@ -187,17 +203,55 @@ impl Work for Job {
 pub struct Workers {
     pool: Pool<Job>,
     threads: usize,
+    rows: Arc<Job>,
     experts: Arc<Job>,
     /// The inner values of the experts' uses, one use after another.
     inner: Vec<f32>,
 }
 
-pub fn factors(x: &[f32], width: usize) -> Arc<Vec<Factor>> {
-    Arc::new(x.chunks_exact(width).map(|x| Factor::new(x.to_vec())).collect())
+/// Vectors to multiply matrices with. When they are dropped, their memory is kept for the next ones of the same width.
+pub struct Factors {
+    list: Arc<Vec<Factor>>,
+    width: usize,
+    count: usize,
 }
 
-fn empty(count: usize) -> Vec<Mutex<Vec<f32>>> {
-    (0..count).map(|_| Mutex::new(Vec::new())).collect()
+static SPARE: Mutex<Vec<(usize, Arc<Vec<Factor>>)>> = Mutex::new(Vec::new());
+
+impl Factors {
+    pub fn len(&self) -> usize {
+        self.count
+    }
+}
+
+impl Drop for Factors {
+    fn drop(&mut self) {
+        SPARE.lock().unwrap().push((self.width, self.list.clone()));
+    }
+}
+
+pub fn factors(x: &[f32], width: usize) -> Factors {
+    let mut spare = SPARE.lock().unwrap();
+    let found = spare.iter().position(|(own, list)| *own == width && Arc::strong_count(list) == 1).map(|at| spare.swap_remove(at).1);
+    drop(spare);
+    let mut list = found.unwrap_or_default();
+    match Arc::get_mut(&mut list) {
+        Some(list) => refill(list, x, width),
+        None => {
+            let mut own = Vec::new();
+            refill(&mut own, x, width);
+            list = Arc::new(own);
+        }
+    }
+    Factors { list, width, count: x.len() / width }
+}
+
+/// Makes sure that there is a list for each task.
+fn widen(results: &Results, tasks: usize) {
+    let mut results = results.write().unwrap();
+    while results.len() < tasks {
+        results.push(Mutex::new(Vec::new()));
+    }
 }
 
 /// Puts results that were made row by row into one vector for each input.
@@ -214,32 +268,35 @@ impl Workers {
         Workers {
             pool: Pool::new(threads),
             threads: threads.max(1),
+            rows: Arc::new(Job::Rows { product: RwLock::new(Product::default()), results: RwLock::new(Vec::new()) }),
             experts: Arc::new(Job::Experts { kept: RwLock::new(Kept::default()), results: RwLock::new(Vec::new()) }),
             inner: Vec::new(),
         }
     }
 
     /// The matrix times each input. The results lie one after another.
-    pub fn multiply(&mut self, matrix: &Arc<Matrix>, inputs: &Arc<Vec<Factor>>) -> Vec<f32> {
-        let count = inputs.len();
-        let mut out = vec![0.0; matrix.rows * count];
+    pub fn multiply(&mut self, matrix: &Arc<Matrix>, inputs: &Factors) -> Held<f32> {
+        let count = inputs.count;
+        let mut out = zeros(matrix.rows * count);
+        let Job::Rows { product, results } = &*self.rows else { return out };
         if count == 0 {
             return out;
         }
         let at_once = (matrix.rows / (self.threads * 4)).max(1);
         let tasks = matrix.rows.div_ceil(at_once);
-        let job = Arc::new(Job::Rows { matrix: matrix.clone(), inputs: inputs.clone(), at_once, results: empty(tasks) });
-        self.pool.run(&job, tasks);
-        if let Job::Rows { results, .. } = &*job {
-            for (task, result) in results.iter().enumerate() {
-                turn(&result.lock().unwrap(), count, task * at_once, |input, row, value| out[input * matrix.rows + row] = value);
-            }
+        *product.write().unwrap() = Product { matrix: Some(matrix.clone()), inputs: Some(inputs.list.clone()), count, at_once };
+        widen(results, tasks);
+        self.pool.run(&self.rows, tasks);
+        // So that the inputs can be used again.
+        *product.write().unwrap() = Product::default();
+        for (task, result) in results.read().unwrap().iter().take(tasks).enumerate() {
+            turn(&result.lock().unwrap(), count, task * at_once, |input, row, value| out[input * matrix.rows + row] = value);
         }
         out
     }
 
     /// The same for inputs that lie one after another.
-    pub fn apply(&mut self, matrix: &Arc<Matrix>, x: &[f32]) -> Vec<f32> {
+    pub fn apply(&mut self, matrix: &Arc<Matrix>, x: &[f32]) -> Held<f32> {
         self.multiply(matrix, &factors(x, matrix.columns))
     }
 
@@ -296,11 +353,7 @@ impl Workers {
             kept.cut(self.threads);
             let tasks = kept.parts.len();
             drop(kept);
-            let mut room = results.write().unwrap();
-            while room.len() < tasks {
-                room.push(Mutex::new(Vec::new()));
-            }
-            drop(room);
+            widen(results, tasks);
             self.pool.run(&self.experts, tasks);
 
             kept = lock.write().unwrap();

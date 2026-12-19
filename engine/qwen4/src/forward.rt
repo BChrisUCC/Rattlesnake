@@ -4,6 +4,7 @@
 use crate::attention::AttentionState;
 use crate::config::Config;
 use compute::Workers;
+use math::{Held, room};
 use crate::model::{Memory, Model};
 use shards::{LoadError, Trace};
 use crate::recurrent::RecurrentState;
@@ -18,12 +19,14 @@ enum State {
 /// One text that the model is reading, and what each block remembers of it.
 pub struct Sequence {
     states: Vec<Option<State>>,
+    /// How many tokens it has room for. It can have more, but then needs new memory.
+    context: usize,
     table: TableState,
 }
 
 impl Sequence {
-    pub fn new(config: &Config) -> Sequence {
-        Sequence { states: (0..config.blocks).map(|_| None).collect(), table: TableState::new(config) }
+    pub fn new(config: &Config, context: usize) -> Sequence {
+        Sequence { states: (0..config.blocks).map(|_| None).collect(), context, table: TableState::new(config) }
     }
 }
 
@@ -33,15 +36,18 @@ impl Model {
     #[unconfined]
     pub fn read(
         &mut self, workers: &mut Workers, sequences: &mut [Sequence], tokens: &[Vec<u32>], forget: bool, trace: &mut impl Trace,
-    ) -> Result<Vec<Vec<f32>>, LoadError> {
+    ) -> Result<Held<Held<f32>>, LoadError> {
         assert!(sequences.len() == tokens.len());
         let config = self.config.clone();
         let files = self.files.clone();
-        let mut streams: Vec<Vec<f32>> = Vec::new();
+        let mut streams: Held<Held<f32>> = room(tokens.len());
         for tokens in tokens {
-            let rows: Vec<u64> = tokens.iter().map(|&token| token as u64).collect();
-            let mut own = Vec::new();
-            for token in files.rows("token_embd.weight", config.hidden, &rows)?.chunks_exact(config.hidden) {
+            let (mut rows, mut bytes) = (room::<u64>(tokens.len()), room::<u8>(config.hidden * 4));
+            let mut found = room(tokens.len() * config.hidden);
+            rows.extend(tokens.iter().map(|&token| token as u64));
+            files.add_rows("token_embd.weight", config.hidden, &rows, &mut bytes, &mut found)?;
+            let mut own = room(found.len() * config.streams);
+            for token in found.chunks_exact(config.hidden) {
                 for _ in 0..config.streams {
                     own.extend_from_slice(token);
                 }
@@ -50,7 +56,7 @@ impl Model {
         }
         for number in 0..config.blocks {
             let block = self.block(number)?;
-            for (which, (sequence, streams)) in sequences.iter_mut().zip(&mut streams).enumerate() {
+            for (which, (sequence, streams)) in sequences.iter_mut().zip(streams.iter_mut()).enumerate() {
                 if tokens[which].is_empty() {
                     continue;
                 }
@@ -69,7 +75,7 @@ impl Model {
                         layer.run(&config, workers, state, &x)
                     }
                     Memory::Attention(layer) => {
-                        let state = sequence.states[number].get_or_insert_with(|| State::Attention(AttentionState::new(&config)));
+                        let state = sequence.states[number].get_or_insert_with(|| State::Attention(AttentionState::new(&config, sequence.context)));
                         let State::Attention(state) = state else { panic!("a block has another kind of state") };
                         layer.run(&config, &self.rope, workers, state, &x)
                     }
@@ -89,7 +95,11 @@ impl Model {
                 }
             }
         }
-        let mixer = self.last_mixer()?;
-        Ok(streams.iter().map(|streams| mixer.mix(&config, workers, streams).0).collect())
+        let mixer = self.kept_last()?;
+        let mut out = room(streams.len());
+        for streams in streams.iter() {
+            out.push(mixer.mix(&config, workers, streams).0);
+        }
+        Ok(out)
     }
 }

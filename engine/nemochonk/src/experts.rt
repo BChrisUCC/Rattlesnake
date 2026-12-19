@@ -4,7 +4,7 @@
 
 use crate::config::Config;
 use compute::{Expert, Matrix, Workers, factors};
-use math::{rms_norm, sigmoid};
+use math::{Held, room, zeros, rms_norm, sigmoid};
 use shards::{Files, LoadError};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -23,10 +23,11 @@ impl Dense {
         })))
     }
 
-    pub fn run(&self, config: &Config, workers: &mut Workers, x: &[f32]) -> Vec<f32> {
+    pub fn run(&self, config: &Config, workers: &mut Workers, x: &[f32]) -> Held<f32> {
         // In parts, so that one thread doesn't do it for all tokens.
-        let uses: Vec<(usize, usize, f32)> = (0..x.len() / config.hidden).map(|token| (token / 8, token, 1.0)).collect();
-        let mut out = vec![0.0; x.len()];
+        let mut uses = room(x.len() / config.hidden);
+        uses.extend((0..x.len() / config.hidden).map(|token| (token / 8, token, 1.0f32)));
+        let mut out = zeros(x.len());
         let done: Result<(), LoadError> = workers.add_chosen(&uses, |_| Ok(self.0.clone()), x, &mut out, config.hidden);
         done.expect("the expert is there");
         out
@@ -102,30 +103,31 @@ impl Experts {
     /// The results, and the experts that each token chose, the best first. `before` is what was read before the mixer,
     /// and `x` what was read after it.
     #[unconfined]
-    pub fn run(&self, config: &Config, workers: &mut Workers, before: &[f32], x: &[f32]) -> Result<(Vec<f32>, Vec<u16>), LoadError> {
+    pub fn run(&self, config: &Config, workers: &mut Workers, before: &[f32], x: &[f32]) -> Result<(Held<f32>, Held<u16>), LoadError> {
         let inputs = factors(before, config.hidden);
         let mut scores = workers.multiply(&self.router, &inputs);
         sigmoid(&mut scores);
-        let mut chosen: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
-        let mut choices = Vec::with_capacity(inputs.len() * config.experts_used);
+        // Two more for the shared expert.
+        let mut uses: Held<(usize, usize, f32)> = room(inputs.len() * (config.experts_used + 2));
+        let mut choices = room(inputs.len() * config.experts_used);
         for (token, scores) in scores.chunks_exact(config.experts).enumerate() {
             // The bias counts for the choice, but not for the shares.
-            let ranks: Vec<f32> = scores.iter().zip(&self.bias).map(|(&score, &bias)| score + bias).collect();
-            let mut order: Vec<usize> = (0..config.experts).collect();
-            order.sort_by(|&a, &b| ranks[b].total_cmp(&ranks[a]).then(a.cmp(&b)));
+            let mut ranks = room(config.experts);
+            ranks.extend(scores.iter().zip(&self.bias).map(|(&score, &bias)| score + bias));
+            let mut order = room(config.experts);
+            order.extend(0..config.experts);
+            order.sort_unstable_by(|&a, &b| ranks[b].total_cmp(&ranks[a]).then(a.cmp(&b)));
             order.truncate(config.experts_used);
             let total: f32 = order.iter().map(|&expert| scores[expert]).sum();
-            for expert in order {
+            for &expert in order.iter() {
                 choices.push(expert as u16);
-                chosen.entry(expert).or_default().push((token, scores[expert] / total * config.expert_scale));
+                uses.push((expert, token, scores[expert] / total * config.expert_scale));
             }
         }
-        let mut uses = Vec::new();
-        for (number, inputs) in chosen {
-            uses.extend(inputs.into_iter().map(|(token, share)| (number, token, share)));
-        }
+        // The uses of an expert follow each other, in the order of the tokens.
+        uses.sort_unstable_by_key(|&(expert, token, _)| (expert, token));
         let small = workers.multiply(&self.down, &inputs);
-        let mut sum = vec![0.0; small.len()];
+        let mut sum = zeros(small.len());
         workers.add_chosen(&uses, |number| self.pool.expert(config, number), &small, &mut sum, config.latent)?;
         for token in sum.chunks_exact_mut(config.latent) {
             rms_norm(token, &self.norm, config.latent, config.epsilon);

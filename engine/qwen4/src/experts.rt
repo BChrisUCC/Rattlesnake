@@ -4,7 +4,7 @@
 use crate::config::Config;
 use compute::{Expert, Matrix, Workers, factors};
 use shards::{Files, LoadError};
-use math::{scale, sigmoid, softmax};
+use math::{Held, room, zeros, scale, sigmoid, softmax};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -66,32 +66,32 @@ impl Experts {
 
     /// The results, and the experts that each token chose, the best first.
     #[unconfined]
-    pub fn run(&self, config: &Config, workers: &mut Workers, x: &[f32], watch: &mut impl FnMut(&[f32])) -> Result<(Vec<f32>, Vec<u16>), LoadError> {
+    pub fn run(&self, config: &Config, workers: &mut Workers, x: &[f32], watch: &mut impl FnMut(&[f32])) -> Result<(Held<f32>, Held<u16>), LoadError> {
         let inputs = factors(x, config.hidden);
-        let mut chosen: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
-        let mut choices = Vec::with_capacity(inputs.len() * config.experts_used);
+        // Two more for the shared expert.
+        let mut uses: Held<(usize, usize, f32)> = room(inputs.len() * (config.experts_used + 2));
+        let mut choices = room(inputs.len() * config.experts_used);
         let mut scores = workers.multiply(&self.router, &inputs);
         watch(&scores);
         for (token, scores) in scores.chunks_exact_mut(config.experts).enumerate() {
             softmax(scores);
-            let mut order: Vec<usize> = (0..config.experts).collect();
-            order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+            let mut order = room(config.experts);
+            order.extend(0..config.experts);
+            order.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
             order.truncate(config.experts_used);
             let total: f32 = order.iter().map(|&expert| scores[expert]).sum();
-            for expert in order {
+            for &expert in order.iter() {
                 choices.push(expert as u16);
-                chosen.entry(expert).or_default().push((token, scores[expert] / total));
+                uses.push((expert, token, scores[expert] / total));
             }
         }
-        let mut uses = Vec::new();
-        for (number, inputs) in chosen {
-            uses.extend(inputs.into_iter().map(|(token, share)| (number, token, share)));
-        }
+        // The uses of an expert follow each other, in the order of the tokens.
+        uses.sort_unstable_by_key(|&(expert, token, _)| (expert, token));
         let mut gates = workers.multiply(&self.shared_gate, &inputs);
         sigmoid(&mut gates);
         // In parts, so that one thread doesn't do the shared expert for all tokens.
         uses.extend(gates.iter().enumerate().map(|(token, &gate)| (config.experts + token / 8, token, gate)));
-        let mut out = vec![0.0; x.len()];
+        let mut out = zeros(x.len());
         let expert = |number: usize| if number < config.experts { self.expert(config, number) } else { Ok(self.shared.clone()) };
         workers.add_chosen(&uses, expert, x, &mut out, config.hidden)?;
         Ok((out, choices))

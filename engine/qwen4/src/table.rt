@@ -5,7 +5,7 @@
 use crate::config::Config;
 use compute::{Matrix, Workers, factors, product};
 use shards::{Files, LoadError};
-use math::{convolve, add_scaled, multiply_by, rms_norm, sigmoid, silu};
+use math::{Held, copy, room, zeros, convolve, add_scaled, multiply_by, rms_norm, sigmoid, silu};
 use std::sync::Arc;
 
 pub struct Table {
@@ -53,8 +53,9 @@ fn add_rows_of(config: &Config, token: u32, before: &[u32], rows: &mut Vec<u64>)
 
 /// What the table says about each token. `before` has the tokens before them, and is brought up to date.
 #[unconfined]
-pub fn look_up(config: &Config, files: &Files, before: &mut Vec<u32>, tokens: &[u32]) -> Result<Vec<f32>, LoadError> {
-    let (mut rows, mut bytes, mut found) = (Vec::new(), Vec::new(), Vec::new());
+pub fn look_up(config: &Config, files: &Files, before: &mut Vec<u32>, tokens: &[u32]) -> Result<Held<f32>, LoadError> {
+    let many = tokens.len() * config.table_sizes.len();
+    let (mut rows, mut bytes, mut found) = (room(many), room(config.table_width * 4), room(many * config.table_width));
     look_up_into(config, files, before, tokens, &mut rows, &mut bytes, &mut found)?;
     Ok(found)
 }
@@ -93,27 +94,27 @@ impl Table {
     #[unconfined]
     pub fn run(
         &self, config: &Config, files: &Files, workers: &mut Workers, state: &mut TableState, tokens: &[u32], streams: &[f32],
-    ) -> Result<Vec<f32>, LoadError> {
+    ) -> Result<Held<f32>, LoadError> {
         let (hidden, wide) = (config.hidden, config.hidden * config.streams);
         let found = look_up(config, files, &mut state.before, tokens)?;
         let found = factors(&found, self.key.columns);
         let mut keys = workers.multiply(&self.key, &found);
         let values = workers.multiply(&self.value, &found);
 
-        let mut gated = Vec::with_capacity(streams.len());
-        let mut normed = Vec::with_capacity(streams.len());
+        let mut gated = room(streams.len());
+        let mut normed = room(streams.len());
         for (token, key) in keys.chunks_exact_mut(wide).enumerate() {
-            let mut query = streams[token * wide..(token + 1) * wide].to_vec();
+            let mut query = copy(&streams[token * wide..(token + 1) * wide]);
             rms_norm(key, &self.key_norm, hidden, config.epsilon);
             rms_norm(&mut query, &self.query_norm, hidden, config.epsilon);
             let value = &values[token * hidden..(token + 1) * hidden];
-            let mut own = Vec::with_capacity(wide);
+            let mut own = room(wide);
             for (key, query) in key.chunks_exact(hidden).zip(query.chunks_exact(hidden)) {
                 let match_ = product(key, query) / (hidden as f32).sqrt();
                 let root = match_.abs().max(1e-6).sqrt();
                 let mut gate = [if match_ > 0.0 { root } else if match_ < 0.0 { -root } else { 0.0 }];
                 sigmoid(&mut gate);
-                let mut part = vec![0.0; hidden];
+                let mut part = zeros(hidden);
                 add_scaled(&mut part, value, gate[0]);
                 own.extend_from_slice(&part);
             }

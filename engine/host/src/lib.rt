@@ -4,6 +4,7 @@
 
 use cards::{CardError, Kept, Counts, Engine, Place, Split};
 use compute::{Matrix, Workers, factors};
+use math::{copy, room};
 use memory::Budget;
 use planner::Plan;
 use shards::Trace;
@@ -18,6 +19,8 @@ macro_rules! on_host {
             batch: usize,
             context: usize,
             scores: Vec<f32>,
+            /// The tokens of the pass.
+            part: [Vec<u32>; 1],
         }
 
         impl Engine for $name {
@@ -33,17 +36,20 @@ macro_rules! on_host {
                 let mut budget = Budget::new(ram as usize);
                 model.load(&mut budget)?;
                 let output = model.output()?;
-                Ok(($name { model, output, counts: Counts::default(), batch, context, scores: Vec::new() }, None))
+                Ok(($name { model, output, counts: Counts::default(), batch, context, scores: Vec::new(), part: [Vec::with_capacity(batch)] }, None))
             }
 
             fn places(&self) -> &[Place] { &[] }
             fn context(&self) -> usize { self.context }
             fn crossing(&self) -> usize { 0 }
-            fn reserve(&self, _: &mut Workers) {}
+            fn reserve(&self, workers: &mut Workers) {
+                let [uses, width, inner] = self.model.config.work();
+                workers.reserve(self.batch * uses, self.batch * uses, self.batch, width, inner);
+            }
             fn scores(&self) -> &[f32] { &self.scores }
             fn vocabulary(&self) -> usize { self.model.vocabulary() }
             fn counts(&mut self) -> &mut Counts { &mut self.counts }
-            fn sequence(&self) -> Result<(usize, $model::Sequence), CardError> { Ok((0, $model::Sequence::new(&self.model.config))) }
+            fn sequence(&self) -> Result<(usize, $model::Sequence), CardError> { Ok((0, $model::Sequence::new(&self.model.config, self.context))) }
 
             #[unconfined]
             fn read(
@@ -53,18 +59,20 @@ macro_rules! on_host {
                     return Err(CardError::TooLong);
                 }
                 let hidden = self.model.config.hidden;
-                let mut last = Vec::new();
+                let mut last = room(0);
                 self.scores.clear();
                 for part in tokens.chunks(self.batch) {
-                    let out = self.model.read(workers, std::slice::from_mut(&mut sequence.1), &[part.to_vec()], false, trace)?;
-                    last = out.into_iter().next().unwrap_or_default();
+                    self.part[0].clear();
+                    self.part[0].extend_from_slice(part);
+                    let out = self.model.read(workers, std::slice::from_mut(&mut sequence.1), &self.part, false, trace)?;
+                    last = copy(&out[0]);
                     sequence.0 += part.len();
                     if all {
                         self.scores.extend_from_slice(&workers.multiply(&self.output, &factors(&last, hidden)));
                     }
                 }
                 if !all && !last.is_empty() {
-                    self.scores = workers.multiply(&self.output, &factors(&last[last.len() - hidden..], hidden));
+                    self.scores.extend_from_slice(&workers.multiply(&self.output, &factors(&last[last.len() - hidden..], hidden)));
                 }
                 Ok(())
             }

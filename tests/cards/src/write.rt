@@ -4,11 +4,13 @@
 //! likely tokens, on the cards, and prints them as tests/qwen4's `pass write` does. The first SPLIT blocks go to card 0, with
 //! SLOTS0 experts each, and the others to card 1 with SLOTS1. The speeds go to standard error.
 //! SPLIT `plan` lets the planner choose the split and the slots, and prints its table.
+//! With ON=cpu in the environment it runs on the CPU alone.
 //! It counts the requests for memory after the first 8 new tokens of each text. There should be none.
 //! With `time` it measures each part of the pass after the first 8 new tokens of a text.
 
 use cards::{Kept, CardError, Engine, NemoChonk, Qwen4, Split};
 use compute::Workers;
+use host::{HostNemoChonk, HostQwen4};
 use shards::{LoadError, Trace};
 use std::alloc::Allocator;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -48,10 +50,12 @@ fn best(scores: &[f32]) -> u32 {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    match run::<Qwen4>(&args) {
-        Err(CardError::Load(LoadError::WrongModel)) => run::<NemoChonk>(&args).unwrap(),
-        done => done.unwrap(),
-    }
+    let done = if std::env::var("ON").as_deref() == Ok("cpu") {
+        run::<HostQwen4>(&args).or_else(|error| if matches!(error, CardError::Load(LoadError::WrongModel)) { run::<HostNemoChonk>(&args) } else { Err(error) })
+    } else {
+        run::<Qwen4>(&args).or_else(|error| if matches!(error, CardError::Load(LoadError::WrongModel)) { run::<NemoChonk>(&args) } else { Err(error) })
+    };
+    done.unwrap();
 }
 
 #[unconfined]

@@ -28,12 +28,14 @@ pub struct Block {
 }
 
 pub struct Model {
-    pub config: Config,
+    pub config: Arc<Config>,
     pub rope: Rope,
     pub files: Arc<Files>,
     /// Blocks that were read. Until `load`, each is dropped when the next one is needed.
     blocks: Vec<Option<Arc<Block>>>,
     loaded: bool,
+    /// What comes after the last block, once it was needed.
+    last: Option<Arc<Mixer>>,
     vocabulary: usize,
 }
 
@@ -46,7 +48,7 @@ impl Model {
         let vocabulary = files.rows_of("output.weight")?;
         let rope = Rope::new(config.rope_base as f64, config.rope_size);
         let blocks = (0..config.blocks).map(|_| None).collect();
-        Ok(Model { config, rope, files, blocks, loaded: false, vocabulary })
+        Ok(Model { config: Arc::new(config), rope, files, blocks, loaded: false, last: None, vocabulary })
     }
 
     pub fn vocabulary(&self) -> usize {
@@ -103,6 +105,17 @@ impl Model {
     #[unconfined]
     pub fn last_mixer(&self) -> Result<Mixer, LoadError> {
         Mixer::read_last(&self.config, &self.files)
+    }
+
+    /// The same, read only once.
+    #[unconfined]
+    pub fn kept_last(&mut self) -> Result<Arc<Mixer>, LoadError> {
+        if let Some(last) = &self.last {
+            return Ok(last.clone());
+        }
+        let last = Arc::new(self.last_mixer()?);
+        self.last = Some(last.clone());
+        Ok(last)
     }
 
     /// The matrix that turns a final hidden state into a score for each token.

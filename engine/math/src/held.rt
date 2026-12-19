@@ -1,0 +1,85 @@
+#![dialect(Rust)]
+//! Lists that go back on a shelf when they are dropped, and are used again. A pass makes the same lists for each token, so
+//! after the first ones it needs no new memory.
+
+use std::ops::{Deref, DerefMut};
+use std::sync::Mutex;
+
+/// Spare lists, by the power of two that their room has.
+pub struct Shelf<T> {
+    lists: Vec<Vec<Vec<T>>>,
+}
+
+impl<T> Shelf<T> {
+    pub const fn new() -> Shelf<T> {
+        Shelf { lists: Vec::new() }
+    }
+}
+
+/// What a `Held` can have. Each type has a shelf of its own.
+pub trait Spare: Sized + 'static {
+    fn shelf() -> &'static Mutex<Shelf<Self>>;
+}
+
+macro_rules! spare {
+    ($($name:ident: $type:ty),*) => {$(
+        static $name: Mutex<Shelf<$type>> = Mutex::new(Shelf::new());
+        impl Spare for $type {
+            fn shelf() -> &'static Mutex<Shelf<$type>> { &$name }
+        }
+    )*};
+}
+
+spare!(FLOATS: f32, BYTES: u8, CHOICES: u16, PLACES: usize, ROWS: u64, USES: (usize, usize, f32), LISTS: Held<f32>);
+
+/// A list from the shelf.
+pub struct Held<T: Spare> {
+    list: Vec<T>,
+}
+
+/// An empty list with room for this many.
+pub fn room<T: Spare>(count: usize) -> Held<T> {
+    // `Vec` gives a shorter list more room than it asks for, so it would go back to another place on the shelf.
+    let count = count.max(8).next_power_of_two();
+    let class = count.trailing_zeros() as usize;
+    let spare = T::shelf().lock().unwrap().lists.get_mut(class).and_then(|lists| lists.pop());
+    Held { list: spare.unwrap_or_else(|| Vec::with_capacity(count)) }
+}
+
+pub fn zeros(count: usize) -> Held<f32> {
+    let mut out = room(count);
+    out.resize(count, 0.0);
+    out
+}
+
+pub fn copy(x: &[f32]) -> Held<f32> {
+    let mut out = room(x.len());
+    out.extend_from_slice(x);
+    out
+}
+
+impl<T: Spare> Deref for Held<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Vec<T> { &self.list }
+}
+
+impl<T: Spare> DerefMut for Held<T> {
+    fn deref_mut(&mut self) -> &mut Vec<T> { &mut self.list }
+}
+
+impl<T: Spare> Drop for Held<T> {
+    fn drop(&mut self) {
+        let mut list = std::mem::take(&mut self.list);
+        if list.capacity() == 0 {
+            return;
+        }
+        // Before the shelf is locked, since lists of lists put theirs back too.
+        list.clear();
+        let class = list.capacity().ilog2() as usize;
+        let mut shelf = T::shelf().lock().unwrap();
+        while shelf.lists.len() <= class {
+            shelf.lists.push(Vec::new());
+        }
+        shelf.lists[class].push(list);
+    }
+}

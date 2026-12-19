@@ -5,7 +5,7 @@
 use crate::config::Config;
 use compute::{Matrix, Workers, factors};
 use shards::{Files, LoadError};
-use math::{add_scaled, convolve, l2_normalize, multiply_by, rms_norm, scale, sigmoid, silu, softplus};
+use math::{Held, copy, room, zeros, add_scaled, convolve, l2_normalize, multiply_by, rms_norm, scale, sigmoid, silu, softplus};
 use std::sync::Arc;
 
 pub struct Recurrent {
@@ -54,15 +54,15 @@ impl Recurrent {
         })
     }
 
-    pub fn run(&self, config: &Config, workers: &mut Workers, state: &mut RecurrentState, x: &[f32]) -> Vec<f32> {
+    pub fn run(&self, config: &Config, workers: &mut Workers, state: &mut RecurrentState, x: &[f32]) -> Held<f32> {
         let size = config.state_size;
         let keys = config.key_heads * size;
         let values = config.value_heads * size;
         let inputs = factors(x, config.hidden);
         let projected = workers.multiply(&self.input, &inputs);
         let rates = workers.multiply(&self.rates, &inputs);
-        let mut qkv = Vec::new();
-        let mut gates = Vec::new();
+        let mut qkv = room(inputs.len() * (2 * keys + values));
+        let mut gates = room(inputs.len() * values);
         for token in projected.chunks_exact(2 * keys + 2 * values) {
             qkv.extend_from_slice(&token[..2 * keys + values]);
             gates.extend_from_slice(&token[2 * keys + values..]);
@@ -71,7 +71,7 @@ impl Recurrent {
         silu(&mut qkv);
         sigmoid(&mut gates);
 
-        let mut out = Vec::with_capacity(gates.len());
+        let mut out = room(gates.len());
         for (qkv, rates) in qkv.chunks_exact_mut(2 * keys + values).zip(rates.chunks_exact(2 * config.value_heads)) {
             let (queries, rest) = qkv.split_at_mut(keys);
             let (keys, values) = rest.split_at_mut(keys);
@@ -83,7 +83,7 @@ impl Recurrent {
                 l2_normalize(key, 1e-6);
             }
             let (corrects, fades) = rates.split_at(config.value_heads);
-            let mut corrects = corrects.to_vec();
+            let mut corrects = copy(corrects);
             sigmoid(&mut corrects);
             for head in 0..config.value_heads {
                 // The file puts the value heads in the order in which they take turns with the key heads.
@@ -91,12 +91,12 @@ impl Recurrent {
                 let (query, key) = (&queries[pair..pair + size], &keys[pair..pair + size]);
                 let memory = &mut state.memory[head * size * size..(head + 1) * size * size];
                 scale(memory, (self.fade[head] * softplus(fades[head] + self.bias[head])).exp());
-                let mut change = values[head * size..(head + 1) * size].to_vec();
+                let mut change = copy(&values[head * size..(head + 1) * size]);
                 for (row, &key) in memory.chunks_exact(size).zip(key) {
                     add_scaled(&mut change, row, -key);
                 }
                 scale(&mut change, corrects[head]);
-                let mut read = vec![0.0; size];
+                let mut read = zeros(size);
                 for (row, (&key, &query)) in memory.chunks_exact_mut(size).zip(key.iter().zip(query)) {
                     add_scaled(row, &change, key);
                     add_scaled(&mut read, row, query);

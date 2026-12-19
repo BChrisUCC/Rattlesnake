@@ -4,7 +4,7 @@
 
 use crate::config::Config;
 use compute::{Matrix, Workers, factors};
-use math::{add_scaled, convolve, l2_normalize, multiply_by, rms_norm, scale, sigmoid, silu, softplus};
+use math::{Held, copy, room, zeros, add_scaled, convolve, l2_normalize, multiply_by, rms_norm, scale, sigmoid, silu, softplus};
 use shards::{Files, LoadError};
 use std::sync::Arc;
 
@@ -66,7 +66,7 @@ impl Recurrent {
         })
     }
 
-    pub fn run(&self, config: &Config, workers: &mut Workers, state: &mut RecurrentState, x: &[f32]) -> Vec<f32> {
+    pub fn run(&self, config: &Config, workers: &mut Workers, state: &mut RecurrentState, x: &[f32]) -> Held<f32> {
         let (wide_q, wide_k, wide_v) = channels(config);
         let (heads, size, value_size) = (config.memory_heads, config.key_size, config.value_size);
         let inputs = factors(x, config.hidden);
@@ -76,7 +76,7 @@ impl Recurrent {
         let mut gates = workers.multiply(&self.gate, &inputs);
         let fades = workers.multiply(&self.fades, &inputs);
         let mut corrects = workers.multiply(&self.corrects, &inputs);
-        let mut qkv = Vec::with_capacity(inputs.len() * (wide_q + wide_k + wide_v));
+        let mut qkv = room(inputs.len() * (wide_q + wide_k + wide_v));
         for token in 0..inputs.len() {
             qkv.extend_from_slice(&queries[token * wide_q..(token + 1) * wide_q]);
             qkv.extend_from_slice(&keys[token * wide_k..(token + 1) * wide_k]);
@@ -109,7 +109,7 @@ impl Recurrent {
                     // The file has all heads of one update before the next update.
                     let place = update * heads + head;
                     let key = &keys[place * size..(place + 1) * size];
-                    let mut change = values[place * value_size..(place + 1) * value_size].to_vec();
+                    let mut change = copy(&values[place * value_size..(place + 1) * value_size]);
                     for (row, &key) in memory.chunks_exact(value_size).zip(key) {
                         add_scaled(&mut change, row, -key);
                     }
@@ -118,7 +118,7 @@ impl Recurrent {
                         add_scaled(row, &change, key);
                     }
                 }
-                let mut read = vec![0.0; value_size];
+                let mut read = zeros(value_size);
                 for (row, &query) in memory.chunks_exact(value_size).zip(&queries[head * size..(head + 1) * size]) {
                     add_scaled(&mut read, row, query);
                 }
