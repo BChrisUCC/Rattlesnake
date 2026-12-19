@@ -59,18 +59,32 @@ template <typename Format> __device__ __forceinline__ float row_times(const uint
     return sum;
 }
 
-// One inner value of one expert: a warp has the gate's row, and another the row of `up`.
+// Inner values of one expert: each of 8 warps has a row of the gate and the same row of `up`, so that it loads the input once
+// for both, and the warps share it in the cache.
 template <typename Format>
 __global__ void inner(const uint8_t *gates, const uint8_t *ups, const uint32_t *slots, const float *x, float *out, int blocks, int rows, int used, int room) {
     uint32_t slot = slots[blockIdx.y];
-    if (slot >= (uint32_t)room) return;
-    int columns = blocks * Format::len, upper = threadIdx.x / 32;
-    size_t row = ((size_t)slot * rows + blockIdx.x) * blocks * Format::size;
-    float sum = row_times<Format>((upper ? ups : gates) + row, blocks, columns, x + (size_t)(blockIdx.y / used) * columns);
-    __shared__ float up;
-    if (threadIdx.x == 32) up = sum;
-    __syncthreads();
-    if (threadIdx.x == 0) out[(size_t)blockIdx.y * rows + blockIdx.x] = sum / (1.0f + expf(-sum)) * up;
+    int row = blockIdx.x * 8 + threadIdx.x / 32;
+    if (slot >= (uint32_t)room || row >= rows) return;
+    int columns = blocks * Format::len;
+    size_t at = ((size_t)slot * rows + row) * blocks * Format::size;
+    const float4 *in = (const float4 *)(x + (size_t)(blockIdx.y / used) * columns);
+    float gate = 0, up = 0;
+    for (int g = threadIdx.x % 32; g < columns / 8; g += 32) {
+        float v[8], w[8];
+        Format::unpack(gates + at, blocks, g, v);
+        Format::unpack(ups + at, blocks, g, w);
+        float4 a = in[2 * g], b = in[2 * g + 1];
+        gate = fmaf(v[3], a.w, fmaf(v[2], a.z, fmaf(v[1], a.y, fmaf(v[0], a.x, gate))));
+        gate = fmaf(v[7], b.w, fmaf(v[6], b.z, fmaf(v[5], b.y, fmaf(v[4], b.x, gate))));
+        up = fmaf(w[3], a.w, fmaf(w[2], a.z, fmaf(w[1], a.y, fmaf(w[0], a.x, up))));
+        up = fmaf(w[7], b.w, fmaf(w[6], b.z, fmaf(w[5], b.y, fmaf(w[4], b.x, up))));
+    }
+    for (int far = 16; far; far >>= 1) {
+        gate += __shfl_xor_sync(0xffffffffu, gate, far);
+        up += __shfl_xor_sync(0xffffffffu, up, far);
+    }
+    if (threadIdx.x % 32 == 0) out[(size_t)blockIdx.y * rows + row] = gate / (1.0f + expf(-gate)) * up;
 }
 
 // One number of a token's result: each warp has an expert.
@@ -130,7 +144,7 @@ uint32_t shim_inner(const Allocation *weights, const Packed *gates, const Packed
     if (gates->format != ups->format) return cudaErrorInvalidValue;
     START(weights)
 #define RUN(Format)                                                                                            \
-    (inner<Format><<<dim3(gates->rows, n * used), 64>>>(place<uint8_t>(weights, gates->at), place<uint8_t>(weights, ups->at), U(slots), \
+    (inner<Format><<<dim3((gates->rows + 7) / 8, n * used), 256>>>(place<uint8_t>(weights, gates->at), place<uint8_t>(weights, ups->at), U(slots), \
          F(x), F(out), gates->blocks, gates->rows, used, room), cudaGetLastError())
     FOR_FORMAT(gates->format, gates->block_len, gates->block_size, RUN)
 #undef RUN
