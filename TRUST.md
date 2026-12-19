@@ -15,6 +15,8 @@ checks it. Every proved crate is also free of overflow, bad indices and other me
 | `engine/math`, `engine/chat`, `engine/sampling`, `engine/qwen4` | Memory safety only. They are in Rattle's Rust dialect, where a bad index, a wrong length or an overflow stops the program | All numbers and tokens (`tools/check_math.py`, `check_chat.py`, `check_sampling.py`, `check_qwen4.py`, `check_generation.sh`) |
 | `engine/compute`, `engine/planner`, `engine/cache` | Memory safety only, in the Rust dialect. The planner counts every byte through the proved `engine/memory` budget | The dispatcher's numbers (`tests/compute`), the plans (`tools/check_plan.py`), the cache's choices (`tests/cache`) |
 | `engine/gpu`, memory on the cards | For each copy, the place and the length fit in the buffer before CUDA is called | That bytes come back the same from both cards (`tests/gpu`) |
+| `engine/gpu`, kernels | Before each launch, that every buffer is as large as the kernel's contract says | The kernels themselves: bit-exact unpacking and products against numpy on both cards (`tools/check_kernels.py`) |
+| `engine/cards` | Memory safety only, in the Rust dialect | The whole pass against the CPU pass (`tests/cards:compare`), and texts against the official code's (`tools/check_written.py`) |
 | HTTP and JSON parsers, checks before kernels start | Planned | Not written |
 | CUDA kernels, scheduling | Not planned | Not written |
 

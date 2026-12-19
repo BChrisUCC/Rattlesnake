@@ -76,6 +76,21 @@ python3 tools/cache_hits.py bazel-bin/tests/cache/hits TEXTS_JSON EXPERTS_BIN SL
 tools/build.sh //engine/gpu //tests/gpu:cards && bazel-bin/tests/gpu/cards
 ```
 
+## Qwen4 on the cards (Milestone 4)
+
+Run tests through `tools/capped.sh LIMIT COMMAND`, so that a bug can't use up the computer's memory.
+
+```bash
+tools/capped.sh 20G tools/build.sh //engine/cards //tests/cards:all //tests/gpu:all
+# 24 texts; the planner chooses the split and the slots. The last two numbers are the batch and the context.
+tools/write.sh tests/golden/greedy/ids 32 plan 0 0 32 4096 > logs/cards_written
+python3 tools/check_written.py logs/cards_written tests/golden/greedy/texts.json
+# How long each kernel takes: split, slots on card 0 and on card 1.
+tools/gpu_profile.sh 21 150 250
+```
+
+`tests/cards:compare` compares every part of every block with the CPU pass; its source says which arguments it takes.
+
 ## AnTT proof check
 ```sh
 tools/check_antt.sh     # about a second, uses the antt that stage 0 of the bootstrap built

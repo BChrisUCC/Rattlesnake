@@ -52,7 +52,7 @@ These are a header read only, not the full Milestone 0 inventory or mismatch rep
 | 0 Ground truth & feasibility | **Done**, confirmed by the owner 2026-12-18 | See below |
 | 1 Core runtime & GGUF parser | **Finished, waiting for the owner's confirmation** | See below |
 | 2 Tokenizer & CPU forward (Qwen4) | Gates passed 2026-12-18 | See below |
-| 3 Memory planner & expert cache | In progress | Planner, dispatcher and memory fit done. The cache isn't connected to the cards yet |
+| 3 Memory planner & expert cache | Finished 2026-12-18 | Planner, cache, dispatcher and memory fit done, all connected to the cards |
 | 4 CUDA 12.9 backend | In progress | Qwen4 runs on both cards and matches the CPU pass |
 | 5a Qwen4 end to end | Not started | |
 | 5b NemoChonk end to end | Not started | |
@@ -110,7 +110,7 @@ with 32 generated tokens each and five sample texts of 2,000 tokens (14,327 toke
 - Chat template: 0 of 3,000 random conversations differ from the official encoder. Sampling: 132 of 132 settings as in transformers.
 - The RMS gap of 0.20 to llama.cpp comes from its 8-bit rounding of activations, see `docs/MISMATCH.md`.
 
-### Milestone 3, so far (2026-12-18)
+### Milestone 3 (finished 2026-12-18)
 - Memory fit, measured by reading everything that belongs in RAM at 32K context: Qwen4 20.5 GB (limit 57.9), NemoChonk 48.8 GB
   (limit 57.5). Both equal the plan to the byte, with 0 bytes of the engine in swap. While NemoChonk was read, Linux
   moved 450 MB of other programs' memory to swap. So no overflow path from disk is needed.
@@ -133,11 +133,13 @@ with 32 generated tokens each and five sample texts of 2,000 tokens (14,327 toke
 ## Next step
 Wait for the owner's confirmation of Milestone 1. Then Milestone 2: tokenizer and CPU forward pass for Qwen4, with the RMSNorm, softmax and RoPE gates.
 
-### Milestones 3 and 4, state at the pause on 2026-12-18 (neither is done)
+### Milestones 3 and 4, later on 2026-12-18
 
-- The expert cache is connected to the cards: busy experts get slots, half-life 128 tokens. With 160 and 256 slots (split 21) 94.24% of uses had a slot.
+- The planner chooses the placement from the cards' real free memory (`engine/cards`, `arrange`): blocks 0 to 20 on the 3060 Ti with 165 to 166 of 256 experts each, 21 to 39 on the P100 with all 256. One crossing a token.
+- `tools/write.sh tests/golden/greedy/ids 32 plan 0 0 32 4096`: 24 of 24 texts equal the official code's, 108.9 tokens/s reading, 48.3 writing, 94.81% of uses had a slot where not all have one, own swap 0.
+- Busy experts get slots, half-life 128 tokens. The CPU computes the others while the cards compute theirs.
 - Kernels: 93 of 93 checks on each card, also with Q8_0 stored split (numbers first, then scales).
-- `tools/write.sh tests/golden/greedy/ids 32 21 160 256 32 4096`: 24 of 24 texts equal the official code's, 100.7 tokens/s reading, 46.5 writing.
-- **Open problem:** on the 2,600-token text (line 23 of the ids) the cards and the CPU pass differ: hidden off by up to 3.0e-1, lowest cosine 0.9558 at the blocks shown, 818,252 of 832,000 expert choices equal. Texts of 19 and 216 tokens agree to 1.1e-5. The cause is NOT known. Near-ties of experts or of the indexer's groups (it only chooses past its budget) are possible, and so is a bug. `tests/cards:compare` now lists where the passes part; its output goes to `logs/compare_long`.
-- An uncapped test with endless recursion used up all RAM at 21:45. Run tests through `tools/capped.sh`.
-- Left: explain that difference; compute the CPU's experts alongside the cards'; let `engine/planner` choose split and slots (tests/cards:write still takes them by hand); pinned memory and streams; TRUST.md and docs/BUILD.md for `engine/cards`; both reports.
+- Text of 2,600 tokens, cards against the CPU pass: 818,252 of 832,000 expert choices equal, hidden off by up to 3.0e-1 at a token. The cause is near-ties: at all 31 places where the streams still agree (1e-4) and the choice differs, the experts' scores are closer than rounding explains (twice the largest score difference between the passes). 0 unexplained; the median gap is 2.7e-2. The indexer's choice of groups past 2,048 tokens was compared only through its results, not by itself.
+- Run tests through `tools/capped.sh`: an uncapped one with endless recursion used up all RAM at 21:45.
+- Checks repeated at the end: full build exit 0, 336 plans with 0 failed, dispatcher error 3.4e-7 and 480 microseconds for 8 experts, pool ok with 2 to 64 threads, 3 planted bugs refused.
+- Left for Milestone 4: pinned memory, streams and events, half2/dp4a/Tensor Core paths where they help, the report.

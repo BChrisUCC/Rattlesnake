@@ -17,7 +17,7 @@ struct Parts {
 
 impl Trace for Parts {
     fn see(&mut self, _: usize, block: usize, part: &str, values: &[f32]) {
-        if self.few && part != "hidden" && part != "mixer/out" && part != "final" { return; }
+        if self.few && part != "hidden" && part != "mixer/out" && part != "final" && part != "router" { return; }
         self.values.entry((block, String::from(part))).or_default().extend_from_slice(values);
     }
 
@@ -56,6 +56,39 @@ fn errors(a: &[f32], b: &[f32], tokens: usize) -> Vec<f64> {
         let all: f64 = a.iter().map(|&a| (a as f64).powi(2)).sum();
         (own / all.max(1e-300)).sqrt()
     }).collect()
+}
+
+/// Where the two passes choose different experts though their streams still agree: how far apart the last chosen expert's
+/// score and the next one's are, beside the largest difference of a score between the passes. A choice can only differ
+/// by rounding if the gap is at most twice that. Scores are the logarithms of the shares, up to a constant.
+fn ties(cpu: &Parts, own: &Parts, blocks: usize, tokens: usize, used: usize) {
+    let key = |block: usize, part: &str| (block, String::from(part));
+    let (mut gaps, mut differ, mut unexplained) = (Vec::new(), 0, 0);
+    let mut before = vec![0.0; tokens];
+    for block in 0..blocks {
+        let (a, b) = (&cpu.values[&key(block, "router")], &own.values[&key(block, "router")]);
+        let experts = a.len() / tokens;
+        for token in 0..tokens {
+            let (a, b) = (&a[token * experts..(token + 1) * experts], &b[token * experts..(token + 1) * experts]);
+            let mut order = a.to_vec();
+            order.sort_by(|a, b| b.total_cmp(a));
+            gaps.push(order[used - 1] - order[used]);
+            let range = token * used..(token + 1) * used;
+            let (one, two) = (&cpu.chosen[&block][range.clone()], &own.chosen[&block][range]);
+            if before[token] < 1e-4 && one != two {
+                // The same constant for all scores changes nothing.
+                let shift = a.iter().zip(b).map(|(a, b)| a - b).sum::<f32>() / experts as f32;
+                let error = a.iter().zip(b).map(|(a, b)| (a - b - shift).abs()).fold(0.0, f32::max);
+                let gap = one.iter().zip(two).filter(|(x, y)| x != y).map(|(&x, &y)| (a[x as usize] - a[y as usize]).abs()).fold(0.0, f32::max);
+                differ += 1;
+                if gap > 2.0 * error { unexplained += 1; }
+                println!("tie? token {token} block {block}: gap {gap:.1e}, scores differ by {error:.1e}, {one:?} and {two:?}");
+            }
+        }
+        before = errors(&cpu.values[&key(block, "hidden")], &own.values[&key(block, "hidden")], tokens);
+    }
+    gaps.sort_by(|a, b| a.total_cmp(b));
+    println!("{differ} choices differ with agreeing streams, {unexplained} of them by more than rounding; the median gap is {:.1e}", gaps[gaps.len() / 2]);
 }
 
 /// Lists where the passes part: the tokens whose streams agree before a block and not after it.
@@ -120,4 +153,5 @@ fn main() {
     }
     println!("{same} of {all} expert choices are the same, {} tokens", ids.len());
     partings(&cpu, &own, model.config.blocks, ids.len(), model.config.experts_used);
+    ties(&cpu, &own, model.config.blocks, ids.len(), model.config.experts_used);
 }

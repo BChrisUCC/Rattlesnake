@@ -3,9 +3,10 @@
 //! `write SHARD1 SHARD2 IDS COUNT SPLIT SLOTS0 SLOTS1 BATCH CONTEXT [time]`: continues each text (a line of token numbers) with the most
 //! likely tokens, on the cards, and prints them as tests/qwen4's `pass write` does. The first SPLIT blocks go to card 0, with
 //! SLOTS0 experts each, and the others to card 1 with SLOTS1. The speeds go to standard error.
+//! SPLIT `plan` lets the planner choose the split and the slots, and prints its table.
 //! With `time` it measures each part of the pass after the first 8 new tokens of a text.
 
-use cards::{Cards, Place};
+use cards::{Cards, Place, arrange};
 use memory::Budget;
 use qwen4::{Model, Trace, Workers};
 use std::time::Instant;
@@ -34,10 +35,24 @@ fn main() {
     let free = cpu::available_memory().unwrap().saturating_sub(4 << 30);
     model.load(&mut Budget::new(free as usize)).unwrap();
     let mut workers = Workers::new(8);
-    let places: Vec<Place> = (0..model.config.blocks).map(|block| {
-        let first = block < number(5);
-        Place { device: if first { 0 } else { 1 }, slots: number(if first { 6 } else { 7 }) }
-    }).collect();
+    let places: Vec<Place> = if args[5] == "plan" {
+        let (places, plan) = arrange(&model, number(8), number(9), free).unwrap();
+        eprintln!("place: dense, state, experts, scratch and spare, total, free before");
+        for (which, card) in gpu::cards().unwrap().iter().enumerate().take(plan.on_gpu.len()) {
+            let [dense, state, experts, scratch] = plan.on_gpu[which];
+            let slots: Vec<usize> = places.iter().filter(|place| place.device == card.device).map(|place| place.slots).collect();
+            eprintln!("card {}: {dense} {state} {experts} {scratch} {} {}, {} blocks with {} to {} slots", card.device,
+                dense + state + experts + scratch, card.free, slots.len(), slots.iter().min().unwrap_or(&0), slots.iter().max().unwrap_or(&0));
+        }
+        eprintln!("RAM: {} of {free}, pool {:?}; disk: {}; crossings a token: {}", plan.ram, plan.pool, plan.disk,
+            plan.gpu.windows(2).filter(|pair| pair[0] != pair[1]).count());
+        places
+    } else {
+        (0..model.config.blocks).map(|block| {
+            let first = block < number(5);
+            Place { device: if first { 0 } else { 1 }, slots: number(if first { 6 } else { 7 }) }
+        }).collect()
+    };
     let mut cards = Cards::load(&model, &places, number(8), number(9)).unwrap();
     eprintln!("loaded in {:.1} s, {:?} bytes in swap", start.elapsed().as_secs_f64(), cpu::own_swap());
     for card in gpu::cards().unwrap() {
