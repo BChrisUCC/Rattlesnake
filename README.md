@@ -1,0 +1,50 @@
+# rattlenode
+
+A server and command line for two language models on one computer, written in Rattle and CUDA:
+
+- **Qwen4-35B-A3B** (`UD-Q4_K_M`, two files)
+- **NemoChonk-Nano-95B-A7B-Preview** (`UD-Q4_K_XL`, two files)
+
+Other models are refused. The engine is made for one machine: an RTX 3060 Ti (8 GB), a Tesla P100 (12 GB), an Intel CPU with
+AVX2 and 64 GB of RAM. It keeps the experts that are used most on the cards, and computes the others on the CPU.
+
+**It is a research project.** The readers for model files, JSON and HTTP and the checks before each kernel are proved. The
+numbers are only tested, and Rattle itself is an unaudited preview. Read `TRUST.md` and `SECURITY.md` before you rely on it.
+
+## Build
+`docs/BUILD.md` says how to set up Rattle and CUDA. Then:
+```sh
+tools/build.sh //app:rattlenode
+```
+The program is `bazel-bin/app/rattlenode`. The build fails if a proof does.
+
+## Use
+```sh
+rattlenode -m MODEL-00001-of-00002.gguf -p "Name three rivers in Germany."
+rattlenode -m MODEL-00001-of-00002.gguf --serve
+```
+The answer goes to standard output, the model's thoughts and the speeds to standard error. `--help` lists all options. The
+important ones are `--backend auto|cuda|cpu`, `--gpu N` for one card only, `--ctx-size`, `--ram-gib` and `--think`.
+
+The first run has to read the model from the disk, 20 to 50 GB. The program takes as much RAM as is free, less 4 GB.
+
+## Server
+It listens on `http://127.0.0.1:8080`, only for programs on this computer, and has no password.
+
+| Path | |
+|---|---|
+| `POST /v1/chat/completions` | OpenAI's form, also as a stream. Thoughts are in `reasoning_content` |
+| `POST /v1/completions` | Continues a text, without the chat format |
+| `POST /v1/messages` | Anthropic's form, also as a stream, with blocks for thoughts and text |
+| `GET /v1/models`, `/health`, `/metrics` | `/metrics` is in Prometheus' form |
+
+It understands `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `seed`, `max_tokens`, `stop` (or
+`stop_sequences`), `reasoning_effort`, and Anthropic's `thinking` switch. Without them, the model file's defaults count.
+One answer is written at a time, and others wait. Tools, images, `n` above 1 and `logprobs` are refused with status 400.
+NemoChonk can't stop thinking.
+
+## Speed
+See `docs/BENCHMARKS.md`. `tools/bench.sh` measures it again.
+
+## Files
+`engine/` has the parts, `app/` the program, `tests/` and `tools/` the checks, `PROGRESS.md` the results of each milestone.
