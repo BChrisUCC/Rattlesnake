@@ -1,15 +1,18 @@
 #!/bin/bash
 # Builds a copy of the Qwen4 pass that rounds the inputs of products to 8 bits, as llama.cpp's CPU kernels do, to see how
 # much of the difference to llama.cpp that explains. Leaves the program at tests/golden/rounded_pass.
+# With an argument such as 0.98 it uses only that share of the 8 bits' range, which rounds as coarsely but differently.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 copy=tests/rounded
 trap 'rm -rf "$copy"' EXIT
-rm -rf "$copy"; mkdir -p "$copy"; cp -r engine/qwen4 "$copy/qwen4"; cp -r tests/qwen4 "$copy/pass"
+rm -rf "$copy"; mkdir -p "$copy"; cp -r engine/compute engine/qwen4 "$copy"; cp -r tests/qwen4 "$copy/pass"
 sed -i "s|\"//engine/qwen4\"|\"//$copy/qwen4\"|" "$copy/pass/BUILD.bazel"
-python3 - "$copy/qwen4/src/matrix.rt" <<'P'
+sed -i "s|\"//engine/compute\"|\"//$copy/compute\"|" "$copy/qwen4/BUILD.bazel"
+sed -i 's|^pub use kernels::Factor;|pub use all::Factor;|' "$copy/compute/src/lib.rt"
+python3 - "$copy/compute/src/all.rt" "${1:-1}" <<'P'
 import sys
-p = sys.argv[1]; s = open(p).read()
+p, share = sys.argv[1:]; s = open(p).read()
 def change(old, new, count=None):
     global s
     assert old in s, old
@@ -79,6 +82,7 @@ change('multiply(self.quant, self.row(row), x).expect', '''multiply(self.quant, 
             Quant::Q8_0 | Quant::Iq4Nl | Quant::Mxfp4 => &x.by_32,
             _ => &x.by_256,
         }).expect''')
+s = s.replace('-127.0 / most', f'-127.0 * {float(share)} / most').replace('most / 127.0', f'most / (127.0 * {float(share)})').replace('= 127.0 / most', f'= 127.0 * {float(share)} / most')
 open(p, 'w').write(s)
 P
 tools/build.sh --jobs=2 "//$copy/pass:pass"

@@ -57,8 +57,21 @@ the GGUF's, and "... The capital of Italy is" gives " Rome" (logit 23.7, next 14
 5 minutes a run. Many prompts should share one pass.
 
 Cross-check against llama.cpp on the CPU, last position: the same top token, cosine 0.9975, RMS logit difference 0.20.
-llama.cpp also quantizes activations in its CPU kernels, which may explain the gap, but I have not shown that. Look at it
-per layer in Milestone 2 before trusting llama.cpp as a second reference.
+
+**The gap is llama.cpp's 8-bit rounding of activations (found in Milestone 2).** On the same 26 tokens our FP32 pass is
+within 1.5e-5 of every official score. `tools/rounded_pass.sh` builds a copy of it that rounds the inputs of products to
+8 bits as llama.cpp's CPU kernels do. RMS differences of the last position's scores:
+
+| | official | llama.cpp |
+|---|---|---|
+| our pass | 0.0000023 | 0.20 |
+| rounded as in llama.cpp | 0.24 | 0.18 |
+| rounded with 98% of the 8-bit range | 0.20 | 0.15 |
+
+The two ways of rounding differ from each other by 0.19, so llama.cpp is as close to them as they are to each other, and
+its deviations correlate with theirs (0.65 and 0.70). I did not compare llama.cpp layer by layer. For engine work this
+means: llama.cpp's scores are good to about 0.2, the top token changed at 2 of 26 positions from rounding alone, and an
+AVX-VNNI path with 8-bit activations would miss this project's gates for identical weights.
 
 **NemoChonk: the official code can't run here as it is.** Its operators are Triton and CUTLASS kernels inside vLLM that
 assert CUDA, MXFP4 experts are built for compute capability 9.0 and newer, and this machine has 8.6 and 6.0, with

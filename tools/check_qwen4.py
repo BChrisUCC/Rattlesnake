@@ -15,6 +15,7 @@ if '--reuse' not in sys.argv:
     subprocess.run([program, 'check', *files, os.path.join(work, 'ids'), work] + ([] if '--final' in sys.argv else [','.join(map(str, DETAIL))]), check=True)
     if '--only-run' in sys.argv: sys.exit()
 
+# The gate for quantized weights is a cosine of 0.99. Tokens below 0.99999 are listed, since each needs a reason.
 def compare(a, b):
     """The worst cosine of any token, and the largest error relative to the token's root mean square."""
     a, b = a.astype(np.float64), b.astype(np.float64)
@@ -22,24 +23,26 @@ def compare(a, b):
     return cosine, np.sqrt(((a - b) ** 2).mean(1) / (b ** 2).mean(1))
 bad = 0
 blocks = 0 if '--final' in sys.argv else len(glob.glob(os.path.join(golden, 'hidden_*.bin')))
-parts = {}
+parts = {}; low = {}
 for n in range(blocks):
     ours = np.fromfile(f'{work}/hidden_{n:02d}.bin', '<f4').reshape(total, 8192)
     theirs = np.fromfile(f'{golden}/hidden_{n:02d}.bin', '<f4').reshape(total, 8192)
     cosine, error = compare(ours, theirs); at = int(cosine.argmin()); which = int(np.searchsorted(ends, at, 'right'))
     short = cosine[:ends[-2]]
     print(f'block {n:2d}: worst cosine {cosine.min():.7f} ({prompts[which]["name"]!r}, token {at - (ends[which] - lengths[which])}), short prompts {short.min():.7f}, median error {np.median(error):.1e}')
-    bad += cosine.min() < 0.999
+    bad += cosine.min() < 0.99
+    for at in np.flatnonzero(cosine < 0.99999): low.setdefault(int(at), n)
     saved = np.load(f'{golden}/parts_{n:02d}.npz')
     for key in saved.files:
         name, part = key.split('/', 1)
         if part.endswith('/in'): continue
         i = [p['name'] for p in prompts].index(name); a = np.fromfile(f'{work}/part_{n:02d}_{i}_{part.replace("/", "_")}.bin', '<f4').reshape(saved[key].reshape(lengths[i], -1).shape)
         c, e = compare(a, saved[key].reshape(lengths[i], -1)); old = parts.get(part, (1, 0)); parts[part] = (min(old[0], c.min()), max(old[1], e.max()))
+for at, n in low.items(): w = int(np.searchsorted(ends, at, 'right')); print(f'below 0.99999 from block {n} on: {prompts[w]["name"]!r}, token {at - (ends[w] - lengths[w])}')
 for part, (c, e) in sorted(parts.items()): print(f'part {part:15s} worst cosine {c:.7f}, worst relative error {e:.1e}')
 if os.path.exists(f'{golden}/final.bin'):
     ours, theirs = (np.fromfile(f'{folder}/final.bin', '<f4').reshape(total, 2048) for folder in (work, golden))
-    c, e = compare(ours, theirs); print(f'final: worst cosine {c.min():.7f}, median error {np.median(e):.1e}'); bad += c.min() < 0.999
+    c, e = compare(ours, theirs); print(f'final: worst cosine {c.min():.7f}, median error {np.median(e):.1e}'); bad += c.min() < 0.99
     top = np.load(f'{golden}/top.npz')
     rows = np.array([[float(x) for x in line.split()] for line in open(f'{work}/top.txt')]); tokens, values = rows[:, 0:10:2].astype(int), rows[:, 1:10:2]
     same = tokens[:, 0] == top['tokens'][:, 0]; five = np.array([len(set(a) & set(b)) / 5 for a, b in zip(tokens, top['tokens'])])
