@@ -1,0 +1,85 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+//! As tests/kernels, but on the card whose number is in the variable DEVICE.
+//! `rows check TYPE ROW BYTES X OUT`: unpacks the rows in BYTES, and multiplies each with X. OUT gets both.
+//! It also multiplies with 11 vectors at once, and fails if one's results differ from those of that vector alone.
+//! `rows speed TYPE ROW BYTES X SECONDS`: times products with a matrix of 256 MB that repeats BYTES.
+
+use gguf::Quant;
+use gpu::{Buffer, Matrix, wait};
+use std::sync::Arc;
+use std::time::Instant;
+
+fn floats(bytes: &[u8]) -> Vec<f32> {
+    bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+}
+
+fn bytes_of(numbers: &[f32]) -> Vec<u8> {
+    numbers.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn filled(device: i32, bytes: &[u8]) -> Buffer {
+    let mut buffer = Buffer::new(device, bytes.len() as u64).unwrap();
+    assert!(buffer.write(0, bytes).unwrap());
+    buffer
+}
+
+fn back(buffer: &Buffer, floats_in: usize) -> Vec<f32> {
+    let mut bytes = vec![0; floats_in * 4];
+    assert!(buffer.read(0, &mut bytes).unwrap());
+    floats(&bytes)
+}
+
+#[unconfined]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let device: i32 = std::env::var("DEVICE").map_or(0, |text| text.parse().unwrap());
+    let quant = Quant::from_id(args[2].parse().unwrap()).unwrap();
+    let row: usize = args[3].parse().unwrap();
+    let mut bytes = std::fs::read(&args[4]).unwrap();
+    let x = floats(&std::fs::read(&args[5]).unwrap());
+    let size = row * quant.block_size() as usize / quant.block_len() as usize;
+    if args[1] == "check" {
+        let rows = bytes.len() / size;
+        let matrix = Matrix::new(Arc::new(filled(device, &bytes)), 0, quant, row as u64, rows as u64);
+        let Some(matrix) = matrix else { println!("refused"); std::process::exit(1) };
+        let mut weights = Buffer::new(device, (rows * row * 4) as u64).unwrap();
+        matrix.unpack(&mut weights, 0).unwrap();
+        let mut out = back(&weights, rows * row);
+        let mut y = Buffer::new(device, (11 * rows * 4) as u64).unwrap();
+        // Ten more vectors, each turned by one place more.
+        let turned: Vec<f32> = (0..11).flat_map(|turn| (0..row).map(|i| x[(i + turn) % row]).collect::<Vec<f32>>()).collect();
+        let inputs = filled(device, &bytes_of(&turned));
+        matrix.multiply(&inputs, 0, &mut y, 0, 11).unwrap();
+        let together = back(&y, 11 * rows);
+        for which in (0..11).rev() {
+            matrix.multiply(&inputs, (which * row) as u64, &mut y, 0, 1).unwrap();
+            let alone = back(&y, rows);
+            let same = alone.iter().zip(&together[which * rows..]).all(|(a, b)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan());
+            if !same { println!("vector {which} alone gives something else"); std::process::exit(1); }
+            if which == 0 { out.extend_from_slice(&alone); }
+        }
+        std::fs::write(&args[6], bytes_of(&out)).unwrap();
+        return;
+    }
+    let seconds: f64 = args[6].parse().unwrap();
+    let own = bytes.clone();
+    while bytes.len() < 256 << 20 { bytes.extend_from_slice(&own); }
+    let rows = bytes.len() / size;
+    let matrix = Matrix::new(Arc::new(filled(device, &bytes)), 0, quant, row as u64, rows as u64).unwrap();
+    for count in [1, 8] {
+        let many: Vec<f32> = (0..count).flat_map(|_| x.clone()).collect();
+        let inputs = filled(device, &bytes_of(&many));
+        let mut y = Buffer::new(device, (count * rows * 4) as u64).unwrap();
+        matrix.multiply(&inputs, 0, &mut y, 0, count as u64).unwrap();
+        wait(device).unwrap();
+        let (start, mut runs) = (Instant::now(), 0);
+        while start.elapsed().as_secs_f64() < seconds {
+            for _ in 0..4 { matrix.multiply(&inputs, 0, &mut y, 0, count as u64).unwrap(); }
+            wait(device).unwrap();
+            runs += 4;
+        }
+        let each = start.elapsed().as_secs_f64() / runs as f64;
+        println!("type {}, {count} vectors: {:.0} billion products/s, {:.0} GB/s of weights", quant.id(), (rows * row * count) as f64 / each / 1e9, (rows * size) as f64 / each / 1e9);
+    }
+}

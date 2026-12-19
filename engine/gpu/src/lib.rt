@@ -2,6 +2,9 @@
 
 #![targets("x86_64-linux")]
 
+use gguf::Quant;
+use std::sync::Arc;
+
 /// What `shim_alloc` made. Nothing else in this crate makes one with a length above 0, and no other crate can, so an
 /// address is always the start of `len` bytes that are still allocated. The proofs take that from TRUST.md.
 #[derive(Drop)]
@@ -12,8 +15,20 @@ struct Allocation {
     device: i32,
 }
 
+/// A packed matrix in an allocation, as the shim takes it.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Packed {
+    at: u64,
+    blocks: u64,
+    block_len: u64,
+    block_size: u64,
+    rows: u64,
+    format: u32,
+}
+
 mod shim {
-    use super::Allocation;
+    use super::{Allocation, Packed};
 
     unsafe extern "C" {
         pub safe fn shim_count(count: &mut i32) -> u32;
@@ -30,6 +45,22 @@ mod shim {
         pub safe fn shim_read(from: &Allocation, at: u64, to: &mut [u8]) -> u32
             requires { at + length to.old ≤ from.now.len }
             ensures { length to.new ≡ length to.old };
+        pub safe fn shim_wait(device: i32) -> u32;
+
+        /// `count` vectors of `blocks * block_len` floats go in, and `count` of `rows` floats come out.
+        pub safe fn shim_multiply(
+            weights: &Allocation, it: &Packed, x: &Allocation, x_first: u64, y: &Allocation, y_first: u64, count: u64,
+        ) -> u32
+            requires {
+                (it.now.at + it.now.rows * (it.now.blocks * it.now.block_size) ≤ weights.now.len)
+                × ((x_first + count * (it.now.blocks * it.now.block_len)) * 4 ≤ x.now.len)
+                × ((y_first + count * it.now.rows) * 4 ≤ y.now.len)
+            };
+        pub safe fn shim_unpack(weights: &Allocation, it: &Packed, y: &Allocation, y_first: u64) -> u32
+            requires {
+                (it.now.at + it.now.rows * (it.now.blocks * it.now.block_size) ≤ weights.now.len)
+                × ((y_first + it.now.rows * (it.now.blocks * it.now.block_len)) * 4 ≤ y.now.len)
+            };
     }
 }
 
@@ -103,5 +134,88 @@ impl Buffer {
         }
         checked(shim::shim_read(&self.it, at, bytes))?;
         Ok(true)
+    }
+}
+
+/// Waits until a card has done all that it was told.
+pub fn wait(device: i32) -> Result<(), CudaError> {
+    checked(shim::shim_wait(device))
+}
+
+/// Whether `count` pieces of `size` after `first`, of `width` bytes each, end by `len`.
+fn ends_by(first: u64, count: u64, size: u64, width: u64, len: u64) -> bool
+    ensures { result ≡ true → (first + count * size) * width ≤ len }
+{
+    let Some(all) = count.checked_mul(size) else { return false };
+    let Some(end) = first.checked_add(all) else { return false };
+    let Some(bytes) = end.checked_mul(width) else { return false };
+    bytes <= len
+}
+
+/// What can go wrong when a kernel is started.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refused {
+    /// Something wouldn't fit in its buffer, or the buffers are on different cards.
+    Place,
+    Cuda(CudaError),
+}
+
+/// A packed matrix on a card.
+#[derive(Drop)]
+pub struct Matrix {
+    buffer: Arc<Buffer>,
+    it: Packed,
+}
+
+impl Matrix {
+    /// A matrix at the place `at` of a buffer, or `None` if it doesn't fit there.
+    pub fn new(buffer: Arc<Buffer>, at: u64, quant: Quant, columns: u64, rows: u64) -> Option<Matrix> {
+        // The kernels take plain floats 8 at a time too.
+        let (block_len, block_size) = match quant {
+            Quant::F32 => (8, 32),
+            Quant::F16 | Quant::Bf16 => (8, 16),
+            _ => (quant.block_len() as u64, quant.block_size() as u64),
+        };
+        if block_len == 0 || columns % block_len != 0 || rows > 0x7fff_ffff || columns > 0x7fff_ffff {
+            return None;
+        }
+        // The kernels read whole words, so plain numbers have to lie at multiples of their size.
+        if at % 4 != 0 {
+            return None;
+        }
+        let it = Packed { at, blocks: columns / block_len, block_len, block_size, rows, format: quant.id() };
+        Some(Matrix { buffer, it })
+    }
+
+    /// Starts the products of `count` vectors in `x`, from the float `x_first` on, with this matrix.
+    pub fn multiply(&self, x: &Buffer, x_first: u64, y: &mut Buffer, y_first: u64, count: u64) -> Result<(), Refused> {
+        let (weights, it) = (&self.buffer.it, &self.it);
+        let Some(row) = it.blocks.checked_mul(it.block_size) else { return Err(Refused::Place) };
+        let Some(columns) = it.blocks.checked_mul(it.block_len) else { return Err(Refused::Place) };
+        let fits = ends_by(it.at, it.rows, row, 1, weights.len)
+            && ends_by(x_first, count, columns, 4, x.it.len)
+            && ends_by(y_first, count, it.rows, 4, y.it.len);
+        if !fits || weights.device != x.it.device || weights.device != y.it.device || count > 0xffff {
+            return Err(Refused::Place);
+        }
+        match checked(shim::shim_multiply(weights, it, &x.it, x_first, &y.it, y_first, count)) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(Refused::Cuda(error)),
+        }
+    }
+
+    /// Unpacks the whole matrix. Only tests do this.
+    pub fn unpack(&self, y: &mut Buffer, y_first: u64) -> Result<(), Refused> {
+        let (weights, it) = (&self.buffer.it, &self.it);
+        let Some(row) = it.blocks.checked_mul(it.block_size) else { return Err(Refused::Place) };
+        let Some(columns) = it.blocks.checked_mul(it.block_len) else { return Err(Refused::Place) };
+        let fits = ends_by(it.at, it.rows, row, 1, weights.len) && ends_by(y_first, it.rows, columns, 4, y.it.len);
+        if !fits || weights.device != y.it.device {
+            return Err(Refused::Place);
+        }
+        match checked(shim::shim_unpack(weights, it, &y.it, y_first)) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(Refused::Cuda(error)),
+        }
     }
 }

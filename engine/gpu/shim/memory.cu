@@ -1,7 +1,6 @@
 // The CUDA shim. It has no logic of its own: engine/gpu checks every size and address before it calls.
 // Each function returns 0 or CUDA's error number.
-#include <cuda_runtime.h>
-#include <stdint.h>
+#include "shim.h"
 
 extern "C" {
 
@@ -20,12 +19,6 @@ uint32_t shim_describe(int32_t device, uint64_t *values, size_t) {
     values[2] = prop.major * 10 + prop.minor;
     return 0;
 }
-
-struct Allocation {
-    uint64_t address;
-    uint64_t len;
-    int32_t device;
-};
 
 uint32_t shim_alloc(int32_t device, uint64_t len, Allocation *made) {
     void *address = nullptr;
@@ -48,6 +41,13 @@ uint32_t shim_write(const Allocation *to, uint64_t at, const uint8_t *from, size
 uint32_t shim_read(const Allocation *from, uint64_t at, uint8_t *to, size_t len) {
     cudaError_t error = cudaSetDevice(from->device);
     return error ? error : cudaMemcpy(to, (const void *)(from->address + at), len, cudaMemcpyDeviceToHost);
+}
+
+
+// Waits until a card has done all that it was told.
+uint32_t shim_wait(int32_t device) {
+    cudaError_t error = cudaSetDevice(device);
+    return error ? error : cudaDeviceSynchronize();
 }
 
 }

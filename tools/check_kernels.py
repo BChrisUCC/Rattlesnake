@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Tests the CPU kernels: bit-exact unpacking against formulas written out here, and products against FP64.
-Usage: ref/.venv/bin/python tools/check_kernels.py ROWS_PROGRAM [--speed] [SHARD...]"""
+Usage: ref/.venv/bin/python tools/check_kernels.py ROWS_PROGRAM [--speed] [--eights] [SHARD...]
+With tests/gpu's program it tests the card whose number is in the variable DEVICE. The kernels there take plain floats only
+in rows of a multiple of 8, so --eights checks that they refuse the others."""
 import subprocess, sys, tempfile, os
 import numpy as np
 F = np.float32
@@ -41,7 +43,8 @@ FORMATS = {
     'Q6_K': (14, 256, 210, q6), 'IQ4_XS': (23, 256, 136, xs)}
 SCALES = {'Q8_0': [0], 'IQ4_NL': [0], 'Q4_K': [0, 2], 'Q5_K': [0, 2], 'Q6_K': [208], 'IQ4_XS': [0], 'F16': range(0, 16, 2)}
 def main():
-    program, speed, shards = sys.argv[1], '--speed' in sys.argv, [a for a in sys.argv[2:] if a != '--speed']
+    program, speed, shards = sys.argv[1], '--speed' in sys.argv, [a for a in sys.argv[2:] if a[:2] != '--']
+    eights = '--eights' in sys.argv
     rng = np.random.default_rng(7); failed = 0; tmp = tempfile.mkdtemp(dir='/dev/shm')
     path = lambda n: os.path.join(tmp, n)
     def run(name, raw, row, label, gate=True):
@@ -49,6 +52,9 @@ def main():
         kind, block, size, formula = FORMATS[name]; x = rng.standard_normal(row).astype(F)
         raw.tofile(path('b')); x.tofile(path('x'))
         done = subprocess.run([program, 'check', str(kind), str(row), path('b'), path('x'), path('o')], capture_output=True, text=True)
+        if eights and row % 8:
+            ok = done.returncode == 1 and done.stdout.strip() == 'refused'; failed += not ok
+            print(f"{'ok' if ok else 'FAILED'}: {label} are refused"); return
         if done.returncode: print(f'FAILED: {label} {done.stdout}'); failed += 1; return
         out = np.fromfile(path('o'), F); plain = name in ('F32', 'F16', 'BF16'); rows = raw.size * block // (row * size)
         with np.errstate(all='ignore'): want = np.ascontiguousarray(formula(raw.reshape(-1, size // block if plain else size))).reshape(rows, row)
