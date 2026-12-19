@@ -1,7 +1,7 @@
 //! The tokens of a GGUF file.
 
 use crate::merge::{Merge, merge, pair};
-use crate::split::end_of_piece;
+use crate::split::{Pattern, end_of_piece};
 use gguf::{Gguf, Span};
 use std::collections::HashMap;
 
@@ -12,7 +12,7 @@ const MOST_TOKENS: usize = 0x100_0000;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LoadError {
     /// The file has no vocabulary, or one for another kind of tokenizer.
-    NotQwen4,
+    Unknown,
     BadToken(usize),
     BadMerge(usize),
     /// No token stands for this byte.
@@ -21,6 +21,7 @@ pub enum LoadError {
 
 #[derive(Drop)]
 pub struct Tokenizer {
+    pattern: Pattern,
     /// The bytes of each token.
     tokens: Vec<Vec<u8>>,
     /// The numbers of the ordinary tokens by their bytes.
@@ -82,14 +83,21 @@ fn is_text(file: &Gguf, key: &[u8], wanted: &[u8]) -> bool {
 
 impl Tokenizer {
     pub fn load(file: &Gguf) -> Result<Tokenizer, LoadError> {
-        if !is_text(file, b"tokenizer.ggml.model", b"gpt2") || !is_text(file, b"tokenizer.ggml.pre", b"qwen4") {
-            return Err(LoadError::NotQwen4);
+        if !is_text(file, b"tokenizer.ggml.model", b"gpt2") {
+            return Err(LoadError::Unknown);
         }
-        let Some(texts) = file.texts(b"tokenizer.ggml.tokens") else { return Err(LoadError::NotQwen4) };
-        let Some(kinds) = file.words(b"tokenizer.ggml.token_type") else { return Err(LoadError::NotQwen4) };
-        let Some(pairs) = file.texts(b"tokenizer.ggml.merges") else { return Err(LoadError::NotQwen4) };
+        let pattern = if is_text(file, b"tokenizer.ggml.pre", b"qwen4") {
+            Pattern::Qwen4
+        } else if is_text(file, b"tokenizer.ggml.pre", b"tekken-num3") {
+            Pattern::Tekken
+        } else {
+            return Err(LoadError::Unknown);
+        };
+        let Some(texts) = file.texts(b"tokenizer.ggml.tokens") else { return Err(LoadError::Unknown) };
+        let Some(kinds) = file.words(b"tokenizer.ggml.token_type") else { return Err(LoadError::Unknown) };
+        let Some(pairs) = file.texts(b"tokenizer.ggml.merges") else { return Err(LoadError::Unknown) };
         if texts.len() != kinds.len() || texts.len() > MOST_TOKENS || pairs.len() > MOST_TOKENS {
-            return Err(LoadError::NotQwen4);
+            return Err(LoadError::Unknown);
         }
 
         let mut tokens: Vec<Vec<u8>> = Vec::with_capacity(texts.len());
@@ -130,12 +138,14 @@ impl Tokenizer {
         let mut rank: usize = 0;
         'merges: for &span in &pairs {
             let Some((key, token)) = read_merge(&numbers, file.bytes(span)) else { return Err(LoadError::BadMerge(rank)) };
-            if merges.insert(key, Merge { rank: rank as u32, token }).is_some() {
+            // Tekken has no list of its own: of two merges, the one that makes the lower token goes first.
+            let order = if pattern == Pattern::Tekken { token } else { rank as u32 };
+            if merges.insert(key, Merge { rank: order, token }).is_some() {
                 return Err(LoadError::BadMerge(rank));
             }
             rank += 1;
         }
-        Ok(Tokenizer { tokens, numbers, merges, bytes, controls })
+        Ok(Tokenizer { pattern, tokens, numbers, merges, bytes, controls })
     }
 
     /// How many tokens there are, with the unused ones.
@@ -207,8 +217,9 @@ impl Tokenizer {
 
     fn encode_ordinary(&self, text: &[u8], tokens: &mut Vec<u32>) {
         let mut at = 0;
+        let mut numbers_end = 0;
         while at < text.len() {
-            let end = end_of_piece(text, at);
+            let end = end_of_piece(text, at, self.pattern, &mut numbers_end);
             let piece = &text[at..end];
             at = end;
             if let Some(&number) = self.numbers.get(piece) {

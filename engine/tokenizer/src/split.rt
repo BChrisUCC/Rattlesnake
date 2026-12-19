@@ -1,11 +1,25 @@
-//! Cuts text into pieces, as this pattern of the official tokenizer does:
+//! Cuts text into pieces, as the patterns of the official tokenizers do. Qwen4's is:
 //!
 //! `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+//!
+//! NemoChonk's (Tekken with numbers in groups of three) is:
+//!
+//! `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 
 use crate::classes::RANGES;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pattern {
+    Qwen4,
+    Tekken,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Class {
+    /// A capital, or a title-case letter.
+    Upper,
+    Lower,
+    /// A letter without case.
     Letter,
     Mark,
     Number,
@@ -95,7 +109,7 @@ fn is_newline(char: Char) -> bool {
 }
 
 fn is_word(char: Char) -> bool {
-    char.class == Class::Letter || char.class == Class::Mark
+    matches!(char.class, Class::Upper | Class::Lower | Class::Letter | Class::Mark)
 }
 
 /// The end of the letters and marks from here on.
@@ -114,22 +128,23 @@ fn end_of_word(bytes: &[u8], from: usize) -> usize
     at
 }
 
-/// The end of the symbols from here on, and of the line ends after them.
-fn end_of_symbols(bytes: &[u8], from: usize) -> usize
+/// The end of the symbols from here on, and of the line ends after them. Tekken counts marks as symbols here, and
+/// slashes as line ends.
+fn end_of_symbols(bytes: &[u8], from: usize, pattern: Pattern) -> usize
     requires { from ≤ length bytes.now }
     ensures { (from ≤ result) × (result ≤ length bytes.now) }
 {
     let mut at = from;
     'symbols: while at < bytes.len() {
         let char = char_at(bytes, at);
-        if char.class != Class::Other {
+        if char.class != Class::Other && (pattern == Pattern::Qwen4 || char.class != Class::Mark) {
             break;
         }
         at = char.next;
     }
     'newlines: while at < bytes.len() {
         let char = char_at(bytes, at);
-        if !is_newline(char) {
+        if !is_newline(char) && (pattern == Pattern::Qwen4 || char.code != 0x2f) {
             return at;
         }
         at = char.next;
@@ -195,8 +210,19 @@ fn end_of_short(bytes: &[u8], from: usize) -> usize
     }
 }
 
-/// The end of the piece that starts here.
-pub fn end_of_piece(bytes: &[u8], from: usize) -> usize
+/// The end of the piece that starts here. `numbers_end` is the end of the last run of digits that was counted, and 0
+/// at the start of a text.
+pub fn end_of_piece(bytes: &[u8], from: usize, pattern: Pattern, numbers_end: &mut usize) -> usize
+    requires { from < length bytes.now }
+    ensures { (from < result) × (result ≤ length bytes.now) }
+{
+    match pattern {
+        Pattern::Qwen4 => end_of_qwen4_piece(bytes, from),
+        Pattern::Tekken => end_of_tekken_piece(bytes, from, numbers_end),
+    }
+}
+
+fn end_of_qwen4_piece(bytes: &[u8], from: usize) -> usize
     requires { from < length bytes.now }
     ensures { (from < result) × (result ≤ length bytes.now) }
 {
@@ -209,7 +235,7 @@ pub fn end_of_piece(bytes: &[u8], from: usize) -> usize
     }
     let second = char_at(bytes, first.next);
     match first.class {
-        Class::Letter => return end_of_word(bytes, first.next),
+        Class::Upper | Class::Lower | Class::Letter => return end_of_word(bytes, first.next),
         Class::Number => return first.next,
         _ => {}
     }
@@ -220,7 +246,136 @@ pub fn end_of_piece(bytes: &[u8], from: usize) -> usize
         return first.next;
     }
     if first.class == Class::Other || (first.code == 0x20 && second.class == Class::Other) {
-        return end_of_symbols(bytes, first.next);
+        return end_of_symbols(bytes, first.next, Pattern::Qwen4);
+    }
+    end_of_space(bytes, from, first.next)
+}
+
+/// The end of everything from here on that isn't a capital, as far as the word goes.
+fn end_of_small(bytes: &[u8], from: usize) -> usize
+    requires { from ≤ length bytes.now }
+    ensures { (from ≤ result) × (result ≤ length bytes.now) }
+{
+    let mut at = from;
+    while at < bytes.len() {
+        let char = char_at(bytes, at);
+        if !is_word(char) || char.class == Class::Upper {
+            return at;
+        }
+        at = char.next;
+    }
+    at
+}
+
+fn end_of_capitals(bytes: &[u8], from: usize) -> usize
+    requires { from ≤ length bytes.now }
+    ensures { (from ≤ result) × (result ≤ length bytes.now) }
+{
+    let mut at = from;
+    while at < bytes.len() {
+        let char = char_at(bytes, at);
+        if char.class != Class::Upper {
+            return at;
+        }
+        at = char.next;
+    }
+    at
+}
+
+/// The end of a word that doesn't end with a capital, or `from` if there is none. Capitals may come first, and belong
+/// to the word up to its last letter without case if no small letter follows.
+fn end_of_cased_word(bytes: &[u8], from: usize) -> usize
+    requires { from ≤ length bytes.now }
+    ensures { (from ≤ result) × (result ≤ length bytes.now) }
+{
+    let mut at = from;
+    let mut after_caseless = from;
+    while at < bytes.len() {
+        let char = char_at(bytes, at);
+        if char.class == Class::Lower {
+            return end_of_small(bytes, char.next);
+        }
+        if !is_word(char) {
+            return after_caseless;
+        }
+        at = char.next;
+        if char.class != Class::Upper {
+            after_caseless = at;
+        }
+    }
+    after_caseless
+}
+
+/// How many digits are here, and where they end.
+fn count_digits(bytes: &[u8], from: usize) -> (usize, usize)
+    requires { from ≤ length bytes.now }
+{
+    let mut at = from;
+    let mut count: usize = 0;
+    while at < bytes.len() {
+        let char = char_at(bytes, at);
+        if char.class != Class::Number {
+            return (count, at);
+        }
+        at = char.next;
+        count = count.wrapping_add(1);
+    }
+    (count, at)
+}
+
+/// The end of the next group of digits, where all groups but the first have three.
+fn end_of_digits(bytes: &[u8], from: usize, second: usize, numbers_end: &mut usize) -> usize
+    requires { (from < second) × (second ≤ length bytes.now) }
+    ensures { (from < result) × (result ≤ length bytes.now) }
+{
+    let mut size = 3;
+    if from >= *numbers_end {
+        let (count, end) = count_digits(bytes, from);
+        *numbers_end = end;
+        if count % 3 != 0 {
+            size = count % 3;
+        }
+    }
+    if size == 1 {
+        return second;
+    }
+    let next = char_at(bytes, second);
+    if size == 2 || next.class != Class::Number {
+        return if next.class == Class::Number { next.next } else { second };
+    }
+    let last = char_at(bytes, next.next);
+    if last.class == Class::Number { last.next } else { next.next }
+}
+
+fn end_of_tekken_piece(bytes: &[u8], from: usize, numbers_end: &mut usize) -> usize
+    requires { from < length bytes.now }
+    ensures { (from < result) × (result ≤ length bytes.now) }
+{
+    let first = char_at(bytes, from);
+    match first.class {
+        Class::Number => return end_of_digits(bytes, from, first.next, numbers_end),
+        Class::Upper | Class::Lower | Class::Letter => {
+            let end = end_of_cased_word(bytes, from);
+            return if end > from { end } else { end_of_capitals(bytes, first.next) };
+        }
+        _ => {}
+    }
+    let second = char_at(bytes, first.next);
+    if !is_newline(first) {
+        // Any other character can come before a word.
+        let end = end_of_cased_word(bytes, first.next);
+        if end > first.next {
+            return end;
+        }
+        if first.class == Class::Mark {
+            return first.next;
+        }
+        if second.class == Class::Upper {
+            return end_of_capitals(bytes, second.next);
+        }
+    }
+    if first.class == Class::Other || (first.code == 0x20 && second.class == Class::Other) {
+        return end_of_symbols(bytes, first.next, Pattern::Tekken);
     }
     end_of_space(bytes, from, first.next)
 }

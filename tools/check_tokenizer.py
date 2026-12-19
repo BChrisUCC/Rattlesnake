@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Compares the engine's tokenizer with two references: Hugging Face's tokenizers with the official tokenizer.json, and
 tiktoken, which the official code uses, built from the same vocabulary. Run it with ref/.venv/bin/python.
-Usage: check_tokenizer.py TOKENS_PROGRAM MODEL_SHARD TOKENIZER_JSON"""
+Usage: check_tokenizer.py TOKENS_PROGRAM MODEL_SHARD TOKENIZER_JSON, or for NemoChonk `gguf` in place of the JSON. Then the
+vocabulary comes from the GGUF, tiktoken is the reference, since it is what mistral_common uses, so there is only one."""
 import glob, json, os, random, struct, subprocess, sys, tempfile
 import tiktoken
 from tokenizers import Tokenizer
@@ -9,8 +10,11 @@ from tokenizers import Tokenizer
 program, model, path = sys.argv[1:]
 root = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 rng = random.Random(20261218)
-spec = json.load(open(path))
-controls = [t['content'] for t in spec['added_tokens']]
+if path == 'gguf':
+    sys.path.insert(0, os.path.join(root, 'tools', 'reference')); import tekken
+    spec = None; controls = list(tekken.CONTROLS)[:40]
+else:
+    spec = json.load(open(path)); controls = [t['content'] for t in spec['added_tokens']]
 
 TEXTS = ['', ' ', '\n', 'a', "I'm sure they'll say we've won, it's DON'T and I'D", "'S 'Re 'vE 'LL 'ſ 'x ''s", 'naïve café', 'e\u0301a\u0301 \u0301x',
     'Быстрая лиса прыгает', '天気がいいから、散歩しましょう。', '今天天气很好，我们去散步吧！', '오늘 날씨가 좋네요', 'مرحبا بالعالم، كيف الحال؟', 'שלום עולם',
@@ -32,17 +36,23 @@ for pattern in ('docs/*.md', 'docs/inventory/*.md', 'engine/*/src/*.rt', 'tools/
     for name in sorted(glob.glob(os.path.join(root, pattern), recursive=True))[:60]:
         whole = open(name, encoding='utf-8', errors='replace').read()
         TEXTS.append(whole); TEXTS += [line for line in whole.split('\n')[:200] if line]
+TEXTS += ['HELLOworld ABCdef iPhone XMLHttpRequest McDonald ÀÉÎõ', 'ǅabc ʰABC ABCʰDEF 中ABC ABC中 ABC中d', '12345 1234567 12,3456 ١٢٣٤ 1²³4', 'a/b//c\n/\n//', '://\r\n/x', '[INST]hi[/INST] [THINK] </s>', '7' * 4000]
+for alphabet in ('aAbB中ʰǅ\u0301 .\n', '0123456789٣² a,', '/\n\r. a!', '[INST]/THK <s>'):
+    TEXTS += [''.join(rng.choice(alphabet) for _ in range(rng.randrange(1, 60))) for _ in range(500)]
 jobs = [(allow, text) for text in TEXTS for allow in (True, False)]
 
-with_controls = Tokenizer.from_str(json.dumps(spec))
-without = Tokenizer.from_str(json.dumps({**spec, 'added_tokens': []}))
-# tiktoken wants the real bytes of each token.
-chars = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
-byte_of = {chr(b): b for b in chars}
-byte_of.update({chr(256 + i): b for i, b in enumerate(b for b in range(256) if b not in chars)})
-ranks = {bytes(byte_of[c] for c in token): number for token, number in spec['model']['vocab'].items()}
-pattern = next(p['pattern']['Regex'] for p in spec['pre_tokenizer']['pretokenizers'] if p['type'] == 'Split')
-official = tiktoken.Encoding('qwen4', pat_str=pattern, mergeable_ranks=ranks, special_tokens={t['content']: t['id'] for t in spec['added_tokens']})
+if spec is None:
+    official = tekken.load(model)
+else:
+    with_controls = Tokenizer.from_str(json.dumps(spec))
+    without = Tokenizer.from_str(json.dumps({**spec, 'added_tokens': []}))
+    # tiktoken wants the real bytes of each token.
+    chars = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+    byte_of = {chr(b): b for b in chars}
+    byte_of.update({chr(256 + i): b for i, b in enumerate(b for b in range(256) if b not in chars)})
+    ranks = {bytes(byte_of[c] for c in token): number for token, number in spec['model']['vocab'].items()}
+    pattern = next(p['pattern']['Regex'] for p in spec['pre_tokenizer']['pretokenizers'] if p['type'] == 'Split')
+    official = tiktoken.Encoding('qwen4', pat_str=pattern, mergeable_ranks=ranks, special_tokens={t['content']: t['id'] for t in spec['added_tokens']})
 
 with tempfile.TemporaryDirectory() as folder:
     name = os.path.join(folder, 'texts')
@@ -56,13 +66,13 @@ if run.returncode or len(lines) != len(jobs): sys.exit(f'the program failed: {ru
 wrong = second = tokens = 0
 for (allow, text), line in zip(jobs, lines):
     state, *ours = line.split(); ours = [int(x) for x in ours]; tokens += len(ours)
-    want = (with_controls if allow else without).encode(text, add_special_tokens=False).ids
     other = official.encode(text, allowed_special='all') if allow else official.encode_ordinary(text)
+    want = (with_controls if allow else without).encode(text, add_special_tokens=False).ids if spec else other
     if state != 'same' or ours != want:
         wrong += 1
         if wrong <= 5: print('WRONG', allow, repr(text[:80]), state, ours[:20], want[:20])
     if other != want:
         second += 1
         if second <= 3: print('the references differ', allow, repr(text[:80]), [hex(ord(c)) for c in text[:8]])
-print(f'{len(jobs)} texts ({len(set(TEXTS))} different), {tokens} tokens: {wrong} differ from tokenizers, and tiktoken differs from tokenizers in {second}')
+print(f'{len(jobs)} texts ({len(set(TEXTS))} different), {tokens} tokens: {wrong} differ from ' + ('tokenizers, and tiktoken differs from tokenizers in ' + str(second) if spec else 'tiktoken'))
 sys.exit(wrong != 0)

@@ -1,10 +1,10 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
-//! Makes tokens of conversations, for tools/check_chat.py to check. `turns MODEL CONVERSATIONS`
+//! Makes tokens of conversations, for tools/check_chat.py to check. `turns MODEL CONVERSATIONS [nemochonk]`
 //!
 //! The file has one field after another, each with its length in bytes (4 bytes) before it.
 
-use chat::{Call, Effort, Message, Role, encode};
+use chat::{Call, Effort, Message, Role, encode, encode_nemochonk};
 use tokenizer::Tokenizer;
 
 struct Fields {
@@ -36,13 +36,14 @@ fn main() {
     let mut fields = Fields { bytes: std::fs::read(&args[2]).unwrap(), at: 0 };
     while fields.at < fields.bytes.len() {
         let effort = match fields.text().as_str() {
-            "xhigh" => Effort::Highest,
+            "xhigh" | "max" => Effort::Highest,
             "high" => Effort::High,
             "low" => Effort::Low,
             _ => Effort::Off,
         };
         let generate = fields.number() == 1;
         let keep = fields.number() == 1;
+        let schema = fields.id();
         let tools: Vec<String> = (0..fields.number()).map(|_| fields.text()).collect();
         let mut messages = Vec::new();
         for _ in 0..fields.number() {
@@ -59,12 +60,17 @@ fn main() {
             for _ in 0..fields.number() {
                 let id = fields.id();
                 let name = fields.text();
+                let json = fields.text();
                 let arguments = (0..fields.number()).map(|_| (fields.text(), fields.text())).collect();
-                calls.push(Call { id, name, arguments });
+                calls.push(Call { id, name, json, arguments });
             }
             messages.push(Message { role, content, reasoning, calls, call_id });
         }
-        let tokens = encode(&tokenizer, &messages, &tools, effort, generate, keep);
+        let tokens = if args.len() > 3 {
+            encode_nemochonk(&tokenizer, &messages, &tools, effort, schema.as_deref()).unwrap()
+        } else {
+            encode(&tokenizer, &messages, &tools, effort, generate, keep)
+        };
         let words: Vec<String> = tokens.iter().map(|token| token.to_string()).collect();
         println!("{}", words.join(" "));
     }

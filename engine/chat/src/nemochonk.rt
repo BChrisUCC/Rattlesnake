@@ -1,0 +1,150 @@
+#![dialect(Rust)]
+
+use crate::{Call, Effort, Message, Role};
+use tokenizer::Tokenizer;
+
+struct Writer<'a> {
+    tokenizer: &'a Tokenizer,
+    tokens: Vec<u32>,
+    /// Text since the last mark. It is made into tokens as a whole.
+    text: String,
+    /// Whether the turn has text already, which an empty line separates from the next.
+    has_text: bool,
+}
+
+impl Writer<'_> {
+    fn mark(&mut self, name: &str) -> Option<()> {
+        self.tokenizer.encode(&self.text, false, &mut self.tokens);
+        self.text.clear();
+        self.tokens.push(self.tokenizer.control(name)?);
+        Some(())
+    }
+
+    /// A message's text. `strip` takes the spaces off its end.
+    fn content(&mut self, parts: &[String], strip: bool) {
+        let Some(last) = parts.iter().rposition(|part| !part.is_empty()) else { return };
+        if self.has_text {
+            self.text.push_str("\n\n");
+        }
+        for (at, part) in parts.iter().enumerate() {
+            self.text.push_str(if strip && at == last { part.trim_end_matches(' ') } else { part });
+        }
+        self.has_text = true;
+    }
+}
+
+/// The conversation's tokens, which end where the model's answer starts if the last message is from the user or a tool.
+/// `tools` has the JSON of each tool, and `schema` that of the answer's form, if it has to have one. Gives `None` for
+/// `Effort::Off`, which this model doesn't have, and for a vocabulary without the marks.
+pub fn encode(
+    tokenizer: &Tokenizer, messages: &[Message], tools: &[String], effort: Effort, schema: Option<&str>,
+) -> Option<Vec<u32>> {
+    let level = match effort {
+        Effort::Highest => "max",
+        Effort::High => "high",
+        Effort::Low => "low",
+        Effort::Off => return None,
+    };
+    let mut out = Writer { tokenizer, tokens: Vec::new(), text: String::new(), has_text: false };
+    out.mark("<s>")?;
+    let mut is_first_user = true;
+    let mut calls: Vec<&Call> = Vec::new();
+    let mut at = 0;
+    while at < messages.len() {
+        // Neighbouring messages of one role are one turn.
+        let role = messages[at].role;
+        let start = at;
+        while at < messages.len() && messages[at].role == role {
+            at += 1;
+        }
+        let turn = &messages[start..at];
+        out.has_text = false;
+        match role {
+            Role::System => {
+                for message in turn {
+                    out.has_text = false;
+                    out.mark("[SYSTEM_PROMPT]")?;
+                    out.content(&message.content, false);
+                    out.mark("[/SYSTEM_PROMPT]")?;
+                }
+            }
+            Role::User => {
+                if is_first_user {
+                    is_first_user = false;
+                    settings(&mut out, tools, level, schema)?;
+                }
+                out.mark("[INST]")?;
+                for message in turn {
+                    out.content(&message.content, false);
+                }
+                out.mark("[/INST]")?;
+            }
+            Role::Assistant => {
+                answer(&mut out, turn)?;
+                calls = turn.iter().flat_map(|message| message.calls.iter()).collect();
+            }
+            Role::Tool => {
+                results(&mut out, turn, &calls)?;
+                calls.clear();
+            }
+        }
+    }
+    Some(out.tokens)
+}
+
+fn settings(out: &mut Writer, tools: &[String], level: &str, schema: Option<&str>) -> Option<()> {
+    if !tools.is_empty() {
+        out.mark("[AVAILABLE_TOOLS]")?;
+        out.text.push_str(&format!("[{}]", tools.join(", ")));
+        out.mark("[/AVAILABLE_TOOLS]")?;
+    }
+    out.mark("[MODEL_SETTINGS]")?;
+    out.text.push('{');
+    if let Some(schema) = schema {
+        out.text.push_str(&format!("\"json_schema\": {schema}, "));
+    }
+    out.text.push_str(&format!("\"reasoning_effort\": \"{level}\"}}"));
+    out.mark("[/MODEL_SETTINGS]")
+}
+
+fn answer(out: &mut Writer, turn: &[Message]) -> Option<()> {
+    // Without any reasoning, the spaces at the end of the turn's last text go.
+    let has_reasoning = turn.iter().any(|message| !message.reasoning.is_empty());
+    let last = turn.iter().rposition(|message| message.content.iter().any(|part| !part.is_empty()));
+    for (number, message) in turn.iter().enumerate() {
+        if !message.reasoning.is_empty() {
+            out.mark("[THINK]")?;
+            out.text.push_str(&message.reasoning);
+            out.mark("[/THINK]")?;
+            out.has_text = false;
+        }
+        out.content(&message.content, !has_reasoning && last == Some(number));
+    }
+    for call in turn.iter().flat_map(|message| message.calls.iter()) {
+        out.mark("[TOOL_CALLS]")?;
+        out.text.push_str(&call.name);
+        out.mark("[ARGS]")?;
+        out.text.push_str(if call.json.is_empty() { "{}" } else { &call.json });
+    }
+    out.mark("</s>")
+}
+
+/// The tools' results in the order of the calls, then those that answer none of them.
+fn results(out: &mut Writer, turn: &[Message], calls: &[&Call]) -> Option<()> {
+    let ids: Vec<&String> = calls.iter().filter_map(|call| call.id.as_ref()).filter(|id| !id.is_empty()).collect();
+    let mut order: Vec<&Message> = Vec::new();
+    for id in &ids {
+        order.extend(turn.iter().filter(|message| message.call_id.as_ref() == Some(*id)));
+    }
+    order.extend(turn.iter().filter(|message| match &message.call_id {
+        Some(id) => !ids.contains(&id),
+        None => true,
+    }));
+    for message in order {
+        out.has_text = false;
+        out.mark("[TOOL_RESULTS]")?;
+        out.content(&message.content, false);
+        out.mark("[/TOOL_RESULTS]")?;
+    }
+    Some(())
+}

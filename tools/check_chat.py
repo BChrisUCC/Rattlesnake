@@ -37,7 +37,7 @@ for _ in range(count):
         messages.append(m)
     effort, generate, keep = r.choice(['xhigh', 'high', 'low', 'off']), r.random() < .5, r.random() < .6
     want.append(official.render_tokens(messages, tools, add_generation_prompt=generate, reasoning_effort=effort, preserve_thinking=keep))
-    put(effort); put(int(generate)); put(int(keep)); put(len(tools))
+    put(effort); put(int(generate)); put(int(keep)); put_id(None); put(len(tools))
     for t in tools: put(json.dumps(t, ensure_ascii=False))
     put(len(messages))
     for m in messages:
@@ -46,7 +46,7 @@ for _ in range(count):
         for p in parts: put(p)
         put(m.get('reasoning_content', '')); put_id(m.get('tool_call_id')); calls = m.get('tool_calls', []); put(len(calls))
         for c in calls:
-            put_id(c.get('id')); put(c['function']['name']); a = c['function']['arguments']; put(len(a))
+            put_id(c.get('id')); put(c['function']['name']); put(''); a = c['function']['arguments']; put(len(a))
             for k, v in a.items(): put(k); put(v if isinstance(v, str) else json.dumps(v, ensure_ascii=False))
 with tempfile.NamedTemporaryFile(dir='/dev/shm') as f:
     f.write(out); f.flush()

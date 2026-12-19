@@ -14,7 +14,7 @@ def members(pattern):
         found.update(c for c in part if c not in left)
     return found
 
-classes = {name: members(pattern) for name, pattern in (('Letter', r'\p{L}'), ('Mark', r'\p{M}'), ('Number', r'\p{N}'), ('Space', r'\s'))}
+classes = {name: members(pattern) for name, pattern in (('Upper', r'[\p{Lu}\p{Lt}]'), ('Lower', r'\p{Ll}'), ('Letter', r'[\p{Lm}\p{Lo}]'), ('Mark', r'\p{M}'), ('Number', r'\p{N}'), ('Space', r'\s'))}
 kind = {c: name for name, found in classes.items() for c in found}
 assert len(kind) == sum(map(len, classes.values())), 'the classes overlap'
 ranges = []
