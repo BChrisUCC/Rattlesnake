@@ -14,7 +14,16 @@ __global__ void multiply(const uint8_t *weights, int blocks, int rows, const flo
         Format::unpack(own, g, w);
         for (int i = 0; i < inputs; i++) {
             const float *in = x + (size_t)(first + i) * columns + 8 * g;
-            for (int j = 0; j < 8; j++) sums[i] = fmaf(w[j], in[j], sums[i]);
+            // 16 bytes at a time, since a load of 4 would touch just as many cache lines.
+            float4 a = ((const float4 *)in)[0], b = ((const float4 *)in)[1];
+            float sum = fmaf(w[0], a.x, sums[i]);
+            sum = fmaf(w[1], a.y, sum);
+            sum = fmaf(w[2], a.z, sum);
+            sum = fmaf(w[3], a.w, sum);
+            sum = fmaf(w[4], b.x, sum);
+            sum = fmaf(w[5], b.y, sum);
+            sum = fmaf(w[6], b.z, sum);
+            sums[i] = fmaf(w[7], b.w, sum);
         }
     }
     for (int i = 0; i < inputs; i++) {
@@ -32,9 +41,10 @@ template <typename Format> __global__ void unpack(const uint8_t *weights, int bl
 
 extern "C" {
 
-// Inputs and results are vectors of floats, one after another.
+// Inputs and results are vectors of floats, one after another. The inputs start at a multiple of 16 bytes.
 uint32_t shim_multiply(const Allocation *weights, const Packed *it, const Allocation *x, uint64_t x_first,
                        const Allocation *y, uint64_t y_first, uint64_t count) {
+    if (x_first % 4) return cudaErrorInvalidValue;
     cudaError_t error = cudaSetDevice(weights->device);
     if (error) return error;
     const uint8_t *w = place<uint8_t>(weights, it->at);
