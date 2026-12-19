@@ -3,14 +3,15 @@
 Read this at the start of each session, and extend it. Rattle is at commit `3237c1496` in `/mnt/Stuff/rattle`.
 Paths start there. **Status column:** C means that we compiled or ran it here, D means that it is copied from the
 cited document or source file and has not been compiled here yet. Upgrade D to C as snippets are built.
+Our own compiled example is `tests/rattle_smoke`. Run `tools/check_rattle.sh` to prove it and to see two planted bugs refused.
 
 ## Commands
 | Task | Command | Source | |
 |---|---|---|---|
-| Prove and build | `bazel build //PACKAGE:NAME`, exit 0 is the verdict | `skills/rattle/SKILL.md` | D |
-| Recheck while editing | `bazel run //PACKAGE:NAME.dev -- --only PREFIX` (no verdict, skips tests) | same | D |
-| Tests | `bazel test //PACKAGE:NAME_test` | `rattle/README.md` | D |
-| Build without proofs | `build/rattle build --unproved --crate-name N --output OUT --library-crates core,os,access,heap,global,alloc,std C=PATH.rti... N=src/main.rt,core,std`. Also `-O3`, `--incremental`, `--watch` | `rattle/README.md`, "Building without proofs" | D |
+| Prove and build | `bazel build //PACKAGE:NAME`, exit 0 is the verdict | `skills/rattle/SKILL.md` |C |
+| Recheck while editing | `bazel run //PACKAGE:NAME.dev -- --only PREFIX` (no verdict, skips tests) | same |C |
+| Tests | `bazel test //PACKAGE:NAME_test` | `rattle/README.md` |C |
+| Build without proofs | `build/rattle build --unproved --crate-name N --output OUT --library-crates core,os,access,heap,global,alloc,std C=PATH.rti... N=src/main.rt,core,std`. Also `-O3`, `--incremental`, `--watch` | `rattle/README.md`, "Building without proofs" |C |
 | Fast binary | in the rule: `o3 = True, whole_program = True` | `rattle/bazel/rules.bzl` | D |
 | Check AnTT alone | `antt check src` (0 accepted, 1 refused, 2 wrong call, 3 limit). `--allow-holes FILE` while working, `--no-cache` for a full check | `skills/antt/SKILL.md`, `tools/check_antt.sh` | C |
 
@@ -59,11 +60,20 @@ pub fn max(x: u8, y: u8) -> u8
 can promise nothing). `prove! { .. };` states a fact inside a body. Type invariants are `ghost name: { .. }` fields.
 IO claims use `requires io`, `always io`, `ensures io` (`rattle/tests/programs/cat/src/main.rt`).
 
-## Proof files D
+## Proof files C (`tests/rattle_smoke/proofs`, except the measure and the label)
 ```antt
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where          -- `mod invariants` in Invariants.antt
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+```
+`for &x in items` has the field `loop-x`, and `now.x-iterator` is the list of what is left. No measure is needed
+(`rattle/docs/REFERENCE.md`, "count_above"). A finished one, for `largest_from` in our `specs/Lib.antt`:
+```antt
+from Rattle.rattle_smoke.crate.given use largest-given
+abbrev pub largest {𝓁} : largest-given {𝓁, _}
+largest = record {
+  loop-x = λ now. largest_from now.most now.x-iterator ≡ largest_from 0 now.items.now;
+}
 ```
 Loop `while i < n` has the fields `loop-i` (invariant) and `loop-i-measure` (total code only). A label renames it:
 `'scan: while`. A loop keeps only what its invariant says. Copy goal names from the output and never guess them.
@@ -131,3 +141,15 @@ unsafe extern "C" {
 ## Errors
 `skills/rattle/references/errors.md` is indexed by message. Most common: a missing import in an AnTT file, a loop
 with a weak invariant, a plain `pub` spec that should be `abbrev pub`, and `xs.len()` written inside a clause.
+
+Seen here (C):
+- "`fits` has goals that its tactic doesn't prove", with a goal named `fits-overflow_sub-after_base-goal`: the
+  subtraction may go below 0. Add the missing check.
+- The same message for `largest`, about `loop-x`: the code no longer keeps the invariant.
+- "No repository visible as '@rules_rust'": our module can't import Rattle's `.bazelrc`. Name the flag
+  `--@@rules_rust+//rust/toolchain/channel=nightly`, as our `.bazelrc` does.
+
+## Samples built here, for copying from
+`tests/programs/cat` (IO contracts), `tests/programs/counter` (threads) and `examples/ray_tracer/lanes` (`Simd`) build with
+proofs. `tests/ffi/libc` and `tests/ffi/arguments` (C calls) pass their tests but are `proved = False`. A proved
+binary with foreign axioms hasn't been tried yet. All are under `rattle/`. Snippets above that are marked D are still only copied from the docs.

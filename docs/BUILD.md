@@ -21,10 +21,20 @@ systemd-run --user --unit=rattle-bootstrap -p MemoryMax=46G -p Nice=10 \
   -p StandardError=append:/mnt/Stuff/Engine/logs/rattle-bootstrap.log \
   /mnt/Stuff/rattle/rattle/bootstrap.sh
 ```
-Its README says four to six hours on 12 cores. The result is `/mnt/Stuff/rattle/rattle/build/rattle`.
+It took 1 h 35 min here (17:17 to 18:51). Stages 4 and 5 were equal, and the SHA-256 is
+`f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`. Its README says four to six hours on 12 cores. The result is `/mnt/Stuff/rattle/rattle/build/rattle`.
 
 Bazel is needed for proofs. Bazelisk v1.31.0 is in `ref/bin/bazel` (SHA-256 checked against GitHub's digest). It
 fetched Bazel 9.3.1, the version in Rattle's `.bazelversion`.
+
+Bazel downloads a Rust toolchain. That was slow here, so its six archives are in `ref/distdir`, each checked against the
+SHA-256 in Rattle's `MODULE.bazel`. Checked proofs are cached in `~/.cache/rattle-disk`.
+```sh
+tools/check_rattle.sh     # proves and runs tests/rattle_smoke, and checks that two planted bugs are refused
+# Rattle's own sample, from /mnt/Stuff/rattle/rattle. The first run checks the standard library, which took 2 minutes.
+echo hello | /mnt/Stuff/Engine/ref/bin/bazel run --distdir=/mnt/Stuff/Engine/ref/distdir \
+  --disk_cache=$HOME/.cache/rattle-disk //tests/programs/cat
+```
 
 ## AnTT proof check
 ```sh

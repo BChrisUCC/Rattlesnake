@@ -49,7 +49,7 @@ These are a header read only, not the full Milestone 0 inventory or mismatch rep
 ## Milestone status
 | Milestone | Status | Notes |
 |---|---|---|
-| 0 Ground truth & feasibility | **In progress** | See below |
+| 0 Ground truth & feasibility | **Done, waits for the owner's confirmation** | See below |
 | 1 Core runtime & GGUF parser | Not started | |
 | 2 Tokenizer & CPU forward (Qwen4) | Not started | |
 | 3 Memory planner & expert cache | Not started | |
@@ -67,13 +67,13 @@ Done:
 - AnTT: `tools/check_antt.sh` passes, 4 declarations admitted and a planted bug refused.
 - `TRUST.md`, `SECURITY.md`, `docs/BUILD.md`, and a first `docs/RATTLE_CHEATSHEET.md`.
 
-Not done:
-- The Rattle compiler is building (`systemctl --user status rattle-bootstrap`, log in `logs/rattle-bootstrap.log`), restarted on 2026-12-18 at 17:17. If it is gone, the `systemd-run` command is in `docs/BUILD.md`.
-- A Rattle sample, proved and run. Until then, most of the cheat sheet is marked D, for "from the docs, not compiled here".
+- Rattle: compiler built from source in 1 h 35 min, stages 4 and 5 equal. Its `cat` sample proves and runs. Our `tests/rattle_smoke` proves and exits with 42, and two planted bugs are refused (`tools/check_rattle.sh`).
+- 15 of 15 of Rattle's tests pass for `cat`, `counter` and two C-call samples. The C-call samples are unproved builds. A proved binary with foreign axioms hasn't been tried.
+- The cheat sheet still has entries marked D, copied from the docs and not compiled here. Compile each before relying on it.
 
 ## Open issues / blockers
 - Rattle refuses `mmap`, `madvise`, `mlock` and `sched_setaffinity`, and has no AVX-VNNI or F16C. No verdict covers a program with both CUDA and an `asm fn`. See `docs/MISMATCH.md`, part A.
 - RMS logit gap of 0.20 between the official Qwen4 code and llama.cpp: compare per layer in Milestone 2.
 
 ## Next step
-Finish Milestone 0: sample Rattle program, cheat sheet, final report. Then wait for the owner's confirmation before Milestone 1.
+Wait for the owner's confirmation of Milestone 0. Then start Milestone 1 (core runtime and GGUF parser), and time `Simd` int-to-float casts and `dot` early, since slow ones would change the kernel plan.

@@ -7,6 +7,7 @@ table at each milestone.
 |---|---|---|
 | GGUF, HTTP and JSON parsers, allocator and budgeter, checks before FFI, tokenizer input | AnTT proof, plus fuzzing | Not written |
 | CPU and CUDA kernels, forward pass, sampling, scheduling | Tests only | Not written |
+| `tests/rattle_smoke` | Shows that Rattle proves and runs our own program and refuses two planted bugs | Passes, `tools/check_rattle.sh` |
 | `tests/antt_smoke` | Shows that the proof checker accepts a proof and refuses a planted bug | Passes |
 
 ## Trusted without proof
