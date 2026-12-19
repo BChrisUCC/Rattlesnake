@@ -1,0 +1,73 @@
+//! rows check TYPE ROW BYTES X OUT: unpacks the rows in BYTES, and multiplies each with X. OUT gets the weights
+//! of every row, and then the products. rows speed TYPE ROW BYTES X SECONDS: times both, over all of BYTES.
+
+#![targets("x86_64-linux")]
+
+use core::hint::black_box;
+use gguf::Quant;
+use std::time::Instant;
+
+fn floats(bytes: &[u8]) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::new();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        out.push(f32::from_bits(u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]])));
+        i += 4;
+    }
+    out
+}
+
+fn put(out: &mut Vec<u8>, x: f32) {
+    for byte in x.to_bits().to_le_bytes() { out.push(byte); }
+}
+
+#[unconfined]
+fn main() {
+    let arguments: Vec<String> = std::env::args().collect();
+    if arguments.len() != 7 { println!("wrong arguments"); std::process::exit(2); }
+    let id = arguments[2].parse::<u32>().unwrap_or(999);
+    let Some(quant) = Quant::from_id(id) else { println!("unknown type"); std::process::exit(2) };
+    let row = arguments[3].parse::<usize>().unwrap_or(0);
+    let (Ok(bytes), Ok(x)) = (std::fs::read(&arguments[4]), std::fs::read(&arguments[5])) else {
+        println!("can't read"); std::process::exit(2)
+    };
+    let x = floats(&x);
+    let size = row / quant.block_len() as usize * quant.block_size() as usize;
+    if size == 0 || x.len() != row { println!("wrong row"); std::process::exit(2); }
+    let count = bytes.len() / size;
+    let mut weights: Vec<f32> = vec![0.0; row];
+
+    if arguments[1] == "check" {
+        let mut out: Vec<u8> = Vec::new();
+        let mut products: Vec<u8> = Vec::new();
+        for i in 0..count {
+            let one = &bytes[i * size..(i + 1) * size];
+            if !kernels::decode(quant, one, &mut weights) { println!("refused"); std::process::exit(1); }
+            for &weight in &weights { put(&mut out, weight); }
+            match kernels::multiply(quant, one, &x) {
+                Some(product) => put(&mut products, product),
+                None => { println!("refused"); std::process::exit(1); }
+            }
+        }
+        out.extend_from_slice(&products);
+        if std::fs::write(&arguments[6], &out).is_err() { println!("can't write"); std::process::exit(2); }
+        return;
+    }
+
+    let seconds = arguments[6].parse::<f64>().unwrap_or(0.5);
+    let mut rates: [f64; 2] = [0.0; 2];
+    for kind in 0..2 {
+        let start = Instant::now();
+        let mut rows = 0;
+        while start.elapsed().as_secs_f64() < seconds {
+            for i in 0..count {
+                let one = black_box(&bytes[i * size..(i + 1) * size]);
+                if kind == 0 { black_box(kernels::decode(quant, one, black_box(&mut weights))); }
+                else { black_box(kernels::multiply(quant, one, black_box(&x))); }
+            }
+            rows += count;
+        }
+        rates[kind] = (rows * row) as f64 / start.elapsed().as_secs_f64() / 1e9;
+    }
+    println!("type {id}: unpack {:.1}, multiply {:.1} billion weights/s", rates[0], rates[1]);
+}

@@ -1,0 +1,193 @@
+//! One block of each format. `out` gets the block's weights, in order.
+
+use crate::convert::{eight, from_bits, half, half_at, small};
+use core::simd::ToBytes;
+use core::simd::prelude::*;
+
+#[inline(always)]
+fn low(bytes: u32x8) -> i32x8 {
+    (bytes & u32x8::splat(15)).cast_signed()
+}
+
+#[inline(always)]
+fn high(bytes: u32x8) -> i32x8 {
+    (bytes >> u32x8::splat(4)).cast_signed()
+}
+
+#[inline(always)]
+fn put(out: &mut [f32], at: usize, floats: f32x8)
+    requires { at + 8 ≤ length out.old }
+{
+    floats.copy_to_slice(&mut out[at..at + 8]);
+}
+
+/// The scale and the minimum of one run of 32, which have 6 bits each.
+#[inline(always)]
+fn scale_and_min(scales: &[u8], run: usize) -> (u8, u8)
+    requires { (length scales.now ≡ 12) × (run < 8) }
+{
+    if run < 4 {
+        (scales[run] & 63, scales[run + 4] & 63)
+    } else {
+        (
+            (scales[run + 4] & 15) | ((scales[run - 4] >> 6) << 4),
+            (scales[run + 4] >> 4) | ((scales[run] >> 6) << 4),
+        )
+    }
+}
+
+#[inline(always)]
+fn times(scale: f32x8, number: i32) -> f32x8 {
+    scale * small(i32x8::splat(number))
+}
+
+pub fn q4_k(block: &[u8; 144], out: &mut [f32; 256]) {
+    let scale = half_at(block, 0);
+    let min = half_at(block, 2);
+    let mut part = 0;
+    while part < 4 {
+        let (s0, m0) = scale_and_min(&block[4..16], part * 2);
+        let (s1, m1) = scale_and_min(&block[4..16], part * 2 + 1);
+        let (s0, m0) = (times(scale, s0 as i32), times(min, m0 as i32));
+        let (s1, m1) = (times(scale, s1 as i32), times(min, m1 as i32));
+        let mut i = 0;
+        while i < 4 {
+            let bytes = eight(block, 16 + part * 32 + i * 8);
+            put(out, part * 64 + i * 8, s0 * small(low(bytes)) - m0);
+            put(out, part * 64 + 32 + i * 8, s1 * small(high(bytes)) - m1);
+            i += 1;
+        }
+        part += 1;
+    }
+}
+
+pub fn q5_k(block: &[u8; 176], out: &mut [f32; 256]) {
+    let scale = half_at(block, 0);
+    let min = half_at(block, 2);
+    let one = u32x8::splat(1);
+    let four = u32x8::splat(4);
+    let mut part = 0;
+    while part < 4 {
+        let (s0, m0) = scale_and_min(&block[4..16], part * 2);
+        let (s1, m1) = scale_and_min(&block[4..16], part * 2 + 1);
+        let (s0, m0) = (times(scale, s0 as i32), times(min, m0 as i32));
+        let (s1, m1) = (times(scale, s1 as i32), times(min, m1 as i32));
+        let first = u32x8::splat(part as u32 * 2);
+        let second = u32x8::splat(part as u32 * 2 + 1);
+        let mut i = 0;
+        while i < 4 {
+            let tops = eight(block, 16 + i * 8);
+            let bytes = eight(block, 48 + part * 32 + i * 8);
+            let a = low(bytes) | (((tops >> first) & one) << four).cast_signed();
+            let b = high(bytes) | (((tops >> second) & one) << four).cast_signed();
+            put(out, part * 64 + i * 8, s0 * small(a) - m0);
+            put(out, part * 64 + 32 + i * 8, s1 * small(b) - m1);
+            i += 1;
+        }
+        part += 1;
+    }
+}
+
+/// A signed byte as a number.
+#[inline(always)]
+fn signed(byte: u8) -> i32
+    ensures { (pos 0 -ℤ pos 128 ≤ℤ result) × (result ≤ℤ pos 127) }
+{
+    if byte < 128 { byte as i32 } else { byte as i32 - 256 }
+}
+
+pub fn q6_k(block: &[u8; 210], out: &mut [f32; 256]) {
+    let scale = half_at(block, 208);
+    let three = u32x8::splat(3);
+    let four = u32x8::splat(4);
+    let offset = i32x8::splat(32);
+    let mut part = 0;
+    while part < 2 {
+        let mut run = 0;
+        while run < 4 {
+            let shift = u32x8::splat(run as u32 * 2);
+            let mut i = 0;
+            while i < 4 {
+                // Each 16 weights have a scale.
+                let s = times(scale, signed(block[192 + part * 8 + run * 2 + i / 2]));
+                let bytes = eight(block, part * 64 + (run % 2) * 32 + i * 8);
+                let tops = eight(block, 128 + part * 32 + i * 8);
+                let bottom = if run < 2 { low(bytes) } else { high(bytes) };
+                let q = (bottom | (((tops >> shift) & three) << four).cast_signed()) - offset;
+                put(out, part * 128 + run * 32 + i * 8, s * small(q));
+                i += 1;
+            }
+            run += 1;
+        }
+        part += 1;
+    }
+}
+
+/// Sixteen bytes' low halves and then their high halves, looked up in a table and scaled.
+#[inline(always)]
+fn looked_up(bytes: &[u8], at: usize, table: u8x16, scale: f32x8, out: &mut [f32], to: usize)
+    requires { (at + 16 ≤ length bytes.now) × (to + 32 ≤ length out.old) }
+{
+    let packed = u8x16::from_slice(&bytes[at..at + 16]);
+    let a: i8x16 = table.swizzle_dyn(packed & u8x16::splat(15)).cast_signed();
+    let b: i8x16 = table.swizzle_dyn(packed >> u8x16::splat(4)).cast_signed();
+    put(out, to, scale * small(a.extract::<0, 8>().cast::<i32>()));
+    put(out, to + 8, scale * small(a.extract::<8, 8>().cast::<i32>()));
+    put(out, to + 16, scale * small(b.extract::<0, 8>().cast::<i32>()));
+    put(out, to + 24, scale * small(b.extract::<8, 8>().cast::<i32>()));
+}
+
+/// -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89 and 113.
+#[inline(always)]
+fn iq4_table() -> u8x16 {
+    u8x16::from_array([129, 152, 173, 191, 207, 221, 234, 246, 1, 13, 25, 38, 53, 69, 89, 113])
+}
+
+pub fn iq4_nl(block: &[u8; 18], out: &mut [f32; 32]) {
+    looked_up(block, 2, iq4_table(), half_at(block, 0), out, 0);
+}
+
+pub fn iq4_xs(block: &[u8; 136], out: &mut [f32; 256]) {
+    let scale = half_at(block, 0);
+    let mut run = 0;
+    while run < 8 {
+        let pair = block[4 + run / 2];
+        let bottom = if run % 2 == 0 { pair & 15 } else { pair >> 4 };
+        let tops = if run < 4 { block[2] } else { block[3] };
+        let top = (tops >> ((run % 4) as u32 * 2)) & 3;
+        let s = times(scale, (bottom | (top << 4)) as i32 - 32);
+        looked_up(block, 8 + run * 16, iq4_table(), s, out, run * 32);
+        run += 1;
+    }
+}
+
+pub fn q8_0(block: &[u8; 34], out: &mut [f32; 32]) {
+    let scale = half_at(block, 0);
+    let mut i = 0;
+    while i < 4 {
+        let numbers: i32x8 = u8x8::from_slice(&block[2 + i * 8..10 + i * 8]).cast_signed().cast::<i32>();
+        put(out, i * 8, scale * small(numbers));
+        i += 1;
+    }
+}
+
+/// Twice the values 0, 0.5, 1, 1.5, 2, 3, 4 and 6, and the same below zero. The scale is halved to match.
+pub fn mxfp4(block: &[u8; 17], out: &mut [f32; 32]) {
+    let table = u8x16::from_array([0, 1, 2, 3, 4, 6, 8, 12, 0, 255, 254, 253, 252, 250, 248, 244]);
+    let exponent = block[0] as u32;
+    let bits = if exponent < 2 { 0x0020_0000 * (exponent + 1) } else { (exponent - 1) * 0x0080_0000 };
+    looked_up(block, 1, table, from_bits(u32x8::splat(bits)), out, 0);
+}
+
+pub fn f16(block: &[u8; 16], out: &mut [f32; 8]) {
+    put(out, 0, half(u16x8::from_le_bytes(u8x16::from_slice(block))));
+}
+
+pub fn bf16(block: &[u8; 16], out: &mut [f32; 8]) {
+    let numbers = u16x8::from_le_bytes(u8x16::from_slice(block)).cast::<u32>();
+    put(out, 0, from_bits(numbers << u32x8::splat(16)));
+}
+
+pub fn f32(block: &[u8; 32], out: &mut [f32; 8]) {
+    put(out, 0, from_bits(u32x8::from_le_bytes(u8x32::from_slice(block))));
+}

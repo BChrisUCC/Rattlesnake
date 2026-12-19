@@ -1,0 +1,65 @@
+//! Products of vectors of floats.
+
+use core::simd::StdFloat;
+use core::simd::prelude::*;
+
+/// Adds the products of two equally long vectors to the sums.
+#[inline(always)]
+fn add_products(a: &[f32], b: &[f32], sums: [f32x8; 4]) -> [f32x8; 4]
+    requires { length a.now ≡ length b.now }
+{
+    let [mut s0, mut s1, mut s2, mut s3] = sums;
+    let len = a.len();
+    let mut i = 0;
+    'wide: while len - i >= 32 {
+        s0 = f32x8::from_slice(&a[i..i + 8]).mul_add(f32x8::from_slice(&b[i..i + 8]), s0);
+        s1 = f32x8::from_slice(&a[i + 8..i + 16]).mul_add(f32x8::from_slice(&b[i + 8..i + 16]), s1);
+        s2 = f32x8::from_slice(&a[i + 16..i + 24]).mul_add(f32x8::from_slice(&b[i + 16..i + 24]), s2);
+        s3 = f32x8::from_slice(&a[i + 24..i + 32]).mul_add(f32x8::from_slice(&b[i + 24..i + 32]), s3);
+        i += 32;
+    }
+    'narrow: while i < len {
+        let end = if len - i < 8 { len } else { i + 8 };
+        let zero = f32x8::splat(0.0);
+        s0 = f32x8::load_or(&a[i..end], zero).mul_add(f32x8::load_or(&b[i..end], zero), s0);
+        i = end;
+    }
+    [s0, s1, s2, s3]
+}
+
+#[inline(always)]
+fn total(sums: [f32x8; 4]) -> f32 {
+    let [s0, s1, s2, s3] = sums;
+    ((s0 + s1) + (s2 + s3)).reduce_sum()
+}
+
+pub fn dot(a: &[f32], b: &[f32]) -> f32
+    requires { length a.now ≡ length b.now }
+{
+    total(add_products(a, b, [f32x8::splat(0.0); 4]))
+}
+
+/// A sum of products that goes on over the blocks of a row.
+#[derive(Clone, Copy)]
+pub struct Running {
+    sums: [f32x8; 4],
+}
+
+impl Running {
+    #[inline(always)]
+    pub fn new() -> Running {
+        Running { sums: [f32x8::splat(0.0); 4] }
+    }
+
+    #[inline(always)]
+    pub fn add(&mut self, a: &[f32], b: &[f32])
+        requires { length a.now ≡ length b.now }
+    {
+        self.sums = add_products(a, b, self.sums);
+    }
+
+    #[inline(always)]
+    pub fn total(&self) -> f32 {
+        total(self.sums)
+    }
+}

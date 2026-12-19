@@ -1,0 +1,50 @@
+//! Numbers to floats. `Simd::cast` does this a lane at a time, so these go through a float's bits.
+
+use core::simd::prelude::*;
+
+#[inline(always)]
+pub fn from_bits(bits: u32x8) -> f32x8 {
+    let floats: f32x8 = unsafe { core::mem::transmute::<u32x8, f32x8>(bits) };
+    floats
+}
+
+/// Exact for numbers below 2^22 in size: it adds the number to the bits of 1.5 * 2^23, and takes that away.
+#[inline(always)]
+pub fn small(numbers: i32x8) -> f32x8 {
+    from_bits((numbers + i32x8::splat(0x4b40_0000)).cast_unsigned()) - f32x8::splat(12582912.0)
+}
+
+/// Half floats, exactly, also for tiny ones and infinities.
+#[inline(always)]
+pub fn half(halves: u16x8) -> f32x8 {
+    let bits = halves.cast::<u32>();
+    let sign = (bits & u32x8::splat(0x8000)) << u32x8::splat(16);
+    let rest = (bits & u32x8::splat(0x7fff)) << u32x8::splat(13);
+    // The exponent is 112 too small. A product mends it for tiny numbers too.
+    let finite = from_bits(rest) * from_bits(u32x8::splat(0x7780_0000));
+    let special = from_bits(rest | u32x8::splat(0x7f80_0000));
+    let is_special = rest.simd_ge(u32x8::splat(0x0f80_0000));
+    let size = is_special.select(special, finite);
+    from_bits(to_bits(size) | sign)
+}
+
+#[inline(always)]
+pub fn to_bits(floats: f32x8) -> u32x8 {
+    let bits: u32x8 = unsafe { core::mem::transmute::<f32x8, u32x8>(floats) };
+    bits
+}
+
+#[inline(always)]
+pub fn half_at(bytes: &[u8], at: usize) -> f32x8
+    requires { at + 2 ≤ length bytes.now }
+{
+    half(u16x8::splat(u16::from_le_bytes([bytes[at], bytes[at + 1]])))
+}
+
+/// Eight bytes as numbers.
+#[inline(always)]
+pub fn eight(bytes: &[u8], at: usize) -> u32x8
+    requires { at + 8 ≤ length bytes.now }
+{
+    u8x8::from_slice(&bytes[at..at + 8]).cast::<u32>()
+}
