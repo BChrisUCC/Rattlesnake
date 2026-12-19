@@ -1,0 +1,216 @@
+//! The same as `layers`, for what only NemoChonk has.
+
+use crate::layers::{fits1, fits2, fits3, fits4};
+use crate::{Buffer, Refused, started};
+
+mod shim {
+    use crate::Allocation;
+
+    unsafe extern "C" {
+        pub safe fn shim_read_streams(
+            from: &Allocation, shares: &Allocation, weights: &Allocation, out: &Allocation, n: u32, streams: u32, hidden: u32, epsilon: f32,
+        ) -> u32
+            requires {
+                (shares.now.device ≡ from.now.device)
+                × (weights.now.device ≡ from.now.device)
+                × (out.now.device ≡ from.now.device)
+                × ((n * (streams * hidden)) * 4 ≤ from.now.len)
+                × (streams * 4 ≤ shares.now.len)
+                × (hidden * 4 ≤ weights.now.len)
+                × ((n * hidden) * 4 ≤ out.now.len)
+            };
+        pub safe fn shim_write_streams(
+            to: &Allocation, results: &Allocation, keeps: &Allocation, takes: &Allocation, n: u32, streams: u32, hidden: u32,
+        ) -> u32
+            requires {
+                (results.now.device ≡ to.now.device)
+                × (keeps.now.device ≡ to.now.device)
+                × (takes.now.device ≡ to.now.device)
+                × ((n * (streams * hidden)) * 4 ≤ to.now.len)
+                × ((n * hidden) * 4 ≤ results.now.len)
+                × (streams * 4 ≤ keeps.now.len)
+                × (streams * 4 ≤ takes.now.len)
+            };
+        pub safe fn shim_layer_norm(
+            x: &Allocation, weights: &Allocation, bias: &Allocation, out: &Allocation, n: u32, size: u32, epsilon: f32,
+        ) -> u32
+            requires {
+                (weights.now.device ≡ x.now.device)
+                × (bias.now.device ≡ x.now.device)
+                × (out.now.device ≡ x.now.device)
+                × ((n * size) * 4 ≤ x.now.len)
+                × (size * 4 ≤ weights.now.len)
+                × (size * 4 ≤ bias.now.len)
+                × ((n * size) * 4 ≤ out.now.len)
+            };
+        pub safe fn shim_clamped_square(
+            x: &Allocation, count: u32,
+        ) -> u32
+            requires {
+                (count * 4 ≤ x.now.len)
+            };
+        pub safe fn shim_delta_product(
+            queries: &Allocation, keys: &Allocation, values: &Allocation, gates: &Allocation, fades: &Allocation, corrects: &Allocation, memory: &Allocation, speed: &Allocation, bias: &Allocation, weights: &Allocation, out: &Allocation, n: u32, heads: u32, size: u32, value_size: u32, updates: u32, least: f32, epsilon: f32,
+        ) -> u32
+            requires {
+                (keys.now.device ≡ queries.now.device)
+                × (values.now.device ≡ queries.now.device)
+                × (gates.now.device ≡ queries.now.device)
+                × (fades.now.device ≡ queries.now.device)
+                × (corrects.now.device ≡ queries.now.device)
+                × (memory.now.device ≡ queries.now.device)
+                × (speed.now.device ≡ queries.now.device)
+                × (bias.now.device ≡ queries.now.device)
+                × (weights.now.device ≡ queries.now.device)
+                × (out.now.device ≡ queries.now.device)
+                × ((n * (heads * size)) * 4 ≤ queries.now.len)
+                × ((n * (updates * (heads * size))) * 4 ≤ keys.now.len)
+                × ((n * (updates * (heads * value_size))) * 4 ≤ values.now.len)
+                × ((n * (heads * value_size)) * 4 ≤ gates.now.len)
+                × ((n * heads) * 4 ≤ fades.now.len)
+                × ((n * (updates * heads)) * 4 ≤ corrects.now.len)
+                × ((heads * (size * value_size)) * 4 ≤ memory.now.len)
+                × (heads * 4 ≤ speed.now.len)
+                × (heads * 4 ≤ bias.now.len)
+                × ((heads * value_size) * 4 ≤ weights.now.len)
+                × ((n * (heads * value_size)) * 4 ≤ out.now.len)
+            };
+        pub safe fn shim_choose_weighted(
+            queries: &Allocation, keys: &Allocation, weights: &Allocation, scores: &Allocation, chosen: &Allocation, n: u32, before: u32, heads: u32, size: u32, most: u32, room: u32, scale: f32,
+        ) -> u32
+            requires {
+                (keys.now.device ≡ queries.now.device)
+                × (weights.now.device ≡ queries.now.device)
+                × (scores.now.device ≡ queries.now.device)
+                × (chosen.now.device ≡ queries.now.device)
+                × ((n * (heads * size)) * 4 ≤ queries.now.len)
+                × ((room * size) * 4 ≤ keys.now.len)
+                × ((n * heads) * 4 ≤ weights.now.len)
+                × ((n * room) * 4 ≤ scores.now.len)
+                × ((n * (most + 1)) * 4 ≤ chosen.now.len)
+                × (before + n ≤ room)
+            };
+        pub safe fn shim_route_biased(
+            scores: &Allocation, bias: &Allocation, map: &Allocation, chosen: &Allocation, slots: &Allocation, shares: &Allocation, n: u32, experts: u32, used: u32, scale: f32,
+        ) -> u32
+            requires {
+                (bias.now.device ≡ scores.now.device)
+                × (map.now.device ≡ scores.now.device)
+                × (chosen.now.device ≡ scores.now.device)
+                × (slots.now.device ≡ scores.now.device)
+                × (shares.now.device ≡ scores.now.device)
+                × ((n * experts) * 4 ≤ scores.now.len)
+                × (experts * 4 ≤ bias.now.len)
+                × (experts * 4 ≤ map.now.len)
+                × ((n * used) * 4 ≤ chosen.now.len)
+                × ((n * used) * 4 ≤ slots.now.len)
+                × ((n * used) * 4 ≤ shares.now.len)
+            };
+    }
+}
+
+/// The mix of the streams that a sublayer reads, normalized.
+pub fn read_streams(
+    from: &Buffer, shares: &Buffer, weights: &Buffer, out: &Buffer, n: u32, streams: u32, hidden: u32, epsilon: f32,
+) -> Result<(), Refused> {
+    let fits = fits3(&from.it, from.it.device, n as u64, streams as u64, hidden as u64)
+        && fits1(&shares.it, from.it.device, streams as u64)
+        && fits1(&weights.it, from.it.device, hidden as u64)
+        && fits2(&out.it, from.it.device, n as u64, hidden as u64);
+    if !fits {
+        return Err(Refused::Place("read_streams"));
+    }
+    started(shim::shim_read_streams(&from.it, &shares.it, &weights.it, &out.it, n, streams, hidden, epsilon))
+}
+
+/// Each stream keeps a part of itself and takes a part of the results.
+pub fn write_streams(
+    to: &Buffer, results: &Buffer, keeps: &Buffer, takes: &Buffer, n: u32, streams: u32, hidden: u32,
+) -> Result<(), Refused> {
+    let fits = fits3(&to.it, to.it.device, n as u64, streams as u64, hidden as u64)
+        && fits2(&results.it, to.it.device, n as u64, hidden as u64)
+        && fits1(&keeps.it, to.it.device, streams as u64)
+        && fits1(&takes.it, to.it.device, streams as u64);
+    if !fits {
+        return Err(Refused::Place("write_streams"));
+    }
+    started(shim::shim_write_streams(&to.it, &results.it, &keeps.it, &takes.it, n, streams, hidden))
+}
+
+/// Takes off the mean of each run of `size`, normalizes it, and adds a bias.
+pub fn layer_norm(
+    x: &Buffer, weights: &Buffer, bias: &Buffer, out: &Buffer, n: u32, size: u32, epsilon: f32,
+) -> Result<(), Refused> {
+    let fits = fits2(&x.it, x.it.device, n as u64, size as u64)
+        && fits1(&weights.it, x.it.device, size as u64)
+        && fits1(&bias.it, x.it.device, size as u64)
+        && fits2(&out.it, x.it.device, n as u64, size as u64);
+    if !fits {
+        return Err(Refused::Place("layer_norm"));
+    }
+    started(shim::shim_layer_norm(&x.it, &weights.it, &bias.it, &out.it, n, size, epsilon))
+}
+
+/// The square of each number, kept between 0 and 16 before.
+pub fn clamped_square(
+    x: &Buffer, count: u32,
+) -> Result<(), Refused> {
+    let fits = fits1(&x.it, x.it.device, count as u64);
+    if !fits {
+        return Err(Refused::Place("clamped_square"));
+    }
+    started(shim::shim_clamped_square(&x.it, count))
+}
+
+/// The gated delta product. The results of one update follow those of the update before.
+pub fn delta_product(
+    queries: &Buffer, keys: &Buffer, values: &Buffer, gates: &Buffer, fades: &Buffer, corrects: &Buffer, memory: &Buffer, speed: &Buffer, bias: &Buffer, weights: &Buffer, out: &Buffer, n: u32, heads: u32, size: u32, value_size: u32, updates: u32, least: f32, epsilon: f32,
+) -> Result<(), Refused> {
+    let fits = fits3(&queries.it, queries.it.device, n as u64, heads as u64, size as u64)
+        && fits4(&keys.it, queries.it.device, n as u64, updates as u64, heads as u64, size as u64)
+        && fits4(&values.it, queries.it.device, n as u64, updates as u64, heads as u64, value_size as u64)
+        && fits3(&gates.it, queries.it.device, n as u64, heads as u64, value_size as u64)
+        && fits2(&fades.it, queries.it.device, n as u64, heads as u64)
+        && fits3(&corrects.it, queries.it.device, n as u64, updates as u64, heads as u64)
+        && fits3(&memory.it, queries.it.device, heads as u64, size as u64, value_size as u64)
+        && fits1(&speed.it, queries.it.device, heads as u64)
+        && fits1(&bias.it, queries.it.device, heads as u64)
+        && fits2(&weights.it, queries.it.device, heads as u64, value_size as u64)
+        && fits3(&out.it, queries.it.device, n as u64, heads as u64, value_size as u64);
+    if !fits {
+        return Err(Refused::Place("delta_product"));
+    }
+    started(shim::shim_delta_product(&queries.it, &keys.it, &values.it, &gates.it, &fades.it, &corrects.it, &memory.it, &speed.it, &bias.it, &weights.it, &out.it, n, heads, size, value_size, updates, least, epsilon))
+}
+
+/// The indexer's choice of single tokens, with a weight for each of its heads. A token's list starts with how many there are.
+pub fn choose_weighted(
+    queries: &Buffer, keys: &Buffer, weights: &Buffer, scores: &Buffer, chosen: &Buffer, n: u32, before: u32, heads: u32, size: u32, most: u32, room: u32, scale: f32,
+) -> Result<(), Refused> {
+    let fits = fits3(&queries.it, queries.it.device, n as u64, heads as u64, size as u64)
+        && fits2(&keys.it, queries.it.device, room as u64, size as u64)
+        && fits2(&weights.it, queries.it.device, n as u64, heads as u64)
+        && fits2(&scores.it, queries.it.device, n as u64, room as u64)
+        && fits2(&chosen.it, queries.it.device, n as u64, most as u64+1)
+        && before as u64+n as u64 <= room as u64;
+    if !fits {
+        return Err(Refused::Place("choose_weighted"));
+    }
+    started(shim::shim_choose_weighted(&queries.it, &keys.it, &weights.it, &scores.it, &chosen.it, n, before, heads, size, most, room, scale))
+}
+
+/// The best experts of each token by score and bias, their slots and their shares.
+pub fn route_biased(
+    scores: &Buffer, bias: &Buffer, map: &Buffer, chosen: &Buffer, slots: &Buffer, shares: &Buffer, n: u32, experts: u32, used: u32, scale: f32,
+) -> Result<(), Refused> {
+    let fits = fits2(&scores.it, scores.it.device, n as u64, experts as u64)
+        && fits1(&bias.it, scores.it.device, experts as u64)
+        && fits1(&map.it, scores.it.device, experts as u64)
+        && fits2(&chosen.it, scores.it.device, n as u64, used as u64)
+        && fits2(&slots.it, scores.it.device, n as u64, used as u64)
+        && fits2(&shares.it, scores.it.device, n as u64, used as u64);
+    if !fits {
+        return Err(Refused::Place("route_biased"));
+    }
+    started(shim::shim_route_biased(&scores.it, &bias.it, &map.it, &chosen.it, &slots.it, &shares.it, n, experts, used, scale))
+}

@@ -5,6 +5,7 @@ use crate::scratch::{Scratch, most_and_chunks};
 use gguf::Quant;
 use gpu::{Buffer, CudaError, Experts, Matrix, Refused, layers, split};
 use qwen4::{Config, Files, LoadError};
+use std::cell::Cell;
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -56,24 +57,51 @@ pub fn get(buffer: &Buffer, count: usize) -> Result<Vec<f32>, CardError> {
     Ok(words(buffer, count)?.into_iter().map(f32::from_bits).collect())
 }
 
-/// Reads tensors to one card.
+/// Reads tensors to one card. The matrices of a block share one buffer, since the driver rounds each buffer up to whole megabytes.
 pub struct Loader<'a> {
     pub files: &'a Files,
     pub device: i32,
+    room: Arc<Buffer>,
+    taken: Cell<u64>,
 }
 
+/// Where a matrix may start.
+const STEP: u64 = 256;
+
 impl Loader<'_> {
+    /// For the tensors whose names start so, without the routed experts.
+    pub fn new<'a>(files: &'a Files, device: i32, start: &str) -> Result<Loader<'a>, CardError> {
+        let mut size = 0;
+        for header in files.headers() {
+            for tensor in header.tensors() {
+                let Some(name) = header.bytes_if_in(tensor.name) else { continue };
+                let Ok(name) = str::from_utf8(name) else { continue };
+                if name.starts_with(start) && name.ends_with(".weight") && !name.contains("_exps.") && tensor.shape[1] > 1 && !name.contains("conv1d") {
+                    size += tensor.size.next_multiple_of(STEP);
+                }
+            }
+        }
+        Ok(Loader { files, device, room: Arc::new(Buffer::new(device, size)?), taken: Cell::new(0) })
+    }
+
+    /// Takes a part of the shared buffer.
+    fn take(&self, size: usize) -> u64 {
+        let at = self.taken.get();
+        self.taken.set(at + (size as u64).next_multiple_of(STEP));
+        at
+    }
+
     #[unconfined]
     pub fn matrix(&self, name: &str, columns: usize, rows: usize) -> Result<Matrix, CardError> {
         let (quant, mut bytes) = self.files.packed(name, columns, rows, 1)?;
         let split = if quant == Quant::Q8_0 { split(&bytes, columns / 32) } else { None };
         let is_split = split.is_some();
         if let Some(split) = split { bytes = split; }
-        let mut buffer = Buffer::new(self.device, bytes.len() as u64)?;
-        if !buffer.write(0, &bytes)? {
+        let at = self.take(bytes.len());
+        if !self.room.write(at, &bytes)? {
             return Err(CardError::Place("matrix"));
         }
-        let matrix = Matrix::new(Arc::new(buffer), 0, quant, columns as u64, rows as u64);
+        let matrix = Matrix::new(self.room.clone(), at, quant, columns as u64, rows as u64);
         (if is_split { matrix.and_then(|matrix| matrix.is_split()) } else { matrix }).ok_or(CardError::Place("matrix"))
     }
 
@@ -110,7 +138,7 @@ impl Loader<'_> {
             let (columns, rows) = shapes[which];
             Matrix::new(buffer.clone(), parts[which].3 as u64, parts[which].0, columns as u64, rows as u64).ok_or(CardError::Place("experts"))
         };
-        Ok(Experts::new(matrix(0)?, matrix(1)?, matrix(2)?, wanted.len() as u32))
+        Ok(Experts::new(Some(matrix(0)?), matrix(1)?, matrix(2)?, wanted.len() as u32))
     }
 }
 
@@ -283,7 +311,7 @@ impl Attention {
         layers::choose(&s.indexer_queries, groups, &s.scores, &s.chosen, tokens, at, small_heads, small, group, most as u32, rooms)?;
         layers::attend(
             &s.queries, keys, values, &s.chosen, &s.weights, &s.parts, &s.wide, tokens, at, kv, config.heads as u32 / kv, size, capacity,
-            group, most as u32, chunks as u32,
+            group, most as u32, chunks as u32, 1,
         )?;
         self.output.multiply(&s.wide, 0, &mut s.y, 0, many)?;
         Ok(())

@@ -1,6 +1,6 @@
 // The mixture of experts. Experts lie in slots, and a map says which slot an expert has, if any.
 #include "formats.h"
-#include "shim.h"
+#include "parts.h"
 #define NOWHERE 0xffffffffu
 
 // The best `used` experts of each token, the best first, and the lower number if two are equal. Their shares add up to 1.
@@ -87,6 +87,17 @@ __global__ void inner(const uint8_t *gates, const uint8_t *ups, const uint32_t *
     if (threadIdx.x % 32 == 0) out[(size_t)blockIdx.y * rows + row] = gate / (1.0f + expf(-gate)) * up;
 }
 
+// The same for experts without a gate.
+template <typename Format>
+__global__ void inner_square(const uint8_t *ups, const uint32_t *slots, const float *x, float *out, int blocks, int rows, int used, int room) {
+    uint32_t slot = slots[blockIdx.y];
+    int row = blockIdx.x * 8 + threadIdx.x / 32;
+    if (slot >= (uint32_t)room || row >= rows) return;
+    int columns = blocks * Format::len;
+    float up = row_times<Format>(ups + ((size_t)slot * rows + row) * blocks * Format::size, blocks, columns, x + (size_t)(blockIdx.y / used) * columns);
+    if (threadIdx.x % 32 == 0) out[(size_t)blockIdx.y * rows + row] = clamp_squared(up);
+}
+
 // One number of a token's result: each warp has an expert.
 template <typename Format>
 __global__ void outer(const uint8_t *downs, const uint32_t *slots, const float *shares, const float *x, float *out, int blocks, int rows, int used, int room, int adds) {
@@ -115,12 +126,6 @@ __global__ void gate_share(const float *scores, float *shares, int n) {
     if (i < n) shares[i] = 1.0f / (1.0f + expf(-scores[i]));
 }
 
-#define START(it)                                                                                              \
-    cudaError_t error = cudaSetDevice(it->device);                                                             \
-    if (error) return error;
-#define F(it) ((float *)(it)->address)
-#define U(it) ((uint32_t *)(it)->address)
-
 extern "C" {
 
 uint32_t shim_route(const Allocation *scores, const Allocation *map, const Allocation *chosen, const Allocation *slots, const Allocation *shares,
@@ -147,6 +152,16 @@ uint32_t shim_inner(const Allocation *weights, const Packed *gates, const Packed
     (inner<Format><<<dim3((gates->rows + 7) / 8, n * used), 256>>>(place<uint8_t>(weights, gates->at), place<uint8_t>(weights, ups->at), U(slots), \
          F(x), F(out), gates->blocks, gates->rows, used, room), cudaGetLastError())
     FOR_FORMAT(gates->format, gates->block_len, gates->block_size, RUN)
+#undef RUN
+}
+
+uint32_t shim_inner_square(const Allocation *weights, const Packed *ups, uint32_t room, const Allocation *slots, const Allocation *x,
+                           const Allocation *out, uint32_t n, uint32_t used) {
+    START(weights)
+#define RUN(Format)                                                                                            \
+    (inner_square<Format><<<dim3((ups->rows + 7) / 8, n * used), 256>>>(place<uint8_t>(weights, ups->at), U(slots), F(x), F(out), ups->blocks, \
+         ups->rows, used, room), cudaGetLastError())
+    FOR_FORMAT(ups->format, ups->block_len, ups->block_size, RUN)
 #undef RUN
 }
 

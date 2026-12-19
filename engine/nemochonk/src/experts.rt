@@ -34,44 +34,28 @@ impl Dense {
     }
 }
 
-pub struct Experts {
+/// A block's routed experts in this computer's memory.
+pub struct Pool {
     files: Arc<Files>,
     names: [String; 2],
-    router: Arc<Matrix>,
-    bias: Vec<f32>,
-    down: Arc<Matrix>,
-    norm: Vec<f32>,
-    up: Arc<Matrix>,
-    shared: Dense,
     /// Those that were read so far.
     read: Mutex<BTreeMap<usize, Arc<Expert>>>,
 }
 
-impl Experts {
-    /// With `all`, reads every expert now. Otherwise each is read when a token first needs it.
+impl Pool {
+    /// With `all`, reads every expert now. Otherwise each is read when it is first needed, and stays.
     #[unconfined]
-    pub fn read(all: bool, config: &Config, files: Arc<Files>, name: &impl Fn(&str) -> String) -> Result<Experts, LoadError> {
-        let (hidden, latent, inner) = (config.hidden, config.latent, config.expert_size);
-        let names = [name("ffn_up_exps.weight"), name("ffn_down_exps.weight")];
+    pub fn read(all: bool, config: &Config, files: Arc<Files>, block: usize) -> Result<Pool, LoadError> {
+        let names = ["up", "down"].map(|part| format!("blk.{block}.ffn_{part}_exps.weight"));
         let mut read = BTreeMap::new();
         if all {
-            let ups = files.several(&names[0], latent, inner, config.experts)?;
-            let downs = files.several(&names[1], inner, latent, config.experts)?;
+            let ups = files.several(&names[0], config.latent, config.expert_size, config.experts)?;
+            let downs = files.several(&names[1], config.expert_size, config.latent, config.experts)?;
             for (number, (up, down)) in ups.into_iter().zip(downs).enumerate() {
                 read.insert(number, Arc::new(Expert { gate: None, up, down }));
             }
         }
-        Ok(Experts {
-            names,
-            router: files.matrix(&name("ffn_gate_inp.weight"), hidden, config.experts)?,
-            bias: files.numbers(&name("exp_probs_b.bias"), config.experts, 1)?,
-            down: files.matrix(&name("ffn_latent_down.weight"), hidden, latent)?,
-            norm: files.numbers(&name("ffn_routed_norm.weight"), latent, 1)?,
-            up: files.matrix(&name("ffn_latent_up.weight"), latent, hidden)?,
-            shared: Dense::read(config, &files, inner, "_shexp", name)?,
-            read: Mutex::new(read),
-            files,
-        })
+        Ok(Pool { files, names, read: Mutex::new(read) })
     }
 
     #[unconfined]
@@ -88,6 +72,32 @@ impl Experts {
         });
         read.insert(number, expert.clone());
         Ok(expert)
+    }
+}
+
+pub struct Experts {
+    router: Arc<Matrix>,
+    bias: Vec<f32>,
+    down: Arc<Matrix>,
+    norm: Vec<f32>,
+    up: Arc<Matrix>,
+    shared: Dense,
+    pool: Pool,
+}
+
+impl Experts {
+    #[unconfined]
+    pub fn read(all: bool, config: &Config, files: Arc<Files>, block: usize, name: &impl Fn(&str) -> String) -> Result<Experts, LoadError> {
+        let (hidden, latent) = (config.hidden, config.latent);
+        Ok(Experts {
+            router: files.matrix(&name("ffn_gate_inp.weight"), hidden, config.experts)?,
+            bias: files.numbers(&name("exp_probs_b.bias"), config.experts, 1)?,
+            down: files.matrix(&name("ffn_latent_down.weight"), hidden, latent)?,
+            norm: files.numbers(&name("ffn_routed_norm.weight"), latent, 1)?,
+            up: files.matrix(&name("ffn_latent_up.weight"), latent, hidden)?,
+            shared: Dense::read(config, &files, config.expert_size, "_shexp", name)?,
+            pool: Pool::read(all, config, files, block)?,
+        })
     }
 
     /// The results, and the experts that each token chose, the best first. `before` is what was read before the mixer,
@@ -113,7 +123,7 @@ impl Experts {
         }
         let mut shares = Vec::new();
         for (number, inputs) in chosen {
-            shares.push(Share { expert: self.expert(config, number)?, inputs });
+            shares.push(Share { expert: self.pool.expert(config, number)?, inputs });
         }
         let small = workers.multiply(&self.down, &inputs);
         let mut sum = vec![0.0; small.len()];

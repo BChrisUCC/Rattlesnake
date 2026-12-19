@@ -1,0 +1,91 @@
+#![dialect(Rust)]
+//! Room on one card for NemoChonk's values between the kernels.
+
+use gpu::{Buffer, CudaError};
+use nemochonk::Config;
+
+pub struct Scratch {
+    pub streams: Buffer,
+    pub x: Buffer,
+    pub y: Buffer,
+    /// The vector that the routed experts are chosen by, its smaller form, and the sum of their results.
+    pub early: Buffer,
+    pub small: Buffer,
+    pub sum: Buffer,
+    pub other: Buffer,
+    pub routed: Buffer,
+    pub queries: Buffer,
+    pub keys: Buffer,
+    pub values: Buffer,
+    pub near_queries: Buffer,
+    pub near_keys: Buffer,
+    pub near_values: Buffer,
+    pub gates: Buffer,
+    pub fades: Buffer,
+    pub corrects: Buffer,
+    pub wide: Buffer,
+    pub normed: Buffer,
+    pub indexer_queries: Buffer,
+    pub indexer_keys: Buffer,
+    pub indexer_weights: Buffer,
+    pub scores: Buffer,
+    pub chosen: Buffer,
+    pub weights: Buffer,
+    pub parts: Buffer,
+    pub router: Buffer,
+    pub experts: Buffer,
+    pub slots: Buffer,
+    pub shares: Buffer,
+    pub inner: Buffer,
+    pub dense: Buffer,
+}
+
+/// For how many times 64 tokens attention needs room.
+pub fn chunks(config: &Config) -> usize {
+    (config.indexer_budget + 1).div_ceil(64)
+}
+
+impl Scratch {
+    /// For up to `n` tokens at once, and texts of up to `context` tokens.
+    pub fn new(config: &Config, device: i32, n: usize, context: usize) -> Result<Scratch, CudaError> {
+        let floats = |each: usize| Buffer::floats(device, (n * each) as u64);
+        let (heads, updates) = (config.memory_heads, config.updates);
+        let (queries, values) = (heads * config.key_size, heads * config.value_size);
+        let asks = config.heads * config.head_size;
+        let room = config.heads * chunks(config);
+        Ok(Scratch {
+            streams: floats(config.hidden * config.streams)?,
+            x: floats(config.hidden)?,
+            y: floats(config.hidden)?,
+            early: floats(config.hidden)?,
+            small: floats(config.latent)?,
+            sum: floats(config.latent)?,
+            other: floats(config.latent)?,
+            routed: floats(config.hidden)?,
+            queries: floats(queries.max(asks))?,
+            keys: floats((queries * updates).max(config.head_size))?,
+            values: floats((values * updates).max(config.head_size))?,
+            near_queries: floats(queries)?,
+            near_keys: floats(queries * updates)?,
+            near_values: floats(values * updates)?,
+            gates: floats(values)?,
+            fades: floats(heads)?,
+            corrects: floats(heads * updates)?,
+            wide: floats(values.max(asks))?,
+            normed: floats(config.hidden)?,
+            indexer_queries: floats(config.indexer_heads * config.indexer_size)?,
+            indexer_keys: floats(config.indexer_size)?,
+            indexer_weights: floats(config.indexer_heads)?,
+            scores: floats(context)?,
+            chosen: floats(config.indexer_budget + 1)?,
+            weights: floats(room * 64)?,
+            parts: floats(room * config.head_size)?,
+            router: floats(config.experts)?,
+            experts: floats(config.experts_used)?,
+            slots: floats(config.experts_used)?,
+            shares: floats(config.experts_used)?,
+            inner: floats(config.experts_used * config.expert_size)?,
+            dense: floats(config.dense_size.max(config.expert_size))?,
+        })
+    }
+}

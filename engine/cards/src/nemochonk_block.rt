@@ -1,0 +1,285 @@
+#![dialect(Rust)]
+//! The weights of one of NemoChonk's blocks on a card, and the kernels that each part of it needs.
+
+use crate::block::{CardError, Loader, put};
+use crate::nemochonk_scratch::{Scratch, chunks};
+use gpu::{Buffer, Matrix, layers, nemochonk as kernels};
+use nemochonk::Config;
+
+pub struct Reader {
+    shares: Buffer,
+    norm: Buffer,
+}
+
+impl Reader {
+    #[unconfined]
+    pub fn read(config: &Config, loader: &Loader, shares: &str, norm: &str) -> Result<Reader, CardError> {
+        Ok(Reader { shares: loader.numbers(shares, config.streams, 1)?, norm: loader.numbers(norm, config.hidden, 1)? })
+    }
+
+    pub fn mix(&self, config: &Config, streams: &Buffer, out: &Buffer, n: usize) -> Result<(), CardError> {
+        kernels::read_streams(streams, &self.shares, &self.norm, out, n as u32, config.streams as u32, config.hidden as u32, config.epsilon)?;
+        Ok(())
+    }
+}
+
+pub struct Writer {
+    keeps: Buffer,
+    takes: Buffer,
+}
+
+impl Writer {
+    /// `name` is `blk.N.hc_attn` or `blk.N.hc_ffn`.
+    #[unconfined]
+    pub fn read(config: &Config, loader: &Loader, name: &str) -> Result<Writer, CardError> {
+        // It refuses a file whose streams mix in another way.
+        let own = nemochonk::Writer::read(config, loader.files, name)?;
+        let mut keeps = Buffer::floats(loader.device, config.streams as u64)?;
+        let mut takes = Buffer::floats(loader.device, config.streams as u64)?;
+        put(&mut keeps, &own.keeps)?;
+        put(&mut takes, &own.takes)?;
+        Ok(Writer { keeps, takes })
+    }
+
+    pub fn add(&self, config: &Config, streams: &Buffer, results: &Buffer, n: usize) -> Result<(), CardError> {
+        kernels::write_streams(streams, results, &self.keeps, &self.takes, n as u32, config.streams as u32, config.hidden as u32)?;
+        Ok(())
+    }
+}
+
+/// What a block remembers of a text.
+pub enum State {
+    Recurrent { recent: [Buffer; 3], memory: Buffer },
+    Attention { keys: Buffer, values: Buffer, indexer_keys: Buffer },
+}
+
+/// How many channels the queries, the keys and the values have.
+fn channels(config: &Config) -> [usize; 3] {
+    let queries = config.memory_heads * config.key_size;
+    [queries, queries * config.updates, config.memory_heads * config.value_size * config.updates]
+}
+
+impl State {
+    /// What `new` takes on the card.
+    pub fn bytes(config: &Config, recurrent: bool, context: usize) -> u64 {
+        let floats = if recurrent {
+            config.kernel * channels(config).iter().sum::<usize>() + config.memory_heads * config.key_size * config.value_size
+        } else {
+            context * (2 * config.head_size + config.indexer_size)
+        };
+        floats as u64 * 4
+    }
+
+    pub fn new(config: &Config, device: i32, recurrent: bool, context: usize) -> Result<State, CardError> {
+        let floats = |count: usize| Buffer::floats(device, count as u64);
+        if recurrent {
+            let [queries, keys, values] = channels(config);
+            let recent = [floats(config.kernel * queries)?, floats(config.kernel * keys)?, floats(config.kernel * values)?];
+            return Ok(State::Recurrent { recent, memory: floats(config.memory_heads * config.key_size * config.value_size)? });
+        }
+        Ok(State::Attention {
+            keys: floats(context * config.head_size)?,
+            values: floats(context * config.head_size)?,
+            indexer_keys: floats(context * config.indexer_size)?,
+        })
+    }
+}
+
+pub struct Recurrent {
+    queries: Matrix,
+    keys: Matrix,
+    values: Matrix,
+    gate: Matrix,
+    fades: Matrix,
+    corrects: Matrix,
+    /// For the queries, the keys and the values.
+    conv: [Buffer; 3],
+    speed: Buffer,
+    bias: Buffer,
+    norm: Buffer,
+    output: Matrix,
+}
+
+impl Recurrent {
+    #[unconfined]
+    pub fn read(config: &Config, loader: &Loader, name: &impl Fn(&str) -> String) -> Result<Recurrent, CardError> {
+        let [queries, keys, values] = channels(config);
+        let (hidden, heads, inner) = (config.hidden, config.memory_heads, config.memory_heads * config.value_size);
+        let all = loader.files.numbers(&name("ssm_conv1d.weight"), config.kernel, queries + keys + values)?;
+        let part = |first: usize, count: usize| -> Result<Buffer, CardError> {
+            let mut buffer = Buffer::floats(loader.device, (count * config.kernel) as u64)?;
+            put(&mut buffer, &all[first * config.kernel..(first + count) * config.kernel])?;
+            Ok(buffer)
+        };
+        Ok(Recurrent {
+            queries: loader.matrix(&name("attn_q.weight"), hidden, queries)?,
+            keys: loader.matrix(&name("attn_k.weight"), hidden, keys)?,
+            values: loader.matrix(&name("attn_v.weight"), hidden, values)?,
+            gate: loader.matrix(&name("attn_gate.weight"), hidden, inner)?,
+            fades: loader.matrix(&name("ssm_alpha.weight"), hidden, heads)?,
+            corrects: loader.matrix(&name("ssm_beta.weight"), hidden, heads * config.updates)?,
+            conv: [part(0, queries)?, part(queries, keys)?, part(queries + keys, values)?],
+            speed: loader.numbers(&name("ssm_a.weight"), heads, 1)?,
+            bias: loader.numbers(&name("ssm_dt.bias"), heads, 1)?,
+            norm: loader.numbers(&name("ssm_norm.weight"), inner, 1)?,
+            output: loader.matrix(&name("attn_output.weight"), inner, hidden)?,
+        })
+    }
+
+    /// From `x` to `y`.
+    pub fn run(&self, config: &Config, s: &mut Scratch, recent: &[Buffer; 3], memory: &Buffer, n: usize) -> Result<(), CardError> {
+        let (tokens, kernel, many) = (n as u32, config.kernel as u32, n as u64);
+        let [queries, keys, values] = channels(config).map(|count| count as u32);
+        self.queries.multiply(&s.x, 0, &mut s.queries, 0, many)?;
+        self.keys.multiply(&s.x, 0, &mut s.keys, 0, many)?;
+        self.values.multiply(&s.x, 0, &mut s.values, 0, many)?;
+        self.gate.multiply(&s.x, 0, &mut s.gates, 0, many)?;
+        self.fades.multiply(&s.x, 0, &mut s.fades, 0, many)?;
+        self.corrects.multiply(&s.x, 0, &mut s.corrects, 0, many)?;
+        layers::convolve(&s.queries, &recent[0], &self.conv[0], &s.near_queries, queries, tokens, queries, kernel, 1)?;
+        layers::convolve(&s.keys, &recent[1], &self.conv[1], &s.near_keys, keys, tokens, keys, kernel, 1)?;
+        layers::convolve(&s.values, &recent[2], &self.conv[2], &s.near_values, values, tokens, values, kernel, 1)?;
+        kernels::delta_product(
+            &s.near_queries, &s.near_keys, &s.near_values, &s.gates, &s.fades, &s.corrects, memory, &self.speed, &self.bias, &self.norm,
+            &s.wide, tokens, config.memory_heads as u32, config.key_size as u32, config.value_size as u32, config.updates as u32,
+            config.least_fade.unwrap_or(f32::NEG_INFINITY), config.epsilon,
+        )?;
+        self.output.multiply(&s.wide, 0, &mut s.y, 0, many)?;
+        Ok(())
+    }
+}
+
+pub struct Attention {
+    queries: Matrix,
+    keys: Matrix,
+    values: Matrix,
+    output: Matrix,
+    indexer_queries: Matrix,
+    indexer_keys: Matrix,
+    indexer_weights: Matrix,
+    /// The weights and the bias of a norm.
+    query_norm: [Buffer; 2],
+    key_norm: [Buffer; 2],
+}
+
+impl Attention {
+    #[unconfined]
+    pub fn read(config: &Config, loader: &Loader, name: &impl Fn(&str) -> String) -> Result<Attention, CardError> {
+        let (hidden, size, small) = (config.hidden, config.head_size, config.indexer_size);
+        Ok(Attention {
+            queries: loader.matrix(&name("attn_q.weight"), hidden, config.heads * size)?,
+            keys: loader.matrix(&name("attn_k.weight"), hidden, size)?,
+            values: loader.matrix(&name("attn_v.weight"), hidden, size)?,
+            output: loader.matrix(&name("attn_output.weight"), config.heads * size, hidden)?,
+            indexer_queries: loader.matrix(&name("indexer.attn_q_b.weight"), hidden, config.indexer_heads * small)?,
+            indexer_keys: loader.matrix(&name("indexer.attn_k.weight"), hidden, small)?,
+            indexer_weights: loader.matrix(&name("indexer.proj.weight"), hidden, config.indexer_heads)?,
+            query_norm: [loader.numbers(&name("indexer.q_norm.weight"), hidden, 1)?, loader.numbers(&name("indexer.q_norm.bias"), hidden, 1)?],
+            key_norm: [loader.numbers(&name("indexer.k_norm.weight"), small, 1)?, loader.numbers(&name("indexer.k_norm.bias"), small, 1)?],
+        })
+    }
+
+    /// From `x` to `y`, after `before` tokens. `state` has the keys, the values and the indexer's keys.
+    pub fn run(&self, config: &Config, s: &mut Scratch, state: [&Buffer; 3], context: usize, n: usize, before: usize) -> Result<(), CardError> {
+        let [keys, values, indexer_keys] = state;
+        let (tokens, at, many, capacity) = (n as u32, before as u32, n as u64, context as u32);
+        let (size, small, heads) = (config.head_size as u32, config.indexer_size as u32, config.indexer_heads as u32);
+        let most = config.indexer_budget as u32;
+        self.queries.multiply(&s.x, 0, &mut s.queries, 0, many)?;
+        self.keys.multiply(&s.x, 0, &mut s.keys, 0, many)?;
+        self.values.multiply(&s.x, 0, &mut s.values, 0, many)?;
+        self.indexer_keys.multiply(&s.x, 0, &mut s.indexer_keys, 0, many)?;
+        kernels::layer_norm(&s.indexer_keys, &self.key_norm[0], &self.key_norm[1], &s.indexer_keys, tokens, small, config.layer_epsilon)?;
+        layers::append(&s.keys, keys, tokens, 1, size, at, capacity)?;
+        layers::append(&s.values, values, tokens, 1, size, at, capacity)?;
+        layers::append(&s.indexer_keys, indexer_keys, tokens, 1, small, at, capacity)?;
+        if before + n > config.indexer_budget {
+            kernels::layer_norm(
+                &s.x, &self.query_norm[0], &self.query_norm[1], &s.normed, tokens, config.hidden as u32, config.layer_epsilon,
+            )?;
+            self.indexer_queries.multiply(&s.normed, 0, &mut s.indexer_queries, 0, many)?;
+            self.indexer_weights.multiply(&s.x, 0, &mut s.indexer_weights, 0, many)?;
+        }
+        let scale = 1.0 / ((small * heads) as f32).sqrt();
+        kernels::choose_weighted(
+            &s.indexer_queries, indexer_keys, &s.indexer_weights, &s.scores, &s.chosen, tokens, at, heads, small, most, capacity, scale,
+        )?;
+        layers::attend(
+            &s.queries, keys, values, &s.chosen, &s.weights, &s.parts, &s.wide, tokens, at, 1, config.heads as u32, size, capacity, 1, most,
+            chunks(config) as u32, 0,
+        )?;
+        self.output.multiply(&s.wide, 0, &mut s.y, 0, many)?;
+        Ok(())
+    }
+}
+
+/// A network that every token uses.
+pub struct Dense {
+    up: Matrix,
+    down: Matrix,
+    inner: usize,
+}
+
+impl Dense {
+    /// `kind` is empty or `_shexp`.
+    #[unconfined]
+    pub fn read(config: &Config, loader: &Loader, inner: usize, kind: &str, name: &impl Fn(&str) -> String) -> Result<Dense, CardError> {
+        Ok(Dense {
+            up: loader.matrix(&name(&format!("ffn_up{kind}.weight")), config.hidden, inner)?,
+            down: loader.matrix(&name(&format!("ffn_down{kind}.weight")), inner, config.hidden)?,
+            inner,
+        })
+    }
+
+    /// From `x` to `y`.
+    pub fn run(&self, s: &mut Scratch, n: usize) -> Result<(), CardError> {
+        self.up.multiply(&s.x, 0, &mut s.dense, 0, n as u64)?;
+        kernels::clamped_square(&s.dense, (n * self.inner) as u32)?;
+        self.down.multiply(&s.dense, 0, &mut s.y, 0, n as u64)?;
+        Ok(())
+    }
+}
+
+/// What the routed experts need besides their own matrices.
+pub struct Routing {
+    router: Matrix,
+    bias: Buffer,
+    down: Matrix,
+    norm: Buffer,
+    up: Matrix,
+    pub shared: Dense,
+}
+
+impl Routing {
+    #[unconfined]
+    pub fn read(config: &Config, loader: &Loader, name: &impl Fn(&str) -> String) -> Result<Routing, CardError> {
+        let (hidden, latent) = (config.hidden, config.latent);
+        Ok(Routing {
+            router: loader.matrix(&name("ffn_gate_inp.weight"), hidden, config.experts)?,
+            bias: loader.numbers(&name("exp_probs_b.bias"), config.experts, 1)?,
+            down: loader.matrix(&name("ffn_latent_down.weight"), hidden, latent)?,
+            norm: loader.numbers(&name("ffn_routed_norm.weight"), latent, 1)?,
+            up: loader.matrix(&name("ffn_latent_up.weight"), latent, hidden)?,
+            shared: Dense::read(config, loader, config.expert_size, "_shexp", name)?,
+        })
+    }
+
+    /// From `early` to the choice of experts and to `small`.
+    pub fn choose(&self, config: &Config, s: &mut Scratch, map: &Buffer, n: usize) -> Result<(), CardError> {
+        self.router.multiply(&s.early, 0, &mut s.router, 0, n as u64)?;
+        kernels::route_biased(
+            &s.router, &self.bias, map, &s.experts, &s.slots, &s.shares, n as u32, config.experts as u32, config.experts_used as u32,
+            config.expert_scale,
+        )?;
+        self.down.multiply(&s.early, 0, &mut s.small, 0, n as u64)?;
+        Ok(())
+    }
+
+    /// Adds what the experts gave in `sum` to `y`.
+    pub fn finish(&self, config: &Config, s: &mut Scratch, n: usize) -> Result<(), CardError> {
+        layers::norm(&s.sum, &self.norm, &s.sum, n as u32, 1, config.latent as u32, config.epsilon)?;
+        self.up.multiply(&s.sum, 0, &mut s.routed, 0, n as u64)?;
+        layers::add(&s.y, &s.routed, (n * config.hidden) as u32)?;
+        Ok(())
+    }
+}

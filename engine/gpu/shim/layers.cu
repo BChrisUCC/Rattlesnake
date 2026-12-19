@@ -1,25 +1,5 @@
 // The parts of the layers that aren't products with packed matrices. `n` is always the number of tokens.
-#include "shim.h"
-#include <math.h>
-
-#define LANES 32
-__device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
-__device__ __forceinline__ float warp_sum(float x) {
-    for (int far = 16; far; far >>= 1) x += __shfl_xor_sync(0xffffffffu, x, far);
-    return x;
-}
-// The sum over a whole block, for each thread. `share` has a float for each warp.
-__device__ __forceinline__ float block_sum(float x, float *share) {
-    x = warp_sum(x);
-    int warps = blockDim.x / LANES;
-    if (warps == 1) return x;
-    __syncthreads();
-    if (threadIdx.x % LANES == 0) share[threadIdx.x / LANES] = x;
-    __syncthreads();
-    float sum = 0;
-    for (int i = 0; i < warps; i++) sum += share[i];
-    return sum;
-}
+#include "parts.h"
 
 // Divides each run of `size` by the root of its mean square. The weights repeat after `groups` runs.
 __global__ void norm(const float *x, const float *weights, float *out, int groups, int size, float epsilon) {
@@ -172,6 +152,23 @@ __global__ void score(const float *queries, const float *groups, float *scores, 
     if (lane == 0) scores[(size_t)token * room + g] = total;
 }
 
+// The same for single tokens, where each head has a weight. A score may be below 0 then, so its bits are changed such that
+// they have the order of the numbers.
+__global__ void score_weighted(const float *queries, const float *keys, const float *weights, uint32_t *scores, int heads, int size, int before,
+                               int most, int room, float scale) {
+    int token = blockIdx.y, tokens = before + token + 1;
+    int at = blockIdx.x * (blockDim.x / LANES) + threadIdx.x / LANES, lane = threadIdx.x % LANES;
+    if (tokens <= most || at >= tokens) return;
+    float total = 0;
+    for (int h = 0; h < heads; h++) {
+        float sum = 0;
+        for (int i = lane; i < size; i += LANES) sum = fmaf(queries[((size_t)token * heads + h) * size + i], keys[(size_t)at * size + i], sum);
+        total = fmaf(fmaxf(warp_sum(sum), 0.0f), weights[(size_t)token * heads + h] * scale, total);
+    }
+    uint32_t bits = __float_as_uint(total);
+    if (lane == 0) scores[(size_t)token * room + at] = bits >> 31 ? ~bits : bits | 0x80000000u;
+}
+
 // Lists the `most` best groups in their order. The earlier group wins a tie. Scores aren't negative, so that their bits
 // have the same order. The first number of a token's list says how many there are.
 __global__ void choose(const float *scores, uint32_t *chosen, int before, int group, int most, int room) {
@@ -243,7 +240,7 @@ __device__ __forceinline__ int chosen_at(const uint32_t *list, int j, int tokens
 
 // The products of 64 keys with the queries of all heads that share them. A warp has a key.
 __global__ void match(const float *queries, const float *cache, const uint32_t *chosen, float *weights, int before, int heads,
-                      int shared, int size, int capacity, int group, int most, int room) {
+                      int shared, int size, int capacity, int group, int most, int room, int gated) {
     int token = blockIdx.z, kv = blockIdx.y, lane = threadIdx.x % LANES;
     const uint32_t *list = chosen + (size_t)token * (most + 1);
     float root = 1.0f / sqrtf((float)size);
@@ -252,7 +249,7 @@ __global__ void match(const float *queries, const float *cache, const uint32_t *
         if (at < 0) return;
         const float4 *key = (const float4 *)(cache + ((size_t)kv * capacity + at) * size);
         for (int h = kv * shared; h < (kv + 1) * shared; h++) {
-            const float4 *query = (const float4 *)(queries + ((size_t)token * heads + h) * 2 * size);
+            const float4 *query = (const float4 *)(queries + ((size_t)token * heads + h) * (1 + gated) * size);
             float sum = 0;
             for (int i = lane; i < size / 4; i += LANES) {
                 float4 a = key[i], b = query[i];
@@ -284,7 +281,7 @@ __global__ void soften(const uint32_t *chosen, float *weights, int before, int h
 // What 64 values add to each head. A thread has one number of them.
 __global__ void collect(const float *cache, const uint32_t *chosen, const float *weights, float *parts, int before, int heads,
                         int shared, int size, int capacity, int group, int most, int room) {
-    __shared__ float own[8][KEYS];
+    __shared__ float own[16][KEYS];
     __shared__ int places[KEYS];
     int token = blockIdx.z, kv = blockIdx.y, first = blockIdx.x * KEYS, i = threadIdx.x;
     const uint32_t *list = chosen + (size_t)token * (most + 1);
@@ -292,7 +289,7 @@ __global__ void collect(const float *cache, const uint32_t *chosen, const float 
         own[at / KEYS][at % KEYS] = weights[((size_t)token * heads + kv * shared + at / KEYS) * room + first + at % KEYS];
     if (i < KEYS) places[i] = chosen_at(list, first + i, before + token + 1, group);
     __syncthreads();
-    float sums[8] = {};
+    float sums[16] = {};
     for (int j = 0; j < KEYS && places[j] >= 0; j++) {
         float value = cache[((size_t)kv * capacity + places[j]) * size + i];
         for (int h = 0; h < shared; h++) sums[h] = fmaf(own[h][j], value, sums[h]);
@@ -300,11 +297,11 @@ __global__ void collect(const float *cache, const uint32_t *chosen, const float 
     for (int h = 0; h < shared; h++) parts[(((size_t)token * heads + kv * shared + h) * gridDim.x + blockIdx.x) * size + i] = sums[h];
 }
 
-__global__ void gather(const float *parts, const float *queries, float *out, int heads, int size, int count) {
+__global__ void gather(const float *parts, const float *queries, float *out, int heads, int size, int count, int gated) {
     size_t head = (size_t)blockIdx.y * heads + blockIdx.x;
     float sum = 0;
     for (int p = 0; p < count; p++) sum += parts[(head * count + p) * size + threadIdx.x];
-    out[head * size + threadIdx.x] = sum * queries[(head * 2 + 1) * size + threadIdx.x];
+    out[head * size + threadIdx.x] = gated ? sum * queries[(head * 2 + 1) * size + threadIdx.x] : sum;
 }
 
 // The lookup table: each stream takes as much of the value as its key fits its query. `gated` is added to the streams later.
@@ -321,14 +318,6 @@ __global__ void table_gate(const float *keys, const float *queries, const float 
 __global__ void add(float *to, const float *from, uint64_t count) {
     for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < count; i += (uint64_t)gridDim.x * blockDim.x) to[i] += from[i];
 }
-
-#define START(it)                                                                                              \
-    cudaError_t error = cudaSetDevice(it->device);                                                             \
-    if (error) return error;
-#define F(it) ((float *)(it)->address)
-#define U(it) ((uint32_t *)(it)->address)
-#define REFUSE_IF(what)                                                                                        \
-    if (what) return cudaErrorInvalidValue;
 
 extern "C" {
 
@@ -418,18 +407,30 @@ uint32_t shim_choose(const Allocation *queries, const Allocation *groups, const 
     return cudaGetLastError();
 }
 
+uint32_t shim_choose_weighted(const Allocation *queries, const Allocation *keys, const Allocation *weights, const Allocation *scores,
+                              const Allocation *chosen, uint32_t n, uint32_t before, uint32_t heads, uint32_t size, uint32_t most, uint32_t room,
+                              float scale) {
+    START(queries)
+    uint32_t tokens = before + n;
+    if (tokens > most)
+        score_weighted<<<dim3((tokens + 7) / 8, n), 256>>>(F(queries), F(keys), F(weights), U(scores), heads, size, before, most, room, scale);
+    choose<<<n, 256>>>(F(scores), U(chosen), before, 1, most, room);
+    return cudaGetLastError();
+}
+
 // `shared` heads of queries share a head of keys and values. `chunks` times 64 is how many tokens a head can attend to.
 uint32_t shim_attend(const Allocation *queries, const Allocation *keys, const Allocation *values, const Allocation *chosen,
                      const Allocation *weights, const Allocation *parts, const Allocation *out, uint32_t n, uint32_t before, uint32_t kv_heads,
-                     uint32_t shared, uint32_t size, uint32_t capacity, uint32_t group, uint32_t most, uint32_t chunks) {
-    REFUSE_IF(size % 128 || size > 1024 || shared > 8 || !group)
+                     uint32_t shared, uint32_t size, uint32_t capacity, uint32_t group, uint32_t most, uint32_t chunks,
+                     uint32_t gated) {
+    REFUSE_IF(size % 128 || size > 1024 || shared > 16 || gated > 1 || !group)
     START(queries)
     uint32_t heads = kv_heads * shared, room = chunks * KEYS, count = (before + n + KEYS - 1) / KEYS;
     if (count > chunks) count = chunks;
-    match<<<dim3(count, kv_heads, n), 256>>>(F(queries), F(keys), U(chosen), F(weights), before, heads, shared, size, capacity, group, most, room);
+    match<<<dim3(count, kv_heads, n), 256>>>(F(queries), F(keys), U(chosen), F(weights), before, heads, shared, size, capacity, group, most, room, gated);
     soften<<<dim3(heads, n), 256>>>(U(chosen), F(weights), before, heads, group, most, room);
     collect<<<dim3(count, kv_heads, n), size>>>(F(values), U(chosen), F(weights), F(parts), before, heads, shared, size, capacity, group, most, room);
-    gather<<<dim3(heads, n), size>>>(F(parts), F(queries), F(out), heads, size, count);
+    gather<<<dim3(heads, n), size>>>(F(parts), F(queries), F(out), heads, size, count, gated);
     return cudaGetLastError();
 }
 

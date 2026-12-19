@@ -1,0 +1,121 @@
+#![dialect(Rust)]
+//! A block's experts on a card. If not all have a slot, the CPU computes the others, and those that are used most move in.
+
+use crate::block::{CardError, put, words};
+use crate::engine::Counts;
+use cache::Cache;
+use compute::Expert;
+use gpu::{Buffer, Experts};
+use shards::LoadError;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+const NOWHERE: u32 = u32::MAX;
+/// A use counts half after this many tokens. Best or close to it for 60 to 240 slots in tools/cache_hits.py.
+const HALF_LIFE: f64 = 128.0;
+
+/// Where the bytes of a block's experts come from.
+pub trait Source {
+    #[unconfined]
+    fn expert(&self, number: usize) -> Result<Arc<Expert>, LoadError>;
+}
+
+pub struct Cached {
+    pub experts: Option<Experts>,
+    /// The slot of each expert, or a number past all slots, on the card.
+    pub map: Buffer,
+    /// The same here. None if every expert has a slot.
+    cache: Option<Cache>,
+    count: usize,
+}
+
+impl Cached {
+    /// At first the experts with the lowest numbers are in the slots, in their order.
+    pub fn new(device: i32, count: usize, slots: usize, experts: Option<Experts>) -> Result<Cached, CardError> {
+        let cache = Cache::new(count, slots, HALF_LIFE);
+        let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count };
+        own.put_map()?;
+        if slots == count {
+            own.cache = None;
+        }
+        Ok(own)
+    }
+
+    fn put_map(&mut self) -> Result<(), CardError> {
+        let Some(cache) = &self.cache else { return Ok(()) };
+        let slots: Vec<f32> =
+            (0..self.count).map(|expert| f32::from_bits(cache.slot(expert).map_or(NOWHERE, |slot| slot as u32))).collect();
+        put(&mut self.map, &slots)
+    }
+
+    pub fn is_whole(&self) -> bool {
+        self.cache.is_none()
+    }
+
+    /// Notes which experts `used` at a time were chosen, and says whether one of them has no slot.
+    pub fn note(&mut self, chosen: &[u16], used: usize, counts: &mut Counts) -> bool {
+        let Some(cache) = &mut self.cache else { return false };
+        let misses = chosen.iter().filter(|&&expert| cache.slot(expert as usize).is_none()).count();
+        counts.uses += chosen.len();
+        counts.misses += misses;
+        for token in chosen.chunks_exact(used) {
+            cache.used(token);
+        }
+        misses > 0
+    }
+
+    /// The experts without a slot, with the tokens that chose them and their shares.
+    pub fn missing(&self, chosen: &[u16], shares: &[f32], used: usize) -> BTreeMap<usize, Vec<(usize, f32)>> {
+        let mut own: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
+        if let Some(cache) = &self.cache {
+            for (at, &expert) in chosen.iter().enumerate() {
+                if cache.slot(expert as usize).is_none() {
+                    own.entry(expert as usize).or_default().push((at / used, shares[at]));
+                }
+            }
+        }
+        own
+    }
+
+    /// Moves up to `most` experts in, where others are used less.
+    #[unconfined]
+    pub fn move_in(&mut self, most: usize, source: &impl Source, counts: &mut Counts) -> Result<(), CardError> {
+        let mut changes = 0;
+        if let (Some(cache), Some(experts)) = (&mut self.cache, &self.experts) {
+            while changes < most {
+                let Some(change) = cache.best_change(1.0) else { break };
+                let own = source.expert(change.expert)?;
+                cache.start(change);
+                if !experts.fill(change.slot as u32, own.gate.as_ref().map(|gate| gate.bytes()), own.up.bytes(), own.down.bytes())? {
+                    return Err(CardError::Place("a slot"));
+                }
+                cache.finish(change);
+                changes += 1;
+            }
+        }
+        if changes > 0 {
+            self.put_map()?;
+            counts.copies += changes;
+        }
+        Ok(())
+    }
+
+    /// For tests: reads all slots and the map back. Gives how many slots there are, how many hold other bytes than their
+    /// expert, and how many experts have another slot in the card's map.
+    #[unconfined]
+    pub fn check(&self, source: &impl Source) -> Result<(usize, usize, usize), CardError> {
+        let (mut all, mut wrong, mut lost) = (0, 0, 0);
+        let Some(experts) = &self.experts else { return Ok((0, 0, 0)) };
+        let map = words(&self.map, self.count)?;
+        for number in 0..self.count {
+            let slot = match &self.cache { Some(cache) => cache.slot(number), None => Some(number) };
+            if map[number] != slot.map_or(NOWHERE, |slot| slot as u32) { lost += 1; }
+            if let Some(slot) = slot {
+                let own = source.expert(number)?;
+                all += 1;
+                if !experts.holds(slot as u32, own.gate.as_ref().map(|gate| gate.bytes()), own.up.bytes(), own.down.bytes())? { wrong += 1; }
+            }
+        }
+        Ok((all, wrong, lost))
+    }
+}

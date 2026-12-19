@@ -6,9 +6,9 @@
 //! SPLIT `plan` lets the planner choose the split and the slots, and prints its table.
 //! With `time` it measures each part of the pass after the first 8 new tokens of a text.
 
-use cards::{Cards, Place, arrange};
-use memory::Budget;
-use qwen4::{Model, Trace, Workers};
+use cards::{CardError, Engine, NemoChonk, Qwen4, Split};
+use compute::Workers;
+use shards::{LoadError, Trace};
 use std::time::Instant;
 
 struct Nothing;
@@ -29,31 +29,33 @@ fn best(scores: &[f32]) -> u32 {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    match run::<Qwen4>(&args) {
+        Err(CardError::Load(LoadError::WrongModel)) => run::<NemoChonk>(&args).unwrap(),
+        done => done.unwrap(),
+    }
+}
+
+#[unconfined]
+fn run<E: Engine>(args: &[String]) -> Result<(), CardError> {
     let number = |at: usize| args[at].parse::<usize>().unwrap();
     let start = Instant::now();
-    let mut model = Model::open(&args[1..3]).unwrap();
     let free = cpu::available_memory().unwrap().saturating_sub(4 << 30);
-    model.load(&mut Budget::new(free as usize)).unwrap();
+    let split = if args[5] == "plan" { Split::Planned } else { Split::ByHand { first: number(5), slots: [number(6), number(7)] } };
+    let before = gpu::cards().unwrap();
+    let (mut cards, plan) = E::open(&args[1..3], split, number(8), number(9), free)?;
     let mut workers = Workers::new(8);
-    let places: Vec<Place> = if args[5] == "plan" {
-        let (places, plan) = arrange(&model, number(8), number(9), free).unwrap();
+    if let Some(plan) = plan {
         eprintln!("place: dense, state, experts, scratch and spare, total, free before");
-        for (which, card) in gpu::cards().unwrap().iter().enumerate().take(plan.on_gpu.len()) {
+        for (which, card) in before.iter().enumerate().take(plan.on_gpu.len()) {
             let [dense, state, experts, scratch] = plan.on_gpu[which];
-            let slots: Vec<usize> = places.iter().filter(|place| place.device == card.device).map(|place| place.slots).collect();
-            eprintln!("card {}: {dense} {state} {experts} {scratch} {} {}, {} blocks with {} to {} slots", card.device,
-                dense + state + experts + scratch, card.free, slots.len(), slots.iter().min().unwrap_or(&0), slots.iter().max().unwrap_or(&0));
+            let slots: Vec<usize> = cards.places().iter().filter(|place| place.device == card.device).map(|place| place.slots).collect();
+            let own = || slots.iter().filter(|&&slots| slots > 0);
+            eprintln!("card {}: {dense} {state} {experts} {scratch} {} {}, {} blocks, {} with {} to {} slots", card.device,
+                dense + state + experts + scratch, card.free, slots.len(), own().count(), own().min().unwrap_or(&0), own().max().unwrap_or(&0));
         }
         eprintln!("RAM: {} of {free}, pool {:?}; disk: {}; crossings a token: {}", plan.ram, plan.pool, plan.disk,
             plan.gpu.windows(2).filter(|pair| pair[0] != pair[1]).count());
-        places
-    } else {
-        (0..model.config.blocks).map(|block| {
-            let first = block < number(5);
-            Place { device: if first { 0 } else { 1 }, slots: number(if first { 6 } else { 7 }) }
-        }).collect()
-    };
-    let mut cards = Cards::load(&model, &places, number(8), number(9)).unwrap();
+    }
     eprintln!("loaded in {:.1} s, {:?} bytes in swap", start.elapsed().as_secs_f64(), cpu::own_swap());
     for card in gpu::cards().unwrap() {
         eprintln!("card {}: {} MiB free", card.device, card.free >> 20);
@@ -63,20 +65,20 @@ fn main() {
         let ids: Vec<u32> = line.split_whitespace().map(|word| word.parse().unwrap()).collect();
         let mut sequence = cards.sequence().unwrap();
         let start = Instant::now();
-        let mut scores = cards.read(&mut model, &mut workers, &mut sequence, &ids, false, &mut Nothing).unwrap();
+        let mut scores = cards.read(&mut workers, &mut sequence, &ids, false, &mut Nothing).unwrap();
         read += ids.len();
         reading += start.elapsed().as_secs_f64();
         let mut tokens = vec![best(&scores)];
         let start = Instant::now();
         while tokens.len() < number(4) {
-            if args.len() > 10 && tokens.len() == 8 { cards.time(); }
+            if args.len() > 10 && tokens.len() == 8 { cards.counts().time(); }
             let last = [tokens[tokens.len() - 1]];
-            scores = cards.read(&mut model, &mut workers, &mut sequence, &last, false, &mut Nothing).unwrap();
+            scores = cards.read(&mut workers, &mut sequence, &last, false, &mut Nothing).unwrap();
             tokens.push(best(&scores));
             written += 1;
         }
         writing += start.elapsed().as_secs_f64();
-        if let Some(timer) = cards.timer.take() {
+        if let Some(timer) = cards.counts().timer.take() {
             for (part, seconds) in &timer.parts {
                 eprintln!("{part}: {:.2} ms a token", seconds * 1000.0 / (number(4) - 8) as f64);
             }
@@ -84,5 +86,7 @@ fn main() {
         println!("{}", tokens.iter().map(|token| token.to_string()).collect::<Vec<String>>().join(" "));
     }
     eprintln!("read {read} tokens at {:.1}/s, wrote {written} at {:.1}/s", read as f64 / reading, written as f64 / writing);
-    eprintln!("{:.2}% of {} uses had a slot, where not all have one, {} copies to the cards", 100.0 - 100.0 * cards.misses as f64 / cards.uses.max(1) as f64, cards.uses, cards.copies);
+    let counts = cards.counts();
+    eprintln!("{:.2}% of {} uses had a slot, where not all have one, {} copies to the cards", 100.0 - 100.0 * counts.misses as f64 / counts.uses.max(1) as f64, counts.uses, counts.copies);
+    Ok(())
 }

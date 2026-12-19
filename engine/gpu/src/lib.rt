@@ -6,6 +6,7 @@ use gguf::Quant;
 use std::sync::Arc;
 
 pub mod layers;
+pub mod nemochonk;
 mod split;
 
 pub use split::split;
@@ -76,6 +77,17 @@ mod shim {
                 × ((n * used) * 4 ≤ slots.now.len)
                 × ((n * (gates.now.blocks * gates.now.block_len)) * 4 ≤ x.now.len)
                 × (((n * used) * gates.now.rows) * 4 ≤ out.now.len)
+            };
+        pub safe fn shim_inner_square(
+            weights: &Allocation, ups: &Packed, room: u32, slots: &Allocation, x: &Allocation, out: &Allocation, n: u32, used: u32,
+        ) -> u32
+            requires {
+                (slots.now.device ≡ weights.now.device) × (x.now.device ≡ weights.now.device)
+                × (out.now.device ≡ weights.now.device)
+                × (ups.now.at + room * (ups.now.rows * (ups.now.blocks * ups.now.block_size)) ≤ weights.now.len)
+                × ((n * used) * 4 ≤ slots.now.len)
+                × ((n * (ups.now.blocks * ups.now.block_len)) * 4 ≤ x.now.len)
+                × (((n * used) * ups.now.rows) * 4 ≤ out.now.len)
             };
         pub safe fn shim_outer(
             weights: &Allocation, downs: &Packed, room: u32, slots: &Allocation, shares: &Allocation, x: &Allocation, out: &Allocation,
@@ -281,10 +293,11 @@ impl Matrix {
     }
 }
 
-/// Experts in slots: for each of the three matrices, those of all slots lie one after another.
+/// Experts in slots: for each of the matrices, those of all slots lie one after another. Without a gate, the inner values
+/// are clamped and squared.
 #[derive(Drop)]
 pub struct Experts {
-    gates: Matrix,
+    gates: Option<Matrix>,
     ups: Matrix,
     downs: Matrix,
     room: u32,
@@ -321,25 +334,35 @@ fn is_in_slot(matrix: &Matrix, slot: u32, bytes: &[u8]) -> Result<bool, CudaErro
 
 impl Experts {
     /// Whether a slot holds this expert, byte for byte. For tests.
-    pub fn holds(&self, slot: u32, gate: &[u8], up: &[u8], down: &[u8]) -> Result<bool, CudaError> {
+    pub fn holds(&self, slot: u32, gate: Option<&[u8]>, up: &[u8], down: &[u8]) -> Result<bool, CudaError> {
         if slot >= self.room {
             return Ok(false);
         }
-        Ok(is_in_slot(&self.gates, slot, gate)? && is_in_slot(&self.ups, slot, up)? && is_in_slot(&self.downs, slot, down)?)
+        let same = match (&self.gates, gate) {
+            (Some(gates), Some(gate)) => is_in_slot(gates, slot, gate)?,
+            (None, None) => true,
+            _ => false,
+        };
+        Ok(same && is_in_slot(&self.ups, slot, up)? && is_in_slot(&self.downs, slot, down)?)
     }
 
     /// The matrices are those of slot 0.
-    pub fn new(gates: Matrix, ups: Matrix, downs: Matrix, room: u32) -> Experts {
+    pub fn new(gates: Option<Matrix>, ups: Matrix, downs: Matrix, room: u32) -> Experts {
         Experts { gates, ups, downs, room }
     }
 
     /// Puts an expert into a slot, after the kernels that were started before. False if it doesn't fit there, and then the slot
     /// may hold parts of both.
-    pub fn fill(&self, slot: u32, gate: &[u8], up: &[u8], down: &[u8]) -> Result<bool, CudaError> {
+    pub fn fill(&self, slot: u32, gate: Option<&[u8]>, up: &[u8], down: &[u8]) -> Result<bool, CudaError> {
         if slot >= self.room {
             return Ok(false);
         }
-        Ok(put_in_slot(&self.gates, slot, gate)? && put_in_slot(&self.ups, slot, up)? && put_in_slot(&self.downs, slot, down)?)
+        let put = match (&self.gates, gate) {
+            (Some(gates), Some(gate)) => put_in_slot(gates, slot, gate)?,
+            (None, None) => true,
+            _ => false,
+        };
+        Ok(put && put_in_slot(&self.ups, slot, up)? && put_in_slot(&self.downs, slot, down)?)
     }
 
     /// The results of `used` experts for each of `n` tokens, with their shares. `inner` is scratch. With `adds` they are
@@ -347,31 +370,41 @@ impl Experts {
     pub fn run(
         &self, slots: &Buffer, shares: &Buffer, x: &Buffer, inner: &Buffer, out: &Buffer, n: u32, used: u32, adds: bool,
     ) -> Result<(), Refused> {
-        let (gates, ups, downs) = (&self.gates.it, &self.ups.it, &self.downs.it);
-        let weights = &self.gates.buffer.it;
+        let (ups, downs) = (&self.ups.it, &self.downs.it);
+        let weights = &self.ups.buffer.it;
         let down_weights = &self.downs.buffer.it;
-        let Some(columns) = gates.blocks.checked_mul(gates.block_len) else { return Err(Refused::Place("experts")) };
+        let Some(columns) = ups.blocks.checked_mul(ups.block_len) else { return Err(Refused::Place("experts")) };
         let Some(down_columns) = downs.blocks.checked_mul(downs.block_len) else { return Err(Refused::Place("experts")) };
         let chosen = n as u64 * used as u64;
-        // All of them have to be parts of one buffer.
-        let fits = self.ups.buffer.it.address == weights.address
-            && copies_fit(weights, gates, self.room)
-            && copies_fit(weights, ups, self.room)
+        let fits = copies_fit(weights, ups, self.room)
             && copies_fit(down_weights, downs, self.room)
-            && ups.rows == gates.rows
-            && ups.blocks == gates.blocks
-            && down_columns == gates.rows
+            && down_columns == ups.rows
             && layers::fits1(&slots.it, weights.device, chosen)
             && layers::fits1(&slots.it, down_weights.device, chosen)
             && layers::fits1(&shares.it, down_weights.device, chosen)
             && layers::fits2(&x.it, weights.device, n as u64, columns)
-            && layers::fits2(&inner.it, weights.device, chosen, gates.rows)
+            && layers::fits2(&inner.it, weights.device, chosen, ups.rows)
             && layers::fits2(&inner.it, down_weights.device, chosen, down_columns)
             && layers::fits2(&out.it, down_weights.device, n as u64, downs.rows);
         if !fits {
             return Err(Refused::Place("experts"));
         }
-        started(shim::shim_inner(weights, gates, ups, self.room, &slots.it, &x.it, &inner.it, n, used))?;
+        match &self.gates {
+            Some(gates) => {
+                // The gates have to be a part of the same buffer.
+                let (from, gates) = (&gates.buffer.it, &gates.it);
+                let same = from.address == weights.address
+                    && copies_fit(weights, gates, self.room)
+                    && ups.rows == gates.rows
+                    && ups.blocks == gates.blocks
+                    && ups.block_len == gates.block_len;
+                if !same {
+                    return Err(Refused::Place("experts"));
+                }
+                started(shim::shim_inner(weights, gates, ups, self.room, &slots.it, &x.it, &inner.it, n, used))?;
+            }
+            None => started(shim::shim_inner_square(weights, ups, self.room, &slots.it, &x.it, &inner.it, n, used))?,
+        }
         let adds = if adds { 1 } else { 0 };
         started(shim::shim_outer(down_weights, downs, self.room, &slots.it, &shares.it, &inner.it, &out.it, n, used, adds))
     }

@@ -1,11 +1,11 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 //! `check check SHARD1 SHARD2 IDS OUT [DETAIL] [keep]`: the same files as tests/qwen4's `pass check` writes, from the pass on the
-//! cards, so that tools/check_qwen4.py and tools/check_greedy.py can check it too. The planner places the model.
+//! cards, with whichever model it is, so that tools/check_qwen4.py and tools/check_greedy.py can check it too. The planner places the model.
 
-use cards::{Cards, arrange};
-use memory::Budget;
-use qwen4::{Model, Trace, Workers};
+use cards::{CardError, Engine, NemoChonk, Qwen4, Split};
+use compute::Workers;
+use shards::{LoadError, Trace};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
@@ -23,7 +23,6 @@ struct Files {
     /// For each block the streams after it, and the router's scores.
     hidden: BTreeMap<(usize, bool), File>,
     last: File,
-    blocks: usize,
 }
 
 impl Files {
@@ -38,7 +37,7 @@ impl Files {
 
 impl Trace for Files {
     fn see(&mut self, _: usize, block: usize, part: &str, values: &[f32]) {
-        if part == "final" && block == self.blocks {
+        if part == "final" {
             self.last.write_all(&bytes_of(values)).unwrap();
         } else if self.detail.is_empty() {
             return;
@@ -68,16 +67,22 @@ fn bytes_of(values: &[f32]) -> Vec<u8> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let mut model = Model::open(&args[2..4]).unwrap();
+    match run::<Qwen4>(&args) {
+        Err(CardError::Load(LoadError::WrongModel)) => run::<NemoChonk>(&args).unwrap(),
+        done => done.unwrap(),
+    }
+}
+
+#[unconfined]
+fn run<E: Engine>(args: &[String]) -> Result<(), CardError> {
     let free = cpu::available_memory().unwrap().saturating_sub(4 << 30);
-    model.load(&mut Budget::new(free as usize)).unwrap();
+    let (mut cards, _) = E::open(&args[2..4], Split::Planned, BATCH, CONTEXT, free)?;
     let mut workers = Workers::new(8);
-    let (places, _) = arrange(&model, BATCH, CONTEXT, free).unwrap();
-    let mut cards = Cards::load(&model, &places, BATCH, CONTEXT).unwrap();
+    let words = cards.vocabulary();
     let detail = if args.len() > 6 && args[6] != "keep" { args[6].split(',').map(|word| word.parse().unwrap()).collect() } else { Vec::new() };
     let mut files = Files {
         folder: args[5].clone(), detail, text: 0, parts: BTreeMap::new(), hidden: BTreeMap::new(),
-        last: File::create(&format!("{}/final.bin", args[5])).unwrap(), blocks: model.config.blocks,
+        last: File::create(&format!("{}/final.bin", args[5])).unwrap(),
     };
     let mut top = File::create(&format!("{}/top.txt", args[5])).unwrap();
     let start = Instant::now();
@@ -85,8 +90,8 @@ fn main() {
         let text: Vec<u32> = line.split_whitespace().map(|word| word.parse().unwrap()).collect();
         let mut sequence = cards.sequence().unwrap();
         for (part, tokens) in text.chunks(BATCH).enumerate() {
-            let scores = cards.read(&mut model, &mut workers, &mut sequence, tokens, true, &mut files).unwrap();
-            for (i, scores) in scores.chunks_exact(model.vocabulary()).enumerate() {
+            let scores = cards.read(&mut workers, &mut sequence, tokens, true, &mut files).unwrap();
+            for (i, scores) in scores.chunks_exact(words).enumerate() {
                 let next = text.get(part * BATCH + i + 1).copied();
                 top.write_all(describe(scores, next).as_bytes()).unwrap();
             }
@@ -94,8 +99,9 @@ fn main() {
         files.end_text();
     }
     eprintln!("{} ms, {:?} bytes in swap", start.elapsed().as_millis(), cpu::own_swap());
-    let (all, wrong, lost) = cards.check_slots(&mut model).unwrap();
-    eprintln!("{all} slots read back, {wrong} with wrong bytes, {lost} experts at another place in the card's map, {} copies made", cards.copies);
+    let (all, wrong, lost) = cards.check_slots()?;
+    eprintln!("{all} slots read back, {wrong} with wrong bytes, {lost} experts at another place in the card's map, {} copies made", cards.counts().copies);
+    Ok(())
 }
 
 fn best(scores: &[f32], count: usize) -> Vec<usize> {

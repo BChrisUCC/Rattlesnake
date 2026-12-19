@@ -1,0 +1,97 @@
+#![dialect(Rust)]
+//! What a model on the cards can do, whichever it is.
+
+use crate::block::CardError;
+use compute::Workers;
+use planner::Plan;
+use shards::Trace;
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+/// Where a block goes, and how many experts have room there.
+#[derive(Clone)]
+pub struct Place {
+    pub device: i32,
+    pub slots: usize,
+}
+
+/// How long each part of the pass takes, summed over blocks. Waits for the card after each, so the whole is slower.
+pub struct Timer {
+    last: Instant,
+    pub parts: BTreeMap<String, f64>,
+}
+
+#[derive(Default)]
+pub struct Counts {
+    pub timer: Option<Timer>,
+    /// Uses of experts in the blocks where not all have a slot, those that had none, and copies to the cards.
+    pub uses: usize,
+    pub misses: usize,
+    pub copies: usize,
+}
+
+impl Counts {
+    /// Starts to measure.
+    #[unconfined]
+    pub fn time(&mut self) {
+        self.timer = Some(Timer { last: Instant::now(), parts: BTreeMap::new() });
+    }
+
+    #[unconfined]
+    pub fn restart(&mut self) {
+        if let Some(timer) = &mut self.timer {
+            timer.last = Instant::now();
+        }
+    }
+
+    #[unconfined]
+    pub fn tick(&mut self, device: i32, part: &str) -> Result<(), CardError> {
+        if let Some(timer) = &mut self.timer {
+            gpu::wait(device)?;
+            let now = Instant::now();
+            *timer.parts.entry(format!("card {device} {part}")).or_insert(0.0) += (now - timer.last).as_secs_f64();
+            timer.last = now;
+        }
+        Ok(())
+    }
+}
+
+/// How the blocks are placed. By hand, the first blocks go to card 0 and the others to card 1, with so many slots each.
+#[derive(Clone, Copy)]
+pub enum Split {
+    Planned,
+    ByHand { first: usize, slots: [usize; 2] },
+}
+
+impl Split {
+    pub(crate) fn by_hand(self, blocks: usize, has_experts: impl Fn(usize) -> bool) -> Option<Vec<Place>> {
+        let Split::ByHand { first, slots } = self else { return None };
+        Some((0..blocks).map(|block| {
+            let card = if block < first { 0 } else { 1 };
+            Place { device: card as i32, slots: if has_experts(block) { slots[card] } else { 0 } }
+        }).collect())
+    }
+}
+
+pub trait Engine: Sized {
+    /// One text, and what each block remembers of it.
+    type Sequence;
+
+    /// Loads a model, and takes at most `ram` bytes of the computer's memory. `batch` is the most tokens at once, and
+    /// `context` in a text. `LoadError::WrongModel` comes before anything is loaded.
+    #[unconfined]
+    fn open(paths: &[String], split: Split, batch: usize, context: usize, ram: u64) -> Result<(Self, Option<Plan>), CardError>;
+    fn places(&self) -> &[Place];
+    fn vocabulary(&self) -> usize;
+    fn counts(&mut self) -> &mut Counts;
+    fn sequence(&self) -> Result<Self::Sequence, CardError>;
+    /// Reads the next tokens of a text. Gives the scores of all tokens, or only of the last one.
+    #[unconfined]
+    fn read(
+        &mut self, workers: &mut Workers, sequence: &mut Self::Sequence, tokens: &[u32], all: bool, trace: &mut impl Trace,
+    ) -> Result<Vec<f32>, CardError>;
+    /// For tests: how many slots there are, how many hold other bytes than their expert, and how many experts have another
+    /// slot in the card's map.
+    #[unconfined]
+    fn check_slots(&mut self) -> Result<(usize, usize, usize), CardError>;
+}

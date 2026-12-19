@@ -1,23 +1,24 @@
 #![dialect(Rust)]
 //! Lets the planner choose where each block goes, from what is free on the cards right now.
 
-use crate::block::{CardError, State};
-use crate::pass::Place;
-use crate::scratch::Scratch;
+use crate::block::CardError;
+use crate::engine::Place;
+use gguf::Gguf;
+use gpu::CudaError;
 use planner::{Gpu, Machine, Plan, needs, plan};
-use qwen4::Model;
 
 /// Stays free on each card, for the driver and because it hands out small buffers in larger pieces.
 pub const SPARE: u64 = 256 << 20;
 
-/// The places, and the plan that they come from. `ram` is the most that the engine may take of the computer's memory.
-#[unconfined]
-pub fn arrange(model: &Model, batch: usize, context: usize, ram: u64) -> Result<(Vec<Place>, Plan), CardError> {
-    let config = &model.config;
-    let headers = model.files.headers();
-    let Some(mut needs) = needs(&headers, context as u64) else { return Err(CardError::Place("a plan for this model")) };
-    for (block, recurrent) in needs.blocks.iter_mut().zip(&config.is_recurrent) {
-        block.state = State::bytes(config, *recurrent, context);
+/// The places, and the plan that they come from. `states` has the bytes that each block remembers of a text, `scratch`
+/// makes the room for the values between the kernels on a card, and `scores` is what the scores of a batch take. `ram` is
+/// the most that the engine may take of the computer's memory.
+pub fn arrange<S>(
+    headers: &[&Gguf], states: &[u64], context: usize, scores: u64, ram: u64, scratch: impl Fn(i32) -> Result<S, CudaError>,
+) -> Result<(Vec<Place>, Plan), CardError> {
+    let Some(mut needs) = needs(headers, context as u64) else { return Err(CardError::Place("a plan for this model")) };
+    for (block, &state) in needs.blocks.iter_mut().zip(states) {
+        block.state = state;
     }
     let mut gpus = Vec::new();
     let mut devices = Vec::new();
@@ -26,10 +27,9 @@ pub fn arrange(model: &Model, batch: usize, context: usize, ram: u64) -> Result<
             break;
         }
         // The real room for the values between the kernels: made once to see what it takes.
-        let scratch = Scratch::new(config, card.device, batch, context)?;
+        let made = scratch(card.device)?;
         let left = gpu::cards()?.iter().find(|other| other.device == card.device).map_or(0, |card| card.free);
-        drop(scratch);
-        let scores = (batch * model.vocabulary() * 4) as u64;
+        drop(made);
         // Speeds from docs/HOST_PROBE.md.
         let speed = if card.capability >= 86 { 580e9 } else { 454e9 };
         gpus.push(Gpu { name: format!("card {}", card.device), free: card.free, scratch: card.free.saturating_sub(left) + scores + SPARE, speed });

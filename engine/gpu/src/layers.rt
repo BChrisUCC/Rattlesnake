@@ -134,7 +134,7 @@ mod shim {
                 × (before + n ≤ rooms * group)
             };
         pub safe fn shim_attend(
-            queries: &Allocation, keys: &Allocation, values: &Allocation, chosen: &Allocation, weights: &Allocation, parts: &Allocation, out: &Allocation, n: u32, before: u32, kv_heads: u32, shared: u32, size: u32, capacity: u32, group: u32, most: u32, chunks: u32,
+            queries: &Allocation, keys: &Allocation, values: &Allocation, chosen: &Allocation, weights: &Allocation, parts: &Allocation, out: &Allocation, n: u32, before: u32, kv_heads: u32, shared: u32, size: u32, capacity: u32, group: u32, most: u32, chunks: u32, gated: u32,
         ) -> u32
             requires {
                 (keys.now.device ≡ queries.now.device)
@@ -143,7 +143,7 @@ mod shim {
                 × (weights.now.device ≡ queries.now.device)
                 × (parts.now.device ≡ queries.now.device)
                 × (out.now.device ≡ queries.now.device)
-                × ((n * ((kv_heads * shared) * ((2 * size)))) * 4 ≤ queries.now.len)
+                × ((n * ((kv_heads * shared) * (((1 + gated) * size)))) * 4 ≤ queries.now.len)
                 × ((kv_heads * (capacity * size)) * 4 ≤ keys.now.len)
                 × ((kv_heads * (capacity * size)) * 4 ≤ values.now.len)
                 × ((n * (most + 1)) * 4 ≤ chosen.now.len)
@@ -211,6 +211,13 @@ pub(crate) fn fits2(it: &Allocation, device: i32, a: u64, b: u64) -> bool
 {
     let Some(all) = a.checked_mul(b) else { return false };
     fits1(it, device, all)
+}
+
+pub(crate) fn fits4(it: &Allocation, device: i32, a: u64, b: u64, c: u64, d: u64) -> bool
+    ensures { result ≡ true → (it.now.device ≡ device) × ((a * (b * (c * d))) * 4 ≤ it.now.len) }
+{
+    let Some(all) = c.checked_mul(d) else { return false };
+    fits3(it, device, a, b, all)
 }
 
 pub(crate) fn fits3(it: &Allocation, device: i32, a: u64, b: u64, c: u64) -> bool
@@ -373,11 +380,11 @@ pub fn choose(
     started(shim::shim_choose(&queries.it, &groups.it, &scores.it, &chosen.it, n, before, heads, size, group, most, rooms))
 }
 
-/// Attention over the chosen tokens.
+/// Attention over the chosen tokens. With `gated` at 1, a gate follows each query.
 pub fn attend(
-    queries: &Buffer, keys: &Buffer, values: &Buffer, chosen: &Buffer, weights: &Buffer, parts: &Buffer, out: &Buffer, n: u32, before: u32, kv_heads: u32, shared: u32, size: u32, capacity: u32, group: u32, most: u32, chunks: u32,
+    queries: &Buffer, keys: &Buffer, values: &Buffer, chosen: &Buffer, weights: &Buffer, parts: &Buffer, out: &Buffer, n: u32, before: u32, kv_heads: u32, shared: u32, size: u32, capacity: u32, group: u32, most: u32, chunks: u32, gated: u32,
 ) -> Result<(), Refused> {
-    let fits = fits3(&queries.it, queries.it.device, n as u64, kv_heads as u64*shared as u64, 2*size as u64)
+    let fits = fits3(&queries.it, queries.it.device, n as u64, kv_heads as u64*shared as u64, (1+gated as u64)*size as u64)
         && fits3(&keys.it, queries.it.device, kv_heads as u64, capacity as u64, size as u64)
         && fits3(&values.it, queries.it.device, kv_heads as u64, capacity as u64, size as u64)
         && fits2(&chosen.it, queries.it.device, n as u64, most as u64+1)
@@ -389,7 +396,7 @@ pub fn attend(
     if !fits {
         return Err(Refused::Place("attend"));
     }
-    started(shim::shim_attend(&queries.it, &keys.it, &values.it, &chosen.it, &weights.it, &parts.it, &out.it, n, before, kv_heads, shared, size, capacity, group, most, chunks))
+    started(shim::shim_attend(&queries.it, &keys.it, &values.it, &chosen.it, &weights.it, &parts.it, &out.it, n, before, kv_heads, shared, size, capacity, group, most, chunks, gated))
 }
 
 /// How much of the table's value each stream takes.
