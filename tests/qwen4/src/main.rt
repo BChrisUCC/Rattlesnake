@@ -2,11 +2,13 @@
 #![dialect(Rust)]
 //! Runs Qwen4's forward pass, for tools/check_qwen4.py to compare with the reference.
 //!
-//! `pass check SHARD1 SHARD2 IDS OUT DETAIL`: one line of token numbers for each text. Writes the hidden states after
+//! `pass check SHARD1 SHARD2 IDS OUT [DETAIL] [keep]`: one line of token numbers for each text. Writes the hidden states after
 //! each block, the final ones and the parts of the texts whose numbers are in DETAIL (as `0,3`) to the folder OUT.
 //! Without DETAIL only the final ones.
-//! `pass write SHARD1 SHARD2 IDS COUNT [keep]`: continues each text with the most likely tokens.
+//! `pass write SHARD1 SHARD2 IDS COUNT [keep]`: continues each text with the most likely tokens. With
+//! `keep` the model is loaded first, if it fits in the RAM.
 
+use memory::Budget;
 use qwen4::{Model, Sequence, Trace, Workers};
 use std::fs::File;
 use std::io::Write;
@@ -78,11 +80,20 @@ fn main() {
     if args.len() < 6 {
         fail("usage: pass check|write SHARD1 SHARD2 IDS OUT|COUNT [DETAIL|keep]");
     }
-    let keep = args.len() > 6 && args[6] == "keep";
-    let mut model = match Model::open(&args[2..4], keep) {
+    let keep = args[args.len() - 1] == "keep";
+    let mut model = match Model::open(&args[2..4]) {
         Ok(model) => model,
         Err(error) => fail(&format!("{error:?}")),
     };
+    if keep {
+        // What is free now, less 4 GiB for the rest of the machine.
+        let free = cpu::available_memory().unwrap_or(0).saturating_sub(4 << 30);
+        let start = Instant::now();
+        if let Err(error) = model.load(&mut Budget::new(free as usize)) {
+            fail(&format!("{error:?}, with {free} bytes to use"));
+        }
+        eprintln!("loaded in {} ms, {:?} bytes of it in swap", start.elapsed().as_millis(), cpu::own_swap());
+    }
     let mut texts: Vec<Vec<u32>> = Vec::new();
     for line in std::fs::read_to_string(&args[4]).unwrap().lines() {
         texts.push(line.split_whitespace().map(|word| word.parse().unwrap()).collect());
@@ -91,7 +102,7 @@ fn main() {
     let mut sequences: Vec<Sequence> = texts.iter().map(|_| Sequence::new(&model.config)).collect();
     let start = Instant::now();
     if args[1] == "check" {
-        let detail = if args.len() > 6 { args[6].split(',').map(|word| word.parse().unwrap()).collect() } else { Vec::new() };
+        let detail = if args.len() > 6 && args[6] != "keep" { args[6].split(',').map(|word| word.parse().unwrap()).collect() } else { Vec::new() };
         let mut files = Files { folder: args[5].clone(), detail, hidden: None, experts: Experts(File::create(&format!("{}/experts.bin", args[5])).unwrap()) };
         let last = match model.read(&mut workers, &mut sequences, &texts, true, &mut files) {
             Ok(last) => last,

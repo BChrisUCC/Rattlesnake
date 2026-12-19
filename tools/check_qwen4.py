@@ -12,7 +12,7 @@ files = sorted(glob.glob(os.path.join(shards, '*.gguf')))
 os.makedirs(work, exist_ok=True)
 if '--reuse' not in sys.argv:
     with open(os.path.join(work, 'ids'), 'w') as f: f.writelines(' '.join(map(str, p['ids'])) + '\n' for p in prompts)
-    subprocess.run([program, 'check', *files, os.path.join(work, 'ids'), work] + ([] if '--final' in sys.argv else [','.join(map(str, DETAIL))]), check=True)
+    subprocess.run([program, 'check', *files, os.path.join(work, 'ids'), work] + ([] if '--final' in sys.argv else [','.join(map(str, DETAIL))]) + ['keep'] * ('keep' in sys.argv), check=True)
     if '--only-run' in sys.argv: sys.exit()
 
 # The gate for quantized weights is a cosine of 0.99. Tokens below 0.99999 are listed, since each needs a reason.

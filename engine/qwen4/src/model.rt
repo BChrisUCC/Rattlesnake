@@ -11,6 +11,7 @@ use crate::table::Table;
 use files::{open_gguf, read_exact_at};
 use gguf::{Gguf, Tensor, check_shards};
 use math::Rope;
+use memory::Budget;
 use std::fs::File;
 use std::sync::Arc;
 
@@ -23,6 +24,8 @@ pub enum LoadError {
     Missing(String),
     WrongShape(String),
     CantRead(String),
+    /// This block doesn't fit in what is left of the budget.
+    TooLarge { block: usize, needs: u64, left: u64 },
 }
 
 pub struct Files {
@@ -51,6 +54,20 @@ impl Files {
         let mut bytes = vec![0u8; size];
         match read_exact_at(file, &mut bytes, tensor.start + (number * size) as u64) {
             Ok(()) => Ok(Matrix::new(tensor.quant, columns, rows, bytes)),
+            Err(_) => Err(LoadError::CantRead(String::from(name))),
+        }
+    }
+
+    /// All matrices of a tensor that has several of this shape.
+    #[unconfined]
+    pub fn several(&self, name: &str, columns: usize, rows: usize, count: usize) -> Result<Vec<Matrix>, LoadError> {
+        let (file, tensor) = self.find(name)?;
+        if tensor.shape != [columns as u64, rows as u64, count as u64, 1] {
+            return Err(LoadError::WrongShape(String::from(name)));
+        }
+        let mut bytes = vec![0u8; tensor.size as usize];
+        match read_exact_at(file, &mut bytes, tensor.start) {
+            Ok(()) => Ok(Matrix::several(tensor.quant, columns, rows, count, bytes)),
             Err(_) => Err(LoadError::CantRead(String::from(name))),
         }
     }
@@ -109,16 +126,16 @@ pub struct Model {
     pub config: Config,
     pub rope: Rope,
     pub files: Arc<Files>,
-    /// Blocks that were read. Without `keep`, each is dropped when the next one is needed.
+    /// Blocks that were read. Until `load`, each is dropped when the next one is needed.
     blocks: Vec<Option<Arc<Block>>>,
-    keep: bool,
+    loaded: bool,
     vocabulary: usize,
 }
 
 impl Model {
-    /// `keep` holds the whole model in memory. Without it, a pass reads every block again and needs about 1 GB.
+    /// Reads only the headers. Before `load`, a pass reads every block again and needs about 1 GB.
     #[unconfined]
-    pub fn open(paths: &[String], keep: bool) -> Result<Model, LoadError> {
+    pub fn open(paths: &[String]) -> Result<Model, LoadError> {
         let (mut opened, mut headers) = (Vec::new(), Vec::new());
         for path in paths {
             match open_gguf(path) {
@@ -137,11 +154,47 @@ impl Model {
         let (_, output) = files.find("output.weight")?;
         let rope = Rope::new(config.rope_base as f64, config.rope_size);
         let blocks = (0..config.blocks).map(|_| None).collect();
-        Ok(Model { config, rope, files, blocks, keep, vocabulary: output.shape[1] as usize })
+        Ok(Model { config, rope, files, blocks, loaded: false, vocabulary: output.shape[1] as usize })
     }
 
     pub fn vocabulary(&self) -> usize {
         self.vocabulary
+    }
+
+    /// Bytes of all weights of a block.
+    fn size_of(&self, block: usize) -> u64 {
+        let start = format!("blk.{block}.");
+        let mut size = 0;
+        for header in &self.files.headers {
+            for tensor in header.tensors() {
+                if let Some(name) = header.bytes_if_in(tensor.name) {
+                    if name.starts_with(start.as_bytes()) {
+                        size += tensor.size;
+                    }
+                }
+            }
+        }
+        size
+    }
+
+    /// Reads all blocks and keeps them. Each block's bytes are taken from the budget before it is read, so a model that
+    /// doesn't fit is refused and never makes the machine swap.
+    #[unconfined]
+    pub fn load(&mut self, budget: &mut Budget) -> Result<(), LoadError> {
+        let all: Vec<u64> = (0..self.config.blocks).map(|block| self.size_of(block)).collect();
+        for (block, &needs) in all.iter().enumerate() {
+            if !budget.reserve(needs as usize) {
+                return Err(LoadError::TooLarge { block, needs, left: budget.left() as u64 });
+            }
+        }
+        self.loaded = true;
+        for block in 0..self.config.blocks {
+            if let Err(error) = self.block(block) {
+                self.loaded = false;
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// The first file's header, which has the tokenizer.
@@ -154,7 +207,7 @@ impl Model {
         if let Some(block) = &self.blocks[number] {
             return Ok(block.clone());
         }
-        if !self.keep {
+        if !self.loaded {
             for block in &mut self.blocks {
                 *block = None;
             }
@@ -170,7 +223,7 @@ impl Model {
                 Memory::Attention(Attention::read(config, files, &name)?)
             },
             before_experts: Mixer::read(config, files, &name("hc_ffn"))?,
-            experts: Experts::read(config, files.clone(), &name)?,
+            experts: Experts::read(self.loaded, config, files.clone(), &name)?,
         });
         self.blocks[number] = Some(block.clone());
         Ok(block)

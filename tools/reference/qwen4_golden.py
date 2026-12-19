@@ -169,7 +169,7 @@ for n in range(done, n_layers):
     np.savez(os.path.join(out, 'unfinished.npz'), **parts); os.replace(os.path.join(out, 'unfinished.npz'), os.path.join(out, f'parts_{n:02d}.npz'))
     if os.environ.get('LAST_ONLY') and n: os.remove(os.path.join(out, f'hidden_{n - 1:02d}.bin'))
     print(f'layer {n:2d} {m.layer_type:17s} {time.time()-t:6.1f}s  |h| {hidden[0].norm():.4f}  {held()} MB', flush=True)
-    if held() > 1500: os.execv(sys.executable, [sys.executable, '-u', *sys.argv])
+    if held() > int(os.environ.get('RESTART_AT', 1500)): os.execv(sys.executable, [sys.executable, '-u', *sys.argv])
 if n_layers == 40:
     mixer = build(M.Qwen4MoeTextGatedResidual, {'input_mix_weight_down.weight': W('output_hc_down.weight'),
         'input_mix_weight_up.weight': W('output_hc_up.weight'), 'hc_norm.weight': W('output_hc_norm.weight') - 1}, cfg, False)
