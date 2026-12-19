@@ -1,0 +1,128 @@
+#![dialect(Rust)]
+//! Reads the model's blocks from its files.
+
+use crate::attention::Attention;
+use crate::config::{Config, Second};
+use crate::experts::{Dense, Experts};
+use crate::recurrent::Recurrent;
+use crate::streams::{Reader, Writer};
+use compute::Matrix;
+use gguf::Gguf;
+use memory::Budget;
+use shards::{Files, LoadError};
+use std::sync::Arc;
+
+pub enum Memory {
+    Recurrent(Recurrent),
+    Attention(Attention),
+}
+
+pub enum Work {
+    Nothing,
+    Dense { input: Reader, output: Writer, layer: Dense },
+    /// `before` reads the streams before the block's mixer writes to them.
+    Experts { before: Reader, input: Reader, output: Writer, layer: Experts },
+}
+
+pub struct Block {
+    pub input: Reader,
+    pub memory: Memory,
+    pub output: Writer,
+    pub work: Work,
+}
+
+pub struct Model {
+    pub config: Config,
+    pub files: Arc<Files>,
+    /// Blocks that were read. Until `load`, each is dropped when the next one is needed.
+    blocks: Vec<Option<Arc<Block>>>,
+    loaded: bool,
+    vocabulary: usize,
+}
+
+impl Model {
+    /// Reads only the headers. Before `load`, a pass reads every block again and needs about 3 GB.
+    #[unconfined]
+    pub fn open(paths: &[String]) -> Result<Model, LoadError> {
+        let files = Arc::new(Files::open(paths)?);
+        let config = Config::read(files.header()).ok_or(LoadError::WrongModel)?;
+        let vocabulary = files.rows_of("output.weight")?;
+        let blocks = (0..config.blocks).map(|_| None).collect();
+        Ok(Model { config, files, blocks, loaded: false, vocabulary })
+    }
+
+    pub fn vocabulary(&self) -> usize {
+        self.vocabulary
+    }
+
+    /// Reads all blocks and keeps them. Their bytes are taken from the budget before, so a model that doesn't fit is
+    /// refused and never makes the machine swap.
+    #[unconfined]
+    pub fn load(&mut self, budget: &mut Budget) -> Result<(), LoadError> {
+        self.files.reserve(self.config.blocks, budget)?;
+        self.loaded = true;
+        for block in 0..self.config.blocks {
+            if let Err(error) = self.block(block) {
+                self.loaded = false;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// The first file's header, which has the tokenizer.
+    pub fn header(&self) -> &Gguf {
+        self.files.header()
+    }
+
+    #[unconfined]
+    pub fn block(&mut self, number: usize) -> Result<Arc<Block>, LoadError> {
+        if let Some(block) = &self.blocks[number] {
+            return Ok(block.clone());
+        }
+        if !self.loaded {
+            for block in &mut self.blocks {
+                *block = None;
+            }
+        }
+        let (config, files) = (&self.config, &self.files);
+        let name = |part: &str| format!("blk.{number}.{part}");
+        let reader = |shares: &str, norm: &str| Reader::read(config, files, &name(shares), &name(norm));
+        let block = Arc::new(Block {
+            input: reader("hc_attn_read.weight", "attn_norm.weight")?,
+            memory: if config.is_recurrent[number] {
+                Memory::Recurrent(Recurrent::read(config, files, &name)?)
+            } else {
+                Memory::Attention(Attention::read(config, files, &name)?)
+            },
+            output: Writer::read(config, files, &name("hc_attn"))?,
+            work: match config.second[number] {
+                Second::Nothing => Work::Nothing,
+                Second::Dense => Work::Dense {
+                    input: reader("hc_ffn_read.weight", "ffn_norm.weight")?,
+                    output: Writer::read(config, files, &name("hc_ffn"))?,
+                    layer: Dense::read(config, files, config.dense_size, "", &name)?,
+                },
+                Second::Experts => Work::Experts {
+                    before: reader("hc_moe_read.weight", "ffn_pre_exp_norm.weight")?,
+                    input: reader("hc_ffn_read.weight", "ffn_norm.weight")?,
+                    output: Writer::read(config, files, &name("hc_ffn"))?,
+                    layer: Experts::read(self.loaded, config, files.clone(), &name)?,
+                },
+            },
+        });
+        self.blocks[number] = Some(block.clone());
+        Ok(block)
+    }
+
+    #[unconfined]
+    pub fn last_reader(&self) -> Result<Reader, LoadError> {
+        Reader::read(&self.config, &self.files, "hc_head_read.weight", "output_norm.weight")
+    }
+
+    /// The matrix that turns a final hidden state into a score for each token.
+    #[unconfined]
+    pub fn output(&self) -> Result<Arc<Matrix>, LoadError> {
+        self.files.matrix("output.weight", self.config.hidden, self.vocabulary)
+    }
+}

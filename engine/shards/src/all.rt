@@ -1,0 +1,188 @@
+#![dialect(Rust)]
+
+use compute::Matrix;
+use files::{open_gguf, read_exact_at};
+use gguf::{Gguf, Quant, Tensor, check_shards};
+use memory::Budget;
+use std::fs::File;
+use std::sync::Arc;
+
+#[derive(Debug)]
+pub enum LoadError {
+    CantOpen(String),
+    BadShards,
+    /// The file is for another model, or says something that this engine can't do.
+    WrongModel,
+    /// The tensor isn't there, has another shape than the model needs, or can't be read.
+    Missing(String),
+    WrongShape(String),
+    CantRead(String),
+    /// This block doesn't fit in what is left of the budget.
+    TooLarge { block: usize, needs: u64, left: u64 },
+}
+
+pub struct Files {
+    files: Vec<File>,
+    headers: Vec<Gguf>,
+}
+
+impl Files {
+    /// Reads only the headers.
+    #[unconfined]
+    pub fn open(paths: &[String]) -> Result<Files, LoadError> {
+        let (mut files, mut headers) = (Vec::new(), Vec::new());
+        for path in paths {
+            match open_gguf(path) {
+                Ok((file, header)) => {
+                    files.push(file);
+                    headers.push(header);
+                }
+                Err(_) => return Err(LoadError::CantOpen(path.clone())),
+            }
+        }
+        if headers.is_empty() || check_shards(&headers).is_err() {
+            return Err(LoadError::BadShards);
+        }
+        Ok(Files { files, headers })
+    }
+
+    /// The first file's header, which has the tokenizer.
+    pub fn header(&self) -> &Gguf {
+        &self.headers[0]
+    }
+
+    /// Bytes of all weights of a block.
+    pub fn size_of(&self, block: usize) -> u64 {
+        let start = format!("blk.{block}.");
+        let mut size = 0;
+        for header in &self.headers {
+            for tensor in header.tensors() {
+                if let Some(name) = header.bytes_if_in(tensor.name) {
+                    if name.starts_with(start.as_bytes()) {
+                        size += tensor.size;
+                    }
+                }
+            }
+        }
+        size
+    }
+
+    /// Takes the bytes of all blocks from the budget, so that a model that doesn't fit is refused before it is read.
+    pub fn reserve(&self, blocks: usize, budget: &mut Budget) -> Result<(), LoadError> {
+        for block in 0..blocks {
+            let needs = self.size_of(block);
+            if !budget.reserve(needs as usize) {
+                return Err(LoadError::TooLarge { block, needs, left: budget.left() as u64 });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.find(name).is_ok()
+    }
+
+    /// How many rows a matrix has.
+    pub fn rows_of(&self, name: &str) -> Result<usize, LoadError> {
+        let (_, tensor) = self.find(name)?;
+        Ok(tensor.shape[1] as usize)
+    }
+
+    pub fn headers(&self) -> Vec<&Gguf> {
+        self.headers.iter().collect()
+    }
+
+    fn find(&self, name: &str) -> Result<(&File, Tensor), LoadError> {
+        for (file, header) in self.files.iter().zip(&self.headers) {
+            if let Some(tensor) = header.tensor(name.as_bytes()) {
+                return Ok((file, tensor));
+            }
+        }
+        Err(LoadError::Missing(String::from(name)))
+    }
+
+    /// Reads a part of a tensor of this shape: the matrix with this number, of those that lie one after another.
+    #[unconfined]
+    pub fn part(&self, name: &str, columns: usize, rows: usize, count: usize, number: usize) -> Result<Matrix, LoadError> {
+        let (file, tensor) = self.find(name)?;
+        if tensor.shape != [columns as u64, rows as u64, count as u64, 1] || number >= count {
+            return Err(LoadError::WrongShape(String::from(name)));
+        }
+        let size = tensor.size as usize / count;
+        let mut bytes = vec![0u8; size];
+        match read_exact_at(file, &mut bytes, tensor.start + (number * size) as u64) {
+            Ok(()) => Ok(Matrix::new(tensor.quant, columns, rows, bytes)),
+            Err(_) => Err(LoadError::CantRead(String::from(name))),
+        }
+    }
+
+    /// The bytes of a tensor of this shape, still packed.
+    #[unconfined]
+    pub fn packed(&self, name: &str, columns: usize, rows: usize, count: usize) -> Result<(Quant, Vec<u8>), LoadError> {
+        let (file, tensor) = self.find(name)?;
+        if tensor.shape != [columns as u64, rows as u64, count as u64, 1] {
+            return Err(LoadError::WrongShape(String::from(name)));
+        }
+        let mut bytes = vec![0u8; tensor.size as usize];
+        match read_exact_at(file, &mut bytes, tensor.start) {
+            Ok(()) => Ok((tensor.quant, bytes)),
+            Err(_) => Err(LoadError::CantRead(String::from(name))),
+        }
+    }
+
+    /// All matrices of a tensor that has several of this shape.
+    #[unconfined]
+    pub fn several(&self, name: &str, columns: usize, rows: usize, count: usize) -> Result<Vec<Matrix>, LoadError> {
+        let (quant, bytes) = self.packed(name, columns, rows, count)?;
+        Ok(Matrix::several(quant, columns, rows, count, bytes))
+    }
+
+    #[unconfined]
+    pub fn matrix(&self, name: &str, columns: usize, rows: usize) -> Result<Arc<Matrix>, LoadError> {
+        Ok(Arc::new(self.part(name, columns, rows, 1, 0)?))
+    }
+
+    /// A small tensor, unpacked.
+    #[unconfined]
+    pub fn numbers(&self, name: &str, columns: usize, rows: usize) -> Result<Vec<f32>, LoadError> {
+        let matrix = self.part(name, columns, rows, 1, 0)?;
+        let mut numbers = Vec::with_capacity(columns * rows);
+        for row in 0..rows {
+            numbers.extend_from_slice(&matrix.unpack(row));
+        }
+        Ok(numbers)
+    }
+
+    /// Only some rows of a large tensor, unpacked.
+    #[unconfined]
+    pub fn rows(&self, name: &str, columns: usize, wanted: &[u64]) -> Result<Vec<f32>, LoadError> {
+        let (file, tensor) = self.find(name)?;
+        let rows = tensor.shape[1];
+        if tensor.shape[0] != columns as u64 || tensor.shape[2] != 1 || wanted.iter().any(|&row| row >= rows) {
+            return Err(LoadError::WrongShape(String::from(name)));
+        }
+        let size = (tensor.size / rows) as usize;
+        let mut numbers = Vec::with_capacity(columns * wanted.len());
+        for &row in wanted {
+            let mut bytes = vec![0u8; size];
+            if read_exact_at(file, &mut bytes, tensor.start + row * size as u64).is_err() {
+                return Err(LoadError::CantRead(String::from(name)));
+            }
+            numbers.extend_from_slice(&Matrix::new(tensor.quant, columns, 1, bytes).unpack(0));
+        }
+        Ok(numbers)
+    }
+}
+
+/// Is shown the values between the blocks' parts, for tests.
+pub trait Trace {
+    /// Without this, the cards don't send the values back, which takes time.
+    fn watches(&self) -> bool {
+        true
+    }
+
+    fn see(&mut self, sequence: usize, block: usize, part: &str, values: &[f32]);
+
+    /// The experts that each token chose in a block.
+    fn chose(&mut self, sequence: usize, block: usize, experts: &[u16]);
+}

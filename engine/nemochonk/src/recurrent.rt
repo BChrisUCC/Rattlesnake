@@ -1,0 +1,133 @@
+#![dialect(Rust)]
+//! The gated delta product: linear attention whose memory is a matrix for each head. Each token first fades the matrix,
+//! then corrects three times what it holds for a key, and then reads it with the token's query.
+
+use crate::config::Config;
+use compute::{Matrix, Workers, factors};
+use math::{add_scaled, convolve, l2_normalize, multiply_by, rms_norm, scale, sigmoid, silu, softplus};
+use shards::{Files, LoadError};
+use std::sync::Arc;
+
+pub struct Recurrent {
+    queries: Arc<Matrix>,
+    keys: Arc<Matrix>,
+    values: Arc<Matrix>,
+    gate: Arc<Matrix>,
+    /// How fast each head fades, and how much each update corrects.
+    fades: Arc<Matrix>,
+    corrects: Arc<Matrix>,
+    conv: Vec<f32>,
+    speed: Vec<f32>,
+    bias: Vec<f32>,
+    norm: Vec<f32>,
+    output: Arc<Matrix>,
+}
+
+/// What a layer remembers of the tokens so far.
+pub struct RecurrentState {
+    /// The inputs of the convolution for the last tokens.
+    recent: Vec<f32>,
+    /// For each head a matrix with a row for each number of the key.
+    memory: Vec<f32>,
+}
+
+fn channels(config: &Config) -> (usize, usize, usize) {
+    let queries = config.memory_heads * config.key_size;
+    (queries, queries * config.updates, config.memory_heads * config.value_size * config.updates)
+}
+
+impl RecurrentState {
+    pub fn new(config: &Config) -> RecurrentState {
+        let (queries, keys, values) = channels(config);
+        RecurrentState {
+            recent: vec![0.0; (config.kernel - 1) * (queries + keys + values)],
+            memory: vec![0.0; config.memory_heads * config.key_size * config.value_size],
+        }
+    }
+}
+
+impl Recurrent {
+    #[unconfined]
+    pub fn read(config: &Config, files: &Files, name: &impl Fn(&str) -> String) -> Result<Recurrent, LoadError> {
+        let (queries, keys, values) = channels(config);
+        let (hidden, heads, inner) = (config.hidden, config.memory_heads, config.memory_heads * config.value_size);
+        Ok(Recurrent {
+            queries: files.matrix(&name("attn_q.weight"), hidden, queries)?,
+            keys: files.matrix(&name("attn_k.weight"), hidden, keys)?,
+            values: files.matrix(&name("attn_v.weight"), hidden, values)?,
+            gate: files.matrix(&name("attn_gate.weight"), hidden, inner)?,
+            fades: files.matrix(&name("ssm_alpha.weight"), hidden, heads)?,
+            corrects: files.matrix(&name("ssm_beta.weight"), hidden, heads * config.updates)?,
+            conv: files.numbers(&name("ssm_conv1d.weight"), config.kernel, queries + keys + values)?,
+            speed: files.numbers(&name("ssm_a.weight"), heads, 1)?,
+            bias: files.numbers(&name("ssm_dt.bias"), heads, 1)?,
+            norm: files.numbers(&name("ssm_norm.weight"), inner, 1)?,
+            output: files.matrix(&name("attn_output.weight"), inner, hidden)?,
+        })
+    }
+
+    pub fn run(&self, config: &Config, workers: &mut Workers, state: &mut RecurrentState, x: &[f32]) -> Vec<f32> {
+        let (wide_q, wide_k, wide_v) = channels(config);
+        let (heads, size, value_size) = (config.memory_heads, config.key_size, config.value_size);
+        let inputs = factors(x, config.hidden);
+        let queries = workers.multiply(&self.queries, &inputs);
+        let keys = workers.multiply(&self.keys, &inputs);
+        let values = workers.multiply(&self.values, &inputs);
+        let mut gates = workers.multiply(&self.gate, &inputs);
+        let fades = workers.multiply(&self.fades, &inputs);
+        let mut corrects = workers.multiply(&self.corrects, &inputs);
+        let mut qkv = Vec::with_capacity(inputs.len() * (wide_q + wide_k + wide_v));
+        for token in 0..inputs.len() {
+            qkv.extend_from_slice(&queries[token * wide_q..(token + 1) * wide_q]);
+            qkv.extend_from_slice(&keys[token * wide_k..(token + 1) * wide_k]);
+            qkv.extend_from_slice(&values[token * wide_v..(token + 1) * wide_v]);
+        }
+        let mut qkv = convolve(&qkv, &mut state.recent, &self.conv, config.kernel, 1);
+        silu(&mut qkv);
+        silu(&mut gates);
+        sigmoid(&mut corrects);
+
+        let mut out = gates;
+        for (token, qkv) in qkv.chunks_exact_mut(wide_q + wide_k + wide_v).enumerate() {
+            let (queries, rest) = qkv.split_at_mut(wide_q);
+            let (keys, values) = rest.split_at_mut(wide_k);
+            for query in queries.chunks_exact_mut(size) {
+                l2_normalize(query, 1e-6);
+                scale(query, 1.0 / (size as f32).sqrt());
+            }
+            for key in keys.chunks_exact_mut(size) {
+                l2_normalize(key, 1e-6);
+            }
+            for head in 0..heads {
+                let memory = &mut state.memory[head * size * value_size..(head + 1) * size * value_size];
+                let mut fade = self.speed[head] * softplus(fades[token * heads + head] + self.bias[head]);
+                if let Some(least) = config.least_fade {
+                    fade = fade.max(least);
+                }
+                scale(memory, fade.exp());
+                for update in 0..config.updates {
+                    // The file has all heads of one update before the next update.
+                    let place = update * heads + head;
+                    let key = &keys[place * size..(place + 1) * size];
+                    let mut change = values[place * value_size..(place + 1) * value_size].to_vec();
+                    for (row, &key) in memory.chunks_exact(value_size).zip(key) {
+                        add_scaled(&mut change, row, -key);
+                    }
+                    scale(&mut change, corrects[token * heads * config.updates + place]);
+                    for (row, &key) in memory.chunks_exact_mut(value_size).zip(key) {
+                        add_scaled(row, &change, key);
+                    }
+                }
+                let mut read = vec![0.0; value_size];
+                for (row, &query) in memory.chunks_exact(value_size).zip(&queries[head * size..(head + 1) * size]) {
+                    add_scaled(&mut read, row, query);
+                }
+                let place = (token * heads + head) * value_size;
+                let own = &mut out[place..place + value_size];
+                multiply_by(own, &read);
+                rms_norm(own, &self.norm[head * value_size..(head + 1) * value_size], value_size, config.epsilon);
+            }
+        }
+        workers.apply(&self.output, &out)
+    }
+}

@@ -1,0 +1,66 @@
+#![dialect(Rust)]
+//! The hidden state is several streams. Each sublayer reads one mix of them, and each stream keeps a part of itself and
+//! takes a part of the sublayer's result. All shares are fixed numbers in the file.
+
+use crate::config::Config;
+use math::{add_scaled, rms_norm, scale};
+use shards::{Files, LoadError};
+
+pub struct Reader {
+    pub shares: Vec<f32>,
+    pub norm: Vec<f32>,
+}
+
+impl Reader {
+    #[unconfined]
+    pub fn read(config: &Config, files: &Files, shares: &str, norm: &str) -> Result<Reader, LoadError> {
+        Ok(Reader { shares: files.numbers(shares, config.streams, 1)?, norm: files.numbers(norm, config.hidden, 1)? })
+    }
+
+    /// The sublayer's input for each token.
+    pub fn mix(&self, config: &Config, streams: &[f32]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(streams.len() / config.streams);
+        for token in streams.chunks_exact(config.streams * config.hidden) {
+            let mut sum = vec![0.0; config.hidden];
+            for (stream, &share) in token.chunks_exact(config.hidden).zip(&self.shares) {
+                add_scaled(&mut sum, stream, share);
+            }
+            rms_norm(&mut sum, &self.norm, config.hidden, config.epsilon);
+            out.extend_from_slice(&sum);
+        }
+        out
+    }
+}
+
+pub struct Writer {
+    pub keeps: Vec<f32>,
+    pub takes: Vec<f32>,
+}
+
+impl Writer {
+    /// `name` is `blk.N.hc_attn` or `blk.N.hc_ffn`.
+    #[unconfined]
+    pub fn read(config: &Config, files: &Files, name: &str) -> Result<Writer, LoadError> {
+        let mix = format!("{name}_mix.weight");
+        let all = files.numbers(&mix, config.streams, config.streams)?;
+        let mut keeps = Vec::new();
+        for (at, &value) in all.iter().enumerate() {
+            if at % (config.streams + 1) == 0 {
+                keeps.push(value);
+            } else if value != 0.0 {
+                // The official model has no such shares.
+                return Err(LoadError::WrongShape(mix));
+            }
+        }
+        Ok(Writer { keeps, takes: files.numbers(&format!("{name}_write.weight"), config.streams, 1)? })
+    }
+
+    pub fn add(&self, config: &Config, streams: &mut [f32], results: &[f32]) {
+        for (token, result) in streams.chunks_exact_mut(config.streams * config.hidden).zip(results.chunks_exact(config.hidden)) {
+            for (stream, (&keep, &take)) in token.chunks_exact_mut(config.hidden).zip(self.keeps.iter().zip(&self.takes)) {
+                scale(stream, keep);
+                add_scaled(stream, result, take);
+            }
+        }
+    }
+}

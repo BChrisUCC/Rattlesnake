@@ -4,8 +4,8 @@
 
 use crate::config::Config;
 use compute::{Matrix, Workers, factors};
-use crate::model::{Files, LoadError};
-use math::{add_scaled, l2_normalize, multiply_by, rms_norm, scale, sigmoid, silu, softplus};
+use shards::{Files, LoadError};
+use math::{add_scaled, convolve, l2_normalize, multiply_by, rms_norm, scale, sigmoid, silu, softplus};
 use std::sync::Arc;
 
 pub struct Recurrent {
@@ -36,31 +36,6 @@ impl RecurrentState {
             memory: vec![0.0; config.value_heads * config.state_size * config.state_size],
         }
     }
-}
-
-/// Convolves each channel with its own weights over the tokens so far, `step` tokens apart. `recent` has the inputs of
-/// the tokens before, and is brought up to date.
-pub fn convolve(x: &[f32], recent: &mut Vec<f32>, weights: &[f32], kernel: usize, step: usize) -> Vec<f32> {
-    let wide = weights.len() / kernel;
-    let before = (kernel - 1) * step;
-    let mut all = std::mem::take(recent);
-    assert!(all.len() == before * wide);
-    all.extend_from_slice(x);
-    // One vector for each place in the kernel.
-    let places: Vec<Vec<f32>> = (0..kernel).map(|k| (0..wide).map(|c| weights[c * kernel + k]).collect()).collect();
-    let mut out = Vec::with_capacity(x.len());
-    for token in 0..x.len() / wide {
-        let mut sum = vec![0.0; wide];
-        for (k, weights) in places.iter().enumerate() {
-            let at = (token + k * step) * wide;
-            let mut part = all[at..at + wide].to_vec();
-            multiply_by(&mut part, weights);
-            add_scaled(&mut sum, &part, 1.0);
-        }
-        out.extend_from_slice(&sum);
-    }
-    *recent = all[all.len() - before * wide..].to_vec();
-    out
 }
 
 impl Recurrent {

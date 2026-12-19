@@ -8,117 +8,11 @@ use crate::recurrent::Recurrent;
 use crate::attention::Attention;
 use crate::streams::Mixer;
 use crate::table::Table;
-use files::{open_gguf, read_exact_at};
-use gguf::{Gguf, Quant, Tensor, check_shards};
+use gguf::Gguf;
 use math::Rope;
 use memory::Budget;
-use std::fs::File;
+use shards::{Files, LoadError};
 use std::sync::Arc;
-
-#[derive(Debug)]
-pub enum LoadError {
-    CantOpen(String),
-    BadShards,
-    NotQwen4,
-    /// The tensor isn't there, has another shape than the model needs, or can't be read.
-    Missing(String),
-    WrongShape(String),
-    CantRead(String),
-    /// This block doesn't fit in what is left of the budget.
-    TooLarge { block: usize, needs: u64, left: u64 },
-}
-
-pub struct Files {
-    files: Vec<File>,
-    headers: Vec<Gguf>,
-}
-
-impl Files {
-    pub fn headers(&self) -> Vec<&Gguf> {
-        self.headers.iter().collect()
-    }
-
-    fn find(&self, name: &str) -> Result<(&File, Tensor), LoadError> {
-        for (file, header) in self.files.iter().zip(&self.headers) {
-            if let Some(tensor) = header.tensor(name.as_bytes()) {
-                return Ok((file, tensor));
-            }
-        }
-        Err(LoadError::Missing(String::from(name)))
-    }
-
-    /// Reads a part of a tensor of this shape: the matrix with this number, of those that lie one after another.
-    #[unconfined]
-    pub fn part(&self, name: &str, columns: usize, rows: usize, count: usize, number: usize) -> Result<Matrix, LoadError> {
-        let (file, tensor) = self.find(name)?;
-        if tensor.shape != [columns as u64, rows as u64, count as u64, 1] || number >= count {
-            return Err(LoadError::WrongShape(String::from(name)));
-        }
-        let size = tensor.size as usize / count;
-        let mut bytes = vec![0u8; size];
-        match read_exact_at(file, &mut bytes, tensor.start + (number * size) as u64) {
-            Ok(()) => Ok(Matrix::new(tensor.quant, columns, rows, bytes)),
-            Err(_) => Err(LoadError::CantRead(String::from(name))),
-        }
-    }
-
-    /// The bytes of a tensor of this shape, still packed.
-    #[unconfined]
-    pub fn packed(&self, name: &str, columns: usize, rows: usize, count: usize) -> Result<(Quant, Vec<u8>), LoadError> {
-        let (file, tensor) = self.find(name)?;
-        if tensor.shape != [columns as u64, rows as u64, count as u64, 1] {
-            return Err(LoadError::WrongShape(String::from(name)));
-        }
-        let mut bytes = vec![0u8; tensor.size as usize];
-        match read_exact_at(file, &mut bytes, tensor.start) {
-            Ok(()) => Ok((tensor.quant, bytes)),
-            Err(_) => Err(LoadError::CantRead(String::from(name))),
-        }
-    }
-
-    /// All matrices of a tensor that has several of this shape.
-    #[unconfined]
-    pub fn several(&self, name: &str, columns: usize, rows: usize, count: usize) -> Result<Vec<Matrix>, LoadError> {
-        let (quant, bytes) = self.packed(name, columns, rows, count)?;
-        Ok(Matrix::several(quant, columns, rows, count, bytes))
-    }
-
-    #[unconfined]
-    pub fn matrix(&self, name: &str, columns: usize, rows: usize) -> Result<Arc<Matrix>, LoadError> {
-        Ok(Arc::new(self.part(name, columns, rows, 1, 0)?))
-    }
-
-    /// A small tensor, unpacked.
-    #[unconfined]
-    pub fn numbers(&self, name: &str, columns: usize, rows: usize) -> Result<Vec<f32>, LoadError> {
-        let matrix = self.part(name, columns, rows, 1, 0)?;
-        let mut numbers = Vec::with_capacity(columns * rows);
-        for row in 0..rows {
-            numbers.extend_from_slice(&matrix.unpack(row));
-        }
-        Ok(numbers)
-    }
-
-    /// Only some rows of a large tensor, unpacked.
-    #[unconfined]
-    pub fn rows(&self, name: &str, columns: usize, wanted: &[u64]) -> Result<Vec<f32>, LoadError> {
-        let (file, tensor) = self.find(name)?;
-        let rows = tensor.shape[1];
-        if tensor.shape[0] != columns as u64 || tensor.shape[2] != 1 || wanted.iter().any(|&row| row >= rows) {
-            return Err(LoadError::WrongShape(String::from(name)));
-        }
-        let size = (tensor.size / rows) as usize;
-        let mut numbers = Vec::with_capacity(columns * wanted.len());
-        for &row in wanted {
-            let mut bytes = vec![0u8; size];
-            if read_exact_at(file, &mut bytes, tensor.start + row * size as u64).is_err() {
-                return Err(LoadError::CantRead(String::from(name)));
-            }
-            numbers.extend_from_slice(&Matrix::new(tensor.quant, columns, 1, bytes).unpack(0));
-        }
-        Ok(numbers)
-    }
-}
 
 pub enum Memory {
     Recurrent(Recurrent),
@@ -147,57 +41,23 @@ impl Model {
     /// Reads only the headers. Before `load`, a pass reads every block again and needs about 1 GB.
     #[unconfined]
     pub fn open(paths: &[String]) -> Result<Model, LoadError> {
-        let (mut opened, mut headers) = (Vec::new(), Vec::new());
-        for path in paths {
-            match open_gguf(path) {
-                Ok((file, header)) => {
-                    opened.push(file);
-                    headers.push(header);
-                }
-                Err(_) => return Err(LoadError::CantOpen(path.clone())),
-            }
-        }
-        if headers.is_empty() || check_shards(&headers).is_err() {
-            return Err(LoadError::BadShards);
-        }
-        let config = Config::read(&headers[0]).ok_or(LoadError::NotQwen4)?;
-        let files = Arc::new(Files { files: opened, headers });
-        let (_, output) = files.find("output.weight")?;
+        let files = Arc::new(Files::open(paths)?);
+        let config = Config::read(files.header()).ok_or(LoadError::WrongModel)?;
+        let vocabulary = files.rows_of("output.weight")?;
         let rope = Rope::new(config.rope_base as f64, config.rope_size);
         let blocks = (0..config.blocks).map(|_| None).collect();
-        Ok(Model { config, rope, files, blocks, loaded: false, vocabulary: output.shape[1] as usize })
+        Ok(Model { config, rope, files, blocks, loaded: false, vocabulary })
     }
 
     pub fn vocabulary(&self) -> usize {
         self.vocabulary
     }
 
-    /// Bytes of all weights of a block.
-    fn size_of(&self, block: usize) -> u64 {
-        let start = format!("blk.{block}.");
-        let mut size = 0;
-        for header in &self.files.headers {
-            for tensor in header.tensors() {
-                if let Some(name) = header.bytes_if_in(tensor.name) {
-                    if name.starts_with(start.as_bytes()) {
-                        size += tensor.size;
-                    }
-                }
-            }
-        }
-        size
-    }
-
     /// Reads all blocks and keeps them. Each block's bytes are taken from the budget before it is read, so a model that
     /// doesn't fit is refused and never makes the machine swap.
     #[unconfined]
     pub fn load(&mut self, budget: &mut Budget) -> Result<(), LoadError> {
-        let all: Vec<u64> = (0..self.config.blocks).map(|block| self.size_of(block)).collect();
-        for (block, &needs) in all.iter().enumerate() {
-            if !budget.reserve(needs as usize) {
-                return Err(LoadError::TooLarge { block, needs, left: budget.left() as u64 });
-            }
-        }
+        self.files.reserve(self.config.blocks, budget)?;
         self.loaded = true;
         for block in 0..self.config.blocks {
             if let Err(error) = self.block(block) {
@@ -210,7 +70,7 @@ impl Model {
 
     /// The first file's header, which has the tokenizer.
     pub fn header(&self) -> &Gguf {
-        &self.files.headers[0]
+        self.files.header()
     }
 
     #[unconfined]

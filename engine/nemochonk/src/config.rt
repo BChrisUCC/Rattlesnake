@@ -1,0 +1,127 @@
+#![dialect(Rust)]
+//! The model's sizes, from the GGUF's metadata.
+
+use gguf::Gguf;
+
+/// What follows the mixer in a block.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Second {
+    Nothing,
+    Dense,
+    Experts,
+}
+
+#[derive(Clone)]
+pub struct Config {
+    pub blocks: usize,
+    pub hidden: usize,
+    pub streams: usize,
+    pub epsilon: f32,
+    /// For the indexer's layer norms.
+    pub layer_epsilon: f32,
+    pub is_recurrent: Vec<bool>,
+    pub second: Vec<Second>,
+    pub dense_size: usize,
+
+    /// Heads of queries. They share one head of keys and values.
+    pub heads: usize,
+    pub head_size: usize,
+    pub indexer_heads: usize,
+    pub indexer_size: usize,
+    /// How many tokens the indexer may choose.
+    pub indexer_budget: usize,
+
+    pub memory_heads: usize,
+    pub key_size: usize,
+    pub value_size: usize,
+    /// How often each token corrects the memory.
+    pub updates: usize,
+    pub kernel: usize,
+    /// The lowest exponent of the fading, if there is one.
+    pub least_fade: Option<f32>,
+
+    pub experts: usize,
+    pub experts_used: usize,
+    pub expert_size: usize,
+    pub latent: usize,
+    pub expert_scale: f32,
+}
+
+fn size(file: &Gguf, key: &str) -> Option<usize> {
+    let value = file.number(format!("nemochonk.{key}").as_bytes())?;
+    if value == 0 || value > 1 << 32 { None } else { Some(value as usize) }
+}
+
+/// A list with a whole number of 4 bytes for each block.
+fn list(file: &Gguf, key: &str, blocks: usize) -> Option<Vec<usize>> {
+    let pair = file.find(format!("nemochonk.{key}").as_bytes())?;
+    if !pair.is_array || (pair.kind != 4 && pair.kind != 5) {
+        return None;
+    }
+    let numbers: Vec<usize> =
+        file.bytes(pair.value).chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).collect();
+    if numbers.len() == blocks { Some(numbers) } else { None }
+}
+
+impl Config {
+    pub fn read(file: &Gguf) -> Option<Config> {
+        match file.text(b"general.architecture") {
+            Some(span) if file.bytes(span) == b"nemochonk" => {}
+            _ => return None,
+        }
+        let blocks = size(file, "block_count")?;
+        let shared_heads = list(file, "attention.head_count_kv", blocks)?;
+        let dense = list(file, "feed_forward_length", blocks)?;
+        let expert = list(file, "expert_feed_forward_length", blocks)?;
+        let (dense_size, expert_size) = (*dense.iter().max()?, *expert.iter().max()?);
+        let second = dense.iter().zip(&expert).map(|(&dense, &expert)| {
+            if expert > 0 { Second::Experts } else if dense > 0 { Second::Dense } else { Second::Nothing }
+        }).collect();
+        let head_size = size(file, "attention.key_length")?;
+        let memory_heads = size(file, "ssm.group_count")?;
+        let values = size(file, "ssm.inner_size")?;
+        let config = Config {
+            blocks,
+            hidden: size(file, "embedding_length")?,
+            streams: size(file, "hyper_connection.count")?,
+            epsilon: file.float(b"nemochonk.attention.layer_norm_rms_epsilon")?,
+            layer_epsilon: file.float(b"nemochonk.attention.layer_norm_epsilon")?,
+            is_recurrent: shared_heads.iter().map(|&heads| heads == 0).collect(),
+            second,
+            dense_size,
+            heads: size(file, "attention.head_count")?,
+            head_size,
+            indexer_heads: size(file, "attention.indexer.head_count")?,
+            indexer_size: size(file, "attention.indexer.key_length")?,
+            indexer_budget: size(file, "attention.indexer.top_k")?,
+            memory_heads,
+            key_size: size(file, "ssm.state_size")?,
+            value_size: values / memory_heads,
+            // Not in the metadata. Both the official code's setting and the conversion say 3, and the shapes confirm it.
+            updates: 3,
+            kernel: size(file, "ssm.conv_kernel")?,
+            least_fade: file.float(b"nemochonk.ssm.decay_min"),
+            experts: size(file, "expert_count")?,
+            experts_used: size(file, "expert_used_count")?,
+            expert_size,
+            latent: size(file, "moe_latent_size")?,
+            expert_scale: file.float(b"nemochonk.expert_weights_scale")?,
+        };
+        let is_by_score = match file.text(b"nemochonk.router_bias_space") {
+            Some(span) => file.bytes(span) == b"score",
+            None => false,
+        };
+        let fits = is_by_score
+            && shared_heads.iter().all(|&heads| heads <= 1)
+            && dense.iter().all(|&size| size == 0 || size == dense_size)
+            && expert.iter().all(|&size| size == 0 || size == expert_size)
+            && size(file, "attention.value_length")? == head_size
+            && size(file, "expert_shared_count")? == 1
+            && size(file, "ssm.time_step_rank")? == memory_heads
+            && values % memory_heads == 0
+            // 2 stands for the sigmoid.
+            && file.number(b"nemochonk.expert_gating_func") == Some(2)
+            && config.experts_used <= config.experts;
+        if fits { Some(config) } else { None }
+    }
+}

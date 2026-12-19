@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+//! The pass through all blocks.
+
+use crate::attention::AttentionState;
+use crate::config::Config;
+use crate::model::{Memory, Model, Work};
+use crate::recurrent::RecurrentState;
+use compute::Workers;
+use shards::{LoadError, Trace};
+
+enum State {
+    Recurrent(RecurrentState),
+    Attention(AttentionState),
+}
+
+/// One text that the model is reading, and what each block remembers of it.
+pub struct Sequence {
+    states: Vec<Option<State>>,
+}
+
+impl Sequence {
+    pub fn new(config: &Config) -> Sequence {
+        Sequence { states: (0..config.blocks).map(|_| None).collect() }
+    }
+}
+
+impl Model {
+    /// Reads the next tokens of each sequence, and gives the final hidden state of each token. `forget` drops what a
+    /// block remembers as soon as it is done, which saves memory if no more tokens follow.
+    #[unconfined]
+    pub fn read(
+        &mut self, workers: &mut Workers, sequences: &mut [Sequence], tokens: &[Vec<u32>], forget: bool, trace: &mut impl Trace,
+    ) -> Result<Vec<Vec<f32>>, LoadError> {
+        assert!(sequences.len() == tokens.len());
+        let config = self.config.clone();
+        let files = self.files.clone();
+        let mut streams: Vec<Vec<f32>> = Vec::new();
+        for tokens in tokens {
+            let rows: Vec<u64> = tokens.iter().map(|&token| token as u64).collect();
+            let mut own = Vec::new();
+            for token in files.rows("token_embd.weight", config.hidden, &rows)?.chunks_exact(config.hidden) {
+                for _ in 0..config.streams {
+                    own.extend_from_slice(token);
+                }
+            }
+            streams.push(own);
+        }
+        for number in 0..config.blocks {
+            let block = self.block(number)?;
+            for (which, (sequence, streams)) in sequences.iter_mut().zip(&mut streams).enumerate() {
+                if tokens[which].is_empty() {
+                    continue;
+                }
+                let x = block.input.mix(&config, streams);
+                trace.see(which, number, "mixer/in", &x);
+                let mut early = Vec::new();
+                if let Work::Experts { before, .. } = &block.work {
+                    early = before.mix(&config, streams);
+                    trace.see(which, number, "routed", &early);
+                }
+                let y = match &block.memory {
+                    Memory::Recurrent(layer) => {
+                        let state = sequence.states[number].get_or_insert_with(|| State::Recurrent(RecurrentState::new(&config)));
+                        let State::Recurrent(state) = state else { panic!("a block has another kind of state") };
+                        layer.run(&config, workers, state, &x)
+                    }
+                    Memory::Attention(layer) => {
+                        let state = sequence.states[number].get_or_insert_with(|| State::Attention(AttentionState::default()));
+                        let State::Attention(state) = state else { panic!("a block has another kind of state") };
+                        layer.run(&config, workers, state, &x)
+                    }
+                };
+                trace.see(which, number, "mixer/out", &y);
+                block.output.add(&config, streams, &y);
+                match &block.work {
+                    Work::Nothing => {}
+                    Work::Dense { input, output, layer } => {
+                        let x = input.mix(&config, streams);
+                        trace.see(which, number, "ffn/in", &x);
+                        let y = layer.run(&config, workers, &x);
+                        trace.see(which, number, "ffn/out", &y);
+                        output.add(&config, streams, &y);
+                    }
+                    Work::Experts { input, output, layer, .. } => {
+                        let x = input.mix(&config, streams);
+                        trace.see(which, number, "ffn/in", &x);
+                        let (y, chosen) = layer.run(&config, workers, &early, &x)?;
+                        trace.chose(which, number, &chosen);
+                        trace.see(which, number, "ffn/out", &y);
+                        output.add(&config, streams, &y);
+                    }
+                }
+                trace.see(which, number, "hidden", streams);
+                if forget {
+                    sequence.states[number] = None;
+                }
+            }
+        }
+        let last = self.last_reader()?;
+        Ok(streams.iter().map(|streams| last.mix(&config, streams)).collect())
+    }
+}

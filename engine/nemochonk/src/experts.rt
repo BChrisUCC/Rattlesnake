@@ -1,0 +1,128 @@
+#![dialect(Rust)]
+//! What follows a block's mixer: one dense network, or a mixture of experts. The experts work on a smaller vector, made
+//! from what the block read before its mixer. One more expert serves every token, and reads what the mixer wrote.
+
+use crate::config::Config;
+use compute::{Expert, Matrix, Share, Workers, factors};
+use math::{rms_norm, sigmoid};
+use shards::{Files, LoadError};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+/// A network that every token uses.
+pub struct Dense(Arc<Expert>);
+
+impl Dense {
+    /// `kind` is empty or `_shexp`.
+    #[unconfined]
+    pub fn read(config: &Config, files: &Files, inner: usize, kind: &str, name: &impl Fn(&str) -> String) -> Result<Dense, LoadError> {
+        Ok(Dense(Arc::new(Expert {
+            gate: None,
+            up: files.part(&name(&format!("ffn_up{kind}.weight")), config.hidden, inner, 1, 0)?,
+            down: files.part(&name(&format!("ffn_down{kind}.weight")), inner, config.hidden, 1, 0)?,
+        })))
+    }
+
+    pub fn run(&self, config: &Config, workers: &mut Workers, x: &[f32]) -> Vec<f32> {
+        let inputs = factors(x, config.hidden);
+        // In parts, so that one thread doesn't do it for all tokens.
+        let all: Vec<(usize, f32)> = (0..inputs.len()).map(|token| (token, 1.0)).collect();
+        let shares = all.chunks(8).map(|part| Share { expert: self.0.clone(), inputs: part.to_vec() }).collect();
+        let mut out = vec![0.0; x.len()];
+        workers.add_experts(shares, &inputs, &mut out, config.hidden);
+        out
+    }
+}
+
+pub struct Experts {
+    files: Arc<Files>,
+    names: [String; 2],
+    router: Arc<Matrix>,
+    bias: Vec<f32>,
+    down: Arc<Matrix>,
+    norm: Vec<f32>,
+    up: Arc<Matrix>,
+    shared: Dense,
+    /// Those that were read so far.
+    read: Mutex<BTreeMap<usize, Arc<Expert>>>,
+}
+
+impl Experts {
+    /// With `all`, reads every expert now. Otherwise each is read when a token first needs it.
+    #[unconfined]
+    pub fn read(all: bool, config: &Config, files: Arc<Files>, name: &impl Fn(&str) -> String) -> Result<Experts, LoadError> {
+        let (hidden, latent, inner) = (config.hidden, config.latent, config.expert_size);
+        let names = [name("ffn_up_exps.weight"), name("ffn_down_exps.weight")];
+        let mut read = BTreeMap::new();
+        if all {
+            let ups = files.several(&names[0], latent, inner, config.experts)?;
+            let downs = files.several(&names[1], inner, latent, config.experts)?;
+            for (number, (up, down)) in ups.into_iter().zip(downs).enumerate() {
+                read.insert(number, Arc::new(Expert { gate: None, up, down }));
+            }
+        }
+        Ok(Experts {
+            names,
+            router: files.matrix(&name("ffn_gate_inp.weight"), hidden, config.experts)?,
+            bias: files.numbers(&name("exp_probs_b.bias"), config.experts, 1)?,
+            down: files.matrix(&name("ffn_latent_down.weight"), hidden, latent)?,
+            norm: files.numbers(&name("ffn_routed_norm.weight"), latent, 1)?,
+            up: files.matrix(&name("ffn_latent_up.weight"), latent, hidden)?,
+            shared: Dense::read(config, &files, inner, "_shexp", name)?,
+            read: Mutex::new(read),
+            files,
+        })
+    }
+
+    #[unconfined]
+    pub fn expert(&self, config: &Config, number: usize) -> Result<Arc<Expert>, LoadError> {
+        let mut read = self.read.lock().unwrap();
+        if let Some(expert) = read.get(&number) {
+            return Ok(expert.clone());
+        }
+        let (latent, inner) = (config.latent, config.expert_size);
+        let expert = Arc::new(Expert {
+            gate: None,
+            up: self.files.part(&self.names[0], latent, inner, config.experts, number)?,
+            down: self.files.part(&self.names[1], inner, latent, config.experts, number)?,
+        });
+        read.insert(number, expert.clone());
+        Ok(expert)
+    }
+
+    /// The results, and the experts that each token chose, the best first. `before` is what was read before the mixer,
+    /// and `x` what was read after it.
+    #[unconfined]
+    pub fn run(&self, config: &Config, workers: &mut Workers, before: &[f32], x: &[f32]) -> Result<(Vec<f32>, Vec<u16>), LoadError> {
+        let inputs = factors(before, config.hidden);
+        let mut scores = workers.multiply(&self.router, &inputs);
+        sigmoid(&mut scores);
+        let mut chosen: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
+        let mut choices = Vec::with_capacity(inputs.len() * config.experts_used);
+        for (token, scores) in scores.chunks_exact(config.experts).enumerate() {
+            // The bias counts for the choice, but not for the shares.
+            let ranks: Vec<f32> = scores.iter().zip(&self.bias).map(|(&score, &bias)| score + bias).collect();
+            let mut order: Vec<usize> = (0..config.experts).collect();
+            order.sort_by(|&a, &b| ranks[b].total_cmp(&ranks[a]).then(a.cmp(&b)));
+            order.truncate(config.experts_used);
+            let total: f32 = order.iter().map(|&expert| scores[expert]).sum();
+            for expert in order {
+                choices.push(expert as u16);
+                chosen.entry(expert).or_default().push((token, scores[expert] / total * config.expert_scale));
+            }
+        }
+        let mut shares = Vec::new();
+        for (number, inputs) in chosen {
+            shares.push(Share { expert: self.expert(config, number)?, inputs });
+        }
+        let small = workers.multiply(&self.down, &inputs);
+        let mut sum = vec![0.0; small.len()];
+        workers.add_experts(shares, &factors(&small, config.latent), &mut sum, config.latent);
+        for token in sum.chunks_exact_mut(config.latent) {
+            rms_norm(token, &self.norm, config.latent, config.epsilon);
+        }
+        let mut out = workers.apply(&self.up, &sum);
+        math::add_scaled(&mut out, &self.shared.run(config, workers, x), 1.0);
+        Ok((out, choices))
+    }
+}

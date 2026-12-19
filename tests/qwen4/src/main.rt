@@ -1,6 +1,6 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
-//! Runs Qwen4's forward pass, for tools/check_qwen4.py to compare with the reference.
+//! Runs a model's forward pass on the CPU, for tools/check_qwen4.py to compare with the reference.
 //!
 //! `pass check SHARD1 SHARD2 IDS OUT [DETAIL] [keep]`: one line of token numbers for each text. Writes the hidden states after
 //! each block, the final ones and the parts of the texts whose numbers are in DETAIL (as `0,3`) to the folder OUT.
@@ -9,11 +9,68 @@
 //! `keep` the model is loaded first, if it fits in the RAM.
 
 use memory::Budget;
-use qwen4::{Model, Sequence, Trace, Workers};
+use compute::{Matrix, Workers};
+use gguf::Gguf;
+use shards::{LoadError, Trace};
 use std::fs::File;
 use std::io::Write;
+use std::sync::Arc;
 use std::time::Instant;
 use tokenizer::Tokenizer;
+
+/// What the program needs of a model.
+trait Language: Sized {
+    type Sequence;
+    fn new_sequence(&self) -> Self::Sequence;
+    fn hidden(&self) -> usize;
+    fn words(&self) -> usize;
+    fn first_header(&self) -> &Gguf;
+    #[unconfined]
+    fn scores(&self) -> Result<Arc<Matrix>, LoadError>;
+    #[unconfined]
+    fn load_all(&mut self, budget: &mut Budget) -> Result<(), LoadError>;
+    #[unconfined]
+    fn pass(
+        &mut self, workers: &mut Workers, sequences: &mut [Self::Sequence], tokens: &[Vec<u32>], forget: bool, trace: &mut impl Trace,
+    ) -> Result<Vec<Vec<f32>>, LoadError>;
+}
+
+macro_rules! language {
+    ($name:ident) => {
+        impl Language for $name::Model {
+            type Sequence = $name::Sequence;
+            fn new_sequence(&self) -> $name::Sequence {
+                $name::Sequence::new(&self.config)
+            }
+            fn hidden(&self) -> usize {
+                self.config.hidden
+            }
+            fn words(&self) -> usize {
+                self.vocabulary()
+            }
+            fn first_header(&self) -> &Gguf {
+                self.header()
+            }
+            #[unconfined]
+            fn scores(&self) -> Result<Arc<Matrix>, LoadError> {
+                self.output()
+            }
+            #[unconfined]
+            fn load_all(&mut self, budget: &mut Budget) -> Result<(), LoadError> {
+                self.load(budget)
+            }
+            #[unconfined]
+            fn pass(
+                &mut self, workers: &mut Workers, sequences: &mut [$name::Sequence], tokens: &[Vec<u32>], forget: bool, trace: &mut impl Trace,
+            ) -> Result<Vec<Vec<f32>>, LoadError> {
+                self.read(workers, sequences, tokens, forget, trace)
+            }
+        }
+    };
+}
+
+language!(qwen4);
+language!(nemochonk);
 
 struct Files {
     folder: String,
@@ -80,16 +137,25 @@ fn main() {
     if args.len() < 6 {
         fail("usage: pass check|write SHARD1 SHARD2 IDS OUT|COUNT [DETAIL|keep]");
     }
-    let keep = args[args.len() - 1] == "keep";
-    let mut model = match Model::open(&args[2..4]) {
-        Ok(model) => model,
+    match qwen4::Model::open(&args[2..4]) {
+        Ok(model) => return run(model, &args),
+        Err(LoadError::WrongModel) => {}
         Err(error) => fail(&format!("{error:?}")),
-    };
+    }
+    match nemochonk::Model::open(&args[2..4]) {
+        Ok(model) => run(model, &args),
+        Err(error) => fail(&format!("{error:?}")),
+    }
+}
+
+#[unconfined]
+fn run(mut model: impl Language, args: &[String]) {
+    let keep = args[args.len() - 1] == "keep";
     if keep {
         // What is free now, less 4 GiB for the rest of the machine.
         let free = cpu::available_memory().unwrap_or(0).saturating_sub(4 << 30);
         let start = Instant::now();
-        if let Err(error) = model.load(&mut Budget::new(free as usize)) {
+        if let Err(error) = model.load_all(&mut Budget::new(free as usize)) {
             fail(&format!("{error:?}, with {free} bytes to use"));
         }
         eprintln!("loaded in {} ms, {:?} bytes of it in swap", start.elapsed().as_millis(), cpu::own_swap());
@@ -99,12 +165,12 @@ fn main() {
         texts.push(line.split_whitespace().map(|word| word.parse().unwrap()).collect());
     }
     let mut workers = Workers::new(8);
-    let mut sequences: Vec<Sequence> = texts.iter().map(|_| Sequence::new(&model.config)).collect();
+    let mut sequences: Vec<_> = texts.iter().map(|_| model.new_sequence()).collect();
     let start = Instant::now();
     if args[1] == "check" {
         let detail = if args.len() > 6 && args[6] != "keep" { args[6].split(',').map(|word| word.parse().unwrap()).collect() } else { Vec::new() };
         let mut files = Files { folder: args[5].clone(), detail, hidden: None, experts: Experts(File::create(&format!("{}/experts.bin", args[5])).unwrap()) };
-        let last = match model.read(&mut workers, &mut sequences, &texts, true, &mut files) {
+        let last = match model.pass(&mut workers, &mut sequences, &texts, true, &mut files) {
             Ok(last) => last,
             Err(error) => fail(&format!("{error:?}")),
         };
@@ -112,13 +178,13 @@ fn main() {
         for text in &last {
             file.write_all(&bytes_of(text)).unwrap();
         }
-        let output = model.output().unwrap();
+        let output = model.scores().unwrap();
         let mut file = File::create(&format!("{}/top.txt", args[5])).unwrap();
         // For each position its best five tokens, and what the next token's probability was.
         for (text, states) in texts.iter().zip(&last) {
-            for (part, states) in states.chunks(64 * model.config.hidden).enumerate() {
+            for (part, states) in states.chunks(64 * model.hidden()).enumerate() {
                 let scores = workers.apply(&output, states);
-                for (i, scores) in scores.chunks_exact(model.vocabulary()).enumerate() {
+                for (i, scores) in scores.chunks_exact(model.words()).enumerate() {
                     let next = text.get(part * 64 + i + 1).copied();
                     let line = describe(scores, next);
                     file.write_all(line.as_bytes()).unwrap();
@@ -129,25 +195,25 @@ fn main() {
         return;
     }
     let count: usize = args[5].parse().unwrap();
-    let tokenizer = match Tokenizer::load(model.header()) {
+    let tokenizer = match Tokenizer::load(model.first_header()) {
         Ok(tokenizer) => tokenizer,
         Err(error) => fail(&format!("{error:?}")),
     };
-    let output = model.output().unwrap();
+    let output = model.scores().unwrap();
     let mut chosen = Experts(File::create(&format!("{}.experts", args[4])).unwrap());
     let mut next = texts.clone();
     let mut written: Vec<Vec<u32>> = vec![Vec::new(); texts.len()];
     for step in 0..count {
-        let last = match model.read(&mut workers, &mut sequences, &next, false, &mut chosen) {
+        let last = match model.pass(&mut workers, &mut sequences, &next, false, &mut chosen) {
             Ok(last) => last,
             Err(error) => fail(&format!("{error:?}")),
         };
         let mut ends = Vec::new();
         for states in &last {
-            ends.extend_from_slice(&states[states.len() - model.config.hidden..]);
+            ends.extend_from_slice(&states[states.len() - model.hidden()..]);
         }
         let scores = workers.apply(&output, &ends);
-        for (which, scores) in scores.chunks_exact(model.vocabulary()).enumerate() {
+        for (which, scores) in scores.chunks_exact(model.words()).enumerate() {
             let token = best(scores, 1)[0] as u32;
             written[which].push(token);
             next[which] = vec![token];

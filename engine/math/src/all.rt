@@ -80,6 +80,65 @@ pub fn multiply_by(x: &mut [f32], y: &[f32]) {
     change_with(x, y, |x, y| x * y);
 }
 
+/// `16 tanh(x / 16)`, then the square of what is above 0.
+pub fn clamped_square(x: &mut [f32]) {
+    let (one, zero) = (f32x8::splat(1.0), f32x8::splat(0.0));
+    change(x, |x| {
+        let y = x.simd_max(zero) * f32x8::splat(1.0 / 16.0);
+        // The series for small numbers, where the difference below would lose digits.
+        let z = y * y;
+        let series = z.mul_add(f32x8::splat(62.0 / 2835.0), f32x8::splat(-17.0 / 315.0));
+        let series = series.mul_add(z, f32x8::splat(2.0 / 15.0)).mul_add(z, f32x8::splat(-1.0 / 3.0));
+        let small = (series * z).mul_add(y, y);
+        let fade = (y * f32x8::splat(-2.0)).exp();
+        let large = (one - fade) / (one + fade);
+        let clamped = y.simd_lt(f32x8::splat(0.25)).select(small, large) * f32x8::splat(16.0);
+        clamped * clamped
+    });
+}
+
+/// Takes the mean off, divides by the standard deviation, multiplies by `weights` and adds `bias`.
+pub fn layer_norm(x: &mut [f32], weights: &[f32], bias: &[f32], epsilon: f32) {
+    // The second round takes off what the first one's mean was wrong by.
+    for _ in 0..2 {
+        let mut sum = f32x8::splat(0.0);
+        for part in x.chunks(8) {
+            sum += f32x8::load_or(part, f32x8::splat(0.0));
+        }
+        let mean = f32x8::splat(sum.reduce_sum() / x.len() as f32);
+        change(x, |x| x - mean);
+    }
+    let by = 1.0 / (sum_of_squares(x) / x.len() as f32 + epsilon).sqrt();
+    scale(x, by);
+    multiply_by(x, weights);
+    add_scaled(x, bias, 1.0);
+}
+
+/// Convolves each channel with its own weights over the tokens so far, `step` tokens apart. `recent` has the inputs of
+/// the tokens before, and is brought up to date.
+pub fn convolve(x: &[f32], recent: &mut Vec<f32>, weights: &[f32], kernel: usize, step: usize) -> Vec<f32> {
+    let wide = weights.len() / kernel;
+    let before = (kernel - 1) * step;
+    let mut all = std::mem::take(recent);
+    assert!(all.len() == before * wide);
+    all.extend_from_slice(x);
+    // One vector for each place in the kernel.
+    let places: Vec<Vec<f32>> = (0..kernel).map(|k| (0..wide).map(|c| weights[c * kernel + k]).collect()).collect();
+    let mut out = Vec::with_capacity(x.len());
+    for token in 0..x.len() / wide {
+        let mut sum = vec![0.0; wide];
+        for (k, weights) in places.iter().enumerate() {
+            let at = (token + k * step) * wide;
+            let mut part = all[at..at + wide].to_vec();
+            multiply_by(&mut part, weights);
+            add_scaled(&mut sum, &part, 1.0);
+        }
+        out.extend_from_slice(&sum);
+    }
+    *recent = all[all.len() - before * wide..].to_vec();
+    out
+}
+
 pub fn softmax(x: &mut [f32]) {
     let mut most = f32::NEG_INFINITY;
     for &x in x.iter() {

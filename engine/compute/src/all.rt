@@ -2,7 +2,7 @@
 
 use gguf::Quant;
 use kernels::{Factor, decode, multiply};
-use math::silu;
+use math::{clamped_square, silu};
 use pool::{Pool, Work};
 use std::sync::{Arc, Mutex};
 
@@ -59,9 +59,10 @@ impl Matrix {
     }
 }
 
-/// The three matrices of one expert.
+/// The matrices of one expert. With a gate, its inner values are `silu(gate x) * up x`, and without one
+/// `clamped_square(up x)`.
 pub struct Expert {
-    pub gate: Matrix,
+    pub gate: Option<Matrix>,
     pub up: Matrix,
     pub down: Matrix,
 }
@@ -105,10 +106,16 @@ impl Work for Job {
                 let part = parts[task];
                 let Share { expert, inputs: own } = &shares[part.share];
                 let mut result = Vec::with_capacity((part.end - part.first) * own.len());
+                let first = expert.gate.as_ref().unwrap_or(&expert.up);
                 for row in part.first..part.end {
                     for &(input, _) in own {
-                        result.push(expert.gate.times(row, &inputs[input]));
+                        result.push(first.times(row, &inputs[input]));
                     }
+                }
+                if expert.gate.is_none() {
+                    clamped_square(&mut result);
+                    *results[task].lock().unwrap() = result;
+                    return;
                 }
                 silu(&mut result);
                 let mut at = 0;
@@ -207,13 +214,13 @@ impl Workers {
     /// Adds each expert's results to the outputs of the inputs that chose it, in the order of the shares.
     pub fn add_experts(&mut self, shares: Vec<Share>, inputs: &Arc<Vec<Factor>>, out: &mut [f32], width: usize) {
         let shares: Arc<Vec<Share>> = Arc::new(shares.into_iter().filter(|share| !share.inputs.is_empty()).collect());
-        let parts = self.parts(&shares, |expert| expert.gate.rows);
+        let parts = self.parts(&shares, |expert| expert.up.rows);
         let tasks = parts.len();
         let job = Arc::new(Job::Inner { shares: shares.clone(), parts: parts.clone(), inputs: inputs.clone(), results: empty(tasks) });
         self.pool.run(&job, tasks);
 
         let mut inner: Vec<Vec<Vec<f32>>> =
-            shares.iter().map(|share| vec![vec![0.0; share.expert.gate.rows]; share.inputs.len()]).collect();
+            shares.iter().map(|share| vec![vec![0.0; share.expert.up.rows]; share.inputs.len()]).collect();
         if let Job::Inner { results, .. } = &*job {
             for (part, result) in parts.iter().zip(results) {
                 let own = &mut inner[part.share];

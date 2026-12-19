@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compares the engine's Qwen4 pass with the official code's outputs (tools/reference/qwen4_golden.py). Run it with
+"""Compares the engine's pass with the reference's outputs (tools/reference/qwen4_golden.py or nemochonk_golden.py). Run it with
 ref/.venv/bin/python. Usage: check_qwen4.py PASS_PROGRAM SHARD_FOLDER GOLDEN_FOLDER WORK_FOLDER [--reuse|--only-run] [--final]
 With --final it leaves the blocks out and compares only what comes after them"""
 import glob, json, os, subprocess, sys
@@ -25,8 +25,8 @@ bad = 0
 blocks = 0 if '--final' in sys.argv else len(glob.glob(os.path.join(golden, 'hidden_*.bin')))
 parts = {}; low = {}
 for n in range(blocks):
-    ours = np.fromfile(f'{work}/hidden_{n:02d}.bin', '<f4').reshape(total, 8192)
-    theirs = np.fromfile(f'{golden}/hidden_{n:02d}.bin', '<f4').reshape(total, 8192)
+    ours = np.fromfile(f'{work}/hidden_{n:02d}.bin', '<f4').reshape(total, -1)
+    theirs = np.fromfile(f'{golden}/hidden_{n:02d}.bin', '<f4').reshape(total, -1)
     cosine, error = compare(ours, theirs); at = int(cosine.argmin()); which = int(np.searchsorted(ends, at, 'right'))
     short = cosine[:ends[-2]]
     print(f'block {n:2d}: worst cosine {cosine.min():.7f} ({prompts[which]["name"]!r}, token {at - (ends[which] - lengths[which])}), short prompts {short.min():.7f}, median error {np.median(error):.1e}')
@@ -41,7 +41,7 @@ for n in range(blocks):
 for at, n in low.items(): w = int(np.searchsorted(ends, at, 'right')); print(f'below 0.99999 from block {n} on: {prompts[w]["name"]!r}, token {at - (ends[w] - lengths[w])}')
 for part, (c, e) in sorted(parts.items()): print(f'part {part:15s} worst cosine {c:.7f}, worst relative error {e:.1e}')
 if os.path.exists(f'{golden}/final.bin'):
-    ours, theirs = (np.fromfile(f'{folder}/final.bin', '<f4').reshape(total, 2048) for folder in (work, golden))
+    ours, theirs = (np.fromfile(f'{folder}/final.bin', '<f4').reshape(total, -1) for folder in (work, golden))
     c, e = compare(ours, theirs); print(f'final: worst cosine {c.min():.7f}, median error {np.median(e):.1e}'); bad += c.min() < 0.99
     top = np.load(f'{golden}/top.npz')
     rows = np.array([[float(x) for x in line.split()] for line in open(f'{work}/top.txt')]); tokens, values = rows[:, 0:10:2].astype(int), rows[:, 1:10:2]
