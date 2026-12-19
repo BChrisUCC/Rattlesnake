@@ -1,11 +1,12 @@
 # Security
 
-**Status, Milestone 0: there is no server or parser yet.** These are the rules that later milestones have to meet.
+**Status, start of Milestone 6.** `tools/check_server.py` checks the rules for the network on the running server.
 
 - **Research preview.** Rattle and AnTT are unaudited, and may have soundness holes. Don't expose this engine to a
   network or to untrusted users on the strength of its proofs. See `TRUST.md`.
-- **Network:** bind to `127.0.0.1` by default, check the `Host` header against DNS rebinding, cap header, body and
-  nesting sizes, and never fetch a URL from a request. There is no authentication in v1, so any local user can connect.
+- **Network:** the server only binds to this computer, and refuses any other address. It refuses a `Host` or `Origin` that
+  isn't local (against DNS rebinding and web pages), heads over 16 KiB, bodies over 16 MiB, JSON nested deeper than 64,
+  and more than 32 connections. It never fetches a URL. There is no authentication in v1, so any local user can connect.
 - **Model files are untrusted input.** The parser refuses truncated, overlapping, out-of-range or oversized headers
   before it allocates, and names any unsupported quant type. Parsers get proofs and fuzzing.
 - **Chat input is untrusted text.** It must never turn into control tokens. Qwen4's official encoder separates the two,

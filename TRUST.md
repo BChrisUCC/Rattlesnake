@@ -1,6 +1,6 @@
 # What is proved, tested and trusted
 
-**Status, Milestones 2 and 3, with the start of 4.** Update the first table at each milestone. "Proved" means that `tools/build.sh //engine/...`
+**Status, Milestones 2 to 5b, with the start of 6.** Update the first table at each milestone. "Proved" means that `tools/build.sh //engine/...`
 checks it. Every proved crate is also free of overflow, bad indices and other memory errors in our own code.
 
 | Part | Proved | Only tested |
@@ -17,11 +17,16 @@ checks it. Every proved crate is also free of overflow, bad indices and other me
 | `engine/gpu`, memory on the cards | For each copy, the place and the length fit in the buffer before CUDA is called | That bytes come back the same from both cards (`tests/gpu`) |
 | `engine/gpu`, kernels | Before each launch, that every buffer is as large as the kernel's contract says | The kernels themselves: bit-exact unpacking and products against numpy on both cards (`tools/check_kernels.py`) |
 | `engine/cards` | Memory safety only, in the Rust dialect | The whole pass against the CPU pass (`tests/cards:compare`), and texts against the official code's (`tools/check_written.py`) |
-| HTTP and JSON parsers, checks before kernels start | Planned | Not written |
-| CUDA kernels, scheduling | Not planned | Not written |
+| `engine/json` | For any bytes: no bad index or overflow, and each value ends after it starts and inside the text | That the values are the right ones (37,290 valid and 22,070 other texts against Python, `tools/check_web.py`), and that the nesting limit of 64 holds |
+| `engine/http` | For any bytes: no bad index or overflow, and lines end inside the request | That heads are read as HTTP says: 33 requests by hand, 146 cut ones, 20,000 random ones (`tools/check_web.py`) |
+| `engine/nemochonk`, `engine/host`, `engine/serve` | Memory safety only, in the Rust dialect | `tools/check_qwen4.py` on both models, `tools/check_server.py` |
+| CUDA kernels, scheduling | Not planned | `tools/check_kernels.py`, and the whole pass |
 
-`tools/check_planted.sh` plants 13 bugs in copies of these crates. Twelve are refused by a proof and one by the type
-checker. `tests/rattle_smoke` and `tests/antt_smoke` do the same for Rattle and AnTT themselves.
+`tools/check_planted.sh` plants bugs in copies of these crates, and each is refused by a proof or the type checker. `tests/rattle_smoke` and `tests/antt_smoke` do the same for Rattle and AnTT themselves.
+
+**The program `rattlenode` has a verdict** that covers its MIR, under the contracts of the CUDA shim as axioms
+(`bazel-bin/app/rattlenode.verdict.axioms` lists them). It has no undefined behaviour or unchecked index if those hold.
+It says nothing about right answers.
 
 **The test programs are unproved builds.** Programs under `tests/` (other than `rattle_smoke`) are built with
 `proved = False`, so they have no verdict. The engine's crates that they use are proved as libraries.

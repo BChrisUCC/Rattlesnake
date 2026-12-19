@@ -91,6 +91,24 @@ tools/gpu_profile.sh 21 150 250
 
 `tests/cards:compare` compares every part of every block with the CPU pass; its source says which arguments it takes.
 
+## NemoChonk (Milestone 5b)
+```sh
+# The reference: both shards, the prompts and the work folder.
+ref/.venv/bin/python tools/reference/nemochonk_golden.py SHARD1 SHARD2 PROMPTS_JSON OUT_FOLDER
+tools/build.sh //tests/cards/... //tests/qwen4/...
+# Speed and text: `ids` has token numbers. Planner's split, batch 32, context 4096.
+tools/capped.sh 56G tools/write_nemo.sh IDS 128 plan 0 0 32 4096
+# Greedy and perplexity against the reference (about an hour).
+THREADS=8 tools/check_generation_nemo.sh
+```
+
+## The program (Milestone 6)
+```sh
+tools/build.sh //app:rattlenode
+tools/capped.sh 28G bazel-bin/app/rattlenode -m MODEL-00001-of-00002.gguf -p "Hello" -n 256
+tools/capped.sh 28G python3 tools/check_server.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf
+```
+
 ## AnTT proof check
 ```sh
 tools/check_antt.sh     # about a second, uses the antt that stage 0 of the bootstrap built
