@@ -53,7 +53,7 @@ These are a header read only, not the full Milestone 0 inventory or mismatch rep
 | 1 Core runtime & GGUF parser | **Finished, waiting for the owner's confirmation** | See below |
 | 2 Tokenizer & CPU forward (Qwen4) | Gates passed 2026-12-18 | See below |
 | 3 Memory planner & expert cache | Finished 2026-12-18 | Planner, cache, dispatcher and memory fit done, all connected to the cards |
-| 4 CUDA 12.9 backend | In progress | Qwen4 runs on both cards and matches the CPU pass |
+| 4 CUDA 12.9 backend | Gates pass, two planned paths open | `__dp4a` and Tensor Core products aren't built; the owner is asked whether to skip them for now |
 | 5a Qwen4 end to end | Not started | |
 | 5b NemoChonk end to end | Not started | |
 | 6 Server, hardening, benchmarks | Not started | |
@@ -142,4 +142,7 @@ Wait for the owner's confirmation of Milestone 1. Then Milestone 2: tokenizer an
 - Text of 2,600 tokens, cards against the CPU pass: 818,252 of 832,000 expert choices equal, hidden off by up to 3.0e-1 at a token. The cause is near-ties: at all 31 places where the streams still agree (1e-4) and the choice differs, the experts' scores are closer than rounding explains (twice the largest score difference between the passes). 0 unexplained; the median gap is 2.7e-2. The indexer's choice of groups past 2,048 tokens was compared only through its results, not by itself.
 - Run tests through `tools/capped.sh`: an uncapped one with endless recursion used up all RAM at 21:45.
 - Checks repeated at the end: full build exit 0, 336 plans with 0 failed, dispatcher error 3.4e-7 and 480 microseconds for 8 experts, pool ok with 2 to 64 threads, 3 planted bugs refused.
-- Left for Milestone 4: pinned memory, streams and events, half2/dp4a/Tensor Core paths where they help, the report.
+- All copies go through 40 MiB of pinned memory a card, with events, and writes don't wait for the card: 55.8 tokens/s writing (from 48.3) and 177.3 reading (from 108.9).
+- Expert kernels load the input once for gate and up: 56.1 writing, 182.2 reading, 24 of 24 texts the same. They run at about 240 billion weights/s on the P100, close to the other kernels there, so a token is now mostly limited by the kernels (15.5 of 20.6 ms in the profile).
+- Repeated after these changes: 93 of 93 kernel checks on each card, plain and with split Q8_0, worst product error 5.1e-8 (limit 1e-4); cards against the CPU pass on 172 tokens in batches of 7: 7.8e-6 at worst after the last block, 55,040 of 55,040 expert choices equal; full build exit 0; 100 MB there and back on each card.
+- Not built: `__dp4a` and Tensor Core products on the 3060 Ti, `half2` on the P100 (the plan allows FP32 there), a separate copy stream (copies take 0.8 ms a token and are ordered with the kernels).
