@@ -1,0 +1,151 @@
+#![dialect(Rust)]
+//! The model's sizes, from the GGUF's metadata.
+
+use gguf::Gguf;
+
+#[derive(Clone)]
+pub struct Config {
+    /// Without the block for predicting several tokens, which this engine leaves out.
+    pub blocks: usize,
+    pub hidden: usize,
+    pub streams: usize,
+    pub low_rank: usize,
+    pub epsilon: f32,
+
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_size: usize,
+    pub rope_size: usize,
+    pub rope_base: f32,
+    pub is_recurrent: Vec<bool>,
+
+    pub indexer_heads: usize,
+    pub indexer_size: usize,
+    /// How many tokens the indexer may choose, and how many it groups.
+    pub indexer_budget: usize,
+    pub group: usize,
+
+    /// Heads of queries and keys, and of values, in the recurrent layers.
+    pub key_heads: usize,
+    pub value_heads: usize,
+    pub state_size: usize,
+    pub kernel: usize,
+
+    pub experts: usize,
+    pub experts_used: usize,
+    pub expert_size: usize,
+
+    pub table_block: usize,
+    pub ngram: usize,
+    pub heads_per_ngram: usize,
+    pub table_kernel: usize,
+    pub table_width: usize,
+    /// The token that starts a new text for the table.
+    pub table_end: u32,
+    pub multipliers: Vec<u64>,
+    pub table_offsets: Vec<u64>,
+    pub table_sizes: Vec<u64>,
+}
+
+fn size(file: &Gguf, key: &str) -> Option<usize> {
+    let value = file.number(format!("qwen4exp.{key}").as_bytes())?;
+    if value == 0 || value > 1 << 32 { None } else { Some(value as usize) }
+}
+
+/// Whole numbers of 4 or 8 bytes, or flags of one.
+fn list(file: &Gguf, key: &str) -> Option<Vec<u64>> {
+    let pair = file.find(format!("qwen4exp.{key}").as_bytes())?;
+    let width = match pair.kind {
+        7 => 1,
+        4 | 5 => 4,
+        10 | 11 => 8,
+        _ => return None,
+    };
+    if !pair.is_array {
+        return None;
+    }
+    let mut numbers = Vec::new();
+    for bytes in file.bytes(pair.value).chunks_exact(width) {
+        let mut number = 0;
+        for &byte in bytes.iter().rev() {
+            number = number * 256 + byte as u64;
+        }
+        numbers.push(number);
+    }
+    Some(numbers)
+}
+
+impl Config {
+    pub fn read(file: &Gguf) -> Option<Config> {
+        match file.text(b"general.architecture") {
+            Some(span) if file.bytes(span) == b"qwen4exp" => {}
+            _ => return None,
+        }
+        let blocks = size(file, "block_count")? - file.number(b"qwen4exp.nextn_predict_layers").unwrap_or(0) as usize;
+        let is_recurrent: Vec<bool> = list(file, "attention.recurrent_layers")?.iter().map(|&flag| flag != 0).collect();
+        let ratios = list(file, "attention.compress_ratios")?;
+        let table_blocks = list(file, "ple.layers")?;
+        if is_recurrent.len() < blocks || ratios.len() < blocks || table_blocks.len() != 1 {
+            return None;
+        }
+        // One group size has to serve all attention layers.
+        let mut group = 0;
+        for block in 0..blocks {
+            if !is_recurrent[block] {
+                if group != 0 && group != ratios[block] {
+                    return None;
+                }
+                group = ratios[block];
+            }
+        }
+        let head_size = size(file, "attention.key_length")?;
+        let config = Config {
+            blocks,
+            hidden: size(file, "embedding_length")?,
+            streams: size(file, "hyper_connection.count")?,
+            low_rank: size(file, "hyper_connection.low_rank")?,
+            epsilon: file.float(b"qwen4exp.attention.layer_norm_rms_epsilon")?,
+            heads: size(file, "attention.head_count")?,
+            kv_heads: size(file, "attention.head_count_kv")?,
+            head_size,
+            rope_size: size(file, "rope.dimension_count")?,
+            rope_base: file.float(b"qwen4exp.rope.freq_base")?,
+            is_recurrent,
+            indexer_heads: size(file, "attention.indexer.head_count")?,
+            indexer_size: size(file, "attention.indexer.key_length")?,
+            indexer_budget: size(file, "attention.indexer.top_k")?,
+            group: group as usize,
+            key_heads: size(file, "ssm.group_count")?,
+            value_heads: size(file, "ssm.time_step_rank")?,
+            state_size: size(file, "ssm.state_size")?,
+            kernel: size(file, "ssm.conv_kernel")?,
+            experts: size(file, "expert_count")?,
+            experts_used: size(file, "expert_used_count")?,
+            expert_size: size(file, "expert_feed_forward_length")?,
+            table_block: table_blocks[0] as usize,
+            ngram: size(file, "ple.ngram_size")?,
+            heads_per_ngram: size(file, "ple.heads_per_ngram")?,
+            table_kernel: size(file, "ple.conv_kernel")?,
+            table_width: size(file, "embedding_length_per_layer_input")?,
+            table_end: file.number(b"qwen4exp.ple.eos_token_id")? as u32,
+            multipliers: list(file, "ple.layer_multipliers")?,
+            table_offsets: list(file, "ple.head_offsets")?,
+            table_sizes: list(file, "ple.head_vocab_sizes")?,
+        };
+        let rows = (config.ngram - 1) * config.heads_per_ngram;
+        let fits = group > 0
+            && size(file, "attention.value_length")? == head_size
+            && size(file, "expert_shared_feed_forward_length")? == config.expert_size
+            && size(file, "ssm.inner_size")? == config.value_heads * config.state_size
+            && config.value_heads % config.key_heads == 0
+            && config.heads % config.kv_heads == 0
+            && config.rope_size <= config.indexer_size
+            && config.rope_size <= head_size
+            && config.multipliers.len() == config.ngram
+            && config.table_offsets.len() == rows
+            && config.table_sizes.len() == rows
+            && config.table_sizes.iter().all(|&size| size > 0)
+            && config.experts_used <= config.experts;
+        if fits { Some(config) } else { None }
+    }
+}

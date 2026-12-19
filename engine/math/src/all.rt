@@ -1,0 +1,156 @@
+#![dialect(Rust)]
+
+use std::simd::StdFloat;
+use std::simd::prelude::*;
+
+/// Replaces each number by a function of it, 8 at a time.
+#[inline(always)]
+fn change(x: &mut [f32], f: impl Fn(f32x8) -> f32x8) {
+    let mut parts = x.chunks_exact_mut(8);
+    for part in &mut parts {
+        f(f32x8::from_slice(part)).copy_to_slice(part);
+    }
+    let rest = parts.into_remainder();
+    if !rest.is_empty() {
+        let mut last = [0.0f32; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        let last = f(f32x8::from_array(last)).to_array();
+        let len = rest.len();
+        rest.copy_from_slice(&last[..len]);
+    }
+}
+
+/// The same with a second vector.
+#[inline(always)]
+fn change_with(x: &mut [f32], y: &[f32], f: impl Fn(f32x8, f32x8) -> f32x8) {
+    assert!(x.len() == y.len());
+    let wide = x.len() / 8 * 8;
+    let mut at = 0;
+    while at < wide {
+        f(f32x8::from_slice(&x[at..at + 8]), f32x8::from_slice(&y[at..at + 8])).copy_to_slice(&mut x[at..at + 8]);
+        at += 8;
+    }
+    if at < x.len() {
+        let zero = f32x8::splat(0.0);
+        let last = f(f32x8::load_or(&x[at..], zero), f32x8::load_or(&y[at..], zero)).to_array();
+        let left = x.len() - at;
+        x[at..].copy_from_slice(&last[..left]);
+    }
+}
+
+fn sum_of_squares(x: &[f32]) -> f32 {
+    let mut sum = f32x8::splat(0.0);
+    let mut parts = x.chunks_exact(8);
+    for part in &mut parts {
+        let part = f32x8::from_slice(part);
+        sum = part.mul_add(part, sum);
+    }
+    let last = f32x8::load_or(parts.remainder(), f32x8::splat(0.0));
+    last.mul_add(last, sum).reduce_sum()
+}
+
+/// Divides each run of `group` numbers by the root of its mean square, and multiplies it by its weights.
+pub fn rms_norm(x: &mut [f32], weights: &[f32], group: usize, epsilon: f32) {
+    assert!(x.len() == weights.len() && group > 0 && x.len() % group == 0);
+    for (run, own) in x.chunks_exact_mut(group).zip(weights.chunks_exact(group)) {
+        let by = 1.0 / (sum_of_squares(run) / group as f32 + epsilon).sqrt();
+        let by = f32x8::splat(by);
+        change_with(run, own, |x, w| x * by * w);
+    }
+}
+
+pub fn l2_normalize(x: &mut [f32], epsilon: f32) {
+    let by = 1.0 / (sum_of_squares(x) + epsilon).sqrt();
+    scale(x, by);
+}
+
+pub fn scale(x: &mut [f32], by: f32) {
+    let by = f32x8::splat(by);
+    change(x, |x| x * by);
+}
+
+/// `x += y * by`
+pub fn add_scaled(x: &mut [f32], y: &[f32], by: f32) {
+    let by = f32x8::splat(by);
+    change_with(x, y, |x, y| y.mul_add(by, x));
+}
+
+/// `x *= y`
+pub fn multiply_by(x: &mut [f32], y: &[f32]) {
+    change_with(x, y, |x, y| x * y);
+}
+
+pub fn softmax(x: &mut [f32]) {
+    let mut most = f32::NEG_INFINITY;
+    for &x in x.iter() {
+        most = most.max(x);
+    }
+    let most = f32x8::splat(most);
+    change(x, |x| (x - most).exp());
+    let mut sum = f32x8::splat(0.0);
+    for part in x.chunks(8) {
+        sum += f32x8::load_or(part, f32x8::splat(0.0));
+    }
+    scale(x, 1.0 / sum.reduce_sum());
+}
+
+#[inline(always)]
+fn sigmoid_of(x: f32x8) -> f32x8 {
+    let one = f32x8::splat(1.0);
+    one / (one + (-x).exp())
+}
+
+pub fn sigmoid(x: &mut [f32]) {
+    change(x, sigmoid_of);
+}
+
+pub fn silu(x: &mut [f32]) {
+    change(x, |x| x * sigmoid_of(x));
+}
+
+/// `ln(1 + e^x)`
+pub fn softplus(x: f32) -> f32 {
+    let x = x as f64;
+    (x.max(0.0) + (-x.abs()).exp().ln_1p()) as f32
+}
+
+/// Turns pairs of numbers by angles that grow with the position. Number `i` is paired with number `i + pairs`.
+pub struct Rope {
+    /// The angle for each step of the position. In FP64, since FP32 is off by 1e-3 at far positions.
+    steps: Vec<f64>,
+}
+
+impl Rope {
+    pub fn new(base: f64, dimensions: usize) -> Rope {
+        let mut steps = Vec::new();
+        for pair in 0..dimensions / 2 {
+            steps.push(1.0 / base.powf((2 * pair) as f64 / dimensions as f64));
+        }
+        Rope { steps }
+    }
+
+    /// The cosines, and then the sines, for one position.
+    pub fn turn(&self, position: usize) -> Vec<f32> {
+        let mut turn = Vec::with_capacity(self.steps.len() * 2);
+        for &step in &self.steps {
+            turn.push((position as f64 * step).cos() as f32);
+        }
+        for &step in &self.steps {
+            turn.push((position as f64 * step).sin() as f32);
+        }
+        turn
+    }
+
+    /// Turns the first numbers of `x`, and leaves those past the angles alone.
+    pub fn apply(x: &mut [f32], turn: &[f32]) {
+        let pairs = turn.len() / 2;
+        let (cosines, sines) = turn.split_at(pairs);
+        let (first, rest) = x.split_at_mut(pairs);
+        let second = &mut rest[..pairs];
+        for i in 0..pairs {
+            let (a, b) = (first[i], second[i]);
+            first[i] = a * cosines[i] - b * sines[i];
+            second[i] = b * cosines[i] + a * sines[i];
+        }
+    }
+}

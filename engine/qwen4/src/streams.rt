@@ -1,0 +1,84 @@
+#![dialect(Rust)]
+//! Hyper-connections: the hidden state is several streams. Before each sublayer a mixer makes one vector of them, and
+//! says how much of the sublayer's result each stream gets.
+
+use crate::config::Config;
+use crate::matrix::{Matrix, Workers, factors};
+use crate::model::{Files, LoadError};
+use math::{add_scaled, rms_norm, scale, sigmoid, silu};
+use std::sync::Arc;
+
+pub struct Mixer {
+    norm: Vec<f32>,
+    /// To the low rank. The last rows, one for each stream, give the shares. The last mixer has none.
+    down: Arc<Matrix>,
+    up: Arc<Matrix>,
+}
+
+impl Mixer {
+    /// `name` is `blk.N.hc_attn` or `blk.N.hc_ffn`.
+    #[unconfined]
+    pub fn read(config: &Config, files: &Files, name: &str) -> Result<Mixer, LoadError> {
+        let wide = config.hidden * config.streams;
+        Ok(Mixer {
+            norm: files.numbers(&format!("{name}_norm.weight"), wide, 1)?,
+            down: files.matrix(&format!("{name}_down_inject.weight"), wide, config.low_rank + config.streams)?,
+            up: files.matrix(&format!("{name}_up.weight"), config.low_rank, wide)?,
+        })
+    }
+
+    #[unconfined]
+    pub fn read_last(config: &Config, files: &Files) -> Result<Mixer, LoadError> {
+        let wide = config.hidden * config.streams;
+        Ok(Mixer {
+            norm: files.numbers("output_hc_norm.weight", wide, 1)?,
+            down: files.matrix("output_hc_down.weight", wide, config.low_rank)?,
+            up: files.matrix("output_hc_up.weight", config.low_rank, wide)?,
+        })
+    }
+
+    /// The sublayer's input for each token, and the shares of each stream.
+    pub fn mix(&self, config: &Config, workers: &mut Workers, streams: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let wide = config.hidden * config.streams;
+        let count = config.streams as f32;
+        let mut normed = streams.to_vec();
+        for token in normed.chunks_exact_mut(wide) {
+            rms_norm(token, &self.norm, config.hidden, config.epsilon);
+        }
+        let mut low = Vec::new();
+        let mut shares = Vec::new();
+        for both in workers.multiply(&self.down, &factors(&normed, wide)).chunks_exact(self.down.rows) {
+            let (own, inject) = both.split_at(config.low_rank);
+            low.extend_from_slice(own);
+            shares.extend_from_slice(inject);
+        }
+        scale(&mut low, 1.0 / count);
+        silu(&mut low);
+        let mut gates = workers.apply(&self.up, &low);
+        sigmoid(&mut gates);
+        math::multiply_by(&mut gates, &normed);
+        let mut mixed = Vec::with_capacity(streams.len() / config.streams);
+        for token in gates.chunks_exact(wide) {
+            let mut sum = vec![0.0; config.hidden];
+            for stream in token.chunks_exact(config.hidden) {
+                add_scaled(&mut sum, stream, 1.0);
+            }
+            scale(&mut sum, 1.0 / count);
+            mixed.extend_from_slice(&sum);
+        }
+        scale(&mut shares, 1.0 / count);
+        sigmoid(&mut shares);
+        scale(&mut shares, 2.0);
+        (mixed, shares)
+    }
+}
+
+/// Adds a sublayer's results to the streams.
+pub fn inject(config: &Config, streams: &mut [f32], results: &[f32], shares: &[f32]) {
+    let tokens = results.chunks_exact(config.hidden).zip(shares.chunks_exact(config.streams));
+    for (token, (result, shares)) in streams.chunks_exact_mut(config.hidden * config.streams).zip(tokens) {
+        for (stream, &share) in token.chunks_exact_mut(config.hidden).zip(shares) {
+            add_scaled(stream, result, share);
+        }
+    }
+}

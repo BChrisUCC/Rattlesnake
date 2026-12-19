@@ -1,0 +1,98 @@
+#![dialect(Rust)]
+//! The pass through all blocks.
+
+use crate::attention::AttentionState;
+use crate::config::Config;
+use crate::matrix::Workers;
+use crate::model::{LoadError, Memory, Model};
+use crate::recurrent::RecurrentState;
+use crate::streams::inject;
+use crate::table::TableState;
+
+enum State {
+    Recurrent(RecurrentState),
+    Attention(AttentionState),
+}
+
+/// One text that the model is reading, and what each block remembers of it.
+pub struct Sequence {
+    states: Vec<Option<State>>,
+    table: TableState,
+}
+
+/// Is shown the values between the blocks' parts, for tests.
+pub trait Trace {
+    fn see(&mut self, sequence: usize, block: usize, part: &str, values: &[f32]);
+}
+
+impl Sequence {
+    pub fn new(config: &Config) -> Sequence {
+        Sequence { states: (0..config.blocks).map(|_| None).collect(), table: TableState::new(config) }
+    }
+}
+
+impl Model {
+    /// Reads the next tokens of each sequence, and gives the final hidden state of each token. `forget` drops what a
+    /// block remembers as soon as it is done, which saves memory if no more tokens follow.
+    #[unconfined]
+    pub fn read(
+        &mut self, workers: &mut Workers, sequences: &mut [Sequence], tokens: &[Vec<u32>], forget: bool, trace: &mut impl Trace,
+    ) -> Result<Vec<Vec<f32>>, LoadError> {
+        assert!(sequences.len() == tokens.len());
+        let config = self.config.clone();
+        let files = self.files.clone();
+        let mut streams: Vec<Vec<f32>> = Vec::new();
+        for tokens in tokens {
+            let rows: Vec<u64> = tokens.iter().map(|&token| token as u64).collect();
+            let mut own = Vec::new();
+            for token in files.rows("token_embd.weight", config.hidden, &rows)?.chunks_exact(config.hidden) {
+                for _ in 0..config.streams {
+                    own.extend_from_slice(token);
+                }
+            }
+            streams.push(own);
+        }
+        for number in 0..config.blocks {
+            let block = self.block(number)?;
+            for (which, (sequence, streams)) in sequences.iter_mut().zip(&mut streams).enumerate() {
+                if tokens[which].is_empty() {
+                    continue;
+                }
+                if let Some(table) = &block.table {
+                    let found = table.run(&config, &files, workers, &mut sequence.table, &tokens[which], streams)?;
+                    trace.see(which, number, "ple/out", &found);
+                    math::add_scaled(streams, &found, 1.0);
+                }
+                let (x, shares) = block.before_memory.mix(&config, workers, streams);
+                trace.see(which, number, "hc_attn/out", &x);
+                trace.see(which, number, "hc_attn/inject", &shares);
+                let y = match &block.memory {
+                    Memory::Recurrent(layer) => {
+                        let state = sequence.states[number].get_or_insert_with(|| State::Recurrent(RecurrentState::new(&config)));
+                        let State::Recurrent(state) = state else { panic!("a block has another kind of state") };
+                        layer.run(&config, workers, state, &x)
+                    }
+                    Memory::Attention(layer) => {
+                        let state = sequence.states[number].get_or_insert_with(|| State::Attention(AttentionState::new(&config)));
+                        let State::Attention(state) = state else { panic!("a block has another kind of state") };
+                        layer.run(&config, &self.rope, workers, state, &x)
+                    }
+                };
+                trace.see(which, number, "mixer/out", &y);
+                inject(&config, streams, &y, &shares);
+                let (x, shares) = block.before_experts.mix(&config, workers, streams);
+                trace.see(which, number, "hc_ffn/out", &x);
+                trace.see(which, number, "hc_ffn/inject", &shares);
+                let y = block.experts.run(&config, workers, &x)?;
+                trace.see(which, number, "ffn/out", &y);
+                inject(&config, streams, &y, &shares);
+                trace.see(which, number, "hidden", streams);
+                if forget {
+                    sequence.states[number] = None;
+                }
+            }
+        }
+        let mixer = self.last_mixer()?;
+        Ok(streams.iter().map(|streams| mixer.mix(&config, workers, streams).0).collect())
+    }
+}

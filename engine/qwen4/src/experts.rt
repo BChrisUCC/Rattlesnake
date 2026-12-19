@@ -1,0 +1,86 @@
+#![dialect(Rust)]
+//! The mixture of experts. A router picks the best few of them for each token, and one more expert serves every token.
+
+use crate::config::Config;
+use crate::matrix::{Expert, Matrix, Share, Workers, factors};
+use crate::model::{Files, LoadError};
+use math::{scale, sigmoid, softmax};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+pub struct Experts {
+    files: Arc<Files>,
+    names: [String; 3],
+    router: Arc<Matrix>,
+    shared: Arc<Expert>,
+    shared_gate: Arc<Matrix>,
+    /// Those that were read so far.
+    read: Mutex<BTreeMap<usize, Arc<Expert>>>,
+}
+
+impl Experts {
+    #[unconfined]
+    pub fn read(config: &Config, files: Arc<Files>, name: &impl Fn(&str) -> String) -> Result<Experts, LoadError> {
+        let (hidden, inner) = (config.hidden, config.expert_size);
+        let shared = Expert {
+            gate: files.part(&name("ffn_gate_shexp.weight"), hidden, inner, 1, 0)?,
+            up: files.part(&name("ffn_up_shexp.weight"), hidden, inner, 1, 0)?,
+            down: files.part(&name("ffn_down_shexp.weight"), inner, hidden, 1, 0)?,
+        };
+        Ok(Experts {
+            names: [name("ffn_gate_exps.weight"), name("ffn_up_exps.weight"), name("ffn_down_exps.weight")],
+            router: files.matrix(&name("ffn_gate_inp.weight"), hidden, config.experts)?,
+            shared: Arc::new(shared),
+            shared_gate: files.matrix(&name("ffn_gate_inp_shexp.weight"), hidden, 1)?,
+            read: Mutex::new(BTreeMap::new()),
+            files,
+        })
+    }
+
+    #[unconfined]
+    fn expert(&self, config: &Config, number: usize) -> Result<Arc<Expert>, LoadError> {
+        let mut read = self.read.lock().unwrap();
+        if let Some(expert) = read.get(&number) {
+            return Ok(expert.clone());
+        }
+        let (hidden, inner) = (config.hidden, config.expert_size);
+        let expert = Arc::new(Expert {
+            gate: self.files.part(&self.names[0], hidden, inner, config.experts, number)?,
+            up: self.files.part(&self.names[1], hidden, inner, config.experts, number)?,
+            down: self.files.part(&self.names[2], inner, hidden, config.experts, number)?,
+        });
+        read.insert(number, expert.clone());
+        Ok(expert)
+    }
+
+    #[unconfined]
+    pub fn run(&self, config: &Config, workers: &mut Workers, x: &[f32]) -> Result<Vec<f32>, LoadError> {
+        let inputs = factors(x, config.hidden);
+        let mut chosen: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
+        let mut scores = workers.multiply(&self.router, &inputs);
+        for (token, scores) in scores.chunks_exact_mut(config.experts).enumerate() {
+            softmax(scores);
+            let mut order: Vec<usize> = (0..config.experts).collect();
+            order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+            order.truncate(config.experts_used);
+            let total: f32 = order.iter().map(|&expert| scores[expert]).sum();
+            for expert in order {
+                chosen.entry(expert).or_default().push((token, scores[expert] / total));
+            }
+        }
+        let mut shares = Vec::new();
+        for (number, inputs) in chosen {
+            shares.push(Share { expert: self.expert(config, number)?, inputs });
+        }
+        let mut gates = workers.multiply(&self.shared_gate, &inputs);
+        sigmoid(&mut gates);
+        // In parts, so that one thread doesn't do the shared expert for all tokens.
+        let all: Vec<(usize, f32)> = gates.iter().copied().enumerate().collect();
+        for part in all.chunks(8) {
+            shares.push(Share { expert: self.shared.clone(), inputs: part.to_vec() });
+        }
+        let mut out = vec![0.0; x.len()];
+        workers.add_experts(shares, &inputs, &mut out, config.hidden);
+        Ok(out)
+    }
+}

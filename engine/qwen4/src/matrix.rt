@@ -1,0 +1,155 @@
+#![dialect(Rust)]
+//! Products with packed matrices, on many threads.
+
+use gguf::Quant;
+use kernels::{Factor, decode, multiply};
+use math::{add_scaled, silu};
+use pool::{Pool, Work};
+use std::sync::{Arc, Mutex};
+
+/// The product of two vectors of the same length.
+pub fn product(a: &[f32], b: &[f32]) -> f32 {
+    assert!(a.len() == b.len());
+    kernels::dot(a, b)
+}
+
+/// A packed matrix. Its rows lie one after another.
+pub struct Matrix {
+    pub quant: Quant,
+    pub columns: usize,
+    pub rows: usize,
+    pub bytes: Vec<u8>,
+}
+
+impl Matrix {
+    fn row(&self, row: usize) -> &[u8] {
+        let width = self.bytes.len() / self.rows;
+        &self.bytes[row * width..(row + 1) * width]
+    }
+
+    fn times(&self, row: usize, x: &Factor) -> f32 {
+        multiply(self.quant, self.row(row), x).expect("a row and a vector have different lengths")
+    }
+
+    /// Unpacks one row.
+    pub fn unpack(&self, row: usize) -> Vec<f32> {
+        let mut out = vec![0.0; self.columns];
+        assert!(decode(self.quant, self.row(row), &mut out), "a row has a wrong length");
+        out
+    }
+}
+
+/// The three matrices of one expert.
+pub struct Expert {
+    pub gate: Matrix,
+    pub up: Matrix,
+    pub down: Matrix,
+}
+
+impl Expert {
+    pub fn run(&self, x: &Factor) -> Vec<f32> {
+        let mut inner: Vec<f32> = (0..self.gate.rows).map(|row| self.gate.times(row, x)).collect();
+        silu(&mut inner);
+        for (row, inner) in inner.iter_mut().enumerate() {
+            *inner *= self.up.times(row, x);
+        }
+        let inner = Factor::new(inner);
+        (0..self.down.rows).map(|row| self.down.times(row, &inner)).collect()
+    }
+}
+
+/// An expert, with the inputs that chose it and their weights.
+pub struct Share {
+    pub expert: Arc<Expert>,
+    pub inputs: Vec<(usize, f32)>,
+}
+
+enum Job {
+    /// Some rows of a matrix with every input.
+    Rows { matrix: Arc<Matrix>, inputs: Arc<Vec<Factor>>, at_once: usize, results: Vec<Mutex<Vec<f32>>> },
+    Experts { shares: Vec<Share>, inputs: Arc<Vec<Factor>>, results: Vec<Mutex<Vec<f32>>> },
+}
+
+impl Work for Job {
+    fn run(&self, task: usize) {
+        match self {
+            Job::Rows { matrix, inputs, at_once, results } => {
+                let mut result = Vec::with_capacity(at_once * inputs.len());
+                for row in task * at_once..((task + 1) * at_once).min(matrix.rows) {
+                    for x in inputs.iter() {
+                        result.push(matrix.times(row, x));
+                    }
+                }
+                *results[task].lock().unwrap() = result;
+            }
+            Job::Experts { shares, inputs, results } => {
+                let share = &shares[task];
+                let mut result = Vec::new();
+                for &(input, weight) in &share.inputs {
+                    let mut own = share.expert.run(&inputs[input]);
+                    math::scale(&mut own, weight);
+                    result.extend_from_slice(&own);
+                }
+                *results[task].lock().unwrap() = result;
+            }
+        }
+    }
+}
+
+pub struct Workers {
+    pool: Pool<Job>,
+    threads: usize,
+}
+
+pub fn factors(x: &[f32], width: usize) -> Arc<Vec<Factor>> {
+    Arc::new(x.chunks_exact(width).map(|x| Factor::new(x.to_vec())).collect())
+}
+
+fn empty(count: usize) -> Vec<Mutex<Vec<f32>>> {
+    (0..count).map(|_| Mutex::new(Vec::new())).collect()
+}
+
+impl Workers {
+    pub fn new(threads: usize) -> Workers {
+        Workers { pool: Pool::new(threads), threads: threads.max(1) }
+    }
+
+    /// The matrix times each input. The results lie one after another.
+    pub fn multiply(&mut self, matrix: &Arc<Matrix>, inputs: &Arc<Vec<Factor>>) -> Vec<f32> {
+        let count = inputs.len();
+        let at_once = (matrix.rows / (self.threads * 4)).max(1);
+        let tasks = matrix.rows.div_ceil(at_once);
+        let job = Arc::new(Job::Rows { matrix: matrix.clone(), inputs: inputs.clone(), at_once, results: empty(tasks) });
+        self.pool.run(&job, tasks);
+        let mut out = vec![0.0; matrix.rows * count];
+        if let Job::Rows { results, .. } = &*job {
+            for (task, result) in results.iter().enumerate() {
+                for (i, values) in result.lock().unwrap().chunks_exact(count).enumerate() {
+                    for (input, &value) in values.iter().enumerate() {
+                        out[input * matrix.rows + task * at_once + i] = value;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The same for inputs that lie one after another.
+    pub fn apply(&mut self, matrix: &Arc<Matrix>, x: &[f32]) -> Vec<f32> {
+        self.multiply(matrix, &factors(x, matrix.columns))
+    }
+
+    /// Adds each expert's results to the outputs of the inputs that chose it, in the order of the shares.
+    pub fn add_experts(&mut self, shares: Vec<Share>, inputs: &Arc<Vec<Factor>>, out: &mut [f32], width: usize) {
+        let tasks = shares.len();
+        let job = Arc::new(Job::Experts { shares, inputs: inputs.clone(), results: empty(tasks) });
+        self.pool.run(&job, tasks);
+        if let Job::Experts { shares, results, .. } = &*job {
+            for (share, result) in shares.iter().zip(results) {
+                for (&(input, _), own) in share.inputs.iter().zip(result.lock().unwrap().chunks_exact(width)) {
+                    add_scaled(&mut out[input * width..(input + 1) * width], own, 1.0);
+                }
+            }
+        }
+    }
+}

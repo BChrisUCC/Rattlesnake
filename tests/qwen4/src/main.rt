@@ -1,0 +1,165 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! Runs Qwen4's forward pass, for tools/check_qwen4.py to compare with the reference.
+//!
+//! `pass check SHARD1 SHARD2 IDS OUT DETAIL`: one line of token numbers for each text. Writes the hidden states after
+//! each block, the final ones and the parts of the texts whose numbers are in DETAIL (as `0,3`) to the folder OUT.
+//! `pass write SHARD1 SHARD2 IDS COUNT [keep]`: continues each text with the most likely tokens.
+
+use qwen4::{Model, Sequence, Trace, Workers};
+use std::fs::File;
+use std::io::Write;
+use std::time::Instant;
+use tokenizer::Tokenizer;
+
+struct Files {
+    folder: String,
+    detail: Vec<usize>,
+    hidden: Option<(usize, File)>,
+}
+
+fn bytes_of(values: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+impl Trace for Files {
+    fn see(&mut self, sequence: usize, block: usize, part: &str, values: &[f32]) {
+        if part == "hidden" {
+            if self.hidden.as_ref().map(|(open, _)| *open) != Some(block) {
+                let file = File::create(&format!("{}/hidden_{block:02}.bin", self.folder)).unwrap();
+                self.hidden = Some((block, file));
+                eprintln!("block {block}");
+            }
+            if let Some((_, file)) = &mut self.hidden {
+                file.write_all(&bytes_of(values)).unwrap();
+            }
+        } else if self.detail.contains(&sequence) {
+            let name = format!("{}/part_{block:02}_{sequence}_{}.bin", self.folder, part.replace("/", "_"));
+            std::fs::write(&name, &bytes_of(values)).unwrap();
+        }
+    }
+}
+
+struct Nothing;
+
+impl Trace for Nothing {
+    fn see(&mut self, _: usize, _: usize, _: &str, _: &[f32]) {}
+}
+
+fn fail(text: &str) -> ! {
+    println!("error: {text}");
+    std::process::exit(1)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 6 {
+        fail("usage: pass check|write SHARD1 SHARD2 IDS OUT|COUNT [DETAIL|keep]");
+    }
+    let keep = args.len() > 6 && args[6] == "keep";
+    let mut model = match Model::open(&args[2..4], keep) {
+        Ok(model) => model,
+        Err(error) => fail(&format!("{error:?}")),
+    };
+    let mut texts: Vec<Vec<u32>> = Vec::new();
+    for line in std::fs::read_to_string(&args[4]).unwrap().lines() {
+        texts.push(line.split_whitespace().map(|word| word.parse().unwrap()).collect());
+    }
+    let mut workers = Workers::new(8);
+    let mut sequences: Vec<Sequence> = texts.iter().map(|_| Sequence::new(&model.config)).collect();
+    let start = Instant::now();
+    if args[1] == "check" {
+        let detail = if args.len() > 6 { args[6].split(',').map(|word| word.parse().unwrap()).collect() } else { Vec::new() };
+        let mut files = Files { folder: args[5].clone(), detail, hidden: None };
+        let last = match model.read(&mut workers, &mut sequences, &texts, true, &mut files) {
+            Ok(last) => last,
+            Err(error) => fail(&format!("{error:?}")),
+        };
+        let mut file = File::create(&format!("{}/final.bin", args[5])).unwrap();
+        for text in &last {
+            file.write_all(&bytes_of(text)).unwrap();
+        }
+        let output = model.output().unwrap();
+        let mut file = File::create(&format!("{}/top.txt", args[5])).unwrap();
+        // For each position its best five tokens, and what the next token's probability was.
+        for (text, states) in texts.iter().zip(&last) {
+            for (part, states) in states.chunks(64 * model.config.hidden).enumerate() {
+                let scores = workers.apply(&output, states);
+                for (i, scores) in scores.chunks_exact(model.vocabulary()).enumerate() {
+                    let next = text.get(part * 64 + i + 1).copied();
+                    let line = describe(scores, next);
+                    file.write_all(line.as_bytes()).unwrap();
+                }
+            }
+        }
+        eprintln!("{} ms", start.elapsed().as_millis());
+        return;
+    }
+    let count: usize = args[5].parse().unwrap();
+    let tokenizer = match Tokenizer::load(model.header()) {
+        Ok(tokenizer) => tokenizer,
+        Err(error) => fail(&format!("{error:?}")),
+    };
+    let output = model.output().unwrap();
+    let mut next = texts.clone();
+    let mut written: Vec<Vec<u32>> = vec![Vec::new(); texts.len()];
+    for step in 0..count {
+        let last = match model.read(&mut workers, &mut sequences, &next, false, &mut Nothing) {
+            Ok(last) => last,
+            Err(error) => fail(&format!("{error:?}")),
+        };
+        let mut ends = Vec::new();
+        for states in &last {
+            ends.extend_from_slice(&states[states.len() - model.config.hidden..]);
+        }
+        let scores = workers.apply(&output, &ends);
+        for (which, scores) in scores.chunks_exact(model.vocabulary()).enumerate() {
+            let token = best(scores, 1)[0] as u32;
+            written[which].push(token);
+            next[which] = vec![token];
+        }
+        eprintln!("step {step}: {} ms", start.elapsed().as_millis());
+    }
+    for tokens in &written {
+        let mut text: Vec<u8> = Vec::new();
+        for &token in tokens {
+            text.extend_from_slice(tokenizer.bytes(token));
+        }
+        let numbers: Vec<String> = tokens.iter().map(|token| token.to_string()).collect();
+        println!("{}\t{:?}", numbers.join(" "), String::from_utf8_lossy(&text));
+    }
+}
+
+fn best(scores: &[f32], count: usize) -> Vec<usize> {
+    let mut best: Vec<usize> = Vec::new();
+    for (token, &score) in scores.iter().enumerate() {
+        let at = best.iter().position(|&other| scores[other] < score).unwrap_or(best.len());
+        if at < count {
+            best.insert(at, token);
+            best.truncate(count);
+        }
+    }
+    best
+}
+
+fn describe(scores: &[f32], next: Option<u32>) -> String {
+    let five = best(scores, 5);
+    let most = scores[five[0]] as f64;
+    let mut sum = 0.0f64;
+    for &score in scores {
+        sum += (score as f64 - most).exp();
+    }
+    let mut line = String::new();
+    for &token in &five {
+        line.push_str(&format!("{token} {} ", scores[token]));
+    }
+    match next {
+        Some(next) => line.push_str(&format!("{}\n", scores[next as usize] as f64 - most - sum.ln())),
+        None => line.push_str("nan\n"),
+    }
+    line
+}

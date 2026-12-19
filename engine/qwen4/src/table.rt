@@ -1,0 +1,114 @@
+#![dialect(Rust)]
+//! The lookup table. Each token and the one or two before it are hashed to rows of a large table, and what they say is
+//! added to every stream.
+
+use crate::config::Config;
+use crate::matrix::{Matrix, Workers, factors, product};
+use crate::model::{Files, LoadError};
+use crate::recurrent::convolve;
+use math::{add_scaled, multiply_by, rms_norm, sigmoid, silu};
+use std::sync::Arc;
+
+pub struct Table {
+    key: Arc<Matrix>,
+    value: Arc<Matrix>,
+    key_norm: Vec<f32>,
+    query_norm: Vec<f32>,
+    conv_norm: Vec<f32>,
+    conv: Vec<f32>,
+}
+
+pub struct TableState {
+    /// The last tokens, the oldest first.
+    before: Vec<u32>,
+    recent: Vec<f32>,
+}
+
+impl TableState {
+    pub fn new(config: &Config) -> TableState {
+        let frames = (config.table_kernel - 1) * config.ngram;
+        TableState {
+            before: vec![config.table_end; config.ngram - 1],
+            recent: vec![0.0; frames * config.hidden * config.streams],
+        }
+    }
+}
+
+/// The table's rows for a token. `before` has the tokens before it, the nearest last.
+fn rows_of(config: &Config, token: u32, before: &[u32]) -> Vec<u64> {
+    let mut rows = Vec::with_capacity(config.table_sizes.len());
+    let mut mixed = (token as u64).wrapping_mul(config.multipliers[0]);
+    let mut ended = false;
+    for back in 1..config.ngram {
+        // A text's tokens don't see those of the text before it.
+        let earlier = before[before.len() - back];
+        ended = ended || earlier == config.table_end;
+        let earlier = if ended { config.table_end } else { earlier };
+        mixed ^= (earlier as u64).wrapping_mul(config.multipliers[back]);
+        for _ in 0..config.heads_per_ngram {
+            let head = rows.len();
+            rows.push(mixed % config.table_sizes[head] + config.table_offsets[head]);
+        }
+    }
+    rows
+}
+
+impl Table {
+    #[unconfined]
+    pub fn read(config: &Config, files: &Files, name: &impl Fn(&str) -> String) -> Result<Table, LoadError> {
+        let wide = config.hidden * config.streams;
+        let found = config.table_sizes.len() * config.table_width;
+        Ok(Table {
+            key: files.matrix(&name("ple_key.weight"), found, wide)?,
+            value: files.matrix(&name("ple_value.weight"), found, config.hidden)?,
+            key_norm: files.numbers(&name("ple_norm_key.weight"), wide, 1)?,
+            query_norm: files.numbers(&name("ple_norm_query.weight"), wide, 1)?,
+            conv_norm: files.numbers(&name("ple_norm_conv.weight"), wide, 1)?,
+            conv: files.numbers(&name("ple_conv1d.weight"), config.table_kernel, wide)?,
+        })
+    }
+
+    /// What to add to the streams.
+    #[unconfined]
+    pub fn run(
+        &self, config: &Config, files: &Files, workers: &mut Workers, state: &mut TableState, tokens: &[u32], streams: &[f32],
+    ) -> Result<Vec<f32>, LoadError> {
+        let (hidden, wide) = (config.hidden, config.hidden * config.streams);
+        let mut rows = Vec::new();
+        for &token in tokens {
+            rows.extend_from_slice(&rows_of(config, token, &state.before));
+            state.before.remove(0);
+            state.before.push(token);
+        }
+        let found = files.rows("per_layer_token_embd.weight", config.table_width, &rows)?;
+        let found = factors(&found, self.key.columns);
+        let mut keys = workers.multiply(&self.key, &found);
+        let values = workers.multiply(&self.value, &found);
+
+        let mut gated = Vec::with_capacity(streams.len());
+        let mut normed = Vec::with_capacity(streams.len());
+        for (token, key) in keys.chunks_exact_mut(wide).enumerate() {
+            let mut query = streams[token * wide..(token + 1) * wide].to_vec();
+            rms_norm(key, &self.key_norm, hidden, config.epsilon);
+            rms_norm(&mut query, &self.query_norm, hidden, config.epsilon);
+            let value = &values[token * hidden..(token + 1) * hidden];
+            let mut own = Vec::with_capacity(wide);
+            for (key, query) in key.chunks_exact(hidden).zip(query.chunks_exact(hidden)) {
+                let match_ = product(key, query) / (hidden as f32).sqrt();
+                let root = match_.abs().max(1e-6).sqrt();
+                let mut gate = [if match_ > 0.0 { root } else if match_ < 0.0 { -root } else { 0.0 }];
+                sigmoid(&mut gate);
+                let mut part = vec![0.0; hidden];
+                add_scaled(&mut part, value, gate[0]);
+                own.extend_from_slice(&part);
+            }
+            gated.extend_from_slice(&own);
+            rms_norm(&mut own, &self.conv_norm, hidden, config.epsilon);
+            normed.extend_from_slice(&own);
+        }
+        let mut near = convolve(&normed, &mut state.recent, &self.conv, config.table_kernel, config.ngram);
+        silu(&mut near);
+        add_scaled(&mut gated, &near, 1.0);
+        Ok(gated)
+    }
+}

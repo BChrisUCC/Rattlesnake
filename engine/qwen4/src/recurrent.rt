@@ -1,0 +1,136 @@
+#![dialect(Rust)]
+//! The gated delta net: linear attention whose memory is a matrix for each head. Each token first fades the matrix,
+//! then corrects what it holds for the token's key, and then reads it with the token's query.
+
+use crate::config::Config;
+use crate::matrix::{Matrix, Workers, factors};
+use crate::model::{Files, LoadError};
+use math::{add_scaled, l2_normalize, multiply_by, rms_norm, scale, sigmoid, silu, softplus};
+use std::sync::Arc;
+
+pub struct Recurrent {
+    /// Queries, keys, values and the output's gate.
+    input: Arc<Matrix>,
+    /// How much each head corrects, and how fast it fades.
+    rates: Arc<Matrix>,
+    conv: Vec<f32>,
+    fade: Vec<f32>,
+    bias: Vec<f32>,
+    norm: Vec<f32>,
+    output: Arc<Matrix>,
+}
+
+/// What a layer remembers of the tokens so far.
+pub struct RecurrentState {
+    /// The inputs of the convolution for the last tokens.
+    recent: Vec<f32>,
+    /// For each value head a matrix with a row for each number of the key.
+    memory: Vec<f32>,
+}
+
+impl RecurrentState {
+    pub fn new(config: &Config) -> RecurrentState {
+        let wide = (2 * config.key_heads + config.value_heads) * config.state_size;
+        RecurrentState {
+            recent: vec![0.0; (config.kernel - 1) * wide],
+            memory: vec![0.0; config.value_heads * config.state_size * config.state_size],
+        }
+    }
+}
+
+/// Convolves each channel with its own weights over the tokens so far, `step` tokens apart. `recent` has the inputs of
+/// the tokens before, and is brought up to date.
+pub fn convolve(x: &[f32], recent: &mut Vec<f32>, weights: &[f32], kernel: usize, step: usize) -> Vec<f32> {
+    let wide = weights.len() / kernel;
+    let before = (kernel - 1) * step;
+    let mut all = std::mem::take(recent);
+    assert!(all.len() == before * wide);
+    all.extend_from_slice(x);
+    // One vector for each place in the kernel.
+    let places: Vec<Vec<f32>> = (0..kernel).map(|k| (0..wide).map(|c| weights[c * kernel + k]).collect()).collect();
+    let mut out = Vec::with_capacity(x.len());
+    for token in 0..x.len() / wide {
+        let mut sum = vec![0.0; wide];
+        for (k, weights) in places.iter().enumerate() {
+            let at = (token + k * step) * wide;
+            let mut part = all[at..at + wide].to_vec();
+            multiply_by(&mut part, weights);
+            add_scaled(&mut sum, &part, 1.0);
+        }
+        out.extend_from_slice(&sum);
+    }
+    *recent = all[all.len() - before * wide..].to_vec();
+    out
+}
+
+impl Recurrent {
+    #[unconfined]
+    pub fn read(config: &Config, files: &Files, name: &impl Fn(&str) -> String) -> Result<Recurrent, LoadError> {
+        let keys = config.key_heads * config.state_size;
+        let values = config.value_heads * config.state_size;
+        Ok(Recurrent {
+            input: files.matrix(&name("attn_qkv_gate.weight"), config.hidden, 2 * keys + 2 * values)?,
+            rates: files.matrix(&name("ssm_beta_alpha.weight"), config.hidden, 2 * config.value_heads)?,
+            conv: files.numbers(&name("ssm_conv1d.weight"), config.kernel, 2 * keys + values)?,
+            fade: files.numbers(&name("ssm_a"), config.value_heads, 1)?,
+            bias: files.numbers(&name("ssm_dt.bias"), config.value_heads, 1)?,
+            norm: files.numbers(&name("ssm_norm.weight"), config.state_size, 1)?,
+            output: files.matrix(&name("ssm_out.weight"), values, config.hidden)?,
+        })
+    }
+
+    pub fn run(&self, config: &Config, workers: &mut Workers, state: &mut RecurrentState, x: &[f32]) -> Vec<f32> {
+        let size = config.state_size;
+        let keys = config.key_heads * size;
+        let values = config.value_heads * size;
+        let inputs = factors(x, config.hidden);
+        let projected = workers.multiply(&self.input, &inputs);
+        let rates = workers.multiply(&self.rates, &inputs);
+        let mut qkv = Vec::new();
+        let mut gates = Vec::new();
+        for token in projected.chunks_exact(2 * keys + 2 * values) {
+            qkv.extend_from_slice(&token[..2 * keys + values]);
+            gates.extend_from_slice(&token[2 * keys + values..]);
+        }
+        let mut qkv = convolve(&qkv, &mut state.recent, &self.conv, config.kernel, 1);
+        silu(&mut qkv);
+        sigmoid(&mut gates);
+
+        let mut out = Vec::with_capacity(gates.len());
+        for (qkv, rates) in qkv.chunks_exact_mut(2 * keys + values).zip(rates.chunks_exact(2 * config.value_heads)) {
+            let (queries, rest) = qkv.split_at_mut(keys);
+            let (keys, values) = rest.split_at_mut(keys);
+            for query in queries.chunks_exact_mut(size) {
+                l2_normalize(query, 1e-6);
+                scale(query, 1.0 / (size as f32).sqrt());
+            }
+            for key in keys.chunks_exact_mut(size) {
+                l2_normalize(key, 1e-6);
+            }
+            let (corrects, fades) = rates.split_at(config.value_heads);
+            let mut corrects = corrects.to_vec();
+            sigmoid(&mut corrects);
+            for head in 0..config.value_heads {
+                // The file puts the value heads in the order in which they take turns with the key heads.
+                let pair = head % config.key_heads * size;
+                let (query, key) = (&queries[pair..pair + size], &keys[pair..pair + size]);
+                let memory = &mut state.memory[head * size * size..(head + 1) * size * size];
+                scale(memory, (self.fade[head] * softplus(fades[head] + self.bias[head])).exp());
+                let mut change = values[head * size..(head + 1) * size].to_vec();
+                for (row, &key) in memory.chunks_exact(size).zip(key) {
+                    add_scaled(&mut change, row, -key);
+                }
+                scale(&mut change, corrects[head]);
+                let mut read = vec![0.0; size];
+                for (row, (&key, &query)) in memory.chunks_exact_mut(size).zip(key.iter().zip(query)) {
+                    add_scaled(row, &change, key);
+                    add_scaled(&mut read, row, query);
+                }
+                rms_norm(&mut read, &self.norm, size, config.epsilon);
+                out.extend_from_slice(&read);
+            }
+        }
+        multiply_by(&mut out, &gates);
+        workers.apply(&self.output, &out)
+    }
+}

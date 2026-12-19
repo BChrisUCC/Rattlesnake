@@ -1,0 +1,189 @@
+#![dialect(Rust)]
+//! Finds the model's tensors in its files, checks their shapes, and reads them.
+
+use crate::config::Config;
+use crate::experts::Experts;
+use crate::matrix::Matrix;
+use crate::recurrent::Recurrent;
+use crate::attention::Attention;
+use crate::streams::Mixer;
+use crate::table::Table;
+use files::{open_gguf, read_exact_at};
+use gguf::{Gguf, Tensor, check_shards};
+use math::Rope;
+use std::fs::File;
+use std::sync::Arc;
+
+#[derive(Debug)]
+pub enum LoadError {
+    CantOpen(String),
+    BadShards,
+    NotQwen4,
+    /// The tensor isn't there, has another shape than the model needs, or can't be read.
+    Missing(String),
+    WrongShape(String),
+    CantRead(String),
+}
+
+pub struct Files {
+    files: Vec<File>,
+    headers: Vec<Gguf>,
+}
+
+impl Files {
+    fn find(&self, name: &str) -> Result<(&File, Tensor), LoadError> {
+        for (file, header) in self.files.iter().zip(&self.headers) {
+            if let Some(tensor) = header.tensor(name.as_bytes()) {
+                return Ok((file, tensor));
+            }
+        }
+        Err(LoadError::Missing(String::from(name)))
+    }
+
+    /// Reads a part of a tensor of this shape: the matrix with this number, of those that lie one after another.
+    #[unconfined]
+    pub fn part(&self, name: &str, columns: usize, rows: usize, count: usize, number: usize) -> Result<Matrix, LoadError> {
+        let (file, tensor) = self.find(name)?;
+        if tensor.shape != [columns as u64, rows as u64, count as u64, 1] || number >= count {
+            return Err(LoadError::WrongShape(String::from(name)));
+        }
+        let size = tensor.size as usize / count;
+        let mut bytes = vec![0u8; size];
+        match read_exact_at(file, &mut bytes, tensor.start + (number * size) as u64) {
+            Ok(()) => Ok(Matrix { quant: tensor.quant, columns, rows, bytes }),
+            Err(_) => Err(LoadError::CantRead(String::from(name))),
+        }
+    }
+
+    #[unconfined]
+    pub fn matrix(&self, name: &str, columns: usize, rows: usize) -> Result<Arc<Matrix>, LoadError> {
+        Ok(Arc::new(self.part(name, columns, rows, 1, 0)?))
+    }
+
+    /// A small tensor, unpacked.
+    #[unconfined]
+    pub fn numbers(&self, name: &str, columns: usize, rows: usize) -> Result<Vec<f32>, LoadError> {
+        let matrix = self.part(name, columns, rows, 1, 0)?;
+        let mut numbers = Vec::with_capacity(columns * rows);
+        for row in 0..rows {
+            numbers.extend_from_slice(&matrix.unpack(row));
+        }
+        Ok(numbers)
+    }
+
+    /// Only some rows of a large tensor, unpacked.
+    #[unconfined]
+    pub fn rows(&self, name: &str, columns: usize, wanted: &[u64]) -> Result<Vec<f32>, LoadError> {
+        let (file, tensor) = self.find(name)?;
+        let rows = tensor.shape[1];
+        if tensor.shape[0] != columns as u64 || tensor.shape[2] != 1 || wanted.iter().any(|&row| row >= rows) {
+            return Err(LoadError::WrongShape(String::from(name)));
+        }
+        let size = (tensor.size / rows) as usize;
+        let mut numbers = Vec::with_capacity(columns * wanted.len());
+        for &row in wanted {
+            let mut bytes = vec![0u8; size];
+            if read_exact_at(file, &mut bytes, tensor.start + row * size as u64).is_err() {
+                return Err(LoadError::CantRead(String::from(name)));
+            }
+            numbers.extend_from_slice(&Matrix { quant: tensor.quant, columns, rows: 1, bytes }.unpack(0));
+        }
+        Ok(numbers)
+    }
+}
+
+pub enum Memory {
+    Recurrent(Recurrent),
+    Attention(Attention),
+}
+
+pub struct Block {
+    pub table: Option<Table>,
+    pub before_memory: Mixer,
+    pub memory: Memory,
+    pub before_experts: Mixer,
+    pub experts: Experts,
+}
+
+pub struct Model {
+    pub config: Config,
+    pub rope: Rope,
+    pub files: Arc<Files>,
+    /// Blocks that were read. Without `keep`, each is dropped when the next one is needed.
+    blocks: Vec<Option<Arc<Block>>>,
+    keep: bool,
+    vocabulary: usize,
+}
+
+impl Model {
+    /// `keep` holds the whole model in memory. Without it, a pass reads every block again and needs about 1 GB.
+    #[unconfined]
+    pub fn open(paths: &[String], keep: bool) -> Result<Model, LoadError> {
+        let (mut opened, mut headers) = (Vec::new(), Vec::new());
+        for path in paths {
+            match open_gguf(path) {
+                Ok((file, header)) => {
+                    opened.push(file);
+                    headers.push(header);
+                }
+                Err(_) => return Err(LoadError::CantOpen(path.clone())),
+            }
+        }
+        if headers.is_empty() || check_shards(&headers).is_err() {
+            return Err(LoadError::BadShards);
+        }
+        let config = Config::read(&headers[0]).ok_or(LoadError::NotQwen4)?;
+        let files = Arc::new(Files { files: opened, headers });
+        let (_, output) = files.find("output.weight")?;
+        let rope = Rope::new(config.rope_base as f64, config.rope_size);
+        let blocks = (0..config.blocks).map(|_| None).collect();
+        Ok(Model { config, rope, files, blocks, keep, vocabulary: output.shape[1] as usize })
+    }
+
+    pub fn vocabulary(&self) -> usize {
+        self.vocabulary
+    }
+
+    /// The first file's header, which has the tokenizer.
+    pub fn header(&self) -> &Gguf {
+        &self.files.headers[0]
+    }
+
+    #[unconfined]
+    pub fn block(&mut self, number: usize) -> Result<Arc<Block>, LoadError> {
+        if let Some(block) = &self.blocks[number] {
+            return Ok(block.clone());
+        }
+        if !self.keep {
+            for block in &mut self.blocks {
+                *block = None;
+            }
+        }
+        let (config, files) = (&self.config, &self.files);
+        let name = |part: &str| format!("blk.{number}.{part}");
+        let block = Arc::new(Block {
+            table: if number == config.table_block { Some(Table::read(config, files, &name)?) } else { None },
+            before_memory: Mixer::read(config, files, &name("hc_attn"))?,
+            memory: if config.is_recurrent[number] {
+                Memory::Recurrent(Recurrent::read(config, files, &name)?)
+            } else {
+                Memory::Attention(Attention::read(config, files, &name)?)
+            },
+            before_experts: Mixer::read(config, files, &name("hc_ffn"))?,
+            experts: Experts::read(config, files.clone(), &name)?,
+        });
+        self.blocks[number] = Some(block.clone());
+        Ok(block)
+    }
+
+    #[unconfined]
+    pub fn last_mixer(&self) -> Result<Mixer, LoadError> {
+        Mixer::read_last(&self.config, &self.files)
+    }
+
+    /// The matrix that turns a final hidden state into a score for each token.
+    #[unconfined]
+    pub fn output(&self) -> Result<Arc<Matrix>, LoadError> {
+        self.files.matrix("output.weight", self.config.hidden, self.vocabulary)
+    }
+}
