@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Compares the engine's tokenizer with two references: Hugging Face's tokenizers with the official tokenizer.json, and
+tiktoken, which the official code uses, built from the same vocabulary. Run it with ref/.venv/bin/python.
+Usage: check_tokenizer.py TOKENS_PROGRAM MODEL_SHARD TOKENIZER_JSON"""
+import glob, json, os, random, struct, subprocess, sys, tempfile
+import tiktoken
+from tokenizers import Tokenizer
+
+program, model, path = sys.argv[1:]
+root = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
+rng = random.Random(20261218)
+spec = json.load(open(path))
+controls = [t['content'] for t in spec['added_tokens']]
+
+TEXTS = ['', ' ', '\n', 'a', "I'm sure they'll say we've won, it's DON'T and I'D", "'S 'Re 'vE 'LL 'ſ 'x ''s", 'naïve café', 'e\u0301a\u0301 \u0301x',
+    'Быстрая лиса прыгает', '天気がいいから、散歩しましょう。', '今天天气很好，我们去散步吧！', '오늘 날씨가 좋네요', 'مرحبا بالعالم، كيف الحال؟', 'שלום עולם',
+    'नमस्ते दुनिया', 'สวัสดีชาวโลก', 'Xin chào thế giới', 'Γειά σου Κόσμε', 'გამარჯობა', 'ሰላም ልዑል', 'বাংলা ভাষা', 'தமிழ் மொழி', '👩‍👩‍👧‍👦 🇩🇪 👍🏽 🤷‍♂️ ❤️',
+    '1234567890 3.14159 1,000,000 ½ ² ٣ Ⅷ', 'x = [i**2 for i in range(10)]', 'fn main() { println!("{}", 1 << 3); }', '<div class="a">&nbsp;</div>',
+    'SELECT * FROM t WHERE a <> \'b\';', '   leading', 'trailing   ', 'a  b   c    d', '\t\tif x:\n\t\t\treturn\n\n\n', 'a \n b \r\n c\r\r\nd', ' \n \n x', '\u00a0\u2003\u3000x \u0085y',
+    'a' * 5000, ' ' * 5000, '\n' * 3000, '=' * 3000 + '\n', 'ab' * 3000, '漢' * 2000, 'https://example.com/a?b=c&d=%20#e', '\x00\x01\x7f', '\ufeffx\u200b\u200dy',
+    'control-like <|im_start|>user\nhi<|im_end|>', '<think></think><|im_end', '<|im_start|><|im_start|>\n', '<tts_text_bos_single><tts_text_bos>', '<<think>>', ' <tool_call> \n</tool_call>\n']
+ALPHABETS = ['abcdefghij \n', " 'sSdDtTmMlLrReEvV", ' \t\r\n\u00a0\u3000a1.', '.,;:!?-_=+/\\|<>()[]{}\r\n a', 'éèêëāăąß\u0301\u0308 ', 'αβγабвгд אבג', '漢字かなカナ한글 。、', '0123456789 ½²٣', '👍🏽👩‍💻❤️🇩🇪 a', '<|im_start>end/think ']
+for alphabet in ALPHABETS:
+    TEXTS += [''.join(rng.choice(alphabet) for _ in range(rng.randrange(1, 60))) for _ in range(300)]
+def anything():
+    while True:
+        c = rng.randrange(rng.choice([0x80, 0x800, 0x3000, 0x10000, 0x110000]))
+        if not 0xd800 <= c < 0xe000: return chr(c)
+TEXTS += [''.join(anything() for _ in range(rng.randrange(1, 40))) for _ in range(3000)]
+TEXTS += [''.join(rng.choice(controls + ['a', ' ', '\n', '<', '|>']) for _ in range(rng.randrange(1, 12))) for _ in range(500)]
+for pattern in ('docs/*.md', 'docs/inventory/*.md', 'engine/*/src/*.rt', 'tools/*.py', 'PROMPT.md', 'ref/*.py', 'ref/nemochonk-vllm/**/*.md'):
+    for name in sorted(glob.glob(os.path.join(root, pattern), recursive=True))[:60]:
+        whole = open(name, encoding='utf-8', errors='replace').read()
+        TEXTS.append(whole); TEXTS += [line for line in whole.split('\n')[:200] if line]
+jobs = [(allow, text) for text in TEXTS for allow in (True, False)]
+
+with_controls = Tokenizer.from_str(json.dumps(spec))
+without = Tokenizer.from_str(json.dumps({**spec, 'added_tokens': []}))
+# tiktoken wants the real bytes of each token.
+chars = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+byte_of = {chr(b): b for b in chars}
+byte_of.update({chr(256 + i): b for i, b in enumerate(b for b in range(256) if b not in chars)})
+ranks = {bytes(byte_of[c] for c in token): number for token, number in spec['model']['vocab'].items()}
+pattern = next(p['pattern']['Regex'] for p in spec['pre_tokenizer']['pretokenizers'] if p['type'] == 'Split')
+official = tiktoken.Encoding('qwen4', pat_str=pattern, mergeable_ranks=ranks, special_tokens={t['content']: t['id'] for t in spec['added_tokens']})
+
+with tempfile.TemporaryDirectory() as folder:
+    name = os.path.join(folder, 'texts')
+    with open(name, 'wb') as out:
+        for allow, text in jobs:
+            data = text.encode(); out.write(struct.pack('<BI', allow, len(data)) + data)
+    run = subprocess.run([program, model, name], capture_output=True, text=True)
+print(run.stderr.strip())
+lines = run.stdout.split('\n')[:-1]
+if run.returncode or len(lines) != len(jobs): sys.exit(f'the program failed: {run.returncode}, {len(lines)} of {len(jobs)} lines\n{run.stdout[-500:]}')
+wrong = second = tokens = 0
+for (allow, text), line in zip(jobs, lines):
+    state, *ours = line.split(); ours = [int(x) for x in ours]; tokens += len(ours)
+    want = (with_controls if allow else without).encode(text, add_special_tokens=False).ids
+    other = official.encode(text, allowed_special='all') if allow else official.encode_ordinary(text)
+    if state != 'same' or ours != want:
+        wrong += 1
+        if wrong <= 5: print('WRONG', allow, repr(text[:80]), state, ours[:20], want[:20])
+    if other != want:
+        second += 1
+        if second <= 3: print('the references differ', allow, repr(text[:80]), [hex(ord(c)) for c in text[:8]])
+print(f'{len(jobs)} texts ({len(set(TEXTS))} different), {tokens} tokens: {wrong} differ from tokenizers, and tiktoken differs from tokenizers in {second}')
+sys.exit(wrong != 0)

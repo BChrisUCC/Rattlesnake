@@ -1,0 +1,245 @@
+//! The tokens of a GGUF file.
+
+use crate::merge::{Merge, merge, pair};
+use crate::split::end_of_piece;
+use gguf::{Gguf, Span};
+use std::collections::HashMap;
+
+/// GGUF's number for a control token.
+const CONTROL: u32 = 3;
+const MOST_TOKENS: usize = 0x100_0000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LoadError {
+    /// The file has no vocabulary, or one for another kind of tokenizer.
+    NotQwen4,
+    BadToken(usize),
+    BadMerge(usize),
+    /// No token stands for this byte.
+    MissingByte(u8),
+}
+
+#[derive(Drop)]
+pub struct Tokenizer {
+    /// The bytes of each token.
+    tokens: Vec<Vec<u8>>,
+    /// The numbers of the ordinary tokens by their bytes.
+    numbers: HashMap<Vec<u8>, u32>,
+    merges: HashMap<u64, Merge>,
+    /// The token of each byte.
+    bytes: Vec<u32>,
+    /// Control tokens, the longest first.
+    controls: Vec<u32>,
+}
+
+/// The byte that a character of the vocabulary stands for. GPT-2 writes printable bytes as themselves, and the
+/// others as the characters from U+0100 on.
+fn byte_of(code: u32) -> Option<u8> {
+    match code {
+        0x21..=0x7e | 0xa1..=0xac | 0xae..=0xff => Some(code as u8),
+        0x100..=0x120 => Some((code - 0x100) as u8),
+        0x121..=0x142 => Some((code - 0x121 + 0x7f) as u8),
+        0x143 => Some(0xad),
+        _ => None,
+    }
+}
+
+/// The bytes that a token's text stands for. Its characters take one or two bytes of UTF-8.
+fn bytes_of(text: &[u8]) -> Option<Vec<u8>> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut lead: Option<u32> = None;
+    for &byte in text {
+        let code = match lead {
+            Some(high) => {
+                if byte < 0x80 || byte >= 0xc0 {
+                    return None;
+                }
+                lead = None;
+                high * 64 + (byte - 0x80) as u32
+            }
+            None => {
+                if byte >= 0xc2 && byte < 0xc6 {
+                    lead = Some((byte - 0xc0) as u32);
+                    continue;
+                }
+                byte as u32
+            }
+        };
+        match byte_of(code) {
+            Some(real) => bytes.push(real),
+            None => return None,
+        }
+    }
+    if lead.is_some() || bytes.is_empty() { None } else { Some(bytes) }
+}
+
+fn is_text(file: &Gguf, key: &[u8], wanted: &[u8]) -> bool {
+    match file.text(key) {
+        Some(span) => *file.bytes(span) == *wanted,
+        None => false,
+    }
+}
+
+impl Tokenizer {
+    pub fn load(file: &Gguf) -> Result<Tokenizer, LoadError> {
+        if !is_text(file, b"tokenizer.ggml.model", b"gpt2") || !is_text(file, b"tokenizer.ggml.pre", b"qwen4") {
+            return Err(LoadError::NotQwen4);
+        }
+        let Some(texts) = file.texts(b"tokenizer.ggml.tokens") else { return Err(LoadError::NotQwen4) };
+        let Some(kinds) = file.words(b"tokenizer.ggml.token_type") else { return Err(LoadError::NotQwen4) };
+        let Some(pairs) = file.texts(b"tokenizer.ggml.merges") else { return Err(LoadError::NotQwen4) };
+        if texts.len() != kinds.len() || texts.len() > MOST_TOKENS || pairs.len() > MOST_TOKENS {
+            return Err(LoadError::NotQwen4);
+        }
+
+        let mut tokens: Vec<Vec<u8>> = Vec::with_capacity(texts.len());
+        let mut numbers: HashMap<Vec<u8>, u32> = HashMap::new();
+        let mut controls: Vec<u32> = Vec::new();
+        'tokens: for &span in &texts {
+            let text = file.bytes(span);
+            let number = tokens.len();
+            match kinds.get(number) {
+                Some(&1) => {
+                    let Some(bytes) = bytes_of(text) else { return Err(LoadError::BadToken(number)) };
+                    if numbers.insert(bytes.clone(), number as u32).is_some() {
+                        return Err(LoadError::BadToken(number));
+                    }
+                    tokens.push(bytes);
+                }
+                Some(&CONTROL) => {
+                    if text.is_empty() {
+                        return Err(LoadError::BadToken(number));
+                    }
+                    controls.push(number as u32);
+                    tokens.push(text.to_vec());
+                }
+                // Unused ones stand for no text.
+                _ => tokens.push(Vec::new()),
+            }
+        }
+
+        let mut bytes: Vec<u32> = Vec::new();
+        'bytes: for byte in 0..=255u8 {
+            match numbers.get(&[byte][..]) {
+                Some(&number) => bytes.push(number),
+                None => return Err(LoadError::MissingByte(byte)),
+            }
+        }
+
+        let mut merges: HashMap<u64, Merge> = HashMap::new();
+        let mut rank: usize = 0;
+        'merges: for &span in &pairs {
+            let Some((key, token)) = read_merge(&numbers, file.bytes(span)) else { return Err(LoadError::BadMerge(rank)) };
+            if merges.insert(key, Merge { rank: rank as u32, token }).is_some() {
+                return Err(LoadError::BadMerge(rank));
+            }
+            rank += 1;
+        }
+        Ok(Tokenizer { tokens, numbers, merges, bytes, controls })
+    }
+
+    /// How many tokens there are, with the unused ones.
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// The bytes that a token stands for. They may be only a part of a character.
+    pub fn bytes(&self, token: u32) -> &[u8] {
+        match self.tokens.get(token as usize) {
+            Some(bytes) => bytes,
+            None => &[],
+        }
+    }
+
+    pub fn is_control(&self, token: u32) -> bool {
+        self.controls.contains(&token)
+    }
+
+    /// The control token that is written like this.
+    pub fn control(&self, text: &str) -> Option<u32> {
+        for &token in &self.controls {
+            if *self.bytes(token) == *text.as_bytes() {
+                return Some(token);
+            }
+        }
+        None
+    }
+
+    /// Appends the tokens of a text. Text that looks like a control token becomes one only if `allow_control` is set,
+    /// so leave it off for anything that a user wrote.
+    pub fn encode(&self, text: &str, allow_control: bool, tokens: &mut Vec<u32>) {
+        let bytes = text.as_bytes();
+        if !allow_control {
+            self.encode_ordinary(bytes, tokens);
+            return;
+        }
+        let mut start = 0;
+        let mut at = 0;
+        while at < bytes.len() {
+            match self.control_at(&bytes[at..]) {
+                Some((token, len)) => {
+                    self.encode_ordinary(&bytes[start..at], tokens);
+                    tokens.push(token);
+                    at += len;
+                    start = at;
+                }
+                None => at += 1,
+            }
+        }
+        self.encode_ordinary(&bytes[start..], tokens);
+    }
+
+    /// The longest control token that the text starts with, and its length.
+    fn control_at(&self, text: &[u8]) -> Option<(u32, usize)>
+        ensures { (token : _) (len : ℕ) → result ≡ Some (token, len) → (0 < len) × (len ≤ length text.now) }
+    {
+        let mut best: Option<(u32, usize)> = None;
+        let mut most = 0;
+        for &token in &self.controls {
+            let own = self.bytes(token);
+            if own.len() > most && own.len() <= text.len() && text[..own.len()] == *own {
+                most = own.len();
+                best = Some((token, most));
+            }
+        }
+        best
+    }
+
+    fn encode_ordinary(&self, text: &[u8], tokens: &mut Vec<u32>) {
+        let mut at = 0;
+        while at < text.len() {
+            let end = end_of_piece(text, at);
+            let piece = &text[at..end];
+            at = end;
+            if let Some(&number) = self.numbers.get(piece) {
+                tokens.push(number);
+                continue;
+            }
+            let mut own: Vec<u32> = Vec::with_capacity(piece.len());
+            for &byte in piece {
+                if let Some(&token) = self.bytes.get(byte as usize) {
+                    own.push(token);
+                }
+            }
+            merge(&self.merges, &own, tokens);
+        }
+    }
+}
+
+/// Reads two tokens with a space between them, and finds the token that they make.
+fn read_merge(numbers: &HashMap<Vec<u8>, u32>, text: &[u8]) -> Option<(u64, u32)> {
+    let mut middle = 0;
+    while middle < text.len() && text[middle] != 0x20 {
+        middle += 1;
+    }
+    if middle >= text.len() {
+        return None;
+    }
+    let mut whole = bytes_of(&text[..middle])?;
+    let right = bytes_of(&text[middle + 1..])?;
+    let left_number = *numbers.get(&whole[..])?;
+    let right_number = *numbers.get(&right[..])?;
+    whole.extend_from_slice(&right);
+    let token = *numbers.get(&whole[..])?;
+    Some((pair(left_number, right_number), token))
+}

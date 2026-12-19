@@ -1,0 +1,226 @@
+//! Cuts text into pieces, as this pattern of the official tokenizer does:
+//!
+//! `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+
+use crate::classes::RANGES;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    Letter,
+    Mark,
+    Number,
+    Space,
+    Other,
+    /// The end of the text.
+    End,
+}
+
+/// A character, and where the next one starts.
+#[derive(Clone, Copy)]
+struct Char {
+    code: u32,
+    class: Class,
+    next: usize,
+}
+
+fn class_of(code: u32) -> Class {
+    // The last range that starts at or before the code.
+    let mut low = 0;
+    let mut high = RANGES.len();
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let Some(&(first, last, class)) = RANGES.get(middle) else { return Class::Other };
+        if code < first {
+            high = middle;
+        } else if code > last {
+            low = middle + 1;
+        } else {
+            return class;
+        }
+    }
+    Class::Other
+}
+
+/// The low six bits of a byte that continues a character.
+fn continued(bytes: &[u8], at: usize) -> Option<u32>
+    ensures { (low : ℕ) → result ≡ Some low → (low < 64) × (at < length bytes.now) }
+{
+    match bytes.get(at) {
+        Some(&byte) => if byte >= 0x80 && byte < 0xc0 { Some((byte - 0x80) as u32) } else { None },
+        None => None,
+    }
+}
+
+/// Reads one character of UTF-8. A byte that isn't part of one counts as a character of its own.
+fn decode(bytes: &[u8], at: usize) -> Option<(u32, usize)>
+    requires { at ≤ length bytes.now }
+    ensures { (code : _) (next : ℕ) → result ≡ Some (code, next) → (at < next) × (next ≤ length bytes.now) }
+    ensures { result ≡ None → length bytes.now ≤ at }
+{
+    let first = match bytes.get(at) {
+        Some(&first) => first as u32,
+        None => return None,
+    };
+    if first >= 0xc2 && first < 0xf5 {
+        if let Some(a) = continued(bytes, at + 1) {
+            if first < 0xe0 {
+                return Some(((first - 0xc0) * 64 + a, at + 2));
+            }
+            if let Some(b) = continued(bytes, at + 2) {
+                if first < 0xf0 {
+                    return Some(((first - 0xe0) * 4096 + a * 64 + b, at + 3));
+                }
+                if let Some(c) = continued(bytes, at + 3) {
+                    return Some(((first - 0xf0) * 262144 + a * 4096 + b * 64 + c, at + 4));
+                }
+            }
+        }
+    }
+    Some((first, at + 1))
+}
+
+fn char_at(bytes: &[u8], at: usize) -> Char
+    requires { at ≤ length bytes.now }
+    ensures { (at ≤ result.next) × (result.next ≤ length bytes.now) }
+    ensures { at < length bytes.now → at < result.next }
+{
+    match decode(bytes, at) {
+        Some((code, next)) => Char { code, class: class_of(code), next },
+        None => Char { code: 0, class: Class::End, next: at },
+    }
+}
+
+fn is_newline(char: Char) -> bool {
+    char.class == Class::Space && (char.code == 10 || char.code == 13)
+}
+
+fn is_word(char: Char) -> bool {
+    char.class == Class::Letter || char.class == Class::Mark
+}
+
+/// The end of the letters and marks from here on.
+fn end_of_word(bytes: &[u8], from: usize) -> usize
+    requires { from ≤ length bytes.now }
+    ensures { (from ≤ result) × (result ≤ length bytes.now) }
+{
+    let mut at = from;
+    while at < bytes.len() {
+        let char = char_at(bytes, at);
+        if !is_word(char) {
+            return at;
+        }
+        at = char.next;
+    }
+    at
+}
+
+/// The end of the symbols from here on, and of the line ends after them.
+fn end_of_symbols(bytes: &[u8], from: usize) -> usize
+    requires { from ≤ length bytes.now }
+    ensures { (from ≤ result) × (result ≤ length bytes.now) }
+{
+    let mut at = from;
+    'symbols: while at < bytes.len() {
+        let char = char_at(bytes, at);
+        if char.class != Class::Other {
+            break;
+        }
+        at = char.next;
+    }
+    'newlines: while at < bytes.len() {
+        let char = char_at(bytes, at);
+        if !is_newline(char) {
+            return at;
+        }
+        at = char.next;
+    }
+    at
+}
+
+/// The end of a piece that starts with white space. `second` is the start of the second character.
+fn end_of_space(bytes: &[u8], from: usize, second: usize) -> usize
+    requires { (from < second) × (second ≤ length bytes.now) }
+    ensures { (from < result) × (result ≤ length bytes.now) }
+{
+    let mut at = from;
+    // Where the last character starts, and where the last line end stops.
+    let mut last = from;
+    let mut after_newline = from;
+    while at < bytes.len() {
+        let char = char_at(bytes, at);
+        if char.class != Class::Space {
+            break;
+        }
+        last = at;
+        at = char.next;
+        if is_newline(char) {
+            after_newline = at;
+        }
+    }
+    if after_newline > from {
+        after_newline
+    } else if at >= bytes.len() {
+        bytes.len()
+    } else if last > from {
+        // The last one belongs to what follows.
+        last
+    } else {
+        second
+    }
+}
+
+/// The end of `'s`, `'t`, `'re`, `'ve`, `'m`, `'ll` or `'d` in either case, or 0. `from` is after the quote.
+fn end_of_short(bytes: &[u8], from: usize) -> usize
+    requires { from ≤ length bytes.now }
+    ensures { result ≤ length bytes.now }
+    ensures { 0 < result → from < result }
+{
+    let first = char_at(bytes, from);
+    if first.next <= from {
+        return 0;
+    }
+    // U+017F is an old form of `s`, and equals it when case is ignored.
+    match first.code {
+        0x73 | 0x53 | 0x17f | 0x74 | 0x54 | 0x6d | 0x4d | 0x64 | 0x44 => return first.next,
+        _ => {}
+    }
+    let second = char_at(bytes, first.next);
+    if second.next <= first.next {
+        return 0;
+    }
+    match (first.code, second.code) {
+        (0x72 | 0x52 | 0x76 | 0x56, 0x65 | 0x45) => second.next,
+        (0x6c | 0x4c, 0x6c | 0x4c) => second.next,
+        _ => 0,
+    }
+}
+
+/// The end of the piece that starts here.
+pub fn end_of_piece(bytes: &[u8], from: usize) -> usize
+    requires { from < length bytes.now }
+    ensures { (from < result) × (result ≤ length bytes.now) }
+{
+    let first = char_at(bytes, from);
+    if first.code == 0x27 {
+        let end = end_of_short(bytes, first.next);
+        if end > from {
+            return end;
+        }
+    }
+    let second = char_at(bytes, first.next);
+    match first.class {
+        Class::Letter => return end_of_word(bytes, first.next),
+        Class::Number => return first.next,
+        _ => {}
+    }
+    if is_word(second) && !is_newline(first) {
+        return end_of_word(bytes, second.next);
+    }
+    if first.class == Class::Mark {
+        return first.next;
+    }
+    if first.class == Class::Other || (first.code == 0x20 && second.class == Class::Other) {
+        return end_of_symbols(bytes, first.next);
+    }
+    end_of_space(bytes, from, first.next)
+}

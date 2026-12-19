@@ -1,0 +1,81 @@
+//! Merges the bytes of a piece into tokens. Of all the pairs of neighbours that can merge, the one that comes first
+//! in the file's list goes first, and of equal ones the leftmost.
+
+use std::collections::{BinaryHeap, HashMap};
+
+/// What a pair of tokens merges to.
+#[derive(Clone, Copy)]
+pub struct Merge {
+    pub rank: u32,
+    pub token: u32,
+}
+
+/// The key of a pair in the map.
+pub fn pair(left: u32, right: u32) -> u64 {
+    left as u64 * 0x1_0000_0000 + right as u64
+}
+
+/// A token of the piece so far. One that was merged into its left neighbour has the length 0.
+#[derive(Clone, Copy)]
+struct Part {
+    token: u32,
+    is_gone: bool,
+    /// The numbers of the neighbours. The number of parts stands for none.
+    left: usize,
+    right: usize,
+}
+
+/// A merge that was possible when it was found. The heap gives the largest first, so the rank and place count down.
+type Found = (u32, usize, u64);
+
+fn find(merges: &HashMap<u64, Merge>, parts: &[Part], left: usize, found: &mut BinaryHeap<Found>) {
+    let Some(&a) = parts.get(left) else { return };
+    let Some(&b) = parts.get(a.right) else { return };
+    let key = pair(a.token, b.token);
+    if let Some(&merge) = merges.get(&key) {
+        found.push((u32::MAX - merge.rank, usize::MAX - left, key));
+    }
+}
+
+/// Appends the tokens of a piece, whose bytes were turned into their own tokens.
+pub fn merge(merges: &HashMap<u64, Merge>, bytes: &[u32], tokens: &mut Vec<u32>) {
+    let count = bytes.len();
+    let mut parts: Vec<Part> = Vec::with_capacity(count);
+    for &token in bytes {
+        let at = parts.len();
+        let left = if at == 0 { count } else { at - 1 };
+        parts.push(Part { token, is_gone: false, left, right: at.wrapping_add(1) });
+    }
+    let mut found: BinaryHeap<Found> = BinaryHeap::new();
+    'start: for left in 0..count {
+        find(merges, &parts, left, &mut found);
+    }
+    // Each merge removes a part and finds at most two more, so the heap runs empty before this ends.
+    'merging: for _ in 0..count.saturating_mul(3) {
+        let Some((_, place, key)) = found.pop() else { break };
+        let left = usize::MAX - place;
+        let Some(&a) = parts.get(left) else { continue };
+        let Some(&b) = parts.get(a.right) else { continue };
+        if a.is_gone || pair(a.token, b.token) != key {
+            continue;
+        }
+        let Some(&merge) = merges.get(&key) else { continue };
+        if let Some(part) = parts.get_mut(a.right) {
+            part.is_gone = true;
+        }
+        if let Some(part) = parts.get_mut(left) {
+            part.token = merge.token;
+            part.right = b.right;
+        }
+        if let Some(part) = parts.get_mut(b.right) {
+            part.left = left;
+        }
+        find(merges, &parts, a.left, &mut found);
+        find(merges, &parts, left, &mut found);
+    }
+    'output: for &part in &parts {
+        if !part.is_gone {
+            tokens.push(part.token);
+        }
+    }
+}

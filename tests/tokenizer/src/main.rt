@@ -1,0 +1,57 @@
+//! Prints the tokens of texts, for tools/check_tokenizer.py to compare with the reference.
+//!
+//! `tokens MODEL TEXTS`: each text has a byte that allows control tokens, its length in 4 bytes, and its bytes.
+
+#![targets("x86_64-linux")]
+
+use files::open_gguf;
+use std::time::Instant;
+use tokenizer::Tokenizer;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 3 {
+        println!("usage: tokens MODEL TEXTS");
+        std::process::exit(2);
+    }
+    let Ok((_, model)) = open_gguf(&args[1]) else {
+        println!("error: the model can't be opened");
+        std::process::exit(1);
+    };
+    let Ok(texts) = std::fs::read(&args[2]) else {
+        println!("error: the texts can't be read");
+        std::process::exit(1);
+    };
+    let start = Instant::now();
+    let tokenizer = match Tokenizer::load(&model) {
+        Ok(tokenizer) => tokenizer,
+        Err(error) => {
+            println!("error: {error:?}");
+            std::process::exit(1);
+        }
+    };
+    eprintln!("loaded {} tokens in {} ms", tokenizer.len(), start.elapsed().as_millis());
+    let start = Instant::now();
+    let mut at = 0;
+    let mut tokens: Vec<u32> = Vec::new();
+    while at + 5 <= texts.len() {
+        let allow = texts[at] == 1;
+        let len = u32::from_le_bytes([texts[at + 1], texts[at + 2], texts[at + 3], texts[at + 4]]) as usize;
+        let bytes = &texts[at + 5..at + 5 + len];
+        at += 5 + len;
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            println!("error: not UTF-8");
+            std::process::exit(1);
+        };
+        tokens.clear();
+        tokenizer.encode(text, allow, &mut tokens);
+        let mut back: Vec<u8> = Vec::new();
+        let mut line = String::new();
+        for &token in &tokens {
+            back.extend_from_slice(tokenizer.bytes(token));
+            line.push_str(&format!("{token} "));
+        }
+        println!("{} {line}", if back == *bytes { "same" } else { "DIFFERENT" });
+    }
+    eprintln!("encoded {} bytes in {} ms", texts.len(), start.elapsed().as_millis());
+}
