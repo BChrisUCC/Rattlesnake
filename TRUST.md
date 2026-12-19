@@ -42,6 +42,7 @@ trust.
 - **All C and CUDA code is trusted.** Once it is linked, each foreign contract is an axiom, one false axiom voids every
   guarantee including memory safety, libc starts the process, and the verdict covers MIR only. Read
   `NAME.verdict.axioms` after each build.
+- **Copies go through pinned memory in the shim** (`engine/gpu/shim/memory.cu`, 40 MiB a card). A write returns before the card has the bytes; that they arrive in order, and that a pinned part isn't used again too early, is tested with 100 MB on both cards (`tests/gpu:cards`), not proved.
 - **`engine/gpu` trusts its shim for these:** `shim_alloc` gives an address with as many bytes as it says, or an error.
   A copy touches only the range that it was given. A freed buffer isn't used again, since only `Buffer`'s drop frees it.
   CUDA's calls fit in the 100 KiB of stack that Rattle leaves for C code, unless the program's rule gives more.
