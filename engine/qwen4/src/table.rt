@@ -33,9 +33,9 @@ impl TableState {
     }
 }
 
-/// The table's rows for a token. `before` has the tokens before it, the nearest last.
-fn rows_of(config: &Config, token: u32, before: &[u32]) -> Vec<u64> {
-    let mut rows = Vec::with_capacity(config.table_sizes.len());
+/// Adds the table's rows for a token. `before` has the tokens before it, the nearest last.
+fn add_rows_of(config: &Config, token: u32, before: &[u32], rows: &mut Vec<u64>) {
+    let start = rows.len();
     let mut mixed = (token as u64).wrapping_mul(config.multipliers[0]);
     let mut ended = false;
     for back in 1..config.ngram {
@@ -45,23 +45,33 @@ fn rows_of(config: &Config, token: u32, before: &[u32]) -> Vec<u64> {
         let earlier = if ended { config.table_end } else { earlier };
         mixed ^= (earlier as u64).wrapping_mul(config.multipliers[back]);
         for _ in 0..config.heads_per_ngram {
-            let head = rows.len();
+            let head = rows.len() - start;
             rows.push(mixed % config.table_sizes[head] + config.table_offsets[head]);
         }
     }
-    rows
 }
 
 /// What the table says about each token. `before` has the tokens before them, and is brought up to date.
 #[unconfined]
 pub fn look_up(config: &Config, files: &Files, before: &mut Vec<u32>, tokens: &[u32]) -> Result<Vec<f32>, LoadError> {
-    let mut rows = Vec::new();
+    let (mut rows, mut bytes, mut found) = (Vec::new(), Vec::new(), Vec::new());
+    look_up_into(config, files, before, tokens, &mut rows, &mut bytes, &mut found)?;
+    Ok(found)
+}
+
+/// The same, with the lists for the rows' numbers, a packed row and the result.
+#[unconfined]
+pub fn look_up_into(
+    config: &Config, files: &Files, before: &mut Vec<u32>, tokens: &[u32], rows: &mut Vec<u64>, bytes: &mut Vec<u8>, found: &mut Vec<f32>,
+) -> Result<(), LoadError> {
+    rows.clear();
+    found.clear();
     for &token in tokens {
-        rows.extend_from_slice(&rows_of(config, token, before));
+        add_rows_of(config, token, before, rows);
         before.remove(0);
         before.push(token);
     }
-    files.rows("per_layer_token_embd.weight", config.table_width, &rows)
+    files.add_rows("per_layer_token_embd.weight", config.table_width, rows, bytes, found)
 }
 
 impl Table {

@@ -1,11 +1,12 @@
 #![dialect(Rust)]
 //! The thread that runs the model. It takes one job after another.
 
+use crate::line::Events;
 use cards::Engine;
 use compute::Workers;
 use sampling::{Sampler, Settings};
 use shards::Trace;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -17,7 +18,7 @@ pub struct Job {
     pub most: usize,
     /// Tokens that end the answer.
     pub ends: Vec<u32>,
-    pub events: Sender<Event>,
+    pub events: Events,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,6 +71,7 @@ impl Trace for Nothing {
 /// Takes jobs until nobody can send one any more.
 #[unconfined]
 pub fn work<E: Engine>(engine: &mut E, workers: &mut Workers, jobs: Receiver<Job>, numbers: Arc<Mutex<Numbers>>) {
+    engine.reserve(workers);
     while let Ok(job) = jobs.recv() {
         let failed = match answer(engine, workers, &job, &numbers) {
             Ok(()) => 0,
@@ -92,27 +94,30 @@ fn answer<E: Engine>(engine: &mut E, workers: &mut Workers, job: &Job, numbers: 
     let (uses, misses) = (engine.counts().uses, engine.counts().misses);
     let start = Instant::now();
     let mut sequence = engine.sequence().map_err(|error| format!("{error:?}"))?;
-    let mut scores = engine.read(workers, &mut sequence, &job.tokens, false, &mut Nothing).map_err(|error| format!("{error:?}"))?;
+    engine.read(workers, &mut sequence, &job.tokens, false, &mut Nothing).map_err(|error| format!("{error:?}"))?;
     let first = start.elapsed().as_secs_f64();
     let begun = Instant::now();
     let mut sampler = Sampler::new(job.settings, job.seed);
-    let mut text = job.tokens.clone();
     let mut passes = 0;
     let mut end = End::Full;
-    let most = job.most.min(engine.context().saturating_sub(text.len()));
+    let most = job.most.min(engine.context().saturating_sub(job.tokens.len()));
+    // From here on, no token needs new memory.
+    let mut text = Vec::with_capacity(job.tokens.len() + most);
+    text.extend_from_slice(&job.tokens);
+    sampler.reserve(engine.vocabulary(), job.tokens.len() + most);
     for written in 0..most {
-        let Some(token) = sampler.pick(&scores, &text) else { return Err(String::from("no score is a number")) };
+        let Some(token) = sampler.pick(engine.scores(), &text) else { return Err(String::from("no score is a number")) };
         if job.ends.contains(&token) {
             end = End::Finished;
             break;
         }
         text.push(token);
         // If nobody listens any more, the answer ends here.
-        if job.events.send(Event::Token(token)).is_err() {
+        if !job.events.send(Event::Token(token)) {
             break;
         }
         if written + 1 < most {
-            scores = engine.read(workers, &mut sequence, &[token], false, &mut Nothing).map_err(|error| format!("{error:?}"))?;
+            engine.read(workers, &mut sequence, &[token], false, &mut Nothing).map_err(|error| format!("{error:?}"))?;
             passes += 1;
         }
     }

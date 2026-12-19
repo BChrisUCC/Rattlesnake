@@ -3,7 +3,7 @@
 //! from what the block read before its mixer. One more expert serves every token, and reads what the mixer wrote.
 
 use crate::config::Config;
-use compute::{Expert, Matrix, Share, Workers, factors};
+use compute::{Expert, Matrix, Workers, factors};
 use math::{rms_norm, sigmoid};
 use shards::{Files, LoadError};
 use std::collections::BTreeMap;
@@ -24,12 +24,11 @@ impl Dense {
     }
 
     pub fn run(&self, config: &Config, workers: &mut Workers, x: &[f32]) -> Vec<f32> {
-        let inputs = factors(x, config.hidden);
         // In parts, so that one thread doesn't do it for all tokens.
-        let all: Vec<(usize, f32)> = (0..inputs.len()).map(|token| (token, 1.0)).collect();
-        let shares = all.chunks(8).map(|part| Share { expert: self.0.clone(), inputs: part.to_vec() }).collect();
+        let uses: Vec<(usize, usize, f32)> = (0..x.len() / config.hidden).map(|token| (token / 8, token, 1.0)).collect();
         let mut out = vec![0.0; x.len()];
-        workers.add_experts(shares, &inputs, &mut out, config.hidden);
+        let done: Result<(), LoadError> = workers.add_chosen(&uses, |_| Ok(self.0.clone()), x, &mut out, config.hidden);
+        done.expect("the expert is there");
         out
     }
 }
@@ -121,13 +120,13 @@ impl Experts {
                 chosen.entry(expert).or_default().push((token, scores[expert] / total * config.expert_scale));
             }
         }
-        let mut shares = Vec::new();
+        let mut uses = Vec::new();
         for (number, inputs) in chosen {
-            shares.push(Share { expert: self.pool.expert(config, number)?, inputs });
+            uses.extend(inputs.into_iter().map(|(token, share)| (number, token, share)));
         }
         let small = workers.multiply(&self.down, &inputs);
         let mut sum = vec![0.0; small.len()];
-        workers.add_experts(shares, &factors(&small, config.latent), &mut sum, config.latent);
+        workers.add_chosen(&uses, |number| self.pool.expert(config, number), &small, &mut sum, config.latent)?;
         for token in sum.chunks_exact_mut(config.latent) {
             rms_norm(token, &self.norm, config.latent, config.epsilon);
         }

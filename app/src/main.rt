@@ -7,7 +7,7 @@ use chat::{Effort, Message, Role};
 use compute::Workers;
 use host::{HostNemoChonk, HostQwen4};
 use sampling::Settings;
-use serve::{End, Event, Family, Job, Numbers, Output, Piece, Speaker, listen, work};
+use serve::{End, Event, Family, Job, Numbers, Output, Piece, Speaker, events, listen, work};
 use shards::Files;
 use std::io::Write;
 use std::net::TcpListener;
@@ -216,7 +216,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
         let mut unheard = Vec::new();
         for line in lines.lines() {
             let tokens: Vec<u32> = line.split_whitespace().map(|word| parsed("--bench", String::from(word))).collect();
-            let (events, heard) = channel();
+            let (events, heard) = events(options.most);
             let _ = jobs.send(Job { tokens, settings, seed, most: options.most, ends: Vec::new(), events });
             unheard.push(heard);
         }
@@ -237,9 +237,10 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
         match speaker.conversation(&messages, options.effort) { Some(tokens) => tokens, None => stop("NemoChonk always thinks. Use --think low, high or max") }
     };
     if tokens.is_empty() || tokens.len() >= options.context { stop(&format!("the prompt has {} tokens, and the context {}", tokens.len(), options.context)); }
+    let most = options.most.min(options.context - tokens.len());
     let thinking = !options.raw && speaker.starts_thinking(&tokens);
-    let (events, heard) = channel();
-    let _ = jobs.send(Job { tokens, settings, seed, most: options.most, ends: speaker.ends.clone(), events });
+    let (events, heard) = events(most);
+    let _ = jobs.send(Job { tokens, settings, seed, most, ends: speaker.ends.clone(), events });
     drop(jobs);
     let (splits, teller) = (!options.raw, speaker.clone());
     // The thoughts go to standard error, so that standard output has only the answer.
@@ -252,7 +253,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
             }
             let _ = std::io::stdout().flush();
         };
-        while let Ok(event) = heard.recv() {
+        while let Some(event) = heard.next() {
             match event {
                 Event::Token(token) => show(output.push(token)),
                 Event::End(end) => {

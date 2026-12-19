@@ -156,21 +156,30 @@ impl Files {
     /// Only some rows of a large tensor, unpacked.
     #[unconfined]
     pub fn rows(&self, name: &str, columns: usize, wanted: &[u64]) -> Result<Vec<f32>, LoadError> {
+        let (mut bytes, mut numbers) = (Vec::new(), Vec::new());
+        self.add_rows(name, columns, wanted, &mut bytes, &mut numbers)?;
+        Ok(numbers)
+    }
+
+    /// Adds these rows to `numbers`. `bytes` is room for a packed row.
+    #[unconfined]
+    pub fn add_rows(&self, name: &str, columns: usize, wanted: &[u64], bytes: &mut Vec<u8>, numbers: &mut Vec<f32>) -> Result<(), LoadError> {
         let (file, tensor) = self.find(name)?;
         let rows = tensor.shape[1];
         if tensor.shape[0] != columns as u64 || tensor.shape[2] != 1 || wanted.iter().any(|&row| row >= rows) {
             return Err(LoadError::WrongShape(String::from(name)));
         }
         let size = (tensor.size / rows) as usize;
-        let mut numbers = Vec::with_capacity(columns * wanted.len());
+        bytes.clear();
+        bytes.resize(size, 0);
         for &row in wanted {
-            let mut bytes = vec![0u8; size];
-            if read_exact_at(file, &mut bytes, tensor.start + row * size as u64).is_err() {
+            let start = numbers.len();
+            numbers.resize(start + columns, 0.0);
+            if read_exact_at(file, bytes, tensor.start + row * size as u64).is_err() || !compute::decode(tensor.quant, bytes, &mut numbers[start..]) {
                 return Err(LoadError::CantRead(String::from(name)));
             }
-            numbers.extend_from_slice(&Matrix::new(tensor.quant, columns, 1, bytes).unpack(0));
         }
-        Ok(numbers)
+        Ok(())
     }
 }
 

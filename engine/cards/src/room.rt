@@ -1,0 +1,103 @@
+#![dialect(Rust)]
+//! Lists in the computer's memory that a pass fills again and again, so that a new token needs no new memory.
+
+use crate::block::CardError;
+use compute::Workers;
+use gpu::Buffer;
+
+pub struct Room {
+    /// Bytes on their way to or from a card, or a packed row from the disk.
+    pub bytes: Vec<u8>,
+    pub rows: Vec<u64>,
+    pub streams: Vec<f32>,
+    pub found: Vec<f32>,
+    pub turns: Vec<f32>,
+    pub group_turns: Vec<f32>,
+    pub chosen: Vec<u16>,
+    pub shares: Vec<f32>,
+    /// The expert, the token and the share of each use that this computer works on.
+    pub uses: Vec<(usize, usize, f32)>,
+    /// The experts' inputs and results.
+    pub x: Vec<f32>,
+    pub out: Vec<f32>,
+    pub scores: Vec<f32>,
+}
+
+/// What a model's experts need: how many there are and how many a token uses, and the sizes of their inputs and inner values.
+#[derive(Clone, Copy)]
+pub struct Sizes {
+    pub batch: usize,
+    pub wide: usize,
+    pub experts: usize,
+    pub used: usize,
+    pub width: usize,
+    pub inner: usize,
+    pub vocabulary: usize,
+}
+
+impl Room {
+    pub fn new(sizes: Sizes) -> Room {
+        let Sizes { batch, wide, used, width, vocabulary, .. } = sizes;
+        Room {
+            bytes: Vec::with_capacity(4 * (batch * wide).max(vocabulary)),
+            rows: Vec::with_capacity(batch * 16),
+            streams: Vec::with_capacity(batch * wide),
+            found: Vec::with_capacity(batch * wide),
+            turns: Vec::with_capacity(batch * width),
+            group_turns: Vec::with_capacity(batch * width),
+            chosen: Vec::with_capacity(batch * used),
+            shares: Vec::with_capacity(batch * used),
+            uses: Vec::with_capacity(batch * used),
+            x: Vec::with_capacity(batch * width),
+            out: Vec::with_capacity(batch * width),
+            scores: Vec::with_capacity(vocabulary),
+        }
+    }
+}
+
+impl Sizes {
+    pub fn reserve(&self, workers: &mut Workers) {
+        let uses = self.batch * self.used;
+        workers.reserve(uses.min(self.experts), uses, self.batch, self.width, self.inner);
+    }
+}
+
+/// Writes values to the start of a buffer.
+pub fn send(buffer: &mut Buffer, values: impl Iterator<Item = u32>, bytes: &mut Vec<u8>) -> Result<(), CardError> {
+    bytes.clear();
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    if buffer.write(0, bytes)? { Ok(()) } else { Err(CardError::Place("send")) }
+}
+
+pub fn put_floats(buffer: &mut Buffer, values: &[f32], bytes: &mut Vec<u8>) -> Result<(), CardError> {
+    send(buffer, values.iter().map(|value| value.to_bits()), bytes)
+}
+
+fn fetch(buffer: &Buffer, count: usize, bytes: &mut Vec<u8>) -> Result<(), CardError> {
+    bytes.clear();
+    bytes.resize(count * 4, 0);
+    if buffer.read(0, bytes)? { Ok(()) } else { Err(CardError::Place("fetch")) }
+}
+
+/// Adds the first `count` floats of a buffer to a list.
+pub fn add_floats(buffer: &Buffer, count: usize, values: &mut Vec<f32>, bytes: &mut Vec<u8>) -> Result<(), CardError> {
+    fetch(buffer, count, bytes)?;
+    values.extend(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+    Ok(())
+}
+
+/// The same for a list that is emptied before.
+pub fn get_floats(buffer: &Buffer, count: usize, values: &mut Vec<f32>, bytes: &mut Vec<u8>) -> Result<(), CardError> {
+    values.clear();
+    add_floats(buffer, count, values, bytes)
+}
+
+/// The same for the numbers of experts.
+pub fn get_numbers(buffer: &Buffer, count: usize, values: &mut Vec<u16>, bytes: &mut Vec<u8>) -> Result<(), CardError> {
+    fetch(buffer, count, bytes)?;
+    values.clear();
+    values.extend(bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u16));
+    Ok(())
+}

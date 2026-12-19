@@ -2,7 +2,7 @@
 //! The mixture of experts. A router picks the best few of them for each token, and one more expert serves every token.
 
 use crate::config::Config;
-use compute::{Expert, Matrix, Share, Workers, factors};
+use compute::{Expert, Matrix, Workers, factors};
 use shards::{Files, LoadError};
 use math::{scale, sigmoid, softmax};
 use std::collections::BTreeMap;
@@ -83,19 +83,17 @@ impl Experts {
                 chosen.entry(expert).or_default().push((token, scores[expert] / total));
             }
         }
-        let mut shares = Vec::new();
+        let mut uses = Vec::new();
         for (number, inputs) in chosen {
-            shares.push(Share { expert: self.expert(config, number)?, inputs });
+            uses.extend(inputs.into_iter().map(|(token, share)| (number, token, share)));
         }
         let mut gates = workers.multiply(&self.shared_gate, &inputs);
         sigmoid(&mut gates);
         // In parts, so that one thread doesn't do the shared expert for all tokens.
-        let all: Vec<(usize, f32)> = gates.iter().copied().enumerate().collect();
-        for part in all.chunks(8) {
-            shares.push(Share { expert: self.shared.clone(), inputs: part.to_vec() });
-        }
+        uses.extend(gates.iter().enumerate().map(|(token, &gate)| (config.experts + token / 8, token, gate)));
         let mut out = vec![0.0; x.len()];
-        workers.add_experts(shares, &inputs, &mut out, config.hidden);
+        let expert = |number: usize| if number < config.experts { self.expert(config, number) } else { Ok(self.shared.clone()) };
+        workers.add_chosen(&uses, expert, x, &mut out, config.hidden)?;
         Ok((out, choices))
     }
 }

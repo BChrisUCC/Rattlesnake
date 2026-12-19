@@ -3,13 +3,14 @@
 
 use crate::api::{Ask, Form, failure, quoted, understand};
 use crate::output::{Output, Piece};
+use crate::line::events;
 use crate::run::{End, Event, Job, Numbers};
 use crate::speaker::Speaker;
 use http::{Head, Read as Request, bytes_of, is_local, is_word, read};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -319,7 +320,7 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
         form: ask.form, id: format!("{kind}_{:x}{number:x}", now.as_micros()), name: quoted(&shared.speaker.name), created: now.as_secs(), stream, read,
         blocks: 0, open: None,
     };
-    let (events, heard): (Sender<Event>, Receiver<Event>) = channel();
+    let (events, heard) = events(ask.most);
     let job = Job {
         tokens: ask.tokens, settings: ask.settings, seed: ask.seed.unwrap_or(now.as_nanos() as u64), most: ask.most, ends: shared.speaker.ends.clone(), events,
     };
@@ -329,7 +330,7 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
     let mut output = Output::new(&shared.speaker, ask.stops, ask.thinking, ask.form != Form::Completion);
     let (mut written, mut begun, mut pieces, mut end) = (0, false, Vec::new(), End::Full);
     loop {
-        let event = heard.recv().unwrap_or(Event::Failed(String::from("the engine has stopped")));
+        let event = heard.next().unwrap_or(Event::Failed(String::from("the engine has stopped")));
         let new = match event {
             Event::Token(token) => {
                 written += 1;

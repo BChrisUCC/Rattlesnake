@@ -1,0 +1,71 @@
+#![dialect(Rust)]
+//! Takes a job's events from the thread that runs the model to the one that asked. All its memory is there from the start,
+//! which isn't so for the standard library's channels.
+
+use crate::run::Event;
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
+
+struct State {
+    events: VecDeque<Event>,
+    /// Whether each end is still there.
+    speaks: bool,
+    hears: bool,
+}
+
+struct Line {
+    state: Mutex<State>,
+    news: Condvar,
+}
+
+pub struct Events(Arc<Line>);
+pub struct Heard(Arc<Line>);
+
+/// The two ends for a job that writes at most this many tokens. There is room for all its events, so that nobody who
+/// listens slowly stops the model.
+pub fn events(most: usize) -> (Events, Heard) {
+    let state = Mutex::new(State { events: VecDeque::with_capacity(most + 2), speaks: true, hears: true });
+    let line = Arc::new(Line { state, news: Condvar::new() });
+    (Events(line.clone()), Heard(line))
+}
+
+impl Events {
+    /// Whether somebody still listens.
+    pub fn send(&self, event: Event) -> bool {
+        let mut state = self.0.state.lock().unwrap();
+        if state.hears {
+            state.events.push_back(event);
+            self.0.news.notify_one();
+        }
+        state.hears
+    }
+}
+
+impl Drop for Events {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().speaks = false;
+        self.0.news.notify_one();
+    }
+}
+
+impl Heard {
+    /// Waits for the next event. `None` if no more can come.
+    pub fn next(&self) -> Option<Event> {
+        let mut state = self.0.state.lock().unwrap();
+        loop {
+            if let Some(event) = state.events.pop_front() {
+                return Some(event);
+            }
+            if !state.speaks {
+                return None;
+            }
+            state = self.0.news.wait(state).unwrap();
+        }
+    }
+}
+
+impl Drop for Heard {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().hears = false;
+    }
+}

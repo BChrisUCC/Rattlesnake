@@ -1,13 +1,13 @@
 #![dialect(Rust)]
 //! A block's experts on a card. If not all have a slot, the CPU computes the others, and those that are used most move in.
 
-use crate::block::{CardError, put, words};
+use crate::block::{CardError, words};
 use crate::engine::Counts;
+use crate::room::send;
 use cache::Cache;
 use compute::Expert;
 use gpu::{Buffer, Experts};
 use shards::LoadError;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const NOWHERE: u32 = u32::MAX;
@@ -34,18 +34,16 @@ impl Cached {
     pub fn new(device: i32, count: usize, slots: usize, experts: Option<Experts>) -> Result<Cached, CardError> {
         let cache = Cache::new(count, slots, HALF_LIFE);
         let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count };
-        own.put_map()?;
+        own.put_map(&mut Vec::new())?;
         if slots == count {
             own.cache = None;
         }
         Ok(own)
     }
 
-    fn put_map(&mut self) -> Result<(), CardError> {
+    fn put_map(&mut self, bytes: &mut Vec<u8>) -> Result<(), CardError> {
         let Some(cache) = &self.cache else { return Ok(()) };
-        let slots: Vec<f32> =
-            (0..self.count).map(|expert| f32::from_bits(cache.slot(expert).map_or(NOWHERE, |slot| slot as u32))).collect();
-        put(&mut self.map, &slots)
+        send(&mut self.map, (0..self.count).map(|expert| cache.slot(expert).map_or(NOWHERE, |slot| slot as u32)), bytes)
     }
 
     pub fn is_whole(&self) -> bool {
@@ -64,22 +62,22 @@ impl Cached {
         misses > 0
     }
 
-    /// The experts without a slot, with the tokens that chose them and their shares.
-    pub fn missing(&self, chosen: &[u16], shares: &[f32], used: usize) -> BTreeMap<usize, Vec<(usize, f32)>> {
-        let mut own: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
+    /// Lists the experts without a slot, with the tokens that chose them and their shares, in the order of their numbers.
+    pub fn missing(&self, chosen: &[u16], shares: &[f32], used: usize, uses: &mut Vec<(usize, usize, f32)>) {
+        uses.clear();
         if let Some(cache) = &self.cache {
             for (at, &expert) in chosen.iter().enumerate() {
                 if cache.slot(expert as usize).is_none() {
-                    own.entry(expert as usize).or_default().push((at / used, shares[at]));
+                    uses.push((expert as usize, at / used, shares[at]));
                 }
             }
         }
-        own
+        uses.sort_unstable_by_key(|&(expert, token, _)| (expert, token));
     }
 
     /// Moves up to `most` experts in, where others are used less.
     #[unconfined]
-    pub fn move_in(&mut self, most: usize, source: &impl Source, counts: &mut Counts) -> Result<(), CardError> {
+    pub fn move_in(&mut self, most: usize, source: &impl Source, counts: &mut Counts, bytes: &mut Vec<u8>) -> Result<(), CardError> {
         let mut changes = 0;
         if let (Some(cache), Some(experts)) = (&mut self.cache, &self.experts) {
             while changes < most {
@@ -94,7 +92,7 @@ impl Cached {
             }
         }
         if changes > 0 {
-            self.put_map()?;
+            self.put_map(bytes)?;
             counts.copies += changes;
         }
         Ok(())

@@ -4,12 +4,31 @@
 //! likely tokens, on the cards, and prints them as tests/qwen4's `pass write` does. The first SPLIT blocks go to card 0, with
 //! SLOTS0 experts each, and the others to card 1 with SLOTS1. The speeds go to standard error.
 //! SPLIT `plan` lets the planner choose the split and the slots, and prints its table.
+//! It counts the requests for memory after the first 8 new tokens of each text. There should be none.
 //! With `time` it measures each part of the pass after the first 8 new tokens of a text.
 
 use cards::{CardError, Engine, NemoChonk, Qwen4, Split};
 use compute::Workers;
 use shards::{LoadError, Trace};
+use std::alloc::Allocator;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
+
+static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+
+/// The usual allocator, which also counts.
+struct Counting;
+
+unsafe impl std::alloc::Allocator for Counting {
+    fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, std::alloc::AllocError> {
+        REQUESTS.fetch_add(1, Ordering::Relaxed);
+        std::alloc::Heap.allocate(size, align)
+    }
+    unsafe fn deallocate(&self, p: *mut u8, size: usize, align: usize) { unsafe { std::alloc::Heap.deallocate(p, size, align) } }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
 
 struct Nothing;
 
@@ -44,6 +63,8 @@ fn run<E: Engine>(args: &[String]) -> Result<(), CardError> {
     let before = gpu::cards().unwrap();
     let (mut cards, plan) = E::open(&args[1..3], split, number(8), number(9), free)?;
     let mut workers = Workers::new(8);
+    cards.reserve(&mut workers);
+    let mut requests = 0;
     if let Some(plan) = plan {
         eprintln!("place: dense, state, experts, scratch and spare, total, free before");
         for (which, card) in before.iter().enumerate().take(plan.on_gpu.len()) {
@@ -60,24 +81,31 @@ fn run<E: Engine>(args: &[String]) -> Result<(), CardError> {
     for card in gpu::cards().unwrap() {
         eprintln!("card {}: {} MiB free", card.device, card.free >> 20);
     }
+    if args.len() > 10 && args[10] == "loop" {
+        return Ok(whole_loop(&mut cards, &mut workers, args));
+    }
     let (mut read, mut reading, mut written, mut writing) = (0, 0.0, 0, 0.0);
     for line in std::fs::read_to_string(&args[3]).unwrap().lines() {
         let ids: Vec<u32> = line.split_whitespace().map(|word| word.parse().unwrap()).collect();
         let mut sequence = cards.sequence().unwrap();
         let start = Instant::now();
-        let mut scores = cards.read(&mut workers, &mut sequence, &ids, false, &mut Nothing).unwrap();
+        cards.read(&mut workers, &mut sequence, &ids, false, &mut Nothing).unwrap();
         read += ids.len();
         reading += start.elapsed().as_secs_f64();
-        let mut tokens = vec![best(&scores)];
+        let mut tokens = Vec::with_capacity(number(4) + 1);
+        tokens.push(best(cards.scores()));
+        let mut before = 0;
         let start = Instant::now();
         while tokens.len() < number(4) {
             if args.len() > 10 && tokens.len() == 8 { cards.counts().time(); }
+            if tokens.len() == 8 { before = REQUESTS.load(Ordering::Relaxed); }
             let last = [tokens[tokens.len() - 1]];
-            scores = cards.read(&mut workers, &mut sequence, &last, false, &mut Nothing).unwrap();
-            tokens.push(best(&scores));
+            cards.read(&mut workers, &mut sequence, &last, false, &mut Nothing).unwrap();
+            tokens.push(best(cards.scores()));
             written += 1;
         }
         writing += start.elapsed().as_secs_f64();
+        if tokens.len() > 8 { requests += REQUESTS.load(Ordering::Relaxed) - before; }
         if let Some(timer) = cards.counts().timer.take() {
             for (part, seconds) in &timer.parts {
                 eprintln!("{part}: {:.2} ms a token", seconds * 1000.0 / (number(4) - 8) as f64);
@@ -86,7 +114,44 @@ fn run<E: Engine>(args: &[String]) -> Result<(), CardError> {
         println!("{}", tokens.iter().map(|token| token.to_string()).collect::<Vec<String>>().join(" "));
     }
     eprintln!("read {read} tokens at {:.1}/s, wrote {written} at {:.1}/s", read as f64 / reading, written as f64 / writing);
+    eprintln!("{requests} requests for memory after the first 8 new tokens of each text, {} in all", REQUESTS.load(Ordering::Relaxed));
     let counts = cards.counts();
     eprintln!("{:.2}% of {} uses had a slot, where not all have one, {} copies to the cards", 100.0 - 100.0 * counts.misses as f64 / counts.uses.max(1) as f64, counts.uses, counts.copies);
     Ok(())
+}
+
+/// The same count for the program's own loop, with sampling: from the 8th new token of each text to the last but one.
+#[unconfined]
+fn whole_loop<E: Engine>(cards: &mut E, workers: &mut Workers, args: &[String]) {
+    let most: usize = args[4].parse().unwrap();
+    let settings = sampling::Settings { repetition_penalty: 1.1, temperature: 1.0, top_k: 0, top_p: 0.95, min_p: 0.01 };
+    let (jobs, waiting) = std::sync::mpsc::channel();
+    let mut heard = Vec::new();
+    for line in std::fs::read_to_string(&args[3]).unwrap().lines() {
+        let tokens: Vec<u32> = line.split_whitespace().map(|word| word.parse().unwrap()).collect();
+        let (events, own) = serve::events(most);
+        jobs.send(serve::Job { tokens, settings, seed: 1, most, ends: Vec::new(), events }).unwrap();
+        heard.push(own);
+    }
+    drop(jobs);
+    let listener = std::thread::spawn(move || {
+        let (mut requests, mut tokens) = (0, 0);
+        for own in heard {
+            let (mut count, mut first, mut last) = (0, 0, 0);
+            while let Some(event) = own.next() {
+                if let serve::Event::Token(_) = event {
+                    count += 1;
+                    // After the last token, the loop's end prints a line.
+                    if count < most { last = REQUESTS.load(Ordering::Relaxed); }
+                    if count == 8 { first = last; }
+                }
+            }
+            requests += last - first;
+            tokens += count;
+        }
+        (requests, tokens)
+    });
+    serve::work(cards, workers, waiting, Default::default());
+    let (requests, tokens) = listener.join().unwrap();
+    println!("{requests} requests for memory after the first 8 new tokens of each text, {tokens} tokens, {} requests in all", REQUESTS.load(Ordering::Relaxed));
 }

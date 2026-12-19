@@ -17,6 +17,7 @@ macro_rules! on_host {
             counts: Counts,
             batch: usize,
             context: usize,
+            scores: Vec<f32>,
         }
 
         impl Engine for $name {
@@ -29,12 +30,14 @@ macro_rules! on_host {
                 let mut budget = Budget::new(ram as usize);
                 model.load(&mut budget)?;
                 let output = model.output()?;
-                Ok(($name { model, output, counts: Counts::default(), batch, context }, None))
+                Ok(($name { model, output, counts: Counts::default(), batch, context, scores: Vec::new() }, None))
             }
 
             fn places(&self) -> &[Place] { &[] }
             fn context(&self) -> usize { self.context }
             fn crossing(&self) -> usize { 0 }
+            fn reserve(&self, _: &mut Workers) {}
+            fn scores(&self) -> &[f32] { &self.scores }
             fn vocabulary(&self) -> usize { self.model.vocabulary() }
             fn counts(&mut self) -> &mut Counts { &mut self.counts }
             fn sequence(&self) -> Result<(usize, $model::Sequence), CardError> { Ok((0, $model::Sequence::new(&self.model.config))) }
@@ -42,25 +45,25 @@ macro_rules! on_host {
             #[unconfined]
             fn read(
                 &mut self, workers: &mut Workers, sequence: &mut (usize, $model::Sequence), tokens: &[u32], all: bool, trace: &mut impl Trace,
-            ) -> Result<Vec<f32>, CardError> {
+            ) -> Result<(), CardError> {
                 if sequence.0 + tokens.len() > self.context {
                     return Err(CardError::TooLong);
                 }
                 let hidden = self.model.config.hidden;
                 let mut last = Vec::new();
-                let mut scores = Vec::new();
+                self.scores.clear();
                 for part in tokens.chunks(self.batch) {
                     let out = self.model.read(workers, std::slice::from_mut(&mut sequence.1), &[part.to_vec()], false, trace)?;
                     last = out.into_iter().next().unwrap_or_default();
                     sequence.0 += part.len();
                     if all {
-                        scores.extend_from_slice(&workers.multiply(&self.output, &factors(&last, hidden)));
+                        self.scores.extend_from_slice(&workers.multiply(&self.output, &factors(&last, hidden)));
                     }
                 }
                 if !all && !last.is_empty() {
-                    scores = workers.multiply(&self.output, &factors(&last[last.len() - hidden..], hidden));
+                    self.scores = workers.multiply(&self.output, &factors(&last[last.len() - hidden..], hidden));
                 }
-                Ok(scores)
+                Ok(())
             }
 
             #[unconfined]

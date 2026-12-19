@@ -3,12 +3,13 @@
 //! cards hold everything else.
 
 use crate::arrange::arrange;
-use crate::block::{CardError, Loader, get, put, words};
+use crate::block::{CardError, Loader, get};
 use crate::cached::{Cached, Source};
 use crate::engine::{Counts, Engine, Place, Split, crossings};
 use crate::nemochonk_block::{Attention, Dense, Reader, Recurrent, Routing, State, Writer};
+use crate::room::{Room, Sizes, add_floats, get_floats, get_numbers, put_floats};
 use crate::nemochonk_scratch::Scratch;
-use compute::{Expert, Share, Workers, factors};
+use compute::{Expert, Workers};
 
 use gpu::{Buffer, Experts, Matrix};
 use memory::Budget;
@@ -59,6 +60,8 @@ pub struct NemoChonk {
     vocabulary: usize,
     batch: usize,
     context: usize,
+    room: Room,
+    sizes: Sizes,
 }
 
 pub struct NemoChonkSequence {
@@ -126,32 +129,36 @@ impl NemoChonk {
     #[unconfined]
     fn batch(
         &mut self, workers: &mut Workers, sequence: &mut NemoChonkSequence, tokens: &[u32], wanted: usize, trace: &mut impl Trace,
-    ) -> Result<Vec<f32>, CardError> {
+    ) -> Result<(), CardError> {
         let config = &self.config;
         let counts = &mut self.counts;
         counts.restart();
+        let room = &mut self.room;
         let (n, before) = (tokens.len(), sequence.tokens);
         if before + n > self.context {
             return Err(CardError::TooLong);
         }
         let (hidden, wide, used) = (config.hidden, config.hidden * config.streams, config.experts_used);
-        let rows: Vec<u64> = tokens.iter().map(|&token| token as u64).collect();
-        let mut streams = Vec::with_capacity(n * wide);
-        for token in self.files.rows("token_embd.weight", hidden, &rows)?.chunks_exact(hidden) {
+        room.rows.clear();
+        room.rows.extend(tokens.iter().map(|&token| token as u64));
+        room.x.clear();
+        self.files.add_rows("token_embd.weight", hidden, &room.rows, &mut room.bytes, &mut room.x)?;
+        room.streams.clear();
+        for token in room.x.chunks_exact(hidden) {
             for _ in 0..config.streams {
-                streams.extend_from_slice(token);
+                room.streams.extend_from_slice(token);
             }
         }
         let mut card = self.blocks[0].card;
-        put(&mut self.scratch[card].streams, &streams)?;
+        put_floats(&mut self.scratch[card].streams, &room.streams, &mut room.bytes)?;
         let watches = trace.watches();
         counts.tick(0, "0 read the token's rows from disk")?;
         for (number, block) in self.blocks.iter_mut().enumerate() {
             if block.card != card {
                 // Through the computer's memory, since the cards can't reach each other.
-                let streams = get(&self.scratch[card].streams, n * wide)?;
+                get_floats(&self.scratch[card].streams, n * wide, &mut room.streams, &mut room.bytes)?;
                 card = block.card;
-                put(&mut self.scratch[card].streams, &streams)?;
+                put_floats(&mut self.scratch[card].streams, &room.streams, &mut room.bytes)?;
             }
             let s = &mut self.scratch[card];
             let device = s.x.device();
@@ -161,18 +168,20 @@ impl NemoChonk {
 
             // The experts read the streams from before the mixer. So this computer can start on its share, while the card
             // runs the mixer, the shared expert and its own experts.
-            let mut missing = None;
+            let mut misses = false;
             if let Work::Experts { before, routing, experts, .. } = &mut block.work {
                 before.mix(config, &s.streams, &s.early, n)?;
                 if watches { trace.see(0, number, "routed", &get(&s.early, n * hidden)?); }
                 routing.choose(config, s, &experts.map, n)?;
                 counts.tick(device, "2 router")?;
                 if !experts.is_whole() || watches {
-                    let chosen: Vec<u16> = words(&s.experts, n * used)?.iter().map(|&expert| expert as u16).collect();
-                    trace.chose(0, number, &chosen);
-                    if experts.note(&chosen, used, counts) {
-                        let shares = get(&s.shares, n * used)?;
-                        missing = Some((get(&s.small, n * config.latent)?, experts.missing(&chosen, &shares, used)));
+                    get_numbers(&s.experts, n * used, &mut room.chosen, &mut room.bytes)?;
+                    trace.chose(0, number, &room.chosen);
+                    if experts.note(&room.chosen, used, counts) {
+                        get_floats(&s.shares, n * used, &mut room.shares, &mut room.bytes)?;
+                        get_floats(&s.small, n * config.latent, &mut room.x, &mut room.bytes)?;
+                        experts.missing(&room.chosen, &room.shares, used, &mut room.uses);
+                        misses = true;
                     }
                 }
                 counts.tick(device, "3 choices sent back")?;
@@ -208,18 +217,15 @@ impl NemoChonk {
                     }
                     counts.tick(device, "8 experts")?;
                     let pool = Own(config, pool);
-                    if let Some((small, missing)) = missing {
-                        let mut work = Vec::new();
-                        for (expert, inputs) in missing {
-                            work.push(Share { expert: pool.expert(expert)?, inputs });
-                        }
-                        let mut out = vec![0.0; small.len()];
-                        workers.add_experts(work, &factors(&small, config.latent), &mut out, config.latent);
+                    if misses {
+                        room.out.clear();
+                        room.out.resize(room.x.len(), 0.0);
+                        workers.add_chosen(&room.uses, |number| pool.expert(number), &room.x, &mut room.out, config.latent)?;
                         if on_card {
-                            put(&mut s.other, &out)?;
+                            put_floats(&mut s.other, &room.out, &mut room.bytes)?;
                             gpu::layers::add(&s.sum, &s.other, (n * config.latent) as u32)?;
                         } else {
-                            put(&mut s.sum, &out)?;
+                            put_floats(&mut s.sum, &room.out, &mut room.bytes)?;
                         }
                     }
                     counts.tick(device, "9 experts on the CPU")?;
@@ -227,7 +233,7 @@ impl NemoChonk {
                     if watches { trace.see(0, number, "ffn/out", &get(&s.y, n * hidden)?); }
                     output.add(config, &s.streams, &s.y, n)?;
                     counts.tick(device, "7 shared expert")?;
-                    experts.move_in(n.min(8), &pool, counts)?;
+                    experts.move_in(n.min(8), &pool, counts, &mut room.bytes)?;
                     counts.tick(device, "9 moving experts")?;
                 }
             }
@@ -235,15 +241,14 @@ impl NemoChonk {
         }
         sequence.tokens += n;
         if wanted == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let s = &mut self.scratch[card];
         self.last.mix(config, &s.streams, &s.x, n)?;
         if watches { trace.see(0, config.blocks, "final", &get(&s.x, n * hidden)?); }
         self.output.multiply(&s.x, ((n - wanted) * hidden) as u64, &mut self.scores, 0, wanted as u64)?;
-        let scores = get(&self.scores, wanted * self.vocabulary)?;
-        counts.tick(s.x.device(), "a output")?;
-        Ok(scores)
+        add_floats(&self.scores, wanted * self.vocabulary, &mut room.scores, &mut room.bytes)?;
+        counts.tick(s.x.device(), "a output")
     }
 }
 
@@ -290,7 +295,12 @@ impl Engine for NemoChonk {
         }
         let device = places[config.blocks - 1].device;
         let loader = Loader::new(&files, device, "output")?;
+        let sizes = Sizes {
+            batch, wide: config.hidden * config.streams, experts: config.experts, used: config.experts_used, width: config.latent, inner: config.expert_size, vocabulary,
+        };
         let engine = NemoChonk {
+            room: Room::new(sizes),
+            sizes,
             counts: Counts::default(),
             last: Reader::read(&config, &loader, "hc_head_read.weight", "output_norm.weight")?,
             output: loader.matrix("output.weight", config.hidden, vocabulary)?,
@@ -312,6 +322,8 @@ impl Engine for NemoChonk {
     fn crossing(&self) -> usize { crossings(&self.places) * self.config.hidden * self.config.streams * 4 }
     fn vocabulary(&self) -> usize { self.vocabulary }
     fn counts(&mut self) -> &mut Counts { &mut self.counts }
+    fn reserve(&self, workers: &mut Workers) { self.sizes.reserve(workers) }
+    fn scores(&self) -> &[f32] { &self.room.scores }
 
     fn sequence(&self) -> Result<NemoChonkSequence, CardError> {
         let mut states = Vec::new();
@@ -324,14 +336,14 @@ impl Engine for NemoChonk {
     #[unconfined]
     fn read(
         &mut self, workers: &mut Workers, sequence: &mut NemoChonkSequence, tokens: &[u32], all: bool, trace: &mut impl Trace,
-    ) -> Result<Vec<f32>, CardError> {
-        let mut scores = Vec::new();
+    ) -> Result<(), CardError> {
+        self.room.scores.clear();
         let parts = tokens.len().div_ceil(self.batch);
         for (number, part) in tokens.chunks(self.batch).enumerate() {
             let wanted = if all { part.len() } else if number + 1 == parts { 1 } else { 0 };
-            scores.extend_from_slice(&self.batch(workers, sequence, part, wanted, trace)?);
+            self.batch(workers, sequence, part, wanted, trace)?;
         }
-        Ok(scores)
+        Ok(())
     }
 
     #[unconfined]

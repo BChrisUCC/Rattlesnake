@@ -18,31 +18,50 @@ pub struct Settings {
 /// The tokens that may come next and their probabilities, the likeliest first. `before` has the text's tokens so far.
 /// A score that isn't a number never comes next, and the list is empty if no score is one.
 pub fn probabilities(settings: &Settings, scores: &[f32], before: &[u32]) -> Vec<(u32, f64)> {
-    let mut left: Vec<(u32, f32)> = Vec::with_capacity(scores.len());
+    let mut room = Room::default();
+    choose(settings, scores, before, &mut room);
+    room.kept
+}
+
+/// Lists that are filled again for each token.
+#[derive(Default)]
+struct Room {
+    left: Vec<(u32, f32)>,
+    seen: Vec<u32>,
+    kept: Vec<(u32, f64)>,
+}
+
+/// Puts what `probabilities` gives into `room.kept`.
+fn choose(settings: &Settings, scores: &[f32], before: &[u32], room: &mut Room) {
+    let Room { left, seen, kept } = room;
+    left.clear();
+    seen.clear();
+    kept.clear();
     for (token, &score) in scores.iter().enumerate() {
         left.push((token as u32, if score.is_nan() { f32::NEG_INFINITY } else { score }));
     }
     if settings.repetition_penalty != 1.0 {
-        let mut seen = before.to_vec();
-        seen.sort();
+        seen.extend_from_slice(before);
+        seen.sort_unstable();
         seen.dedup();
-        for token in seen {
+        for &mut token in seen.iter_mut() {
             if let Some((_, score)) = left.get_mut(token as usize) {
                 *score = if *score < 0.0 { *score * settings.repetition_penalty } else { *score / settings.repetition_penalty };
             }
         }
     }
     let mut best = (0, f32::NEG_INFINITY);
-    for &(token, score) in &left {
+    for &(token, score) in left.iter() {
         if score > best.1 {
             best = (token, score);
         }
     }
     if best.1 == f32::NEG_INFINITY {
-        return Vec::new();
+        return;
     }
     if settings.temperature <= 0.0 {
-        return vec![(best.0, 1.0)];
+        kept.push((best.0, 1.0));
+        return;
     }
 
     if settings.top_k > 0 && settings.top_k < left.len() {
@@ -51,8 +70,7 @@ pub fn probabilities(settings: &Settings, scores: &[f32], before: &[u32]) -> Vec
         let least = last.1;
         left.retain(|&(_, score)| score >= least);
     }
-    let mut kept: Vec<(u32, f64)> = Vec::with_capacity(left.len());
-    for (token, score) in left {
+    for &(token, score) in left.iter() {
         if score != f32::NEG_INFINITY {
             kept.push((token, ((score as f64 - best.1 as f64) / settings.temperature as f64).exp()));
         }
@@ -61,12 +79,12 @@ pub fn probabilities(settings: &Settings, scores: &[f32], before: &[u32]) -> Vec
         // The best token's value is 1 here.
         kept.retain(|&(_, value)| value >= settings.min_p as f64);
     }
-    kept.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    kept.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     if settings.top_p < 1.0 {
         let total: f64 = kept.iter().map(|&(_, value)| value).sum();
         let mut sum = 0.0;
         let mut count = 0;
-        for &(_, value) in &kept {
+        for &(_, value) in kept.iter() {
             if count > 0 && sum >= settings.top_p as f64 * total {
                 break;
             }
@@ -77,21 +95,28 @@ pub fn probabilities(settings: &Settings, scores: &[f32], before: &[u32]) -> Vec
         kept.retain(|&(_, value)| value >= settings.min_p as f64);
     }
     let total: f64 = kept.iter().map(|&(_, value)| value).sum();
-    for (_, value) in &mut kept {
+    for (_, value) in kept.iter_mut() {
         *value /= total;
     }
-    kept
 }
 
 /// Draws tokens. The same seed gives the same draws.
 pub struct Sampler {
     pub settings: Settings,
     state: u64,
+    room: Room,
 }
 
 impl Sampler {
     pub fn new(settings: Settings, seed: u64) -> Sampler {
-        Sampler { settings, state: seed }
+        Sampler { settings, state: seed, room: Room::default() }
+    }
+
+    /// Makes room for this many scores and tokens of a text, so that `pick` needs no new memory.
+    pub fn reserve(&mut self, scores: usize, tokens: usize) {
+        self.room.left.reserve(scores);
+        self.room.kept.reserve(scores);
+        self.room.seen.reserve(tokens);
     }
 
     /// A number from 0 up to 1, from the generator SplitMix64.
@@ -106,9 +131,10 @@ impl Sampler {
 
     /// The next token, or nothing if no score is a number.
     pub fn pick(&mut self, scores: &[f32], before: &[u32]) -> Option<u32> {
-        let left = probabilities(&self.settings, scores, before);
+        choose(&self.settings, scores, before, &mut self.room);
         let mut rest = self.draw();
-        for &(token, probability) in &left {
+        let left = &self.room.kept;
+        for &(token, probability) in left {
             if rest < probability {
                 return Some(token);
             }

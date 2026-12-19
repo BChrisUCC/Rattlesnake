@@ -2,15 +2,16 @@
 //! The pass through all blocks, on one or more cards.
 
 use crate::arrange::arrange;
-use crate::block::{Attention, CardError, Loader, Mixer, Recurrent, State, Table, get, put, words};
+use crate::block::{Attention, CardError, Loader, Mixer, Recurrent, State, Table, get};
 use crate::cached::{Cached, Source};
 use crate::engine::{Counts, Engine, Place, Split, crossings};
+use crate::room::{Room, Sizes, add_floats, get_floats, get_numbers, put_floats};
 use crate::scratch::Scratch;
-use compute::{Expert, Share, Workers, factors};
+use compute::{Expert, Workers};
 use gpu::{Buffer, Experts, Matrix, layers};
 use memory::Budget;
 use planner::Plan;
-use qwen4::{Block as Own, Config, LoadError, Model, Trace, look_up};
+use qwen4::{Block as Own, Config, LoadError, Model, Trace, look_up_into};
 use std::sync::Arc;
 
 /// A block's experts in this computer's memory.
@@ -53,6 +54,8 @@ pub struct Cards {
     /// The most tokens at once, and in a text.
     batch: usize,
     context: usize,
+    room: Room,
+    sizes: Sizes,
 }
 
 /// One text, and what each block remembers of it.
@@ -107,6 +110,10 @@ impl Cards {
         }
         let device = places[config.blocks - 1].device;
         let loader = Loader::new(&model.files, device, "output")?;
+        let sizes = Sizes {
+            batch, wide: config.hidden * config.streams, experts: config.experts, used: config.experts_used, width: config.hidden, inner: config.expert_size,
+            vocabulary: model.vocabulary(),
+        };
         let last = ["output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"].map(|name| String::from(name));
         Ok(Cards {
             counts: Counts::default(),
@@ -119,6 +126,8 @@ impl Cards {
             scratch,
             batch,
             context,
+            room: Room::new(sizes),
+            sizes,
         })
     }
 
@@ -152,71 +161,79 @@ impl Cards {
         })
     }
 
-    /// Reads the next tokens of a text. Gives the scores of all tokens, or only of the last one.
+    /// The scores that the last `read` made.
+    pub fn scores(&self) -> &[f32] { &self.room.scores }
+
+    /// Reads the next tokens of a text, and makes the scores of all tokens, or only of the last one.
     #[unconfined]
     pub fn read(
         &mut self, model: &mut Model, workers: &mut Workers, sequence: &mut CardSequence, tokens: &[u32], all: bool, trace: &mut impl Trace,
-    ) -> Result<Vec<f32>, CardError> {
-        let mut scores = Vec::new();
+    ) -> Result<(), CardError> {
+        self.room.scores.clear();
         let parts = tokens.chunks(self.batch).count();
         for (number, part) in tokens.chunks(self.batch).enumerate() {
             let wanted = if all { part.len() } else if number + 1 == parts { 1 } else { 0 };
-            scores.extend_from_slice(&self.batch(model, workers, sequence, part, wanted, trace)?);
+            self.batch(model, workers, sequence, part, wanted, trace)?;
         }
-        Ok(scores)
+        Ok(())
     }
 
     /// Up to a batch of tokens, and the scores of the last `wanted`.
     #[unconfined]
     fn batch(
         &mut self, model: &mut Model, workers: &mut Workers, sequence: &mut CardSequence, tokens: &[u32], wanted: usize, trace: &mut impl Trace,
-    ) -> Result<Vec<f32>, CardError> {
+    ) -> Result<(), CardError> {
         let config = &self.config;
         let counts = &mut self.counts;
         counts.restart();
+        let room = &mut self.room;
         let (n, before) = (tokens.len(), sequence.tokens);
         if before + n > self.context {
             return Err(CardError::TooLong);
         }
         let wide = config.hidden * config.streams;
-        let rows: Vec<u64> = tokens.iter().map(|&token| token as u64).collect();
-        let mut streams = Vec::with_capacity(n * wide);
-        for token in model.files.rows("token_embd.weight", config.hidden, &rows)?.chunks_exact(config.hidden) {
+        room.rows.clear();
+        room.rows.extend(tokens.iter().map(|&token| token as u64));
+        room.x.clear();
+        model.files.add_rows("token_embd.weight", config.hidden, &room.rows, &mut room.bytes, &mut room.x)?;
+        room.streams.clear();
+        for token in room.x.chunks_exact(config.hidden) {
             for _ in 0..config.streams {
-                streams.extend_from_slice(token);
+                room.streams.extend_from_slice(token);
             }
         }
-        let found = look_up(config, &model.files, &mut sequence.before, tokens)?;
-        let (mut turns, mut group_turns) = (Vec::new(), Vec::new());
+        look_up_into(config, &model.files, &mut sequence.before, tokens, &mut room.rows, &mut room.bytes, &mut room.found)?;
+        room.turns.clear();
+        room.group_turns.clear();
         for position in before..before + n {
-            turns.extend_from_slice(&model.rope.turn(position));
+            model.rope.add_turn(position, &mut room.turns);
             if (position + 1) % config.group == 0 {
-                group_turns.extend_from_slice(&model.rope.turn(position + 1 - config.group));
+                model.rope.add_turn(position + 1 - config.group, &mut room.group_turns);
             }
         }
         for scratch in &mut self.scratch {
-            put(&mut scratch.turns, &turns)?;
-            if !group_turns.is_empty() {
-                put(&mut scratch.group_turns, &group_turns)?;
+            put_floats(&mut scratch.turns, &room.turns, &mut room.bytes)?;
+            if !room.group_turns.is_empty() {
+                put_floats(&mut scratch.group_turns, &room.group_turns, &mut room.bytes)?;
             }
         }
         let mut card = self.blocks[0].card;
-        put(&mut self.scratch[card].streams, &streams)?;
+        put_floats(&mut self.scratch[card].streams, &room.streams, &mut room.bytes)?;
         let watches = trace.watches();
         counts.tick(0, "0 read the token's rows from disk")?;
         let (h, s4) = (config.hidden as u32, config.streams as u32);
         for (number, block) in self.blocks.iter_mut().enumerate() {
             if block.card != card {
                 // Through the computer's memory, since the cards can't reach each other.
-                let streams = get(&self.scratch[card].streams, n * wide)?;
+                get_floats(&self.scratch[card].streams, n * wide, &mut room.streams, &mut room.bytes)?;
                 card = block.card;
-                put(&mut self.scratch[card].streams, &streams)?;
+                put_floats(&mut self.scratch[card].streams, &room.streams, &mut room.bytes)?;
             }
             let s = &mut self.scratch[card];
             let device = s.x.device();
             counts.tick(device, "1 cross over")?;
             if let Some(table) = &block.table {
-                put(&mut s.found, &found)?;
+                put_floats(&mut s.found, &room.found, &mut room.bytes)?;
                 table.run(config, s, &sequence.recent, n)?;
                 if watches { trace.see(0, number, "ple/out", &get(&s.gated, n * wide)?); }
                 layers::add(&s.streams, &s.gated, (n * wide) as u32)?;
@@ -255,14 +272,16 @@ impl Cards {
             block.shared.run(&s.zeros, &s.shared_shares, &s.x, &s.inner, &s.y, n as u32, 1, false)?;
             counts.tick(device, "7 shared expert")?;
             // What this computer needs for its share, before the card starts on its own.
-            let mut inputs = None;
+            let mut misses = false;
             let pool = Pool(config, model.block(number)?);
             if !block.experts.is_whole() || watches {
-                let chosen: Vec<u16> = words(&s.experts, n * used)?.iter().map(|&expert| expert as u16).collect();
-                trace.chose(0, number, &chosen);
-                if block.experts.note(&chosen, used, counts) {
-                    let shares = get(&s.expert_shares, n * used)?;
-                    inputs = Some((get(&s.x, n * config.hidden)?, block.experts.missing(&chosen, &shares, used)));
+                get_numbers(&s.experts, n * used, &mut room.chosen, &mut room.bytes)?;
+                trace.chose(0, number, &room.chosen);
+                if block.experts.note(&room.chosen, used, counts) {
+                    get_floats(&s.expert_shares, n * used, &mut room.shares, &mut room.bytes)?;
+                    get_floats(&s.x, n * config.hidden, &mut room.x, &mut room.bytes)?;
+                    block.experts.missing(&room.chosen, &room.shares, used, &mut room.uses);
+                    misses = true;
                 }
             }
             counts.tick(device, "8 choices sent back")?;
@@ -270,18 +289,15 @@ impl Cards {
                 experts.run(&s.slots, &s.expert_shares, &s.x, &s.inner, &s.y, n as u32, used as u32, true)?;
             }
             counts.tick(device, "8 experts")?;
-            if let Some((x, missing)) = inputs {
-                let mut work = Vec::new();
-                for (expert, inputs) in missing {
-                    work.push(Share { expert: pool.expert(expert)?, inputs });
-                }
-                let mut out = vec![0.0; x.len()];
-                workers.add_experts(work, &factors(&x, config.hidden), &mut out, config.hidden);
-                put(&mut s.other, &out)?;
+            if misses {
+                room.out.clear();
+                room.out.resize(room.x.len(), 0.0);
+                workers.add_chosen(&room.uses, |number| pool.expert(number), &room.x, &mut room.out, config.hidden)?;
+                put_floats(&mut s.other, &room.out, &mut room.bytes)?;
                 layers::add(&s.y, &s.other, (n * config.hidden) as u32)?;
             }
             counts.tick(device, "9 experts on the CPU")?;
-            block.experts.move_in(n.min(8), &pool, counts)?;
+            block.experts.move_in(n.min(8), &pool, counts, &mut room.bytes)?;
             counts.tick(device, "9 moving experts")?;
             if watches { trace.see(0, number, "ffn/out", &get(&s.y, n * config.hidden)?); }
             layers::inject(&s.streams, &s.y, &s.shares, n as u32, s4, h)?;
@@ -289,15 +305,14 @@ impl Cards {
         }
         sequence.tokens += n;
         if wanted == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let s = &mut self.scratch[card];
         self.last.run(config, s, n)?;
         if watches { trace.see(0, config.blocks, "final", &get(&s.x, n * config.hidden)?); }
         self.output.multiply(&s.x, ((n - wanted) * config.hidden) as u64, &mut self.scores, 0, wanted as u64)?;
-        let scores = get(&self.scores, wanted * self.vocabulary);
-        counts.tick(0, "a output")?;
-        scores
+        add_floats(&self.scores, wanted * self.vocabulary, &mut room.scores, &mut room.bytes)?;
+        counts.tick(0, "a output")
     }
 }
 
@@ -335,12 +350,14 @@ impl Engine for Qwen4 {
     fn crossing(&self) -> usize { crossings(&self.places) * self.cards.config.hidden * self.cards.config.streams * 4 }
     fn vocabulary(&self) -> usize { self.model.vocabulary() }
     fn counts(&mut self) -> &mut Counts { &mut self.cards.counts }
+    fn reserve(&self, workers: &mut Workers) { self.cards.sizes.reserve(workers) }
+    fn scores(&self) -> &[f32] { self.cards.scores() }
     fn sequence(&self) -> Result<CardSequence, CardError> { self.cards.sequence() }
 
     #[unconfined]
     fn read(
         &mut self, workers: &mut Workers, sequence: &mut CardSequence, tokens: &[u32], all: bool, trace: &mut impl Trace,
-    ) -> Result<Vec<f32>, CardError> {
+    ) -> Result<(), CardError> {
         self.cards.read(&mut self.model, workers, sequence, tokens, all, trace)
     }
 
