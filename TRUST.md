@@ -1,6 +1,6 @@
 # What is proved, tested and trusted
 
-**Status, Milestone 2.** Update the first table at each milestone. "Proved" means that `tools/build.sh //engine/...`
+**Status, Milestones 2 and 3, with the start of 4.** Update the first table at each milestone. "Proved" means that `tools/build.sh //engine/...`
 checks it. Every proved crate is also free of overflow, bad indices and other memory errors in our own code.
 
 | Part | Proved | Only tested |
@@ -13,7 +13,9 @@ checks it. Every proved crate is also free of overflow, bad indices and other me
 | `engine/pool` | Memory safety, and that no lock is waited for wrongly | That each task runs exactly once, and that nothing hangs (1 to 64 threads) |
 | `engine/tokenizer` | For any text: no bad index or overflow, each character and each piece ends after it starts and inside the text, and so does each control token that is found | That the tokens are the right ones (`tools/check_tokenizer.py`) |
 | `engine/math`, `engine/chat`, `engine/sampling`, `engine/qwen4` | Memory safety only. They are in Rattle's Rust dialect, where a bad index, a wrong length or an overflow stops the program | All numbers and tokens (`tools/check_math.py`, `check_chat.py`, `check_sampling.py`, `check_qwen4.py`, `check_generation.sh`) |
-| HTTP and JSON parsers, checks before FFI | Planned | Not written |
+| `engine/compute`, `engine/planner`, `engine/cache` | Memory safety only, in the Rust dialect. The planner counts every byte through the proved `engine/memory` budget | The dispatcher's numbers (`tests/compute`), the plans (`tools/check_plan.py`), the cache's choices (`tests/cache`) |
+| `engine/gpu`, memory on the cards | For each copy, the place and the length fit in the buffer before CUDA is called | That bytes come back the same from both cards (`tests/gpu`) |
+| HTTP and JSON parsers, checks before kernels start | Planned | Not written |
 | CUDA kernels, scheduling | Not planned | Not written |
 
 `tools/check_planted.sh` plants 13 bugs in copies of these crates. Twelve are refused by a proof and one by the type
@@ -38,6 +40,9 @@ trust.
 - **All C and CUDA code is trusted.** Once it is linked, each foreign contract is an axiom, one false axiom voids every
   guarantee including memory safety, libc starts the process, and the verdict covers MIR only. Read
   `NAME.verdict.axioms` after each build.
+- **`engine/gpu` trusts its shim for these:** `shim_alloc` gives an address with as many bytes as it says, or an error.
+  A copy touches only the range that it was given. A freed buffer isn't used again, since only `Buffer`'s drop frees it.
+  CUDA's calls fit in the 100 KiB of stack that Rattle leaves for C code, unless the program's rule gives more.
 - **GPU kernels, the CUDA driver and runtime** are covered by tests only.
 - **Proofs say nothing about** speed, memory use, side channels, running out of stack or heap, or whether a model's
   answers are right.

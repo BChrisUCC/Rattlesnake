@@ -63,6 +63,19 @@ tools/rounded_pass.sh                            # a pass that rounds activation
 ```
 `prompts.json` is in git, since it was made from an older `PROMPT.md`. The outputs aren't, because of their size.
 
+## Planner, cache and dispatcher (Milestone 3)
+```sh
+python3 tools/check_plan.py bazel-bin/tests/planner/plan qwen4=SHARD1,SHARD2 nemochonk=SHARD1,SHARD2
+bazel-bin/tests/planner/plan fit CONTEXT GPU0_FREE_MIB GPU1_FREE_MIB SCRATCH_MIB SHARDS   # reads all that belongs in RAM
+bazel-bin/tests/compute/experts 8 1024 1         # the dispatcher against a plain loop, and its speed
+python3 tools/cache_hits.py bazel-bin/tests/cache/hits TEXTS_JSON EXPERTS_BIN SLOTS,...
+```
+
+## Memory on the cards (Milestone 4)
+```sh
+tools/build.sh //engine/gpu //tests/gpu:cards && bazel-bin/tests/gpu/cards
+```
+
 ## AnTT proof check
 ```sh
 tools/check_antt.sh     # about a second, uses the antt that stage 0 of the bootstrap built

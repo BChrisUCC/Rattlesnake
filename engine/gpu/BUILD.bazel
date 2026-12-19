@@ -1,0 +1,32 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+# CUDA 12.9 is the last version that compiles for the P100 (sm_60). An older or newer nvcc fails here.
+genrule(
+    name = "cuda",
+    srcs = ["shim/shim.cu"],
+    outs = ["shim.o"],
+    cmd = """/usr/local/cuda-12.9/bin/nvcc --version | grep -q 'release 12.9' || { echo 'CUDA 12.9 is needed for sm_60' >&2; exit 1; }
+PATH=/usr/bin:/bin /usr/local/cuda-12.9/bin/nvcc -O3 -std=c++17 -ccbin /usr/bin/g++-14 -Xcompiler -fPIC \
+  -gencode arch=compute_60,code=sm_60 -gencode arch=compute_86,code=sm_86 -c $(location shim/shim.cu) -o $@""",
+    tags = ["no-sandbox"],
+)
+
+cc_library(
+    name = "shim",
+    srcs = [":cuda"],
+    linkopts = [
+        "/usr/local/cuda-12.9/lib64/libcudart_static.a",
+        "-lstdc++",
+        "-lpthread",
+        "-ldl",
+        "-lrt",
+    ],
+)
+
+rattle_library(
+    name = "gpu",
+    cc_deps = [":shim"],
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)

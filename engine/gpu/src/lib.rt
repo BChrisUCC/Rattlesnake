@@ -1,0 +1,107 @@
+//! Memory on the GPUs. The sizes of every copy are proved to fit before CUDA is called.
+
+#![targets("x86_64-linux")]
+
+/// What `shim_alloc` made. Nothing else in this crate makes one with a length above 0, and no other crate can, so an
+/// address is always the start of `len` bytes that are still allocated. The proofs take that from TRUST.md.
+#[derive(Drop)]
+#[repr(C)]
+struct Allocation {
+    address: u64,
+    len: u64,
+    device: i32,
+}
+
+mod shim {
+    use super::Allocation;
+
+    unsafe extern "C" {
+        pub safe fn shim_count(count: &mut i32) -> u32;
+        pub safe fn shim_describe(device: i32, values: &mut [u64]) -> u32
+            requires { 3 ≤ length values.old }
+            ensures { length values.new ≡ length values.old };
+        pub safe fn shim_alloc(device: i32, len: u64, made: &mut Allocation) -> u32
+            ensures { result ≡ 0 → made.new.len ≡ len };
+        /// Only for an allocation that nobody uses after this, so only `Buffer`'s drop calls it.
+        pub unsafe fn shim_free(it: &Allocation) -> u32
+            requires { 0 < it.now.len };
+        pub safe fn shim_write(to: &Allocation, at: u64, from: &[u8]) -> u32
+            requires { at + length from.now ≤ to.now.len };
+        pub safe fn shim_read(from: &Allocation, at: u64, to: &mut [u8]) -> u32
+            requires { at + length to.old ≤ from.now.len }
+            ensures { length to.new ≡ length to.old };
+    }
+}
+
+/// CUDA's number for what went wrong.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CudaError(pub u32);
+
+fn checked(error: u32) -> Result<(), CudaError> {
+    if error == 0 { Ok(()) } else { Err(CudaError(error)) }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Card {
+    pub device: i32,
+    pub free: u64,
+    pub total: u64,
+    /// The compute capability, as 60 or 86.
+    pub capability: u64,
+}
+
+pub fn cards() -> Result<Vec<Card>, CudaError> {
+    let mut count: i32 = 0;
+    checked(shim::shim_count(&mut count))?;
+    let mut cards: Vec<Card> = Vec::new();
+    for device in 0..count {
+        let mut values = [0u64; 3];
+        checked(shim::shim_describe(device, &mut values))?;
+        cards.push(Card { device, free: values[0], total: values[1], capability: values[2] });
+    }
+    Ok(cards)
+}
+
+/// Bytes on one card.
+pub struct Buffer {
+    it: Allocation,
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if self.it.len > 0 {
+            unsafe { shim::shim_free(&self.it) };
+        }
+    }
+}
+
+impl Buffer {
+    pub fn new(device: i32, len: u64) -> Result<Buffer, CudaError> {
+        let mut it = Allocation { address: 0, len: 0, device };
+        if len > 0 {
+            checked(shim::shim_alloc(device, len, &mut it))?;
+        }
+        Ok(Buffer { it })
+    }
+
+    pub fn len(&self) -> u64 {
+        self.it.len
+    }
+
+    /// Copies bytes to the place `at`. False if they don't fit, and then nothing is copied.
+    pub fn write(&mut self, at: u64, bytes: &[u8]) -> Result<bool, CudaError> {
+        if at > self.it.len || bytes.len() as u64 > self.it.len - at {
+            return Ok(false);
+        }
+        checked(shim::shim_write(&self.it, at, bytes))?;
+        Ok(true)
+    }
+
+    pub fn read(&self, at: u64, bytes: &mut [u8]) -> Result<bool, CudaError> {
+        if at > self.it.len || bytes.len() as u64 > self.it.len - at {
+            return Ok(false);
+        }
+        checked(shim::shim_read(&self.it, at, bytes))?;
+        Ok(true)
+    }
+}
