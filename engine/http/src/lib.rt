@@ -1,0 +1,238 @@
+//! Reads the head of an HTTP/1.1 request. It comes from the network, so every read is proved to stay in its bytes. What
+//! this server doesn't need is refused: folded lines, chunked bodies, and a length or a host that comes twice.
+
+#![targets("x86_64-linux")]
+
+pub const MOST_HEAD: usize = 16384;
+pub const MOST_HEADERS: usize = 64;
+
+/// A part of the request's bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Head {
+    pub method: Span,
+    /// Without what follows a question mark.
+    pub path: Span,
+    pub host: Option<Span>,
+    pub origin: Option<Span>,
+    pub kind: Option<Span>,
+    /// How long the body is, and where it starts.
+    pub length: usize,
+    pub body: usize,
+    /// The client waits for a `100 Continue` before it sends the body.
+    pub waits: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Read {
+    /// More bytes have to come.
+    Part,
+    Whole(Head),
+    /// Refused, with the status for the answer.
+    Bad(u16),
+}
+
+/// The bytes of a part, or none if it doesn't lie in these bytes.
+pub fn bytes_of(bytes: &[u8], span: Span) -> &[u8] {
+    if span.start <= span.end && span.end <= bytes.len() { &bytes[span.start..span.end] } else { &[] }
+}
+
+/// The first place from here on with this byte, or the end.
+fn find(bytes: &[u8], from: usize, end: usize, wanted: u8) -> usize
+    requires { (from ≤ end) × (end ≤ length bytes.now) }
+    ensures { (from ≤ result) × (result ≤ end) }
+{
+    let mut at = from;
+    while at < end {
+        if bytes.get(at) == Some(&wanted) {
+            return at;
+        }
+        at += 1;
+    }
+    at
+}
+
+/// The place of the line break that ends this line, if it is there.
+fn end_of_line(bytes: &[u8], from: usize) -> Option<usize>
+    requires { from ≤ length bytes.now }
+    ensures { (end : ℕ) → result ≡ Some end → (from ≤ end) × (end + 2 ≤ length bytes.now) }
+{
+    let at = find(bytes, from, bytes.len(), b'\r');
+    if bytes.get(at + 1) == Some(&b'\n') { Some(at) } else { None }
+}
+
+/// Whether a part has only characters that a name may have.
+fn is_name(bytes: &[u8], span: Span) -> bool {
+    let own = bytes_of(bytes, span);
+    for &byte in own {
+        let fits = match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => true,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' => true,
+            _ => false,
+        };
+        if !fits {
+            return false;
+        }
+    }
+    own.len() > 0
+}
+
+/// Whether no byte is a control character. A tab is allowed.
+fn is_plain(bytes: &[u8], span: Span) -> bool {
+    for &byte in bytes_of(bytes, span) {
+        if byte < 0x20 && byte != b'\t' || byte == 0x7f {
+            return false;
+        }
+    }
+    true
+}
+
+fn lower(byte: u8) -> u8 {
+    if byte >= b'A' && byte <= b'Z' { byte + 32 } else { byte }
+}
+
+/// Whether a part is this word, whatever its case. The word is in small letters.
+pub fn is_word(bytes: &[u8], span: Span, word: &[u8]) -> bool {
+    let own = bytes_of(bytes, span);
+    if own.len() != word.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < own.len() {
+        match (own.get(at), word.get(at)) {
+            (Some(&a), Some(&b)) if lower(a) == b => at += 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// A part without the blanks around it.
+fn trimmed(bytes: &[u8], from: usize, to: usize) -> Span
+    requires { (from ≤ to) × (to ≤ length bytes.now) }
+{
+    let mut start = from;
+    while start < to && (bytes.get(start) == Some(&b' ') || bytes.get(start) == Some(&b'\t')) {
+        start += 1;
+    }
+    let mut end = to;
+    while end > start && (bytes.get(end - 1) == Some(&b' ') || bytes.get(end - 1) == Some(&b'\t')) {
+        end -= 1;
+    }
+    Span { start, end }
+}
+
+/// A whole number in decimal digits.
+fn number(digits: &[u8]) -> Option<usize> {
+    if digits.len() == 0 {
+        return None;
+    }
+    let mut sum: usize = 0;
+    for &digit in digits {
+        if digit < b'0' || digit > b'9' {
+            return None;
+        }
+        let Some(tens) = sum.checked_mul(10) else { return None };
+        let Some(next) = tens.checked_add((digit - b'0') as usize) else { return None };
+        sum = next;
+    }
+    Some(sum)
+}
+
+/// Reads a request's head. `most` is the longest body that is allowed.
+pub fn read(bytes: &[u8], most: usize) -> Read {
+    let unfinished = if bytes.len() > MOST_HEAD { Read::Bad(431) } else { Read::Part };
+    let Some(end) = end_of_line(bytes, 0) else { return unfinished };
+    if end > MOST_HEAD {
+        return Read::Bad(431);
+    }
+    let first = find(bytes, 0, end, b' ');
+    if first == end {
+        return Read::Bad(400);
+    }
+    let second = find(bytes, first + 1, end, b' ');
+    let method = Span { start: 0, end: first };
+    let path = Span { start: first + 1, end: find(bytes, first + 1, second, b'?') };
+    if !is_name(bytes, method) || bytes.get(first + 1) != Some(&b'/') || !is_plain(bytes, path) || second == end {
+        return Read::Bad(400);
+    }
+    let version = bytes_of(bytes, Span { start: second + 1, end });
+    if *version != *b"HTTP/1.1" && *version != *b"HTTP/1.0" {
+        return Read::Bad(505);
+    }
+
+    let mut head = Head { method, path, host: None, origin: None, kind: None, length: 0, body: 0, waits: false };
+    let mut length: Option<usize> = None;
+    let mut at = end + 2;
+    for _ in 0..MOST_HEADERS + 1 {
+        let Some(end) = end_of_line(bytes, at) else { return unfinished };
+        if end > MOST_HEAD {
+            return Read::Bad(431);
+        }
+        if end == at {
+            let body = end + 2;
+            head.length = match length { Some(length) => length, None => 0 };
+            head.body = body;
+            return if head.length > most { Read::Bad(413) } else { Read::Whole(head) };
+        }
+        let colon = find(bytes, at, end, b':');
+        let name = Span { start: at, end: colon };
+        if colon == end || !is_name(bytes, name) {
+            return Read::Bad(400);
+        }
+        let own = trimmed(bytes, colon + 1, end);
+        if !is_plain(bytes, own) {
+            return Read::Bad(400);
+        }
+        if is_word(bytes, name, b"content-length") {
+            let Some(number) = number(bytes_of(bytes, own)) else { return Read::Bad(400) };
+            if length.is_some() {
+                return Read::Bad(400);
+            }
+            length = Some(number);
+        } else if is_word(bytes, name, b"transfer-encoding") {
+            return Read::Bad(501);
+        } else if is_word(bytes, name, b"host") {
+            if head.host.is_some() {
+                return Read::Bad(400);
+            }
+            head.host = Some(own);
+        } else if is_word(bytes, name, b"origin") {
+            head.origin = Some(own);
+        } else if is_word(bytes, name, b"content-type") {
+            head.kind = Some(own);
+        } else if is_word(bytes, name, b"expect") {
+            head.waits = is_word(bytes, own, b"100-continue");
+        }
+        at = end + 2;
+    }
+    Read::Bad(431)
+}
+
+/// Whether a `Host` header names this computer: `localhost`, `127.0.0.1` or `[::1]`, with the port or without one. Any other
+/// name may belong to a web page that had its own name point here.
+pub fn is_local(host: &[u8], port: u16) -> bool {
+    let all = Span { start: 0, end: host.len() };
+    // The colon before the port, after a bracket if there is one.
+    let mut colon = host.len();
+    let mut at = 0;
+    while at < host.len() {
+        match host.get(at) {
+            Some(&b':') if colon == host.len() => colon = at,
+            Some(&b']') => colon = host.len(),
+            _ => {}
+        }
+        at += 1;
+    }
+    let name = Span { start: 0, end: colon };
+    let known = is_word(host, name, b"localhost") || is_word(host, name, b"127.0.0.1") || is_word(host, name, b"[::1]");
+    if colon == all.end {
+        return known;
+    }
+    known && number(bytes_of(host, Span { start: colon + 1, end: all.end })) == Some(port as usize)
+}

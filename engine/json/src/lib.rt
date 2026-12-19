@@ -1,0 +1,362 @@
+//! Reads and writes JSON. The text comes from the network, so every read is proved to stay in its bytes.
+
+#![targets("x86_64-linux")]
+
+/// How deep lists and objects may lie in each other.
+pub const MOST_DEEP: u32 = 64;
+
+#[derive(Clone, PartialEq, Eq, Debug, Drop)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    /// As it was written.
+    Number(Vec<u8>),
+    /// Without its escapes. It is UTF-8 if the whole text was.
+    Text(Vec<u8>),
+    List(Vec<Value>),
+    /// In the order of the text. If a name comes twice, the last one counts.
+    Object(Vec<(Vec<u8>, Value)>),
+}
+
+/// The next place that isn't white space.
+fn skip(bytes: &[u8], from: usize) -> usize
+    requires { from ≤ length bytes.now }
+    ensures { (from ≤ result) × (result ≤ length bytes.now) }
+{
+    let mut at = from;
+    while at < bytes.len() {
+        match bytes.get(at) {
+            Some(&(b' ' | b'\t' | b'\r' | b'\n')) => at += 1,
+            _ => return at,
+        }
+    }
+    at
+}
+
+/// Four hexadecimal digits.
+fn four(bytes: &[u8], at: usize) -> Option<u32>
+    requires { at ≤ length bytes.now }
+    ensures { (code : ℕ) → result ≡ Some code → at + 4 ≤ length bytes.now }
+{
+    if bytes.len() - at < 4 {
+        return None;
+    }
+    let mut code: u32 = 0;
+    for i in 0..4usize {
+        let digit = match bytes.get(at + i) {
+            Some(&byte) if byte >= b'0' && byte <= b'9' => byte - b'0',
+            Some(&byte) if byte >= b'a' && byte <= b'f' => byte - b'a' + 10,
+            Some(&byte) if byte >= b'A' && byte <= b'F' => byte - b'A' + 10,
+            _ => return None,
+        };
+        code = code.wrapping_mul(16).wrapping_add(digit as u32);
+    }
+    Some(code)
+}
+
+/// Writes a character as UTF-8. Half of a pair becomes the replacement character.
+fn push(out: &mut Vec<u8>, code: u32) {
+    let code = if code >= 0xd800 && code < 0xe000 || code > 0x10ffff { 0xfffd } else { code };
+    if code < 0x80 {
+        out.push(code as u8);
+    } else if code < 0x800 {
+        out.push(0xc0 | (code >> 6) as u8);
+        out.push(0x80 | (code & 63) as u8);
+    } else if code < 0x10000 {
+        out.push(0xe0 | (code >> 12) as u8);
+        out.push(0x80 | (code >> 6 & 63) as u8);
+        out.push(0x80 | (code & 63) as u8);
+    } else {
+        out.push(0xf0 | (code >> 18) as u8);
+        out.push(0x80 | (code >> 12 & 63) as u8);
+        out.push(0x80 | (code >> 6 & 63) as u8);
+        out.push(0x80 | (code & 63) as u8);
+    }
+}
+
+/// The escaped character after a backslash, and the place after it.
+fn escape(bytes: &[u8], at: usize, out: &mut Vec<u8>) -> Option<usize>
+    requires { at ≤ length bytes.now }
+    ensures { (next : ℕ) → result ≡ Some next → (at < next) × (next ≤ length bytes.now) }
+{
+    let Some(&kind) = bytes.get(at) else { return None };
+    let plain = match kind {
+        b'"' | b'\\' | b'/' => kind,
+        b'b' => 8,
+        b'f' => 12,
+        b'n' => 10,
+        b'r' => 13,
+        b't' => 9,
+        b'u' => {
+            let Some(first) = four(bytes, at + 1) else { return None };
+            let next = at + 5;
+            if first >= 0xd800 && first < 0xdc00 && bytes.get(next) == Some(&b'\\') && bytes.get(next + 1) == Some(&b'u') {
+                if let Some(second) = four(bytes, next + 2) {
+                    if second >= 0xdc00 && second < 0xe000 {
+                        push(out, 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00));
+                        return Some(next + 6);
+                    }
+                }
+            }
+            push(out, first);
+            return Some(next);
+        }
+        _ => return None,
+    };
+    out.push(plain);
+    Some(at + 1)
+}
+
+/// The rest of a string after its first quote, and the place after its last one.
+fn text(bytes: &[u8], from: usize) -> Option<(Vec<u8>, usize)>
+    requires { from ≤ length bytes.now }
+    ensures { (own : _) (next : ℕ) → result ≡ Some (own, next) → (from < next) × (next ≤ length bytes.now) }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut at = from;
+    while at < bytes.len() {
+        let Some(&byte) = bytes.get(at) else { return None };
+        if byte == b'"' {
+            return Some((out, at + 1));
+        }
+        if byte == b'\\' {
+            let Some(next) = escape(bytes, at + 1, &mut out) else { return None };
+            at = next;
+        } else if byte < 0x20 {
+            return None;
+        } else {
+            out.push(byte);
+            at += 1;
+        }
+    }
+    None
+}
+
+/// The place after some digits.
+fn digits(bytes: &[u8], from: usize) -> usize
+    requires { from ≤ length bytes.now }
+    ensures { (from ≤ result) × (result ≤ length bytes.now) }
+{
+    let mut at = from;
+    while at < bytes.len() {
+        match bytes.get(at) {
+            Some(&byte) if byte >= b'0' && byte <= b'9' => at += 1,
+            _ => return at,
+        }
+    }
+    at
+}
+
+/// The place after a number that starts here, if there is one.
+fn number(bytes: &[u8], from: usize) -> Option<usize>
+    requires { from ≤ length bytes.now }
+    ensures { (next : ℕ) → result ≡ Some next → (from < next) × (next ≤ length bytes.now) }
+{
+    let start = if bytes.get(from) == Some(&b'-') { from + 1 } else { from };
+    let whole = digits(bytes, start);
+    if whole == start || bytes.get(start) == Some(&b'0') && whole - start > 1 {
+        return None;
+    }
+    let mut at = whole;
+    if bytes.get(at) == Some(&b'.') {
+        let end = digits(bytes, at + 1);
+        if end == at + 1 {
+            return None;
+        }
+        at = end;
+    }
+    if bytes.get(at) == Some(&b'e') || bytes.get(at) == Some(&b'E') {
+        let sign = bytes.get(at + 1) == Some(&b'-') || bytes.get(at + 1) == Some(&b'+');
+        let first = if sign { at + 2 } else { at + 1 };
+        let end = digits(bytes, first);
+        if end == first {
+            return None;
+        }
+        at = end;
+    }
+    Some(at)
+}
+
+/// Whether this word starts here.
+fn has(bytes: &[u8], at: usize, word: &[u8]) -> bool
+    requires { at ≤ length bytes.now }
+    ensures { result ≡ true → at + length word.now ≤ length bytes.now }
+{
+    if bytes.len() - at < word.len() {
+        return false;
+    }
+    bytes[at..at + word.len()] == *word
+}
+
+/// The value that starts here, after white space, and the place after it.
+fn value(bytes: &[u8], from: usize, left: u32) -> Option<(Value, usize)>
+    requires { from ≤ length bytes.now }
+    ensures { (own : _) (next : ℕ) → result ≡ Some (own, next) → (from < next) × (next ≤ length bytes.now) }
+{
+    let at = skip(bytes, from);
+    let Some(&first) = bytes.get(at) else { return None };
+    if first == b'"' {
+        let Some((own, next)) = text(bytes, at + 1) else { return None };
+        return Some((Value::Text(own), next));
+    }
+    if first == b'[' || first == b'{' {
+        if left == 0 {
+            return None;
+        }
+        return if first == b'[' { list(bytes, at + 1, left - 1) } else { object(bytes, at + 1, left - 1) };
+    }
+    if has(bytes, at, b"null") {
+        return Some((Value::Null, at + 4));
+    }
+    if has(bytes, at, b"true") {
+        return Some((Value::Bool(true), at + 4));
+    }
+    if has(bytes, at, b"false") {
+        return Some((Value::Bool(false), at + 5));
+    }
+    let Some(next) = number(bytes, at) else { return None };
+    Some((Value::Number(bytes[at..next].to_vec()), next))
+}
+
+fn list(bytes: &[u8], from: usize, left: u32) -> Option<(Value, usize)>
+    requires { from ≤ length bytes.now }
+    ensures { (own : _) (next : ℕ) → result ≡ Some (own, next) → (from < next) × (next ≤ length bytes.now) }
+{
+    let mut items: Vec<Value> = Vec::new();
+    let mut at = skip(bytes, from);
+    if bytes.get(at) == Some(&b']') {
+        return Some((Value::List(items), at + 1));
+    }
+    while at < bytes.len() {
+        let Some((item, next)) = value(bytes, at, left) else { return None };
+        items.push(item);
+        let end = skip(bytes, next);
+        match bytes.get(end) {
+            Some(&b',') => at = end + 1,
+            Some(&b']') => return Some((Value::List(items), end + 1)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn object(bytes: &[u8], from: usize, left: u32) -> Option<(Value, usize)>
+    requires { from ≤ length bytes.now }
+    ensures { (own : _) (next : ℕ) → result ≡ Some (own, next) → (from < next) × (next ≤ length bytes.now) }
+{
+    let mut items: Vec<(Vec<u8>, Value)> = Vec::new();
+    let mut at = skip(bytes, from);
+    if bytes.get(at) == Some(&b'}') {
+        return Some((Value::Object(items), at + 1));
+    }
+    while at < bytes.len() {
+        let start = skip(bytes, at);
+        if bytes.get(start) != Some(&b'"') {
+            return None;
+        }
+        let Some((name, after)) = text(bytes, start + 1) else { return None };
+        let colon = skip(bytes, after);
+        if bytes.get(colon) != Some(&b':') {
+            return None;
+        }
+        let Some((item, next)) = value(bytes, colon + 1, left) else { return None };
+        items.push((name, item));
+        let end = skip(bytes, next);
+        match bytes.get(end) {
+            Some(&b',') => at = end + 1,
+            Some(&b'}') => return Some((Value::Object(items), end + 1)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The only value in a text. `None` if it isn't JSON, or lies deeper than `MOST_DEEP`.
+pub fn parse(bytes: &[u8]) -> Option<Value> {
+    let Some((own, next)) = value(bytes, 0, MOST_DEEP) else { return None };
+    if skip(bytes, next) == bytes.len() { Some(own) } else { None }
+}
+
+impl Value {
+    /// The value with this name in an object.
+    pub fn get(&self, name: &[u8]) -> Option<&Value> {
+        let Value::Object(items) = self else { return None };
+        let mut found: Option<&Value> = None;
+        for item in items {
+            if item.0[..] == *name {
+                found = Some(&item.1);
+            }
+        }
+        found
+    }
+
+    pub fn text(&self) -> Option<&[u8]> {
+        match self { Value::Text(text) => Some(&text[..]), _ => None }
+    }
+
+    /// The digits of a number, as they were written.
+    pub fn number(&self) -> Option<&[u8]> {
+        match self { Value::Number(digits) => Some(&digits[..]), _ => None }
+    }
+
+    pub fn list(&self) -> Option<&[Value]> {
+        match self { Value::List(items) => Some(&items[..]), _ => None }
+    }
+
+    /// Writes the value without white space.
+    pub fn write(&self, out: &mut Vec<u8>) {
+        match self {
+            Value::Null => out.extend_from_slice(b"null"),
+            Value::Bool(true) => out.extend_from_slice(b"true"),
+            Value::Bool(false) => out.extend_from_slice(b"false"),
+            Value::Number(digits) => out.extend_from_slice(&digits[..]),
+            Value::Text(text) => write_text(text, out),
+            Value::List(items) => {
+                out.push(b'[');
+                let mut first = true;
+                for item in items {
+                    if !first { out.push(b','); }
+                    first = false;
+                    item.write(out);
+                }
+                out.push(b']');
+            }
+            Value::Object(items) => {
+                out.push(b'{');
+                let mut first = true;
+                for item in items {
+                    if !first { out.push(b','); }
+                    first = false;
+                    write_text(&item.0, out);
+                    out.push(b':');
+                    item.1.write(out);
+                }
+                out.push(b'}');
+            }
+        }
+    }
+}
+
+const HEX: [u8; 16] = *b"0123456789abcdef";
+
+/// Writes a string with its quotes.
+pub fn write_text(text: &[u8], out: &mut Vec<u8>) {
+    out.push(b'"');
+    for &byte in text {
+        match byte {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            _ => if byte < 0x20 {
+                out.extend_from_slice(b"\\u00");
+                out.push(HEX[(byte / 16) as usize]);
+                out.push(HEX[(byte % 16) as usize]);
+            } else {
+                out.push(byte);
+            },
+        }
+    }
+    out.push(b'"');
+}

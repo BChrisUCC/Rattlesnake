@@ -28,6 +28,9 @@ plant kernels_row_unchecked  kernels rows.rt     ' || bytes.len() / $size != out
 plant kernels_bad_transmute  kernels convert.rt  'bits: Simd<u32, N>) -> Simd<f32, N>' 'bits: Simd<u16, N>) -> Simd<f32, N>'
 plant tokenizer_past_end     tokenizer split.rt    'return Some(((first - 0xc0) * 64 + a, at + 2));' 'return Some(((first - 0xc0) * 64 + a, at + 3));'
 plant tokenizer_stands_still tokenizer split.rt    'Some((first, at + 1))' 'Some((first, at))'
+plant json_past_end          json    lib.rt     'if bytes.len() - at < word.len() {' 'if bytes.len() < word.len() {'
+plant json_escape_past_end   json    lib.rt     'if bytes.len() - at < 4 {' 'if bytes.len() - at < 3 {'
+plant http_head_past_end     http    lib.rt     'if bytes.get(at + 1) == Some(&b'"'\\n'"') { Some(at) }' 'if bytes.get(at) != None { Some(at) }'
 plant tokenizer_control_len  tokenizer vocabulary.rt ' && own.len() <= text.len()' ''
 targets=(); for name in "${names[@]}"; do targets+=("//$planted/$name"); done
 ref/bin/bazel build --keep_going --jobs=${JOBS:-4} --distdir="$PWD/ref/distdir" --disk_cache="$HOME/.cache/rattle-disk" \

@@ -1,0 +1,40 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! `web json|http FILE`: the file has texts, each after its length in 4 bytes. Prints a line for each: the JSON written again or
+//! `refused`, or what the reader of requests made of it. tools/check_web.py compares them.
+
+use http::{Read, Span, bytes_of, is_local, read};
+
+fn shown(bytes: &[u8], span: Option<Span>) -> String {
+    match span { Some(span) => format!("{:?}", String::from_utf8_lossy(bytes_of(bytes, span))), None => String::from("-") }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let all = std::fs::read(&args[2]).unwrap();
+    let mut at = 0;
+    while at < all.len() {
+        let length = u32::from_le_bytes([all[at], all[at + 1], all[at + 2], all[at + 3]]) as usize;
+        let text = &all[at + 4..at + 4 + length];
+        at += 4 + length;
+        if args[1] == "json" {
+            match json::parse(text) {
+                Some(value) => {
+                    let mut out = Vec::new();
+                    value.write(&mut out);
+                    println!("{}", String::from_utf8(out).unwrap());
+                }
+                None => println!("refused"),
+            }
+            continue;
+        }
+        match read(text, 1000) {
+            Read::Part => println!("part"),
+            Read::Bad(status) => println!("{status}"),
+            Read::Whole(head) => println!(
+                "{} {} host {} local {} length {} body {} waits {}", shown(text, Some(head.method)), shown(text, Some(head.path)),
+                shown(text, head.host), head.host.map_or(false, |host| is_local(bytes_of(text, host), 8080)), head.length, head.body, head.waits,
+            ),
+        }
+    }
+}
