@@ -239,7 +239,30 @@ __device__ __forceinline__ int chosen_at(const uint32_t *list, int j, int tokens
 #define KEYS 64
 
 // The products of 64 keys with the queries of all heads that share them. A warp has a key.
-__global__ void match(const float *queries, const float *cache, const uint32_t *chosen, float *weights, int before, int heads,
+// Puts keys or values behind those that each head has. Each thread does 32 numbers.
+template <int KIND>
+__global__ void store(const float *x, uint32_t *cache, int heads, int size, int before, int capacity) {
+    const float *from = x + ((size_t)blockIdx.y * heads + blockIdx.x) * size + threadIdx.x * 32;
+    uint32_t *row = cache + ((size_t)blockIdx.x * capacity + before + blockIdx.y) * kv_words(KIND, size);
+    if (KIND == KV_F32) {
+        for (int i = 0; i < 32; i++) ((float *)row)[threadIdx.x * 32 + i] = from[i];
+        return;
+    }
+    if (KIND == KV_F16) {
+        for (int i = 0; i < 32; i++) ((uint16_t *)row)[threadIdx.x * 32 + i] = __half_as_ushort(__float2half_rn(from[i]));
+        return;
+    }
+    float most = 0;
+    for (int i = 0; i < 32; i++) most = fmaxf(most, fabsf(from[i]));
+    // With the scale as it is stored. The 8-bit numbers could go past 127 if it was rounded down.
+    uint16_t stored = __half_as_ushort(__float2half_rn(most / 127.0f));
+    float scale = __half2float(__ushort_as_half(stored)), inverse = scale > 0 ? 1.0f / scale : 0.0f;
+    for (int i = 0; i < 32; i++)
+        ((int8_t *)row)[threadIdx.x * 32 + i] = (int8_t)fminf(fmaxf(roundf(from[i] * inverse), -127.0f), 127.0f);
+    ((uint16_t *)(row + size / 4))[threadIdx.x] = stored;
+}
+template <int KIND>
+__global__ void match(const float *queries, const uint32_t *cache, const uint32_t *chosen, float *weights, int before, int heads,
                       int shared, int size, int capacity, int group, int most, int room, int gated) {
     int token = blockIdx.z, kv = blockIdx.y, lane = threadIdx.x % LANES;
     const uint32_t *list = chosen + (size_t)token * (most + 1);
@@ -247,12 +270,12 @@ __global__ void match(const float *queries, const float *cache, const uint32_t *
     for (int j = blockIdx.x * KEYS + threadIdx.x / LANES; j < (blockIdx.x + 1) * KEYS; j += blockDim.x / LANES) {
         int at = chosen_at(list, j, before + token + 1, group);
         if (at < 0) return;
-        const float4 *key = (const float4 *)(cache + ((size_t)kv * capacity + at) * size);
+        const uint32_t *key = cache + ((size_t)kv * capacity + at) * kv_words(KIND, size);
         for (int h = kv * shared; h < (kv + 1) * shared; h++) {
             const float4 *query = (const float4 *)(queries + ((size_t)token * heads + h) * (1 + gated) * size);
             float sum = 0;
             for (int i = lane; i < size / 4; i += LANES) {
-                float4 a = key[i], b = query[i];
+                float4 a = kv_four<KIND>(key, size, i), b = query[i];
                 sum = fmaf(a.w, b.w, fmaf(a.z, b.z, fmaf(a.y, b.y, fmaf(a.x, b.x, sum))));
             }
             sum = warp_sum(sum);
@@ -279,7 +302,8 @@ __global__ void soften(const uint32_t *chosen, float *weights, int before, int h
 }
 
 // What 64 values add to each head. A thread has one number of them.
-__global__ void collect(const float *cache, const uint32_t *chosen, const float *weights, float *parts, int before, int heads,
+template <int KIND>
+__global__ void collect(const uint32_t *cache, const uint32_t *chosen, const float *weights, float *parts, int before, int heads,
                         int shared, int size, int capacity, int group, int most, int room) {
     __shared__ float own[16][KEYS];
     __shared__ int places[KEYS];
@@ -291,7 +315,7 @@ __global__ void collect(const float *cache, const uint32_t *chosen, const float 
     __syncthreads();
     float sums[16] = {};
     for (int j = 0; j < KEYS && places[j] >= 0; j++) {
-        float value = cache[((size_t)kv * capacity + places[j]) * size + i];
+        float value = kv_one<KIND>(cache + ((size_t)kv * capacity + places[j]) * kv_words(KIND, size), size, i);
         for (int h = 0; h < shared; h++) sums[h] = fmaf(own[h][j], value, sums[h]);
     }
     for (int h = 0; h < shared; h++) parts[(((size_t)token * heads + kv * shared + h) * gridDim.x + blockIdx.x) * size + i] = sums[h];
@@ -422,15 +446,29 @@ uint32_t shim_choose_weighted(const Allocation *queries, const Allocation *keys,
 uint32_t shim_attend(const Allocation *queries, const Allocation *keys, const Allocation *values, const Allocation *chosen,
                      const Allocation *weights, const Allocation *parts, const Allocation *out, uint32_t n, uint32_t before, uint32_t kv_heads,
                      uint32_t shared, uint32_t size, uint32_t capacity, uint32_t group, uint32_t most, uint32_t chunks,
-                     uint32_t gated) {
-    REFUSE_IF(size % 128 || size > 1024 || shared > 16 || gated > 1 || !group)
+                     uint32_t gated, uint32_t key_kind, uint32_t key_words, uint32_t value_kind, uint32_t value_words) {
+    REFUSE_IF(size % 128 || size > 1024 || shared > 16 || gated > 1 || !group || key_kind > KV_Q8 || value_kind > KV_Q8)
+    REFUSE_IF(key_words != kv_words(key_kind, size) || value_words != kv_words(value_kind, size))
     START(queries)
     uint32_t heads = kv_heads * shared, room = chunks * KEYS, count = (before + n + KEYS - 1) / KEYS;
     if (count > chunks) count = chunks;
-    match<<<dim3(count, kv_heads, n), 256>>>(F(queries), F(keys), U(chosen), F(weights), before, heads, shared, size, capacity, group, most, room, gated);
+    dim3 grid(count, kv_heads, n);
+#define MATCH(KIND) match<KIND><<<grid, 256>>>(F(queries), U(keys), U(chosen), F(weights), before, heads, shared, size, capacity, group, most, room, gated)
+    if (key_kind == KV_F32) MATCH(KV_F32); else if (key_kind == KV_F16) MATCH(KV_F16); else MATCH(KV_Q8);
     soften<<<dim3(heads, n), 256>>>(U(chosen), F(weights), before, heads, group, most, room);
-    collect<<<dim3(count, kv_heads, n), size>>>(F(values), U(chosen), F(weights), F(parts), before, heads, shared, size, capacity, group, most, room);
+#define COLLECT(KIND) collect<KIND><<<grid, size>>>(U(values), U(chosen), F(weights), F(parts), before, heads, shared, size, capacity, group, most, room)
+    if (value_kind == KV_F32) COLLECT(KV_F32); else if (value_kind == KV_F16) COLLECT(KV_F16); else COLLECT(KV_Q8);
     gather<<<dim3(heads, n), size>>>(F(parts), F(queries), F(out), heads, size, count, gated);
+    return cudaGetLastError();
+}
+
+uint32_t shim_store(const Allocation *x, const Allocation *cache, uint32_t n, uint32_t heads, uint32_t size, uint32_t before, uint32_t capacity,
+                    uint32_t kind, uint32_t words) {
+    REFUSE_IF(size % 128 || size > 8192 || kind > KV_Q8 || words != kv_words(kind, size))
+    START(x)
+    dim3 grid(heads, n);
+#define STORE(KIND) store<KIND><<<grid, size / 32>>>(F(x), U(cache), heads, size, before, capacity)
+    if (kind == KV_F32) STORE(KV_F32); else if (kind == KV_F16) STORE(KV_F16); else STORE(KV_Q8);
     return cudaGetLastError();
 }
 

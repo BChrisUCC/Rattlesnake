@@ -2,7 +2,7 @@
 #![dialect(Rust)]
 //! `rattlenode`: answers one prompt, or serves OpenAI's and Anthropic's interfaces on this computer.
 
-use cards::{Engine, NemoChonk, Qwen4, Split};
+use cards::{Engine, Kept, NemoChonk, Qwen4, Split};
 use chat::{Effort, Message, Role};
 use compute::Workers;
 use host::{HostNemoChonk, HostQwen4};
@@ -30,9 +30,13 @@ rattlenode -m MODEL.gguf --serve [options]       serves on this computer
       --backend B         auto, cuda or cpu (default auto: the cards, if there are any)
       --gpu N             only this card
       --ctx-size N        the most tokens in a text, a multiple of 128 (default 8192)
+      --cache-type-k, --cache-type-v TYPE
+                          f32, f16 or q8_0: how the cards keep the keys and values of earlier tokens (default f32)
       --batch-size N      tokens read at once (default 32)
       --ram-gib N         the most RAM to take (default: what is free, less 4)
       --threads N         threads that compute (default 8)
+      --cores KIND        all-fast: on the fast cores. fast: only on the first thread of each. any: where Linux wants
+                          (default all-fast, if it has enough threads)
       --serve             starts the server
       --host ADDRESS      127.0.0.1, ::1 or localhost. Others are refused
       --port N            (default 8080)
@@ -58,6 +62,8 @@ struct Options {
     batch: usize,
     ram: Option<u64>,
     threads: usize,
+    pins: Option<String>,
+    kept: [Kept; 2],
     serves: bool,
     host: String,
     port: u16,
@@ -76,7 +82,7 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 fn options() -> Options {
     let mut out = Options {
         model: String::new(), prompt: None, system: None, raw: false, most: 1024, effort: Effort::High, temperature: None, top_k: None, top_p: None,
-        min_p: None, penalty: None, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 32, ram: None, threads: 8,
+        min_p: None, penalty: None, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 32, ram: None, threads: 8, pins: None, kept: [Kept::F32; 2],
         serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None,
     };
     let mut args = std::env::args().skip(1);
@@ -115,6 +121,11 @@ fn options() -> Options {
             "--batch-size" => out.batch = parsed(&name, value),
             "--ram-gib" => out.ram = Some(parsed::<u64>(&name, value).saturating_mul(1 << 30)),
             "--threads" => out.threads = parsed(&name, value),
+            "--cache-type-k" | "--cache-type-v" => {
+                let kept = match value.as_str() { "f32" => Kept::F32, "f16" => Kept::F16, "q8_0" => Kept::Q8, _ => stop("a cache type is f32, f16 or q8_0") };
+                out.kept[if name == "--cache-type-k" { 0 } else { 1 }] = kept;
+            }
+            "--cores" => out.pins = Some(value),
             "--host" => out.host = value,
             "--port" => out.port = parsed(&name, value),
             "--bench" => out.bench = Some(value),
@@ -163,6 +174,21 @@ fn main() {
     }
 }
 
+/// Before any thread is started, since those inherit it.
+#[unconfined]
+fn keep_to_cores(options: &Options) {
+    let Some(cpus) = cpu::detect() else { return };
+    let usual = if options.threads <= cpus.performance.len() + cpus.siblings.len() && !cpus.efficient.is_empty() { "all-fast" } else { "any" };
+    let mut own: Vec<u64> = cpus.performance.iter().map(|&cpu| cpu as u64).collect();
+    match options.pins.as_deref().unwrap_or(usual) {
+        "fast" => {}
+        "all-fast" => own.extend(cpus.siblings.iter().map(|&cpu| cpu as u64)),
+        "any" => return,
+        _ => stop("--cores is fast, all-fast or any"),
+    }
+    if !gpu::keep_to(&own) { eprintln!("Linux doesn't let the threads be kept on the fast cores"); }
+}
+
 #[unconfined]
 fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
     let start = Instant::now();
@@ -173,14 +199,22 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
             Err(error) => stop(&format!("can't listen on port {}: {error}", options.port)),
         }
     } else { None };
+    keep_to_cores(options);
+    if !gpu::lock_memory() { eprintln!("Linux doesn't let the memory be locked, so it could go to swap"); }
     let ram = options.ram.unwrap_or_else(|| cpu::available_memory().unwrap_or(0).saturating_sub(4 << 30));
-    let (mut engine, plan) = match E::open(paths, Split::Planned { only: options.gpu }, options.batch, options.context, ram) {
+    let (mut engine, plan) = match E::open(paths, Split::Planned { only: options.gpu }, options.batch, options.context, options.kept, ram) {
         Ok(opened) => opened,
         Err(error) => stop(&format!("can't load the model: {error:?}")),
     };
     let mut workers = Workers::new(options.threads);
     eprintln!("{} loaded in {:.1} s, at most {} tokens in a text", speaker.name, start.elapsed().as_secs_f64(), options.context);
     if let Some(plan) = &plan {
+        // The plan in bytes. What it calls states is the KV cache and what the recurrent blocks remember.
+        eprintln!("{:8}{:>16}{:>16}{:>16}{:>16}{:>16}", "bytes", "weights", "KV and states", "experts", "scratch", "sum");
+        for (which, [dense, state, experts, scratch]) in plan.on_gpu.iter().enumerate() {
+            eprintln!("GPU{which:<5}{dense:>16}{state:>16}{experts:>16}{scratch:>16}{:>16}", dense + state + experts + scratch);
+        }
+        eprintln!("{:8}{:>16}{:>16}{:>16}{:>16}{:>16}\n{:8}{:>16}{:>16}{:>16}{:>16}{:>16}", "RAM", "", "", "", "", plan.ram, "Disk", "", "", "", "", plan.disk);
         let mut devices: Vec<i32> = engine.places().iter().map(|place| place.device).collect();
         devices.dedup();
         for device in devices {

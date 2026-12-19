@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cstring>
 #include <mutex>
+#include <sched.h>
+#include <sys/mman.h>
 #include "shim.h"
 
 // Pinned memory of the computer, through which all copies go. Each card has PARTS parts for writing, used in turn, and one for
@@ -40,6 +42,18 @@ static cudaError_t staging(int device, Staging **made) {
 }
 
 extern "C" {
+
+// Keeps this thread, and all that it starts from now on, on these CPUs. 1 if Linux refuses.
+uint32_t shim_keep_to(const uint64_t *cpus, size_t count) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (size_t i = 0; i < count; i++)
+        if (cpus[i] < CPU_SETSIZE) CPU_SET(cpus[i], &set);
+    return sched_setaffinity(0, sizeof set, &set) != 0;
+}
+
+// Keeps all memory that the program uses, now or later, out of swap. 1 if Linux refuses.
+uint32_t shim_lock_memory() { return mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) != 0; }
 
 uint32_t shim_count(int32_t *count) { return cudaGetDeviceCount(count); }
 

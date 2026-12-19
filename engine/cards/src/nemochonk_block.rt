@@ -3,6 +3,7 @@
 
 use crate::block::{CardError, Loader, put};
 use crate::nemochonk_scratch::{Scratch, chunks};
+use gpu::layers::Kept;
 use gpu::{Buffer, Matrix, layers, nemochonk as kernels};
 use nemochonk::Config;
 
@@ -61,16 +62,18 @@ fn channels(config: &Config) -> [usize; 3] {
 
 impl State {
     /// What `new` takes on the card.
-    pub fn bytes(config: &Config, recurrent: bool, context: usize) -> u64 {
+    pub fn bytes(config: &Config, recurrent: bool, context: usize, kept: [Kept; 2]) -> u64 {
         let floats = if recurrent {
             config.kernel * channels(config).iter().sum::<usize>() + config.memory_heads * config.key_size * config.value_size
         } else {
-            context * (2 * config.head_size + config.indexer_size)
+            let row: u32 = kept.iter().map(|kept| kept.words(config.head_size as u32)).sum();
+            context * (row as usize + config.indexer_size)
         };
         floats as u64 * 4
     }
 
-    pub fn new(config: &Config, device: i32, recurrent: bool, context: usize) -> Result<State, CardError> {
+    pub fn new(config: &Config, device: i32, recurrent: bool, context: usize, kept: [Kept; 2]) -> Result<State, CardError> {
+        let row = |which: usize| kept[which].words(config.head_size as u32) as usize;
         let floats = |count: usize| Buffer::floats(device, count as u64);
         if recurrent {
             let [queries, keys, values] = channels(config);
@@ -78,8 +81,8 @@ impl State {
             return Ok(State::Recurrent { recent, memory: floats(config.memory_heads * config.key_size * config.value_size)? });
         }
         Ok(State::Attention {
-            keys: floats(context * config.head_size)?,
-            values: floats(context * config.head_size)?,
+            keys: floats(context * row(0))?,
+            values: floats(context * row(1))?,
             indexer_keys: floats(context * config.indexer_size)?,
         })
     }
@@ -180,7 +183,7 @@ impl Attention {
     }
 
     /// From `x` to `y`, after `before` tokens. `state` has the keys, the values and the indexer's keys.
-    pub fn run(&self, config: &Config, s: &mut Scratch, state: [&Buffer; 3], context: usize, n: usize, before: usize) -> Result<(), CardError> {
+    pub fn run(&self, config: &Config, s: &mut Scratch, state: [&Buffer; 3], kept: [Kept; 2], context: usize, n: usize, before: usize) -> Result<(), CardError> {
         let [keys, values, indexer_keys] = state;
         let (tokens, at, many, capacity) = (n as u32, before as u32, n as u64, context as u32);
         let (size, small, heads) = (config.head_size as u32, config.indexer_size as u32, config.indexer_heads as u32);
@@ -190,8 +193,8 @@ impl Attention {
         self.values.multiply(&s.x, 0, &mut s.values, 0, many)?;
         self.indexer_keys.multiply(&s.x, 0, &mut s.indexer_keys, 0, many)?;
         kernels::layer_norm(&s.indexer_keys, &self.key_norm[0], &self.key_norm[1], &s.indexer_keys, tokens, small, config.layer_epsilon)?;
-        layers::append(&s.keys, keys, tokens, 1, size, at, capacity)?;
-        layers::append(&s.values, values, tokens, 1, size, at, capacity)?;
+        layers::store(&s.keys, keys, kept[0], tokens, 1, size, at, capacity)?;
+        layers::store(&s.values, values, kept[1], tokens, 1, size, at, capacity)?;
         layers::append(&s.indexer_keys, indexer_keys, tokens, 1, small, at, capacity)?;
         if before + n > config.indexer_budget {
             kernels::layer_norm(
@@ -206,7 +209,7 @@ impl Attention {
         )?;
         layers::attend(
             &s.queries, keys, values, &s.chosen, &s.weights, &s.parts, &s.wide, tokens, at, 1, config.heads as u32, size, capacity, 1, most,
-            chunks(config) as u32, 0,
+            chunks(config) as u32, 0, kept,
         )?;
         self.output.multiply(&s.wide, 0, &mut s.y, 0, many)?;
         Ok(())

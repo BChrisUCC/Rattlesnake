@@ -60,6 +60,40 @@ pub struct Numbers {
     pub threads: u64,
 }
 
+/// Where memory is used, and the share of the computing time of threads that were last seen on fast cores.
+#[unconfined]
+fn memory() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let mut out = format!("RAM {} MiB", cpu::kib_of(&status, "VmRSS").unwrap_or(0) >> 10);
+    for card in gpu::cards().unwrap_or_default() {
+        out.push_str(&format!(", card {} {} MiB", card.device, (card.total - card.free) >> 20));
+    }
+    if let Some(share) = fast_share() { out.push_str(&format!(", {:.0}% of CPU time on fast cores", share * 100.0)); }
+    out
+}
+
+/// What the rows took that are read from the file for each token. Linux may have had some of them in memory.
+fn disk(before: [u64; 3], after: [u64; 3]) -> String {
+    let [reads, bytes, time] = [0, 1, 2].map(|at| (after[at] - before[at]) as f64);
+    format!("{reads} rows read from the file, {:.1} MB/s, {:.1} microseconds each, ", bytes * 1e3 / time.max(1.0), time / 1e3 / reads.max(1.0))
+}
+
+#[unconfined]
+pub fn fast_share() -> Option<f64> {
+    let cpus = cpu::detect()?;
+    let (mut fast, mut all) = (0.0, 0.0);
+    for task in std::fs::read_dir("/proc/self/task").ok()? {
+        let Ok(stat) = std::fs::read_to_string(task.ok()?.path().join("stat")) else { continue };
+        // The fields after the name: the times are the 14th and 15th of all, and the CPU the 39th.
+        let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+        let number = |at: usize| fields.get(at - 3).and_then(|field| field.parse::<usize>().ok());
+        let (time, own) = (number(14)? + number(15)?, number(39)?);
+        all += time as f64;
+        if !cpus.efficient.contains(&own) { fast += time as f64; }
+    }
+    if all > 0.0 { Some(fast / all) } else { None }
+}
+
 struct Nothing;
 
 impl Trace for Nothing {
@@ -92,6 +126,7 @@ pub fn work<E: Engine>(engine: &mut E, workers: &mut Workers, jobs: Receiver<Job
 #[unconfined]
 fn answer<E: Engine>(engine: &mut E, workers: &mut Workers, job: &Job, numbers: &Arc<Mutex<Numbers>>) -> Result<(), String> {
     let (uses, misses) = (engine.counts().uses, engine.counts().misses);
+    let before = shards::rows_read();
     let start = Instant::now();
     let mut sequence = engine.sequence().map_err(|error| format!("{error:?}"))?;
     engine.read(workers, &mut sequence, &job.tokens, false, &mut Nothing).map_err(|error| format!("{error:?}"))?;
@@ -134,8 +169,8 @@ fn answer<E: Engine>(engine: &mut E, workers: &mut Workers, job: &Job, numbers: 
     numbers.write_speed = if passes > 0 { passes as f64 / writing } else { 0.0 };
     let hits = if uses > 0 { format!(", {:.1}% of the experts on the cards", 100.0 - 100.0 * misses as f64 / uses as f64) } else { String::new() };
     eprintln!(
-        "read {} tokens at {:.1}/s, first token after {:.2} s, wrote {} at {:.1}/s{hits}, {} bytes in swap", job.tokens.len(),
-        numbers.read_speed, first, text.len() - job.tokens.len(), numbers.write_speed, cpu::own_swap().unwrap_or(0),
+        "read {} tokens at {:.1}/s, first token after {:.2} s, wrote {} at {:.1}/s{hits}, {} bytes in swap; {}{}", job.tokens.len(),
+        numbers.read_speed, first, text.len() - job.tokens.len(), numbers.write_speed, cpu::own_swap().unwrap_or(0), disk(before, shards::rows_read()), memory(),
     );
     Ok(())
 }

@@ -1,5 +1,7 @@
 #![dialect(Rust)]
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use compute::Matrix;
 use files::{open_gguf, read_exact_at};
 use gguf::{Gguf, Quant, Tensor, check_shards};
@@ -19,6 +21,16 @@ pub enum LoadError {
     CantRead(String),
     /// This block doesn't fit in what is left of the budget.
     TooLarge { block: usize, needs: u64, left: u64 },
+}
+
+static READS: AtomicU64 = AtomicU64::new(0);
+static BYTES: AtomicU64 = AtomicU64::new(0);
+static NANOSECONDS: AtomicU64 = AtomicU64::new(0);
+
+/// How many rows were read while the model ran, their bytes and the nanoseconds that it took. Linux may have had them in
+/// memory, so the time isn't always the disk's.
+pub fn rows_read() -> [u64; 3] {
+    [READS.load(Ordering::Relaxed), BYTES.load(Ordering::Relaxed), NANOSECONDS.load(Ordering::Relaxed)]
 }
 
 pub struct Files {
@@ -172,6 +184,7 @@ impl Files {
         let size = (tensor.size / rows) as usize;
         bytes.clear();
         bytes.resize(size, 0);
+        let begun = Instant::now();
         for &row in wanted {
             let start = numbers.len();
             numbers.resize(start + columns, 0.0);
@@ -179,6 +192,9 @@ impl Files {
                 return Err(LoadError::CantRead(String::from(name)));
             }
         }
+        READS.fetch_add(wanted.len() as u64, Ordering::Relaxed);
+        BYTES.fetch_add((wanted.len() * size) as u64, Ordering::Relaxed);
+        NANOSECONDS.fetch_add(begun.elapsed().as_nanos() as u64, Ordering::Relaxed);
         Ok(())
     }
 }

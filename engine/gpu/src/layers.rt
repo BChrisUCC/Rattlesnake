@@ -133,8 +133,17 @@ mod shim {
                 × ((n * (most + 1)) * 4 ≤ chosen.now.len)
                 × (before + n ≤ rooms * group)
             };
+        pub safe fn shim_store(
+            x: &Allocation, cache: &Allocation, n: u32, heads: u32, size: u32, before: u32, capacity: u32, kind: u32, words: u32,
+        ) -> u32
+            requires {
+                (cache.now.device ≡ x.now.device)
+                × ((n * (heads * size)) * 4 ≤ x.now.len)
+                × ((heads * (capacity * words)) * 4 ≤ cache.now.len)
+                × (before + n ≤ capacity)
+            };
         pub safe fn shim_attend(
-            queries: &Allocation, keys: &Allocation, values: &Allocation, chosen: &Allocation, weights: &Allocation, parts: &Allocation, out: &Allocation, n: u32, before: u32, kv_heads: u32, shared: u32, size: u32, capacity: u32, group: u32, most: u32, chunks: u32, gated: u32,
+            queries: &Allocation, keys: &Allocation, values: &Allocation, chosen: &Allocation, weights: &Allocation, parts: &Allocation, out: &Allocation, n: u32, before: u32, kv_heads: u32, shared: u32, size: u32, capacity: u32, group: u32, most: u32, chunks: u32, gated: u32, key_kind: u32, key_words: u32, value_kind: u32, value_words: u32,
         ) -> u32
             requires {
                 (keys.now.device ≡ queries.now.device)
@@ -144,8 +153,8 @@ mod shim {
                 × (parts.now.device ≡ queries.now.device)
                 × (out.now.device ≡ queries.now.device)
                 × ((n * ((kv_heads * shared) * (((1 + gated) * size)))) * 4 ≤ queries.now.len)
-                × ((kv_heads * (capacity * size)) * 4 ≤ keys.now.len)
-                × ((kv_heads * (capacity * size)) * 4 ≤ values.now.len)
+                × ((kv_heads * (capacity * key_words)) * 4 ≤ keys.now.len)
+                × ((kv_heads * (capacity * value_words)) * 4 ≤ values.now.len)
                 × ((n * (most + 1)) * 4 ≤ chosen.now.len)
                 × ((n * ((kv_heads * shared) * ((chunks * 64)))) * 4 ≤ weights.now.len)
                 × ((n * ((kv_heads * shared) * ((chunks * size)))) * 4 ≤ parts.now.len)
@@ -380,13 +389,54 @@ pub fn choose(
     started(shim::shim_choose(&queries.it, &groups.it, &scores.it, &chosen.it, n, before, heads, size, group, most, rooms))
 }
 
+/// How the keys or values of earlier tokens are kept.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    F32,
+    F16,
+    /// 8-bit numbers with a scale for each 32.
+    Q8,
+}
+
+impl Kept {
+    /// How many 32-bit words a row of `size` numbers takes. `size` has to be a multiple of 128.
+    pub fn words(self, size: u32) -> u32 {
+        match self {
+            Kept::F32 => size,
+            Kept::F16 => size / 2,
+            Kept::Q8 => size / 4 + size / 64,
+        }
+    }
+
+    fn number(self) -> u32 {
+        match self {
+            Kept::F32 => 0,
+            Kept::F16 => 1,
+            Kept::Q8 => 2,
+        }
+    }
+}
+
+/// Puts keys or values behind those that each head has.
+pub fn store(x: &Buffer, cache: &Buffer, kind: Kept, n: u32, heads: u32, size: u32, before: u32, capacity: u32) -> Result<(), Refused> {
+    let words = kind.words(size);
+    let fits = fits3(&x.it, x.it.device, n as u64, heads as u64, size as u64)
+        && fits3(&cache.it, x.it.device, heads as u64, capacity as u64, words as u64)
+        && before as u64+n as u64 <= capacity as u64;
+    if !fits {
+        return Err(Refused::Place("store"));
+    }
+    started(shim::shim_store(&x.it, &cache.it, n, heads, size, before, capacity, kind.number(), words))
+}
+
 /// Attention over the chosen tokens. With `gated` at 1, a gate follows each query.
 pub fn attend(
-    queries: &Buffer, keys: &Buffer, values: &Buffer, chosen: &Buffer, weights: &Buffer, parts: &Buffer, out: &Buffer, n: u32, before: u32, kv_heads: u32, shared: u32, size: u32, capacity: u32, group: u32, most: u32, chunks: u32, gated: u32,
+    queries: &Buffer, keys: &Buffer, values: &Buffer, chosen: &Buffer, weights: &Buffer, parts: &Buffer, out: &Buffer, n: u32, before: u32, kv_heads: u32, shared: u32, size: u32, capacity: u32, group: u32, most: u32, chunks: u32, gated: u32, kept: [Kept; 2],
 ) -> Result<(), Refused> {
+    let (key_words, value_words) = (kept[0].words(size), kept[1].words(size));
     let fits = fits3(&queries.it, queries.it.device, n as u64, kv_heads as u64*shared as u64, (1+gated as u64)*size as u64)
-        && fits3(&keys.it, queries.it.device, kv_heads as u64, capacity as u64, size as u64)
-        && fits3(&values.it, queries.it.device, kv_heads as u64, capacity as u64, size as u64)
+        && fits3(&keys.it, queries.it.device, kv_heads as u64, capacity as u64, key_words as u64)
+        && fits3(&values.it, queries.it.device, kv_heads as u64, capacity as u64, value_words as u64)
         && fits2(&chosen.it, queries.it.device, n as u64, most as u64+1)
         && fits3(&weights.it, queries.it.device, n as u64, kv_heads as u64*shared as u64, chunks as u64*64)
         && fits3(&parts.it, queries.it.device, n as u64, kv_heads as u64*shared as u64, chunks as u64*size as u64)
@@ -396,7 +446,7 @@ pub fn attend(
     if !fits {
         return Err(Refused::Place("attend"));
     }
-    started(shim::shim_attend(&queries.it, &keys.it, &values.it, &chosen.it, &weights.it, &parts.it, &out.it, n, before, kv_heads, shared, size, capacity, group, most, chunks, gated))
+    started(shim::shim_attend(&queries.it, &keys.it, &values.it, &chosen.it, &weights.it, &parts.it, &out.it, n, before, kv_heads, shared, size, capacity, group, most, chunks, gated, kept[0].number(), key_words, kept[1].number(), value_words))
 }
 
 /// How much of the table's value each stream takes.

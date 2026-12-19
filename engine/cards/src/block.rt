@@ -3,6 +3,7 @@
 
 use crate::scratch::{Scratch, most_and_chunks};
 use gguf::Quant;
+use gpu::layers::Kept;
 use gpu::{Buffer, CudaError, Experts, Matrix, Refused, layers, split};
 use qwen4::{Config, Files, LoadError};
 use std::cell::Cell;
@@ -210,17 +211,19 @@ pub enum State {
 
 impl State {
     /// What `new` takes on the card.
-    pub fn bytes(config: &Config, recurrent: bool, context: usize) -> u64 {
+    pub fn bytes(config: &Config, recurrent: bool, context: usize, kept: [Kept; 2]) -> u64 {
         let size = config.state_size;
         let floats = if recurrent {
             config.kernel * (2 * config.key_heads + config.value_heads) * size + config.value_heads * size * size
         } else {
-            2 * config.kv_heads * context * config.head_size + (context / config.group + 1) * config.indexer_size
+            let row: u32 = kept.iter().map(|kept| kept.words(config.head_size as u32)).sum();
+            config.kv_heads * context * row as usize + (context / config.group + 1) * config.indexer_size
         };
         floats as u64 * 4
     }
 
-    pub fn new(config: &Config, device: i32, recurrent: bool, context: usize) -> Result<State, CardError> {
+    pub fn new(config: &Config, device: i32, recurrent: bool, context: usize, kept: [Kept; 2]) -> Result<State, CardError> {
+        let row = |which: usize| kept[which].words(config.head_size as u32) as usize;
         let floats = |count: usize| Buffer::floats(device, count as u64);
         let size = config.state_size;
         if recurrent {
@@ -230,10 +233,10 @@ impl State {
                 memory: floats(config.value_heads * size * size)?,
             });
         }
-        let cache = config.kv_heads * context * config.head_size;
+        let cache = config.kv_heads * context;
         Ok(State::Attention {
-            keys: floats(cache)?,
-            values: floats(cache)?,
+            keys: floats(cache * row(0))?,
+            values: floats(cache * row(1))?,
             groups: floats(context / config.group * config.indexer_size)?,
             sums: floats(config.indexer_size)?,
         })
@@ -289,7 +292,7 @@ impl Attention {
     }
 
     /// From `x` to `y`, after `before` tokens.
-    pub fn run(&self, config: &Config, s: &mut Scratch, state: [&Buffer; 4], context: usize, n: usize, before: usize) -> Result<(), CardError> {
+    pub fn run(&self, config: &Config, s: &mut Scratch, state: [&Buffer; 4], kept: [Kept; 2], context: usize, n: usize, before: usize) -> Result<(), CardError> {
         let [keys, values, groups, sums] = state;
         let (tokens, at, many, capacity) = (n as u32, before as u32, n as u64, context as u32);
         let (size, kv, pairs, group) = (config.head_size as u32, config.kv_heads as u32, (config.rope_size / 2) as u32, config.group as u32);
@@ -303,15 +306,15 @@ impl Attention {
         layers::turn(&s.keys, &self.key_norm, &s.turns, tokens, kv, size, pairs, 0, config.epsilon)?;
         layers::turn(&s.queries, &self.query_norm, &s.turns, tokens, config.heads as u32, size, pairs, 1, config.epsilon)?;
         layers::turn(&s.indexer_queries, &self.indexer_query_norm, &s.turns, tokens, small_heads, small, pairs, 0, config.epsilon)?;
-        layers::append(&s.keys, keys, tokens, kv, size, at, capacity)?;
-        layers::append(&s.values, values, tokens, kv, size, at, capacity)?;
+        layers::store(&s.keys, keys, kept[0], tokens, kv, size, at, capacity)?;
+        layers::store(&s.values, values, kept[1], tokens, kv, size, at, capacity)?;
         layers::group_keys(
             &s.indexer_keys, &self.indexer_key_norm, &s.group_turns, groups, sums, tokens, at, small, pairs, group, rooms, config.epsilon,
         )?;
         layers::choose(&s.indexer_queries, groups, &s.scores, &s.chosen, tokens, at, small_heads, small, group, most as u32, rooms)?;
         layers::attend(
             &s.queries, keys, values, &s.chosen, &s.weights, &s.parts, &s.wide, tokens, at, kv, config.heads as u32 / kv, size, capacity,
-            group, most as u32, chunks as u32, 1,
+            group, most as u32, chunks as u32, 1, kept,
         )?;
         self.output.multiply(&s.wide, 0, &mut s.y, 0, many)?;
         Ok(())

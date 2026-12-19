@@ -8,6 +8,7 @@ use crate::engine::{Counts, Engine, Place, Split, crossings};
 use crate::room::{Room, Sizes, add_floats, get_floats, get_numbers, put_floats};
 use crate::scratch::Scratch;
 use compute::{Expert, Workers};
+use gpu::layers::Kept;
 use gpu::{Buffer, Experts, Matrix, layers};
 use memory::Budget;
 use planner::Plan;
@@ -56,6 +57,7 @@ pub struct Cards {
     context: usize,
     room: Room,
     sizes: Sizes,
+    kept: [Kept; 2],
 }
 
 /// One text, and what each block remembers of it.
@@ -70,7 +72,7 @@ pub struct CardSequence {
 impl Cards {
     /// `places` has one for each block. The model gives the experts that have no slot, so it has to stay loaded for speed.
     #[unconfined]
-    pub fn load(model: &Model, places: &[Place], batch: usize, context: usize) -> Result<Cards, CardError> {
+    pub fn load(model: &Model, places: &[Place], batch: usize, context: usize, kept: [Kept; 2]) -> Result<Cards, CardError> {
         let config = model.config.clone();
         assert!(places.len() == config.blocks && context % config.group == 0);
         let mut devices: Vec<i32> = Vec::new();
@@ -128,6 +130,7 @@ impl Cards {
             context,
             room: Room::new(sizes),
             sizes,
+            kept,
         })
     }
 
@@ -147,7 +150,7 @@ impl Cards {
         let mut table_device = 0;
         for (number, block) in self.blocks.iter().enumerate() {
             let device = self.scratch[block.card].x.device();
-            states.push(State::new(config, device, config.is_recurrent[number], self.context)?);
+            states.push(State::new(config, device, config.is_recurrent[number], self.context, self.kept)?);
             if number == config.table_block {
                 table_device = device;
             }
@@ -248,7 +251,7 @@ impl Cards {
             match (&block.memory, &sequence.states[number]) {
                 (Memory::Recurrent(layer), State::Recurrent { recent, memory }) => layer.run(config, s, recent, memory, n)?,
                 (Memory::Attention(layer), State::Attention { keys, values, groups, sums }) => {
-                    layer.run(config, s, [keys, values, groups, sums], self.context, n, before)?
+                    layer.run(config, s, [keys, values, groups, sums], self.kept, self.context, n, before)?
                 }
                 _ => panic!("a block has another kind of state"),
             }
@@ -327,21 +330,21 @@ impl Engine for Qwen4 {
     type Sequence = CardSequence;
 
     #[unconfined]
-    fn open(paths: &[String], split: Split, batch: usize, context: usize, ram: u64) -> Result<(Qwen4, Option<Plan>), CardError> {
+    fn open(paths: &[String], split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64) -> Result<(Qwen4, Option<Plan>), CardError> {
         let mut model = Model::open(paths)?;
         model.load(&mut Budget::new(ram as usize))?;
         let config = &model.config;
         let (places, plan) = match split.by_hand(config.blocks, |_| true) {
             Some(places) => (places, None),
             None => {
-                let states: Vec<u64> = config.is_recurrent.iter().map(|&recurrent| State::bytes(config, recurrent, context)).collect();
+                let states: Vec<u64> = config.is_recurrent.iter().map(|&recurrent| State::bytes(config, recurrent, context, kept)).collect();
                 let scores = (batch * model.vocabulary() * 4) as u64;
                 let (places, plan) =
                     arrange(&model.files.headers(), &states, context, scores, ram, split.only(), |device| Scratch::new(config, device, batch, context))?;
                 (places, Some(plan))
             }
         };
-        let cards = Cards::load(&model, &places, batch, context)?;
+        let cards = Cards::load(&model, &places, batch, context, kept)?;
         Ok((Qwen4 { model, cards, places }, plan))
     }
 

@@ -11,6 +11,7 @@ use crate::room::{Room, Sizes, add_floats, get_floats, get_numbers, put_floats};
 use crate::nemochonk_scratch::Scratch;
 use compute::{Expert, Workers};
 
+use gpu::layers::Kept;
 use gpu::{Buffer, Experts, Matrix};
 use memory::Budget;
 use nemochonk::{Config, Files, LoadError, Model, Pool, Second, Trace};
@@ -62,6 +63,7 @@ pub struct NemoChonk {
     context: usize,
     room: Room,
     sizes: Sizes,
+    kept: [Kept; 2],
 }
 
 pub struct NemoChonkSequence {
@@ -189,7 +191,7 @@ impl NemoChonk {
             match (&block.memory, &sequence.states[number]) {
                 (Memory::Recurrent(layer), State::Recurrent { recent, memory }) => layer.run(config, s, recent, memory, n)?,
                 (Memory::Attention(layer), State::Attention { keys, values, indexer_keys }) => {
-                    layer.run(config, s, [keys, values, indexer_keys], self.context, n, before)?
+                    layer.run(config, s, [keys, values, indexer_keys], self.kept, self.context, n, before)?
                 }
                 _ => panic!("a block has another kind of state"),
             }
@@ -256,7 +258,7 @@ impl Engine for NemoChonk {
     type Sequence = NemoChonkSequence;
 
     #[unconfined]
-    fn open(paths: &[String], split: Split, batch: usize, context: usize, ram: u64) -> Result<(NemoChonk, Option<Plan>), CardError> {
+    fn open(paths: &[String], split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64) -> Result<(NemoChonk, Option<Plan>), CardError> {
         // Only the headers. The pass on the CPU reads more.
         let model = Model::open(paths)?;
         let (config, files, vocabulary) = (model.config.clone(), model.files.clone(), model.vocabulary());
@@ -270,7 +272,7 @@ impl Engine for NemoChonk {
         let (places, plan) = match split.by_hand(config.blocks, |block| config.second[block] == Second::Experts) {
             Some(places) => (places, None),
             None => {
-                let states: Vec<u64> = config.is_recurrent.iter().map(|&recurrent| State::bytes(&config, recurrent, context)).collect();
+                let states: Vec<u64> = config.is_recurrent.iter().map(|&recurrent| State::bytes(&config, recurrent, context, kept)).collect();
                 let scores = (batch * vocabulary * 4) as u64;
                 let (places, plan) =
                     arrange(&files.headers(), &states, context, scores, ram, split.only(), |device| Scratch::new(&config, device, batch, context))?;
@@ -301,6 +303,7 @@ impl Engine for NemoChonk {
         let engine = NemoChonk {
             room: Room::new(sizes),
             sizes,
+            kept,
             counts: Counts::default(),
             last: Reader::read(&config, &loader, "hc_head_read.weight", "output_norm.weight")?,
             output: loader.matrix("output.weight", config.hidden, vocabulary)?,
@@ -328,7 +331,7 @@ impl Engine for NemoChonk {
     fn sequence(&self) -> Result<NemoChonkSequence, CardError> {
         let mut states = Vec::new();
         for (block, &recurrent) in self.blocks.iter().zip(&self.config.is_recurrent) {
-            states.push(State::new(&self.config, self.scratch[block.card].x.device(), recurrent, self.context)?);
+            states.push(State::new(&self.config, self.scratch[block.card].x.device(), recurrent, self.context, self.kept)?);
         }
         Ok(NemoChonkSequence { tokens: 0, states })
     }

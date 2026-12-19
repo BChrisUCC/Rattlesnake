@@ -19,7 +19,8 @@ split, nothing else running. One run each. The texts of the two models differ, s
   against 35.8 and 36.2 tokens/s. Both cards read faster, 68.2 and 69.6 against 48.4 and 49.4. `--gpu 0` chooses the
   3060 Ti. Both cards stay the default, since long prompts gain more than answers lose.
 - The column for slots only counts blocks in which not every expert has one. Other uses are computed on the CPU.
-- The disk isn't used after loading, so there is no disk speed to report.
+- While a model runs, only rows of two tables come from the file: that of the token, and for Qwen4 also those of its lookup
+  table. `rattlenode` prints how long that takes after each answer. Linux keeps rows in free memory that were read before.
 - Between the cards go 32,768 bytes a token for Qwen4 and 36,864 for NemoChonk.
 
 Machine: RTX 3060 Ti 8 GB (card 0), Tesla P100 12 GB (card 1), 64 GB of RAM, CUDA 12.9. The CPU kernels use AVX2.
