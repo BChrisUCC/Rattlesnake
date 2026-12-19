@@ -51,6 +51,10 @@ trust.
 - **`engine/gpu` trusts its shim for these:** `shim_alloc` gives an address with as many bytes as it says, or an error.
   A copy touches only the range that it was given. A freed buffer isn't used again, since only `Buffer`'s drop frees it.
   CUDA's calls fit in the 100 KiB of stack that Rattle leaves for C code, unless the program's rule gives more.
+- **Experts' memory that the cards read on their own** (`shim_pin`, `shim_write_ahead`, the `shim_half_...` calls): the contracts cover the
+  sizes only. `Pinned` keeps a shared handle to the bytes, so nothing can change or free them while they are pinned, and its drop waits
+  for the copies. That a half of the guest slots is written only after the kernels that read it, and read only after its copies,
+  depends on the order of the calls in `engine/cards/src/grouped.rt`. It is tested through the models' gates, not proved.
 - **`keep_to` and `lock_memory`** (the shim's `sched_setaffinity` and `mlockall`) only change where threads run and whether
   memory can be swapped out. If Linux refuses the lock, the program warns and goes on.
 - **The caches in 16 and 8 bits** (`shim_store`, `shim_attend`): the buffers' sizes are checked before the call. The shim

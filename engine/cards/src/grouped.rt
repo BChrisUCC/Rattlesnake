@@ -1,0 +1,196 @@
+#![dialect(Rust)]
+//! Sorts the uses of experts by expert, so that a card unpacks an expert's weights once for many tokens. Experts without a slot
+//! of their own pass through guest slots in waves: while the card works on one wave, the next one is copied.
+
+use crate::block::CardError;
+use crate::cached::Source;
+use crate::room::send;
+use gpu::{Buffer, CudaError, Experts, Half, Tiles, combine};
+use std::ops::Range;
+use std::sync::Arc;
+
+/// From how many tokens on this is used. Fewer have too few uses of the same expert.
+pub const FROM: usize = 64;
+/// The bytes of the guest slots on a card, both halves together.
+const GUESTS: u64 = 96 << 20;
+/// No result, since this computer adds it.
+const NOWHERE: u32 = u32::MAX;
+
+struct Wave {
+    tiles: Tiles,
+    /// Its places in the list of guests.
+    experts: Range<usize>,
+}
+
+/// The lists here, which are filled again for each block.
+#[derive(Default)]
+pub struct Sorted {
+    /// The slot, the first use and how many uses. Those of the experts with a slot come first, then those of each wave.
+    tiles: Vec<[u32; 3]>,
+    /// For up to 64, 32, 16 and 8 uses, until they go to `tiles`.
+    runs: [Vec<[u32; 3]>; 4],
+    own: Tiles,
+    waves: Vec<Wave>,
+    guests: Vec<usize>,
+    /// Where the uses of each expert start, and then where its next one goes.
+    next: Vec<u32>,
+    /// The token of each use, sorted by expert.
+    tokens: Vec<u32>,
+    /// Where each use of each token went.
+    places: Vec<u32>,
+}
+
+impl Sorted {
+    /// `chosen` has `used` experts for each token. Experts without a slot get one of the `guests` slots, half of them in each wave.
+    /// With 0 guests, their uses are left out.
+    pub fn sort(&mut self, chosen: &[u16], used: usize, experts: usize, guests: usize, slot: impl Fn(usize) -> Option<u32>) {
+        self.next.clear();
+        self.next.resize(experts, 0);
+        for &expert in chosen {
+            self.next[expert as usize] += 1;
+        }
+        self.tiles.clear();
+        self.waves.clear();
+        self.guests.clear();
+        let mut all = 0;
+        for expert in 0..experts {
+            match slot(expert) {
+                Some(slot) => self.cut(expert, slot, &mut all),
+                None if self.next[expert] > 0 => self.guests.push(expert),
+                None => {}
+            }
+        }
+        self.own = self.flush();
+        let half = guests / 2;
+        if half == 0 {
+            for &expert in &self.guests {
+                self.next[expert] = NOWHERE;
+            }
+            self.guests.clear();
+        }
+        let mut first = 0;
+        while first < self.guests.len() {
+            let experts = first..(first + half).min(self.guests.len());
+            let start = self.waves.len() % 2 * half;
+            for at in experts.clone() {
+                self.cut(self.guests[at], (start + at - first) as u32, &mut all);
+            }
+            first = experts.end;
+            let tiles = self.flush();
+            self.waves.push(Wave { tiles, experts });
+        }
+        self.tokens.clear();
+        self.tokens.resize(all as usize, 0);
+        self.places.clear();
+        for (at, &expert) in chosen.iter().enumerate() {
+            let next = &mut self.next[expert as usize];
+            self.places.push(*next);
+            if *next != NOWHERE {
+                self.tokens[*next as usize] = (at / used) as u32;
+                *next += 1;
+            }
+        }
+    }
+
+    /// Cuts an expert's uses into tiles, after `all` others.
+    fn cut(&mut self, expert: usize, slot: u32, all: &mut u32) {
+        let count = std::mem::replace(&mut self.next[expert], *all);
+        let mut done = 0;
+        while done < count {
+            let left = count - done;
+            let (run, most) = if left > 32 { (0, 64) } else if left > 16 { (1, 32) } else if left > 8 { (2, 16) } else { (3, 8) };
+            let many = left.min(most);
+            self.runs[run].push([slot, *all + done, many]);
+            done += many;
+        }
+        *all += count;
+    }
+
+    /// Moves the runs to the list of tiles.
+    fn flush(&mut self) -> Tiles {
+        let mut made = Tiles { first: self.tiles.len() as u32, runs: [0; 4] };
+        for (many, run) in made.runs.iter_mut().zip(&mut self.runs) {
+            *many = run.len() as u32;
+            self.tiles.append(run);
+        }
+        made
+    }
+
+    /// How many experts go through the guest slots.
+    pub fn streamed(&self) -> usize {
+        self.guests.len()
+    }
+}
+
+/// The same lists on a card, and the result of each use.
+pub struct Group {
+    tiles: Buffer,
+    tokens: Buffer,
+    places: Buffer,
+    results: Buffer,
+    pub guests: Arc<Buffer>,
+}
+
+impl Group {
+    /// For up to `n` tokens that use `used` experts each, whose results have `wide` numbers.
+    pub fn new(device: i32, n: usize, used: usize, wide: usize) -> Result<Group, CudaError> {
+        let uses = if n < FROM { 1 } else { n * used };
+        Ok(Group {
+            tiles: Buffer::floats(device, (uses * 3) as u64)?,
+            tokens: Buffer::floats(device, uses as u64)?,
+            places: Buffer::floats(device, uses as u64)?,
+            results: Buffer::floats(device, (uses * wide) as u64)?,
+            guests: Arc::new(Buffer::new(device, if n < FROM { 0 } else { GUESTS })?),
+        })
+    }
+
+    /// Adds the results of the sorted uses to `out`, or puts them there. `guests` are the slots that the waves pass through.
+    #[unconfined]
+    pub fn run(
+        &mut self, sorted: &Sorted, experts: &Experts, guests: Option<&Experts>, source: &impl Source, shares: &Buffer, x: &Buffer, inner: &Buffer,
+        out: &Buffer, n: usize, used: usize, wide: usize, adds: bool, bytes: &mut Vec<u8>,
+    ) -> Result<(), CardError> {
+        let uses = sorted.tokens.len() as u32;
+        send(&mut self.places, sorted.places.iter().copied(), bytes)?;
+        if uses > 0 {
+            send(&mut self.tiles, sorted.tiles.iter().flatten().copied(), bytes)?;
+            send(&mut self.tokens, sorted.tokens.iter().copied(), bytes)?;
+        }
+        let device = x.device();
+        // The first copies run during the kernels for the card's own experts, and those of each wave during the wave before.
+        if let (Some(guests), Some(wave)) = (guests, sorted.waves.first()) {
+            copy(guests, sorted, wave, Half { device, half: 0 }, source)?;
+        }
+        if sorted.own.runs != [0; 4] {
+            experts.run_tiles(&self.tiles, sorted.own, &self.tokens, x, inner, &self.results, n as u32, uses)?;
+        }
+        if let Some(guests) = guests {
+            for (number, wave) in sorted.waves.iter().enumerate() {
+                let half = Half { device, half: (number % 2) as u32 };
+                if let Some(next) = sorted.waves.get(number + 1) {
+                    copy(guests, sorted, next, Half { device, half: 1 - half.half }, source)?;
+                }
+                half.ready()?;
+                guests.run_tiles(&self.tiles, wave.tiles, &self.tokens, x, inner, &self.results, n as u32, uses)?;
+                half.used()?;
+            }
+        }
+        combine(&self.results, &self.places, shares, out, n as u32, used as u32, wide as u32, uses, adds)?;
+        Ok(())
+    }
+}
+
+/// Starts the copies of a wave's experts.
+#[unconfined]
+fn copy(guests: &Experts, sorted: &Sorted, wave: &Wave, half: Half, source: &impl Source) -> Result<(), CardError> {
+    half.begin()?;
+    let start = half.half * (guests.room() / 2);
+    for (at, &expert) in sorted.guests[wave.experts.clone()].iter().enumerate() {
+        let own = source.expert(expert)?;
+        if !guests.fill_ahead(start + at as u32, own.gate.as_ref().map(|gate| gate.bytes()), own.up.bytes(), own.down.bytes())? {
+            return Err(CardError::Place("a guest slot"));
+        }
+    }
+    half.written()?;
+    Ok(())
+}

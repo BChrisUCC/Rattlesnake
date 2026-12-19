@@ -3,10 +3,11 @@
 
 use crate::block::{CardError, words};
 use crate::engine::Counts;
+use crate::grouped::Sorted;
 use crate::room::send;
 use cache::Cache;
 use compute::Expert;
-use gpu::{Buffer, Experts};
+use gpu::{Buffer, Experts, Pinned};
 use shards::LoadError;
 use std::sync::Arc;
 
@@ -27,13 +28,17 @@ pub struct Cached {
     /// The same here. None if every expert has a slot.
     cache: Option<Cache>,
     count: usize,
+    /// Slots that many blocks share, where missing experts pass through. None if every expert has a slot or the card has no such room.
+    pub guests: Option<Experts>,
+    pinned: Vec<Pinned>,
 }
 
 impl Cached {
     /// At first the experts with the lowest numbers are in the slots, in their order.
-    pub fn new(device: i32, count: usize, slots: usize, experts: Option<Experts>) -> Result<Cached, CardError> {
+    pub fn new(device: i32, count: usize, slots: usize, experts: Option<Experts>, guests: &Arc<Buffer>) -> Result<Cached, CardError> {
+        let guests = match &experts { Some(experts) if slots < count => experts.like(guests, 2 * count as u32), _ => None };
         let cache = Cache::new(count, slots, HALF_LIFE);
-        let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count };
+        let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count, guests, pinned: Vec::new() };
         own.put_map(&mut Vec::new())?;
         if slots == count {
             own.cache = None;
@@ -41,9 +46,43 @@ impl Cached {
         Ok(own)
     }
 
+    /// Lets the cards read the experts that may pass through the guest slots on their own. Without this it works too, but slower.
+    /// Says whether all could be pinned.
+    #[unconfined]
+    pub fn pin(&mut self, source: &impl Source) -> Result<bool, CardError> {
+        if self.guests.is_none() {
+            return Ok(true);
+        }
+        for number in 0..self.count {
+            let own = source.expert(number)?;
+            for matrix in own.gate.iter().chain([&own.up, &own.down]) {
+                let memory = matrix.memory();
+                if !self.pinned.iter().any(|other| other.is_for(&memory)) {
+                    let Ok(pinned) = Pinned::new(memory) else { return Ok(false) };
+                    self.pinned.push(pinned);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn put_map(&mut self, bytes: &mut Vec<u8>) -> Result<(), CardError> {
         let Some(cache) = &self.cache else { return Ok(()) };
         send(&mut self.map, (0..self.count).map(|expert| cache.slot(expert).map_or(NOWHERE, |slot| slot as u32)), bytes)
+    }
+
+    /// Sorts the uses of the experts that have a slot.
+    pub fn sort(&self, chosen: &[u16], used: usize, sorted: &mut Sorted) {
+        let guests = self.guests.as_ref().map_or(0, |guests| guests.room() as usize);
+        sorted.sort(chosen, used, self.count, guests, |expert| match &self.cache {
+            Some(cache) => cache.slot(expert).map(|slot| slot as u32),
+            None => Some(expert as u32),
+        });
+    }
+
+    /// Whether the cards do all of the work for many tokens.
+    pub fn needs_no_help(&self) -> bool {
+        self.cache.is_none() || self.guests.is_some()
     }
 
     pub fn is_whole(&self) -> bool {

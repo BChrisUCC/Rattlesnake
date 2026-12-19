@@ -4,10 +4,12 @@
 //! `experts check TYPE COLUMNS ROWS GATE BYTES X`: BYTES has the packed `gate`, `up` (ROWS rows of COLUMNS) and `down` (64 rows of
 //! ROWS) of each of 3 experts, and X has 5 inputs. GATE is 0 for experts without a gate. It prints the largest errors, as shares
 //! of the sum of the products' sizes.
+//! With the variable TILES it takes 85 tokens, sorts their uses by expert and checks the kernels for many tokens. The 3 experts have 84, 14
+//! and 72 uses, so that there are tiles of each size, full ones and others.
 //! `experts speed TYPE COLUMNS ROWS GATE BYTES X TOKENS`: times 8 experts for each of so many tokens, with 64 experts on the card.
 
 use gguf::Quant;
-use gpu::{Buffer, Experts, Matrix, wait};
+use gpu::{Buffer, Experts, Matrix, Tiles, combine, wait};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -38,6 +40,35 @@ fn product(row: &[f32], x: &[f32]) -> (f64, f64) {
     (sum, sizes)
 }
 
+/// The same as `Experts::run`, but sorted by expert. `places` gets where each use went.
+#[unconfined]
+fn run_sorted(
+    device: i32, experts: &Experts, slots: &[u32], shares: &Buffer, x: &Buffer, inner: &Buffer, out: &Buffer, n: usize, used: usize, places: &mut Vec<u32>,
+) {
+    let mut order: Vec<usize> = (0..slots.len()).collect();
+    order.sort_by_key(|&at| slots[at]);
+    let mut runs: [Vec<[u32; 3]>; 4] = Default::default();
+    let mut first = 0;
+    while first < order.len() {
+        let slot = slots[order[first]];
+        let left = order[first..].iter().take_while(|&&at| slots[at] == slot).count();
+        let (run, most) = if left > 32 { (0, 64) } else if left > 16 { (1, 32) } else if left > 8 { (2, 16) } else { (3, 8) };
+        runs[run].push([slot, first as u32, left.min(most) as u32]);
+        first += left.min(most);
+    }
+    let which = Tiles { first: 0, runs: [runs[0].len() as u32, runs[1].len() as u32, runs[2].len() as u32, runs[3].len() as u32] };
+    assert!(which.runs.iter().all(|&many| many > 0), "a size of tiles is missing: {which:?}");
+    for (place, &at) in order.iter().enumerate() {
+        places[at] = place as u32;
+    }
+    let sent = |values: Vec<u32>| filled(device, &values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+    let tiles = sent(runs.iter().flatten().flatten().copied().collect());
+    let tokens = sent(order.iter().map(|&at| (at / used) as u32).collect());
+    let results = Buffer::new(device, (slots.len() * 64 * 4) as u64).unwrap();
+    experts.run_tiles(&tiles, which, &tokens, x, inner, &results, n as u32, slots.len() as u32).unwrap();
+    combine(&results, &sent(places.clone()), shares, out, n as u32, used as u32, 64, slots.len() as u32, false).unwrap();
+}
+
 #[unconfined]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -52,7 +83,8 @@ fn main() {
     let expert = 2 * wide + down;
     let speed = args[1] == "speed";
     let (room, used) = if speed { (64, 8) } else { (3, 2) };
-    let n = if speed { number(8) } else { 5 };
+    let sorted = std::env::var("TILES").is_ok();
+    let n = if speed { number(8) } else if sorted { 85 } else { 5 };
     // All gates, then all `up`, then all `down`, each at a multiple of 4 bytes.
     let aligned = |at: usize| (at + 255) / 256 * 256;
     let (ups_at, downs_at) = (aligned(room * wide), aligned(room * wide) + aligned(room * wide));
@@ -66,7 +98,11 @@ fn main() {
     let buffer = Arc::new(filled(device, &all));
     let at = |at: usize, columns: usize, rows: usize| Matrix::new(buffer.clone(), at as u64, quant, columns as u64, rows as u64).unwrap();
     let experts = Experts::new(if has_gate { Some(at(0, columns, rows)) } else { None }, at(ups_at, columns, rows), at(downs_at, rows, 64), room as u32);
-    let slots: Vec<u32> = (0..n * used).map(|i| if speed { (i * 7 % 64) as u32 } else { [2, 0, 1, 2, 0, 1, 1, 0, 2, 1][i] }).collect();
+    let slots: Vec<u32> = (0..n * used).map(|i| if speed { (i * 7 % 64) as u32 } else if sorted {
+        // 61 has no factor in common with 170, so the uses of each expert are spread over all tokens.
+        let mixed = i * 61 % 170;
+        if mixed < 84 { 2 } else if mixed < 98 { 0 } else { 1 }
+    } else { [2, 0, 1, 2, 0, 1, 1, 0, 2, 1][i] }).collect();
     let shares: Vec<f32> = (0..n * used).map(|i| if i % used == 0 { 0.7 } else { 0.3 }).collect();
     let on_card = filled(device, &slots.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
     let shares_on_card = filled(device, &shares.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
@@ -74,7 +110,11 @@ fn main() {
     let inputs = filled(device, &inputs);
     let inner = Buffer::new(device, (n * used * rows * 4) as u64).unwrap();
     let out = Buffer::new(device, (n * 64 * 4) as u64).unwrap();
-    let go = || experts.run(&on_card, &shares_on_card, &inputs, &inner, &out, n as u32, used as u32, false).unwrap();
+    let mut places: Vec<u32> = (0..(n * used) as u32).collect();
+    if sorted {
+        run_sorted(device, &experts, &slots, &shares_on_card, &inputs, &inner, &out, n, used, &mut places);
+    }
+    let go = || if !sorted { experts.run(&on_card, &shares_on_card, &inputs, &inner, &out, n as u32, used as u32, false).unwrap() };
     go();
     wait(device).unwrap();
     if speed {
@@ -99,12 +139,12 @@ fn main() {
     let (inner, out) = (back(&inner, n * used * rows), back(&out, n * 64));
     let (mut worst, mut worst_out, mut bad) = (0.0f64, 0.0f64, 0usize);
     for token in 0..n {
-        let own = &x[token * columns..][..columns];
+        let own = &x[token % 5 * columns..][..columns];
         let is_nan = own.iter().any(|v| !v.is_finite());
         for u in 0..used {
             let slot = slots[token * used + u] as usize;
             for r in 0..rows {
-                let got = inner[(token * used + u) * rows + r] as f64;
+                let got = inner[places[token * used + u] as usize * rows + r] as f64;
                 let (up, up_sizes) = product(&weights[3 * slot + 1][r * columns..][..columns], own);
                 // How much the result may change if each product is wrong by the whole sum of sizes.
                 let (want, room) = if has_gate {
@@ -130,7 +170,7 @@ fn main() {
             let (mut want, mut sizes) = (0.0f64, 0.0f64);
             for u in 0..used {
                 let at = token * used + u;
-                let (sum, all) = product(&weights[3 * slots[at] as usize + 2][r * rows..][..rows], &inner[at * rows..][..rows]);
+                let (sum, all) = product(&weights[3 * slots[at] as usize + 2][r * rows..][..rows], &inner[places[at] as usize * rows..][..rows]);
                 want += sum * shares[at] as f64;
                 sizes += all * shares[at] as f64;
             }

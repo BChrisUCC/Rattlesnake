@@ -6,6 +6,7 @@
 //! SPLIT `plan` lets the planner choose the split and the slots, and prints its table.
 //! With ON=cpu in the environment it runs on the CPU alone.
 //! It counts the requests for memory after the first 8 new tokens of each text. There should be none.
+//! The variable SCORES names a file for all scores after each text and after its last new token.
 //! With `time` it measures each part of the pass after the first 8 new tokens of a text.
 
 use cards::{Kept, CardError, Engine, NemoChonk, Qwen4, Split};
@@ -90,6 +91,7 @@ fn run<E: Engine>(args: &[String]) -> Result<(), CardError> {
         return Ok(whole_loop(&mut cards, &mut workers, args));
     }
     let (mut read, mut reading, mut written, mut writing) = (0, 0.0, 0, 0.0);
+    let mut seen: Vec<u8> = Vec::new();
     for line in std::fs::read_to_string(&args[3]).unwrap().lines() {
         let ids: Vec<u32> = line.split_whitespace().map(|word| word.parse().unwrap()).collect();
         let mut sequence = cards.sequence().unwrap();
@@ -97,6 +99,7 @@ fn run<E: Engine>(args: &[String]) -> Result<(), CardError> {
         cards.read(&mut workers, &mut sequence, &ids, false, &mut Nothing).unwrap();
         read += ids.len();
         reading += start.elapsed().as_secs_f64();
+        seen.extend(cards.scores().iter().flat_map(|score| score.to_le_bytes()));
         let mut tokens = Vec::with_capacity(number(4) + 1);
         tokens.push(best(cards.scores()));
         let mut before = 0;
@@ -110,6 +113,7 @@ fn run<E: Engine>(args: &[String]) -> Result<(), CardError> {
             written += 1;
         }
         writing += start.elapsed().as_secs_f64();
+        seen.extend(cards.scores().iter().flat_map(|score| score.to_le_bytes()));
         if tokens.len() > 8 { requests += REQUESTS.load(Ordering::Relaxed) - before; }
         if let Some(timer) = cards.counts().timer.take() {
             for (part, seconds) in &timer.parts {
@@ -118,10 +122,11 @@ fn run<E: Engine>(args: &[String]) -> Result<(), CardError> {
         }
         println!("{}", tokens.iter().map(|token| token.to_string()).collect::<Vec<String>>().join(" "));
     }
+    if let Ok(path) = std::env::var("SCORES") { std::fs::write(path, &seen).unwrap(); }
     eprintln!("read {read} tokens at {:.1}/s, wrote {written} at {:.1}/s", read as f64 / reading, written as f64 / writing);
     eprintln!("{requests} requests for memory after the first 8 new tokens of each text, {} in all", REQUESTS.load(Ordering::Relaxed));
     let counts = cards.counts();
-    eprintln!("{:.2}% of {} uses had a slot, where not all have one, {} copies to the cards", 100.0 - 100.0 * counts.misses as f64 / counts.uses.max(1) as f64, counts.uses, counts.copies);
+    eprintln!("{:.2}% of {} uses had a slot, where not all have one, {} copies to the cards, {} through guest slots{}", 100.0 - 100.0 * counts.misses as f64 / counts.uses.max(1) as f64, counts.uses, counts.copies, counts.streamed, if counts.unpinned { ", without pinned memory" } else { "" });
     Ok(())
 }
 

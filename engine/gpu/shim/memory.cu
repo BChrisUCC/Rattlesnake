@@ -6,6 +6,7 @@
 #include <mutex>
 #include <sched.h>
 #include <sys/mman.h>
+#include <vector>
 #include "shim.h"
 
 // Pinned memory of the computer, through which all copies go. Each card has PARTS parts for writing, used in turn, and one for
@@ -19,7 +20,40 @@ struct Staging {
     size_t used;
 };
 static Staging stagings[CARDS];
-static std::mutex lock;
+// One for each card, so that a thread that waits for one card doesn't hold up another. A device number out of range shares one.
+static std::mutex locks[CARDS];
+static std::mutex &lock_of(int device) { return locks[(unsigned)device % CARDS]; }
+
+// Memory of the computer that the cards may read on their own, and for each card a stream that copies while kernels run. The
+// slots that it writes to have two halves: a half is written again only after the kernels that read it.
+struct Range {
+    const uint8_t *from;
+    size_t len;
+};
+static std::vector<Range> pinned;
+static std::mutex pinned_lock;
+struct Ahead {
+    cudaStream_t stream;
+    cudaEvent_t ready[2], used[2];
+};
+static Ahead aheads[CARDS];
+
+static cudaError_t ahead(int device, Ahead **made) {
+    if (device < 0 || device >= CARDS) return cudaErrorInvalidDevice;
+    cudaError_t error = cudaSetDevice(device);
+    if (error) return error;
+    Ahead *a = *made = &aheads[device];
+    if (a->stream) return cudaSuccess;
+    Ahead fresh = {};
+    for (int half = 0; half < 2; half++) {
+        if ((error = cudaEventCreateWithFlags(&fresh.ready[half], cudaEventDisableTiming))) return error;
+        if ((error = cudaEventCreateWithFlags(&fresh.used[half], cudaEventDisableTiming))) return error;
+    }
+    // Without this flag, it would wait for the kernels.
+    if ((error = cudaStreamCreateWithFlags(&fresh.stream, cudaStreamNonBlocking))) return error;
+    *a = fresh;
+    return cudaSuccess;
+}
 
 // Makes the card current, and its pinned memory at the first use.
 static cudaError_t staging(int device, Staging **made) {
@@ -87,7 +121,7 @@ uint32_t shim_free(const Allocation *it) {
 // Returns as soon as the bytes are in pinned memory. The card copies them after what it was told before, and before what it
 // is told later, so for the caller it is as if they were there already.
 uint32_t shim_write(const Allocation *to, uint64_t at, const uint8_t *from, size_t len) {
-    std::lock_guard<std::mutex> own(lock);
+    std::lock_guard<std::mutex> own(lock_of(to->device));
     Staging *s;
     cudaError_t error = staging(to->device, &s);
     for (size_t done = 0; !error && done < len;) {
@@ -110,8 +144,85 @@ uint32_t shim_write(const Allocation *to, uint64_t at, const uint8_t *from, size
     return error;
 }
 
+// Lets all cards read this memory on their own. It has to stay as it is until `shim_unpin`.
+uint32_t shim_pin(const uint8_t *from, size_t len) {
+    std::lock_guard<std::mutex> own(pinned_lock);
+    cudaError_t error = cudaHostRegister((void *)from, len, cudaHostRegisterPortable);
+    if (!error) pinned.push_back({from, len});
+    return error;
+}
+
+// Waits for all copies before.
+uint32_t shim_unpin(const uint8_t *from, size_t len) {
+    cudaError_t error = cudaSuccess;
+    for (int device = 0; device < CARDS; device++) {
+        std::lock_guard<std::mutex> own(locks[device]);
+        if (!aheads[device].stream) continue;
+        cudaError_t other = cudaStreamSynchronize(aheads[device].stream);
+        if (other) error = other;
+    }
+    std::lock_guard<std::mutex> own(pinned_lock);
+    for (size_t i = 0; i < pinned.size(); i++)
+        if (pinned[i].from == from && pinned[i].len == len) {
+            pinned.erase(pinned.begin() + i);
+            cudaError_t other = cudaHostUnregister((void *)from);
+            return other ? other : error;
+        }
+    return cudaErrorInvalidValue;
+}
+
+// The copies to a half that follow wait until the kernels before the last `shim_half_used` are done with it.
+uint32_t shim_half_begin(int32_t device, uint32_t half) {
+    std::lock_guard<std::mutex> own(lock_of(device));
+    if (half > 1) return cudaErrorInvalidValue;
+    Ahead *a;
+    cudaError_t error = ahead(device, &a);
+    return error ? error : cudaStreamWaitEvent(a->stream, a->used[half], 0);
+}
+
+// Copies while kernels run. Memory that isn't pinned goes the usual way instead, in order with the kernels.
+uint32_t shim_write_ahead(const Allocation *to, uint64_t at, const uint8_t *from, size_t len) {
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> own(pinned_lock);
+        for (const Range &range : pinned)
+            found |= from >= range.from && (size_t)(from - range.from) <= range.len && len <= range.len - (from - range.from);
+    }
+    if (!found) return shim_write(to, at, from, len);
+    std::lock_guard<std::mutex> own(lock_of(to->device));
+    Ahead *a;
+    cudaError_t error = ahead(to->device, &a);
+    return error ? error : cudaMemcpyAsync((void *)(to->address + at), from, len, cudaMemcpyHostToDevice, a->stream);
+}
+
+// All copies to a half were started.
+uint32_t shim_half_written(int32_t device, uint32_t half) {
+    std::lock_guard<std::mutex> own(lock_of(device));
+    if (half > 1) return cudaErrorInvalidValue;
+    Ahead *a;
+    cudaError_t error = ahead(device, &a);
+    return error ? error : cudaEventRecord(a->ready[half], a->stream);
+}
+
+// The kernels that follow wait for the copies before the last `shim_half_written`.
+uint32_t shim_half_ready(int32_t device, uint32_t half) {
+    std::lock_guard<std::mutex> own(lock_of(device));
+    if (half > 1) return cudaErrorInvalidValue;
+    Ahead *a;
+    cudaError_t error = ahead(device, &a);
+    return error ? error : cudaStreamWaitEvent(nullptr, a->ready[half], 0);
+}
+
+uint32_t shim_half_used(int32_t device, uint32_t half) {
+    std::lock_guard<std::mutex> own(lock_of(device));
+    if (half > 1) return cudaErrorInvalidValue;
+    Ahead *a;
+    cudaError_t error = ahead(device, &a);
+    return error ? error : cudaEventRecord(a->used[half], nullptr);
+}
+
 uint32_t shim_read(const Allocation *from, uint64_t at, uint8_t *to, size_t len) {
-    std::lock_guard<std::mutex> own(lock);
+    std::lock_guard<std::mutex> own(lock_of(from->device));
     Staging *s;
     cudaError_t error = staging(from->device, &s);
     for (size_t done = 0; !error && done < len;) {

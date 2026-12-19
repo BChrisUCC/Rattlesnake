@@ -5,7 +5,9 @@
 use crate::arrange::arrange;
 use crate::block::{CardError, Loader, get};
 use crate::cached::{Cached, Source};
-use crate::engine::{Counts, Engine, Place, Split, crossings};
+use crate::grouped::FROM;
+use crate::engine::{Counts, Engine, Place, Split, crossings, cut, overlapping};
+use crate::pass::Blind;
 use crate::nemochonk_block::{Attention, Dense, Reader, Recurrent, Routing, State, Writer};
 use crate::room::{Room, Sizes, add_floats, get_floats, get_numbers, put_floats};
 use crate::nemochonk_scratch::Scratch;
@@ -61,7 +63,12 @@ pub struct NemoChonk {
     vocabulary: usize,
     batch: usize,
     context: usize,
-    room: Room,
+    /// One for each thread that drives a card.
+    rooms: [Room; 2],
+    /// The scores that the last `read` made.
+    made: Vec<f32>,
+    /// Whether both cards may work at the same time.
+    overlaps: bool,
     sizes: Sizes,
     kept: [Kept; 2],
 }
@@ -83,7 +90,7 @@ fn slots(config: &Config, device: i32, count: usize, like: &Expert) -> Result<Ex
 
 impl NemoChonk {
     #[unconfined]
-    fn block(config: &Config, files: &Arc<Files>, number: usize, place: &Place, card: usize) -> Result<Block, CardError> {
+    fn block(config: &Config, files: &Arc<Files>, number: usize, place: &Place, card: usize, scratch: &Scratch) -> Result<Block, CardError> {
         let loader = Loader::new(files, place.device, &format!("blk.{number}."))?;
         let name = |part: &str| format!("blk.{number}.{part}");
         Ok(Block {
@@ -119,7 +126,7 @@ impl NemoChonk {
                         input: Reader::read(config, &loader, &name("hc_ffn_read.weight"), &name("ffn_norm.weight"))?,
                         output: Writer::read(config, &loader, &name("hc_ffn"))?,
                         routing: Routing::read(config, &loader, &name)?,
-                        experts: Cached::new(place.device, config.experts, place.slots, experts)?,
+                        experts: Cached::new(place.device, config.experts, place.slots, experts, &scratch.group.guests)?,
                         pool,
                     }
                 }
@@ -135,111 +142,23 @@ impl NemoChonk {
         let config = &self.config;
         let counts = &mut self.counts;
         counts.restart();
-        let room = &mut self.room;
+        let room = &mut self.rooms[0];
         let (n, before) = (tokens.len(), sequence.tokens);
-        if before + n > self.context {
-            return Err(CardError::TooLong);
-        }
-        let (hidden, wide, used) = (config.hidden, config.hidden * config.streams, config.experts_used);
-        room.rows.clear();
-        room.rows.extend(tokens.iter().map(|&token| token as u64));
-        room.x.clear();
-        self.files.add_rows("token_embd.weight", hidden, &room.rows, &mut room.bytes, &mut room.x)?;
-        room.streams.clear();
-        for token in room.x.chunks_exact(hidden) {
-            for _ in 0..config.streams {
-                room.streams.extend_from_slice(token);
-            }
-        }
-        let mut card = self.blocks[0].card;
-        put_floats(&mut self.scratch[card].streams, &room.streams, &mut room.bytes)?;
-        let watches = trace.watches();
+        look_up(config, &self.files, tokens, room)?;
         counts.tick(0, "0 read the token's rows from disk")?;
-        for (number, block) in self.blocks.iter_mut().enumerate() {
-            if block.card != card {
+        let fixed = Fixed { config, kept: self.kept, context: self.context };
+        let mut first = 0;
+        let mut card = 0;
+        while first < self.blocks.len() {
+            card = self.blocks[first].card;
+            let many = self.blocks[first..].iter().take_while(|block| block.card == card).count();
+            run(&fixed, &mut self.blocks[first..first + many], first, &sequence.states[first..first + many], &mut self.scratch[card], room, counts,
+                Some(&mut *workers), trace, n, before)?;
+            first += many;
+            if first < self.blocks.len() {
                 // Through the computer's memory, since the cards can't reach each other.
-                get_floats(&self.scratch[card].streams, n * wide, &mut room.streams, &mut room.bytes)?;
-                card = block.card;
-                put_floats(&mut self.scratch[card].streams, &room.streams, &mut room.bytes)?;
+                get_floats(&self.scratch[card].streams, n * config.hidden * config.streams, &mut room.streams, &mut room.bytes)?;
             }
-            let s = &mut self.scratch[card];
-            let device = s.x.device();
-            counts.tick(device, "1 cross over")?;
-            block.input.mix(config, &s.streams, &s.x, n)?;
-            if watches { trace.see(0, number, "mixer/in", &get(&s.x, n * hidden)?); }
-
-            // The experts read the streams from before the mixer. So this computer can start on its share, while the card
-            // runs the mixer, the shared expert and its own experts.
-            let mut misses = false;
-            if let Work::Experts { before, routing, experts, .. } = &mut block.work {
-                before.mix(config, &s.streams, &s.early, n)?;
-                if watches { trace.see(0, number, "routed", &get(&s.early, n * hidden)?); }
-                routing.choose(config, s, &experts.map, n)?;
-                counts.tick(device, "2 router")?;
-                if !experts.is_whole() || watches {
-                    get_numbers(&s.experts, n * used, &mut room.chosen, &mut room.bytes)?;
-                    trace.chose(0, number, &room.chosen);
-                    if experts.note(&room.chosen, used, counts) {
-                        get_floats(&s.shares, n * used, &mut room.shares, &mut room.bytes)?;
-                        get_floats(&s.small, n * config.latent, &mut room.x, &mut room.bytes)?;
-                        experts.missing(&room.chosen, &room.shares, used, &mut room.uses);
-                        misses = true;
-                    }
-                }
-                counts.tick(device, "3 choices sent back")?;
-            }
-            match (&block.memory, &sequence.states[number]) {
-                (Memory::Recurrent(layer), State::Recurrent { recent, memory }) => layer.run(config, s, recent, memory, n)?,
-                (Memory::Attention(layer), State::Attention { keys, values, indexer_keys }) => {
-                    layer.run(config, s, [keys, values, indexer_keys], self.kept, self.context, n, before)?
-                }
-                _ => panic!("a block has another kind of state"),
-            }
-            if watches { trace.see(0, number, "mixer/out", &get(&s.y, n * hidden)?); }
-            block.output.add(config, &s.streams, &s.y, n)?;
-            counts.tick(device, if config.is_recurrent[number] { "4 recurrent" } else { "5 attention" })?;
-            match &mut block.work {
-                Work::Nothing => {}
-                Work::Dense { input, output, layer } => {
-                    input.mix(config, &s.streams, &s.x, n)?;
-                    if watches { trace.see(0, number, "ffn/in", &get(&s.x, n * hidden)?); }
-                    layer.run(s, n)?;
-                    if watches { trace.see(0, number, "ffn/out", &get(&s.y, n * hidden)?); }
-                    output.add(config, &s.streams, &s.y, n)?;
-                    counts.tick(device, "6 dense")?;
-                }
-                Work::Experts { input, output, routing, experts, pool, .. } => {
-                    input.mix(config, &s.streams, &s.x, n)?;
-                    if watches { trace.see(0, number, "ffn/in", &get(&s.x, n * hidden)?); }
-                    routing.shared.run(s, n)?;
-                    counts.tick(device, "7 shared expert")?;
-                    let on_card = experts.experts.is_some();
-                    if let Some(experts) = &experts.experts {
-                        experts.run(&s.slots, &s.shares, &s.small, &s.inner, &s.sum, n as u32, used as u32, false)?;
-                    }
-                    counts.tick(device, "8 experts")?;
-                    let pool = Own(config, pool);
-                    if misses {
-                        room.out.clear();
-                        room.out.resize(room.x.len(), 0.0);
-                        workers.add_chosen(&room.uses, |number| pool.expert(number), &room.x, &mut room.out, config.latent)?;
-                        if on_card {
-                            put_floats(&mut s.other, &room.out, &mut room.bytes)?;
-                            gpu::layers::add(&s.sum, &s.other, (n * config.latent) as u32)?;
-                        } else {
-                            put_floats(&mut s.sum, &room.out, &mut room.bytes)?;
-                        }
-                    }
-                    counts.tick(device, "9 experts on the CPU")?;
-                    routing.finish(config, s, n)?;
-                    if watches { trace.see(0, number, "ffn/out", &get(&s.y, n * hidden)?); }
-                    output.add(config, &s.streams, &s.y, n)?;
-                    counts.tick(device, "7 shared expert")?;
-                    experts.move_in(n.min(8), &pool, counts, &mut room.bytes)?;
-                    counts.tick(device, "9 moving experts")?;
-                }
-            }
-            if watches { trace.see(0, number, "hidden", &get(&s.streams, n * wide)?); }
         }
         sequence.tokens += n;
         if wanted == 0 {
@@ -247,11 +166,194 @@ impl NemoChonk {
         }
         let s = &mut self.scratch[card];
         self.last.mix(config, &s.streams, &s.x, n)?;
-        if watches { trace.see(0, config.blocks, "final", &get(&s.x, n * hidden)?); }
-        self.output.multiply(&s.x, ((n - wanted) * hidden) as u64, &mut self.scores, 0, wanted as u64)?;
-        add_floats(&self.scores, wanted * self.vocabulary, &mut room.scores, &mut room.bytes)?;
+        if trace.watches() { trace.see(0, config.blocks, "final", &get(&s.x, n * config.hidden)?); }
+        self.output.multiply(&s.x, ((n - wanted) * config.hidden) as u64, &mut self.scores, 0, wanted as u64)?;
+        add_floats(&self.scores, wanted * self.vocabulary, &mut self.made, &mut room.bytes)?;
         counts.tick(s.x.device(), "a output")
     }
+
+    /// Reads several batches, with the scores of the last so many tokens of each. While the first card works on a batch, the second
+    /// one works on the batch before. The blocks from `cut` on are on the second card. A thread drives each card.
+    #[unconfined]
+    fn overlap(&mut self, sequence: &mut NemoChonkSequence, parts: &[(&[u32], usize)], cut: usize) -> Result<(), CardError> {
+        let config = &self.config;
+        let files = &self.files;
+        let wide = config.hidden * config.streams;
+        let fixed = Fixed { config, kept: self.kept, context: self.context };
+        let (near, far) = (self.blocks[0].card, self.blocks[cut].card);
+        let (near_blocks, far_blocks) = self.blocks.split_at_mut(cut);
+        let (near_states, far_states) = sequence.states.split_at(cut);
+        // There are two cards, and the blocks use both.
+        let (low, high) = self.scratch.split_at_mut(1);
+        let (near_scratch, far_scratch) = if near < far { (&mut low[0], &mut high[0]) } else { (&mut high[0], &mut low[0]) };
+        let (low, high) = self.rooms.split_at_mut(1);
+        let (near_room, far_room) = (&mut low[0], &mut high[0]);
+        let (last, output, scores, made, vocabulary) = (&self.last, &self.output, &mut self.scores, &mut self.made, self.vocabulary);
+        let (mut near_counts, mut far_counts) = (Counts::default(), Counts::default());
+        let mut before = sequence.tokens;
+        for step in 0..parts.len() + 1 {
+            let near_before = before;
+            let (first, second) = std::thread::join(
+                || -> Result<(), CardError> {
+                    let Some(&(tokens, _)) = parts.get(step) else { return Ok(()) };
+                    let n = tokens.len();
+                    look_up(config, files, tokens, near_room)?;
+                    run(&fixed, near_blocks, 0, near_states, near_scratch, near_room, &mut near_counts, None, &mut Blind, n, near_before)?;
+                    get_floats(&near_scratch.streams, n * wide, &mut near_room.streams, &mut near_room.bytes)
+                },
+                || -> Result<(), CardError> {
+                    if step == 0 {
+                        return Ok(());
+                    }
+                    let (tokens, wanted) = parts[step - 1];
+                    let n = tokens.len();
+                    run(&fixed, far_blocks, cut, far_states, far_scratch, far_room, &mut far_counts, None, &mut Blind, n, near_before - n)?;
+                    if wanted > 0 {
+                        last.mix(config, &far_scratch.streams, &far_scratch.x, n)?;
+                        output.multiply(&far_scratch.x, ((n - wanted) * config.hidden) as u64, scores, 0, wanted as u64)?;
+                        add_floats(scores, wanted * vocabulary, made, &mut far_room.bytes)?;
+                    }
+                    Ok(())
+                },
+            );
+            first?;
+            second?;
+            // What the first card made is what the second one reads next.
+            std::mem::swap(&mut near_room.streams, &mut far_room.streams);
+            if let Some(&(tokens, _)) = parts.get(step) {
+                before += tokens.len();
+            }
+        }
+        sequence.tokens = before;
+        self.counts.add(near_counts);
+        self.counts.add(far_counts);
+        Ok(())
+    }
+}
+
+/// What all blocks share.
+struct Fixed<'a> {
+    config: &'a Config,
+    kept: [Kept; 2],
+    context: usize,
+}
+
+/// The streams of some tokens before the first block.
+#[unconfined]
+fn look_up(config: &Config, files: &Files, tokens: &[u32], room: &mut Room) -> Result<(), CardError> {
+    room.rows.clear();
+    room.rows.extend(tokens.iter().map(|&token| token as u64));
+    room.x.clear();
+    files.add_rows("token_embd.weight", config.hidden, &room.rows, &mut room.bytes, &mut room.x)?;
+    room.streams.clear();
+    for token in room.x.chunks_exact(config.hidden) {
+        for _ in 0..config.streams {
+            room.streams.extend_from_slice(token);
+        }
+    }
+    Ok(())
+}
+
+/// Runs blocks that are on one card and follow each other, from `room.streams` to the card's streams. `first` is the first one's number.
+/// Without `workers`, the card has to do all of the work.
+#[unconfined]
+fn run(
+    fixed: &Fixed, blocks: &mut [Block], first: usize, states: &[State], s: &mut Scratch, room: &mut Room, counts: &mut Counts,
+    workers: Option<&mut Workers>, trace: &mut impl Trace, n: usize, before: usize,
+) -> Result<(), CardError> {
+    let mut workers = workers;
+    let config = fixed.config;
+    let (hidden, wide, used) = (config.hidden, config.hidden * config.streams, config.experts_used);
+    let device = s.x.device();
+    let watches = trace.watches();
+    put_floats(&mut s.streams, &room.streams, &mut room.bytes)?;
+    counts.tick(device, "1 cross over")?;
+    for (at, block) in blocks.iter_mut().enumerate() {
+        let number = first + at;
+        block.input.mix(config, &s.streams, &s.x, n)?;
+        if watches { trace.see(0, number, "mixer/in", &get(&s.x, n * hidden)?); }
+
+        // The experts read the streams from before the mixer. So this computer can start on its share, while the card
+        // runs the mixer, the shared expert and its own experts.
+        let mut misses = false;
+        if let Work::Experts { before, routing, experts, .. } = &mut block.work {
+            before.mix(config, &s.streams, &s.early, n)?;
+            if watches { trace.see(0, number, "routed", &get(&s.early, n * hidden)?); }
+            routing.choose(config, s, &experts.map, n)?;
+            counts.tick(device, "2 router")?;
+            if !experts.is_whole() || watches || n >= FROM {
+                get_numbers(&s.experts, n * used, &mut room.chosen, &mut room.bytes)?;
+                trace.chose(0, number, &room.chosen);
+                if experts.note(&room.chosen, used, counts) && !(n >= FROM && experts.guests.is_some()) {
+                    get_floats(&s.shares, n * used, &mut room.shares, &mut room.bytes)?;
+                    get_floats(&s.small, n * config.latent, &mut room.x, &mut room.bytes)?;
+                    experts.missing(&room.chosen, &room.shares, used, &mut room.uses);
+                    misses = true;
+                }
+            }
+            counts.tick(device, "3 choices sent back")?;
+        }
+        match (&block.memory, &states[at]) {
+            (Memory::Recurrent(layer), State::Recurrent { recent, memory }) => layer.run(config, s, recent, memory, n)?,
+            (Memory::Attention(layer), State::Attention { keys, values, indexer_keys }) => {
+                layer.run(config, s, [keys, values, indexer_keys], fixed.kept, fixed.context, n, before)?
+            }
+            _ => panic!("a block has another kind of state"),
+        }
+        if watches { trace.see(0, number, "mixer/out", &get(&s.y, n * hidden)?); }
+        block.output.add(config, &s.streams, &s.y, n)?;
+        counts.tick(device, if config.is_recurrent[number] { "4 recurrent" } else { "5 attention" })?;
+        match &mut block.work {
+            Work::Nothing => {}
+            Work::Dense { input, output, layer } => {
+                input.mix(config, &s.streams, &s.x, n)?;
+                if watches { trace.see(0, number, "ffn/in", &get(&s.x, n * hidden)?); }
+                layer.run(s, n)?;
+                if watches { trace.see(0, number, "ffn/out", &get(&s.y, n * hidden)?); }
+                output.add(config, &s.streams, &s.y, n)?;
+                counts.tick(device, "6 dense")?;
+            }
+            Work::Experts { input, output, routing, experts, pool, .. } => {
+                input.mix(config, &s.streams, &s.x, n)?;
+                if watches { trace.see(0, number, "ffn/in", &get(&s.x, n * hidden)?); }
+                routing.shared.run(s, n)?;
+                counts.tick(device, "7 shared expert")?;
+                let on_card = experts.experts.is_some();
+                let pool = Own(config, pool);
+                if let Some(own) = &experts.experts {
+                    if n >= FROM {
+                        experts.sort(&room.chosen, used, &mut room.sorted);
+                        counts.streamed += room.sorted.streamed();
+                        s.group.run(&room.sorted, own, experts.guests.as_ref(), &pool, &s.shares, &s.small, &s.inner, &s.sum, n, used, config.latent, false, &mut room.bytes)?;
+                    } else {
+                        own.run(&s.slots, &s.shares, &s.small, &s.inner, &s.sum, n as u32, used as u32, false)?;
+                    }
+                }
+                counts.tick(device, "8 experts")?;
+                if misses {
+                    let Some(workers) = &mut workers else { return Err(CardError::Place("the CPU's share")) };
+                    room.out.clear();
+                    room.out.resize(room.x.len(), 0.0);
+                    workers.add_chosen(&room.uses, |number| pool.expert(number), &room.x, &mut room.out, config.latent)?;
+                    if on_card {
+                        put_floats(&mut s.other, &room.out, &mut room.bytes)?;
+                        gpu::layers::add(&s.sum, &s.other, (n * config.latent) as u32)?;
+                    } else {
+                        put_floats(&mut s.sum, &room.out, &mut room.bytes)?;
+                    }
+                }
+                counts.tick(device, "9 experts on the CPU")?;
+                routing.finish(config, s, n)?;
+                if watches { trace.see(0, number, "ffn/out", &get(&s.y, n * hidden)?); }
+                output.add(config, &s.streams, &s.y, n)?;
+                counts.tick(device, "7 shared expert")?;
+                experts.move_in(n.min(8), &pool, counts, &mut room.bytes)?;
+                counts.tick(device, "9 moving experts")?;
+            }
+        }
+        if watches { trace.see(0, number, "hidden", &get(&s.streams, n * wide)?); }
+    }
+    Ok(())
 }
 
 impl Engine for NemoChonk {
@@ -293,7 +395,14 @@ impl Engine for NemoChonk {
         let mut blocks = Vec::new();
         for (number, place) in places.iter().enumerate() {
             let card = devices.iter().position(|&device| device == place.device).unwrap();
-            blocks.push(NemoChonk::block(&config, &files, number, place, card)?);
+            blocks.push(NemoChonk::block(&config, &files, number, place, card, &scratch[card])?);
+        }
+        // Memory that the cards read while kernels run.
+        let mut pinned = true;
+        for block in &mut blocks {
+            if let Work::Experts { experts, pool, .. } = &mut block.work {
+                pinned &= experts.pin(&Own(&config, pool))?;
+            }
         }
         let device = places[config.blocks - 1].device;
         let loader = Loader::new(&files, device, "output")?;
@@ -301,10 +410,12 @@ impl Engine for NemoChonk {
             batch, wide: config.hidden * config.streams, experts: config.experts, used: config.experts_used, width: config.latent, inner: config.expert_size, vocabulary,
         };
         let engine = NemoChonk {
-            room: Room::new(sizes),
+            rooms: [Room::new(sizes), Room::new(sizes)],
+            made: Vec::with_capacity(vocabulary),
+            overlaps: std::env::var("RATTLE_OVERLAP").map_or(true, |text| text != "0"),
             sizes,
             kept,
-            counts: Counts::default(),
+            counts: Counts { unpinned: !pinned, ..Counts::default() },
             last: Reader::read(&config, &loader, "hc_head_read.weight", "output_norm.weight")?,
             output: loader.matrix("output.weight", config.hidden, vocabulary)?,
             scores: Buffer::floats(device, (batch * vocabulary) as u64)?,
@@ -326,7 +437,7 @@ impl Engine for NemoChonk {
     fn vocabulary(&self) -> usize { self.vocabulary }
     fn counts(&mut self) -> &mut Counts { &mut self.counts }
     fn reserve(&self, workers: &mut Workers) { self.sizes.reserve(workers) }
-    fn scores(&self) -> &[f32] { &self.room.scores }
+    fn scores(&self) -> &[f32] { &self.made }
 
     fn sequence(&self) -> Result<NemoChonkSequence, CardError> {
         let mut states = Vec::new();
@@ -340,11 +451,22 @@ impl Engine for NemoChonk {
     fn read(
         &mut self, workers: &mut Workers, sequence: &mut NemoChonkSequence, tokens: &[u32], all: bool, trace: &mut impl Trace,
     ) -> Result<(), CardError> {
-        self.room.scores.clear();
+        self.made.clear();
+        if sequence.tokens + tokens.len() > self.context {
+            return Err(CardError::TooLong);
+        }
         let parts = tokens.len().div_ceil(self.batch);
-        for (number, part) in tokens.chunks(self.batch).enumerate() {
-            let wanted = if all { part.len() } else if number + 1 == parts { 1 } else { 0 };
-            self.batch(workers, sequence, part, wanted, trace)?;
+        let wanted = |number: usize, part: &[u32]| if all { part.len() } else if number + 1 == parts { 1 } else { 0 };
+        let mut done = 0;
+        let whole = self.counts.timer.is_none() && !trace.watches()
+            && self.blocks.iter().all(|block| match &block.work { Work::Experts { experts, .. } => experts.needs_no_help(), _ => true });
+        if let (true, Some(cut)) = (whole && self.overlaps, cut(self.blocks.iter().map(|block| block.card))) {
+            done = overlapping(tokens.len(), self.batch);
+            let parts: Vec<(&[u32], usize)> = tokens.chunks(self.batch).take(done).enumerate().map(|(number, part)| (part, wanted(number, part))).collect();
+            self.overlap(sequence, &parts, cut)?;
+        }
+        for (number, part) in tokens.chunks(self.batch).enumerate().skip(done) {
+            self.batch(workers, sequence, part, wanted(number, part), trace)?;
         }
         Ok(())
     }

@@ -16,13 +16,13 @@ for name, (kind, block, size, scales) in KINDS.items():
         x[4, 7] = np.nan
         x.tofile(tmp + '/x')
         for device in '01':
-            for gate in '10':
+            for gate, tiles in ('1', {}), ('0', {}), ('1', {'TILES': '1'}), ('0', {'TILES': '1'}):
                 r = subprocess.run(['bazel-bin/tests/gpu/experts', 'check', str(kind), str(columns), str(rows), gate, tmp + '/b', tmp + '/x'],
-                                   capture_output=True, text=True, env={'DEVICE': device})
+                                   capture_output=True, text=True, env={'DEVICE': device, **tiles})
                 try: inner, out, bad = r.stdout.split(); ok = float(inner) <= 1e-4 and float(out) <= 1e-4 and bad == '0'
                 except ValueError: inner, out, bad, ok = r.stderr[-200:], '', '', False
                 failed += not ok
-                print(f'{"ok" if ok else "FAILED"}: card {device} {name:6s} {columns}x{rows} {"gate" if gate == "1" else "square"}: inner {inner}, outer {out}, {bad} wrong NaN')
+                print(f'{"ok" if ok else "FAILED"}: card {device} {name:6s} {columns}x{rows} {"gate" if gate == "1" else "square"}{", sorted" if tiles else ""}: inner {inner}, outer {out}, {bad} wrong NaN')
         if '--speed' in sys.argv and columns == 2048:
             for gate in '10':
                 for tokens in (1, 32):

@@ -2,7 +2,7 @@
 #![targets("x86_64-linux")]
 //! As tests/kernels, but on the card whose number is in the variable DEVICE.
 //! `rows check TYPE ROW BYTES X OUT`: unpacks the rows in BYTES, and multiplies each with X. OUT gets both.
-//! It also multiplies with 11 vectors at once, and fails if one's results differ from those of that vector alone.
+//! It also multiplies with 75 vectors at once, and fails if one's results differ from those of that vector alone.
 //! `rows speed TYPE ROW BYTES X SECONDS`: times products with a matrix of 256 MB that repeats BYTES.
 
 use gguf::Quant;
@@ -57,22 +57,27 @@ fn main() {
         matrix.unpack(&mut weights, 0).unwrap();
         let weights_back = back(&weights, rows * row);
         let mut out = weights_back.clone();
-        let mut y = Buffer::new(device, (11 * rows * 4) as u64).unwrap();
-        // Ten more vectors, each turned by one place more.
-        let turned: Vec<f32> = (0..11).flat_map(|turn| (0..row).map(|i| x[(i + turn) % row]).collect::<Vec<f32>>()).collect();
+        let mut y = Buffer::new(device, (75 * rows * 4) as u64).unwrap();
+        // 74 more vectors, each turned by one place more.
+        let turned: Vec<f32> = (0..75).flat_map(|turn| (0..row).map(|i| x[(i + turn) % row]).collect::<Vec<f32>>()).collect();
         let inputs = filled(device, &bytes_of(&turned));
-        matrix.multiply(&inputs, 0, &mut y, 0, 11).unwrap();
-        let together = back(&y, 11 * rows);
-        for which in (0..11).rev() {
+        matrix.multiply(&inputs, 0, &mut y, 0, 75).unwrap();
+        let together = back(&y, 75 * rows);
+        for which in (0..75).rev() {
             matrix.multiply(&inputs, (which * row) as u64, &mut y, 0, 1).unwrap();
             let alone = back(&y, rows);
             // Tensor Cores take several vectors another way, so there the results may differ as little as other ways of rounding do.
+            // Where even the sum of the sizes is past the largest FP32, the order decides what overflows, and no result is right.
             let close = std::env::var("CLOSE").is_ok();
             let same = alone.iter().zip(&together[which * rows..]).enumerate().all(|(at, (a, b))| {
                 let most: f32 = if close { (0..row).map(|i| (weights_back[at * row + i] * turned[which * row + i]).abs()).sum() } else { 0.0 };
-                a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan() || close && (a - b).abs() <= most * 1e-6
+                a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan() || close && ((a - b).abs() <= most * 1e-6 || most == f32::INFINITY)
             });
             if !same {
+                for (at, (a, b)) in alone.iter().zip(&together[which * rows..]).enumerate() {
+                    let most: f32 = (0..row).map(|i| (weights_back[at * row + i] * turned[which * row + i]).abs()).sum();
+                    if a.to_bits() != b.to_bits() && !((a - b).abs() <= most * 1e-6) { println!("row {at}: {a:e} and {b:e}, sum of sizes {most:e}"); }
+                }
                 let worst = alone.iter().zip(&together[which * rows..]).map(|(a, b)| (a - b).abs() / a.abs().max(1e-9)).fold(0.0f32, f32::max);
                 println!("vector {which} alone gives something else: {:?} and {:?}, worst relative difference {worst:e}", &alone[..3], &together[which * rows..which * rows + 3]);
                 std::process::exit(1);
@@ -93,7 +98,7 @@ fn main() {
         let matrix = Matrix::new(buffer.clone(), (which * rows * size) as u64, quant, row as u64, rows as u64).unwrap();
         if is_split { matrix.is_split().unwrap() } else { matrix }
     }).collect();
-    for count in [1, 2, 4, 8, 32] {
+    for count in [1, 8, 16, 32, 64, 256] {
         let many: Vec<f32> = (0..count).flat_map(|_| x.clone()).collect();
         let inputs = filled(device, &bytes_of(&many));
         let mut y = Buffer::new(device, (count * rows * 4) as u64).unwrap();

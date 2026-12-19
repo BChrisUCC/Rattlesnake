@@ -50,6 +50,17 @@ mod shim {
             requires { 0 < it.now.len };
         pub safe fn shim_write(to: &Allocation, at: u64, from: &[u8]) -> u32
             requires { at + length from.now ≤ to.now.len };
+        /// Only for memory that stays as it is until `shim_unpin`, so only `Pinned` calls these two.
+        pub unsafe fn shim_pin(from: &[u8]) -> u32
+            requires { 0 < length from.now };
+        pub unsafe fn shim_unpin(from: &[u8]) -> u32
+            requires { 0 < length from.now };
+        pub safe fn shim_half_begin(device: i32, half: u32) -> u32;
+        pub safe fn shim_write_ahead(to: &Allocation, at: u64, from: &[u8]) -> u32
+            requires { at + length from.now ≤ to.now.len };
+        pub safe fn shim_half_written(device: i32, half: u32) -> u32;
+        pub safe fn shim_half_ready(device: i32, half: u32) -> u32;
+        pub safe fn shim_half_used(device: i32, half: u32) -> u32;
         pub safe fn shim_read(from: &Allocation, at: u64, to: &mut [u8]) -> u32
             requires { at + length to.old ≤ from.now.len }
             ensures { length to.new ≡ length to.old };
@@ -103,6 +114,60 @@ mod shim {
                 × ((n * used) * 4 ≤ shares.now.len)
                 × (((n * used) * (downs.now.blocks * downs.now.block_len)) * 4 ≤ x.now.len)
                 × ((n * downs.now.rows) * 4 ≤ out.now.len)
+            };
+        /// `tiles` has three numbers each: the slot, the first use and how many uses. The kernel leaves out a tile that goes past the
+        /// uses or the slots, and a use of a token past `n`.
+        pub safe fn shim_grouped_inner(
+            weights: &Allocation, gates: &Packed, ups: &Packed, room: u32, tiles: &Allocation, first: u32, n64: u32, n32: u32, n16: u32, n8: u32,
+            tokens: &Allocation, x: &Allocation, out: &Allocation, n: u32, uses: u32,
+        ) -> u32
+            requires {
+                (tiles.now.device ≡ weights.now.device) × (tokens.now.device ≡ weights.now.device)
+                × (x.now.device ≡ weights.now.device) × (out.now.device ≡ weights.now.device)
+                × (gates.now.at + room * (gates.now.rows * (gates.now.blocks * gates.now.block_size)) ≤ weights.now.len)
+                × (ups.now.rows ≡ gates.now.rows) × (ups.now.blocks ≡ gates.now.blocks)
+                × (ups.now.at + room * (ups.now.rows * (ups.now.blocks * ups.now.block_size)) ≤ weights.now.len)
+                × (((first + (n64 + (n32 + (n16 + n8)))) * 3) * 4 ≤ tiles.now.len)
+                × (uses * 4 ≤ tokens.now.len)
+                × ((n * (ups.now.blocks * ups.now.block_len)) * 4 ≤ x.now.len)
+                × ((uses * ups.now.rows) * 4 ≤ out.now.len)
+            };
+        /// `tiles` has three numbers each: the slot, the first use and how many uses. The kernel leaves out a tile that goes past the
+        /// uses or the slots, and a use of a token past `n`.
+        pub safe fn shim_grouped_square(
+            weights: &Allocation, ups: &Packed, room: u32, tiles: &Allocation, first: u32, n64: u32, n32: u32, n16: u32, n8: u32,
+            tokens: &Allocation, x: &Allocation, out: &Allocation, n: u32, uses: u32,
+        ) -> u32
+            requires {
+                (tiles.now.device ≡ weights.now.device) × (tokens.now.device ≡ weights.now.device)
+                × (x.now.device ≡ weights.now.device) × (out.now.device ≡ weights.now.device)
+                × (ups.now.at + room * (ups.now.rows * (ups.now.blocks * ups.now.block_size)) ≤ weights.now.len)
+                × (((first + (n64 + (n32 + (n16 + n8)))) * 3) * 4 ≤ tiles.now.len)
+                × (uses * 4 ≤ tokens.now.len)
+                × ((n * (ups.now.blocks * ups.now.block_len)) * 4 ≤ x.now.len)
+                × ((uses * ups.now.rows) * 4 ≤ out.now.len)
+            };
+        pub safe fn shim_grouped_outer(
+            weights: &Allocation, downs: &Packed, room: u32, tiles: &Allocation, first: u32, n64: u32, n32: u32, n16: u32, n8: u32,
+            x: &Allocation, out: &Allocation, uses: u32,
+        ) -> u32
+            requires {
+                (tiles.now.device ≡ weights.now.device)
+                × (x.now.device ≡ weights.now.device) × (out.now.device ≡ weights.now.device)
+                × (downs.now.at + room * (downs.now.rows * (downs.now.blocks * downs.now.block_size)) ≤ weights.now.len)
+                × (((first + (n64 + (n32 + (n16 + n8)))) * 3) * 4 ≤ tiles.now.len)
+                × ((uses * (downs.now.blocks * downs.now.block_len)) * 4 ≤ x.now.len)
+                × ((uses * downs.now.rows) * 4 ≤ out.now.len)
+            };
+        pub safe fn shim_combine(
+            results: &Allocation, places: &Allocation, shares: &Allocation, out: &Allocation, n: u32, used: u32, wide: u32, uses: u32, adds: u32,
+        ) -> u32
+            requires {
+                (places.now.device ≡ results.now.device) × (shares.now.device ≡ results.now.device) × (out.now.device ≡ results.now.device)
+                × ((uses * wide) * 4 ≤ results.now.len)
+                × ((n * used) * 4 ≤ places.now.len)
+                × ((n * used) * 4 ≤ shares.now.len)
+                × ((n * wide) * 4 ≤ out.now.len)
             };
         pub safe fn shim_unpack(weights: &Allocation, it: &Packed, y: &Allocation, y_first: u64) -> u32
             requires {
@@ -202,6 +267,15 @@ impl Buffer {
         Ok(true)
     }
 
+    /// The same without waiting for the kernels before, if the bytes are `Pinned`. See `Half`.
+    pub fn write_ahead(&self, at: u64, bytes: &[u8]) -> Result<bool, CudaError> {
+        if at > self.it.len || bytes.len() as u64 > self.it.len - at {
+            return Ok(false);
+        }
+        checked(shim::shim_write_ahead(&self.it, at, bytes))?;
+        Ok(true)
+    }
+
     pub fn read(&self, at: u64, bytes: &mut [u8]) -> Result<bool, CudaError> {
         if at > self.it.len || bytes.len() as u64 > self.it.len - at {
             return Ok(false);
@@ -209,6 +283,51 @@ impl Buffer {
         checked(shim::shim_read(&self.it, at, bytes))?;
         Ok(true)
     }
+}
+
+/// Bytes that the cards may read on their own, while kernels run. They can't change, since they are shared.
+pub struct Pinned {
+    bytes: Arc<Vec<u8>>,
+}
+
+impl Pinned {
+    pub fn new(bytes: Arc<Vec<u8>>) -> Result<Pinned, CudaError> {
+        if bytes.len() == 0 {
+            return Err(CudaError(1));
+        }
+        checked(unsafe { shim::shim_pin(&bytes) })?;
+        Ok(Pinned { bytes })
+    }
+
+    pub fn is_for(&self, bytes: &Arc<Vec<u8>>) -> bool {
+        Arc::ptr_eq(&self.bytes, bytes)
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        if self.bytes.len() > 0 {
+            unsafe { shim::shim_unpin(&self.bytes) };
+        }
+    }
+}
+
+/// One of two halves of a buffer, 0 or 1. While kernels read one, `write_ahead` fills the other.
+#[derive(Clone, Copy)]
+pub struct Half {
+    pub device: i32,
+    pub half: u32,
+}
+
+impl Half {
+    /// Before writing: the copies wait for the kernels that used this half the last time.
+    pub fn begin(self) -> Result<(), CudaError> { checked(shim::shim_half_begin(self.device, self.half)) }
+    /// After the last copy to this half was started.
+    pub fn written(self) -> Result<(), CudaError> { checked(shim::shim_half_written(self.device, self.half)) }
+    /// Before the kernels that read this half: they wait for its copies.
+    pub fn ready(self) -> Result<(), CudaError> { checked(shim::shim_half_ready(self.device, self.half)) }
+    /// After the kernels that read this half were started.
+    pub fn used(self) -> Result<(), CudaError> { checked(shim::shim_half_used(self.device, self.half)) }
 }
 
 /// Waits until a card has done all that it was told.
@@ -268,6 +387,12 @@ impl Matrix {
         Some(Matrix { buffer, it })
     }
 
+    /// A matrix of the same shape and format at another place. The kernels' checks look at whether it fits there.
+    fn moved(&self, buffer: &Arc<Buffer>, at: u64) -> Matrix {
+        let it = Packed { at, blocks: self.it.blocks, block_len: self.it.block_len, block_size: self.it.block_size, rows: self.it.rows, format: self.it.format };
+        Matrix { buffer: buffer.clone(), it }
+    }
+
     /// For a matrix of Q8_0 whose bytes went through `split`.
     pub fn is_split(self) -> Option<Matrix> {
         let mut own = self;
@@ -315,6 +440,28 @@ pub struct Experts {
     room: u32,
 }
 
+/// A part of a list of tiles: where it starts, and how many there are with up to 64, 32, 16 and 8 uses, in this order.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Tiles {
+    pub first: u32,
+    pub runs: [u32; 4],
+}
+
+/// Adds up the results of each token's `used` uses with their shares. `places` says where each result is, and one past `uses` is left out.
+pub fn combine(
+    results: &Buffer, places: &Buffer, shares: &Buffer, out: &Buffer, n: u32, used: u32, wide: u32, uses: u32, adds: bool,
+) -> Result<(), Refused> {
+    let device = results.it.device;
+    let fits = layers::fits2(&results.it, device, uses as u64, wide as u64)
+        && layers::fits2(&places.it, device, n as u64, used as u64)
+        && layers::fits2(&shares.it, device, n as u64, used as u64)
+        && layers::fits2(&out.it, device, n as u64, wide as u64);
+    if !fits {
+        return Err(Refused::Place("combine"));
+    }
+    started(shim::shim_combine(&results.it, &places.it, &shares.it, &out.it, n, used, wide, uses, if adds { 1 } else { 0 }))
+}
+
 /// Whether `room` copies of a packed matrix fit in an allocation.
 fn copies_fit(weights: &Allocation, it: &Packed, room: u32) -> bool
     ensures { result ≡ true → it.now.at + room * (it.now.rows * (it.now.blocks * it.now.block_size)) ≤ weights.now.len }
@@ -326,14 +473,19 @@ fn copies_fit(weights: &Allocation, it: &Packed, room: u32) -> bool
     end <= weights.len
 }
 
-fn put_in_slot(matrix: &Matrix, slot: u32, bytes: &[u8]) -> Result<bool, CudaError> {
+fn put_in_slot(matrix: &Matrix, slot: u32, bytes: &[u8], ahead: bool) -> Result<bool, CudaError> {
     let Some(row) = matrix.it.blocks.checked_mul(matrix.it.block_size) else { return Ok(false) };
     if matrix.it.rows.checked_mul(row) != Some(bytes.len() as u64) {
         return Ok(false);
     }
     let Some(before) = (slot as u64).checked_mul(bytes.len() as u64) else { return Ok(false) };
     let Some(at) = matrix.it.at.checked_add(before) else { return Ok(false) };
-    matrix.buffer.write(at, bytes)
+    if ahead { matrix.buffer.write_ahead(at, bytes) } else { matrix.buffer.write(at, bytes) }
+}
+
+/// The bytes of one matrix.
+fn one_size(it: &Packed) -> Option<u64> {
+    it.rows.checked_mul(it.blocks)?.checked_mul(it.block_size)
 }
 
 /// Whether a slot has exactly these bytes.
@@ -366,15 +518,94 @@ impl Experts {
     /// Puts an expert into a slot, after the kernels that were started before. False if it doesn't fit there, and then the slot
     /// may hold parts of both.
     pub fn fill(&self, slot: u32, gate: Option<&[u8]>, up: &[u8], down: &[u8]) -> Result<bool, CudaError> {
+        self.put(slot, gate, up, down, false)
+    }
+
+    /// The same with `write_ahead`, for a slot in a half that was begun.
+    pub fn fill_ahead(&self, slot: u32, gate: Option<&[u8]>, up: &[u8], down: &[u8]) -> Result<bool, CudaError> {
+        self.put(slot, gate, up, down, true)
+    }
+
+    /// Slots for experts of the same shape and format in another buffer, as many as fit but at most `most`. None if not even two do.
+    pub fn like(&self, buffer: &Arc<Buffer>, most: u32) -> Option<Experts> {
+        let (up, down) = (one_size(&self.ups.it)?, one_size(&self.downs.it)?);
+        let gate = match &self.gates { Some(gates) => one_size(&gates.it)?, None => 0 };
+        let before_down = gate.checked_add(up)?;
+        let all = before_down.checked_add(down)?;
+        if all == 0 {
+            return None;
+        }
+        let room = (buffer.it.len / all).min(most as u64) / 2 * 2;
+        if room == 0 {
+            return None;
+        }
+        let gates = match &self.gates { Some(gates) => Some(gates.moved(buffer, 0)), None => None };
+        let ups = self.ups.moved(buffer, gate.checked_mul(room)?);
+        let downs = self.downs.moved(buffer, before_down.checked_mul(room)?);
+        Some(Experts { gates, ups, downs, room: room as u32 })
+    }
+
+    pub fn room(&self) -> u32 {
+        self.room
+    }
+
+    fn put(&self, slot: u32, gate: Option<&[u8]>, up: &[u8], down: &[u8], ahead: bool) -> Result<bool, CudaError> {
         if slot >= self.room {
             return Ok(false);
         }
         let put = match (&self.gates, gate) {
-            (Some(gates), Some(gate)) => put_in_slot(gates, slot, gate)?,
+            (Some(gates), Some(gate)) => put_in_slot(gates, slot, gate, ahead)?,
             (None, None) => true,
             _ => false,
         };
-        Ok(put && put_in_slot(&self.ups, slot, up)? && put_in_slot(&self.downs, slot, down)?)
+        Ok(put && put_in_slot(&self.ups, slot, up, ahead)? && put_in_slot(&self.downs, slot, down, ahead)?)
+    }
+
+    /// The results of many uses at once, sorted by expert, one after another in `out`. `inner` is scratch. Use i has the input of token
+    /// `tokens[i]`, and `tiles` says which slot it needs.
+    pub fn run_tiles(
+        &self, tiles: &Buffer, which: Tiles, tokens: &Buffer, x: &Buffer, inner: &Buffer, out: &Buffer, n: u32, uses: u32,
+    ) -> Result<(), Refused> {
+        let (ups, downs) = (&self.ups.it, &self.downs.it);
+        let weights = &self.ups.buffer.it;
+        let down_weights = &self.downs.buffer.it;
+        let Some(columns) = ups.blocks.checked_mul(ups.block_len) else { return Err(Refused::Place("tiles")) };
+        let Some(down_columns) = downs.blocks.checked_mul(downs.block_len) else { return Err(Refused::Place("tiles")) };
+        let Tiles { first, runs: [n64, n32, n16, n8] } = which;
+        let all = first as u64 + (n64 as u64 + (n32 as u64 + (n16 as u64 + n8 as u64)));
+        let fits = copies_fit(weights, ups, self.room)
+            && copies_fit(down_weights, downs, self.room)
+            && down_columns == ups.rows
+            && layers::fits2(&tiles.it, weights.device, all, 3)
+            && layers::fits2(&tiles.it, down_weights.device, all, 3)
+            && layers::fits1(&tokens.it, weights.device, uses as u64)
+            && layers::fits2(&x.it, weights.device, n as u64, columns)
+            && layers::fits2(&inner.it, weights.device, uses as u64, ups.rows)
+            && layers::fits2(&inner.it, down_weights.device, uses as u64, down_columns)
+            && layers::fits2(&out.it, down_weights.device, uses as u64, downs.rows);
+        if !fits {
+            return Err(Refused::Place("tiles"));
+        }
+        match &self.gates {
+            Some(gates) => {
+                let (from, gates) = (&gates.buffer.it, &gates.it);
+                let same = from.address == weights.address
+                    && copies_fit(weights, gates, self.room)
+                    && ups.rows == gates.rows
+                    && ups.blocks == gates.blocks
+                    && ups.block_len == gates.block_len;
+                if !same {
+                    return Err(Refused::Place("tiles"));
+                }
+                started(shim::shim_grouped_inner(
+                    weights, gates, ups, self.room, &tiles.it, first, n64, n32, n16, n8, &tokens.it, &x.it, &inner.it, n, uses,
+                ))?;
+            }
+            None => started(shim::shim_grouped_square(
+                weights, ups, self.room, &tiles.it, first, n64, n32, n16, n8, &tokens.it, &x.it, &inner.it, n, uses,
+            ))?,
+        }
+        started(shim::shim_grouped_outer(down_weights, downs, self.room, &tiles.it, first, n64, n32, n16, n8, &inner.it, &out.it, uses))
     }
 
     /// The results of `used` experts for each of `n` tokens, with their shares. `inner` is scratch. With `adds` they are

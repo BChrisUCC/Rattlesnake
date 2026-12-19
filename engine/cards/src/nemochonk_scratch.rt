@@ -1,6 +1,8 @@
 #![dialect(Rust)]
 //! Room on one card for NemoChonk's values between the kernels.
 
+use crate::grouped::Group;
+use gpu::layers::AT_ONCE;
 use gpu::{Buffer, CudaError};
 use nemochonk::Config;
 
@@ -38,6 +40,7 @@ pub struct Scratch {
     pub shares: Buffer,
     pub inner: Buffer,
     pub dense: Buffer,
+    pub group: Group,
 }
 
 /// For how many times 64 tokens attention needs room.
@@ -49,6 +52,8 @@ impl Scratch {
     /// For up to `n` tokens at once, and texts of up to `context` tokens.
     pub fn new(config: &Config, device: i32, n: usize, context: usize) -> Result<Scratch, CudaError> {
         let floats = |each: usize| Buffer::floats(device, (n * each) as u64);
+        // Attention takes turns with these.
+        let few = |each: usize| Buffer::floats(device, (AT_ONCE as usize * each) as u64);
         let (heads, updates) = (config.memory_heads, config.updates);
         let (queries, values) = (heads * config.key_size, heads * config.value_size);
         let asks = config.heads * config.head_size;
@@ -76,16 +81,17 @@ impl Scratch {
             indexer_queries: floats(config.indexer_heads * config.indexer_size)?,
             indexer_keys: floats(config.indexer_size)?,
             indexer_weights: floats(config.indexer_heads)?,
-            scores: floats(context)?,
+            scores: few(context)?,
             chosen: floats(config.indexer_budget + 1)?,
-            weights: floats(room * 64)?,
-            parts: floats(room * config.head_size)?,
+            weights: few(room * 64)?,
+            parts: few(room * config.head_size)?,
             router: floats(config.experts)?,
             experts: floats(config.experts_used)?,
             slots: floats(config.experts_used)?,
             shares: floats(config.experts_used)?,
             inner: floats(config.experts_used * config.expert_size)?,
             dense: floats(config.dense_size.max(config.expert_size))?,
+            group: Group::new(device, n, config.experts_used, config.latent)?,
         })
     }
 }

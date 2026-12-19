@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 //! What a model on the cards can do, whichever it is.
 
+use crate::grouped::FROM;
 use gpu::layers::Kept;
 use crate::block::CardError;
 use compute::Workers;
@@ -29,9 +30,21 @@ pub struct Counts {
     pub uses: usize,
     pub misses: usize,
     pub copies: usize,
+    /// Copies to guest slots, for one batch only.
+    pub streamed: usize,
+    /// Linux or CUDA refused to pin the experts' memory, so copies to guest slots are slower.
+    pub unpinned: bool,
 }
 
 impl Counts {
+    /// Adds what another thread counted.
+    pub fn add(&mut self, other: Counts) {
+        self.uses += other.uses;
+        self.misses += other.misses;
+        self.copies += other.copies;
+        self.streamed += other.streamed;
+    }
+
     /// Starts to measure.
     #[unconfined]
     pub fn time(&mut self) {
@@ -77,6 +90,21 @@ impl Split {
             Place { device: card as i32, slots: if has_experts(block) { slots[card] } else { 0 } }
         }).collect())
     }
+}
+
+/// Where the blocks change from the first card to the second, if they do so exactly once.
+pub(crate) fn cut(cards: impl Iterator<Item = usize>) -> Option<usize> {
+    let cards: Vec<usize> = cards.collect();
+    let changes: Vec<usize> = (1..cards.len()).filter(|&at| cards[at] != cards[at - 1]).collect();
+    if changes.len() == 1 { Some(changes[0]) } else { None }
+}
+
+/// How many batches of `tokens` two cards can read at the same time, each a batch behind the other. A short one at the end doesn't
+/// count, since this computer may have to help with it.
+pub(crate) fn overlapping(tokens: usize, batch: usize) -> usize {
+    let all = tokens.div_ceil(batch);
+    let many = if all > 0 && tokens - (all - 1) * batch < FROM { all - 1 } else { all };
+    if many < 2 || batch < FROM { 0 } else { many }
 }
 
 pub trait Engine: Sized {

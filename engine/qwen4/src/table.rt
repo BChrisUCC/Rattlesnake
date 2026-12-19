@@ -8,6 +8,8 @@ use shards::{Files, LoadError};
 use math::{Held, copy, room, zeros, convolve, add_scaled, multiply_by, rms_norm, sigmoid, silu};
 use std::sync::Arc;
 
+const TABLE: &str = "per_layer_token_embd.weight";
+
 pub struct Table {
     key: Arc<Matrix>,
     value: Arc<Matrix>,
@@ -51,6 +53,18 @@ fn add_rows_of(config: &Config, token: u32, before: &[u32], rows: &mut Vec<u64>)
     }
 }
 
+/// Tells Linux which rows `look_up_into` will read for these tokens, all batches of a text at once.
+#[unconfined]
+pub fn expect(config: &Config, files: &Files, before: &[u32], tokens: &[u32]) -> Result<(), LoadError> {
+    let (mut rows, mut before) = (Vec::new(), before.to_vec());
+    for &token in tokens {
+        add_rows_of(config, token, &before, &mut rows);
+        before.remove(0);
+        before.push(token);
+    }
+    files.expect_rows(TABLE, &rows)
+}
+
 /// What the table says about each token. `before` has the tokens before them, and is brought up to date.
 #[unconfined]
 pub fn look_up(config: &Config, files: &Files, before: &mut Vec<u32>, tokens: &[u32]) -> Result<Held<f32>, LoadError> {
@@ -72,7 +86,7 @@ pub fn look_up_into(
         before.remove(0);
         before.push(token);
     }
-    files.add_rows("per_layer_token_embd.weight", config.table_width, rows, bytes, found)
+    files.add_rows(TABLE, config.table_width, rows, bytes, found)
 }
 
 impl Table {

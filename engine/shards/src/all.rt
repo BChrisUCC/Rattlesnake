@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use compute::Matrix;
-use files::{open_gguf, read_exact_at};
+use files::{expect_at, open_gguf, read_exact_at};
 use gguf::{Gguf, Quant, Tensor, check_shards};
 use memory::Budget;
 use std::fs::File;
@@ -171,6 +171,21 @@ impl Files {
         let (mut bytes, mut numbers) = (Vec::new(), Vec::new());
         self.add_rows(name, columns, wanted, &mut bytes, &mut numbers)?;
         Ok(numbers)
+    }
+
+    /// Tells Linux that these rows are read soon. One after another from the disk they take much longer.
+    #[unconfined]
+    pub fn expect_rows(&self, name: &str, wanted: &[u64]) -> Result<(), LoadError> {
+        let (file, tensor) = self.find(name)?;
+        let rows = tensor.shape[1];
+        if wanted.iter().any(|&row| row >= rows) {
+            return Err(LoadError::WrongShape(String::from(name)));
+        }
+        let size = tensor.size / rows;
+        for &row in wanted {
+            expect_at(file, size, tensor.start + row * size);
+        }
+        Ok(())
     }
 
     /// Adds these rows to `numbers`. `bytes` is room for a packed row.

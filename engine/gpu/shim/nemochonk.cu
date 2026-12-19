@@ -47,57 +47,73 @@ __global__ void clamped_square(float *x, uint64_t count) {
 }
 
 // The gated delta product. One block has one head, whose memory has a row for each number of the key. A thread has a number
-// of the key, and a part of a column of the memory. The tokens follow each other.
+// of the key, and a part of a column of the memory. The tokens follow each other, with `updates` steps each. Reading and writing
+// the memory takes most of the time, so the pass that adds a step's change also takes the product that the next step needs.
 __global__ void delta_product(const float *queries, const float *keys, const float *values, const float *gates, const float *fades, const float *corrects,
                               float *memory, const float *speed, const float *bias, const float *weights, float *out, int n, int heads,
                               int size, int value_size, int updates, float least, float epsilon) {
-    __shared__ float query[256], key[256], part[256], share[8];
+    // Two keys, for a step and the next one.
+    __shared__ float query[256], key[2][256], part[256], share[8];
     int head = blockIdx.x, tid = threadIdx.x, ways = size / value_size, j = tid % value_size, way = tid / value_size;
     float *own = memory + (size_t)head * size * value_size;
     float root = 1.0f / sqrtf((float)size);
-    for (int t = 0; t < n; t++) {
-        float q = queries[((size_t)t * heads + head) * size + tid];
-        q = q * (1.0f / sqrtf(block_sum(q * q, share) + 1e-6f)) * root;
-        float y = fades[(size_t)t * heads + head] + bias[head];
-        float kept = expf(fmaxf(speed[head] * (fmaxf(y, 0.0f) + log1pf(expf(-fabsf(y)))), least));
+    // What the memory is multiplied with before a step: less than 1 only before a token's first.
+    float change = 0, kept = 1;
+    int steps = n * updates;
+    for (int step = -1; step < steps; step++) {
+        int next = step + 1;
+        bool more = next < steps, reads = step >= 0 && next % updates == 0;
+        const float *own_key = key[step & 1], *next_key = key[next & 1];
+        size_t next_place = (size_t)next * heads + head;
+        float next_kept = 1;
         __syncthreads();
-        query[tid] = q;
-        float read = 0;
-        for (int u = 0; u < updates; u++) {
-            size_t place = ((size_t)t * updates + u) * heads + head;
-            float k = keys[place * size + tid];
+        if (more) {
+            float k = keys[next_place * size + tid];
             k *= 1.0f / sqrtf(block_sum(k * k, share) + 1e-6f);
             __syncthreads();
-            key[tid] = k;
-            __syncthreads();
-            float held = 0;
-            for (int i = way; i < size; i += ways) {
-                float m = own[i * value_size + j];
-                if (u == 0) own[i * value_size + j] = m = m * kept;
-                held = fmaf(m, key[i], held);
+            key[next & 1][tid] = k;
+            if (next % updates == 0) {
+                float y = fades[(size_t)(next / updates) * heads + head] + bias[head];
+                next_kept = expf(fmaxf(speed[head] * (fmaxf(y, 0.0f) + log1pf(expf(-fabsf(y)))), least));
             }
+        }
+        if (reads) {
+            float q = queries[((size_t)(step / updates) * heads + head) * size + tid];
+            q = q * (1.0f / sqrtf(block_sum(q * q, share) + 1e-6f)) * root;
+            __syncthreads();
+            query[tid] = q;
+        }
+        __syncthreads();
+        float held = 0, read = 0;
+        for (int i = way; i < size; i += ways) {
+            float m = own[i * value_size + j];
+            if (step >= 0) {
+                m = fmaf(change, own_key[i], m * kept);
+                own[i * value_size + j] = m;
+                if (reads) read = fmaf(m, query[i], read);
+            }
+            if (more) held = fmaf(m * next_kept, next_key[i], held);
+        }
+        if (more) {
             part[tid] = held;
             __syncthreads();
             held = 0;
             for (int w = 0; w < ways; w++) held += part[w * value_size + j];
-            float change = (values[place * value_size + j] - held) * (1.0f / (1.0f + expf(-corrects[place])));
-            for (int i = way; i < size; i += ways) {
-                float m = fmaf(change, key[i], own[i * value_size + j]);
-                own[i * value_size + j] = m;
-                if (u + 1 == updates) read = fmaf(m, query[i], read);
-            }
+            change = (values[next_place * value_size + j] - held) * (1.0f / (1.0f + expf(-corrects[next_place])));
             __syncthreads();
         }
-        part[tid] = read;
-        __syncthreads();
-        read = 0;
-        for (int w = 0; w < ways; w++) read += part[w * value_size + j];
-        size_t place = ((size_t)t * heads + head) * value_size + j;
-        float gate = gates[place];
-        read *= gate * sigmoid(gate);
-        float by = 1.0f / sqrtf(block_sum(way == 0 ? read * read : 0.0f, share) / value_size + epsilon);
-        if (way == 0) out[place] = read * by * weights[head * value_size + j];
-        __syncthreads();
+        if (reads) {
+            part[tid] = read;
+            __syncthreads();
+            read = 0;
+            for (int w = 0; w < ways; w++) read += part[w * value_size + j];
+            size_t place = ((size_t)(step / updates) * heads + head) * value_size + j;
+            float gate = gates[place];
+            read *= gate * sigmoid(gate);
+            float by = 1.0f / sqrtf(block_sum(way == 0 ? read * read : 0.0f, share) / value_size + epsilon);
+            if (way == 0) out[place] = read * by * weights[head * value_size + j];
+        }
+        kept = next_kept;
     }
 }
 

@@ -11,7 +11,6 @@ use std::fs::File;
 use std::io::Write;
 use std::time::Instant;
 
-const BATCH: usize = 32;
 const CONTEXT: usize = 4096;
 
 struct Files {
@@ -86,9 +85,10 @@ fn main() {
 
 #[unconfined]
 fn run<E: Engine>(args: &[String]) -> Result<(), CardError> {
+    let batch: usize = std::env::var("BATCH").map_or(512, |text| text.parse().unwrap());
     let free = cpu::available_memory().unwrap().saturating_sub(4 << 30);
     let kept = match std::env::var("KV").as_deref() { Ok("f16") => [Kept::F16; 2], Ok("q8_0") => [Kept::Q8; 2], _ => [Kept::F32; 2] };
-    let (mut cards, _) = E::open(&args[2..4], Split::Planned { only: None }, BATCH, CONTEXT, kept, free)?;
+    let (mut cards, _) = E::open(&args[2..4], Split::Planned { only: None }, batch, CONTEXT, kept, free)?;
     let mut workers = Workers::new(8);
     let words = cards.vocabulary();
     let detail = if args.len() > 6 && args[6] != "keep" { args[6].split(',').map(|word| word.parse().unwrap()).collect() } else { Vec::new() };
@@ -101,11 +101,11 @@ fn run<E: Engine>(args: &[String]) -> Result<(), CardError> {
     for line in std::fs::read_to_string(&args[4]).unwrap().lines() {
         let text: Vec<u32> = line.split_whitespace().map(|word| word.parse().unwrap()).collect();
         let mut sequence = cards.sequence().unwrap();
-        for (part, tokens) in text.chunks(BATCH).enumerate() {
+        for (part, tokens) in text.chunks(batch).enumerate() {
             cards.read(&mut workers, &mut sequence, tokens, true, &mut files).unwrap();
             let scores = cards.scores();
             for (i, scores) in scores.chunks_exact(words).enumerate() {
-                let next = text.get(part * BATCH + i + 1).copied();
+                let next = text.get(part * batch + i + 1).copied();
                 top.write_all(describe(scores, next).as_bytes()).unwrap();
             }
         }

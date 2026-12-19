@@ -57,37 +57,49 @@ __global__ void convolve(const float *x, int stride, float *recent, const float 
     }
 }
 
-// One block has one value head, and a thread for each column of its memory. The tokens follow each other.
+// One block has one value head, and a thread for each column of its memory. The tokens follow each other. Reading and writing the
+// memory takes most of the time, so the pass that adds a token's change also takes the product that the next token needs.
 __global__ void delta(const float *qkv, const float *gates, int gate_stride, const float *rates, float *memory, const float *fade,
                       const float *bias, const float *weights, float *out, int n, int key_heads, int value_heads, int size, float epsilon) {
-    __shared__ float query[256], key[256], share[8];
+    // Two of each, for a token and the next one.
+    __shared__ float query[2][256], key[2][256], share[8];
     int head = blockIdx.x, j = threadIdx.x;
     float *own = memory + (size_t)head * size * size;
-    for (int t = 0; t < n; t++) {
-        const float *in = qkv + (size_t)t * (2 * key_heads + value_heads) * size;
-        float q = in[(head % key_heads) * size + j], k = in[(key_heads + head % key_heads) * size + j];
-        float value = in[(2 * key_heads + head) * size + j];
-        q *= 1.0f / sqrtf(block_sum(q * q, share) + 1e-6f);
-        k *= 1.0f / sqrtf(block_sum(k * k, share) + 1e-6f);
-        q *= 1.0f / sqrtf((float)size);
+    float change = 0, kept = 0;
+    for (int t = -1; t < n; t++) {
+        const float *next_query = query[(t + 1) & 1], *next_key = key[(t + 1) & 1], *own_query = query[t & 1], *own_key = key[t & 1];
+        float next_change = 0, next_kept = 0;
+        bool more = t + 1 < n;
         __syncthreads();
-        query[j] = q;
-        key[j] = k;
-        __syncthreads();
-        float correct = sigmoid(rates[(size_t)t * 2 * value_heads + head]);
-        float y = rates[(size_t)t * 2 * value_heads + value_heads + head] + bias[head];
-        float kept = expf(fade[head] * (fmaxf(y, 0.0f) + log1pf(expf(-fabsf(y)))));
-        float change = value;
-        for (int i = 0; i < size; i++) change = fmaf(own[i * size + j] * kept, -key[i], change);
-        change *= correct;
-        float read = 0;
-        for (int i = 0; i < size; i++) {
-            float m = fmaf(change, key[i], own[i * size + j] * kept);
-            own[i * size + j] = m;
-            read = fmaf(m, query[i], read);
+        if (more) {
+            const float *in = qkv + (size_t)(t + 1) * (2 * key_heads + value_heads) * size;
+            float q = in[(head % key_heads) * size + j], k = in[(key_heads + head % key_heads) * size + j];
+            next_change = in[(2 * key_heads + head) * size + j];
+            q *= 1.0f / sqrtf(block_sum(q * q, share) + 1e-6f);
+            k *= 1.0f / sqrtf(block_sum(k * k, share) + 1e-6f);
+            q *= 1.0f / sqrtf((float)size);
+            __syncthreads();
+            query[(t + 1) & 1][j] = q;
+            key[(t + 1) & 1][j] = k;
+            __syncthreads();
+            float y = rates[(size_t)(t + 1) * 2 * value_heads + value_heads + head] + bias[head];
+            next_kept = expf(fade[head] * (fmaxf(y, 0.0f) + log1pf(expf(-fabsf(y)))));
         }
-        float by = 1.0f / sqrtf(block_sum(read * read, share) / size + epsilon);
-        out[((size_t)t * value_heads + head) * size + j] = read * by * weights[j] * sigmoid(gates[(size_t)t * gate_stride + head * size + j]);
+        if (t < 0) {
+            for (int i = 0; i < size; i++) next_change = fmaf(own[i * size + j] * next_kept, -next_key[i], next_change);
+        } else {
+            float read = 0;
+            for (int i = 0; i < size; i++) {
+                float m = fmaf(change, own_key[i], own[i * size + j] * kept);
+                own[i * size + j] = m;
+                read = fmaf(m, own_query[i], read);
+                if (more) next_change = fmaf(m * next_kept, -next_key[i], next_change);
+            }
+            float by = 1.0f / sqrtf(block_sum(read * read, share) / size + epsilon);
+            out[((size_t)t * value_heads + head) * size + j] = read * by * weights[j] * sigmoid(gates[(size_t)t * gate_stride + head * size + j]);
+        }
+        if (more) change = next_change * sigmoid(rates[(size_t)(t + 1) * 2 * value_heads + head]);
+        kept = next_kept;
     }
 }
 
@@ -422,23 +434,29 @@ uint32_t shim_group_keys(const Allocation *x, const Allocation *weights, const A
 
 // `room` is how many groups `scores` can hold for each token.
 uint32_t shim_choose(const Allocation *queries, const Allocation *groups, const Allocation *scores, const Allocation *chosen, uint32_t n,
-                     uint32_t before, uint32_t heads, uint32_t size, uint32_t group, uint32_t most, uint32_t room) {
-    REFUSE_IF(!group)
+                     uint32_t before, uint32_t heads, uint32_t size, uint32_t group, uint32_t most, uint32_t room, uint32_t at_once) {
+    REFUSE_IF(!group || !at_once)
     START(queries)
-    uint32_t whole = (before + n) / group;
-    if (whole > most) score<<<dim3((whole + 7) / 8, n), 256>>>(F(queries), F(groups), F(scores), heads, size, before, group, most, room);
-    choose<<<n, 256>>>(F(scores), U(chosen), before, group, most, room);
+    // `scores` only has room for `at_once` tokens.
+    for (uint32_t done = 0; done < n; done += at_once) {
+        uint32_t here = n - done < at_once ? n - done : at_once, at = before + done, whole = (at + here) / group;
+        if (whole > most) score<<<dim3((whole + 7) / 8, here), 256>>>(F(queries) + (size_t)done * heads * size, F(groups), F(scores), heads, size, at, group, most, room);
+        choose<<<here, 256>>>(F(scores), U(chosen) + (size_t)done * (most + 1), at, group, most, room);
+    }
     return cudaGetLastError();
 }
 
 uint32_t shim_choose_weighted(const Allocation *queries, const Allocation *keys, const Allocation *weights, const Allocation *scores,
                               const Allocation *chosen, uint32_t n, uint32_t before, uint32_t heads, uint32_t size, uint32_t most, uint32_t room,
-                              float scale) {
+                              float scale, uint32_t at_once) {
+    REFUSE_IF(!at_once)
     START(queries)
-    uint32_t tokens = before + n;
-    if (tokens > most)
-        score_weighted<<<dim3((tokens + 7) / 8, n), 256>>>(F(queries), F(keys), F(weights), U(scores), heads, size, before, most, room, scale);
-    choose<<<n, 256>>>(F(scores), U(chosen), before, 1, most, room);
+    for (uint32_t done = 0; done < n; done += at_once) {
+        uint32_t here = n - done < at_once ? n - done : at_once, at = before + done, tokens = at + here;
+        if (tokens > most)
+            score_weighted<<<dim3((tokens + 7) / 8, here), 256>>>(F(queries) + (size_t)done * heads * size, F(keys), F(weights) + (size_t)done * heads, U(scores), heads, size, at, most, room, scale);
+        choose<<<here, 256>>>(F(scores), U(chosen) + (size_t)done * (most + 1), at, 1, most, room);
+    }
     return cudaGetLastError();
 }
 
@@ -446,19 +464,27 @@ uint32_t shim_choose_weighted(const Allocation *queries, const Allocation *keys,
 uint32_t shim_attend(const Allocation *queries, const Allocation *keys, const Allocation *values, const Allocation *chosen,
                      const Allocation *weights, const Allocation *parts, const Allocation *out, uint32_t n, uint32_t before, uint32_t kv_heads,
                      uint32_t shared, uint32_t size, uint32_t capacity, uint32_t group, uint32_t most, uint32_t chunks,
-                     uint32_t gated, uint32_t key_kind, uint32_t key_words, uint32_t value_kind, uint32_t value_words) {
+                     uint32_t gated, uint32_t at_once, uint32_t key_kind, uint32_t key_words, uint32_t value_kind, uint32_t value_words) {
     REFUSE_IF(size % 128 || size > 1024 || shared > 16 || gated > 1 || !group || key_kind > KV_Q8 || value_kind > KV_Q8)
     REFUSE_IF(key_words != kv_words(key_kind, size) || value_words != kv_words(value_kind, size))
+    REFUSE_IF(!at_once)
     START(queries)
     uint32_t heads = kv_heads * shared, room = chunks * KEYS, count = (before + n + KEYS - 1) / KEYS;
     if (count > chunks) count = chunks;
-    dim3 grid(count, kv_heads, n);
-#define MATCH(KIND) match<KIND><<<grid, 256>>>(F(queries), U(keys), U(chosen), F(weights), before, heads, shared, size, capacity, group, most, room, gated)
-    if (key_kind == KV_F32) MATCH(KV_F32); else if (key_kind == KV_F16) MATCH(KV_F16); else MATCH(KV_Q8);
-    soften<<<dim3(heads, n), 256>>>(U(chosen), F(weights), before, heads, group, most, room);
-#define COLLECT(KIND) collect<KIND><<<grid, size>>>(U(values), U(chosen), F(weights), F(parts), before, heads, shared, size, capacity, group, most, room)
-    if (value_kind == KV_F32) COLLECT(KV_F32); else if (value_kind == KV_F16) COLLECT(KV_F16); else COLLECT(KV_Q8);
-    gather<<<dim3(heads, n), size>>>(F(parts), F(queries), F(out), heads, size, count, gated);
+    // `weights` and `parts` only have room for `at_once` tokens, so the tokens come in groups. Each group waits for the one before.
+    for (uint32_t done = 0; done < n; done += at_once) {
+        uint32_t here = n - done < at_once ? n - done : at_once, at = before + done;
+        const float *q = F(queries) + (size_t)done * heads * (1 + gated) * size;
+        const uint32_t *list = U(chosen) + (size_t)done * (most + 1);
+        float *to = F(out) + (size_t)done * heads * size;
+        dim3 grid(count, kv_heads, here);
+#define MATCH(KIND) match<KIND><<<grid, 256>>>(q, U(keys), list, F(weights), at, heads, shared, size, capacity, group, most, room, gated)
+        if (key_kind == KV_F32) MATCH(KV_F32); else if (key_kind == KV_F16) MATCH(KV_F16); else MATCH(KV_Q8);
+        soften<<<dim3(heads, here), 256>>>(list, F(weights), at, heads, group, most, room);
+#define COLLECT(KIND) collect<KIND><<<grid, size>>>(U(values), list, F(weights), F(parts), at, heads, shared, size, capacity, group, most, room)
+        if (value_kind == KV_F32) COLLECT(KV_F32); else if (value_kind == KV_F16) COLLECT(KV_F16); else COLLECT(KV_Q8);
+        gather<<<dim3(heads, here), size>>>(F(parts), q, to, heads, size, count, gated);
+    }
     return cudaGetLastError();
 }
 

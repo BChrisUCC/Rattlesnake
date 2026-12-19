@@ -1,6 +1,8 @@
 #![dialect(Rust)]
 //! Room on one card for the values between the kernels.
 
+use crate::grouped::Group;
+use gpu::layers::AT_ONCE;
 use gpu::{Buffer, CudaError};
 use qwen4::Config;
 
@@ -44,6 +46,7 @@ pub struct Scratch {
     pub gated: Buffer,
     pub near: Buffer,
     pub other: Buffer,
+    pub group: Group,
 }
 
 /// How many groups the indexer may choose, and for how many times 64 tokens attention needs room.
@@ -56,6 +59,8 @@ impl Scratch {
     /// For up to `n` tokens at once, and texts of up to `context` tokens.
     pub fn new(config: &Config, device: i32, n: usize, context: usize) -> Result<Scratch, CudaError> {
         let floats = |each: usize| Buffer::floats(device, (n * each) as u64);
+        // Attention takes turns with these.
+        let few = |each: usize| Buffer::floats(device, (AT_ONCE as usize * each) as u64);
         let wide = config.hidden * config.streams;
         let (keys, values) = (config.key_heads * config.state_size, config.value_heads * config.state_size);
         let (most, chunks) = most_and_chunks(config);
@@ -80,10 +85,10 @@ impl Scratch {
             indexer_keys: floats(config.indexer_size)?,
             turns: floats(config.rope_size)?,
             group_turns: floats(config.rope_size)?,
-            scores: floats(context / config.group)?,
+            scores: few(context / config.group)?,
             chosen: floats(most + 1)?,
-            weights: floats(config.heads * chunks * 64)?,
-            parts: floats(config.heads * chunks * config.head_size)?,
+            weights: few(config.heads * chunks * 64)?,
+            parts: few(config.heads * chunks * config.head_size)?,
             router: floats(config.experts)?,
             experts: floats(config.experts_used)?,
             slots: floats(config.experts_used)?,
@@ -99,6 +104,7 @@ impl Scratch {
             gated: floats(wide)?,
             near: floats(wide)?,
             other: floats(wide)?,
+            group: Group::new(device, n, config.experts_used, config.hidden)?,
         })
     }
 }

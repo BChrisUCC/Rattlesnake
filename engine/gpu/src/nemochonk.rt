@@ -1,6 +1,6 @@
 //! The same as `layers`, for what only NemoChonk has.
 
-use crate::layers::{fits1, fits2, fits3, fits4};
+use crate::layers::{AT_ONCE, fits1, fits2, fits3, fits4};
 use crate::{Buffer, Refused, started};
 
 mod shim {
@@ -76,7 +76,7 @@ mod shim {
                 × ((n * (heads * value_size)) * 4 ≤ out.now.len)
             };
         pub safe fn shim_choose_weighted(
-            queries: &Allocation, keys: &Allocation, weights: &Allocation, scores: &Allocation, chosen: &Allocation, n: u32, before: u32, heads: u32, size: u32, most: u32, room: u32, scale: f32,
+            queries: &Allocation, keys: &Allocation, weights: &Allocation, scores: &Allocation, chosen: &Allocation, n: u32, before: u32, heads: u32, size: u32, most: u32, room: u32, scale: f32, at_once: u32,
         ) -> u32
             requires {
                 (keys.now.device ≡ queries.now.device)
@@ -86,7 +86,7 @@ mod shim {
                 × ((n * (heads * size)) * 4 ≤ queries.now.len)
                 × ((room * size) * 4 ≤ keys.now.len)
                 × ((n * heads) * 4 ≤ weights.now.len)
-                × ((n * room) * 4 ≤ scores.now.len)
+                × ((at_once * room) * 4 ≤ scores.now.len)
                 × ((n * (most + 1)) * 4 ≤ chosen.now.len)
                 × (before + n ≤ room)
             };
@@ -190,13 +190,13 @@ pub fn choose_weighted(
     let fits = fits3(&queries.it, queries.it.device, n as u64, heads as u64, size as u64)
         && fits2(&keys.it, queries.it.device, room as u64, size as u64)
         && fits2(&weights.it, queries.it.device, n as u64, heads as u64)
-        && fits2(&scores.it, queries.it.device, n as u64, room as u64)
+        && fits2(&scores.it, queries.it.device, AT_ONCE as u64, room as u64)
         && fits2(&chosen.it, queries.it.device, n as u64, most as u64+1)
         && before as u64+n as u64 <= room as u64;
     if !fits {
         return Err(Refused::Place("choose_weighted"));
     }
-    started(shim::shim_choose_weighted(&queries.it, &keys.it, &weights.it, &scores.it, &chosen.it, n, before, heads, size, most, room, scale))
+    started(shim::shim_choose_weighted(&queries.it, &keys.it, &weights.it, &scores.it, &chosen.it, n, before, heads, size, most, room, scale, AT_ONCE))
 }
 
 /// The best experts of each token by score and bias, their slots and their shares.
