@@ -5,6 +5,8 @@
 use gguf::Quant;
 use std::sync::Arc;
 
+pub mod layers;
+
 /// What `shim_alloc` made. Nothing else in this crate makes one with a length above 0, and no other crate can, so an
 /// address is always the start of `len` bytes that are still allocated. The proofs take that from TRUST.md.
 #[derive(Drop)]
@@ -45,6 +47,7 @@ mod shim {
         pub safe fn shim_read(from: &Allocation, at: u64, to: &mut [u8]) -> u32
             requires { at + length to.old ≤ from.now.len }
             ensures { length to.new ≡ length to.old };
+        pub safe fn shim_zero(it: &Allocation) -> u32;
         pub safe fn shim_wait(device: i32) -> u32;
 
         /// `count` vectors of `blocks * block_len` floats go in, and `count` of `rows` floats come out.
@@ -55,6 +58,34 @@ mod shim {
                 (it.now.at + it.now.rows * (it.now.blocks * it.now.block_size) ≤ weights.now.len)
                 × ((x_first + count * (it.now.blocks * it.now.block_len)) * 4 ≤ x.now.len)
                 × ((y_first + count * it.now.rows) * 4 ≤ y.now.len)
+            };
+        /// Each matrix stands for `room` of them, one after another. A slot past the last is left out.
+        pub safe fn shim_inner(
+            weights: &Allocation, gates: &Packed, ups: &Packed, room: u32, slots: &Allocation, x: &Allocation, out: &Allocation,
+            n: u32, used: u32,
+        ) -> u32
+            requires {
+                (slots.now.device ≡ weights.now.device) × (x.now.device ≡ weights.now.device)
+                × (out.now.device ≡ weights.now.device)
+                × (gates.now.at + room * (gates.now.rows * (gates.now.blocks * gates.now.block_size)) ≤ weights.now.len)
+                × (ups.now.at + room * (ups.now.rows * (ups.now.blocks * ups.now.block_size)) ≤ weights.now.len)
+                × (ups.now.rows ≡ gates.now.rows) × (ups.now.blocks ≡ gates.now.blocks)
+                × ((n * used) * 4 ≤ slots.now.len)
+                × ((n * (gates.now.blocks * gates.now.block_len)) * 4 ≤ x.now.len)
+                × (((n * used) * gates.now.rows) * 4 ≤ out.now.len)
+            };
+        pub safe fn shim_outer(
+            weights: &Allocation, downs: &Packed, room: u32, slots: &Allocation, shares: &Allocation, x: &Allocation, out: &Allocation,
+            n: u32, used: u32, adds: u32,
+        ) -> u32
+            requires {
+                (slots.now.device ≡ weights.now.device) × (shares.now.device ≡ weights.now.device)
+                × (x.now.device ≡ weights.now.device) × (out.now.device ≡ weights.now.device)
+                × (downs.now.at + room * (downs.now.rows * (downs.now.blocks * downs.now.block_size)) ≤ weights.now.len)
+                × ((n * used) * 4 ≤ slots.now.len)
+                × ((n * used) * 4 ≤ shares.now.len)
+                × (((n * used) * (downs.now.blocks * downs.now.block_len)) * 4 ≤ x.now.len)
+                × ((n * downs.now.rows) * 4 ≤ out.now.len)
             };
         pub safe fn shim_unpack(weights: &Allocation, it: &Packed, y: &Allocation, y_first: u64) -> u32
             requires {
@@ -115,6 +146,22 @@ impl Buffer {
         Ok(Buffer { it })
     }
 
+    /// Room for that many floats, all 0 at first.
+    pub fn floats(device: i32, count: u64) -> Result<Buffer, CudaError> {
+        let Some(bytes) = count.checked_mul(4) else { return Err(CudaError(2)) };
+        let buffer = Buffer::new(device, bytes)?;
+        buffer.zero()?;
+        Ok(buffer)
+    }
+
+    pub fn zero(&self) -> Result<(), CudaError> {
+        if self.it.len == 0 { Ok(()) } else { checked(shim::shim_zero(&self.it)) }
+    }
+
+    pub fn device(&self) -> i32 {
+        self.it.device
+    }
+
     pub fn len(&self) -> u64 {
         self.it.len
     }
@@ -156,8 +203,15 @@ fn ends_by(first: u64, count: u64, size: u64, width: u64, len: u64) -> bool
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Refused {
     /// Something wouldn't fit in its buffer, starts at a wrong place, or lies on another card.
-    Place,
+    Place(&'static str),
     Cuda(CudaError),
+}
+
+fn started(error: u32) -> Result<(), Refused> {
+    match checked(error) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(Refused::Cuda(error)),
+    }
 }
 
 /// A packed matrix on a card.
@@ -190,32 +244,87 @@ impl Matrix {
     /// Starts the products of `count` vectors in `x`, from the float `x_first` on, with this matrix.
     pub fn multiply(&self, x: &Buffer, x_first: u64, y: &mut Buffer, y_first: u64, count: u64) -> Result<(), Refused> {
         let (weights, it) = (&self.buffer.it, &self.it);
-        let Some(row) = it.blocks.checked_mul(it.block_size) else { return Err(Refused::Place) };
-        let Some(columns) = it.blocks.checked_mul(it.block_len) else { return Err(Refused::Place) };
+        let Some(row) = it.blocks.checked_mul(it.block_size) else { return Err(Refused::Place("multiply")) };
+        let Some(columns) = it.blocks.checked_mul(it.block_len) else { return Err(Refused::Place("multiply")) };
         let fits = ends_by(it.at, it.rows, row, 1, weights.len)
             && ends_by(x_first, count, columns, 4, x.it.len)
             && ends_by(y_first, count, it.rows, 4, y.it.len);
         if !fits || weights.device != x.it.device || weights.device != y.it.device || count > 0xffff || x_first % 4 != 0 {
-            return Err(Refused::Place);
+            return Err(Refused::Place("multiply"));
         }
-        match checked(shim::shim_multiply(weights, it, &x.it, x_first, &y.it, y_first, count)) {
-            Ok(()) => Ok(()),
-            Err(error) => Err(Refused::Cuda(error)),
-        }
+        started(shim::shim_multiply(weights, it, &x.it, x_first, &y.it, y_first, count))
     }
 
     /// Unpacks the whole matrix. Only tests do this.
     pub fn unpack(&self, y: &mut Buffer, y_first: u64) -> Result<(), Refused> {
         let (weights, it) = (&self.buffer.it, &self.it);
-        let Some(row) = it.blocks.checked_mul(it.block_size) else { return Err(Refused::Place) };
-        let Some(columns) = it.blocks.checked_mul(it.block_len) else { return Err(Refused::Place) };
+        let Some(row) = it.blocks.checked_mul(it.block_size) else { return Err(Refused::Place("unpack")) };
+        let Some(columns) = it.blocks.checked_mul(it.block_len) else { return Err(Refused::Place("unpack")) };
         let fits = ends_by(it.at, it.rows, row, 1, weights.len) && ends_by(y_first, it.rows, columns, 4, y.it.len);
         if !fits || weights.device != y.it.device {
-            return Err(Refused::Place);
+            return Err(Refused::Place("unpack"));
         }
-        match checked(shim::shim_unpack(weights, it, &y.it, y_first)) {
-            Ok(()) => Ok(()),
-            Err(error) => Err(Refused::Cuda(error)),
+        started(shim::shim_unpack(weights, it, &y.it, y_first))
+    }
+}
+
+/// Experts in slots: for each of the three matrices, those of all slots lie one after another.
+#[derive(Drop)]
+pub struct Experts {
+    gates: Matrix,
+    ups: Matrix,
+    downs: Matrix,
+    room: u32,
+}
+
+/// Whether `room` copies of a packed matrix fit in an allocation.
+fn copies_fit(weights: &Allocation, it: &Packed, room: u32) -> bool
+    ensures { result ≡ true → it.now.at + room * (it.now.rows * (it.now.blocks * it.now.block_size)) ≤ weights.now.len }
+{
+    let Some(row) = it.blocks.checked_mul(it.block_size) else { return false };
+    let Some(one) = it.rows.checked_mul(row) else { return false };
+    let Some(all) = (room as u64).checked_mul(one) else { return false };
+    let Some(end) = it.at.checked_add(all) else { return false };
+    end <= weights.len
+}
+
+impl Experts {
+    /// The matrices are those of slot 0.
+    pub fn new(gates: Matrix, ups: Matrix, downs: Matrix, room: u32) -> Experts {
+        Experts { gates, ups, downs, room }
+    }
+
+    /// The results of `used` experts for each of `n` tokens, with their shares. `inner` is scratch. With `adds` they are
+    /// added to what `out` has.
+    pub fn run(
+        &self, slots: &Buffer, shares: &Buffer, x: &Buffer, inner: &Buffer, out: &Buffer, n: u32, used: u32, adds: bool,
+    ) -> Result<(), Refused> {
+        let (gates, ups, downs) = (&self.gates.it, &self.ups.it, &self.downs.it);
+        let weights = &self.gates.buffer.it;
+        let down_weights = &self.downs.buffer.it;
+        let Some(columns) = gates.blocks.checked_mul(gates.block_len) else { return Err(Refused::Place("experts")) };
+        let Some(down_columns) = downs.blocks.checked_mul(downs.block_len) else { return Err(Refused::Place("experts")) };
+        let chosen = n as u64 * used as u64;
+        // All of them have to be parts of one buffer.
+        let fits = self.ups.buffer.it.address == weights.address
+            && copies_fit(weights, gates, self.room)
+            && copies_fit(weights, ups, self.room)
+            && copies_fit(down_weights, downs, self.room)
+            && ups.rows == gates.rows
+            && ups.blocks == gates.blocks
+            && down_columns == gates.rows
+            && layers::fits1(&slots.it, weights.device, chosen)
+            && layers::fits1(&slots.it, down_weights.device, chosen)
+            && layers::fits1(&shares.it, down_weights.device, chosen)
+            && layers::fits2(&x.it, weights.device, n as u64, columns)
+            && layers::fits2(&inner.it, weights.device, chosen, gates.rows)
+            && layers::fits2(&inner.it, down_weights.device, chosen, down_columns)
+            && layers::fits2(&out.it, down_weights.device, n as u64, downs.rows);
+        if !fits {
+            return Err(Refused::Place("experts"));
         }
+        started(shim::shim_inner(weights, gates, ups, self.room, &slots.it, &x.it, &inner.it, n, used))?;
+        let adds = if adds { 1 } else { 0 };
+        started(shim::shim_outer(down_weights, downs, self.room, &slots.it, &shares.it, &inner.it, &out.it, n, used, adds))
     }
 }

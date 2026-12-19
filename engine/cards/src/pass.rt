@@ -1,0 +1,276 @@
+#![dialect(Rust)]
+//! The pass through all blocks, on one or more cards.
+
+use crate::block::{Attention, CardError, Loader, Mixer, Recurrent, State, Table, get, put, words};
+use crate::scratch::Scratch;
+use compute::{Share, Workers, factors};
+use gpu::{Buffer, Experts, Matrix, layers};
+use qwen4::{Config, Model, Trace, look_up};
+use std::collections::BTreeMap;
+
+/// Where a block goes, and which of its experts get a slot there.
+#[derive(Clone)]
+pub struct Place {
+    pub device: i32,
+    pub experts: Vec<usize>,
+}
+
+enum Memory {
+    Recurrent(Recurrent),
+    Attention(Attention),
+}
+
+struct Block {
+    /// Its card's place in the list of cards.
+    card: usize,
+    table: Option<Table>,
+    before_memory: Mixer,
+    memory: Memory,
+    before_experts: Mixer,
+    router: Matrix,
+    shared_gate: Matrix,
+    shared: Experts,
+    experts: Option<Experts>,
+    /// The slot of each expert, or a number past all slots.
+    map: Buffer,
+    all_have_slots: bool,
+}
+
+pub struct Cards {
+    pub config: Config,
+    blocks: Vec<Block>,
+    scratch: Vec<Scratch>,
+    last: Mixer,
+    output: Matrix,
+    scores: Buffer,
+    vocabulary: usize,
+    /// The most tokens at once, and in a text.
+    batch: usize,
+    context: usize,
+}
+
+/// One text, and what each block remembers of it.
+pub struct CardSequence {
+    tokens: usize,
+    states: Vec<State>,
+    /// The tokens before, and the inputs of the table's convolution.
+    before: Vec<u32>,
+    recent: Buffer,
+}
+
+const NOWHERE: u32 = u32::MAX;
+
+impl Cards {
+    /// `places` has one for each block. The model gives the experts that have no slot, so it has to stay loaded for speed.
+    #[unconfined]
+    pub fn load(model: &Model, places: &[Place], batch: usize, context: usize) -> Result<Cards, CardError> {
+        let config = model.config.clone();
+        assert!(places.len() == config.blocks && context % config.group == 0);
+        let mut devices: Vec<i32> = Vec::new();
+        for place in places {
+            if !devices.contains(&place.device) {
+                devices.push(place.device);
+            }
+        }
+        let mut scratch = Vec::new();
+        for &device in &devices {
+            scratch.push(Scratch::new(&config, device, batch, context)?);
+        }
+        let mut blocks = Vec::new();
+        for (number, place) in places.iter().enumerate() {
+            let loader = Loader { files: &model.files, device: place.device };
+            let name = |part: &str| format!("blk.{number}.{part}");
+            let mixer = |part: &str| [name(&format!("{part}_norm.weight")), name(&format!("{part}_down_inject.weight")), name(&format!("{part}_up.weight"))];
+            let mut slots = vec![NOWHERE; config.experts];
+            for (slot, &expert) in place.experts.iter().enumerate() {
+                slots[expert] = slot as u32;
+            }
+            let mut map = Buffer::floats(place.device, config.experts as u64)?;
+            put(&mut map, &slots.iter().map(|&slot| f32::from_bits(slot)).collect::<Vec<f32>>())?;
+            let names = |end: &str| [name(&format!("ffn_gate_{end}.weight")), name(&format!("ffn_up_{end}.weight")), name(&format!("ffn_down_{end}.weight"))];
+            blocks.push(Block {
+                card: devices.iter().position(|&device| device == place.device).unwrap(),
+                table: if number == config.table_block { Some(Table::read(&config, &loader, &name)?) } else { None },
+                before_memory: Mixer::read(&config, &loader, mixer("hc_attn"), config.streams)?,
+                memory: if config.is_recurrent[number] {
+                    Memory::Recurrent(Recurrent::read(&config, &loader, &name)?)
+                } else {
+                    Memory::Attention(Attention::read(&config, &loader, &name)?)
+                },
+                before_experts: Mixer::read(&config, &loader, mixer("hc_ffn"), config.streams)?,
+                router: loader.matrix(&name("ffn_gate_inp.weight"), config.hidden, config.experts)?,
+                shared_gate: loader.matrix(&name("ffn_gate_inp_shexp.weight"), config.hidden, 1)?,
+                shared: loader.experts(&config, names("shexp"), 1, &[0])?,
+                experts: if place.experts.is_empty() { None } else { Some(loader.experts(&config, names("exps"), config.experts, &place.experts)?) },
+                map,
+                all_have_slots: slots.iter().all(|&slot| slot != NOWHERE),
+            });
+        }
+        let device = places[config.blocks - 1].device;
+        let loader = Loader { files: &model.files, device };
+        let last = ["output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"].map(|name| String::from(name));
+        Ok(Cards {
+            last: Mixer::read(&config, &loader, last, 0)?,
+            output: loader.matrix("output.weight", config.hidden, model.vocabulary())?,
+            scores: Buffer::floats(device, (batch * model.vocabulary()) as u64)?,
+            vocabulary: model.vocabulary(),
+            config,
+            blocks,
+            scratch,
+            batch,
+            context,
+        })
+    }
+
+    pub fn sequence(&self) -> Result<CardSequence, CardError> {
+        let config = &self.config;
+        let mut states = Vec::new();
+        let mut table_device = 0;
+        for (number, block) in self.blocks.iter().enumerate() {
+            let device = self.scratch[block.card].x.device();
+            states.push(State::new(config, device, config.is_recurrent[number], self.context)?);
+            if number == config.table_block {
+                table_device = device;
+            }
+        }
+        let frames = config.table_kernel * config.ngram;
+        Ok(CardSequence {
+            tokens: 0,
+            states,
+            before: vec![config.table_end; config.ngram - 1],
+            recent: Buffer::floats(table_device, (frames * config.hidden * config.streams) as u64)?,
+        })
+    }
+
+    /// Reads the next tokens of a text. Gives the scores of all tokens, or only of the last one.
+    #[unconfined]
+    pub fn read(
+        &mut self, model: &mut Model, workers: &mut Workers, sequence: &mut CardSequence, tokens: &[u32], all: bool, trace: &mut impl Trace,
+    ) -> Result<Vec<f32>, CardError> {
+        let mut scores = Vec::new();
+        let parts = tokens.chunks(self.batch).count();
+        for (number, part) in tokens.chunks(self.batch).enumerate() {
+            let wanted = if all { part.len() } else if number + 1 == parts { 1 } else { 0 };
+            scores.extend_from_slice(&self.batch(model, workers, sequence, part, wanted, trace)?);
+        }
+        Ok(scores)
+    }
+
+    /// Up to a batch of tokens, and the scores of the last `wanted`.
+    #[unconfined]
+    fn batch(
+        &mut self, model: &mut Model, workers: &mut Workers, sequence: &mut CardSequence, tokens: &[u32], wanted: usize, trace: &mut impl Trace,
+    ) -> Result<Vec<f32>, CardError> {
+        let config = &self.config;
+        let (n, before) = (tokens.len(), sequence.tokens);
+        if before + n > self.context {
+            return Err(CardError::TooLong);
+        }
+        let wide = config.hidden * config.streams;
+        let rows: Vec<u64> = tokens.iter().map(|&token| token as u64).collect();
+        let mut streams = Vec::with_capacity(n * wide);
+        for token in model.files.rows("token_embd.weight", config.hidden, &rows)?.chunks_exact(config.hidden) {
+            for _ in 0..config.streams {
+                streams.extend_from_slice(token);
+            }
+        }
+        let found = look_up(config, &model.files, &mut sequence.before, tokens)?;
+        let (mut turns, mut group_turns) = (Vec::new(), Vec::new());
+        for position in before..before + n {
+            turns.extend_from_slice(&model.rope.turn(position));
+            if (position + 1) % config.group == 0 {
+                group_turns.extend_from_slice(&model.rope.turn(position + 1 - config.group));
+            }
+        }
+        for scratch in &mut self.scratch {
+            put(&mut scratch.turns, &turns)?;
+            if !group_turns.is_empty() {
+                put(&mut scratch.group_turns, &group_turns)?;
+            }
+        }
+        let mut card = self.blocks[0].card;
+        put(&mut self.scratch[card].streams, &streams)?;
+        let watches = trace.watches();
+        let (h, s4) = (config.hidden as u32, config.streams as u32);
+        for (number, block) in self.blocks.iter().enumerate() {
+            if block.card != card {
+                // Through the computer's memory, since the cards can't reach each other.
+                let streams = get(&self.scratch[card].streams, n * wide)?;
+                card = block.card;
+                put(&mut self.scratch[card].streams, &streams)?;
+            }
+            let s = &mut self.scratch[card];
+            if let Some(table) = &block.table {
+                put(&mut s.found, &found)?;
+                table.run(config, s, &sequence.recent, n)?;
+                if watches { trace.see(0, number, "ple/out", &get(&s.gated, n * wide)?); }
+                layers::add(&s.streams, &s.gated, (n * wide) as u32)?;
+            }
+            block.before_memory.run(config, s, n)?;
+            if watches {
+                trace.see(0, number, "hc_attn/out", &get(&s.x, n * config.hidden)?);
+                trace.see(0, number, "hc_attn/inject", &get(&s.shares, n * config.streams)?);
+            }
+            match (&block.memory, &sequence.states[number]) {
+                (Memory::Recurrent(layer), State::Recurrent { recent, memory }) => layer.run(config, s, recent, memory, n)?,
+                (Memory::Attention(layer), State::Attention { keys, values, groups, sums }) => {
+                    layer.run(config, s, [keys, values, groups, sums], self.context, n, before)?
+                }
+                _ => panic!("a block has another kind of state"),
+            }
+            if watches { trace.see(0, number, "mixer/out", &get(&s.y, n * config.hidden)?); }
+            layers::inject(&s.streams, &s.y, &s.shares, n as u32, s4, h)?;
+            block.before_experts.run(config, s, n)?;
+            if watches {
+                trace.see(0, number, "hc_ffn/out", &get(&s.x, n * config.hidden)?);
+                trace.see(0, number, "hc_ffn/inject", &get(&s.shares, n * config.streams)?);
+            }
+
+            let used = config.experts_used;
+            block.router.multiply(&s.x, 0, &mut s.router, 0, n as u64)?;
+            layers::route(&s.router, &block.map, &s.experts, &s.slots, &s.expert_shares, n as u32, config.experts as u32, used as u32)?;
+            block.shared_gate.multiply(&s.x, 0, &mut s.shared_scores, 0, n as u64)?;
+            layers::gate_share(&s.shared_scores, &s.shared_shares, n as u32)?;
+            block.shared.run(&s.zeros, &s.shared_shares, &s.x, &s.inner, &s.y, n as u32, 1, false)?;
+            if let Some(experts) = &block.experts {
+                experts.run(&s.slots, &s.expert_shares, &s.x, &s.inner, &s.y, n as u32, used as u32, true)?;
+            }
+            if !block.all_have_slots || watches {
+                let chosen = words(&s.experts, n * used)?;
+                trace.chose(0, number, &chosen.iter().map(|&expert| expert as u16).collect::<Vec<u16>>());
+                let slots = words(&s.slots, n * used)?;
+                if slots.contains(&NOWHERE) {
+                    let shares = get(&s.expert_shares, n * used)?;
+                    let x = get(&s.x, n * config.hidden)?;
+                    let mut own: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
+                    for (at, &slot) in slots.iter().enumerate() {
+                        if slot == NOWHERE {
+                            own.entry(chosen[at] as usize).or_default().push((at / used, shares[at]));
+                        }
+                    }
+                    let source = model.block(number)?;
+                    let mut work = Vec::new();
+                    for (expert, inputs) in own {
+                        work.push(Share { expert: source.experts.expert(config, expert)?, inputs });
+                    }
+                    let mut out = vec![0.0; x.len()];
+                    workers.add_experts(work, &factors(&x, config.hidden), &mut out, config.hidden);
+                    put(&mut s.other, &out)?;
+                    layers::add(&s.y, &s.other, (n * config.hidden) as u32)?;
+                }
+            }
+            if watches { trace.see(0, number, "ffn/out", &get(&s.y, n * config.hidden)?); }
+            layers::inject(&s.streams, &s.y, &s.shares, n as u32, s4, h)?;
+            if watches { trace.see(0, number, "hidden", &get(&s.streams, n * wide)?); }
+        }
+        sequence.tokens += n;
+        if wanted == 0 {
+            return Ok(Vec::new());
+        }
+        let s = &mut self.scratch[card];
+        self.last.run(config, s, n)?;
+        if watches { trace.see(0, config.blocks, "final", &get(&s.x, n * config.hidden)?); }
+        self.output.multiply(&s.x, ((n - wanted) * config.hidden) as u64, &mut self.scores, 0, wanted as u64)?;
+        get(&self.scores, wanted * self.vocabulary)
+    }
+}

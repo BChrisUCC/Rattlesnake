@@ -1,0 +1,315 @@
+#![dialect(Rust)]
+//! The weights of one block on a card, and the kernels that each part of it needs.
+
+use crate::scratch::{Scratch, most_and_chunks};
+use gpu::{Buffer, CudaError, Experts, Matrix, Refused, layers};
+use qwen4::{Config, Files, LoadError};
+use std::sync::Arc;
+
+#[derive(Debug)]
+pub enum CardError {
+    Load(LoadError),
+    Cuda(CudaError),
+    /// A kernel would have left its buffers. That is a mistake in this crate.
+    Place(&'static str),
+    TooLong,
+}
+
+impl From<LoadError> for CardError {
+    fn from(error: LoadError) -> CardError { CardError::Load(error) }
+}
+impl From<CudaError> for CardError {
+    fn from(error: CudaError) -> CardError { CardError::Cuda(error) }
+}
+impl From<Refused> for CardError {
+    fn from(error: Refused) -> CardError {
+        match error {
+            Refused::Place(kernel) => CardError::Place(kernel),
+            Refused::Cuda(error) => CardError::Cuda(error),
+        }
+    }
+}
+
+pub fn bytes_of(values: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+/// Writes floats to the start of a buffer.
+pub fn put(buffer: &mut Buffer, values: &[f32]) -> Result<(), CardError> {
+    if buffer.write(0, &bytes_of(values))? { Ok(()) } else { Err(CardError::Place("put")) }
+}
+
+pub fn words(buffer: &Buffer, count: usize) -> Result<Vec<u32>, CardError> {
+    let mut bytes = vec![0u8; count * 4];
+    if !buffer.read(0, &mut bytes)? {
+        return Err(CardError::Place("words"));
+    }
+    Ok(bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+}
+
+pub fn get(buffer: &Buffer, count: usize) -> Result<Vec<f32>, CardError> {
+    Ok(words(buffer, count)?.into_iter().map(f32::from_bits).collect())
+}
+
+/// Reads tensors to one card.
+pub struct Loader<'a> {
+    pub files: &'a Files,
+    pub device: i32,
+}
+
+impl Loader<'_> {
+    #[unconfined]
+    pub fn matrix(&self, name: &str, columns: usize, rows: usize) -> Result<Matrix, CardError> {
+        let (quant, bytes) = self.files.packed(name, columns, rows, 1)?;
+        let mut buffer = Buffer::new(self.device, bytes.len() as u64)?;
+        if !buffer.write(0, &bytes)? {
+            return Err(CardError::Place("matrix"));
+        }
+        Matrix::new(Arc::new(buffer), 0, quant, columns as u64, rows as u64).ok_or(CardError::Place("matrix"))
+    }
+
+    #[unconfined]
+    pub fn numbers(&self, name: &str, columns: usize, rows: usize) -> Result<Buffer, CardError> {
+        let mut buffer = Buffer::floats(self.device, (columns * rows) as u64)?;
+        put(&mut buffer, &self.files.numbers(name, columns, rows)?)?;
+        Ok(buffer)
+    }
+
+    /// The experts with these numbers, in slots in this order. `names` are the gate's, the one's that goes up, and down.
+    #[unconfined]
+    pub fn experts(&self, config: &Config, names: [String; 3], all: usize, wanted: &[usize]) -> Result<Experts, CardError> {
+        let (hidden, inner) = (config.hidden, config.expert_size);
+        let shapes = [(hidden, inner), (hidden, inner), (inner, hidden)];
+        let mut parts = Vec::new();
+        let mut size = 0;
+        for (name, (columns, rows)) in names.iter().zip(shapes) {
+            let (quant, bytes) = self.files.packed(name, columns, rows, all)?;
+            let one = bytes.len() / all;
+            parts.push((quant, bytes, one, size));
+            size += one * wanted.len();
+        }
+        let mut buffer = Buffer::new(self.device, size as u64)?;
+        for (_, bytes, one, start) in &parts {
+            for (slot, &expert) in wanted.iter().enumerate() {
+                if !buffer.write((start + slot * one) as u64, &bytes[expert * one..(expert + 1) * one])? {
+                    return Err(CardError::Place("experts"));
+                }
+            }
+        }
+        let buffer = Arc::new(buffer);
+        let matrix = |which: usize| {
+            let (columns, rows) = shapes[which];
+            Matrix::new(buffer.clone(), parts[which].3 as u64, parts[which].0, columns as u64, rows as u64).ok_or(CardError::Place("experts"))
+        };
+        Ok(Experts::new(matrix(0)?, matrix(1)?, matrix(2)?, wanted.len() as u32))
+    }
+}
+
+pub struct Mixer {
+    norm: Buffer,
+    down: Matrix,
+    up: Matrix,
+    /// The last mixer makes no shares.
+    streams: usize,
+}
+
+impl Mixer {
+    #[unconfined]
+    pub fn read(config: &Config, loader: &Loader, names: [String; 3], streams: usize) -> Result<Mixer, CardError> {
+        let wide = config.hidden * config.streams;
+        Ok(Mixer {
+            norm: loader.numbers(&names[0], wide, 1)?,
+            down: loader.matrix(&names[1], wide, config.low_rank + streams)?,
+            up: loader.matrix(&names[2], config.low_rank, wide)?,
+            streams,
+        })
+    }
+
+    /// From the streams to `x` and `shares`.
+    pub fn run(&self, config: &Config, s: &mut Scratch, n: usize) -> Result<(), CardError> {
+        let (tokens, streams, hidden, rank) = (n as u32, config.streams as u32, config.hidden as u32, config.low_rank as u32);
+        layers::norm(&s.streams, &self.norm, &s.normed, tokens, streams, hidden, config.epsilon)?;
+        self.down.multiply(&s.normed, 0, &mut s.both, 0, n as u64)?;
+        if self.streams == 0 {
+            // The low rank's scale is still the number of streams.
+            layers::mix_low_last(&s.both, &s.low, tokens, rank, streams)?;
+        } else {
+            layers::mix_low(&s.both, &s.low, &s.shares, tokens, rank, streams)?;
+        }
+        self.up.multiply(&s.low, 0, &mut s.gates, 0, n as u64)?;
+        layers::mix_sum(&s.gates, &s.normed, &s.x, tokens, streams, hidden)?;
+        Ok(())
+    }
+}
+
+pub struct Recurrent {
+    input: Matrix,
+    rates: Matrix,
+    conv: Buffer,
+    fade: Buffer,
+    bias: Buffer,
+    norm: Buffer,
+    output: Matrix,
+}
+
+pub struct Attention {
+    queries: Matrix,
+    keys: Matrix,
+    values: Matrix,
+    output: Matrix,
+    query_norm: Buffer,
+    key_norm: Buffer,
+    indexer_queries: Matrix,
+    indexer_keys: Matrix,
+    indexer_query_norm: Buffer,
+    indexer_key_norm: Buffer,
+}
+
+/// What a block remembers of a text.
+pub enum State {
+    Recurrent { recent: Buffer, memory: Buffer },
+    Attention { keys: Buffer, values: Buffer, groups: Buffer, sums: Buffer },
+}
+
+impl State {
+    pub fn new(config: &Config, device: i32, recurrent: bool, context: usize) -> Result<State, CardError> {
+        let floats = |count: usize| Buffer::floats(device, count as u64);
+        let size = config.state_size;
+        if recurrent {
+            let wide = (2 * config.key_heads + config.value_heads) * size;
+            return Ok(State::Recurrent {
+                recent: floats(config.kernel * wide)?,
+                memory: floats(config.value_heads * size * size)?,
+            });
+        }
+        let cache = config.kv_heads * context * config.head_size;
+        Ok(State::Attention {
+            keys: floats(cache)?,
+            values: floats(cache)?,
+            groups: floats(context / config.group * config.indexer_size)?,
+            sums: floats(config.indexer_size)?,
+        })
+    }
+}
+
+impl Recurrent {
+    #[unconfined]
+    pub fn read(config: &Config, loader: &Loader, name: &impl Fn(&str) -> String) -> Result<Recurrent, CardError> {
+        let (keys, values) = (config.key_heads * config.state_size, config.value_heads * config.state_size);
+        Ok(Recurrent {
+            input: loader.matrix(&name("attn_qkv_gate.weight"), config.hidden, 2 * keys + 2 * values)?,
+            rates: loader.matrix(&name("ssm_beta_alpha.weight"), config.hidden, 2 * config.value_heads)?,
+            conv: loader.numbers(&name("ssm_conv1d.weight"), config.kernel, 2 * keys + values)?,
+            fade: loader.numbers(&name("ssm_a"), config.value_heads, 1)?,
+            bias: loader.numbers(&name("ssm_dt.bias"), config.value_heads, 1)?,
+            norm: loader.numbers(&name("ssm_norm.weight"), config.state_size, 1)?,
+            output: loader.matrix(&name("ssm_out.weight"), values, config.hidden)?,
+        })
+    }
+
+    /// From `x` to `y`.
+    pub fn run(&self, config: &Config, s: &mut Scratch, recent: &Buffer, memory: &Buffer, n: usize) -> Result<(), CardError> {
+        let (tokens, keys, values, size) = (n as u32, config.key_heads as u32, config.value_heads as u32, config.state_size as u32);
+        self.input.multiply(&s.x, 0, &mut s.projected, 0, n as u64)?;
+        self.rates.multiply(&s.x, 0, &mut s.rates, 0, n as u64)?;
+        let stride = (2 * keys + 2 * values) * size;
+        layers::convolve(&s.projected, recent, &self.conv, &s.qkv, stride, tokens, (2 * keys + values) * size, config.kernel as u32, 1)?;
+        layers::delta(
+            &s.qkv, &s.projected, &s.rates, memory, &self.fade, &self.bias, &self.norm, &s.wide, tokens, keys, values, size, config.epsilon,
+        )?;
+        self.output.multiply(&s.wide, 0, &mut s.y, 0, n as u64)?;
+        Ok(())
+    }
+}
+
+impl Attention {
+    #[unconfined]
+    pub fn read(config: &Config, loader: &Loader, name: &impl Fn(&str) -> String) -> Result<Attention, CardError> {
+        let (hidden, size) = (config.hidden, config.head_size);
+        Ok(Attention {
+            queries: loader.matrix(&name("attn_q.weight"), hidden, 2 * config.heads * size)?,
+            keys: loader.matrix(&name("attn_k.weight"), hidden, config.kv_heads * size)?,
+            values: loader.matrix(&name("attn_v.weight"), hidden, config.kv_heads * size)?,
+            output: loader.matrix(&name("attn_output.weight"), config.heads * size, hidden)?,
+            query_norm: loader.numbers(&name("attn_q_norm.weight"), size, 1)?,
+            key_norm: loader.numbers(&name("attn_k_norm.weight"), size, 1)?,
+            indexer_queries: loader.matrix(&name("indexer.q_proj.weight"), hidden, config.indexer_heads * config.indexer_size)?,
+            indexer_keys: loader.matrix(&name("indexer.k_proj.weight"), hidden, config.indexer_size)?,
+            indexer_query_norm: loader.numbers(&name("indexer.q_norm.weight"), config.indexer_size, 1)?,
+            indexer_key_norm: loader.numbers(&name("indexer.k_norm.weight"), config.indexer_size, 1)?,
+        })
+    }
+
+    /// From `x` to `y`, after `before` tokens.
+    pub fn run(&self, config: &Config, s: &mut Scratch, state: [&Buffer; 4], context: usize, n: usize, before: usize) -> Result<(), CardError> {
+        let [keys, values, groups, sums] = state;
+        let (tokens, at, many, capacity) = (n as u32, before as u32, n as u64, context as u32);
+        let (size, kv, pairs, group) = (config.head_size as u32, config.kv_heads as u32, (config.rope_size / 2) as u32, config.group as u32);
+        let (small, small_heads, rooms) = (config.indexer_size as u32, config.indexer_heads as u32, (context / config.group) as u32);
+        let (most, chunks) = most_and_chunks(config);
+        self.queries.multiply(&s.x, 0, &mut s.queries, 0, many)?;
+        self.keys.multiply(&s.x, 0, &mut s.keys, 0, many)?;
+        self.values.multiply(&s.x, 0, &mut s.values, 0, many)?;
+        self.indexer_queries.multiply(&s.x, 0, &mut s.indexer_queries, 0, many)?;
+        self.indexer_keys.multiply(&s.x, 0, &mut s.indexer_keys, 0, many)?;
+        layers::turn(&s.keys, &self.key_norm, &s.turns, tokens, kv, size, pairs, 0, config.epsilon)?;
+        layers::turn(&s.queries, &self.query_norm, &s.turns, tokens, config.heads as u32, size, pairs, 1, config.epsilon)?;
+        layers::turn(&s.indexer_queries, &self.indexer_query_norm, &s.turns, tokens, small_heads, small, pairs, 0, config.epsilon)?;
+        layers::append(&s.keys, keys, tokens, kv, size, at, capacity)?;
+        layers::append(&s.values, values, tokens, kv, size, at, capacity)?;
+        layers::group_keys(
+            &s.indexer_keys, &self.indexer_key_norm, &s.group_turns, groups, sums, tokens, at, small, pairs, group, rooms, config.epsilon,
+        )?;
+        layers::choose(&s.indexer_queries, groups, &s.scores, &s.chosen, tokens, at, small_heads, small, group, most as u32, rooms)?;
+        layers::attend(
+            &s.queries, keys, values, &s.chosen, &s.weights, &s.parts, &s.wide, tokens, at, kv, config.heads as u32 / kv, size, capacity,
+            group, most as u32, chunks as u32,
+        )?;
+        self.output.multiply(&s.wide, 0, &mut s.y, 0, many)?;
+        Ok(())
+    }
+}
+
+pub struct Table {
+    key: Matrix,
+    value: Matrix,
+    key_norm: Buffer,
+    query_norm: Buffer,
+    conv_norm: Buffer,
+    conv: Buffer,
+}
+
+impl Table {
+    #[unconfined]
+    pub fn read(config: &Config, loader: &Loader, name: &impl Fn(&str) -> String) -> Result<Table, CardError> {
+        let wide = config.hidden * config.streams;
+        let found = config.table_sizes.len() * config.table_width;
+        Ok(Table {
+            key: loader.matrix(&name("ple_key.weight"), found, wide)?,
+            value: loader.matrix(&name("ple_value.weight"), found, config.hidden)?,
+            key_norm: loader.numbers(&name("ple_norm_key.weight"), wide, 1)?,
+            query_norm: loader.numbers(&name("ple_norm_query.weight"), wide, 1)?,
+            conv_norm: loader.numbers(&name("ple_norm_conv.weight"), wide, 1)?,
+            conv: loader.numbers(&name("ple_conv1d.weight"), config.table_kernel, wide)?,
+        })
+    }
+
+    /// From the rows in `found` and the streams to `gated`.
+    pub fn run(&self, config: &Config, s: &mut Scratch, recent: &Buffer, n: usize) -> Result<(), CardError> {
+        let (tokens, streams, hidden) = (n as u32, config.streams as u32, config.hidden as u32);
+        self.key.multiply(&s.found, 0, &mut s.table_keys, 0, n as u64)?;
+        self.value.multiply(&s.found, 0, &mut s.table_values, 0, n as u64)?;
+        layers::norm(&s.table_keys, &self.key_norm, &s.table_keys, tokens, streams, hidden, config.epsilon)?;
+        layers::norm(&s.streams, &self.query_norm, &s.table_queries, tokens, streams, hidden, config.epsilon)?;
+        layers::table_gate(&s.table_keys, &s.table_queries, &s.table_values, &s.gated, tokens, streams, hidden)?;
+        layers::norm(&s.gated, &self.conv_norm, &s.other, tokens, streams, hidden, config.epsilon)?;
+        let wide = streams * hidden;
+        layers::convolve(&s.other, recent, &self.conv, &s.near, wide, tokens, wide, config.table_kernel as u32, config.ngram as u32)?;
+        layers::add(&s.gated, &s.near, tokens * wide)?;
+        Ok(())
+    }
+}

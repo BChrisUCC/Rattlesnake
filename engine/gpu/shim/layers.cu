@@ -1,0 +1,449 @@
+// The parts of the layers that aren't products with packed matrices. `n` is always the number of tokens.
+#include "shim.h"
+#include <math.h>
+
+#define LANES 32
+__device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float warp_sum(float x) {
+    for (int far = 16; far; far >>= 1) x += __shfl_xor_sync(0xffffffffu, x, far);
+    return x;
+}
+// The sum over a whole block, for each thread. `share` has a float for each warp.
+__device__ __forceinline__ float block_sum(float x, float *share) {
+    x = warp_sum(x);
+    int warps = blockDim.x / LANES;
+    if (warps == 1) return x;
+    __syncthreads();
+    if (threadIdx.x % LANES == 0) share[threadIdx.x / LANES] = x;
+    __syncthreads();
+    float sum = 0;
+    for (int i = 0; i < warps; i++) sum += share[i];
+    return sum;
+}
+
+// Divides each run of `size` by the root of its mean square. The weights repeat after `groups` runs.
+__global__ void norm(const float *x, const float *weights, float *out, int groups, int size, float epsilon) {
+    __shared__ float share[8];
+    size_t at = ((size_t)blockIdx.y * groups + blockIdx.x) * size;
+    float sum = 0;
+    for (int i = threadIdx.x; i < size; i += blockDim.x) sum = fmaf(x[at + i], x[at + i], sum);
+    float by = 1.0f / sqrtf(block_sum(sum, share) / size + epsilon);
+    for (int i = threadIdx.x; i < size; i += blockDim.x) out[at + i] = x[at + i] * by * weights[blockIdx.x * size + i];
+}
+
+// Hyper-connections: the low rank's input to the second product, and what share of the result each stream gets.
+__global__ void mix_low(const float *both, float *low, float *shares, int rank, int streams) {
+    const float *own = both + (size_t)blockIdx.x * (rank + (shares ? streams : 0));
+    float by = 1.0f / streams;
+    for (int i = threadIdx.x; i < rank; i += blockDim.x) {
+        float x = own[i] * by;
+        low[(size_t)blockIdx.x * rank + i] = x * sigmoid(x);
+    }
+    if (shares && threadIdx.x < streams) shares[(size_t)blockIdx.x * streams + threadIdx.x] = 2.0f * sigmoid(own[rank + threadIdx.x] * by);
+}
+
+__global__ void mix_sum(const float *gates, const float *normed, float *out, int streams, int hidden) {
+    size_t at = (size_t)blockIdx.x * streams * hidden;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        float sum = 0;
+        for (int s = 0; s < streams; s++) sum += sigmoid(gates[at + s * hidden + i]) * normed[at + s * hidden + i];
+        out[(size_t)blockIdx.x * hidden + i] = sum * (1.0f / streams);
+    }
+}
+
+__global__ void inject(float *streams_of, const float *results, const float *shares, int streams, int hidden) {
+    float share = shares[(size_t)blockIdx.y * streams + blockIdx.x];
+    float *to = streams_of + ((size_t)blockIdx.y * streams + blockIdx.x) * hidden;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) to[i] = fmaf(results[(size_t)blockIdx.y * hidden + i], share, to[i]);
+}
+
+// Each thread has one channel. `recent` holds the inputs of the (kernel - 1) * step tokens before, the oldest first.
+__global__ void convolve(const float *x, int stride, float *recent, const float *weights, float *out, int n, int wide, int kernel, int step) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x, before = (kernel - 1) * step;
+    if (c >= wide) return;
+    for (int t = 0; t < n; t++) {
+        float sum = 0;
+        for (int k = 0; k < kernel; k++) {
+            int at = t + k * step - before;
+            float in = at < 0 ? recent[(size_t)(at + before) * wide + c] : x[(size_t)at * stride + c];
+            sum = fmaf(in, weights[c * kernel + k], sum);
+        }
+        out[(size_t)t * wide + c] = sum * sigmoid(sum);
+    }
+    // Goes upwards, so no row is overwritten before it is read.
+    for (int r = 0; r < before; r++) {
+        int at = n + r - before;
+        recent[(size_t)r * wide + c] = at < 0 ? recent[(size_t)(at + before) * wide + c] : x[(size_t)at * stride + c];
+    }
+}
+
+// One block has one value head, and a thread for each column of its memory. The tokens follow each other.
+__global__ void delta(const float *qkv, const float *gates, int gate_stride, const float *rates, float *memory, const float *fade,
+                      const float *bias, const float *weights, float *out, int n, int key_heads, int value_heads, int size, float epsilon) {
+    __shared__ float query[256], key[256], share[8];
+    int head = blockIdx.x, j = threadIdx.x;
+    float *own = memory + (size_t)head * size * size;
+    for (int t = 0; t < n; t++) {
+        const float *in = qkv + (size_t)t * (2 * key_heads + value_heads) * size;
+        float q = in[(head % key_heads) * size + j], k = in[(key_heads + head % key_heads) * size + j];
+        float value = in[(2 * key_heads + head) * size + j];
+        q *= 1.0f / sqrtf(block_sum(q * q, share) + 1e-6f);
+        k *= 1.0f / sqrtf(block_sum(k * k, share) + 1e-6f);
+        q *= 1.0f / sqrtf((float)size);
+        __syncthreads();
+        query[j] = q;
+        key[j] = k;
+        __syncthreads();
+        float correct = sigmoid(rates[(size_t)t * 2 * value_heads + head]);
+        float y = rates[(size_t)t * 2 * value_heads + value_heads + head] + bias[head];
+        float kept = expf(fade[head] * (fmaxf(y, 0.0f) + log1pf(expf(-fabsf(y)))));
+        float change = value;
+        for (int i = 0; i < size; i++) change = fmaf(own[i * size + j] * kept, -key[i], change);
+        change *= correct;
+        float read = 0;
+        for (int i = 0; i < size; i++) {
+            float m = fmaf(change, key[i], own[i * size + j] * kept);
+            own[i * size + j] = m;
+            read = fmaf(m, query[i], read);
+        }
+        float by = 1.0f / sqrtf(block_sum(read * read, share) / size + epsilon);
+        out[((size_t)t * value_heads + head) * size + j] = read * by * weights[j] * sigmoid(gates[(size_t)t * gate_stride + head * size + j]);
+    }
+}
+
+// Normalizes runs of `size` and turns them by their token's angles. With `gated`, after each run comes a gate, which gets
+// a sigmoid. `turns` has the cosines and then the sines of each token.
+__global__ void turn(float *x, const float *weights, const float *turns, int runs, int size, int pairs, int gated, float epsilon) {
+    __shared__ float own[1024], share[32];
+    int i = threadIdx.x;
+    float *run = x + ((size_t)blockIdx.y * runs + blockIdx.x) * size * (1 + gated);
+    const float *angle = turns + (size_t)blockIdx.y * 2 * pairs;
+    float v = run[i];
+    v = v * (1.0f / sqrtf(block_sum(v * v, share) / size + epsilon)) * weights[i];
+    __syncthreads();
+    own[i] = v;
+    __syncthreads();
+    if (i < pairs) v = own[i] * angle[i] - own[i + pairs] * angle[pairs + i];
+    else if (i < 2 * pairs) v = own[i] * angle[i - pairs] + own[i - pairs] * angle[i];
+    run[i] = v;
+    if (gated) run[size + i] = sigmoid(run[size + i]);
+}
+
+// Appends the tokens' keys and values to those of their head.
+__global__ void append(const float *x, float *cache, int heads, int size, int before, int capacity) {
+    cache[((size_t)blockIdx.x * capacity + before + blockIdx.y) * size + threadIdx.x] =
+        x[((size_t)blockIdx.y * heads + blockIdx.x) * size + threadIdx.x];
+}
+
+// The mean of each whole group's keys, normalized and turned by its first token's angles. `sum` has the unfinished group.
+__global__ void group_keys(const float *x, const float *weights, const float *turns, float *groups, float *sums, int n, int before,
+                           int size, int pairs, int group, float epsilon) {
+    __shared__ float own[1024], share[32];
+    int i = threadIdx.x, done = 0;
+    float sum = sums[i];
+    for (int t = 0; t < n; t++) {
+        sum += x[(size_t)t * size + i];
+        if ((before + t + 1) % group) continue;
+        const float *angle = turns + (size_t)done++ * 2 * pairs;
+        float v = sum * (1.0f / group);
+        v = v * (1.0f / sqrtf(block_sum(v * v, share) / size + epsilon)) * weights[i];
+        __syncthreads();
+        own[i] = v;
+        __syncthreads();
+        if (i < pairs) v = own[i] * angle[i] - own[i + pairs] * angle[pairs + i];
+        else if (i < 2 * pairs) v = own[i] * angle[i - pairs] + own[i - pairs] * angle[i];
+        groups[(size_t)((before + t + 1) / group - 1) * size + i] = v;
+        sum = 0;
+    }
+    sums[i] = sum;
+}
+
+// How well each group fits a token: a warp for each group.
+__global__ void score(const float *queries, const float *groups, float *scores, int heads, int size, int before, int group, int most, int room) {
+    int token = blockIdx.y, whole = (before + token + 1) / group;
+    int g = blockIdx.x * (blockDim.x / LANES) + threadIdx.x / LANES, lane = threadIdx.x % LANES;
+    if (whole <= most || g >= whole) return;
+    float total = 0;
+    for (int h = 0; h < heads; h++) {
+        float sum = 0;
+        for (int i = lane; i < size; i += LANES) sum = fmaf(queries[((size_t)token * heads + h) * size + i], groups[(size_t)g * size + i], sum);
+        total += fmaxf(warp_sum(sum), 0.0f);
+    }
+    if (lane == 0) scores[(size_t)token * room + g] = total;
+}
+
+// Lists the `most` best groups in their order. The earlier group wins a tie. Scores aren't negative, so that their bits
+// have the same order. The first number of a token's list says how many there are.
+__global__ void choose(const float *scores, uint32_t *chosen, int before, int group, int most, int room) {
+    __shared__ uint32_t counts[256], threshold, ties, marks[8];
+    int token = blockIdx.x, whole = (before + token + 1) / group, tid = threadIdx.x;
+    uint32_t *list = chosen + (size_t)token * (most + 1);
+    if (whole <= most) {
+        if (tid == 0) list[0] = whole;
+        for (int i = tid; i < whole; i += 256) list[1 + i] = i;
+        return;
+    }
+    const uint32_t *bits = (const uint32_t *)scores + (size_t)token * room;
+    uint32_t prefix = 0, need = most;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        counts[tid] = 0;
+        __syncthreads();
+        for (int i = tid; i < whole; i += 256) {
+            uint32_t b = bits[i];
+            if (shift == 24 || b >> (shift + 8) == prefix) atomicAdd(&counts[(b >> shift) & 255], 1);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int digit = 255;
+            while (digit > 0 && counts[digit] < need) need -= counts[digit--];
+            threshold = (prefix << 8) | digit;
+            ties = need;
+        }
+        __syncthreads();
+        prefix = threshold;
+        need = ties;
+        __syncthreads();
+    }
+    uint32_t written = 0, equal = 0, lane = 1u << (tid % LANES), under = lane - 1;
+    for (int start = 0; start < whole; start += 256) {
+        int i = start + tid;
+        uint32_t b = i < whole ? bits[i] : 0;
+        bool same = i < whole && b == prefix;
+        // Two counts over the threads before this one: first of ties, then of all that are taken.
+        uint32_t ranks[2], totals[2];
+        bool flag = same;
+        for (int round = 0; round < 2; round++) {
+            uint32_t mask = __ballot_sync(0xffffffffu, flag);
+            __syncthreads();
+            if (tid % LANES == 0) marks[tid / LANES] = __popc(mask);
+            __syncthreads();
+            ranks[round] = __popc(mask & under);
+            totals[round] = 0;
+            for (int w = 0; w < 8; w++) {
+                if (w < tid / LANES) ranks[round] += marks[w];
+                totals[round] += marks[w];
+            }
+            if (round == 0) flag = i < whole && (b > prefix || (same && equal + ranks[0] < need));
+        }
+        if (flag) list[1 + written + ranks[1]] = i;
+        equal += totals[0];
+        written += totals[1];
+    }
+    if (tid == 0) list[0] = written;
+}
+
+// The place of a token's j-th chosen token, or -1 after the last. The tokens after the last whole group always count.
+__device__ __forceinline__ int chosen_at(const uint32_t *list, int j, int tokens, int group) {
+    int grouped = list[0] * group;
+    if (j < grouped) return list[1 + j / group] * group + j % group;
+    int at = tokens / group * group + j - grouped;
+    return at < tokens ? at : -1;
+}
+#define KEYS 64
+
+// The products of 64 keys with the queries of all heads that share them. A warp has a key.
+__global__ void match(const float *queries, const float *cache, const uint32_t *chosen, float *weights, int before, int heads,
+                      int shared, int size, int capacity, int group, int most, int room) {
+    int token = blockIdx.z, kv = blockIdx.y, lane = threadIdx.x % LANES;
+    const uint32_t *list = chosen + (size_t)token * (most + 1);
+    float root = 1.0f / sqrtf((float)size);
+    for (int j = blockIdx.x * KEYS + threadIdx.x / LANES; j < (blockIdx.x + 1) * KEYS; j += blockDim.x / LANES) {
+        int at = chosen_at(list, j, before + token + 1, group);
+        if (at < 0) return;
+        const float4 *key = (const float4 *)(cache + ((size_t)kv * capacity + at) * size);
+        for (int h = kv * shared; h < (kv + 1) * shared; h++) {
+            const float4 *query = (const float4 *)(queries + ((size_t)token * heads + h) * 2 * size);
+            float sum = 0;
+            for (int i = lane; i < size / 4; i += LANES) {
+                float4 a = key[i], b = query[i];
+                sum = fmaf(a.w, b.w, fmaf(a.z, b.z, fmaf(a.y, b.y, fmaf(a.x, b.x, sum))));
+            }
+            sum = warp_sum(sum);
+            if (lane == 0) weights[((size_t)token * heads + h) * room + j] = sum * root;
+        }
+    }
+}
+
+__global__ void soften(const uint32_t *chosen, float *weights, int before, int heads, int group, int most, int room) {
+    __shared__ float share[8];
+    int token = blockIdx.y, tokens = before + token + 1;
+    int count = chosen[(size_t)token * (most + 1)] * group + tokens % group;
+    float *own = weights + ((size_t)token * heads + blockIdx.x) * room;
+    float best = -INFINITY;
+    for (int j = threadIdx.x; j < count; j += blockDim.x) best = fmaxf(best, own[j]);
+    for (int far = 16; far; far >>= 1) best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, far));
+    if (threadIdx.x % LANES == 0) share[threadIdx.x / LANES] = best;
+    __syncthreads();
+    for (int w = 0; w < blockDim.x / LANES; w++) best = fmaxf(best, share[w]);
+    float sum = 0;
+    for (int j = threadIdx.x; j < count; j += blockDim.x) sum += own[j] = expf(own[j] - best);
+    float by = 1.0f / block_sum(sum, share);
+    for (int j = threadIdx.x; j < count; j += blockDim.x) own[j] *= by;
+}
+
+// What 64 values add to each head. A thread has one number of them.
+__global__ void collect(const float *cache, const uint32_t *chosen, const float *weights, float *parts, int before, int heads,
+                        int shared, int size, int capacity, int group, int most, int room) {
+    __shared__ float own[8][KEYS];
+    __shared__ int places[KEYS];
+    int token = blockIdx.z, kv = blockIdx.y, first = blockIdx.x * KEYS, i = threadIdx.x;
+    const uint32_t *list = chosen + (size_t)token * (most + 1);
+    for (int at = i; at < KEYS * shared; at += blockDim.x)
+        own[at / KEYS][at % KEYS] = weights[((size_t)token * heads + kv * shared + at / KEYS) * room + first + at % KEYS];
+    if (i < KEYS) places[i] = chosen_at(list, first + i, before + token + 1, group);
+    __syncthreads();
+    float sums[8] = {};
+    for (int j = 0; j < KEYS && places[j] >= 0; j++) {
+        float value = cache[((size_t)kv * capacity + places[j]) * size + i];
+        for (int h = 0; h < shared; h++) sums[h] = fmaf(own[h][j], value, sums[h]);
+    }
+    for (int h = 0; h < shared; h++) parts[(((size_t)token * heads + kv * shared + h) * gridDim.x + blockIdx.x) * size + i] = sums[h];
+}
+
+__global__ void gather(const float *parts, const float *queries, float *out, int heads, int size, int count) {
+    size_t head = (size_t)blockIdx.y * heads + blockIdx.x;
+    float sum = 0;
+    for (int p = 0; p < count; p++) sum += parts[(head * count + p) * size + threadIdx.x];
+    out[head * size + threadIdx.x] = sum * queries[(head * 2 + 1) * size + threadIdx.x];
+}
+
+// The lookup table: each stream takes as much of the value as its key fits its query. `gated` is added to the streams later.
+__global__ void table_gate(const float *keys, const float *queries, const float *values, float *gated, int streams, int hidden) {
+    __shared__ float share[8];
+    size_t at = ((size_t)blockIdx.y * streams + blockIdx.x) * hidden;
+    float sum = 0;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) sum = fmaf(keys[at + i], queries[at + i], sum);
+    float fits = block_sum(sum, share) / sqrtf((float)hidden), root = sqrtf(fmaxf(fabsf(fits), 1e-6f));
+    float gate = sigmoid(fits > 0 ? root : fits < 0 ? -root : 0.0f);
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) gated[at + i] = values[(size_t)blockIdx.y * hidden + i] * gate;
+}
+
+__global__ void add(float *to, const float *from, uint64_t count) {
+    for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < count; i += (uint64_t)gridDim.x * blockDim.x) to[i] += from[i];
+}
+
+#define START(it)                                                                                              \
+    cudaError_t error = cudaSetDevice(it->device);                                                             \
+    if (error) return error;
+#define F(it) ((float *)(it)->address)
+#define U(it) ((uint32_t *)(it)->address)
+#define REFUSE_IF(what)                                                                                        \
+    if (what) return cudaErrorInvalidValue;
+
+extern "C" {
+
+uint32_t shim_norm(const Allocation *x, const Allocation *weights, const Allocation *out, uint32_t n, uint32_t groups, uint32_t size, float epsilon) {
+    START(x)
+    norm<<<dim3(groups, n), 256>>>(F(x), F(weights), F(out), groups, size, epsilon);
+    return cudaGetLastError();
+}
+
+uint32_t shim_mix_low(const Allocation *both, const Allocation *low, const Allocation *shares, uint32_t n, uint32_t rank, uint32_t streams) {
+    REFUSE_IF(streams > 256)
+    START(both)
+    mix_low<<<n, 256>>>(F(both), F(low), F(shares), rank, streams);
+    return cudaGetLastError();
+}
+
+// The last mixer makes no shares.
+uint32_t shim_mix_low_last(const Allocation *both, const Allocation *low, uint32_t n, uint32_t rank, uint32_t streams) {
+    START(both)
+    mix_low<<<n, 256>>>(F(both), F(low), nullptr, rank, streams);
+    return cudaGetLastError();
+}
+
+uint32_t shim_mix_sum(const Allocation *gates, const Allocation *normed, const Allocation *out, uint32_t n, uint32_t streams, uint32_t hidden) {
+    START(gates)
+    mix_sum<<<n, 256>>>(F(gates), F(normed), F(out), streams, hidden);
+    return cudaGetLastError();
+}
+
+uint32_t shim_inject(const Allocation *to, const Allocation *results, const Allocation *shares, uint32_t n, uint32_t streams, uint32_t hidden) {
+    START(to)
+    inject<<<dim3(streams, n), 256>>>(F(to), F(results), F(shares), streams, hidden);
+    return cudaGetLastError();
+}
+
+uint32_t shim_convolve(const Allocation *x, uint32_t stride, const Allocation *recent, const Allocation *weights, const Allocation *out,
+                       uint32_t n, uint32_t wide, uint32_t kernel, uint32_t step) {
+    START(x)
+    convolve<<<(wide + 255) / 256, 256>>>(F(x), stride, F(recent), F(weights), F(out), n, wide, kernel, step);
+    return cudaGetLastError();
+}
+
+// `projected` has the queries, keys and values and then the gates of each token.
+uint32_t shim_delta(const Allocation *qkv, const Allocation *projected, const Allocation *rates, const Allocation *memory,
+                    const Allocation *fade, const Allocation *bias, const Allocation *weights, const Allocation *out, uint32_t n,
+                    uint32_t key_heads, uint32_t value_heads, uint32_t size, float epsilon) {
+    REFUSE_IF(size % LANES || size > 256)
+    REFUSE_IF(!key_heads)
+    START(qkv)
+    uint32_t wide = (2 * key_heads + value_heads) * size;
+    delta<<<value_heads, size>>>(F(qkv), F(projected) + wide, wide + value_heads * size, F(rates), F(memory), F(fade), F(bias),
+                                 F(weights), F(out), n, key_heads, value_heads, size, epsilon);
+    return cudaGetLastError();
+}
+
+uint32_t shim_turn(const Allocation *x, const Allocation *weights, const Allocation *turns, uint32_t n, uint32_t runs, uint32_t size,
+                   uint32_t pairs, uint32_t gated, float epsilon) {
+    REFUSE_IF(size % LANES || size > 1024)
+    START(x)
+    turn<<<dim3(runs, n), size>>>(F(x), F(weights), F(turns), runs, size, pairs, gated, epsilon);
+    return cudaGetLastError();
+}
+
+uint32_t shim_append(const Allocation *x, const Allocation *cache, uint32_t n, uint32_t heads, uint32_t size, uint32_t before, uint32_t capacity) {
+    REFUSE_IF(size > 1024)
+    START(x)
+    append<<<dim3(heads, n), size>>>(F(x), F(cache), heads, size, before, capacity);
+    return cudaGetLastError();
+}
+
+uint32_t shim_group_keys(const Allocation *x, const Allocation *weights, const Allocation *turns, const Allocation *groups,
+                         const Allocation *sums, uint32_t n, uint32_t before, uint32_t size, uint32_t pairs, uint32_t group, float epsilon) {
+    REFUSE_IF(size % LANES || size > 1024 || !group)
+    START(x)
+    group_keys<<<1, size>>>(F(x), F(weights), F(turns), F(groups), F(sums), n, before, size, pairs, group, epsilon);
+    return cudaGetLastError();
+}
+
+// `room` is how many groups `scores` can hold for each token.
+uint32_t shim_choose(const Allocation *queries, const Allocation *groups, const Allocation *scores, const Allocation *chosen, uint32_t n,
+                     uint32_t before, uint32_t heads, uint32_t size, uint32_t group, uint32_t most, uint32_t room) {
+    REFUSE_IF(!group)
+    START(queries)
+    uint32_t whole = (before + n) / group;
+    if (whole > most) score<<<dim3((whole + 7) / 8, n), 256>>>(F(queries), F(groups), F(scores), heads, size, before, group, most, room);
+    choose<<<n, 256>>>(F(scores), U(chosen), before, group, most, room);
+    return cudaGetLastError();
+}
+
+// `shared` heads of queries share a head of keys and values. `chunks` times 64 is how many tokens a head can attend to.
+uint32_t shim_attend(const Allocation *queries, const Allocation *keys, const Allocation *values, const Allocation *chosen,
+                     const Allocation *weights, const Allocation *parts, const Allocation *out, uint32_t n, uint32_t before, uint32_t kv_heads,
+                     uint32_t shared, uint32_t size, uint32_t capacity, uint32_t group, uint32_t most, uint32_t chunks) {
+    REFUSE_IF(size % 128 || size > 1024 || shared > 8 || !group)
+    START(queries)
+    uint32_t heads = kv_heads * shared, room = chunks * KEYS, count = (before + n + KEYS - 1) / KEYS;
+    if (count > chunks) count = chunks;
+    match<<<dim3(count, kv_heads, n), 256>>>(F(queries), F(keys), U(chosen), F(weights), before, heads, shared, size, capacity, group, most, room);
+    soften<<<dim3(heads, n), 256>>>(U(chosen), F(weights), before, heads, group, most, room);
+    collect<<<dim3(count, kv_heads, n), size>>>(F(values), U(chosen), F(weights), F(parts), before, heads, shared, size, capacity, group, most, room);
+    gather<<<dim3(heads, n), size>>>(F(parts), F(queries), F(out), heads, size, count);
+    return cudaGetLastError();
+}
+
+uint32_t shim_table_gate(const Allocation *keys, const Allocation *queries, const Allocation *values, const Allocation *gated, uint32_t n,
+                         uint32_t streams, uint32_t hidden) {
+    START(keys)
+    table_gate<<<dim3(streams, n), 256>>>(F(keys), F(queries), F(values), F(gated), streams, hidden);
+    return cudaGetLastError();
+}
+
+uint32_t shim_add(const Allocation *to, const Allocation *from, uint32_t count) {
+    START(to)
+    add<<<(count + 255) / 256 < 4096 ? (count + 255) / 256 : 4096, 256>>>(F(to), F(from), count);
+    return cudaGetLastError();
+}
+
+}

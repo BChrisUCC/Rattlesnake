@@ -1,0 +1,104 @@
+#![dialect(Rust)]
+//! Room on one card for the values between the kernels.
+
+use gpu::{Buffer, CudaError};
+use qwen4::Config;
+
+pub struct Scratch {
+    pub streams: Buffer,
+    pub normed: Buffer,
+    pub both: Buffer,
+    pub low: Buffer,
+    pub shares: Buffer,
+    pub gates: Buffer,
+    pub x: Buffer,
+    pub y: Buffer,
+    pub projected: Buffer,
+    pub qkv: Buffer,
+    pub rates: Buffer,
+    pub wide: Buffer,
+    pub queries: Buffer,
+    pub keys: Buffer,
+    pub values: Buffer,
+    pub indexer_queries: Buffer,
+    pub indexer_keys: Buffer,
+    pub turns: Buffer,
+    pub group_turns: Buffer,
+    pub scores: Buffer,
+    pub chosen: Buffer,
+    pub weights: Buffer,
+    pub parts: Buffer,
+    pub router: Buffer,
+    pub experts: Buffer,
+    pub slots: Buffer,
+    pub expert_shares: Buffer,
+    pub inner: Buffer,
+    pub shared_scores: Buffer,
+    pub shared_shares: Buffer,
+    /// Slot 0 for each token, for the shared expert.
+    pub zeros: Buffer,
+    pub found: Buffer,
+    pub table_keys: Buffer,
+    pub table_queries: Buffer,
+    pub table_values: Buffer,
+    pub gated: Buffer,
+    pub near: Buffer,
+    pub other: Buffer,
+}
+
+/// How many groups the indexer may choose, and for how many times 64 tokens attention needs room.
+pub fn most_and_chunks(config: &Config) -> (usize, usize) {
+    let most = config.indexer_budget / config.group;
+    (most, ((most + 1) * config.group + 63) / 64)
+}
+
+impl Scratch {
+    /// For up to `n` tokens at once, and texts of up to `context` tokens.
+    pub fn new(config: &Config, device: i32, n: usize, context: usize) -> Result<Scratch, CudaError> {
+        let floats = |each: usize| Buffer::floats(device, (n * each) as u64);
+        let wide = config.hidden * config.streams;
+        let (keys, values) = (config.key_heads * config.state_size, config.value_heads * config.state_size);
+        let (most, chunks) = most_and_chunks(config);
+        let heads = config.heads * config.head_size;
+        Ok(Scratch {
+            streams: floats(wide)?,
+            normed: floats(wide)?,
+            both: floats(config.low_rank + config.streams)?,
+            low: floats(config.low_rank)?,
+            shares: floats(config.streams)?,
+            gates: floats(wide)?,
+            x: floats(config.hidden)?,
+            y: floats(config.hidden)?,
+            projected: floats(2 * keys + 2 * values)?,
+            qkv: floats(2 * keys + values)?,
+            rates: floats(2 * config.value_heads)?,
+            wide: floats(values.max(heads))?,
+            queries: floats(2 * heads)?,
+            keys: floats(config.kv_heads * config.head_size)?,
+            values: floats(config.kv_heads * config.head_size)?,
+            indexer_queries: floats(config.indexer_heads * config.indexer_size)?,
+            indexer_keys: floats(config.indexer_size)?,
+            turns: floats(config.rope_size)?,
+            group_turns: floats(config.rope_size)?,
+            scores: floats(context / config.group)?,
+            chosen: floats(most + 1)?,
+            weights: floats(config.heads * chunks * 64)?,
+            parts: floats(config.heads * chunks * config.head_size)?,
+            router: floats(config.experts)?,
+            experts: floats(config.experts_used)?,
+            slots: floats(config.experts_used)?,
+            expert_shares: floats(config.experts_used)?,
+            inner: floats(config.experts_used * config.expert_size)?,
+            shared_scores: floats(1)?,
+            shared_shares: floats(1)?,
+            zeros: floats(1)?,
+            found: floats(config.table_sizes.len() * config.table_width)?,
+            table_keys: floats(wide)?,
+            table_queries: floats(wide)?,
+            table_values: floats(config.hidden)?,
+            gated: floats(wide)?,
+            near: floats(wide)?,
+            other: floats(wide)?,
+        })
+    }
+}

@@ -53,6 +53,18 @@ fn rows_of(config: &Config, token: u32, before: &[u32]) -> Vec<u64> {
     rows
 }
 
+/// What the table says about each token. `before` has the tokens before them, and is brought up to date.
+#[unconfined]
+pub fn look_up(config: &Config, files: &Files, before: &mut Vec<u32>, tokens: &[u32]) -> Result<Vec<f32>, LoadError> {
+    let mut rows = Vec::new();
+    for &token in tokens {
+        rows.extend_from_slice(&rows_of(config, token, before));
+        before.remove(0);
+        before.push(token);
+    }
+    files.rows("per_layer_token_embd.weight", config.table_width, &rows)
+}
+
 impl Table {
     #[unconfined]
     pub fn read(config: &Config, files: &Files, name: &impl Fn(&str) -> String) -> Result<Table, LoadError> {
@@ -74,13 +86,7 @@ impl Table {
         &self, config: &Config, files: &Files, workers: &mut Workers, state: &mut TableState, tokens: &[u32], streams: &[f32],
     ) -> Result<Vec<f32>, LoadError> {
         let (hidden, wide) = (config.hidden, config.hidden * config.streams);
-        let mut rows = Vec::new();
-        for &token in tokens {
-            rows.extend_from_slice(&rows_of(config, token, &state.before));
-            state.before.remove(0);
-            state.before.push(token);
-        }
-        let found = files.rows("per_layer_token_embd.weight", config.table_width, &rows)?;
+        let found = look_up(config, files, &mut state.before, tokens)?;
         let found = factors(&found, self.key.columns);
         let mut keys = workers.multiply(&self.key, &found);
         let values = workers.multiply(&self.value, &found);

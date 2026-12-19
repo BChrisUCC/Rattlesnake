@@ -1,0 +1,83 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! `compare SHARD1 SHARD2 IDS LINE SPLIT EXPERTS BATCH`: reads a text (a line of token numbers) on the CPU and on the cards,
+//! and compares every part of every block. The first SPLIT blocks go to card 0. EXPERTS of each block get a slot.
+
+use cards::{Cards, Place};
+use qwen4::{Model, Sequence, Trace, Workers};
+use std::collections::BTreeMap;
+
+/// The parts of one pass. Batches follow each other.
+struct Parts {
+    values: BTreeMap<(usize, String), Vec<f32>>,
+    chosen: BTreeMap<usize, Vec<u16>>,
+}
+
+impl Trace for Parts {
+    fn see(&mut self, _: usize, block: usize, part: &str, values: &[f32]) {
+        self.values.entry((block, String::from(part))).or_default().extend_from_slice(values);
+    }
+
+    fn chose(&mut self, _: usize, block: usize, experts: &[u16]) {
+        self.chosen.entry(block).or_default().extend_from_slice(experts);
+    }
+}
+
+/// The root of the mean square error over that of the values, the worst token's one, and its cosine.
+fn compare(a: &[f32], b: &[f32], tokens: usize) -> (f64, f64, f64) {
+    assert!(a.len() == b.len() && a.len() % tokens == 0);
+    let (mut error, mut all, mut worst, mut cosine) = (0.0, 0.0, 0.0f64, 1.0f64);
+    let width = a.len() / tokens;
+    for (a, b) in a.chunks_exact(width).zip(b.chunks_exact(width)) {
+        let (mut own, mut aa, mut bb, mut ab) = (0.0, 1e-300, 1e-300, 1e-300);
+        for (&a, &b) in a.iter().zip(b) {
+            let (a, b) = (a as f64, b as f64);
+            own += (a - b) * (a - b);
+            aa += a * a;
+            bb += b * b;
+            ab += a * b;
+        }
+        worst = if own.is_nan() { f64::INFINITY } else { worst.max((own / aa).sqrt()) };
+        cosine = cosine.min(ab / (aa * bb).sqrt());
+        error += own;
+        all += aa;
+    }
+    ((error / all).sqrt(), worst, cosine)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let number = |at: usize| args[at].parse::<usize>().unwrap();
+    let mut model = Model::open(&args[1..3]).unwrap();
+    let text = std::fs::read_to_string(&args[3]).unwrap();
+    let ids: Vec<u32> = text.lines().nth(number(4)).unwrap().split_whitespace().map(|word| word.parse().unwrap()).collect();
+    let mut workers = Workers::new(8);
+    let mut cpu = Parts { values: BTreeMap::new(), chosen: BTreeMap::new() };
+    let mut sequences = [Sequence::new(&model.config)];
+    let last = model.read(&mut workers, &mut sequences, &[ids.clone()], true, &mut cpu).unwrap();
+    cpu.values.insert((model.config.blocks, String::from("final")), last[0].clone());
+    let places: Vec<Place> = (0..model.config.blocks)
+        .map(|block| Place { device: if block < number(5) { 0 } else { 1 }, experts: (0..number(6)).collect() }).collect();
+    let mut cards = Cards::load(&model, &places, number(7), 4096).unwrap();
+    let mut sequence = cards.sequence().unwrap();
+    let mut own = Parts { values: BTreeMap::new(), chosen: BTreeMap::new() };
+    cards.read(&mut model, &mut workers, &mut sequence, &ids, true, &mut own).unwrap();
+    let mut worst: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+    for ((block, part), values) in &cpu.values {
+        let (error, most, cosine) = compare(values, &own.values[&(*block, part.clone())], ids.len());
+        if block % 8 == 0 && part == "hidden" || part == "final" {
+            println!("block {block:2} {part}: relative error {error:.1e}, the worst token's {most:.1e}, its cosine at least {cosine:.9}");
+        }
+        let entry = worst.entry(part.clone()).or_insert((0.0, 0));
+        if most > entry.0 { *entry = (most, *block); }
+    }
+    for (part, (error, block)) in &worst {
+        println!("{part}: a token is off by {error:.1e} at most, in block {block}");
+    }
+    let (mut same, mut all) = (0, 0);
+    for (block, chosen) in &cpu.chosen {
+        same += chosen.iter().zip(&own.chosen[block]).filter(|(a, b)| a == b).count();
+        all += chosen.len();
+    }
+    println!("{same} of {all} expert choices are the same, {} tokens", ids.len());
+}

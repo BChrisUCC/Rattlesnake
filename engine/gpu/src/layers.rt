@@ -1,0 +1,446 @@
+//! Starts the kernels for the parts of the layers. Each function first checks that all that its kernel touches lies in the
+//! buffers, and a proof says that the kernel's contract follows. All numbers are counts, and `n` is how many tokens there are.
+
+use crate::{Allocation, Buffer, Refused, started};
+
+mod shim {
+    use crate::Allocation;
+
+    unsafe extern "C" {
+        pub safe fn shim_norm(
+            x: &Allocation, weights: &Allocation, out: &Allocation, n: u32, groups: u32, size: u32, epsilon: f32,
+        ) -> u32
+            requires {
+                (weights.now.device ≡ x.now.device)
+                × (out.now.device ≡ x.now.device)
+                × ((n * (groups * size)) * 4 ≤ x.now.len)
+                × ((groups * size) * 4 ≤ weights.now.len)
+                × ((n * (groups * size)) * 4 ≤ out.now.len)
+            };
+        pub safe fn shim_mix_low(
+            both: &Allocation, low: &Allocation, shares: &Allocation, n: u32, rank: u32, streams: u32,
+        ) -> u32
+            requires {
+                (low.now.device ≡ both.now.device)
+                × (shares.now.device ≡ both.now.device)
+                × ((n * (rank + streams)) * 4 ≤ both.now.len)
+                × ((n * rank) * 4 ≤ low.now.len)
+                × ((n * streams) * 4 ≤ shares.now.len)
+            };
+        pub safe fn shim_mix_low_last(both: &Allocation, low: &Allocation, n: u32, rank: u32, streams: u32) -> u32
+            requires {
+                (low.now.device ≡ both.now.device) × ((n * rank) * 4 ≤ both.now.len) × ((n * rank) * 4 ≤ low.now.len)
+            };
+        pub safe fn shim_mix_sum(
+            gates: &Allocation, normed: &Allocation, out: &Allocation, n: u32, streams: u32, hidden: u32,
+        ) -> u32
+            requires {
+                (normed.now.device ≡ gates.now.device)
+                × (out.now.device ≡ gates.now.device)
+                × ((n * (streams * hidden)) * 4 ≤ gates.now.len)
+                × ((n * (streams * hidden)) * 4 ≤ normed.now.len)
+                × ((n * hidden) * 4 ≤ out.now.len)
+            };
+        pub safe fn shim_inject(
+            to: &Allocation, results: &Allocation, shares: &Allocation, n: u32, streams: u32, hidden: u32,
+        ) -> u32
+            requires {
+                (results.now.device ≡ to.now.device)
+                × (shares.now.device ≡ to.now.device)
+                × ((n * (streams * hidden)) * 4 ≤ to.now.len)
+                × ((n * hidden) * 4 ≤ results.now.len)
+                × ((n * streams) * 4 ≤ shares.now.len)
+            };
+        pub safe fn shim_convolve(
+            x: &Allocation, stride: u32, recent: &Allocation, weights: &Allocation, out: &Allocation, n: u32, wide: u32, kernel: u32, step: u32,
+        ) -> u32
+            requires {
+                (recent.now.device ≡ x.now.device)
+                × (weights.now.device ≡ x.now.device)
+                × (out.now.device ≡ x.now.device)
+                × ((n * stride) * 4 ≤ x.now.len)
+                × (((kernel * step) * wide) * 4 ≤ recent.now.len)
+                × ((wide * kernel) * 4 ≤ weights.now.len)
+                × ((n * wide) * 4 ≤ out.now.len)
+                × (wide ≤ stride)
+            };
+        pub safe fn shim_delta(
+            qkv: &Allocation, projected: &Allocation, rates: &Allocation, memory: &Allocation, fade: &Allocation, bias: &Allocation, weights: &Allocation, out: &Allocation, n: u32, key_heads: u32, value_heads: u32, size: u32, epsilon: f32,
+        ) -> u32
+            requires {
+                (projected.now.device ≡ qkv.now.device)
+                × (rates.now.device ≡ qkv.now.device)
+                × (memory.now.device ≡ qkv.now.device)
+                × (fade.now.device ≡ qkv.now.device)
+                × (bias.now.device ≡ qkv.now.device)
+                × (weights.now.device ≡ qkv.now.device)
+                × (out.now.device ≡ qkv.now.device)
+                × ((n * ((2 * key_heads + value_heads) * size)) * 4 ≤ qkv.now.len)
+                × ((n * ((2 * key_heads + 2 * value_heads) * size)) * 4 ≤ projected.now.len)
+                × ((n * ((2 * value_heads))) * 4 ≤ rates.now.len)
+                × ((value_heads * (size * size)) * 4 ≤ memory.now.len)
+                × (value_heads * 4 ≤ fade.now.len)
+                × (value_heads * 4 ≤ bias.now.len)
+                × (size * 4 ≤ weights.now.len)
+                × ((n * (value_heads * size)) * 4 ≤ out.now.len)
+            };
+        pub safe fn shim_turn(
+            x: &Allocation, weights: &Allocation, turns: &Allocation, n: u32, runs: u32, size: u32, pairs: u32, gated: u32, epsilon: f32,
+        ) -> u32
+            requires {
+                (weights.now.device ≡ x.now.device)
+                × (turns.now.device ≡ x.now.device)
+                × ((n * (runs * (((1 + gated) * size)))) * 4 ≤ x.now.len)
+                × (size * 4 ≤ weights.now.len)
+                × ((n * ((2 * pairs))) * 4 ≤ turns.now.len)
+                × (2 * pairs ≤ size)
+            };
+        pub safe fn shim_append(
+            x: &Allocation, cache: &Allocation, n: u32, heads: u32, size: u32, before: u32, capacity: u32,
+        ) -> u32
+            requires {
+                (cache.now.device ≡ x.now.device)
+                × ((n * (heads * size)) * 4 ≤ x.now.len)
+                × ((heads * (capacity * size)) * 4 ≤ cache.now.len)
+                × (before + n ≤ capacity)
+            };
+        pub safe fn shim_group_keys(
+            x: &Allocation, weights: &Allocation, turns: &Allocation, groups: &Allocation, sums: &Allocation, n: u32, before: u32, size: u32, pairs: u32, group: u32, rooms: u32, epsilon: f32,
+        ) -> u32
+            requires {
+                (weights.now.device ≡ x.now.device)
+                × (turns.now.device ≡ x.now.device)
+                × (groups.now.device ≡ x.now.device)
+                × (sums.now.device ≡ x.now.device)
+                × ((n * size) * 4 ≤ x.now.len)
+                × (size * 4 ≤ weights.now.len)
+                × ((n * ((2 * pairs))) * 4 ≤ turns.now.len)
+                × ((rooms * size) * 4 ≤ groups.now.len)
+                × (size * 4 ≤ sums.now.len)
+                × (2 * pairs ≤ size)
+                × (before + n ≤ rooms * group)
+            };
+        pub safe fn shim_choose(
+            queries: &Allocation, groups: &Allocation, scores: &Allocation, chosen: &Allocation, n: u32, before: u32, heads: u32, size: u32, group: u32, most: u32, rooms: u32,
+        ) -> u32
+            requires {
+                (groups.now.device ≡ queries.now.device)
+                × (scores.now.device ≡ queries.now.device)
+                × (chosen.now.device ≡ queries.now.device)
+                × ((n * (heads * size)) * 4 ≤ queries.now.len)
+                × ((rooms * size) * 4 ≤ groups.now.len)
+                × ((n * rooms) * 4 ≤ scores.now.len)
+                × ((n * (most + 1)) * 4 ≤ chosen.now.len)
+                × (before + n ≤ rooms * group)
+            };
+        pub safe fn shim_attend(
+            queries: &Allocation, keys: &Allocation, values: &Allocation, chosen: &Allocation, weights: &Allocation, parts: &Allocation, out: &Allocation, n: u32, before: u32, kv_heads: u32, shared: u32, size: u32, capacity: u32, group: u32, most: u32, chunks: u32,
+        ) -> u32
+            requires {
+                (keys.now.device ≡ queries.now.device)
+                × (values.now.device ≡ queries.now.device)
+                × (chosen.now.device ≡ queries.now.device)
+                × (weights.now.device ≡ queries.now.device)
+                × (parts.now.device ≡ queries.now.device)
+                × (out.now.device ≡ queries.now.device)
+                × ((n * ((kv_heads * shared) * ((2 * size)))) * 4 ≤ queries.now.len)
+                × ((kv_heads * (capacity * size)) * 4 ≤ keys.now.len)
+                × ((kv_heads * (capacity * size)) * 4 ≤ values.now.len)
+                × ((n * (most + 1)) * 4 ≤ chosen.now.len)
+                × ((n * ((kv_heads * shared) * ((chunks * 64)))) * 4 ≤ weights.now.len)
+                × ((n * ((kv_heads * shared) * ((chunks * size)))) * 4 ≤ parts.now.len)
+                × ((n * ((kv_heads * shared) * size)) * 4 ≤ out.now.len)
+                × (before + n ≤ capacity)
+                × ((most + 1) * group ≤ chunks * 64)
+            };
+        pub safe fn shim_table_gate(
+            keys: &Allocation, queries: &Allocation, values: &Allocation, gated: &Allocation, n: u32, streams: u32, hidden: u32,
+        ) -> u32
+            requires {
+                (queries.now.device ≡ keys.now.device)
+                × (values.now.device ≡ keys.now.device)
+                × (gated.now.device ≡ keys.now.device)
+                × ((n * (streams * hidden)) * 4 ≤ keys.now.len)
+                × ((n * (streams * hidden)) * 4 ≤ queries.now.len)
+                × ((n * hidden) * 4 ≤ values.now.len)
+                × ((n * (streams * hidden)) * 4 ≤ gated.now.len)
+            };
+        pub safe fn shim_add(
+            to: &Allocation, from: &Allocation, count: u32,
+        ) -> u32
+            requires {
+                (from.now.device ≡ to.now.device)
+                × (count * 4 ≤ to.now.len)
+                × (count * 4 ≤ from.now.len)
+            };
+        pub safe fn shim_route(
+            scores: &Allocation, map: &Allocation, chosen: &Allocation, slots: &Allocation, shares: &Allocation, n: u32, experts: u32, used: u32,
+        ) -> u32
+            requires {
+                (map.now.device ≡ scores.now.device)
+                × (chosen.now.device ≡ scores.now.device)
+                × (slots.now.device ≡ scores.now.device)
+                × (shares.now.device ≡ scores.now.device)
+                × ((n * experts) * 4 ≤ scores.now.len)
+                × (experts * 4 ≤ map.now.len)
+                × ((n * used) * 4 ≤ chosen.now.len)
+                × ((n * used) * 4 ≤ slots.now.len)
+                × ((n * used) * 4 ≤ shares.now.len)
+            };
+        pub safe fn shim_gate_share(
+            scores: &Allocation, shares: &Allocation, n: u32,
+        ) -> u32
+            requires {
+                (shares.now.device ≡ scores.now.device)
+                × (n * 4 ≤ scores.now.len)
+                × (n * 4 ≤ shares.now.len)
+            };
+    }
+}
+
+/// Whether that many floats lie in an allocation on this card.
+pub(crate) fn fits1(it: &Allocation, device: i32, a: u64) -> bool
+    ensures { result ≡ true → (it.now.device ≡ device) × (a * 4 ≤ it.now.len) }
+{
+    let Some(bytes) = a.checked_mul(4) else { return false };
+    it.device == device && bytes <= it.len
+}
+
+pub(crate) fn fits2(it: &Allocation, device: i32, a: u64, b: u64) -> bool
+    ensures { result ≡ true → (it.now.device ≡ device) × ((a * b) * 4 ≤ it.now.len) }
+{
+    let Some(all) = a.checked_mul(b) else { return false };
+    fits1(it, device, all)
+}
+
+pub(crate) fn fits3(it: &Allocation, device: i32, a: u64, b: u64, c: u64) -> bool
+    ensures { result ≡ true → (it.now.device ≡ device) × ((a * (b * c)) * 4 ≤ it.now.len) }
+{
+    let Some(all) = b.checked_mul(c) else { return false };
+    fits2(it, device, a, all)
+}
+
+/// Normalizes `groups` runs of `size` for each token.
+pub fn norm(
+    x: &Buffer, weights: &Buffer, out: &Buffer, n: u32, groups: u32, size: u32, epsilon: f32,
+) -> Result<(), Refused> {
+    let fits = fits3(&x.it, x.it.device, n as u64, groups as u64, size as u64)
+        && fits2(&weights.it, x.it.device, groups as u64, size as u64)
+        && fits3(&out.it, x.it.device, n as u64, groups as u64, size as u64);
+    if !fits {
+        return Err(Refused::Place("norm"));
+    }
+    started(shim::shim_norm(&x.it, &weights.it, &out.it, n, groups, size, epsilon))
+}
+
+/// The low rank input of a mixer's second product, and the shares of the streams.
+pub fn mix_low(
+    both: &Buffer, low: &Buffer, shares: &Buffer, n: u32, rank: u32, streams: u32,
+) -> Result<(), Refused> {
+    let fits = fits2(&both.it, both.it.device, n as u64, rank as u64+streams as u64)
+        && fits2(&low.it, both.it.device, n as u64, rank as u64)
+        && fits2(&shares.it, both.it.device, n as u64, streams as u64);
+    if !fits {
+        return Err(Refused::Place("mix_low"));
+    }
+    started(shim::shim_mix_low(&both.it, &low.it, &shares.it, n, rank, streams))
+}
+
+/// The same for the last mixer, which makes no shares.
+pub fn mix_low_last(both: &Buffer, low: &Buffer, n: u32, rank: u32, streams: u32) -> Result<(), Refused> {
+    let fits = fits2(&both.it, both.it.device, n as u64, rank as u64) && fits2(&low.it, both.it.device, n as u64, rank as u64);
+    if !fits {
+        return Err(Refused::Place("mix_low_last"));
+    }
+    started(shim::shim_mix_low_last(&both.it, &low.it, n, rank, streams))
+}
+
+/// The mean over the streams, each with its gate.
+pub fn mix_sum(
+    gates: &Buffer, normed: &Buffer, out: &Buffer, n: u32, streams: u32, hidden: u32,
+) -> Result<(), Refused> {
+    let fits = fits3(&gates.it, gates.it.device, n as u64, streams as u64, hidden as u64)
+        && fits3(&normed.it, gates.it.device, n as u64, streams as u64, hidden as u64)
+        && fits2(&out.it, gates.it.device, n as u64, hidden as u64);
+    if !fits {
+        return Err(Refused::Place("mix_sum"));
+    }
+    started(shim::shim_mix_sum(&gates.it, &normed.it, &out.it, n, streams, hidden))
+}
+
+/// Adds results to the streams.
+pub fn inject(
+    to: &Buffer, results: &Buffer, shares: &Buffer, n: u32, streams: u32, hidden: u32,
+) -> Result<(), Refused> {
+    let fits = fits3(&to.it, to.it.device, n as u64, streams as u64, hidden as u64)
+        && fits2(&results.it, to.it.device, n as u64, hidden as u64)
+        && fits2(&shares.it, to.it.device, n as u64, streams as u64);
+    if !fits {
+        return Err(Refused::Place("inject"));
+    }
+    started(shim::shim_inject(&to.it, &results.it, &shares.it, n, streams, hidden))
+}
+
+/// Convolves each channel over the tokens, `step` tokens apart.
+pub fn convolve(
+    x: &Buffer, recent: &Buffer, weights: &Buffer, out: &Buffer, stride: u32, n: u32, wide: u32, kernel: u32, step: u32,
+) -> Result<(), Refused> {
+    let fits = fits2(&x.it, x.it.device, n as u64, stride as u64)
+        && fits2(&recent.it, x.it.device, kernel as u64*step as u64, wide as u64)
+        && fits2(&weights.it, x.it.device, wide as u64, kernel as u64)
+        && fits2(&out.it, x.it.device, n as u64, wide as u64)
+        && wide as u64 <= stride as u64;
+    if !fits {
+        return Err(Refused::Place("convolve"));
+    }
+    started(shim::shim_convolve(&x.it, stride, &recent.it, &weights.it, &out.it, n, wide, kernel, step))
+}
+
+/// The gated delta rule. `projected` has queries, keys, values and gates.
+pub fn delta(
+    qkv: &Buffer, projected: &Buffer, rates: &Buffer, memory: &Buffer, fade: &Buffer, bias: &Buffer, weights: &Buffer, out: &Buffer, n: u32, key_heads: u32, value_heads: u32, size: u32, epsilon: f32,
+) -> Result<(), Refused> {
+    let fits = fits3(&qkv.it, qkv.it.device, n as u64, 2*key_heads as u64+value_heads as u64, size as u64)
+        && fits3(&projected.it, qkv.it.device, n as u64, 2*key_heads as u64+2*value_heads as u64, size as u64)
+        && fits2(&rates.it, qkv.it.device, n as u64, 2*value_heads as u64)
+        && fits3(&memory.it, qkv.it.device, value_heads as u64, size as u64, size as u64)
+        && fits1(&fade.it, qkv.it.device, value_heads as u64)
+        && fits1(&bias.it, qkv.it.device, value_heads as u64)
+        && fits1(&weights.it, qkv.it.device, size as u64)
+        && fits3(&out.it, qkv.it.device, n as u64, value_heads as u64, size as u64);
+    if !fits {
+        return Err(Refused::Place("delta"));
+    }
+    started(shim::shim_delta(&qkv.it, &projected.it, &rates.it, &memory.it, &fade.it, &bias.it, &weights.it, &out.it, n, key_heads, value_heads, size, epsilon))
+}
+
+/// Normalizes runs of `size` and turns them by their token's angles. With `gated` at 1, a gate follows each run.
+pub fn turn(
+    x: &Buffer, weights: &Buffer, turns: &Buffer, n: u32, runs: u32, size: u32, pairs: u32, gated: u32, epsilon: f32,
+) -> Result<(), Refused> {
+    let fits = fits3(&x.it, x.it.device, n as u64, runs as u64, (1+gated as u64)*size as u64)
+        && fits1(&weights.it, x.it.device, size as u64)
+        && fits2(&turns.it, x.it.device, n as u64, 2*pairs as u64)
+        && 2*pairs as u64 <= size as u64;
+    if !fits {
+        return Err(Refused::Place("turn"));
+    }
+    started(shim::shim_turn(&x.it, &weights.it, &turns.it, n, runs, size, pairs, gated, epsilon))
+}
+
+/// Puts vectors behind those that each head has.
+pub fn append(
+    x: &Buffer, cache: &Buffer, n: u32, heads: u32, size: u32, before: u32, capacity: u32,
+) -> Result<(), Refused> {
+    let fits = fits3(&x.it, x.it.device, n as u64, heads as u64, size as u64)
+        && fits3(&cache.it, x.it.device, heads as u64, capacity as u64, size as u64)
+        && before as u64+n as u64 <= capacity as u64;
+    if !fits {
+        return Err(Refused::Place("append"));
+    }
+    started(shim::shim_append(&x.it, &cache.it, n, heads, size, before, capacity))
+}
+
+/// The indexer's key for each group of tokens that became whole.
+pub fn group_keys(
+    x: &Buffer, weights: &Buffer, turns: &Buffer, groups: &Buffer, sums: &Buffer, n: u32, before: u32, size: u32, pairs: u32, group: u32, rooms: u32, epsilon: f32,
+) -> Result<(), Refused> {
+    let fits = fits2(&x.it, x.it.device, n as u64, size as u64)
+        && fits1(&weights.it, x.it.device, size as u64)
+        && fits2(&turns.it, x.it.device, n as u64, 2*pairs as u64)
+        && fits2(&groups.it, x.it.device, rooms as u64, size as u64)
+        && fits1(&sums.it, x.it.device, size as u64)
+        && 2*pairs as u64 <= size as u64
+        && before as u64+n as u64 <= rooms as u64*group as u64;
+    if !fits {
+        return Err(Refused::Place("group_keys"));
+    }
+    started(shim::shim_group_keys(&x.it, &weights.it, &turns.it, &groups.it, &sums.it, n, before, size, pairs, group, rooms, epsilon))
+}
+
+/// The indexer's choice of groups. A token's list starts with how many there are.
+pub fn choose(
+    queries: &Buffer, groups: &Buffer, scores: &Buffer, chosen: &Buffer, n: u32, before: u32, heads: u32, size: u32, group: u32, most: u32, rooms: u32,
+) -> Result<(), Refused> {
+    let fits = fits3(&queries.it, queries.it.device, n as u64, heads as u64, size as u64)
+        && fits2(&groups.it, queries.it.device, rooms as u64, size as u64)
+        && fits2(&scores.it, queries.it.device, n as u64, rooms as u64)
+        && fits2(&chosen.it, queries.it.device, n as u64, most as u64+1)
+        && before as u64+n as u64 <= rooms as u64*group as u64;
+    if !fits {
+        return Err(Refused::Place("choose"));
+    }
+    started(shim::shim_choose(&queries.it, &groups.it, &scores.it, &chosen.it, n, before, heads, size, group, most, rooms))
+}
+
+/// Attention over the chosen tokens.
+pub fn attend(
+    queries: &Buffer, keys: &Buffer, values: &Buffer, chosen: &Buffer, weights: &Buffer, parts: &Buffer, out: &Buffer, n: u32, before: u32, kv_heads: u32, shared: u32, size: u32, capacity: u32, group: u32, most: u32, chunks: u32,
+) -> Result<(), Refused> {
+    let fits = fits3(&queries.it, queries.it.device, n as u64, kv_heads as u64*shared as u64, 2*size as u64)
+        && fits3(&keys.it, queries.it.device, kv_heads as u64, capacity as u64, size as u64)
+        && fits3(&values.it, queries.it.device, kv_heads as u64, capacity as u64, size as u64)
+        && fits2(&chosen.it, queries.it.device, n as u64, most as u64+1)
+        && fits3(&weights.it, queries.it.device, n as u64, kv_heads as u64*shared as u64, chunks as u64*64)
+        && fits3(&parts.it, queries.it.device, n as u64, kv_heads as u64*shared as u64, chunks as u64*size as u64)
+        && fits3(&out.it, queries.it.device, n as u64, kv_heads as u64*shared as u64, size as u64)
+        && before as u64+n as u64 <= capacity as u64
+        && (most as u64+1)*group as u64 <= chunks as u64*64;
+    if !fits {
+        return Err(Refused::Place("attend"));
+    }
+    started(shim::shim_attend(&queries.it, &keys.it, &values.it, &chosen.it, &weights.it, &parts.it, &out.it, n, before, kv_heads, shared, size, capacity, group, most, chunks))
+}
+
+/// How much of the table's value each stream takes.
+pub fn table_gate(
+    keys: &Buffer, queries: &Buffer, values: &Buffer, gated: &Buffer, n: u32, streams: u32, hidden: u32,
+) -> Result<(), Refused> {
+    let fits = fits3(&keys.it, keys.it.device, n as u64, streams as u64, hidden as u64)
+        && fits3(&queries.it, keys.it.device, n as u64, streams as u64, hidden as u64)
+        && fits2(&values.it, keys.it.device, n as u64, hidden as u64)
+        && fits3(&gated.it, keys.it.device, n as u64, streams as u64, hidden as u64);
+    if !fits {
+        return Err(Refused::Place("table_gate"));
+    }
+    started(shim::shim_table_gate(&keys.it, &queries.it, &values.it, &gated.it, n, streams, hidden))
+}
+
+/// Adds `from` to `to`.
+pub fn add(
+    to: &Buffer, from: &Buffer, count: u32,
+) -> Result<(), Refused> {
+    let fits = fits1(&to.it, to.it.device, count as u64)
+        && fits1(&from.it, to.it.device, count as u64);
+    if !fits {
+        return Err(Refused::Place("add"));
+    }
+    started(shim::shim_add(&to.it, &from.it, count))
+}
+
+/// The best experts of each token, their slots and their shares.
+pub fn route(
+    scores: &Buffer, map: &Buffer, chosen: &Buffer, slots: &Buffer, shares: &Buffer, n: u32, experts: u32, used: u32,
+) -> Result<(), Refused> {
+    let fits = fits2(&scores.it, scores.it.device, n as u64, experts as u64)
+        && fits1(&map.it, scores.it.device, experts as u64)
+        && fits2(&chosen.it, scores.it.device, n as u64, used as u64)
+        && fits2(&slots.it, scores.it.device, n as u64, used as u64)
+        && fits2(&shares.it, scores.it.device, n as u64, used as u64);
+    if !fits {
+        return Err(Refused::Place("route"));
+    }
+    started(shim::shim_route(&scores.it, &map.it, &chosen.it, &slots.it, &shares.it, n, experts, used))
+}
+
+/// The shared expert's share.
+pub fn gate_share(
+    scores: &Buffer, shares: &Buffer, n: u32,
+) -> Result<(), Refused> {
+    let fits = fits1(&scores.it, scores.it.device, n as u64)
+        && fits1(&shares.it, scores.it.device, n as u64);
+    if !fits {
+        return Err(Refused::Place("gate_share"));
+    }
+    started(shim::shim_gate_share(&scores.it, &shares.it, n))
+}

@@ -9,7 +9,7 @@ use crate::attention::Attention;
 use crate::streams::Mixer;
 use crate::table::Table;
 use files::{open_gguf, read_exact_at};
-use gguf::{Gguf, Tensor, check_shards};
+use gguf::{Gguf, Quant, Tensor, check_shards};
 use math::Rope;
 use memory::Budget;
 use std::fs::File;
@@ -58,18 +58,25 @@ impl Files {
         }
     }
 
-    /// All matrices of a tensor that has several of this shape.
+    /// The bytes of a tensor of this shape, still packed.
     #[unconfined]
-    pub fn several(&self, name: &str, columns: usize, rows: usize, count: usize) -> Result<Vec<Matrix>, LoadError> {
+    pub fn packed(&self, name: &str, columns: usize, rows: usize, count: usize) -> Result<(Quant, Vec<u8>), LoadError> {
         let (file, tensor) = self.find(name)?;
         if tensor.shape != [columns as u64, rows as u64, count as u64, 1] {
             return Err(LoadError::WrongShape(String::from(name)));
         }
         let mut bytes = vec![0u8; tensor.size as usize];
         match read_exact_at(file, &mut bytes, tensor.start) {
-            Ok(()) => Ok(Matrix::several(tensor.quant, columns, rows, count, bytes)),
+            Ok(()) => Ok((tensor.quant, bytes)),
             Err(_) => Err(LoadError::CantRead(String::from(name))),
         }
+    }
+
+    /// All matrices of a tensor that has several of this shape.
+    #[unconfined]
+    pub fn several(&self, name: &str, columns: usize, rows: usize, count: usize) -> Result<Vec<Matrix>, LoadError> {
+        let (quant, bytes) = self.packed(name, columns, rows, count)?;
+        Ok(Matrix::several(quant, columns, rows, count, bytes))
     }
 
     #[unconfined]
