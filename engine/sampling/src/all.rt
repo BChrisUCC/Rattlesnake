@@ -1,0 +1,119 @@
+#![dialect(Rust)]
+
+/// The filters apply in the order of the fields, as in Hugging Face's library.
+#[derive(Clone, Copy)]
+pub struct Settings {
+    /// Above 1, tokens that were there before get less likely. 1 changes nothing.
+    pub repetition_penalty: f32,
+    /// 0 always takes the best token.
+    pub temperature: f32,
+    /// How many of the best tokens stay. 0 keeps all.
+    pub top_k: usize,
+    /// The best tokens stay that together reach this probability. 1 keeps all.
+    pub top_p: f32,
+    /// Tokens stay that have this share of the best one's probability. 0 keeps all.
+    pub min_p: f32,
+}
+
+/// The tokens that may come next and their probabilities, the likeliest first. `before` has the text's tokens so far.
+/// A score that isn't a number never comes next, and the list is empty if no score is one.
+pub fn probabilities(settings: &Settings, scores: &[f32], before: &[u32]) -> Vec<(u32, f64)> {
+    let mut left: Vec<(u32, f32)> = Vec::with_capacity(scores.len());
+    for (token, &score) in scores.iter().enumerate() {
+        left.push((token as u32, if score.is_nan() { f32::NEG_INFINITY } else { score }));
+    }
+    if settings.repetition_penalty != 1.0 {
+        let mut seen = before.to_vec();
+        seen.sort();
+        seen.dedup();
+        for token in seen {
+            if let Some((_, score)) = left.get_mut(token as usize) {
+                *score = if *score < 0.0 { *score * settings.repetition_penalty } else { *score / settings.repetition_penalty };
+            }
+        }
+    }
+    let mut best = (0, f32::NEG_INFINITY);
+    for &(token, score) in &left {
+        if score > best.1 {
+            best = (token, score);
+        }
+    }
+    if best.1 == f32::NEG_INFINITY {
+        return Vec::new();
+    }
+    if settings.temperature <= 0.0 {
+        return vec![(best.0, 1.0)];
+    }
+
+    if settings.top_k > 0 && settings.top_k < left.len() {
+        // Tokens with the same score as the last one stay too.
+        let (_, last, _) = left.select_nth_unstable_by(settings.top_k - 1, |a, b| b.1.total_cmp(&a.1));
+        let least = last.1;
+        left.retain(|&(_, score)| score >= least);
+    }
+    let mut kept: Vec<(u32, f64)> = Vec::with_capacity(left.len());
+    for (token, score) in left {
+        if score != f32::NEG_INFINITY {
+            kept.push((token, ((score as f64 - best.1 as f64) / settings.temperature as f64).exp()));
+        }
+    }
+    if settings.min_p > 0.0 && settings.top_p >= 1.0 {
+        // The best token's value is 1 here.
+        kept.retain(|&(_, value)| value >= settings.min_p as f64);
+    }
+    kept.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    if settings.top_p < 1.0 {
+        let total: f64 = kept.iter().map(|&(_, value)| value).sum();
+        let mut sum = 0.0;
+        let mut count = 0;
+        for &(_, value) in &kept {
+            if count > 0 && sum >= settings.top_p as f64 * total {
+                break;
+            }
+            sum += value;
+            count += 1;
+        }
+        kept.truncate(count);
+        kept.retain(|&(_, value)| value >= settings.min_p as f64);
+    }
+    let total: f64 = kept.iter().map(|&(_, value)| value).sum();
+    for (_, value) in &mut kept {
+        *value /= total;
+    }
+    kept
+}
+
+/// Draws tokens. The same seed gives the same draws.
+pub struct Sampler {
+    pub settings: Settings,
+    state: u64,
+}
+
+impl Sampler {
+    pub fn new(settings: Settings, seed: u64) -> Sampler {
+        Sampler { settings, state: seed }
+    }
+
+    /// A number from 0 up to 1, from the generator SplitMix64.
+    fn draw(&mut self) -> f64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        (z >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// The next token, or nothing if no score is a number.
+    pub fn pick(&mut self, scores: &[f32], before: &[u32]) -> Option<u32> {
+        let left = probabilities(&self.settings, scores, before);
+        let mut rest = self.draw();
+        for &(token, probability) in &left {
+            if rest < probability {
+                return Some(token);
+            }
+            rest -= probability;
+        }
+        left.last().map(|&(token, _)| token)
+    }
+}

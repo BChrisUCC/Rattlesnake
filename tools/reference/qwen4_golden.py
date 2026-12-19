@@ -7,6 +7,7 @@ Usage: qwen4_golden.py SHARD1 SHARD2 CONFIG_JSON PROMPTS_JSON OUT_FOLDER [LAYERS
 Writes, for all prompts one after another, in FP32: hidden_NN.bin (tokens x 8192, after layer NN), final.bin (tokens x 2048),
 top.npz (the five best logits of each position, and the log-probability of the token that follows), last.npz (all logits
 of each prompt's last position), and parts_NN.npz (the input and output of each sublayer, for the prompts in DETAIL).
+It goes on after the last layer that has a parts_NN.npz, and starts itself anew when it holds too much memory.
 """
 import json, os, sys, threading, time
 import numpy as np, torch
@@ -130,7 +131,14 @@ hidden = [h.repeat(1, 1, cfg.hc_count) for h in hidden]
 def save(name, parts):
     with open(os.path.join(out, name), 'wb') as f:
         for p in parts: f.write(p[0].numpy().astype('<f4').tobytes())
-for n in range(n_layers):
+done = 0
+while os.path.exists(os.path.join(out, f'parts_{done:02d}.npz')): done += 1
+if done:
+    saved = np.memmap(os.path.join(out, f'hidden_{done - 1:02d}.bin'), '<f4', 'r').reshape(-1, cfg.hc_count * cfg.hidden_size)
+    ends = np.cumsum([i.shape[1] for i in ids]); assert len(saved) == ends[-1], 'the folder has the outputs of other prompts'
+    hidden = [torch.from_numpy(np.array(saved[e - i.shape[1]:e]))[None] for i, e in zip(ids, ends)]
+def held(): return int(next(l for l in open('/proc/self/status') if l.startswith('RssAnon')).split()[1]) >> 10
+for n in range(done, n_layers):
     t = time.time(); m = build(M.Qwen4MoeTextDecoderLayer, layer_state(n), cfg, n); parts = {}
     def keep(part):
         def hook(_, a, kw, r):
@@ -157,8 +165,9 @@ for n in range(n_layers):
     for x in threads: x.join()
     if failed: raise failed[0]
     save(f'hidden_{n:02d}.bin', hidden)
-    np.savez(os.path.join(out, f'parts_{n:02d}.npz'), **parts)
-    print(f'layer {n:2d} {m.layer_type:17s} {time.time()-t:6.1f}s  |h| {hidden[0].norm():.4f}', flush=True)
+    np.savez(os.path.join(out, 'unfinished.npz'), **parts); os.replace(os.path.join(out, 'unfinished.npz'), os.path.join(out, f'parts_{n:02d}.npz'))
+    print(f'layer {n:2d} {m.layer_type:17s} {time.time()-t:6.1f}s  |h| {hidden[0].norm():.4f}  {held()} MB', flush=True)
+    if held() > 1500: os.execv(sys.executable, [sys.executable, '-u', *sys.argv])
 if n_layers == 40:
     mixer = build(M.Qwen4MoeTextGatedResidual, {'input_mix_weight_down.weight': W('output_hc_down.weight'),
         'input_mix_weight_up.weight': W('output_hc_up.weight'), 'hc_norm.weight': W('output_hc_norm.weight') - 1}, cfg, False)

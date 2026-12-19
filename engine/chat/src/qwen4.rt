@@ -1,0 +1,200 @@
+#![dialect(Rust)]
+
+use tokenizer::Tokenizer;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+/// How long the model should think.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Effort {
+    Highest,
+    High,
+    Low,
+    Off,
+}
+
+/// A call of a function by the model. A value that isn't a string is given as JSON.
+#[derive(Clone)]
+pub struct Call {
+    pub id: Option<String>,
+    pub name: String,
+    pub arguments: Vec<(String, String)>,
+}
+
+#[derive(Clone)]
+pub struct Message {
+    pub role: Role,
+    /// Each part is made into tokens by itself.
+    pub content: Vec<String>,
+    pub reasoning: String,
+    pub calls: Vec<Call>,
+    /// For a tool's result, the call that it answers.
+    pub call_id: Option<String>,
+}
+
+struct Writer<'a> {
+    tokenizer: &'a Tokenizer,
+    tokens: Vec<u32>,
+}
+
+impl Writer<'_> {
+    fn marks(&mut self, text: &str) {
+        self.tokenizer.encode(text, true, &mut self.tokens);
+    }
+
+    fn data(&mut self, text: &str) {
+        self.tokenizer.encode(text, false, &mut self.tokens);
+    }
+}
+
+/// What Python's `strip` removes.
+fn is_space(letter: char) -> bool {
+    letter.is_whitespace() || ('\x1c'..='\x1f').contains(&letter)
+}
+
+/// The conversation's tokens. `tools` has the JSON of each tool. With `generate`, they end where the model's answer
+/// starts. Without `keep_reasoning`, answers before the last user's message lose their reasoning.
+pub fn encode(
+    tokenizer: &Tokenizer, messages: &[Message], tools: &[String], effort: Effort, generate: bool, keep_reasoning: bool,
+) -> Vec<u32> {
+    let mut out = Writer { tokenizer, tokens: Vec::new() };
+    let level = match effort {
+        Effort::Highest => "xhigh",
+        Effort::High => "high",
+        Effort::Low => "low",
+        Effort::Off => "off",
+    };
+    out.marks("<|im_start|>system\n");
+    out.data(&format!("Reasoning effort is set to {level}."));
+    if !tools.is_empty() {
+        out.marks("\n\n");
+        describe_tools(&mut out, tools);
+    }
+    out.marks("<|im_end|>\n");
+
+    let last_user = messages.iter().rposition(|message| message.role == Role::User).unwrap_or(0);
+    for at in in_order(messages) {
+        let message = &messages[at];
+        match message.role {
+            Role::System | Role::User => {
+                out.marks(if message.role == Role::User { "<|im_start|>user\n" } else { "<|im_start|>system\n" });
+                for part in &message.content {
+                    out.data(part);
+                }
+                out.marks("<|im_end|>\n");
+            }
+            Role::Tool => {
+                out.marks("<|im_start|>tool\n");
+                for part in &message.content {
+                    out.data(part);
+                }
+                out.marks("\n<|im_end|>\n");
+            }
+            Role::Assistant => answer(&mut out, message, keep_reasoning || at >= last_user),
+        }
+    }
+    if generate {
+        out.marks("<|im_start|>assistant\n");
+        out.marks("<think>");
+        if effort == Effort::Off {
+            out.marks("</think>");
+        }
+    }
+    out.tokens
+}
+
+fn answer(out: &mut Writer, message: &Message, with_reasoning: bool) {
+    out.marks("<|im_start|>assistant\n");
+    out.marks("<think>");
+    if with_reasoning {
+        out.data(message.reasoning.trim_matches(is_space));
+    }
+    out.marks("</think>");
+
+    // The space around the whole content goes, also if it fills whole parts.
+    let mut parts: Vec<&str> = message.content.iter().map(|part| part.as_str()).collect();
+    for part in parts.iter_mut() {
+        *part = part.trim_start_matches(is_space);
+        if !part.is_empty() {
+            break;
+        }
+    }
+    for part in parts.iter_mut().rev() {
+        *part = part.trim_end_matches(is_space);
+        if !part.is_empty() {
+            break;
+        }
+    }
+    for part in parts {
+        out.data(part);
+    }
+
+    for call in &message.calls {
+        out.marks("<tool_call>\n");
+        let mut body = format!("<function={}>\n", call.name);
+        for (key, value) in &call.arguments {
+            body.push_str(&format!("<parameter={key}>\n{value}\n</parameter>\n"));
+        }
+        body.push_str("</function>\n");
+        out.data(&body);
+        out.marks("</tool_call>");
+    }
+    out.marks("<|im_end|>");
+    out.marks("\n");
+}
+
+fn describe_tools(out: &mut Writer, tools: &[String]) {
+    out.marks(
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function \
+         signatures within <tools></tools> XML tags:\n<tools>\n",
+    );
+    for tool in tools {
+        out.data(tool);
+        out.marks("\n");
+    }
+    out.marks("</tools>\n\nIf you choose to call a function, use exactly this format:\n");
+    out.marks("<tool_call>\n");
+    out.data("<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n");
+    out.marks("</tool_call>");
+}
+
+/// The messages' order: neighbouring results of tools are put in the order of the calls, if each of them has one.
+fn in_order(messages: &[Message]) -> Vec<usize> {
+    let mut order = Vec::with_capacity(messages.len());
+    let mut calls: &[Call] = &[];
+    let mut at = 0;
+    while at < messages.len() {
+        if messages[at].role != Role::Tool {
+            if messages[at].role == Role::Assistant {
+                calls = &messages[at].calls;
+            }
+            order.push(at);
+            at += 1;
+            continue;
+        }
+        let mut run = Vec::new();
+        let mut all_known = true;
+        while at < messages.len() && messages[at].role == Role::Tool {
+            let place = match &messages[at].call_id {
+                Some(id) => calls.iter().position(|call| call.id.as_ref() == Some(id)),
+                None => None,
+            };
+            all_known = all_known && place.is_some();
+            run.push((place.unwrap_or(0), at));
+            at += 1;
+        }
+        if all_known {
+            run.sort();
+        }
+        for (_, at) in run {
+            order.push(at);
+        }
+    }
+    order
+}

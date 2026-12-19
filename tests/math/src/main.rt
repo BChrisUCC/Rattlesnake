@@ -1,0 +1,40 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! Runs the functions of engine/math on numbers from files, for tools/check_math.py to check.
+//! `maths X WEIGHTS OUT GROUP POSITION BASE DIMENSIONS`
+
+use math::{Rope, l2_normalize, rms_norm, sigmoid, silu, softmax, softplus};
+
+fn read(path: &str) -> Vec<f32> {
+    let bytes = std::fs::read(path).unwrap();
+    bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let x = read(&args[1]);
+    let weights = read(&args[2]);
+    let group: usize = args[4].parse().unwrap();
+    let position: usize = args[5].parse().unwrap();
+    let dimensions: usize = args[7].parse().unwrap();
+    let mut out = Vec::new();
+    let mut add = |change: &dyn Fn(&mut [f32])| {
+        let mut own = x.clone();
+        change(&mut own);
+        for value in own {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    };
+    add(&|x| rms_norm(x, &weights, group, 1e-6));
+    add(&|x| softmax(x));
+    add(&|x| Rope::apply(x, &Rope::new(args[6].parse().unwrap(), dimensions).turn(position)));
+    add(&|x| l2_normalize(x, 1e-6));
+    add(&|x| sigmoid(x));
+    add(&|x| silu(x));
+    add(&|x| {
+        for x in x {
+            *x = softplus(*x);
+        }
+    });
+    std::fs::write(&args[3], &out).unwrap();
+}
