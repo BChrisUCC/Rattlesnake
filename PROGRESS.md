@@ -51,9 +51,9 @@ These are a header read only, not the full Milestone 0 inventory or mismatch rep
 |---|---|---|
 | 0 Ground truth & feasibility | **Done**, confirmed by the owner 2026-12-18 | See below |
 | 1 Core runtime & GGUF parser | **Finished, waiting for the owner's confirmation** | See below |
-| 2 Tokenizer & CPU forward (Qwen4) | Not started | |
-| 3 Memory planner & expert cache | Not started | |
-| 4 CUDA 12.9 backend | Not started | |
+| 2 Tokenizer & CPU forward (Qwen4) | Gates passed 2026-12-18 | See below |
+| 3 Memory planner & expert cache | In progress | Planner, dispatcher and memory fit done. The cache isn't connected to the cards yet |
+| 4 CUDA 12.9 backend | In progress | Qwen4 runs on both cards and matches the CPU pass |
 | 5a Qwen4 end to end | Not started | |
 | 5b NemoChonk end to end | Not started | |
 | 6 Server, hardening, benchmarks | Not started | |
@@ -87,9 +87,46 @@ Gates (`tools/check_kernels.py`, 83 checks, on random blocks and on real tensors
 - A job for 8 threads costs 12 microseconds even if it is empty. At some hundred jobs per token that matters, so make it cheaper in Milestone 3.
 - Differences from the milestone's text: no `mmap`, `madvise`, `mlock` or pinning (accepted in the mismatch report), CPU features come from `/proc/cpuinfo` because Rattle has no `cpuid`, the arena is Rattle's own proved one under our budget, and clock, threads and sockets come from Rattle's library.
 
+### Milestone 2 detail (2026-12-18)
+Reference: the official Qwen4 code in FP32 on the dequantized GGUF weights. 24 prompts (3,559 tokens), then the same prompts
+with 32 generated tokens each and five sample texts of 2,000 tokens (14,327 tokens in all).
+
+| Gate | Limit | Result |
+|---|---|---|
+| RMSNorm, softmax, RoPE, absolute error | 1e-5 | 1.1e-6, 2.0e-7 and 2.0e-6, for inputs of size up to 10 (RoPE 2.7e-5 for inputs of size 100, which is FP32's own limit) |
+| Hidden state after each block, cosine | 0.99 | 0.99938 for the worst token of 3,559, median relative error 3.7e-6 |
+| Top token | 99% | 3,559 of 3,559 on the prompts, 14,290 of 14,327 (99.74%) with the samples |
+| Top-5 overlap | 90% | 100% on the prompts, 99.09% with the samples |
+| First 32 greedy tokens | 90% of prompts | 24 of 24 |
+| Perplexity on 10,000 tokens | 1% | 3.5445 against 3.5391, +0.15% |
+| Tokenizer | 1,000 texts | 0 of 30,016 differ |
+
+- **A few tokens are far off, and the reason is a tie.** In four of the five samples the error jumps from 1e-6 to a few percent at one
+  token, and later tokens inherit it. The worst final state has a cosine of 0.846. At the three of these tokens that were rerun, the 8th and 9th expert are 4e-7 to
+  1.5e-6 apart, where the median gap is 2.8e-2, so FP32 rounding decides. At two of the three the official code chose
+  differently in its own second run, while our two runs agree everywhere (`tools/probe/router_margin.py`).
+- Proposed tighter gates, not in force: 0.9999 for the cosine and 0.1% for the perplexity, over all tokens before the first
+  one in a text whose experts 8 and 9 are closer than 1e-5. Greedy 100% on the 24 prompts.
+- Chat template: 0 of 3,000 random conversations differ from the official encoder. Sampling: 132 of 132 settings as in transformers.
+- The RMS gap of 0.20 to llama.cpp comes from its 8-bit rounding of activations, see `docs/MISMATCH.md`.
+
+### Milestone 3, so far (2026-12-18)
+- Memory fit, measured by reading everything that belongs in RAM at 32K context: Qwen4 20.5 GB (limit 57.9), NemoChonk 48.8 GB
+  (limit 57.5). Both equal the plan to the byte, with 0 bytes of the engine in swap. While NemoChonk was read, Linux
+  moved 450 MB of other programs' memory to swap. So no overflow path from disk is needed.
+- Qwen4's lookup table stays on disk: 16 random reads a token, about 0.26 ms from the SATA SSD, instead of 11.5 GB of RAM.
+- Cache, replayed with the experts of 14,327 real tokens: 60% of the slots give 97% hits with a half-life of 128 tokens, at 3 copies
+  a token. With 81% of the slots, 99.3%. An even spread would give 60% and 81%.
+- Dispatcher: 8 experts take 0.45 ms on 8 threads (55 billion weights/s).
+
+### Milestone 4, so far (2026-12-18)
+- A proved program can call C and CUDA. Its verdict lists each C function's contract as an axiom (`tests/ffi_smoke`, `engine/gpu`).
+- Matrix kernels for all ten formats: 83 of 83 checks on each card, bit-exact unpacking, worst product error 5.1e-8 (limit 1e-4).
+- The whole model on both cards against the CPU pass: 1.1e-5 relative error at worst after the last block, all expert choices equal (two texts).
+- 24 of 24 prompts give the same 32 tokens. First speed: 26.5 tokens/s writing and 45 reading, with 140 and 240 slots, not tuned.
+
 ## Open issues / blockers
 - Rattle refuses `mmap`, `madvise`, `mlock` and `sched_setaffinity`, and has no AVX-VNNI or F16C. No verdict covers a program with both CUDA and an `asm fn`. See `docs/MISMATCH.md`, part A.
-- RMS logit gap of 0.20 between the official Qwen4 code and llama.cpp: compare per layer in Milestone 2.
 - **The CPU reaches 99 to 100 degrees within seconds when 8 cores multiply**, also after the owner's fan repair (44 when idle). The kernel had counted 366,887 package throttle events since boot. Long runs will be slower than the short ones above, so check cooling before benchmarks.
 - A `llama-server` with 54 GB of locked memory was running during these tests (not ours). Only 2 GB were free, so tests with weights of many GB are still to do.
 
