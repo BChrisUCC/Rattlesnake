@@ -1,0 +1,162 @@
+//! Products of one block with the numbers of a vector that it meets. A run's scale is applied to the run's sum, not to
+//! each weight, so these take about half the time of unpacking. The rounding differs from that of unpacked weights,
+//! which the accuracy gate allows.
+
+use crate::blocks::{high, iq4_table, low, mxfp4_table, scale_and_min, signed, times, xs_scale};
+use crate::convert::{eight, half_at, small};
+use core::simd::StdFloat;
+use core::simd::prelude::*;
+
+#[inline(always)]
+fn at(x: &[f32], start: usize) -> f32x8
+    requires { start + 8 ≤ length x.now }
+{
+    f32x8::from_slice(&x[start..start + 8])
+}
+
+/// What the eight runs' minimums add up to. `totals` has the total of the vector's numbers in each run.
+#[inline(always)]
+fn minimums(block: &[u8], totals: &[f32; 8]) -> f32x8
+    requires { 16 ≤ length block.now }
+{
+    let bytes = u8x16::from_slice(&block[0..16]);
+    let sixes = bytes.swizzle_dyn(u8x16::from_array([8, 9, 10, 11, 8, 9, 10, 11, 0, 0, 0, 0, 0, 0, 0, 0]));
+    let fours = bytes.swizzle_dyn(u8x16::from_array([12, 13, 14, 15, 12, 13, 14, 15, 0, 0, 0, 0, 0, 0, 0, 0]));
+    let first = sixes & u8x16::splat(63);
+    let second = ((sixes >> u8x16::splat(6)) << u8x16::splat(4)) | (fours >> u8x16::splat(4));
+    let is_first = u8x16::from_array([255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let all = (first & is_first) | (second & !is_first);
+    let numbers = small(all.extract::<0, 8>().cast::<u32>().cast_signed());
+    half_at(block, 2) * numbers * f32x8::from_array(*totals)
+}
+
+/// Adds the block's product to `sum`, and takes what its minimums add up to from it.
+pub fn q4_k(block: &[u8; 144], x: &[f32; 256], totals: &[f32; 8], sum: f32x8) -> f32x8 {
+    let scale = half_at(block, 0);
+    let mut sum = sum - minimums(block, totals);
+    let mut part = 0;
+    while part < 4 {
+        let (s0, _) = scale_and_min(&block[4..16], part * 2);
+        let (s1, _) = scale_and_min(&block[4..16], part * 2 + 1);
+        let (mut a, mut b) = (f32x8::splat(0.0), f32x8::splat(0.0));
+        let mut i = 0;
+        while i < 4 {
+            let bytes = eight(block, 16 + part * 32 + i * 8);
+            a = small(low(bytes)).mul_add(at(x, part * 64 + i * 8), a);
+            b = small(high(bytes)).mul_add(at(x, part * 64 + 32 + i * 8), b);
+            i += 1;
+        }
+        sum = times(scale, s0 as i32).mul_add(a, sum);
+        sum = times(scale, s1 as i32).mul_add(b, sum);
+        part += 1;
+    }
+    sum
+}
+
+pub fn q5_k(block: &[u8; 176], x: &[f32; 256], totals: &[f32; 8], sum: f32x8) -> f32x8 {
+    let scale = half_at(block, 0);
+    let sixteen = u32x8::splat(16);
+    let mut sum = sum - minimums(block, totals);
+    let mut part = 0;
+    while part < 4 {
+        let (s0, _) = scale_and_min(&block[4..16], part * 2);
+        let (s1, _) = scale_and_min(&block[4..16], part * 2 + 1);
+        let shift = u32x8::splat(part as u32 * 2);
+        let (mut a, mut b) = (f32x8::splat(0.0), f32x8::splat(0.0));
+        let mut i = 0;
+        while i < 4 {
+            // Each weight's top bit goes to place 4: the first run's from place `2 * part`, the second's from the next.
+            let tops = (eight(block, 16 + i * 8) << u32x8::splat(4)) >> shift;
+            let bytes = eight(block, 48 + part * 32 + i * 8);
+            let q0 = low(bytes) | (tops & sixteen).cast_signed();
+            let q1 = high(bytes) | ((tops >> u32x8::splat(1)) & sixteen).cast_signed();
+            a = small(q0).mul_add(at(x, part * 64 + i * 8), a);
+            b = small(q1).mul_add(at(x, part * 64 + 32 + i * 8), b);
+            i += 1;
+        }
+        sum = times(scale, s0 as i32).mul_add(a, sum);
+        sum = times(scale, s1 as i32).mul_add(b, sum);
+        part += 1;
+    }
+    sum
+}
+
+pub fn q6_k(block: &[u8; 210], x: &[f32; 256], sum: f32x8) -> f32x8 {
+    let scale = half_at(block, 208);
+    let three = u32x8::splat(3);
+    let four = u32x8::splat(4);
+    let offset = i32x8::splat(32);
+    let mut sum = sum;
+    let mut part = 0;
+    while part < 2 {
+        let mut run = 0;
+        while run < 4 {
+            let shift = u32x8::splat(run as u32 * 2);
+            let mut i = 0;
+            while i < 2 {
+                let mut own = f32x8::splat(0.0);
+                let mut j = 0;
+                while j < 2 {
+                    let bytes = eight(block, part * 64 + (run % 2) * 32 + i * 16 + j * 8);
+                    let tops = eight(block, 128 + part * 32 + i * 16 + j * 8);
+                    let bottom = if run < 2 { low(bytes) } else { high(bytes) };
+                    let q = (bottom | (((tops >> shift) & three) << four).cast_signed()) - offset;
+                    own = small(q).mul_add(at(x, part * 128 + run * 32 + i * 16 + j * 8), own);
+                    j += 1;
+                }
+                sum = times(scale, signed(block[192 + part * 8 + run * 2 + i])).mul_add(own, sum);
+                i += 1;
+            }
+            run += 1;
+        }
+        part += 1;
+    }
+    sum
+}
+
+/// The sum for sixteen bytes' low halves and then their high halves, looked up in a table.
+#[inline(always)]
+fn looked_up(bytes: &[u8], start: usize, table: u8x16, x: &[f32], from: usize) -> f32x8
+    requires { (start + 16 ≤ length bytes.now) × (from + 32 ≤ length x.now) }
+{
+    let packed = u8x16::from_slice(&bytes[start..start + 16]);
+    let a: i8x16 = table.swizzle_dyn(packed & u8x16::splat(15)).cast_signed();
+    let b: i8x16 = table.swizzle_dyn(packed >> u8x16::splat(4)).cast_signed();
+    let s0 = small(a.extract::<0, 8>().cast::<i32>()) * at(x, from);
+    let s1 = small(a.extract::<8, 8>().cast::<i32>()) * at(x, from + 8);
+    let s0 = small(b.extract::<0, 8>().cast::<i32>()).mul_add(at(x, from + 16), s0);
+    let s1 = small(b.extract::<8, 8>().cast::<i32>()).mul_add(at(x, from + 24), s1);
+    s0 + s1
+}
+
+pub fn iq4_nl(block: &[u8; 18], x: &[f32; 32], sum: f32x8) -> f32x8 {
+    half_at(block, 0).mul_add(looked_up(block, 2, iq4_table(), x, 0), sum)
+}
+
+pub fn iq4_xs(block: &[u8; 136], x: &[f32; 256], sum: f32x8) -> f32x8 {
+    let scale = half_at(block, 0);
+    let table = iq4_table();
+    let mut sum = sum;
+    let mut run = 0;
+    while run < 8 {
+        let own = looked_up(block, 8 + run * 16, table, x, run * 32);
+        sum = times(scale, xs_scale(block, run)).mul_add(own, sum);
+        run += 1;
+    }
+    sum
+}
+
+pub fn q8_0(block: &[u8; 34], x: &[f32; 32], sum: f32x8) -> f32x8 {
+    let numbers = |start: usize| -> f32x8 requires { start + 8 ≤ 34 } {
+        small(u8x8::from_slice(&block[start..start + 8]).cast_signed().cast::<i32>())
+    };
+    let s0 = numbers(2) * at(x, 0);
+    let s1 = numbers(10) * at(x, 8);
+    let s0 = numbers(18).mul_add(at(x, 16), s0);
+    let s1 = numbers(26).mul_add(at(x, 24), s1);
+    half_at(block, 0).mul_add(s0 + s1, sum)
+}
+
+pub fn mxfp4(block: &[u8; 17], x: &[f32; 32], sum: f32x8) -> f32x8 {
+    crate::blocks::mxfp4_scale(block[0]).mul_add(looked_up(block, 1, mxfp4_table(), x, 0), sum)
+}

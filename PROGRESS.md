@@ -50,7 +50,7 @@ These are a header read only, not the full Milestone 0 inventory or mismatch rep
 | Milestone | Status | Notes |
 |---|---|---|
 | 0 Ground truth & feasibility | **Done**, confirmed by the owner 2026-12-18 | See below |
-| 1 Core runtime & GGUF parser | **In progress** | |
+| 1 Core runtime & GGUF parser | **Finished, waiting for the owner's confirmation** | See below |
 | 2 Tokenizer & CPU forward (Qwen4) | Not started | |
 | 3 Memory planner & expert cache | Not started | |
 | 4 CUDA 12.9 backend | Not started | |
@@ -71,14 +71,27 @@ Done:
 - 15 of 15 of Rattle's tests pass for `cat`, `counter` and two C-call samples. The C-call samples are unproved builds. A proved binary with foreign axioms hasn't been tried.
 - The cheat sheet still has entries marked D, copied from the docs and not compiled here. Compile each before relying on it.
 
-### Milestone 1 detail
-- `Simd` speed (`bench/simd_speed`, one P core, L1, unproved): a 4-bit dot does 25 billion weights/s. RAM can feed one of 8 P cores about 8.7 billion 4-bit weights/s (39.3 GB/s over 8 cores at 4.5 bits). So `Simd` should be fast enough and no C kernels are planned. The library's int-to-float cast is 34 times slower than a conversion through the float's bits.
-- GGUF parser (`engine/gguf`), proved: total for any bytes (no panic, overflow or read out of bounds), every span lies in the header, each tensor has the size that its shape and format give, starts where the one before ends after padding, and ends inside the file. Not proved: that names and values are read as the format says. `tools/check_gguf.py` tests that against a Python reader on both models, plus 32 bad files and fuzzing.
-- File reading (`engine/files`), proved free of overflow and bad indices. Clock, sockets and threads come from Rattle's library.
+### Milestone 1 detail (2026-12-18)
+Gates (`tools/check_kernels.py`, 83 checks, on random blocks and on real tensors of both models):
+
+| Gate | Limit | Result |
+|---|---|---|
+| Unpacking, all ten formats | bit-exact | bit-exact, also for every F16 and BF16 value. `gguf-py` agrees on the real tensors |
+| Product error over the sum of absolute products, against FP64 | 1e-5 | 1.5e-7 at worst |
+| RMSNorm, softmax, RoPE | 1e-5 | **Not measured. They don't exist yet, and come with the forward pass in Milestone 2** |
+
+- Parser (`engine/gguf`): proved total and in bounds, see `TRUST.md`. It agrees with a Python reader on 988 lines for Qwen4 and 1,121 for NemoChonk, refuses 32 bad files as expected, and survives 900,000 fuzzed headers (3 seeds). Not proved: that a wrong tensor offset in a file is refused. Tests cover that.
+- Crates `files`, `kernels`, `memory`, `cpu` and `pool` are proved too. `tools/check_planted.sh`: ten of ten planted bugs refused.
+- Layer sizes: rows of any length work for plain floats, since both models have some of 3 and 4.
+- Speed with weights in RAM (0.25 GB of them, 8 threads, unpinned), in billion weights/s: Q4_K 75, Q5_K 56, Q6_K 44, IQ4_XS 76, Q8_0 38, IQ4_NL 39, MXFP4 79. That reads 36 to 42 GB/s of the 48 GB/s that the same threads read when they do nothing else, but IQ4_NL only 22. Qwen4 has that format only in its lookup table, which isn't multiplied. 16 or 24 threads gain little. So no C kernels are needed.
+- A job for 8 threads costs 12 microseconds even if it is empty. At some hundred jobs per token that matters, so make it cheaper in Milestone 3.
+- Differences from the milestone's text: no `mmap`, `madvise`, `mlock` or pinning (accepted in the mismatch report), CPU features come from `/proc/cpuinfo` because Rattle has no `cpuid`, the arena is Rattle's own proved one under our budget, and clock, threads and sockets come from Rattle's library.
 
 ## Open issues / blockers
 - Rattle refuses `mmap`, `madvise`, `mlock` and `sched_setaffinity`, and has no AVX-VNNI or F16C. No verdict covers a program with both CUDA and an `asm fn`. See `docs/MISMATCH.md`, part A.
 - RMS logit gap of 0.20 between the official Qwen4 code and llama.cpp: compare per layer in Milestone 2.
+- **The CPU reaches 99 to 100 degrees within seconds when 8 cores multiply**, also after the owner's fan repair (44 when idle). The kernel had counted 366,887 package throttle events since boot. Long runs will be slower than the short ones above, so check cooling before benchmarks.
+- A `llama-server` with 54 GB of locked memory was running during these tests (not ours). Only 2 GB were free, so tests with weights of many GB are still to do.
 
 ## Next step
-Wait for the owner's confirmation of Milestone 0. Then start Milestone 1 (core runtime and GGUF parser), and time `Simd` int-to-float casts and `dot` early, since slow ones would change the kernel plan.
+Wait for the owner's confirmation of Milestone 1. Then Milestone 2: tokenizer and CPU forward pass for Qwen4, with the RMSNorm, softmax and RoPE gates.

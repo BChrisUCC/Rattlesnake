@@ -1,0 +1,177 @@
+//! threads check: tests the pool, the CPU list, the budget, the arena, the clock and sockets.
+//! threads speed THREADS GIGABYTES SECONDS [TYPE]...: multiplies rows of random weights that are in RAM.
+
+#![targets("x86_64-linux")]
+
+use core::hint::black_box;
+use gguf::Quant;
+use pool::{Pool, Work};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
+
+#[derive(Drop)]
+enum Job {
+    /// Counts how often each task runs.
+    Count(Vec<AtomicUsize>),
+    /// Reads the same bytes as `Rows`, and does nothing else.
+    Read { bytes: Arc<Vec<u64>>, words: usize, sum: AtomicU64 },
+    Rows { bytes: Arc<Vec<u64>>, quant: Quant, row: usize, size: usize, per_task: usize, x: kernels::Factor, sums: Vec<AtomicUsize> },
+}
+
+fn as_bytes(words: &[u64]) -> &[u8] {
+    unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 8) }
+}
+
+impl Work for Job {
+    fn run(&self, task: usize) {
+        match self {
+            Job::Count(counts) => { counts[task].fetch_add(1, Ordering::Relaxed); }
+            Job::Read { bytes, words, sum } => {
+                let mut total: u64 = 0;
+                for &word in &bytes[task * *words..(task + 1) * *words] { total = total.wrapping_add(word); }
+                sum.fetch_add(total, Ordering::Relaxed);
+            }
+            Job::Rows { bytes, quant, row: _, size, per_task, x, sums } => {
+                let all = as_bytes(bytes);
+                let mut sum: f32 = 0.0;
+                for i in 0..*per_task {
+                    let start = (task * *per_task + i) * *size;
+                    if let Some(product) = kernels::multiply(*quant, &all[start..start + *size], x) { sum += product; }
+                }
+                sums[task].store(sum.to_bits() as usize, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn say(ok: bool, what: &str) -> bool {
+    println!("{}: {what}", if ok { "ok" } else { "FAILED" });
+    ok
+}
+
+#[unconfined]
+fn echoes() -> std::io::Result<bool> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let server = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else { return };
+        let mut buffer: Vec<u8> = vec![0; 100000];
+        if stream.read_exact(&mut buffer).is_ok() { let _ = stream.write_all(&buffer); }
+    });
+    let sent: Vec<u8> = (0..100000).map(|i: usize| (i % 251) as u8).collect();
+    let mut stream = TcpStream::connect(address)?;
+    stream.write_all(&sent)?;
+    let mut back: Vec<u8> = vec![0; 100000];
+    stream.read_exact(&mut back)?;
+    server.join();
+    Ok(back == sent)
+}
+
+#[unconfined]
+fn check() -> bool {
+    let mut good = true;
+    let list = |text: &str| cpu::parse_list(text.as_bytes());
+    good &= say(list("0-2,5,7-8\n") == Some(vec![0, 1, 2, 5, 7, 8]) && list("\n") == Some(Vec::new())
+        && list("3-1").is_none() && list("1-2-3").is_none() && list("1,").is_none() && list("x").is_none()
+        && list("99999999999999999999").is_none() && list("-1").is_none(), "CPU lists are read, and bad ones refused");
+    match cpu::detect() {
+        Some(cpus) => println!("    {cpus:?}"),
+        None => { good &= say(false, "the machine's CPUs are found"); }
+    }
+
+    let mut budget = memory::Budget::new(1000);
+    good &= say(budget.reserve(600) && !budget.reserve(401) && budget.reserve(400) && budget.left() == 0
+        && budget.arena(1).is_none(), "the budget holds");
+    let mut budget = memory::Budget::new(1 << 20);
+    if let Some(arena) = budget.arena(4096) {
+        let first = memory::floats(&*arena, 500);
+        let second = memory::floats(&*arena, 500);
+        let third = memory::floats(&*arena, 500);
+        good &= say(first.is_some() && second.is_some() && third.is_none(), "an arena of 4096 bytes has room for two buffers of 2000, not three");
+    } else { good &= say(false, "an arena is made"); }
+
+    let start = Instant::now();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let slept = start.elapsed().as_secs_f64();
+    good &= say(slept >= 0.05 && slept < 0.2, "the clock sees a sleep of 50 ms");
+    good &= say(echoes().unwrap_or(false), "a socket on localhost carries 100000 bytes there and back");
+
+    for threads in [1, 2, 8, 24, 64] {
+        let mut pool: Pool<Job> = Pool::new(threads);
+        let mut right = true;
+        for round in 0..20000 {
+            let tasks = round % 41;
+            let counts: Vec<AtomicUsize> = (0..tasks).map(|_| AtomicUsize::new(0)).collect();
+            let job = Arc::new(Job::Count(counts));
+            pool.run(&job, tasks);
+            if let Job::Count(counts) = &*job {
+                for count in counts { right &= count.load(Ordering::Relaxed) == 1; }
+            }
+            right &= Arc::strong_count(&job) == 1;
+            // Sometimes long enough for the helpers to fall asleep.
+            if round % 2000 == 0 { std::thread::sleep(std::time::Duration::from_millis(1)); }
+        }
+        pool.stop();
+        good &= say(right, &format!("{threads} threads run every task once, in 20000 rounds"));
+    }
+    good
+}
+
+fn random(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+#[unconfined]
+fn speed(arguments: &[String]) {
+    let threads = arguments[2].parse::<usize>().unwrap_or(8);
+    let words = (arguments[3].parse::<f64>().unwrap_or(1.0) * 1e9 / 8.0) as usize;
+    let seconds = arguments[4].parse::<f64>().unwrap_or(1.0);
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut bytes: Vec<u64> = Vec::with_capacity(words);
+    // Small exponents everywhere, so that no scale is infinite.
+    for _ in 0..words { bytes.push(random(&mut state) & 0xb7ff_b7ff_b7ff_b7ff); }
+    let bytes = Arc::new(bytes);
+    let mut pool: Pool<Job> = Pool::new(threads);
+
+    let empty = Arc::new(Job::Count((0..threads).map(|_| AtomicUsize::new(0)).collect()));
+    let start = Instant::now();
+    for _ in 0..100000 { pool.run(&empty, threads); }
+    println!("{threads} threads: an empty job takes {:.2} microseconds", start.elapsed().as_secs_f64() * 10.0);
+
+    let part = 1 << 15;
+    let job = Arc::new(Job::Read { bytes: bytes.clone(), words: part, sum: AtomicU64::new(0) });
+    let mut read: usize = 0;
+    let start = Instant::now();
+    while start.elapsed().as_secs_f64() < seconds { pool.run(&job, words / part); read += words / part * part * 8; }
+    println!("    reading alone: {:.1} GB/s", read as f64 / start.elapsed().as_secs_f64() / 1e9);
+
+    for argument in &arguments[5..] {
+        let Some(quant) = Quant::from_id(argument.parse::<u32>().unwrap_or(999)) else { continue };
+        let row: usize = 2048;
+        let size = row / quant.block_len() as usize * quant.block_size() as usize;
+        let per_task: usize = 128;
+        let tasks = words * 8 / (size * per_task);
+        let x = kernels::Factor::new((0..row).map(|i| (i % 17) as f32 * 0.1 - 0.8).collect());
+        let sums = (0..tasks).map(|_| AtomicUsize::new(0)).collect();
+        let job = Arc::new(Job::Rows { bytes: bytes.clone(), quant, row, size, per_task, x, sums });
+        let mut rounds: usize = 0;
+        let start = Instant::now();
+        while start.elapsed().as_secs_f64() < seconds { pool.run(black_box(&job), tasks); rounds += 1; }
+        let rate = (rounds * tasks * per_task) as f64 / start.elapsed().as_secs_f64() / 1e9;
+        println!("    type {argument}: {:.1} billion weights/s, {:.1} GB/s", rate * row as f64, rate * size as f64);
+    }
+    pool.stop();
+}
+
+#[unconfined]
+fn main() {
+    let arguments: Vec<String> = std::env::args().collect();
+    if arguments.len() > 4 && arguments[1] == "speed" { speed(&arguments); return; }
+    if !check() { std::process::exit(1); }
+}

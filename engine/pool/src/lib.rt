@@ -1,0 +1,146 @@
+//! Threads that stay ready for work. A job is cut into tasks, and each thread takes the next one when it is free,
+//! so a slow core just takes fewer.
+
+#![targets("x86_64-linux")]
+
+use std::hint::spin_loop;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+pub trait Work {
+    /// Does one task. It may run on any thread, and beside the job's other tasks.
+    fn run(&self, task: usize);
+}
+
+/// How often a thread looks for news before it sleeps. That is some 50 microseconds, which a wake-up costs too.
+const LOOKS: usize = 2000;
+
+#[derive(Drop)]
+struct State<W: Drop> {
+    round: usize,
+    job: Option<Arc<W>>,
+    tasks: usize,
+    stop: bool,
+}
+
+#[derive(Drop)]
+struct Shared<W: Drop> {
+    state: Mutex<State<W>>,
+    start: Condvar,
+    done: Condvar,
+    /// The same as in the state, to look at without the lock.
+    round: AtomicUsize,
+    /// The next task that nobody has taken.
+    next: AtomicUsize,
+    /// How many helpers haven't finished this round.
+    busy: AtomicUsize,
+}
+
+/// The thread that calls `run` works too, so there is one helper less than there are threads.
+#[derive(Drop)]
+pub struct Pool<W: Drop> {
+    shared: Arc<Shared<W>>,
+    helpers: usize,
+}
+
+#[partial]
+fn take_tasks<W: Work>(job: &W, next: &AtomicUsize, tasks: usize) {
+    loop {
+        let task = next.fetch_add(1, Ordering::Relaxed);
+        if task >= tasks {
+            return;
+        }
+        job.run(task);
+    }
+}
+
+#[partial]
+fn help<W: Work + Drop + Send + Sync + 'static>(shared: Arc<Shared<W>>) {
+    let mut seen: usize = 0;
+    loop {
+        let mut looks = 0;
+        'look: while looks < LOOKS && shared.round.load(Ordering::Acquire) == seen {
+            spin_loop();
+            looks += 1;
+        }
+        let mut state = shared.state.lock();
+        'sleep: while state.round == seen && !state.stop {
+            state = shared.start.wait(state);
+        }
+        if state.stop {
+            return;
+        }
+        seen = state.round;
+        let tasks = state.tasks;
+        let job = state.job.clone();
+        drop(state);
+        if let Some(job) = job {
+            take_tasks(&*job, &shared.next, tasks);
+        }
+        if shared.busy.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // With the lock, the caller is either asleep already or still has to look at `busy`.
+            drop(shared.state.lock());
+            shared.done.notify_one();
+        }
+    }
+}
+
+impl<W: Work + Drop + Send + Sync + 'static> Pool<W> {
+    #[partial]
+    pub fn new(threads: usize) -> Pool<W> {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State { round: 0, job: None, tasks: 0, stop: false }),
+            start: Condvar::new(),
+            done: Condvar::new(),
+            round: AtomicUsize::new(0),
+            next: AtomicUsize::new(0),
+            busy: AtomicUsize::new(0),
+        });
+        let helpers = threads.saturating_sub(1);
+        for _ in 0..helpers {
+            let shared = shared.clone();
+            thread::spawn_endless(move || help(shared));
+        }
+        Pool { shared, helpers }
+    }
+
+    /// Does tasks 0 to `tasks - 1`, each once, and returns when all are done. No helper keeps the job.
+    #[partial]
+    pub fn run(&mut self, job: &Arc<W>, tasks: usize) {
+        let shared = &*self.shared;
+        shared.next.store(0, Ordering::Relaxed);
+        shared.busy.store(self.helpers, Ordering::Relaxed);
+        let mut state = shared.state.lock();
+        state.job = Some(job.clone());
+        state.tasks = tasks;
+        state.round = state.round.wrapping_add(1);
+        shared.round.store(state.round, Ordering::Release);
+        drop(state);
+        shared.start.notify_all();
+
+        take_tasks(&**job, &shared.next, tasks);
+
+        let mut looks = 0;
+        'look: while looks < LOOKS && shared.busy.load(Ordering::Acquire) != 0 {
+            spin_loop();
+            looks += 1;
+        }
+        let mut state = shared.state.lock();
+        'sleep: while shared.busy.load(Ordering::Acquire) != 0 {
+            state = shared.done.wait(state);
+        }
+        state.job = None;
+    }
+
+    /// Lets the helpers return. They finish on their own.
+    #[partial]
+    pub fn stop(self) {
+        let mut state = self.shared.state.lock();
+        state.stop = true;
+        // A helper that looks for a new round sees one.
+        self.shared.round.store(state.round.wrapping_add(1), Ordering::Release);
+        drop(state);
+        self.shared.start.notify_all();
+    }
+}

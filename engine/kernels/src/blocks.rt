@@ -5,12 +5,12 @@ use core::simd::ToBytes;
 use core::simd::prelude::*;
 
 #[inline(always)]
-fn low(bytes: u32x8) -> i32x8 {
+pub fn low(bytes: u32x8) -> i32x8 {
     (bytes & u32x8::splat(15)).cast_signed()
 }
 
 #[inline(always)]
-fn high(bytes: u32x8) -> i32x8 {
+pub fn high(bytes: u32x8) -> i32x8 {
     (bytes >> u32x8::splat(4)).cast_signed()
 }
 
@@ -23,7 +23,7 @@ fn put(out: &mut [f32], at: usize, floats: f32x8)
 
 /// The scale and the minimum of one run of 32, which have 6 bits each.
 #[inline(always)]
-fn scale_and_min(scales: &[u8], run: usize) -> (u8, u8)
+pub fn scale_and_min(scales: &[u8], run: usize) -> (u8, u8)
     requires { (length scales.now ≡ 12) × (run < 8) }
 {
     if run < 4 {
@@ -37,7 +37,7 @@ fn scale_and_min(scales: &[u8], run: usize) -> (u8, u8)
 }
 
 #[inline(always)]
-fn times(scale: f32x8, number: i32) -> f32x8 {
+pub fn times(scale: f32x8, number: i32) -> f32x8 {
     scale * small(i32x8::splat(number))
 }
 
@@ -90,7 +90,7 @@ pub fn q5_k(block: &[u8; 176], out: &mut [f32; 256]) {
 
 /// A signed byte as a number.
 #[inline(always)]
-fn signed(byte: u8) -> i32
+pub fn signed(byte: u8) -> i32
     ensures { (pos 0 -ℤ pos 128 ≤ℤ result) × (result ≤ℤ pos 127) }
 {
     if byte < 128 { byte as i32 } else { byte as i32 - 256 }
@@ -139,7 +139,7 @@ fn looked_up(bytes: &[u8], at: usize, table: u8x16, scale: f32x8, out: &mut [f32
 
 /// -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89 and 113.
 #[inline(always)]
-fn iq4_table() -> u8x16 {
+pub fn iq4_table() -> u8x16 {
     u8x16::from_array([129, 152, 173, 191, 207, 221, 234, 246, 1, 13, 25, 38, 53, 69, 89, 113])
 }
 
@@ -147,15 +147,23 @@ pub fn iq4_nl(block: &[u8; 18], out: &mut [f32; 32]) {
     looked_up(block, 2, iq4_table(), half_at(block, 0), out, 0);
 }
 
+/// A run's scale has 4 bits in one place and 2 in another.
+#[inline(always)]
+pub fn xs_scale(block: &[u8; 136], run: usize) -> i32
+    requires { run < 8 }
+{
+    let pair = block[4 + run / 2];
+    let bottom = if run % 2 == 0 { pair & 15 } else { pair >> 4 };
+    let tops = if run < 4 { block[2] } else { block[3] };
+    let top = (tops >> ((run % 4) as u32 * 2)) & 3;
+    (bottom | (top << 4)) as i32 - 32
+}
+
 pub fn iq4_xs(block: &[u8; 136], out: &mut [f32; 256]) {
     let scale = half_at(block, 0);
     let mut run = 0;
     while run < 8 {
-        let pair = block[4 + run / 2];
-        let bottom = if run % 2 == 0 { pair & 15 } else { pair >> 4 };
-        let tops = if run < 4 { block[2] } else { block[3] };
-        let top = (tops >> ((run % 4) as u32 * 2)) & 3;
-        let s = times(scale, (bottom | (top << 4)) as i32 - 32);
+        let s = times(scale, xs_scale(block, run));
         looked_up(block, 8 + run * 16, iq4_table(), s, out, run * 32);
         run += 1;
     }
@@ -171,12 +179,22 @@ pub fn q8_0(block: &[u8; 34], out: &mut [f32; 32]) {
     }
 }
 
-/// Twice the values 0, 0.5, 1, 1.5, 2, 3, 4 and 6, and the same below zero. The scale is halved to match.
-pub fn mxfp4(block: &[u8; 17], out: &mut [f32; 32]) {
-    let table = u8x16::from_array([0, 1, 2, 3, 4, 6, 8, 12, 0, 255, 254, 253, 252, 250, 248, 244]);
-    let exponent = block[0] as u32;
+/// Twice the values 0, 0.5, 1, 1.5, 2, 3, 4 and 6, and the same below zero.
+#[inline(always)]
+pub fn mxfp4_table() -> u8x16 {
+    u8x16::from_array([0, 1, 2, 3, 4, 6, 8, 12, 0, 255, 254, 253, 252, 250, 248, 244])
+}
+
+/// Half of 2 to the power of `exponent - 127`, to match the table.
+#[inline(always)]
+pub fn mxfp4_scale(exponent: u8) -> f32x8 {
+    let exponent = exponent as u32;
     let bits = if exponent < 2 { 0x0020_0000 * (exponent + 1) } else { (exponent - 1) * 0x0080_0000 };
-    looked_up(block, 1, table, from_bits(u32x8::splat(bits)), out, 0);
+    from_bits(u32x8::splat(bits))
+}
+
+pub fn mxfp4(block: &[u8; 17], out: &mut [f32; 32]) {
+    looked_up(block, 1, mxfp4_table(), mxfp4_scale(block[0]), out, 0);
 }
 
 pub fn f16(block: &[u8; 16], out: &mut [f32; 8]) {

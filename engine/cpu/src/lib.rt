@@ -1,0 +1,112 @@
+//! Which cores the machine has, and whether they have the instructions that the kernels need.
+//!
+//! Rattle has no `cpuid`, so this reads what Linux found with it.
+
+#![targets("x86_64-linux")]
+
+use std::fs;
+
+#[derive(Drop, Debug)]
+pub struct Cpus {
+    /// One CPU number for each fast core, and then the other hardware thread of each.
+    pub performance: Vec<usize>,
+    pub siblings: Vec<usize>,
+    pub efficient: Vec<usize>,
+    /// AVX2, FMA and BMI2, as in the x86-64-v3 level that the engine is compiled for.
+    pub has_v3: bool,
+}
+
+/// The most CPUs that a list may have.
+const MOST: usize = 4096;
+
+/// Reads a list such as `0-15,18`.
+pub fn parse_list(text: &[u8]) -> Option<Vec<usize>> {
+    let mut cpus: Vec<usize> = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut number: Option<usize> = None;
+    for &byte in text {
+        if byte >= b'0' && byte <= b'9' {
+            let digit = (byte - b'0') as usize;
+            let so_far = number.unwrap_or(0);
+            if so_far >= MOST {
+                return None;
+            }
+            number = Some(so_far * 10 + digit);
+        } else if byte == b'-' {
+            if start.is_some() || number.is_none() {
+                return None;
+            }
+            start = number;
+            number = None;
+        } else if byte == b',' {
+            if !add_range(&mut cpus, start, number) {
+                return None;
+            }
+            start = None;
+            number = None;
+        } else if byte != b'\n' {
+            return None;
+        }
+    }
+    if start.is_none() && number.is_none() && cpus.is_empty() {
+        return Some(cpus);
+    }
+    if add_range(&mut cpus, start, number) { Some(cpus) } else { None }
+}
+
+fn add_range(cpus: &mut Vec<usize>, start: Option<usize>, end: Option<usize>) -> bool {
+    let Some(end) = end else { return false };
+    let mut cpu = start.unwrap_or(end);
+    if end >= MOST || cpu > end {
+        return false;
+    }
+    while cpu <= end {
+        cpus.push(cpu);
+        cpu += 1;
+    }
+    true
+}
+
+/// Whether a line that starts with `flags` has the word.
+pub fn has_flag(info: &str, flag: &str) -> bool {
+    for line in info.lines() {
+        if line.starts_with("flags") {
+            for word in line.split_ascii_whitespace() {
+                if word == flag {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    false
+}
+
+#[unconfined]
+fn list_at(path: &str) -> Option<Vec<usize>> {
+    match fs::read_to_string(path) {
+        Ok(text) => parse_list(text.as_bytes()),
+        Err(_) => None,
+    }
+}
+
+/// `None` if Linux doesn't show its CPUs as expected.
+#[unconfined]
+pub fn detect() -> Option<Cpus> {
+    let Ok(info) = fs::read_to_string("/proc/cpuinfo") else { return None };
+    let has_v3 = has_flag(&info, "avx2") && has_flag(&info, "fma") && has_flag(&info, "bmi2");
+    // Only a machine with two kinds of cores has the first two lists.
+    let fast = match list_at("/sys/devices/cpu_core/cpus") {
+        Some(cpus) => cpus,
+        None => list_at("/sys/devices/system/cpu/online")?,
+    };
+    let efficient = list_at("/sys/devices/cpu_atom/cpus").unwrap_or(Vec::new());
+    let mut performance: Vec<usize> = Vec::new();
+    let mut siblings: Vec<usize> = Vec::new();
+    for &cpu in &fast {
+        let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+        let threads = list_at(&path)?;
+        if threads.first() == Some(&cpu) { performance.push(cpu); } else { siblings.push(cpu); }
+    }
+    Some(Cpus { performance, siblings, efficient, has_v3 })
+}

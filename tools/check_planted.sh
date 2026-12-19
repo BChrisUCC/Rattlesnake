@@ -1,0 +1,38 @@
+#!/bin/bash
+# Plants one bug in each of several copies of the engine's crates, and checks that the proofs refuse every copy.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+planted=tests/planted
+trap 'rm -rf "$planted"' EXIT
+rm -rf "$planted"; names=()
+plant() { # NAME CRATE FILE OLD NEW
+  mkdir -p "$planted"; cp -r "engine/$2" "$planted/$1"
+  python3 - "$planted/$1/src/$3" "$4" "$5" <<'P'
+import sys
+path, old, new = sys.argv[1:]; text = open(path).read()
+assert text.count(old) >= 1, f'not found: {old}'
+open(path, 'w').write(text.replace(old, new, 1))
+P
+  names+=("$1:$2")
+}
+plant gguf_number_past_end   gguf    read.rt     'if bytes.len() - at < 8 {' 'if bytes.len() - at < 4 {'
+plant gguf_text_past_end     gguf    read.rt     'if len > (bytes.len() - start) as u64 {' 'if len > bytes.len() as u64 {'
+plant gguf_tensor_past_file  gguf    lib.rt      'if next > file_size || size > file_size - next {' 'if next > file_size {'
+plant gguf_tensor_overlap    gguf    lib.rt      'start: next, size' 'start: data_start, size'
+plant files_place_too_far    files   lib.rt      'done += count' 'done += count + 1'
+plant memory_over_budget     memory  lib.rt      'if bytes > self.limit - self.used {' 'if bytes > self.limit {'
+plant cpu_long_number        cpu     lib.rt      'if so_far >= MOST {' 'if false {'
+plant kernels_block_past_end kernels blocks.rt   'eight(block, 16 + part * 32 + i * 8)' 'eight(block, 17 + part * 32 + i * 8)'
+plant kernels_row_unchecked  kernels rows.rt     ' || bytes.len() / $size != out.len() / $len' ''
+plant kernels_bad_transmute  kernels convert.rt  'bits: Simd<u32, N>) -> Simd<f32, N>' 'bits: Simd<u16, N>) -> Simd<f32, N>'
+targets=(); for name in "${names[@]}"; do targets+=("//$planted/$name"); done
+ref/bin/bazel build --keep_going --jobs=4 --distdir="$PWD/ref/distdir" --disk_cache="$HOME/.cache/rattle-disk" \
+  --color=no --curses=no "${targets[@]}" > logs/planted.log 2>&1 || true
+failed=0
+for name in "${names[@]}"; do
+  copy=${name%%:*}
+  reason=$(grep -A1 -E '^error' logs/planted.log | grep -B1 "$planted/$copy/" | grep -m1 '^error' || true)
+  if [ -e "bazel-bin/$planted/$copy/${name##*:}.theorem" ] || [ -z "$reason" ]; then echo "FAILED: $copy"; failed=1
+  else echo "ok: $copy is refused: ${reason#error: }" | cut -c1-150; fi
+done
+exit $failed

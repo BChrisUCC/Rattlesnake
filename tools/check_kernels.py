@@ -50,8 +50,8 @@ def main():
         raw.tofile(path('b')); x.tofile(path('x'))
         done = subprocess.run([program, 'check', str(kind), str(row), path('b'), path('x'), path('o')], capture_output=True, text=True)
         if done.returncode: print(f'FAILED: {label} {done.stdout}'); failed += 1; return
-        out = np.fromfile(path('o'), F); rows = raw.size // (row // block * size)
-        with np.errstate(all='ignore'): want = np.ascontiguousarray(formula(raw.reshape(-1, size))).reshape(rows, row)
+        out = np.fromfile(path('o'), F); plain = name in ('F32', 'F16', 'BF16'); rows = raw.size * block // (row * size)
+        with np.errstate(all='ignore'): want = np.ascontiguousarray(formula(raw.reshape(-1, size // block if plain else size))).reshape(rows, row)
         got, products = out[:rows*row].reshape(rows, row), out[rows*row:]
         nan = np.isnan(want); exact = bool(((got.view(np.uint32) == want.view(np.uint32)) | (nan & np.isnan(got))).all())
         text = 'bit-exact' if exact else f'{int((got.view(np.uint32) != want.view(np.uint32)).sum())} weights differ'
@@ -70,6 +70,9 @@ def main():
         if name in ('F16', 'BF16'): raw = np.arange(65536, dtype='<u2').view(np.uint8)
         if name == 'MXFP4': raw[..., 0] %= 255   # 255 is NaN by the standard, and ggml reads it as a number
         run(name, raw.reshape(-1), row, f'{name}, every half' if name in ('F16', 'BF16') else f'{name}, any bytes', gate=False)
+        if name in ('F32', 'F16', 'BF16'):
+            width = size // 8
+            for odd in (1, 3, 7, 9, 43): run(name, sane.reshape(-1)[:odd * width * 50], odd, f'{name}, rows of {odd}')
         if speed:
             small = sane.reshape(-1)[:row // block * size * 8]; small.tofile(path('b'))
             print('   ', subprocess.run(['taskset', '-c', '2', program, 'speed', str(kind), str(row), path('b'), path('x'), '0.4'], capture_output=True, text=True).stdout.strip())
@@ -80,10 +83,10 @@ def main():
         for shard in shards:
             for t in GGUFReader(shard).tensors:
                 name = t.tensor_type.name.removesuffix('_M').removesuffix('_S')
-                if seen.get(name, 0) >= 3 or name not in FORMATS or int(t.shape[0]) % 256: continue
+                if seen.get(name, 0) >= (3 if t.shape[0] > 8 else 6) or name not in FORMATS: continue
                 seen[name] = seen.get(name, 0) + 1
                 kind, block, size, formula = FORMATS[name]; row = int(t.shape[0]); raw = np.asarray(t.data).reshape(-1).view(np.uint8)
-                raw = raw[:row // block * size * min(512, t.n_elements // row)].copy(); run(name, raw, row, f'{name}, {t.name}')
+                raw = raw[:raw.size // (t.n_elements // row) * min(512, t.n_elements // row)].copy(); run(name, raw, row, f'{name}, {t.name}')
                 if name not in ('F32', 'F16', 'BF16'):
                     theirs = dequantize(raw.reshape(-1, size), t.tensor_type).reshape(-1); same = np.array_equal(theirs, formula(raw.reshape(-1, size)).reshape(-1))
                     failed += not same; print(f"{'ok' if same else 'FAILED'}:   gguf-py's dequantizer gives the same")

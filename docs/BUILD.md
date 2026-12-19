@@ -36,6 +36,19 @@ echo hello | /mnt/Stuff/Engine/ref/bin/bazel run --distdir=/mnt/Stuff/Engine/ref
   --disk_cache=$HOME/.cache/rattle-disk //tests/programs/cat
 ```
 
+## The engine and its tests (Milestone 1)
+```sh
+tools/build.sh //engine/... //tests/...          # proves the crates and builds the test programs, exit 0 is the verdict
+tools/dev.sh //engine/kernels:kernels            # a quick proof trial of one crate, with no verdict
+tools/check_planted.sh                           # ten planted bugs have to be refused
+PY=ref/.venv/bin/python
+$PY tools/check_gguf.py bazel-bin/tests/gguf/dump bazel-bin/tests/gguf/fuzz 300000 QWEN4_SHARDS -- NEMOCHONK_SHARDS
+$PY tools/check_kernels.py bazel-bin/tests/kernels/rows [--speed] SHARDS
+bazel-bin/tests/threads/threads check            # pool, CPU list, budget, arena, clock and a localhost socket
+bazel-bin/tests/threads/threads speed 8 0.25 1 12 13 14 23 8 39   # threads, GB, seconds, ggml type numbers
+```
+The speed run heats the CPU to 100 degrees within seconds, see `PROGRESS.md`.
+
 ## AnTT proof check
 ```sh
 tools/check_antt.sh     # about a second, uses the antt that stage 0 of the bootstrap built

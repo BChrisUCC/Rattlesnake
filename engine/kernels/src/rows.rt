@@ -1,16 +1,18 @@
 //! Rows of any format.
 
 use crate::blocks;
-use crate::dot::Running;
+use crate::products;
+use core::simd::StdFloat;
+use core::simd::prelude::*;
 use core::slice::chunk_at_mut;
 use gguf::Quant;
 
 /// The most weights that a block has.
 pub const MAX_BLOCK: usize = 256;
 
-/// For one format: unpacking a row, and a row's product with a vector.
-macro_rules! format {
-    ($decode:ident $multiply:ident $block:path, $len:literal $size:literal) => {
+/// For one format: unpacking a row.
+macro_rules! decoder {
+    ($decode:ident $block:path, $len:literal $size:literal) => {
         fn $decode(bytes: &[u8], out: &mut [f32]) -> bool {
             if out.len() % $len != 0 || bytes.len() % $size != 0 || bytes.len() / $size != out.len() / $len {
                 return false;
@@ -24,39 +26,143 @@ macro_rules! format {
             }
             true
         }
+    };
+}
 
+/// A row's product with a vector, where each block has its own.
+macro_rules! multiplier {
+    ($multiply:ident $product:path, $len:literal $size:literal) => {
         fn $multiply(bytes: &[u8], x: &[f32]) -> Option<f32> {
             if x.len() % $len != 0 || bytes.len() % $size != 0 || bytes.len() / $size != x.len() / $len {
                 return None;
             }
             let count = x.len() / $len;
-            let mut weights = [0.0f32; $len];
-            let mut sum = Running::new();
+            let mut sum = f32x8::splat(0.0);
             let mut i = 0;
             while i < count {
                 let Some(block) = bytes[i * $size..i * $size + $size].first_chunk::<$size>() else { return None };
-                $block(block, &mut weights);
-                sum.add(&weights, &x[i * $len..i * $len + $len]);
+                let Some(own) = x[i * $len..i * $len + $len].first_chunk::<$len>() else { return None };
+                sum = $product(block, own, sum);
                 i += 1;
             }
-            Some(sum.total())
+            Some(sum.reduce_sum())
         }
     };
 }
 
-format!(decode_f32 multiply_f32 blocks::f32, 8 32);
-format!(decode_f16 multiply_f16 blocks::f16, 8 16);
-format!(decode_bf16 multiply_bf16 blocks::bf16, 8 16);
-format!(decode_q8_0 multiply_q8_0 blocks::q8_0, 32 34);
-format!(decode_iq4_nl multiply_iq4_nl blocks::iq4_nl, 32 18);
-format!(decode_mxfp4 multiply_mxfp4 blocks::mxfp4, 32 17);
-format!(decode_q4_k multiply_q4_k blocks::q4_k, 256 144);
-format!(decode_q5_k multiply_q5_k blocks::q5_k, 256 176);
-format!(decode_q6_k multiply_q6_k blocks::q6_k, 256 210);
-format!(decode_iq4_xs multiply_iq4_xs blocks::iq4_xs, 256 136);
+/// The same, for a format whose runs of 32 each have a minimum.
+macro_rules! multiplier_with_minimums {
+    ($multiply:ident $product:path, $size:literal) => {
+        fn $multiply(bytes: &[u8], x: &[f32], totals: &[f32]) -> Option<f32> {
+            if x.len() % 256 != 0 || bytes.len() % $size != 0 || bytes.len() / $size != x.len() / 256
+                || totals.len() != x.len() / 32 {
+                return None;
+            }
+            let count = x.len() / 256;
+            let mut sum = f32x8::splat(0.0);
+            let mut i = 0;
+            while i < count {
+                let Some(block) = bytes[i * $size..i * $size + $size].first_chunk::<$size>() else { return None };
+                let Some(own) = x[i * 256..i * 256 + 256].first_chunk::<256>() else { return None };
+                let Some(own_totals) = totals[i * 8..i * 8 + 8].first_chunk::<8>() else { return None };
+                sum = $product(block, own, own_totals, sum);
+                i += 1;
+            }
+            Some(sum.reduce_sum())
+        }
+    };
+}
+
+/// Up to 8 weights of a format with no blocks, with zeros after them.
+macro_rules! plain_end {
+    ($end:ident $block:path, $width:literal $size:literal) => {
+        fn $end(bytes: &[u8]) -> [f32; 8]
+            requires { length bytes.now ≤ $size }
+        {
+            let mut block = [0u8; $size];
+            block[0..bytes.len()].copy_from_slice(bytes);
+            let mut weights = [0.0f32; 8];
+            $block(&block, &mut weights);
+            weights
+        }
+    };
+}
+
+/// Unpacking a row of any length, for such a format.
+macro_rules! plain_decoder {
+    ($decode:ident $block:path, $end:ident $width:literal $size:literal) => {
+        fn $decode(bytes: &[u8], out: &mut [f32]) -> bool {
+            let len = out.len();
+            if bytes.len() % $width != 0 || bytes.len() / $width != len {
+                return false;
+            }
+            let mut i = 0;
+            while len - i >= 8 {
+                let Some(block) = bytes[i * $width..i * $width + $size].first_chunk::<$size>() else { return false };
+                $block(block, chunk_at_mut::<f32, 8>(out, i));
+                i += 8;
+            }
+            let last = $end(&bytes[i * $width..]);
+            let left = len - i;
+            out[i..].copy_from_slice(&last[0..left]);
+            true
+        }
+    };
+}
+
+/// And a row's product, 8 weights at a time.
+macro_rules! plain_multiplier {
+    ($multiply:ident $block:path, $end:ident $width:literal $size:literal) => {
+        fn $multiply(bytes: &[u8], x: &[f32]) -> Option<f32> {
+            let len = x.len();
+            if bytes.len() % $width != 0 || bytes.len() / $width != len {
+                return None;
+            }
+            let mut weights = [0.0f32; 8];
+            let zero = f32x8::splat(0.0);
+            let (mut s0, mut s1, mut s2, mut s3) = (zero, zero, zero, zero);
+            let mut i = 0;
+            while len - i >= 8 {
+                let Some(block) = bytes[i * $width..i * $width + $size].first_chunk::<$size>() else { return None };
+                $block(block, &mut weights);
+                let next = f32x8::from_slice(&weights).mul_add(f32x8::from_slice(&x[i..i + 8]), s0);
+                // The sums take turns, since each product has to wait for the last one in its sum.
+                (s0, s1, s2, s3) = (s1, s2, s3, next);
+                i += 8;
+            }
+            let last = f32x8::from_array($end(&bytes[i * $width..]));
+            s0 = last.mul_add(f32x8::load_or(&x[i..], zero), s0);
+            Some(((s0 + s1) + (s2 + s3)).reduce_sum())
+        }
+    };
+}
+
+plain_end!(end_f32 blocks::f32, 4 32);
+plain_decoder!(decode_f32 blocks::f32, end_f32 4 32);
+plain_end!(end_f16 blocks::f16, 2 16);
+plain_decoder!(decode_f16 blocks::f16, end_f16 2 16);
+plain_end!(end_bf16 blocks::bf16, 2 16);
+plain_decoder!(decode_bf16 blocks::bf16, end_bf16 2 16);
+decoder!(decode_q8_0 blocks::q8_0, 32 34);
+decoder!(decode_iq4_nl blocks::iq4_nl, 32 18);
+decoder!(decode_mxfp4 blocks::mxfp4, 32 17);
+decoder!(decode_q4_k blocks::q4_k, 256 144);
+decoder!(decode_q5_k blocks::q5_k, 256 176);
+decoder!(decode_q6_k blocks::q6_k, 256 210);
+decoder!(decode_iq4_xs blocks::iq4_xs, 256 136);
+
+plain_multiplier!(multiply_f32 blocks::f32, end_f32 4 32);
+plain_multiplier!(multiply_f16 blocks::f16, end_f16 2 16);
+plain_multiplier!(multiply_bf16 blocks::bf16, end_bf16 2 16);
+multiplier!(multiply_q8_0 products::q8_0, 32 34);
+multiplier!(multiply_iq4_nl products::iq4_nl, 32 18);
+multiplier!(multiply_mxfp4 products::mxfp4, 32 17);
+multiplier_with_minimums!(multiply_q4_k products::q4_k, 144);
+multiplier_with_minimums!(multiply_q5_k products::q5_k, 176);
+multiplier!(multiply_q6_k products::q6_k, 256 210);
+multiplier!(multiply_iq4_xs products::iq4_xs, 256 136);
 
 /// Unpacks a row. It returns false, and may have written some of `out`, if the two sizes don't fit together.
-/// Rows of plain floats have to be a multiple of 8 long.
 pub fn decode(quant: Quant, bytes: &[u8], out: &mut [f32]) -> bool {
     match quant {
         Quant::F32 => decode_f32(bytes, out),
@@ -72,8 +178,34 @@ pub fn decode(quant: Quant, bytes: &[u8], out: &mut [f32]) -> bool {
     }
 }
 
+/// A vector to multiply many rows with. It also keeps the total of each 32 numbers, which some formats need.
+#[derive(Drop)]
+pub struct Factor {
+    numbers: Vec<f32>,
+    totals: Vec<f32>,
+}
+
+impl Factor {
+    pub fn new(numbers: Vec<f32>) -> Factor {
+        let mut totals: Vec<f32> = Vec::with_capacity(numbers.len() / 32);
+        for run in numbers.chunks_exact(32) {
+            let mut total = f32x8::splat(0.0);
+            for part in run.chunks_exact(8) {
+                total += f32x8::from_slice(part);
+            }
+            totals.push(total.reduce_sum());
+        }
+        Factor { numbers, totals }
+    }
+
+    pub fn numbers(&self) -> &[f32] {
+        &self.numbers
+    }
+}
+
 /// A row's product with a vector, or `None` if their sizes don't fit together.
-pub fn multiply(quant: Quant, bytes: &[u8], x: &[f32]) -> Option<f32> {
+pub fn multiply(quant: Quant, bytes: &[u8], x: &Factor) -> Option<f32> {
+    let (x, totals) = (x.numbers.as_slice(), x.totals.as_slice());
     match quant {
         Quant::F32 => multiply_f32(bytes, x),
         Quant::F16 => multiply_f16(bytes, x),
@@ -81,8 +213,8 @@ pub fn multiply(quant: Quant, bytes: &[u8], x: &[f32]) -> Option<f32> {
         Quant::Q8_0 => multiply_q8_0(bytes, x),
         Quant::Iq4Nl => multiply_iq4_nl(bytes, x),
         Quant::Mxfp4 => multiply_mxfp4(bytes, x),
-        Quant::Q4K => multiply_q4_k(bytes, x),
-        Quant::Q5K => multiply_q5_k(bytes, x),
+        Quant::Q4K => multiply_q4_k(bytes, x, totals),
+        Quant::Q5K => multiply_q5_k(bytes, x, totals),
         Quant::Q6K => multiply_q6_k(bytes, x),
         Quant::Iq4Xs => multiply_iq4_xs(bytes, x),
     }

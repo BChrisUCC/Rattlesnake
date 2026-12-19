@@ -1,14 +1,28 @@
 # What is proved, tested and trusted
 
-**Status, Milestone 0: nothing in this engine is proved yet, because there is no engine code yet.** Update the first
-table at each milestone.
+**Status, Milestone 1.** Update the first table at each milestone. "Proved" means that `tools/build.sh //engine/...`
+checks it. Every proved crate is also free of overflow, bad indices and other memory errors in our own code.
 
-| Part | Plan | Now |
+| Part | Proved | Only tested |
 |---|---|---|
-| GGUF, HTTP and JSON parsers, allocator and budgeter, checks before FFI, tokenizer input | AnTT proof, plus fuzzing | Not written |
-| CPU and CUDA kernels, forward pass, sampling, scheduling | Tests only | Not written |
-| `tests/rattle_smoke` | Shows that Rattle proves and runs our own program and refuses two planted bugs | Passes, `tools/check_rattle.sh` |
-| `tests/antt_smoke` | Shows that the proof checker accepts a proof and refuses a planted bug | Passes |
+| `engine/gguf`, the parser | It ends without a panic for any bytes. Every name and value lies in the header. Each tensor has the size that its shape and format give, starts where the last one ended after padding, and ends inside the file | That names and values are read as the format says, and that a wrong offset in the file is refused (`tools/check_gguf.py`) |
+| `engine/files` | No overflow or bad index, no panic | That it reads the right bytes |
+| `engine/kernels`, CPU unpacking and products | Every index is in bounds, for rows of any size | All numbers (`tools/check_kernels.py`) |
+| `engine/memory` | The budget never goes over its limit, and counts exactly. A buffer has the length asked for. Rattle's own `arena` proves that live blocks don't overlap | That an arena refuses when full |
+| `engine/cpu` | No overflow or bad index | That it finds the right cores |
+| `engine/pool` | Memory safety, and that no lock is waited for wrongly | That each task runs exactly once, and that nothing hangs (1 to 64 threads) |
+| HTTP and JSON parsers, checks before FFI, tokenizer input | Planned | Not written |
+| CUDA kernels, forward pass, sampling, scheduling | Not planned | Not written |
+
+`tools/check_planted.sh` plants ten bugs in copies of these crates. Nine are refused by a proof and one by the type
+checker. `tests/rattle_smoke` and `tests/antt_smoke` do the same for Rattle and AnTT themselves.
+
+**The test programs are unproved builds.** Programs under `tests/` (other than `rattle_smoke`) are built with
+`proved = False`, so they have no verdict. The engine's crates that they use are proved as libraries.
+
+`engine/kernels/proofs/Vectors.antt`, `Transmuting.antt` and `Casts.antt` are copied from Rattle's core library, with
+small changes, because other crates can't import them. They prove the cast between floats and their bits, so they add no
+trust.
 
 ## Trusted without proof
 - **Rattle and AnTT are unaudited research previews.** Their own threat model says that no person has read the kernel
@@ -28,4 +42,4 @@ table at each milestone.
 
 ## Used for tests only, never linked
 PyTorch, transformers, llama.cpp and its `gguf-py` dequantizers. A bug in those dequantizers would affect
-the Qwen4 fixtures too, so Milestone 1's bit-exact dequantization tests need an independent formula.
+the Qwen4 fixtures too, so `tools/check_kernels.py` has formulas of its own, and `gguf-py` is its second check.

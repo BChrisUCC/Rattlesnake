@@ -99,8 +99,10 @@ induction over lists with its recursive call given to `omega`. The checker is
 - **Measured here (C, `bench/simd_speed`, one P core, data in L1, unproved O3 build):** `i32x8.cast::<f32>()` 1.1 billion
   numbers/s. Adding 0x4b400000 to the integer's bits, transmuting and subtracting 12582912.0 gives the same bits for
   |x| < 2^22, at 38 billion/s. FP32 dot 43 billion weights/s, a Q4_K-shaped 4-bit dot 25 billion weights/s. Never use the cast in a hot loop.
-- There is no safe cast between a float vector and its bits: `unsafe { core::mem::transmute::<i32x8, f32x8>(bits) }`,
-  in a `let` of its own (a statement that starts with `unsafe {` ends at its brace).
+- There is no safe cast between a float vector and its bits. Use `convert.rt` in `engine/kernels`, which wraps
+  `core::operations::transmute` and is proved by hand in `proofs/Casts.antt`. C
+- A horizontal `reduce_sum` at the end can make the optimizer split whole loops into lanes, which halved the speed of a
+  Q4_K product. Look at `objdump` when a kernel is slow. C
 - There is no `f16` or `bf16` type in `library/core/src`.
 
 ## `asm fn` (`rattle/logic/assembly/README.md`) D
@@ -142,6 +144,19 @@ unsafe extern "C" {
 - libc then starts the process and threads are pthreads. The verdict covers MIR only. Foreign code has 100 KiB of
   stack by default (`foreign_stack`), which CUDA may exceed.
 - Give buffers as `&mut`. An import that takes a raw pointer and has no starred clause claims to touch nothing there.
+
+## Proof habits C (`engine/`)
+- A function in a submodule is named `read-skip_value`, a method `values-impl-Gguf-words`, a loop's field
+  `loop-VARIABLE`, or its label. In a macro the variable is `i!`. The trial prints each name.
+- Generic functions, and those that do IO, take an argument: `abbrev pub f {𝓁} : (g : _) → f-given {𝓁, _} g` and
+  `f _ = record { .. }`.
+- `for &x in items` leaves the rest of the list in `now.x-iterator`. Lemmas about `xs ++ [ x ]` in `default_tactic` close pushes.
+- Compare with a division or a subtraction (`bytes.len() / size != count`), not with a product, or the goal asks whether
+  the product overflows.
+- A `Condvar` wait needs the invariant `now.state.debt.is_owed ≡ false`.
+- A trait's method can't be marked `#[partial]`. Mark each impl's.
+- A file beside `proofs/Lib.antt` needs a `mod Name` line in its header. Core's own proof modules can't be imported.
+- Two crates in one build can't share a name.
 
 ## Errors
 `skills/rattle/references/errors.md` is indexed by message. Most common: a missing import in an AnTT file, a loop

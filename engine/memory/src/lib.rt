@@ -1,0 +1,66 @@
+//! Memory that is taken once, at the start, and cut into buffers.
+//!
+//! The blocks come from Rattle's `arena`, whose proof says that live blocks never overlap and stay inside.
+//! This adds a budget, so that the engine refuses to start sooner than it makes the machine swap.
+
+#![targets("x86_64-linux")]
+
+use arena::{Arena, Bump};
+use std::alloc::Global;
+
+pub struct Budget {
+    limit: usize,
+    used: usize,
+    ghost within: { used ≤ limit },
+}
+
+impl Drop for Budget {
+    fn drop(&mut self) {}
+}
+
+impl Budget {
+    pub fn new(limit: usize) -> Budget
+        ensures { (result.limit ≡ limit) × (result.used ≡ 0) }
+    {
+        Budget { limit, used: 0 }
+    }
+
+    /// Counts `bytes` as used, unless that is more than is left.
+    pub fn reserve(&mut self, bytes: usize) -> bool
+        ensures counted { result ≡ true → self.new.used ≡ self.old.used + bytes }
+        ensures refused { result ≡ false → self.new ≡ self.old }
+        ensures exact { self.old.used + bytes ≤ self.old.limit → result ≡ true }
+        ensures limit { self.new.limit ≡ self.old.limit }
+    {
+        if bytes > self.limit - self.used {
+            return false;
+        }
+        self.used += bytes;
+        true
+    }
+
+    pub fn left(&self) -> usize
+        ensures { result ≡ self.now.limit - self.now.used }
+    {
+        self.limit - self.used
+    }
+
+    /// An arena of `bytes`, or `None` if the budget or the machine doesn't have them.
+    pub fn arena(&mut self, bytes: usize) -> Option<Arena<Global>> {
+        if !self.reserve(bytes) {
+            return None;
+        }
+        Arena::new_in(bytes, Global).ok()
+    }
+}
+
+/// A buffer of `len` zeros, or `None` if the arena is full.
+pub fn floats<'a>(arena: &'a Bump, len: usize) -> Option<Vec<f32, &'a Bump>>
+    ensures { (buffer : _) → result ≡ Some buffer → length buffer ≡ len }
+{
+    let mut buffer: Vec<f32, &'a Bump> = Vec::new_in(arena);
+    match buffer.try_resize(len, 0.0) {
+        Ok(()) => Some(buffer),
+        Err(_) => None,
+    }
+}
