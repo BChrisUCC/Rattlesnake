@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compares the engine's Qwen4 pass with the official code's outputs (tools/reference/qwen4_golden.py). Run it with
-ref/.venv/bin/python. Usage: check_qwen4.py PASS_PROGRAM SHARD_FOLDER GOLDEN_FOLDER WORK_FOLDER [--reuse]"""
+ref/.venv/bin/python. Usage: check_qwen4.py PASS_PROGRAM SHARD_FOLDER GOLDEN_FOLDER WORK_FOLDER [--reuse|--only-run] [--final]
+With --final it leaves the blocks out and compares only what comes after them"""
 import glob, json, os, subprocess, sys
 import numpy as np
 program, shards, golden, work = sys.argv[1:5]
@@ -11,7 +12,8 @@ files = sorted(glob.glob(os.path.join(shards, '*.gguf')))
 os.makedirs(work, exist_ok=True)
 if '--reuse' not in sys.argv:
     with open(os.path.join(work, 'ids'), 'w') as f: f.writelines(' '.join(map(str, p['ids'])) + '\n' for p in prompts)
-    subprocess.run([program, 'check', *files, os.path.join(work, 'ids'), work, ','.join(map(str, DETAIL))], check=True)
+    subprocess.run([program, 'check', *files, os.path.join(work, 'ids'), work] + ([] if '--final' in sys.argv else [','.join(map(str, DETAIL))]), check=True)
+    if '--only-run' in sys.argv: sys.exit()
 
 def compare(a, b):
     """The worst cosine of any token, and the largest error relative to the token's root mean square."""
@@ -19,7 +21,7 @@ def compare(a, b):
     cosine = (a * b).sum(1) / np.sqrt((a * a).sum(1) * (b * b).sum(1))
     return cosine, np.sqrt(((a - b) ** 2).mean(1) / (b ** 2).mean(1))
 bad = 0
-blocks = len(glob.glob(os.path.join(golden, 'hidden_*.bin')))
+blocks = 0 if '--final' in sys.argv else len(glob.glob(os.path.join(golden, 'hidden_*.bin')))
 parts = {}
 for n in range(blocks):
     ours = np.fromfile(f'{work}/hidden_{n:02d}.bin', '<f4').reshape(total, 8192)

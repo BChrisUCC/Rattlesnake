@@ -51,7 +51,7 @@ The router and residual details in C5 to C7 were read in llama.cpp's source and 
 on the settings. I have not traced each of them through the 12,000 lines of vLLM code.
 
 ## D. Reference for golden fixtures
-**Qwen4: works on this machine.** `tools/reference/qwen4_layerwise.py` runs the official forward pass one layer at a
+**Qwen4: works on this machine.** `tools/reference/qwen4_golden.py` runs the official forward pass one layer at a
 time in FP32 on these GGUF weights. All 40 layers are finite, the hash constants that the official code computes equal
 the GGUF's, and "... The capital of Italy is" gives " Rome" (logit 23.7, next 14.2). It takes 5 to 14 s a layer, so about
 5 minutes a run. Many prompts should share one pass.

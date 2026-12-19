@@ -7,6 +7,7 @@ Usage: qwen4_golden.py SHARD1 SHARD2 CONFIG_JSON PROMPTS_JSON OUT_FOLDER [LAYERS
 Writes, for all prompts one after another, in FP32: hidden_NN.bin (tokens x 8192, after layer NN), final.bin (tokens x 2048),
 top.npz (the five best logits of each position, and the log-probability of the token that follows), last.npz (all logits
 of each prompt's last position), and parts_NN.npz (the input and output of each sublayer, for the prompts in DETAIL).
+With LAST_ONLY=1 only the newest hidden_NN.bin stays.
 It goes on after the last layer that has a parts_NN.npz, and starts itself anew when it holds too much memory.
 """
 import json, os, sys, threading, time
@@ -23,7 +24,7 @@ from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextCo
 shard1, shard2, cfg_path, prompts_path, out = sys.argv[1:6]
 n_layers = int(sys.argv[6]) if len(sys.argv) > 6 else 40
 DETAIL = ('capitals', 'chat turns', 'two texts')
-torch.set_grad_enabled(False); torch.set_num_threads(int(os.environ.get('THREADS', 8)))
+torch.set_grad_enabled(False); torch.set_num_threads(int(os.environ.get('THREADS', 4)))
 
 T, KV = {}, {}
 for p in (shard1, shard2):
@@ -118,7 +119,7 @@ class Together(torch.nn.Module):  # runs the official MoE block once for all pro
         self.outputs = dict(zip(sorted(self.inputs), y.split([self.inputs[k].shape[1] for k in sorted(self.inputs)], 1)))
     def forward(self, x):
         k = threading.current_thread().number; self.inputs[k] = x; turn.release(); self.barrier.wait(); turn.acquire(); return self.outputs[k]
-turn = threading.Lock()         # one prompt computes at a time, which bounds the memory
+turn = threading.Semaphore(int(os.environ.get('AT_ONCE', 4)))   # how many prompts compute at a time, which bounds the memory
 
 prompts = json.load(open(prompts_path)); os.makedirs(out, exist_ok=True)
 ids = [torch.tensor([p['ids']]) for p in prompts]
@@ -166,6 +167,7 @@ for n in range(done, n_layers):
     if failed: raise failed[0]
     save(f'hidden_{n:02d}.bin', hidden)
     np.savez(os.path.join(out, 'unfinished.npz'), **parts); os.replace(os.path.join(out, 'unfinished.npz'), os.path.join(out, f'parts_{n:02d}.npz'))
+    if os.environ.get('LAST_ONLY') and n: os.remove(os.path.join(out, f'hidden_{n - 1:02d}.bin'))
     print(f'layer {n:2d} {m.layer_type:17s} {time.time()-t:6.1f}s  |h| {hidden[0].norm():.4f}  {held()} MB', flush=True)
     if held() > 1500: os.execv(sys.executable, [sys.executable, '-u', *sys.argv])
 if n_layers == 40:

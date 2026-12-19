@@ -4,8 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 planted=tests/planted
 trap 'rm -rf "$planted"' EXIT
-rm -rf "$planted"; names=()
+rm -rf "$planted"; names=(); only=${1:-}   # with an argument, only the crate of that name
 plant() { # NAME CRATE FILE OLD NEW
+  if [ -n "$only" ] && [ "$only" != "$2" ]; then return; fi
   mkdir -p "$planted"; cp -r "engine/$2" "$planted/$1"
   python3 - "$planted/$1/src/$3" "$4" "$5" <<'P'
 import sys
@@ -25,8 +26,11 @@ plant cpu_long_number        cpu     lib.rt      'if so_far >= MOST {' 'if false
 plant kernels_block_past_end kernels blocks.rt   'eight(block, 16 + part * 32 + i * 8)' 'eight(block, 17 + part * 32 + i * 8)'
 plant kernels_row_unchecked  kernels rows.rt     ' || bytes.len() / $size != out.len() / $len' ''
 plant kernels_bad_transmute  kernels convert.rt  'bits: Simd<u32, N>) -> Simd<f32, N>' 'bits: Simd<u16, N>) -> Simd<f32, N>'
+plant tokenizer_past_end     tokenizer split.rt    'return Some(((first - 0xc0) * 64 + a, at + 2));' 'return Some(((first - 0xc0) * 64 + a, at + 3));'
+plant tokenizer_stands_still tokenizer split.rt    'Some((first, at + 1))' 'Some((first, at))'
+plant tokenizer_control_len  tokenizer vocabulary.rt ' && own.len() <= text.len()' ''
 targets=(); for name in "${names[@]}"; do targets+=("//$planted/$name"); done
-ref/bin/bazel build --keep_going --jobs=4 --distdir="$PWD/ref/distdir" --disk_cache="$HOME/.cache/rattle-disk" \
+ref/bin/bazel build --keep_going --jobs=${JOBS:-4} --distdir="$PWD/ref/distdir" --disk_cache="$HOME/.cache/rattle-disk" \
   --color=no --curses=no "${targets[@]}" > logs/planted.log 2>&1 || true
 failed=0
 for name in "${names[@]}"; do

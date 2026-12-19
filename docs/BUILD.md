@@ -40,7 +40,7 @@ echo hello | /mnt/Stuff/Engine/ref/bin/bazel run --distdir=/mnt/Stuff/Engine/ref
 ```sh
 tools/build.sh //engine/... //tests/...          # proves the crates and builds the test programs, exit 0 is the verdict
 tools/dev.sh //engine/kernels:kernels            # a quick proof trial of one crate, with no verdict
-tools/check_planted.sh                           # ten planted bugs have to be refused
+tools/check_planted.sh                           # 13 planted bugs have to be refused. With a crate's name, only that crate's
 PY=ref/.venv/bin/python
 $PY tools/check_gguf.py bazel-bin/tests/gguf/dump bazel-bin/tests/gguf/fuzz 300000 QWEN4_SHARDS -- NEMOCHONK_SHARDS
 $PY tools/check_kernels.py bazel-bin/tests/kernels/rows [--speed] SHARDS
@@ -49,6 +49,20 @@ bazel-bin/tests/threads/threads speed 8 0.25 1 12 13 14 23 8 39   # threads, GB,
 ```
 The speed run heats the CPU to 100 degrees within seconds, see `PROGRESS.md`.
 
+## Tokenizer, chat, sampling and Qwen4's pass on the CPU (Milestone 2)
+```sh
+$PY tools/check_tokenizer.py bazel-bin/tests/tokenizer/tokens QWEN4_SHARD1 ref/qwen4-tokenizer.json
+$PY tools/check_chat.py bazel-bin/tests/chat/turns QWEN4_SHARD1 ref/qwen4-tokenizer.json ref/qwen4-encoding_qwen4.py
+$PY tools/check_sampling.py bazel-bin/tests/sampling/choose
+$PY tools/check_math.py bazel-bin/tests/math/maths
+$PY tools/reference/qwen4_prompts.py ref/qwen4-tokenizer.json ref/qwen4-encoding_qwen4.py PROMPT.md tests/golden/qwen4/prompts.json
+tools/reference/run_golden.sh QWEN4_FOLDER       # the official code's outputs for each layer, about 5 GB in tests/golden/qwen4
+$PY tools/check_qwen4.py bazel-bin/tests/qwen4/pass QWEN4_FOLDER tests/golden/qwen4 tests/golden/work
+tools/check_generation.sh QWEN4_FOLDER           # greedy tokens and perplexity, about an hour
+tools/rounded_pass.sh                            # a pass that rounds activations as llama.cpp does, see docs/MISMATCH.md
+```
+`prompts.json` is in git, since it was made from an older `PROMPT.md`. The outputs aren't, because of their size.
+
 ## AnTT proof check
 ```sh
 tools/check_antt.sh     # about a second, uses the antt that stage 0 of the bootstrap built
@@ -56,9 +70,6 @@ tools/check_antt.sh     # about a second, uses the antt that stage 0 of the boot
 
 ## Reference environment (test only, in `ref/`, not in git)
 Python 3.12, torch 2.16.0+cpu, transformers at `6368664fd8ed7853c222ca878bb3210842a905a2`.
-```sh
-ref/.venv/bin/python tools/reference/qwen4_layerwise.py SHARD1 SHARD2 ref/qwen4-config.json ref/qwen4-tokenizer.json OUT.npz "PROMPT"
-```
 
 ## CUDA
 CUDA 12.9 refuses GCC 16. With `-ccbin gcc-14` the C++ library isn't linked, so use `g++-14`.

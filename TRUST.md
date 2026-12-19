@@ -1,6 +1,6 @@
 # What is proved, tested and trusted
 
-**Status, Milestone 1.** Update the first table at each milestone. "Proved" means that `tools/build.sh //engine/...`
+**Status, Milestone 2.** Update the first table at each milestone. "Proved" means that `tools/build.sh //engine/...`
 checks it. Every proved crate is also free of overflow, bad indices and other memory errors in our own code.
 
 | Part | Proved | Only tested |
@@ -11,10 +11,12 @@ checks it. Every proved crate is also free of overflow, bad indices and other me
 | `engine/memory` | The budget never goes over its limit, and counts exactly. A buffer has the length asked for. Rattle's own `arena` proves that live blocks don't overlap | That an arena refuses when full |
 | `engine/cpu` | No overflow or bad index | That it finds the right cores |
 | `engine/pool` | Memory safety, and that no lock is waited for wrongly | That each task runs exactly once, and that nothing hangs (1 to 64 threads) |
-| HTTP and JSON parsers, checks before FFI, tokenizer input | Planned | Not written |
-| CUDA kernels, forward pass, sampling, scheduling | Not planned | Not written |
+| `engine/tokenizer` | For any text: no bad index or overflow, each character and each piece ends after it starts and inside the text, and so does each control token that is found | That the tokens are the right ones (`tools/check_tokenizer.py`) |
+| `engine/math`, `engine/chat`, `engine/sampling`, `engine/qwen4` | Memory safety only. They are in Rattle's Rust dialect, where a bad index, a wrong length or an overflow stops the program | All numbers and tokens (`tools/check_math.py`, `check_chat.py`, `check_sampling.py`, `check_qwen4.py`, `check_generation.sh`) |
+| HTTP and JSON parsers, checks before FFI | Planned | Not written |
+| CUDA kernels, scheduling | Not planned | Not written |
 
-`tools/check_planted.sh` plants ten bugs in copies of these crates. Nine are refused by a proof and one by the type
+`tools/check_planted.sh` plants 13 bugs in copies of these crates. Twelve are refused by a proof and one by the type
 checker. `tests/rattle_smoke` and `tests/antt_smoke` do the same for Rattle and AnTT themselves.
 
 **The test programs are unproved builds.** Programs under `tests/` (other than `rattle_smoke`) are built with
