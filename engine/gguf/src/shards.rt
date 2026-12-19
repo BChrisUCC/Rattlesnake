@@ -1,0 +1,76 @@
+//! Checks that files are the shards of one model, in order.
+
+use crate::{Gguf, Span};
+
+#[derive(Clone, Copy)]
+pub enum ShardError {
+    NoFiles,
+    /// This file's `split.no` isn't its place, or it has none though there are several files.
+    WrongNumber(usize),
+    /// This file says that there is another number of files.
+    WrongCount(usize),
+    /// This file's `split.tensors.count` isn't what the files hold.
+    WrongTensorCount(usize),
+    /// The first file that has a tensor which an earlier file has too.
+    DuplicateTensor(usize),
+}
+
+/// Files that say nothing of shards pass if there is one.
+pub fn check_shards(files: &[Gguf]) -> Result<(), ShardError> {
+    if files.len() == 0 {
+        return Err(ShardError::NoFiles);
+    }
+    let mut tensors: u64 = 0;
+    for file in files {
+        let Some(sum) = tensors.checked_add(file.tensors().len() as u64) else {
+            return Err(ShardError::WrongTensorCount(0));
+        };
+        tensors = sum;
+    }
+    let mut place = 0;
+    while place < files.len() {
+        let file = &files[place];
+        match file.number(b"split.count") {
+            Some(count) => if count != files.len() as u64 { return Err(ShardError::WrongCount(place)); },
+            None => if files.len() != 1 { return Err(ShardError::WrongCount(place)); },
+        }
+        match file.number(b"split.no") {
+            Some(number) => if number != place as u64 { return Err(ShardError::WrongNumber(place)); },
+            None => if files.len() != 1 { return Err(ShardError::WrongNumber(place)); },
+        }
+        match file.number(b"split.tensors.count") {
+            Some(count) => if count != tensors { return Err(ShardError::WrongTensorCount(place)); },
+            None => if files.len() != 1 { return Err(ShardError::WrongTensorCount(place)); },
+        }
+        let mut earlier = 0;
+        while earlier < place {
+            if shares_name(&files[earlier], file) {
+                return Err(ShardError::DuplicateTensor(place));
+            }
+            earlier += 1;
+        }
+        place += 1;
+    }
+    Ok(())
+}
+
+fn shares_name(a: &Gguf, b: &Gguf) -> bool {
+    for &tensor in b.tensors() {
+        if has_tensor(a, b, tensor.name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_tensor(a: &Gguf, b: &Gguf, name: Span) -> bool
+    requires { specs.SpanIn (length b.now.header) name }
+{
+    let wanted = b.bytes(name);
+    for &tensor in a.tensors() {
+        if *a.bytes(tensor.name) == *wanted {
+            return true;
+        }
+    }
+    false
+}

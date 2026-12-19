@@ -1,0 +1,90 @@
+//! Prints what the parser makes of a model's files, for tools/check_gguf.py to compare with another reader.
+
+#![targets("x86_64-linux")]
+
+use files::{OpenError, open_gguf};
+use gguf::{Error, Gguf, Pair, Quant, Span, check_shards};
+
+fn text(file: &Gguf, span: Span) -> String {
+    match String::from_utf8(file.bytes(span).to_vec()) {
+        Ok(text) => text,
+        Err(_) => String::from("(not UTF-8)"),
+    }
+}
+
+fn type_id(quant: Quant) -> u32 {
+    match quant {
+        Quant::F32 => 0,
+        Quant::F16 => 1,
+        Quant::Q8_0 => 8,
+        Quant::Q4K => 12,
+        Quant::Q5K => 13,
+        Quant::Q6K => 14,
+        Quant::Iq4Nl => 20,
+        Quant::Iq4Xs => 23,
+        Quant::Bf16 => 30,
+        Quant::Mxfp4 => 39,
+    }
+}
+
+/// FNV-1a over the value's bytes, so that the comparison covers long arrays too.
+fn hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash = (hash ^ byte as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
+#[unconfined]
+fn show_pair(file: &Gguf, pair: Pair) {
+    println!("pair\t{}\t{}\t{}\t{}\t{}", text(file, pair.key), pair.kind, pair.is_array as u8, pair.count, hash(file.bytes(pair.value)));
+}
+
+fn name_of(error: Error) -> &'static str {
+    match error {
+        Error::Truncated => "Truncated",
+        Error::NotGguf => "NotGguf",
+        Error::Version(_) => "Version",
+        Error::TooManyPairs(_) => "TooManyPairs",
+        Error::TooManyTensors(_) => "TooManyTensors",
+        Error::FileTooLarge => "FileTooLarge",
+        Error::BadKey(_) => "BadKey",
+        Error::BadValueType(_, _) => "BadValueType",
+        Error::DuplicateKey(_) => "DuplicateKey",
+        Error::BadAlignment(_) => "BadAlignment",
+        Error::BadName(_) => "BadName",
+        Error::DuplicateTensor(_) => "DuplicateTensor",
+        Error::BadShape(_) => "BadShape",
+        Error::UnsupportedQuant(_, _) => "UnsupportedQuant",
+        Error::BadOffset(_) => "BadOffset",
+        Error::PastEnd(_) => "PastEnd",
+    }
+}
+
+#[unconfined]
+fn main() {
+    let mut files: Vec<Gguf> = Vec::new();
+    let mut arguments = std::env::args();
+    let _program = arguments.next();
+    while let Some(path) = arguments.next() {
+        match open_gguf(&path) {
+            Ok((_file, gguf)) => files.push(gguf),
+            Err(OpenError::CantOpen) => { println!("error\tCantOpen"); return; }
+            Err(OpenError::CantRead(_)) => { println!("error\tCantRead"); return; }
+            Err(OpenError::HeaderTooLong) => { println!("error\tHeaderTooLong"); return; }
+            Err(OpenError::Invalid(error)) => { println!("error\t{}", name_of(error)); return; }
+        }
+    }
+    for file in &files {
+        println!("file\t{}\t{}\t{}", file.file_size(), file.data_start(), file.alignment());
+        for &pair in file.pairs() {
+            show_pair(file, pair);
+        }
+        for &tensor in file.tensors() {
+            let shape = tensor.shape;
+            println!("tensor\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", text(file, tensor.name), type_id(tensor.quant), shape[0], shape[1], shape[2], shape[3], tensor.start, tensor.size);
+        }
+    }
+    println!("shards\t{}", check_shards(&files).is_ok() as u8);
+}

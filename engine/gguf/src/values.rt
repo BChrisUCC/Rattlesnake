@@ -1,0 +1,109 @@
+//! Reads values of the metadata by their keys.
+
+use crate::read::{read_u32, read_u64, span_at};
+use crate::{Gguf, Pair, Span};
+
+impl Gguf {
+    /// A whole number of any size that isn't negative.
+    pub fn number(&self, key: &[u8]) -> Option<u64> {
+        let Some(pair) = self.find(key) else { return None };
+        if pair.is_array {
+            return None;
+        }
+        let bytes: &[u8] = &self.header;
+        let start = pair.value.start;
+        match (pair.kind, pair.value.len) {
+            (0, 1) => Some(bytes[start] as u64),
+            (2, 2) => Some(bytes[start] as u64 + bytes[start + 1] as u64 * 256),
+            (4, 4) => match read_u32(bytes, start) {
+                Ok(value) => Some(value as u64),
+                Err(_) => None,
+            },
+            (5, 4) => match read_u32(bytes, start) {
+                Ok(value) => if value < 0x8000_0000 { Some(value as u64) } else { None },
+                Err(_) => None,
+            },
+            (10, 8) => match read_u64(bytes, start) {
+                Ok(value) => Some(value),
+                Err(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn float(&self, key: &[u8]) -> Option<f32> {
+        let Some(pair) = self.find(key) else { return None };
+        if pair.is_array || pair.kind != 6 {
+            return None;
+        }
+        match read_u32(&self.header, pair.value.start) {
+            Ok(bits) => Some(f32::from_bits(bits)),
+            Err(_) => None,
+        }
+    }
+
+    pub fn flag(&self, key: &[u8]) -> Option<bool> {
+        let Some(pair) = self.find(key) else { return None };
+        if pair.is_array || pair.kind != 7 || pair.value.len != 1 {
+            return None;
+        }
+        Some(self.header[pair.value.start] != 0)
+    }
+
+    pub fn text(&self, key: &[u8]) -> Option<Span>
+        ensures { (span : _) → result ≡ Some span → specs.SpanIn (length self.now.header) span }
+    {
+        let Some(pair) = self.find(key) else { return None };
+        if pair.is_array || pair.kind != 8 {
+            return None;
+        }
+        match span_at(&self.header, pair.value.start) {
+            Ok(span) => Some(span),
+            Err(_) => None,
+        }
+    }
+
+    /// The strings of an array.
+    pub fn texts(&self, key: &[u8]) -> Option<Vec<Span>>
+        ensures { (spans : _) → result ≡ Some spans → specs.SpansIn (length self.now.header) spans }
+    {
+        let Some(pair) = self.find(key) else { return None };
+        if !pair.is_array || pair.kind != 8 {
+            return None;
+        }
+        let mut spans: Vec<Span> = Vec::new();
+        let mut at = pair.value.start;
+        let mut index = 0;
+        while index < pair.count {
+            match span_at(&self.header, at) {
+                Ok(span) => {
+                    spans.push(span);
+                    at = span.start + span.len;
+                }
+                Err(_) => return None,
+            }
+            index += 1;
+        }
+        Some(spans)
+    }
+
+    /// An array of 32-bit numbers, floats as their bits.
+    pub fn words(&self, key: &[u8]) -> Option<Vec<u32>> {
+        let Some(pair) = self.find(key) else { return None };
+        if !pair.is_array || (pair.kind != 4 && pair.kind != 5 && pair.kind != 6) {
+            return None;
+        }
+        let mut words: Vec<u32> = Vec::new();
+        let mut at = pair.value.start;
+        let mut index = 0;
+        while index < pair.count {
+            match read_u32(&self.header, at) {
+                Ok(word) => words.push(word),
+                Err(_) => return None,
+            }
+            at += 4;
+            index += 1;
+        }
+        Some(words)
+    }
+}

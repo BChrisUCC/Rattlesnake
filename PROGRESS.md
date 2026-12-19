@@ -73,6 +73,8 @@ Done:
 
 ### Milestone 1 detail
 - `Simd` speed (`bench/simd_speed`, one P core, L1, unproved): a 4-bit dot does 25 billion weights/s. RAM can feed one of 8 P cores about 8.7 billion 4-bit weights/s (39.3 GB/s over 8 cores at 4.5 bits). So `Simd` should be fast enough and no C kernels are planned. The library's int-to-float cast is 34 times slower than a conversion through the float's bits.
+- GGUF parser (`engine/gguf`), proved: total for any bytes (no panic, overflow or read out of bounds), every span lies in the header, each tensor has the size that its shape and format give, starts where the one before ends after padding, and ends inside the file. Not proved: that names and values are read as the format says. `tools/check_gguf.py` tests that against a Python reader on both models, plus 32 bad files and fuzzing.
+- File reading (`engine/files`), proved free of overflow and bad indices. Clock, sockets and threads come from Rattle's library.
 
 ## Open issues / blockers
 - Rattle refuses `mmap`, `madvise`, `mlock` and `sched_setaffinity`, and has no AVX-VNNI or F16C. No verdict covers a program with both CUDA and an `asm fn`. See `docs/MISMATCH.md`, part A.

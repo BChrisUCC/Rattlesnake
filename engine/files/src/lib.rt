@@ -1,0 +1,85 @@
+//! Opens a model's files, and reads parts of them into memory with `pread64`.
+
+#![targets("x86_64-linux")]
+
+use gguf::{Error, Gguf, parse};
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::os::linux;
+
+/// The header of a model with a large vocabulary is about 20 MiB.
+const FIRST_READ: usize = 0x200_0000;
+const LARGEST_HEADER: usize = 0x2000_0000;
+const INTERRUPTED: isize = -4;
+
+pub enum OpenError {
+    /// It can't be opened, or isn't a regular file.
+    CantOpen,
+    CantRead(ReadError),
+    /// The header is larger than 512 MiB, or goes on past the end of the file.
+    HeaderTooLong,
+    Invalid(Error),
+}
+
+#[derive(Clone, Copy)]
+pub enum ReadError {
+    /// Linux's number for the error.
+    Failed(i64),
+    /// The file ends inside the part that was asked for.
+    Ended,
+}
+
+/// Fills the buffer from this place in the file.
+#[unconfined]
+#[never_panics]
+pub fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> Result<(), ReadError> {
+    let descriptor = file.as_raw_fd().cast_unsigned();
+    let mut done: usize = 0;
+    while done < buffer.len() {
+        let Some(place) = offset.checked_add(done as u64) else { return Err(ReadError::Ended) };
+        let answer = linux::pread64(descriptor, &mut buffer[done..], place as usize);
+        if answer == INTERRUPTED {
+            continue;
+        }
+        if answer < 0 {
+            return Err(ReadError::Failed(answer as i64));
+        }
+        let count = answer as usize;
+        if count == 0 || count > buffer.len() - done {
+            return Err(ReadError::Ended);
+        }
+        done += count;
+    }
+    Ok(())
+}
+
+/// Opens one GGUF file and parses its header.
+#[unconfined]
+#[never_panics]
+pub fn open_gguf(path: &str) -> Result<(File, Gguf), OpenError> {
+    let Ok(file) = File::open(path) else { return Err(OpenError::CantOpen) };
+    let Ok(metadata) = file.metadata() else { return Err(OpenError::CantOpen) };
+    if !metadata.is_file() {
+        return Err(OpenError::CantOpen);
+    }
+    let size = metadata.len();
+    let mut want = FIRST_READ;
+    loop {
+        let len = if size < want as u64 { size as usize } else { want };
+        let mut header: Vec<u8> = vec![0; len];
+        match read_exact_at(&file, &mut header, 0) {
+            Ok(_) => {}
+            Err(error) => return Err(OpenError::CantRead(error)),
+        }
+        match parse(header, size) {
+            Ok(gguf) => return Ok((file, gguf)),
+            Err(Error::Truncated) => {
+                if len as u64 == size || want >= LARGEST_HEADER {
+                    return Err(OpenError::HeaderTooLong);
+                }
+                want = want * 2;
+            }
+            Err(error) => return Err(OpenError::Invalid(error)),
+        }
+    }
+}

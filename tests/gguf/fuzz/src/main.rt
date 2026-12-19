@@ -1,0 +1,95 @@
+//! Feeds damaged headers to the parser, and reads all that it accepts. Arguments: a header file, the file's
+//! whole size, a number of rounds and a seed.
+
+#![targets("x86_64-linux")]
+
+use gguf::{Gguf, parse};
+
+#[derive(Drop)]
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x = x ^ (x << 13);
+        x = x ^ (x >> 7);
+        x = x ^ (x << 17);
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, limit: usize) -> usize {
+        (self.next() % limit as u64) as usize
+    }
+}
+
+/// Reads every span, so that a bad one would be found.
+fn read_all(file: &Gguf, size: u64) -> u64 {
+    let mut sum: u64 = 0;
+    for &pair in file.pairs() {
+        for &byte in file.bytes(pair.key) { sum = sum.wrapping_add(byte as u64); }
+        for &byte in file.bytes(pair.value) { sum = sum.wrapping_add(byte as u64); }
+        let key = file.bytes(pair.key).to_vec();
+        if let Some(number) = file.number(&key) { sum = sum.wrapping_add(number); }
+        if let Some(_) = file.float(&key) { sum = sum.wrapping_add(1); }
+        if let Some(_) = file.flag(&key) { sum = sum.wrapping_add(1); }
+        if let Some(span) = file.text(&key) { sum = sum.wrapping_add(file.bytes(span).len() as u64); }
+        if let Some(spans) = file.texts(&key) { sum = sum.wrapping_add(spans.len() as u64); }
+        if let Some(words) = file.words(&key) { sum = sum.wrapping_add(words.len() as u64); }
+    }
+    let mut end = file.data_start();
+    for &tensor in file.tensors() {
+        assert!(tensor.start >= end && tensor.start <= size && tensor.size <= size - tensor.start);
+        end = tensor.start + tensor.size;
+        sum = sum.wrapping_add(file.bytes(tensor.name).len() as u64);
+    }
+    sum
+}
+
+fn number(text: Option<String>) -> u64 {
+    match text {
+        Some(text) => text.parse::<u64>().unwrap_or(0),
+        None => 0,
+    }
+}
+
+#[unconfined]
+fn main() {
+    let mut arguments = std::env::args();
+    let _program = arguments.next();
+    let Some(path) = arguments.next() else { println!("no file"); return; };
+    let size = number(arguments.next());
+    let rounds = number(arguments.next());
+    let mut random = Random(number(arguments.next()) * 2 + 1);
+    let Ok(good) = std::fs::read(&path) else { println!("can't read"); return; };
+    match parse(good.clone(), size) {
+        Ok(file) => println!("undamaged: {} pairs, {} tensors, sum {}", file.pairs().len(), file.tensors().len(), read_all(&file, size)),
+        Err(_) => { println!("the undamaged header was refused"); return; }
+    }
+    let (mut accepted, mut refused, mut sum): (u64, u64, u64) = (0, 0, 0);
+    let interesting: [u8; 8] = [0, 1, 8, 9, 127, 128, 254, 255];
+    let mut round = 0;
+    while round < rounds {
+        let mut bytes = good.clone();
+        let damage = 1 + random.below(4);
+        for _ in 0..damage {
+            let len = bytes.len();
+            let at = random.below(len);
+            match random.below(6) {
+                0 => bytes[at] = random.next() as u8,
+                1 => bytes[at] = bytes[at] ^ (1u8 << (random.below(8) as u32)),
+                2 => bytes[at] = interesting[random.below(8)],
+                3 => { for i in at..len.min(at + 8) { bytes[i] = 255; } }
+                4 => bytes.truncate(at + 1),
+                _ => { let from = random.below(len); let byte = bytes[from]; bytes[at] = byte; }
+            }
+        }
+        let claimed = if random.below(4) == 0 { random.next() >> (random.below(64) as u32) } else { size };
+        match parse(bytes, claimed) {
+            Ok(file) => { accepted += 1; sum = sum.wrapping_add(read_all(&file, claimed)); }
+            Err(_) => refused += 1,
+        }
+        round += 1;
+    }
+    println!("{rounds} rounds: {accepted} accepted, {refused} refused, sum {sum}");
+}
