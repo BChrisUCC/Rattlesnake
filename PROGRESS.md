@@ -54,7 +54,7 @@ These are a header read only, not the full Milestone 0 inventory or mismatch rep
 | 2 Tokenizer & CPU forward (Qwen4) | Gates passed 2026-12-18 | See below |
 | 3 Memory planner & expert cache | Finished 2026-12-18 | Planner, cache, dispatcher and memory fit done, all connected to the cards |
 | 4 CUDA 12.9 backend | Gates pass, two planned paths open | `__dp4a` and Tensor Core products aren't built; the owner is asked whether to skip them for now |
-| 5a Qwen4 end to end | Not started | |
+| 5a Qwen4 end to end | Runs, one gate open | The cosine limit is missed in long texts because of equal experts; the owner is asked. All other model gates pass on the cards |
 | 5b NemoChonk end to end | Not started | |
 | 6 Server, hardening, benchmarks | Not started | |
 
@@ -146,3 +146,17 @@ Wait for the owner's confirmation of Milestone 1. Then Milestone 2: tokenizer an
 - Expert kernels load the input once for gate and up: 56.1 writing, 182.2 reading, 24 of 24 texts the same. They run at about 240 billion weights/s on the P100, close to the other kernels there, so a token is now mostly limited by the kernels (15.5 of 20.6 ms in the profile).
 - Repeated after these changes: 93 of 93 kernel checks on each card, plain and with split Q8_0, worst product error 5.1e-8 (limit 1e-4); cards against the CPU pass on 172 tokens in batches of 7: 7.8e-6 at worst after the last block, 55,040 of 55,040 expert choices equal; full build exit 0; 100 MB there and back on each card.
 - Not built: `__dp4a` and Tensor Core products on the 3060 Ti, `half2` on the P100 (the plan allows FP32 there), a separate copy stream (copies take 0.8 ms a token and are ordered with the kernels).
+- `__dp4a` and Tensor Core products are put off until after Milestone 5a. That is the recommendation made to the owner, who hasn't answered yet.
+
+### Milestone 5a, so far (2026-12-19)
+
+All on both cards, placed by the planner, batch 32, context 4096 (`tests/cards:check` with `tools/check_qwen4.py` and `tools/check_greedy.py`):
+
+- **Cosine per block (limit 0.99): 23 of 24 golden prompts pass**, the worst of them 0.99950. The long one (2,600 tokens) goes down to 0.618 in the blocks and 0.901 at the end. **This gate fails.** On the sample texts the final cosine is at worst 0.972, and 26 tokens in 3 texts are below 0.99.
+- The cause, from `tools/explain_partings.py`: the first parting is token 1021 in block 2, where the 8th and 9th expert have exactly equal scores (gap 0.0; the median is 2.7e-2). Token 2050 has gap 0.0 too, token 2279 2.0e-5. The other partings follow an earlier one. On the CPU pass the same ties happened to fall as in the official code, which is why it passed. Which way they fall can depend on whether an expert was computed on a card or on the CPU.
+- Not a fault of the cache: after both runs all 8,345 slots were read back, 0 with wrong bytes and 0 wrong entries in the cards' maps, after 6,989 and 21,676 copies.
+- Top token equal at 3,533 of 3,559 positions (99.27%) and 14,305 of 14,327 (99.85%); top-5 overlap 98.83% and 99.60%.
+- Greedy: 24 of 24 prompts have the same 32 tokens. Perplexity on 10,000 tokens 3.540471, reference 3.539051 (+0.040%).
+- Speed: 48 to 56 tokens/s writing and 139 to 184 reading over 5 runs with the final code, from the same program and settings; why runs differ is not known. The estimate of Milestone 0 was 35 to 50, with 89 as the upper bound at 32K context.
+- Splits (one run each unless noted): 19 gave 47.3 writing and 95.9 reading, 20 53.3 and 118.8, 22 49.2 to 55.3 and 130 to 187 (3 runs), 24 54.7 and 175.7. 21, 22 and 24 can't be told apart from the noise, so the planner's 21 stays.
+- 94.81% of uses had a slot where not all have one. 32,768 bytes a token cross between the cards, once, through the computer's memory. Own swap 0.

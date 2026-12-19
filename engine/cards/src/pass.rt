@@ -159,6 +159,28 @@ impl Cards {
         })
     }
 
+    /// For tests: reads all slots and the maps back. Gives how many slots there are, how many hold other bytes than their expert, and
+    /// how many experts have another slot in the card's map.
+    #[unconfined]
+    pub fn check_slots(&self, model: &mut Model) -> Result<(usize, usize, usize), CardError> {
+        let (mut all, mut wrong, mut lost) = (0, 0, 0);
+        for (number, block) in self.blocks.iter().enumerate() {
+            let Some(experts) = &block.experts else { continue };
+            let map = words(&block.map, self.config.experts)?;
+            let source = model.block(number)?;
+            for expert in 0..self.config.experts {
+                let slot = match &block.cache { Some(cache) => cache.slot(expert), None => Some(expert) };
+                if map[expert] != slot.map_or(NOWHERE, |slot| slot as u32) { lost += 1; }
+                if let Some(slot) = slot {
+                    let own = source.experts.expert(&self.config, expert)?;
+                    all += 1;
+                    if !experts.holds(slot as u32, own.gate.bytes(), own.up.bytes(), own.down.bytes())? { wrong += 1; }
+                }
+            }
+        }
+        Ok((all, wrong, lost))
+    }
+
     /// Starts to measure.
     #[unconfined]
     pub fn time(&mut self) {

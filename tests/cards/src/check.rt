@@ -1,0 +1,129 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! `check check SHARD1 SHARD2 IDS OUT [DETAIL] [keep]`: the same files as tests/qwen4's `pass check` writes, from the pass on the
+//! cards, so that tools/check_qwen4.py and tools/check_greedy.py can check it too. The planner places the model.
+
+use cards::{Cards, arrange};
+use memory::Budget;
+use qwen4::{Model, Trace, Workers};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Write;
+use std::time::Instant;
+
+const BATCH: usize = 32;
+const CONTEXT: usize = 4096;
+
+struct Files {
+    folder: String,
+    detail: Vec<usize>,
+    /// The text that is read now. Its parts come in batches, which are put together here.
+    text: usize,
+    parts: BTreeMap<String, Vec<f32>>,
+    /// For each block the streams after it, and the router's scores.
+    hidden: BTreeMap<(usize, bool), File>,
+    last: File,
+    blocks: usize,
+}
+
+impl Files {
+    fn end_text(&mut self) {
+        for (name, values) in &self.parts {
+            std::fs::write(name, &bytes_of(values)).unwrap();
+        }
+        self.parts.clear();
+        self.text += 1;
+    }
+}
+
+impl Trace for Files {
+    fn see(&mut self, _: usize, block: usize, part: &str, values: &[f32]) {
+        if part == "final" && block == self.blocks {
+            self.last.write_all(&bytes_of(values)).unwrap();
+        } else if self.detail.is_empty() {
+            return;
+        } else if part == "hidden" || part == "router" {
+            let key = (block, part == "router");
+            if !self.hidden.contains_key(&key) {
+                let file = File::create(&format!("{}/{part}_{block:02}.bin", self.folder)).unwrap();
+                self.hidden.insert(key, file);
+            }
+            self.hidden.get_mut(&key).unwrap().write_all(&bytes_of(values)).unwrap();
+        } else if self.detail.contains(&self.text) {
+            let name = format!("{}/part_{block:02}_{}_{}.bin", self.folder, self.text, part.replace("/", "_"));
+            self.parts.entry(name).or_default().extend_from_slice(values);
+        }
+    }
+
+    fn chose(&mut self, _: usize, _: usize, _: &[u16]) {}
+}
+
+fn bytes_of(values: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut model = Model::open(&args[2..4]).unwrap();
+    let free = cpu::available_memory().unwrap().saturating_sub(4 << 30);
+    model.load(&mut Budget::new(free as usize)).unwrap();
+    let mut workers = Workers::new(8);
+    let (places, _) = arrange(&model, BATCH, CONTEXT, free).unwrap();
+    let mut cards = Cards::load(&model, &places, BATCH, CONTEXT).unwrap();
+    let detail = if args.len() > 6 && args[6] != "keep" { args[6].split(',').map(|word| word.parse().unwrap()).collect() } else { Vec::new() };
+    let mut files = Files {
+        folder: args[5].clone(), detail, text: 0, parts: BTreeMap::new(), hidden: BTreeMap::new(),
+        last: File::create(&format!("{}/final.bin", args[5])).unwrap(), blocks: model.config.blocks,
+    };
+    let mut top = File::create(&format!("{}/top.txt", args[5])).unwrap();
+    let start = Instant::now();
+    for line in std::fs::read_to_string(&args[4]).unwrap().lines() {
+        let text: Vec<u32> = line.split_whitespace().map(|word| word.parse().unwrap()).collect();
+        let mut sequence = cards.sequence().unwrap();
+        for (part, tokens) in text.chunks(BATCH).enumerate() {
+            let scores = cards.read(&mut model, &mut workers, &mut sequence, tokens, true, &mut files).unwrap();
+            for (i, scores) in scores.chunks_exact(model.vocabulary()).enumerate() {
+                let next = text.get(part * BATCH + i + 1).copied();
+                top.write_all(describe(scores, next).as_bytes()).unwrap();
+            }
+        }
+        files.end_text();
+    }
+    eprintln!("{} ms, {:?} bytes in swap", start.elapsed().as_millis(), cpu::own_swap());
+    let (all, wrong, lost) = cards.check_slots(&mut model).unwrap();
+    eprintln!("{all} slots read back, {wrong} with wrong bytes, {lost} experts at another place in the card's map, {} copies made", cards.copies);
+}
+
+fn best(scores: &[f32], count: usize) -> Vec<usize> {
+    let mut best: Vec<usize> = Vec::new();
+    for (token, &score) in scores.iter().enumerate() {
+        let at = best.iter().position(|&other| scores[other] < score).unwrap_or(best.len());
+        if at < count {
+            best.insert(at, token);
+            best.truncate(count);
+        }
+    }
+    best
+}
+
+fn describe(scores: &[f32], next: Option<u32>) -> String {
+    let five = best(scores, 5);
+    let most = scores[five[0]] as f64;
+    let mut sum = 0.0f64;
+    for &score in scores {
+        sum += (score as f64 - most).exp();
+    }
+    let mut line = String::new();
+    for &token in &five {
+        line.push_str(&format!("{token} {} ", scores[token]));
+    }
+    match next {
+        Some(next) => line.push_str(&format!("{}\n", scores[next as usize] as f64 - most - sum.ln())),
+        None => line.push_str("nan\n"),
+    }
+    line
+}
