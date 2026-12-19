@@ -53,7 +53,7 @@ These are a header read only, not the full Milestone 0 inventory or mismatch rep
 | 1 Core runtime & GGUF parser | **Finished, waiting for the owner's confirmation** | See below |
 | 2 Tokenizer & CPU forward (Qwen4) | Gates passed 2026-12-18 | See below |
 | 3 Memory planner & expert cache | Finished 2026-12-18 | Planner, cache, dispatcher and memory fit done, all connected to the cards |
-| 4 CUDA 12.9 backend | Gates pass, two planned paths open | `__dp4a` and Tensor Core products aren't built; they come next, now that 5a is done |
+| 4 CUDA 12.9 backend | Done, without `__dp4a` | Tensor Core products are in and pass all gates. `__dp4a` was built, didn't pay or missed the limit, and was left out; see "The 3060 Ti's faster instructions" |
 | 5a Qwen4 end to end | Done (2026-12-19) | All model gates pass on the cards. The cosine gate skips what follows a proven tie between two experts, which the owner agreed to; see "The cosine gate and ties" |
 | 5b NemoChonk end to end | Done (2026-12-19) | All model gates pass on the cards, with the same rule for ties as 5a. On the CPU the gates that were run pass without it; greedy texts and 10,000 tokens were not run there |
 | 6 Server, hardening, benchmarks | Built, one gap open | Program, server, hardening checks, benchmark report and README exist. Open: the KV cache in `f16` and `q8_0` fails the model gates |
@@ -145,8 +145,20 @@ Wait for the owner's confirmation of Milestone 1. Then Milestone 2: tokenizer an
 - All copies go through 40 MiB of pinned memory a card, with events, and writes don't wait for the card: 55.8 tokens/s writing (from 48.3) and 177.3 reading (from 108.9).
 - Expert kernels load the input once for gate and up: 56.1 writing, 182.2 reading, 24 of 24 texts the same. They run at about 240 billion weights/s on the P100, close to the other kernels there, so a token is now mostly limited by the kernels (15.5 of 20.6 ms in the profile).
 - Repeated after these changes: 93 of 93 kernel checks on each card, plain and with split Q8_0, worst product error 5.1e-8 (limit 1e-4); cards against the CPU pass on 172 tokens in batches of 7: 7.8e-6 at worst after the last block, 55,040 of 55,040 expert choices equal; full build exit 0; 100 MB there and back on each card.
-- Not built: `__dp4a` and Tensor Core products on the 3060 Ti, `half2` on the P100 (the plan allows FP32 there), a separate copy stream (copies take 0.8 ms a token and are ordered with the kernels).
-- `__dp4a` and Tensor Core products were put off until after Milestone 5a, on a recommendation that the owner didn't answer directly. 5a is done, so they are next.
+- Not built: `half2` on the P100 (the plan allows FP32 there), a separate copy stream (copies take 0.8 ms a token and are ordered with the kernels).
+- `__dp4a` and Tensor Core products were put off until after Milestone 5a, on a recommendation that the owner didn't answer directly. They followed on 2026-12-19, see below.
+
+#### The 3060 Ti's faster instructions (2026-12-19)
+
+- **Tensor Cores** (`engine/gpu/shim/tensor.cu`): products of split Q8_0 matrices with more than 4 vectors, so for reading. The plan says FP16/BF16. This uses the cores' 8-bit whole numbers instead, because the weights are such numbers: inputs become 24-bit whole numbers with a scale for each run of 32, and their three bytes are multiplied one after another. FP16 inputs would round about as much as the 16-bit KV cache, which fails the model gates; that was not tried here.
+- Products per second (billions), 2,048 columns, before and after: 12,288 rows 964 to 1,826 with 8 vectors and 1,047 to 3,812 with 32; 1,024 rows 671 to 2,376 with 32. With few rows or vectors they were slower, so `tensor_pays` leaves those to the old kernel.
+- Kernel checks: 93 of 93 on each card, 48 of 48 on each card for the experts' kernels (new, `tools/check_experts.py`). Results of several vectors at once are no longer bit for bit those of one alone on the 3060 Ti; they agree to 1e-6 of the products' sizes (`CLOSE=1`). The limit for products is 1e-4. The P100 runs its old kernels.
+- A fault found on the way: rounding could lift an input to 2^23, which changed its sign. The largest is now 8,388,600, and the checks have inputs that are all as large as the largest.
+- **`__dp4a`** was built for the experts' inner products in all formats and left out. With 24-bit inputs it passed (worst 1.1e-5), but took up to 22% longer in most formats and 1 to 4% less only in Q6_K. With 16-bit inputs it took up to 8% less in Q4_K and Q6_K, more in IQ4_XS, IQ4_NL and MXFP4, and missed the limit (2.2e-4 of 1e-4). Probably unpacking takes most of the time, which `__dp4a` doesn't change; that wasn't measured by itself. That code isn't kept.
+- Model gates, both cards. Qwen4: 3 proven ties in 1 text, 11.92% of states skipped, worst cosine of the rest 1.0000000, top-1 3,559 of 3,559, top-5 100%, perplexity +0.0000%, greedy 24 of 24. NemoChonk: 10 ties in 1 text, 33.72% skipped, rest 1.0000000, top-1 3,306 of 3,306, top-5 99.93%, perplexity +0.007%, greedy 24 of 24.
+- **The tie check was wrong for NemoChonk.** The first run failed the cosine gate (0.985). `tools/ties.py` calculated the engine's choice again in FP64 instead of reading it, and missed a tie at token 661, block 17 (gap 1.2e-7, rounding 2.0e-6). `tests/cards:check` now saves the real choices, and both sides' real ones are compared. It is also stricter: each expert that only one side chose has to be within rounding of the last one chosen. `tools/check_ties.py` refuses its six planted errors before a tie, one of them new, and finds the tie's place by itself.
+- Speed with and without (`RATTLE_TENSOR=0`), reading, two runs each, tokens/s. 3060 Ti alone: Qwen4 86.8 and 86.8, without 77.5 and 71.9; NemoChonk 54.4 and 55.5, without 50.0 and 52.0. Both cards: Qwen4 197.0 and 192.2, without 184.7 and 195.5; NemoChonk 64.6 and 67.4, without 65.3 and 55.9, so there the gain is within the noise of these short texts. Writing doesn't use them.
+- Reading 2,200 tokens with both cards, one profiled run each: Qwen4 13,565 ms, without 15,082 (these products 459 ms on the 3060 Ti, from 2,041). NemoChonk 28,937 ms, without 34,638 (1,420 ms, from 5,885).
 
 ### Milestone 5a (2026-12-19)
 

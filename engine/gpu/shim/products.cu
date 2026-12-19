@@ -2,6 +2,9 @@
 #include "formats.h"
 #include "shim.h"
 
+// Where the Tensor Cores were faster when measured (tests/gpu:rows speed). They need enough blocks to fill the card.
+static bool tensor_pays(uint64_t rows, uint64_t count) { return count > 4 && rows >= 512 && rows * count >= 12288; }
+
 // A block has 8 warps. Each computes one row with up to AT_ONCE inputs, so that it unpacks each weight once for all of them.
 // If WIDE, all 8 share one row. That is faster for a few long rows, which would leave most of the card idle.
 template <typename Format, int AT_ONCE, bool WIDE>
@@ -48,6 +51,9 @@ template <typename Format> __global__ void unpack(const uint8_t *weights, int bl
         Format::unpack(weights + (size_t)row * blocks * Format::size, blocks, g, out + (size_t)row * columns + 8 * g);
 }
 
+// In tensor.cu.
+cudaError_t tensor_multiply(const uint8_t *weights, uint64_t blocks, uint64_t rows, const float *x, float *y, uint64_t count);
+
 extern "C" {
 
 // Inputs and results are vectors of floats, one after another. The inputs start at a multiple of 16 bytes.
@@ -59,6 +65,8 @@ uint32_t shim_multiply(const Allocation *weights, const Packed *it, const Alloca
     const uint8_t *w = place<uint8_t>(weights, it->at);
     const float *in = place<float>(x, 4 * x_first);
     float *out = place<float>(y, 4 * y_first);
+    if (it->format == 108 && it->block_len == 32 && it->block_size == 34 && it->blocks && tensor_pays(it->rows, count) && has_tensor(weights->device))
+        return tensor_multiply(w, it->blocks, it->rows, in, out, count);
     bool wide = it->rows <= 1024 && it->blocks * it->block_len >= 2048;
     uint64_t across = wide ? it->rows : (it->rows + 7) / 8;
 #define START(Format, AT_ONCE, WIDE)                                                                           \

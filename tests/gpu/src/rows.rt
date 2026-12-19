@@ -55,7 +55,8 @@ fn main() {
         let Some(matrix) = matrix else { println!("refused"); std::process::exit(1) };
         let mut weights = Buffer::new(device, (rows * row * 4) as u64).unwrap();
         matrix.unpack(&mut weights, 0).unwrap();
-        let mut out = back(&weights, rows * row);
+        let weights_back = back(&weights, rows * row);
+        let mut out = weights_back.clone();
         let mut y = Buffer::new(device, (11 * rows * 4) as u64).unwrap();
         // Ten more vectors, each turned by one place more.
         let turned: Vec<f32> = (0..11).flat_map(|turn| (0..row).map(|i| x[(i + turn) % row]).collect::<Vec<f32>>()).collect();
@@ -65,8 +66,17 @@ fn main() {
         for which in (0..11).rev() {
             matrix.multiply(&inputs, (which * row) as u64, &mut y, 0, 1).unwrap();
             let alone = back(&y, rows);
-            let same = alone.iter().zip(&together[which * rows..]).all(|(a, b)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan());
-            if !same { println!("vector {which} alone gives something else"); std::process::exit(1); }
+            // Tensor Cores take several vectors another way, so there the results may differ as little as other ways of rounding do.
+            let close = std::env::var("CLOSE").is_ok();
+            let same = alone.iter().zip(&together[which * rows..]).enumerate().all(|(at, (a, b))| {
+                let most: f32 = if close { (0..row).map(|i| (weights_back[at * row + i] * turned[which * row + i]).abs()).sum() } else { 0.0 };
+                a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan() || close && (a - b).abs() <= most * 1e-6
+            });
+            if !same {
+                let worst = alone.iter().zip(&together[which * rows..]).map(|(a, b)| (a - b).abs() / a.abs().max(1e-9)).fold(0.0f32, f32::max);
+                println!("vector {which} alone gives something else: {:?} and {:?}, worst relative difference {worst:e}", &alone[..3], &together[which * rows..which * rows + 3]);
+                std::process::exit(1);
+            }
             if which == 0 { out.extend_from_slice(&alone); }
         }
         std::fs::write(&args[6], bytes_of(&out)).unwrap();
@@ -75,19 +85,25 @@ fn main() {
     let seconds: f64 = args[6].parse().unwrap();
     let own = bytes.clone();
     while bytes.len() < 256 << 20 { bytes.extend_from_slice(&own); }
-    let rows = bytes.len() / size;
-    let matrix = placed(device, quant, &bytes, row, rows).unwrap();
-    for count in [1, 8] {
+    // The variable ROWS cuts the bytes into matrices of so many rows, which take turns, so that the card's cache doesn't have them.
+    let rows = std::env::var("ROWS").map_or(bytes.len() / size, |text| text.parse().unwrap());
+    let is_split = quant == Quant::Q8_0 && std::env::var("SPLIT").is_ok();
+    let buffer = Arc::new(filled(device, &if is_split { split(&bytes, row / 32).unwrap() } else { bytes.clone() }));
+    let matrices: Vec<Matrix> = (0..bytes.len() / size / rows).map(|which| {
+        let matrix = Matrix::new(buffer.clone(), (which * rows * size) as u64, quant, row as u64, rows as u64).unwrap();
+        if is_split { matrix.is_split().unwrap() } else { matrix }
+    }).collect();
+    for count in [1, 2, 4, 8, 32] {
         let many: Vec<f32> = (0..count).flat_map(|_| x.clone()).collect();
         let inputs = filled(device, &bytes_of(&many));
         let mut y = Buffer::new(device, (count * rows * 4) as u64).unwrap();
-        matrix.multiply(&inputs, 0, &mut y, 0, count as u64).unwrap();
+        matrices[0].multiply(&inputs, 0, &mut y, 0, count as u64).unwrap();
         wait(device).unwrap();
         let (start, mut runs) = (Instant::now(), 0);
         while start.elapsed().as_secs_f64() < seconds {
-            for _ in 0..4 { matrix.multiply(&inputs, 0, &mut y, 0, count as u64).unwrap(); }
+            for at in runs..runs + 64 { matrices[at % matrices.len()].multiply(&inputs, 0, &mut y, 0, count as u64).unwrap(); }
             wait(device).unwrap();
-            runs += 4;
+            runs += 64;
         }
         let each = start.elapsed().as_secs_f64() / runs as f64;
         println!("type {}, {count} vectors: {:.0} billion products/s, {:.0} GB/s of weights", quant.id(), (rows * row * count) as f64 / each / 1e9, (rows * size) as f64 / each / 1e9);

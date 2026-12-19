@@ -22,6 +22,8 @@ struct Files {
     parts: BTreeMap<String, Vec<f32>>,
     /// For each block the streams after it, and the router's scores.
     hidden: BTreeMap<(usize, bool), File>,
+    /// For each block the experts that were chosen, 16 bits each.
+    chosen: BTreeMap<usize, File>,
     last: File,
 }
 
@@ -54,7 +56,16 @@ impl Trace for Files {
         }
     }
 
-    fn chose(&mut self, _: usize, _: usize, _: &[u16]) {}
+    fn chose(&mut self, _: usize, block: usize, experts: &[u16]) {
+        if self.detail.is_empty() {
+            return;
+        }
+        if !self.chosen.contains_key(&block) {
+            self.chosen.insert(block, File::create(&format!("{}/chosen_{block:02}.bin", self.folder)).unwrap());
+        }
+        let bytes: Vec<u8> = experts.iter().flat_map(|expert| expert.to_le_bytes()).collect();
+        self.chosen.get_mut(&block).unwrap().write_all(&bytes).unwrap();
+    }
 }
 
 fn bytes_of(values: &[f32]) -> Vec<u8> {
@@ -82,7 +93,7 @@ fn run<E: Engine>(args: &[String]) -> Result<(), CardError> {
     let words = cards.vocabulary();
     let detail = if args.len() > 6 && args[6] != "keep" { args[6].split(',').map(|word| word.parse().unwrap()).collect() } else { Vec::new() };
     let mut files = Files {
-        folder: args[5].clone(), detail, text: 0, parts: BTreeMap::new(), hidden: BTreeMap::new(),
+        folder: args[5].clone(), detail, text: 0, parts: BTreeMap::new(), hidden: BTreeMap::new(), chosen: BTreeMap::new(),
         last: File::create(&format!("{}/final.bin", args[5])).unwrap(),
     };
     let mut top = File::create(&format!("{}/top.txt", args[5])).unwrap();

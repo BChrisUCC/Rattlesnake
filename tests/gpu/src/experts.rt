@@ -1,0 +1,148 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+//! The kernels of the experts, on the card whose number is in the variable DEVICE, against sums in FP64.
+//! `experts check TYPE COLUMNS ROWS GATE BYTES X`: BYTES has the packed `gate`, `up` (ROWS rows of COLUMNS) and `down` (64 rows of
+//! ROWS) of each of 3 experts, and X has 5 inputs. GATE is 0 for experts without a gate. It prints the largest errors, as shares
+//! of the sum of the products' sizes.
+//! `experts speed TYPE COLUMNS ROWS GATE BYTES X TOKENS`: times 8 experts for each of so many tokens, with 64 experts on the card.
+
+use gguf::Quant;
+use gpu::{Buffer, Experts, Matrix, wait};
+use std::sync::Arc;
+use std::time::Instant;
+
+fn floats(bytes: &[u8]) -> Vec<f32> {
+    bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+}
+
+fn filled(device: i32, bytes: &[u8]) -> Buffer {
+    let mut buffer = Buffer::new(device, bytes.len() as u64).unwrap();
+    assert!(buffer.write(0, bytes).unwrap());
+    buffer
+}
+
+fn back(buffer: &Buffer, count: usize) -> Vec<f32> {
+    let mut bytes = vec![0; count * 4];
+    assert!(buffer.read(0, &mut bytes).unwrap());
+    floats(&bytes)
+}
+
+/// The product of a row and a vector, and the sum of the products' sizes.
+fn product(row: &[f32], x: &[f32]) -> (f64, f64) {
+    let (mut sum, mut sizes) = (0.0f64, 0.0f64);
+    for (w, x) in row.iter().zip(x) {
+        let one = *w as f64 * *x as f64;
+        sum += one;
+        sizes += one.abs();
+    }
+    (sum, sizes)
+}
+
+#[unconfined]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let number = |at: usize| args[at].parse::<usize>().unwrap();
+    let device: i32 = std::env::var("DEVICE").map_or(0, |text| text.parse().unwrap());
+    let quant = Quant::from_id(number(2) as u32).unwrap();
+    let (columns, rows, has_gate) = (number(3), number(4), number(5) != 0);
+    let bytes = std::fs::read(&args[6]).unwrap();
+    let x = floats(&std::fs::read(&args[7]).unwrap());
+    let size = |count: usize| count * quant.block_size() as usize / quant.block_len() as usize;
+    let (wide, down) = (size(columns * rows), size(rows * 64));
+    let expert = 2 * wide + down;
+    let speed = args[1] == "speed";
+    let (room, used) = if speed { (64, 8) } else { (3, 2) };
+    let n = if speed { number(8) } else { 5 };
+    // All gates, then all `up`, then all `down`, each at a multiple of 4 bytes.
+    let aligned = |at: usize| (at + 255) / 256 * 256;
+    let (ups_at, downs_at) = (aligned(room * wide), aligned(room * wide) + aligned(room * wide));
+    let mut all = vec![0u8; downs_at + room * down];
+    for slot in 0..room {
+        let from = &bytes[slot % 3 * expert..];
+        all[slot * wide..][..wide].copy_from_slice(&from[..wide]);
+        all[ups_at + slot * wide..][..wide].copy_from_slice(&from[wide..2 * wide]);
+        all[downs_at + slot * down..][..down].copy_from_slice(&from[2 * wide..expert]);
+    }
+    let buffer = Arc::new(filled(device, &all));
+    let at = |at: usize, columns: usize, rows: usize| Matrix::new(buffer.clone(), at as u64, quant, columns as u64, rows as u64).unwrap();
+    let experts = Experts::new(if has_gate { Some(at(0, columns, rows)) } else { None }, at(ups_at, columns, rows), at(downs_at, rows, 64), room as u32);
+    let slots: Vec<u32> = (0..n * used).map(|i| if speed { (i * 7 % 64) as u32 } else { [2, 0, 1, 2, 0, 1, 1, 0, 2, 1][i] }).collect();
+    let shares: Vec<f32> = (0..n * used).map(|i| if i % used == 0 { 0.7 } else { 0.3 }).collect();
+    let on_card = filled(device, &slots.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
+    let shares_on_card = filled(device, &shares.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
+    let inputs: Vec<u8> = (0..n).flat_map(|t| x[t % 5 * columns..][..columns].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).collect();
+    let inputs = filled(device, &inputs);
+    let inner = Buffer::new(device, (n * used * rows * 4) as u64).unwrap();
+    let out = Buffer::new(device, (n * 64 * 4) as u64).unwrap();
+    let go = || experts.run(&on_card, &shares_on_card, &inputs, &inner, &out, n as u32, used as u32, false).unwrap();
+    go();
+    wait(device).unwrap();
+    if speed {
+        let (start, mut runs) = (Instant::now(), 0);
+        while start.elapsed().as_secs_f64() < 0.3 {
+            for _ in 0..16 { go(); }
+            wait(device).unwrap();
+            runs += 16;
+        }
+        println!("{:.1}", start.elapsed().as_secs_f64() / runs as f64 * 1e6);
+        return;
+    }
+    let mut weights = Vec::new();
+    for slot in 0..3 {
+        for (at, matrix_columns, matrix_rows) in [(slot * wide, columns, rows), (ups_at + slot * wide, columns, rows), (downs_at + slot * down, rows, 64)] {
+            let mut to = Buffer::new(device, (matrix_columns * matrix_rows * 4) as u64).unwrap();
+            let one = Matrix::new(Arc::new(filled(device, &all[at..at + size(matrix_columns * matrix_rows)])), 0, quant, matrix_columns as u64, matrix_rows as u64).unwrap();
+            one.unpack(&mut to, 0).unwrap();
+            weights.push(back(&to, matrix_columns * matrix_rows));
+        }
+    }
+    let (inner, out) = (back(&inner, n * used * rows), back(&out, n * 64));
+    let (mut worst, mut worst_out, mut bad) = (0.0f64, 0.0f64, 0usize);
+    for token in 0..n {
+        let own = &x[token * columns..][..columns];
+        let is_nan = own.iter().any(|v| !v.is_finite());
+        for u in 0..used {
+            let slot = slots[token * used + u] as usize;
+            for r in 0..rows {
+                let got = inner[(token * used + u) * rows + r] as f64;
+                let (up, up_sizes) = product(&weights[3 * slot + 1][r * columns..][..columns], own);
+                // How much the result may change if each product is wrong by the whole sum of sizes.
+                let (want, room) = if has_gate {
+                    let (gate, gate_sizes) = product(&weights[3 * slot][r * columns..][..columns], own);
+                    let open = gate / (1.0 + (-gate).exp());
+                    (open * up, 1.1 * gate_sizes * up.abs() + open.abs() * up_sizes)
+                } else {
+                    // 16 tanh(up / 16), squared. It changes by at most twice its root times the change of `up`.
+                    let kept = 16.0 * (up.max(0.0) / 16.0).tanh();
+                    (kept * kept, 2.0 * kept * up_sizes + 1e-6 * up_sizes * up_sizes)
+                };
+                if is_nan {
+                    // Without a gate the larger of NaN and 0 is taken, which is 0.
+                    if has_gate && got.is_finite() || !has_gate && got != 0.0 { bad += 1; }
+                } else if !got.is_finite() {
+                    bad += 1;
+                } else {
+                    worst = worst.max((got - want).abs() / (room + 1e-25));
+                }
+            }
+        }
+        for r in 0..64 {
+            let (mut want, mut sizes) = (0.0f64, 0.0f64);
+            for u in 0..used {
+                let at = token * used + u;
+                let (sum, all) = product(&weights[3 * slots[at] as usize + 2][r * rows..][..rows], &inner[at * rows..][..rows]);
+                want += sum * shares[at] as f64;
+                sizes += all * shares[at] as f64;
+            }
+            let got = out[token * 64 + r] as f64;
+            if is_nan {
+                if has_gate && got.is_finite() || !has_gate && got != 0.0 { bad += 1; }
+            } else if !got.is_finite() {
+                bad += 1;
+            } else {
+                worst_out = worst_out.max((got - want).abs() / (sizes + 1e-25));
+            }
+        }
+    }
+    println!("{worst:e} {worst_out:e} {bad}");
+}

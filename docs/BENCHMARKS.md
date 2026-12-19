@@ -20,6 +20,9 @@ split, nothing else running. One run each. The texts of the two models differ, s
   the default, since long prompts gain more than answers lose.
 - All threads were on the fast cores (`--cores all-fast`, the default for up to 16 threads here). Reading speeds vary by
   several tokens/s from run to run.
+- The table is from before the 3060 Ti's Tensor Core products. With them, two runs each, the 3060 Ti alone reads 86.8 and 86.8
+  tokens/s with Qwen4 and 54.4 and 55.5 with NemoChonk. Without them, in the same session, it was 77.5 and 71.9, and 50.0 and
+  52.0. With both cards the difference was within the noise for these texts. Writing doesn't use them.
 - The column for slots only counts blocks in which not every expert has one. Other uses are computed on the CPU.
 - While a model runs, only rows of two tables come from the file: that of the token, and for Qwen4 also those of its lookup
   table. `rattlenode` prints how long that takes after each answer. Linux keeps rows in free memory that were read before.

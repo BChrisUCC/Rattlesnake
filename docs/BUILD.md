@@ -92,6 +92,16 @@ python3 tools/check_written.py logs/cards_written tests/golden/greedy/texts.json
 tools/gpu_profile.sh 21 150 250
 ```
 
+The kernels alone, on card 0 or 1 (`DEVICE`). `SPLIT` stores Q8_0 as the engine does. `CLOSE` allows that several vectors at once
+round differently (by 1e-6 of the products' sizes), which the 3060 Ti's Tensor Cores need. `RATTLE_TENSOR=0` turns those off, in
+the engine too:
+```sh
+tools/build.sh //tests/gpu:rows //tests/gpu:experts
+DEVICE=0 SPLIT=1 CLOSE=1 tools/capped.sh 8G ref/.venv/bin/python tools/check_kernels.py bazel-bin/tests/gpu/rows --eights SHARDS
+tools/capped.sh 6G ref/.venv/bin/python tools/check_experts.py --speed
+tools/read_profile.sh 40G SHARD1 SHARD2 tests/golden/work/ids_long   # how long each kernel takes while reading
+```
+
 `tests/cards:compare` compares every part of every block with the CPU pass; its source says which arguments it takes.
 
 ## NemoChonk (Milestone 5b)

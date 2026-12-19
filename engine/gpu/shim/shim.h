@@ -18,4 +18,7 @@ struct Packed {
     uint32_t format;
 };
 
+// Whether the card has the products of whole numbers. In tensor.cu.
+bool has_tensor(int device);
+
 template <typename T> T *place(const Allocation *it, uint64_t bytes) { return (T *)(it->address + bytes); }
