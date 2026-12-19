@@ -3,7 +3,7 @@
 cd "$(dirname "$0")/.."
 rm -f logs/trace.*
 M=/mnt/Stuff/Models/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_M
-systemd-run --user --scope -q -p MemoryMax=44G -p MemorySwapMax=0 nsys profile --trace=cuda --sample=none --cpuctxsw=none -o logs/trace --export=sqlite \
+systemd-run --user --scope -q -p MemoryMax=36G -p MemorySwapMax=0 nsys profile --trace=cuda --sample=none --cpuctxsw=none -o logs/trace --export=sqlite \
   bazel-bin/tests/cards/write $M/*-00001-of-*.gguf $M/*-00002-of-*.gguf logs/one_ids 136 "$1" "$2" "$3" 32 4096 2>&1 | grep 'read \|rror'
 python3 - <<'P'
 import sqlite3

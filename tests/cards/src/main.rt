@@ -9,12 +9,15 @@ use std::collections::BTreeMap;
 
 /// The parts of one pass. Batches follow each other.
 struct Parts {
+    /// For long texts only the streams and what each memory gives, since all parts would need too much RAM.
+    few: bool,
     values: BTreeMap<(usize, String), Vec<f32>>,
     chosen: BTreeMap<usize, Vec<u16>>,
 }
 
 impl Trace for Parts {
     fn see(&mut self, _: usize, block: usize, part: &str, values: &[f32]) {
+        if self.few && part != "hidden" && part != "mixer/out" && part != "final" { return; }
         self.values.entry((block, String::from(part))).or_default().extend_from_slice(values);
     }
 
@@ -45,6 +48,42 @@ fn compare(a: &[f32], b: &[f32], tokens: usize) -> (f64, f64, f64) {
     ((error / all).sqrt(), worst, cosine)
 }
 
+/// The relative error of each token.
+fn errors(a: &[f32], b: &[f32], tokens: usize) -> Vec<f64> {
+    let width = a.len() / tokens;
+    a.chunks_exact(width).zip(b.chunks_exact(width)).map(|(a, b)| {
+        let own: f64 = a.iter().zip(b).map(|(&a, &b)| (a as f64 - b as f64).powi(2)).sum();
+        let all: f64 = a.iter().map(|&a| (a as f64).powi(2)).sum();
+        (own / all.max(1e-300)).sqrt()
+    }).collect()
+}
+
+/// Lists where the passes part: the tokens whose streams agree before a block and not after it.
+fn partings(cpu: &Parts, own: &Parts, blocks: usize, tokens: usize, used: usize) {
+    let of = |block: usize, part: &str| {
+        let key = (block, String::from(part));
+        errors(&cpu.values[&key], &own.values[&key], tokens)
+    };
+    let mut before = vec![0.0; tokens];
+    let mut shown = 0;
+    for block in 0..blocks {
+        let (memory, after) = (of(block, "mixer/out"), of(block, "hidden"));
+        for token in 0..tokens {
+            if before[token] < 1e-4 && after[token] > 1e-3 {
+                let range = token * used..(token + 1) * used;
+                let (a, b) = (&cpu.chosen[&block][range.clone()], &own.chosen[&block][range]);
+                shown += 1;
+                if shown <= 60 {
+                    println!("token {token} block {block}: streams {:.1e} to {:.1e}, memory {:.1e}, experts {}", before[token], after[token],
+                        memory[token], if a == b { String::from("equal") } else { format!("{a:?} and {b:?}") });
+                }
+            }
+        }
+        before = after;
+    }
+    println!("{shown} places where the passes part");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let number = |at: usize| args[at].parse::<usize>().unwrap();
@@ -52,7 +91,7 @@ fn main() {
     let text = std::fs::read_to_string(&args[3]).unwrap();
     let ids: Vec<u32> = text.lines().nth(number(4)).unwrap().split_whitespace().map(|word| word.parse().unwrap()).collect();
     let mut workers = Workers::new(8);
-    let mut cpu = Parts { values: BTreeMap::new(), chosen: BTreeMap::new() };
+    let mut cpu = Parts { few: ids.len() > 500, values: BTreeMap::new(), chosen: BTreeMap::new() };
     let mut sequences = [Sequence::new(&model.config)];
     let last = model.read(&mut workers, &mut sequences, &[ids.clone()], true, &mut cpu).unwrap();
     cpu.values.insert((model.config.blocks, String::from("final")), last[0].clone());
@@ -60,7 +99,7 @@ fn main() {
         .map(|block| Place { device: if block < number(5) { 0 } else { 1 }, slots: number(6) }).collect();
     let mut cards = Cards::load(&model, &places, number(7), 4096).unwrap();
     let mut sequence = cards.sequence().unwrap();
-    let mut own = Parts { values: BTreeMap::new(), chosen: BTreeMap::new() };
+    let mut own = Parts { few: ids.len() > 500, values: BTreeMap::new(), chosen: BTreeMap::new() };
     cards.read(&mut model, &mut workers, &mut sequence, &ids, true, &mut own).unwrap();
     let mut worst: BTreeMap<String, (f64, usize)> = BTreeMap::new();
     for ((block, part), values) in &cpu.values {
@@ -80,4 +119,5 @@ fn main() {
         all += chosen.len();
     }
     println!("{same} of {all} expert choices are the same, {} tokens", ids.len());
+    partings(&cpu, &own, model.config.blocks, ids.len(), model.config.experts_used);
 }

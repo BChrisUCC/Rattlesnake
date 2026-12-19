@@ -132,3 +132,12 @@ with 32 generated tokens each and five sample texts of 2,000 tokens (14,327 toke
 
 ## Next step
 Wait for the owner's confirmation of Milestone 1. Then Milestone 2: tokenizer and CPU forward pass for Qwen4, with the RMSNorm, softmax and RoPE gates.
+
+### Milestones 3 and 4, state at the pause on 2026-12-18 (neither is done)
+
+- The expert cache is connected to the cards: busy experts get slots, half-life 128 tokens. With 160 and 256 slots (split 21) 94.24% of uses had a slot.
+- Kernels: 93 of 93 checks on each card, also with Q8_0 stored split (numbers first, then scales).
+- `tools/write.sh tests/golden/greedy/ids 32 21 160 256 32 4096`: 24 of 24 texts equal the official code's, 100.7 tokens/s reading, 46.5 writing.
+- **Open problem:** on the 2,600-token text (line 23 of the ids) the cards and the CPU pass differ: hidden off by up to 3.0e-1, lowest cosine 0.9558 at the blocks shown, 818,252 of 832,000 expert choices equal. Texts of 19 and 216 tokens agree to 1.1e-5. The cause is NOT known. Near-ties of experts or of the indexer's groups (it only chooses past its budget) are possible, and so is a bug. `tests/cards:compare` now lists where the passes part; its output goes to `logs/compare_long`.
+- An uncapped test with endless recursion used up all RAM at 21:45. Run tests through `tools/capped.sh`.
+- Left: explain that difference; compute the CPU's experts alongside the cards'; let `engine/planner` choose split and slots (tests/cards:write still takes them by hand); pinned memory and streams; TRUST.md and docs/BUILD.md for `engine/cards`; both reports.
