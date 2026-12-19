@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Starts the server and checks its answers in both forms, its refusals, and that a client that leaves stops its answer.
+Usage: check_server.py PROGRAM MODEL [more options for the program]"""
+import http.client, json, socket, subprocess, sys, threading, time
+PORT = 18080; bad = 0
+server = subprocess.Popen([sys.argv[1], '-m', sys.argv[2], '--serve', '--port', str(PORT), *sys.argv[3:]], stderr=subprocess.PIPE, text=True)
+log = []
+def follow():
+    for line in server.stderr: log.append(line.rstrip())
+threading.Thread(target=follow, daemon=True).start()
+while not any('listening' in l for l in log):
+    if server.poll() is not None: sys.exit('the server ended:\n' + '\n'.join(log))
+    time.sleep(.2)
+def check(name, ok, seen=''):
+    global bad; bad += not ok; print('ok    ' if ok else 'FAILED', name, '' if ok else str(seen)[:300])
+def ask(path, body=None, method=None, **headers):
+    c = http.client.HTTPConnection('127.0.0.1', PORT, timeout=300)
+    data = None if body is None else body if isinstance(body, bytes) else json.dumps(body).encode()
+    c.request(method or ('GET' if data is None else 'POST'), path, data, {'Content-Type': 'application/json', **{k.replace('_', '-'): v for k, v in headers.items()}})
+    r = c.getresponse(); text = r.read().decode(); c.close(); return r.status, text
+def raw(data, wait=5):
+    s = socket.create_connection(('127.0.0.1', PORT)); s.settimeout(wait); s.sendall(data); out = b''
+    try:
+        while part := s.recv(65536): out += part
+    except (TimeoutError, ConnectionResetError): pass
+    s.close(); return out
+try:
+    check('health', ask('/health') == (200, '{"status":"ok"}'))
+    s, t = ask('/v1/models'); name = json.loads(t)['data'][0]['id']; check('models: ' + name, s == 200); nemo = 'Nemo' in name
+    question = [{'role': 'user', 'content': 'What is the capital of Italy? Answer with one word.'}]; small = dict(temperature=0, max_tokens=400)
+    s, t = ask('/v1/chat/completions', dict(model='x', messages=question, **small)); a = json.loads(t); m = a['choices'][0]['message']
+    check('chat', s == 200 and 'Rome' in m['content'] and a['choices'][0]['finish_reason'] == 'stop' and m.get('reasoning_content') and a['usage']['total_tokens'] == a['usage']['prompt_tokens'] + a['usage']['completion_tokens'], t)
+    s, t = ask('/v1/chat/completions', dict(messages=question, stream=True, stream_options={'include_usage': True}, **small)); events = [e[6:] for e in t.split('\n\n') if e]
+    chunks = [json.loads(e) for e in events[:-1]]; join = lambda k: ''.join(c['choices'][0]['delta'].get(k) or '' for c in chunks if c['choices'])
+    check('chat stream gives the same text', events[-1] == '[DONE]' and join('content') == m['content'] and join('reasoning_content') == m['reasoning_content'] and chunks[-1]['usage'] == a['usage'], t)
+    s, t = ask('/v1/messages', dict(messages=question, **small)); b = json.loads(t)
+    check('messages', s == 200 and [x['type'] for x in b['content']] == ['thinking', 'text'] and b['content'][1]['text'] == m['content'] and b['content'][0]['thinking'] == m['reasoning_content'] and b['stop_reason'] == 'end_turn', t)
+    s, t = ask('/v1/messages', dict(messages=question, stream=True, **small)); ev = [(e.split('\n')[0][7:], json.loads(e.split('\n')[1][6:])) for e in t.split('\n\n') if e]; kinds = [k for k, _ in ev if k != 'content_block_delta']
+    check('messages stream', kinds == ['message_start', 'content_block_start', 'content_block_stop', 'content_block_start', 'content_block_stop', 'message_delta', 'message_stop'] and all(k == d['type'] for k, d in ev)
+          and ''.join(d['delta'].get('text', '') for k, d in ev if k == 'content_block_delta') == m['content'] and ev[-2][1]['usage']['output_tokens'] == b['usage']['output_tokens'], t)
+    s, t = ask('/v1/completions', dict(prompt='One, two, three, four, five, six,', temperature=0, max_tokens=12)); c = json.loads(t)['choices'][0]; check('completion: ' + c['text'], 'seven' in c['text'] and c['finish_reason'] == 'length', t)
+    s, t = ask('/v1/completions', dict(prompt='One, two, three, four, five, six,', temperature=0, max_tokens=40, stop=['nine', 'ten'])); c = json.loads(t)['choices'][0]; check('stop string', c['text'] == ' seven, eight, ' and c['finish_reason'] == 'stop', t)
+    s, t = ask('/v1/messages', dict(messages=question, temperature=0, max_tokens=3)); check('cut off', json.loads(t)['stop_reason'] == 'max_tokens' and json.loads(t)['usage']['output_tokens'] == 3, t)
+    one, two = (ask('/v1/completions', dict(prompt='Once upon a time', seed=7, max_tokens=24))[1] for _ in range(2)); check('a seed gives the same text', json.loads(one)['choices'] == json.loads(two)['choices'])
+    s, t = ask('/v1/messages', dict(messages=question, thinking={'type': 'disabled'}, **small)); check('thinking turned off', s == 400 if nemo else [x['type'] for x in json.loads(t)['content']] == ['text'], t)
+    text = ask('/v1/completions', dict(prompt='😀😀😀😀😀😀', temperature=0, max_tokens=20, stream=True))[1]; check('characters stay whole in a stream', '\ufffd' not in text, text)
+    for what, body, status in [('no JSON', b'{', 400), ('no messages', {}, 400), ('deep JSON', b'[' * 100000, 400), ('not UTF-8', b'{"messages":"\xff"}', 400), ('image', dict(messages=[{'role': 'user', 'content': [{'type': 'image_url'}]}]), 400), ('tools', dict(messages=question, tools=[{}]), 400),
+                               ('temperature', dict(messages=question, temperature=9), 400), ('too long', dict(messages=[{'role': 'user', 'content': 'a b ' * 20000}]), 400), ('n', dict(messages=question, n=2), 400)]:
+        s, t = ask('/v1/chat/completions', body); check('refuses ' + what, s == status and 'error' in json.loads(t), (s, t))
+    check('refuses another Host', ask('/health', Host='evil.example')[0] == 403 and ask('/health', Host='evil.example:%d' % PORT)[0] == 403)
+    check('refuses a web page', ask('/v1/chat/completions', dict(messages=question), Origin='https://evil.example')[0] == 403 and ask('/v1/chat/completions', dict(messages=question), Content_Type='text/plain')[0] == 415)
+    check('wrong path and method', ask('/nothing')[0] == 404 and ask('/v1/chat/completions')[0] == 405 and ask('/health', b'')[0] == 405)
+    H = b'Host: localhost:%d\r\n' % PORT
+    check('refuses long heads', raw(b'GET / HTTP/1.1\r\n' + H + b'a: ' + b'b' * 20000 + b'\r\n\r\n').startswith(b'HTTP/1.1 431')); check('refuses a long body', raw(b'POST /v1/messages HTTP/1.1\r\n' + H + b'Content-Length: 99999999\r\n\r\n').startswith(b'HTTP/1.1 413'))
+    check('refuses two lengths', raw(b'POST / HTTP/1.1\r\n' + H + b'Content-Length: 1\r\nContent-Length: 2\r\n\r\n').startswith(b'HTTP/1.1 400')); check('refuses no Host', raw(b'GET /health HTTP/1.1\r\n\r\n').startswith(b'HTTP/1.1 403'))
+    idle = [socket.create_connection(('127.0.0.1', PORT)) for _ in range(40)]; time.sleep(.5); check('refuses the 33rd connection', sum(1 for x in idle if (x.setblocking(False), True)[1] and (lambda: (lambda d: b' 503 ' in d)(x.recv(999)) if __import__('select').select([x], [], [], 0)[0] else False)()) == 8); [x.close() for x in idle]; time.sleep(.5)
+    s1 = socket.create_connection(('127.0.0.1', PORT)); body = json.dumps(dict(prompt='Write a very long story.', max_tokens=3000, stream=True, temperature=0)).encode()
+    s1.sendall(b'POST /v1/completions HTTP/1.1\r\n' + H + b'Content-Type: application/json\r\nContent-Length: %d\r\n\r\n' % len(body) + body); s1.recv(4096); check('health while it writes', ask('/health')[0] == 200); s1.close(); start = time.time()
+    check('serves on after a client left', ask('/v1/completions', dict(prompt='Hello', max_tokens=2))[0] == 200 and time.time() - start < 15, time.time() - start)
+    results = []; threads = [threading.Thread(target=lambda: results.append(ask('/v1/chat/completions', dict(messages=question, **small))[1])) for _ in range(4)]; [t.start() for t in threads]; [t.join() for t in threads]
+    check('four at once', [json.loads(r)['choices'][0]['message'] for r in results] == [m] * 4, results)
+    s, t = ask('/metrics'); values = {l.rsplit(' ', 1)[0]: float(l.rsplit(' ', 1)[1]) for l in t.split('\n') if l and l[0] != '#'}; check('metrics', values['rattlenode_swap_delta_bytes'] == 0 and values['rattlenode_generated_tokens_total'] > 0, t)
+    print('\n'.join(l for l in t.split('\n') if l and l[0] != '#'))
+finally: server.terminate(); server.wait()
+print('FAILED' if bad else 'all checks pass'); sys.exit(bool(bad))
