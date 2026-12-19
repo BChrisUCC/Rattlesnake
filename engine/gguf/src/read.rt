@@ -1,0 +1,94 @@
+//! Reads numbers and strings from the header, and checks that they end inside it.
+
+use crate::{Error, Span};
+
+pub fn read_u32(bytes: &[u8], at: usize) -> Result<u32, Error>
+    requires { at ≤ length bytes.now }
+    ensures { (value : ℕ) → result ≡ Ok value → at + 4 ≤ length bytes.now }
+{
+    if bytes.len() - at < 4 {
+        return Err(Error::Truncated);
+    }
+    Ok(u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]))
+}
+
+pub fn read_u64(bytes: &[u8], at: usize) -> Result<u64, Error>
+    requires { at ≤ length bytes.now }
+    ensures { (value : ℕ) → result ≡ Ok value → at + 8 ≤ length bytes.now }
+{
+    if bytes.len() - at < 8 {
+        return Err(Error::Truncated);
+    }
+    let low = u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    let high = u32::from_le_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]]);
+    Ok(low as u64 + high as u64 * 0x1_0000_0000)
+}
+
+/// A string: its length in 8 bytes, and then its bytes.
+pub fn span_at(bytes: &[u8], at: usize) -> Result<Span, Error>
+    requires { at ≤ length bytes.now }
+    ensures { (span : _) → result ≡ Ok span → specs.SpanIn (length bytes.now) span × (span.start ≡ at + 8) }
+{
+    let len = match read_u64(bytes, at) {
+        Ok(len) => len,
+        Err(error) => return Err(error),
+    };
+    let start = at + 8;
+    if len > (bytes.len() - start) as u64 {
+        return Err(Error::Truncated);
+    }
+    Ok(Span { start, len: len as usize })
+}
+
+/// The size of a value of a GGUF type. Strings and arrays have none.
+fn fixed_size(kind: u32) -> u64
+    ensures { result ≤ 8 }
+{
+    match kind {
+        0 | 1 | 7 => 1,
+        2 | 3 => 2,
+        4 | 5 | 6 => 4,
+        10 | 11 | 12 => 8,
+        _ => 0,
+    }
+}
+
+/// Where `count` values of this type end.
+pub fn skip_value(bytes: &[u8], start: usize, kind: u32, count: u64) -> Result<usize, Error>
+    requires { start ≤ length bytes.now }
+    ensures { (end : ℕ) → result ≡ Ok end → (start ≤ end) × (end ≤ length bytes.now) }
+{
+    let left = (bytes.len() - start) as u64;
+    // Each value takes a byte or more, so this keeps the numbers below small.
+    if count > left {
+        return Err(Error::Truncated);
+    }
+    if kind != 8 {
+        let size = fixed_size(kind);
+        let Some(total) = count.checked_mul(size) else { return Err(Error::Truncated) };
+        if total > left {
+            return Err(Error::Truncated);
+        }
+        return Ok(start + total as usize);
+    }
+    let mut at = start;
+    let mut index = 0;
+    while index < count {
+        let text = match span_at(bytes, at) {
+            Ok(text) => text,
+            Err(error) => return Err(error),
+        };
+        at = text.start + text.len;
+        index += 1;
+    }
+    Ok(at)
+}
+
+/// The next multiple of the alignment.
+pub fn padded(at: u64, alignment: u64) -> u64
+    requires { (0 < alignment) × (alignment ≤ 65536) × (at ≤ 2 ^ 63) }
+    ensures { result ≡ specs.padded alignment at }
+{
+    let over = at % alignment;
+    if over == 0 { at } else { at + (alignment - over) }
+}

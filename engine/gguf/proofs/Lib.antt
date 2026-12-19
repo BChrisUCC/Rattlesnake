@@ -1,0 +1,46 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌, refl
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.gguf.types use Info, Pair, Tensor
+from Rattle.gguf.specs use
+    InfosIn, LaidOut, NamesIn, PairIn, PairsIn, SpanIn, after, padded, size_of
+
+pub pairs_and_one : (len : ℕ) (pairs : List Pair) (pair : Pair)
+    → PairsIn len pairs → PairIn len pair → PairsIn len (pairs ++ [ pair ])
+pairs_and_one _ [] _ _ one = (one, tt)
+pairs_and_one len (_ ∷ rest) pair (first, others) one = (first, pairs_and_one len rest pair others one)
+
+pub infos_and_one : (len : ℕ) (infos : List Info) (info : Info)
+    → InfosIn len infos → SpanIn len info.name → InfosIn len (infos ++ [ info ])
+infos_and_one _ [] _ _ one = (one, tt)
+infos_and_one len (_ ∷ rest) info (first, others) one = (first, infos_and_one len rest info others one)
+
+pub names_and_one : (len : ℕ) (tensors : List Tensor) (tensor : Tensor)
+    → NamesIn len tensors → SpanIn len tensor.name → NamesIn len (tensors ++ [ tensor ])
+names_and_one _ [] _ _ one = (one, tt)
+names_and_one len (_ ∷ rest) tensor (first, others) one = (first, names_and_one len rest tensor others one)
+
+pub laid_out_and_one : (alignment file_size at : ℕ) (tensors : List Tensor) (tensor : Tensor)
+    → LaidOut alignment file_size at tensors
+    → tensor.start ≡ after alignment at tensors
+    → tensor.size ≡ size_of tensor.quant tensor.shape
+    → after alignment at tensors + tensor.size ≤ file_size
+    → LaidOut alignment file_size at (tensors ++ [ tensor ])
+laid_out_and_one _ _ _ [] _ _ starts sized fits = (starts, sized, fits, tt)
+laid_out_and_one alignment file_size at (first ∷ rest) tensor (is_next, is_sized, is_in, others) starts sized fits =
+    (is_next, is_sized, is_in,
+      laid_out_and_one alignment file_size (padded alignment (at + first.size)) rest tensor others starts sized fits)
+
+pub after_one_more : (alignment at : ℕ) (tensors : List Tensor) (tensor : Tensor)
+    → after alignment at (tensors ++ [ tensor ]) ≡ padded alignment (after alignment at tensors + tensor.size)
+after_one_more _ _ [] _ = refl
+after_one_more alignment at (first ∷ rest) tensor =
+    after_one_more alignment (padded alignment (at + first.size)) rest tensor
+
+pub ruleset default_tactic =
+  (auto, pairs_and_one, infos_and_one, names_and_one, laid_out_and_one, after_one_more)

@@ -1,0 +1,440 @@
+//! Reads the header of a GGUF v3 file. It never panics or reads out of bounds, whatever the bytes are.
+//!
+//! A `Gguf` owns the header's bytes, and its fields point into them. Its invariants say that each span lies in
+//! the header, and that the tensors lie one after another in the file, with none past its end.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod quant;
+mod read;
+
+use read::{padded, read_u32, read_u64, skip_value, span_at};
+
+/// The formats of weights that the two target models use. Every other one is refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Quant {
+    F32,
+    F16,
+    Bf16,
+    Q8_0,
+    Q4K,
+    Q5K,
+    Q6K,
+    Iq4Nl,
+    Iq4Xs,
+    Mxfp4,
+}
+
+pub const MAX_PAIRS: u64 = 4096;
+pub const MAX_TENSORS: u64 = 16384;
+pub const MAX_NAME: usize = 256;
+pub const MAX_ALIGNMENT: u64 = 65536;
+pub const MAX_FILE: u64 = 0x4000_0000_0000_0000;
+
+#[derive(Clone, Copy)]
+pub enum Error {
+    /// The header goes on past the bytes that were given. With more of the file, it may be valid.
+    Truncated,
+    NotGguf,
+    Version(u32),
+    TooManyPairs(u64),
+    TooManyTensors(u64),
+    FileTooLarge,
+    BadKey(usize),
+    BadValueType(usize, u32),
+    DuplicateKey(usize),
+    BadAlignment(u64),
+    BadName(usize),
+    DuplicateTensor(usize),
+    BadShape(usize),
+    /// The tensor's number, and the type that isn't supported.
+    UnsupportedQuant(usize, u32),
+    /// The tensor doesn't start where the one before it ends.
+    BadOffset(usize),
+    PastEnd(usize),
+}
+
+/// Some of the header's bytes.
+#[derive(Clone, Copy)]
+pub struct Span {
+    pub start: usize,
+    pub len: usize,
+}
+
+/// One entry of the metadata. The value of an array starts after its type and count.
+#[derive(Clone, Copy)]
+pub struct Pair {
+    pub key: Span,
+    /// A GGUF type from 0 to 12. For an array it is the type of its elements.
+    pub kind: u32,
+    pub is_array: bool,
+    /// 1 for a value that isn't an array.
+    pub count: u64,
+    pub value: Span,
+}
+
+#[derive(Clone, Copy)]
+pub struct Tensor {
+    pub name: Span,
+    /// The first is the length of a row. Those that the file leaves out are 1.
+    pub shape: [u64; 4],
+    pub quant: Quant,
+    /// From the start of the file.
+    pub start: u64,
+    pub size: u64,
+}
+
+#[derive(Drop)]
+pub struct Gguf {
+    header: Vec<u8>,
+    pairs: Vec<Pair>,
+    tensors: Vec<Tensor>,
+    file_size: u64,
+    data_start: u64,
+    alignment: u64,
+    ghost pairs_lie_in: { specs.PairsIn (length header) pairs },
+    ghost names_lie_in: { specs.NamesIn (length header) tensors },
+    ghost laid_out: { specs.LaidOut alignment file_size data_start tensors },
+}
+
+/// Parses a header. `header` is the start of a file of `file_size` bytes.
+pub fn parse(header: Vec<u8>, file_size: u64) -> Result<Gguf, Error> {
+    if file_size > MAX_FILE {
+        return Err(Error::FileTooLarge);
+    }
+    let bytes: &[u8] = &header;
+    if bytes.len() < 24 {
+        return Err(Error::Truncated);
+    }
+    if bytes[0] != 71 || bytes[1] != 71 || bytes[2] != 85 || bytes[3] != 70 {
+        return Err(Error::NotGguf);
+    }
+    let version = match read_u32(bytes, 4) {
+        Ok(version) => version,
+        Err(error) => return Err(error),
+    };
+    if version != 3 {
+        return Err(Error::Version(version));
+    }
+    let tensor_count = match read_u64(bytes, 8) {
+        Ok(count) => count,
+        Err(error) => return Err(error),
+    };
+    if tensor_count > MAX_TENSORS {
+        return Err(Error::TooManyTensors(tensor_count));
+    }
+    let pair_count = match read_u64(bytes, 16) {
+        Ok(count) => count,
+        Err(error) => return Err(error),
+    };
+    if pair_count > MAX_PAIRS {
+        return Err(Error::TooManyPairs(pair_count));
+    }
+
+    let (pairs, after_pairs) = match read_pairs(bytes, pair_count as usize) {
+        Ok(read) => read,
+        Err(error) => return Err(error),
+    };
+    let alignment = match alignment_of(bytes, &pairs) {
+        Ok(alignment) => alignment,
+        Err(error) => return Err(error),
+    };
+    let (raw, after_tensors) = match read_infos(bytes, after_pairs, tensor_count as usize) {
+        Ok(read) => read,
+        Err(error) => return Err(error),
+    };
+    let data_start = padded(after_tensors as u64, alignment);
+    let tensors = match lay_out(bytes.len(), &raw, data_start, alignment, file_size) {
+        Ok(tensors) => tensors,
+        Err(error) => return Err(error),
+    };
+    Ok(Gguf { header, pairs, tensors, file_size, data_start, alignment })
+}
+
+fn read_pairs(bytes: &[u8], count: usize) -> Result<(Vec<Pair>, usize), Error>
+    requires { 24 ≤ length bytes.now }
+    ensures {
+        (pairs : _) (after : ℕ) → result ≡ Ok (pairs, after)
+        → specs.PairsIn (length bytes.now) pairs × (after ≤ length bytes.now)
+    }
+{
+    let mut pairs: Vec<Pair> = Vec::new();
+    let mut at = 24;
+    let mut index = 0;
+    while index < count {
+        let (pair, next) = match read_pair(bytes, at, index) {
+            Ok(read) => read,
+            Err(error) => return Err(error),
+        };
+        if has_key(bytes, &pairs, pair.key) {
+            return Err(Error::DuplicateKey(index));
+        }
+        pairs.push(pair);
+        at = next;
+        index += 1;
+    }
+    Ok((pairs, at))
+}
+
+fn read_pair(bytes: &[u8], at: usize, index: usize) -> Result<(Pair, usize), Error>
+    requires { at ≤ length bytes.now }
+    ensures {
+        (pair : _) (next : ℕ) → result ≡ Ok (pair, next)
+        → specs.PairIn (length bytes.now) pair × (next ≤ length bytes.now)
+    }
+{
+    let key = match span_at(bytes, at) {
+        Ok(key) => key,
+        Err(error) => return Err(error),
+    };
+    if key.len == 0 || key.len > MAX_NAME {
+        return Err(Error::BadKey(index));
+    }
+    let after_key = key.start + key.len;
+    let kind = match read_u32(bytes, after_key) {
+        Ok(kind) => kind,
+        Err(error) => return Err(error),
+    };
+    if kind != 9 {
+        if kind > 12 {
+            return Err(Error::BadValueType(index, kind));
+        }
+        let start = after_key + 4;
+        let end = match skip_value(bytes, start, kind, 1) {
+            Ok(end) => end,
+            Err(error) => return Err(error),
+        };
+        let value = Span { start, len: end - start };
+        return Ok((Pair { key, kind, is_array: false, count: 1, value }, end));
+    }
+
+    let element = match read_u32(bytes, after_key + 4) {
+        Ok(element) => element,
+        Err(error) => return Err(error),
+    };
+    // No file that we target has arrays of arrays.
+    if element > 12 || element == 9 {
+        return Err(Error::BadValueType(index, element));
+    }
+    let count = match read_u64(bytes, after_key + 8) {
+        Ok(count) => count,
+        Err(error) => return Err(error),
+    };
+    let start = after_key + 16;
+    let end = match skip_value(bytes, start, element, count) {
+        Ok(end) => end,
+        Err(error) => return Err(error),
+    };
+    let value = Span { start, len: end - start };
+    Ok((Pair { key, kind: element, is_array: true, count, value }, end))
+}
+
+/// Whether two spans hold the same bytes.
+fn same(bytes: &[u8], a: Span, b: Span) -> bool
+    requires { specs.SpanIn (length bytes.now) a × specs.SpanIn (length bytes.now) b }
+{
+    a.len == b.len && bytes[a.start..a.start + a.len] == bytes[b.start..b.start + b.len]
+}
+
+fn has_key(bytes: &[u8], pairs: &[Pair], key: Span) -> bool
+    requires { specs.PairsIn (length bytes.now) pairs.now × specs.SpanIn (length bytes.now) key }
+{
+    for &pair in pairs {
+        if same(bytes, pair.key, key) {
+            return true;
+        }
+    }
+    false
+}
+
+fn alignment_of(bytes: &[u8], pairs: &[Pair]) -> Result<u64, Error>
+    requires { specs.PairsIn (length bytes.now) pairs.now }
+    ensures { (alignment : ℕ) → result ≡ Ok alignment → (0 < alignment) × (alignment ≤ 65536) }
+{
+    for &pair in pairs {
+        if bytes[pair.key.start..pair.key.start + pair.key.len] == *b"general.alignment" {
+            if pair.is_array || pair.kind != 4 || pair.value.len != 4 {
+                return Err(Error::BadAlignment(0));
+            }
+            let alignment = match read_u32(bytes, pair.value.start) {
+                Ok(alignment) => alignment as u64,
+                Err(error) => return Err(error),
+            };
+            if alignment == 0 || alignment > MAX_ALIGNMENT || alignment % 8 != 0 {
+                return Err(Error::BadAlignment(alignment));
+            }
+            return Ok(alignment);
+        }
+    }
+    Ok(32)
+}
+
+/// A tensor as the file describes it, before its place is checked.
+#[derive(Clone, Copy)]
+struct Info {
+    name: Span,
+    shape: [u64; 4],
+    quant: Quant,
+    offset: u64,
+}
+
+fn read_infos(bytes: &[u8], from: usize, count: usize) -> Result<(Vec<Info>, usize), Error>
+    requires { from ≤ length bytes.now }
+    ensures {
+        (infos : _) (after : ℕ) → result ≡ Ok (infos, after)
+        → specs.InfosIn (length bytes.now) infos × (after ≤ length bytes.now)
+    }
+{
+    let mut infos: Vec<Info> = Vec::new();
+    let mut at = from;
+    let mut index = 0;
+    while index < count {
+        let (info, next) = match read_info(bytes, at, index) {
+            Ok(read) => read,
+            Err(error) => return Err(error),
+        };
+        if has_name(bytes, &infos, info.name) {
+            return Err(Error::DuplicateTensor(index));
+        }
+        infos.push(info);
+        at = next;
+        index += 1;
+    }
+    Ok((infos, at))
+}
+
+fn has_name(bytes: &[u8], infos: &[Info], name: Span) -> bool
+    requires { specs.InfosIn (length bytes.now) infos.now × specs.SpanIn (length bytes.now) name }
+{
+    for &info in infos {
+        if same(bytes, info.name, name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_info(bytes: &[u8], at: usize, index: usize) -> Result<(Info, usize), Error>
+    requires { at ≤ length bytes.now }
+    ensures {
+        (info : _) (next : ℕ) → result ≡ Ok (info, next)
+        → specs.SpanIn (length bytes.now) info.name × (next ≤ length bytes.now)
+    }
+{
+    let name = match span_at(bytes, at) {
+        Ok(name) => name,
+        Err(error) => return Err(error),
+    };
+    if name.len == 0 || name.len > MAX_NAME {
+        return Err(Error::BadName(index));
+    }
+    let after_name = name.start + name.len;
+    let dimensions = match read_u32(bytes, after_name) {
+        Ok(dimensions) => dimensions as usize,
+        Err(error) => return Err(error),
+    };
+    if dimensions == 0 || dimensions > 4 {
+        return Err(Error::BadShape(index));
+    }
+    let mut shape: [u64; 4] = [1; 4];
+    let mut at = after_name + 4;
+    let mut axis = 0;
+    while axis < dimensions {
+        let length = match read_u64(bytes, at) {
+            Ok(length) => length,
+            Err(error) => return Err(error),
+        };
+        if length == 0 {
+            return Err(Error::BadShape(index));
+        }
+        shape[axis] = length;
+        at += 8;
+        axis += 1;
+    }
+    let id = match read_u32(bytes, at) {
+        Ok(id) => id,
+        Err(error) => return Err(error),
+    };
+    let quant = match Quant::from_id(id) {
+        Some(quant) => quant,
+        None => return Err(Error::UnsupportedQuant(index, id)),
+    };
+    let offset = match read_u64(bytes, at + 4) {
+        Ok(offset) => offset,
+        Err(error) => return Err(error),
+    };
+    Ok((Info { name, shape, quant, offset }, at + 12))
+}
+
+/// Gives each tensor its place, and checks that it is the next free one and ends inside the file.
+fn lay_out(header_len: usize, infos: &[Info], data_start: u64, alignment: u64, file_size: u64) -> Result<Vec<Tensor>, Error>
+    requires { specs.InfosIn header_len infos.now }
+    requires { (0 < alignment) × (alignment ≤ 65536) × (file_size ≤ 2 ^ 62) }
+    ensures {
+        (tensors : _) → result ≡ Ok tensors
+        → specs.NamesIn header_len tensors × specs.LaidOut alignment file_size data_start tensors
+    }
+{
+    let mut tensors: Vec<Tensor> = Vec::new();
+    let mut next = data_start;
+    let mut index = 0;
+    for &info in infos {
+        let size = match info.quant.size_of(&info.shape) {
+            Some(size) => size,
+            None => return Err(Error::BadShape(index)),
+        };
+        if next > file_size || size > file_size - next {
+            return Err(Error::PastEnd(index));
+        }
+        if next < data_start || info.offset != next - data_start {
+            return Err(Error::BadOffset(index));
+        }
+        tensors.push(Tensor { name: info.name, shape: info.shape, quant: info.quant, start: next, size });
+        next = padded(next + size, alignment);
+        index += 1;
+    }
+    Ok(tensors)
+}
+
+impl Gguf {
+    pub fn pairs(&self) -> &[Pair]
+        ensures { specs.PairsIn (length self.now.header) result.now }
+    {
+        &self.pairs
+    }
+
+    pub fn tensors(&self) -> &[Tensor]
+        ensures { specs.NamesIn (length self.now.header) result.now }
+        ensures { specs.LaidOut self.now.alignment self.now.file_size self.now.data_start result.now }
+    {
+        &self.tensors
+    }
+
+    pub fn data_start(&self) -> u64 {
+        self.data_start
+    }
+
+    pub fn alignment(&self) -> u64 {
+        self.alignment
+    }
+
+    /// The bytes of a span that this file's pairs or tensors hold.
+    pub fn bytes(&self, span: Span) -> &[u8]
+        requires { specs.SpanIn (length self.now.header) span }
+        ensures { result.now ≡ drop span.start (take (span.start + span.len) self.now.header) }
+    {
+        &self.header[span.start..span.start + span.len]
+    }
+
+    pub fn find(&self, key: &[u8]) -> Option<Pair>
+        ensures { (pair : _) → result ≡ Some pair → specs.PairIn (length self.now.header) pair }
+    {
+        for &pair in &self.pairs {
+            if self.header[pair.key.start..pair.key.start + pair.key.len] == *key {
+                return Some(pair);
+            }
+        }
+        None
+    }
+}

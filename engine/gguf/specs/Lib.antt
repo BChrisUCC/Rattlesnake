@@ -1,0 +1,73 @@
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌≤◌
+from RattleGenerated.Prelude use cond, eqb, ⊤
+from native.List use get_or
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+from Rattle.gguf.types use
+    Info, Pair, Span, Tensor, Quant, Bf16, F16, F32, Iq4Nl, Iq4Xs,
+    Mxfp4, Q4K, Q5K, Q6K, Q8_0
+
+abbrev pub SpanIn : ℕ → Span → Type 0
+SpanIn len span = span.start + span.len ≤ len
+
+abbrev pub PairIn : ℕ → Pair → Type 0
+PairIn len pair = SpanIn len pair.key × SpanIn len pair.value
+
+abbrev pub PairsIn : ℕ → List Pair → Type 0
+PairsIn _ [] = ⊤
+PairsIn len (pair ∷ rest) = PairIn len pair × PairsIn len rest
+
+abbrev pub InfosIn : ℕ → List Info → Type 0
+InfosIn _ [] = ⊤
+InfosIn len (info ∷ rest) = SpanIn len info.name × InfosIn len rest
+
+abbrev pub NamesIn : ℕ → List Tensor → Type 0
+NamesIn _ [] = ⊤
+NamesIn len (tensor ∷ rest) = SpanIn len tensor.name × NamesIn len rest
+
+-- The next multiple of the alignment.
+abbrev pub padded : ℕ → ℕ → ℕ
+padded alignment at = cond (eqb (at % alignment) 0) at (at + (alignment - at % alignment))
+
+abbrev pub block_len : Quant → ℕ
+block_len F32 = 1
+block_len F16 = 1
+block_len Bf16 = 1
+block_len Q8_0 = 32
+block_len Iq4Nl = 32
+block_len Mxfp4 = 32
+block_len Q4K = 256
+block_len Q5K = 256
+block_len Q6K = 256
+block_len Iq4Xs = 256
+
+abbrev pub block_size : Quant → ℕ
+block_size F32 = 4
+block_size F16 = 2
+block_size Bf16 = 2
+block_size Q8_0 = 34
+block_size Iq4Nl = 18
+block_size Mxfp4 = 17
+block_size Q4K = 144
+block_size Q5K = 176
+block_size Q6K = 210
+block_size Iq4Xs = 136
+
+abbrev pub size_of : Quant → List ℕ → ℕ
+size_of quant shape =
+    get_or shape 0 0 / block_len quant * block_size quant * get_or shape 1 0 * get_or shape 2 0 * get_or shape 3 0
+
+-- Each tensor starts where the one before it ends, after padding. It has the size that its shape and format
+-- give, and it ends inside the file. So no two overlap.
+abbrev pub LaidOut : (alignment file_size at : ℕ) → List Tensor → Type 0
+LaidOut _ _ _ [] = ⊤
+LaidOut alignment file_size at (tensor ∷ rest) =
+    (tensor.start ≡ at)
+    × (tensor.size ≡ size_of tensor.quant tensor.shape)
+    × (at + tensor.size ≤ file_size)
+    × LaidOut alignment file_size (padded alignment (at + tensor.size)) rest
+
+-- Where the next tensor has to start.
+abbrev pub after : (alignment at : ℕ) → List Tensor → ℕ
+after _ at [] = at
+after alignment at (tensor ∷ rest) = after alignment (padded alignment (at + tensor.size)) rest
