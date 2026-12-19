@@ -29,7 +29,7 @@ __device__ __forceinline__ void scale_and_min(const uint8_t *s, int run, float &
 
 template <bool FIVE> struct Q45K {
     static constexpr int len = 256, size = FIVE ? 176 : 144;
-    __device__ __forceinline__ static void unpack(const uint8_t *row, int g, float *out) {
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
         const uint8_t *block = row + (g >> 5) * size;
         int in = g & 31, part = in >> 3, upper = (in >> 2) & 1, i = in & 3;
         float scale = half_at(block), min = half_at(block + 2);
@@ -46,7 +46,7 @@ template <bool FIVE> struct Q45K {
 
 struct Q6K {
     static constexpr int len = 256, size = 210;
-    __device__ __forceinline__ static void unpack(const uint8_t *row, int g, float *out) {
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
         const uint8_t *block = row + (g >> 5) * size;
         int in = g & 31, part = in >> 4, run = (in >> 2) & 3, i = in & 3;
         float scale = half_at(block + 208) * (int8_t)block[192 + in / 2];
@@ -76,7 +76,7 @@ __device__ __forceinline__ void looked_up(const uint8_t *bytes, int upper, float
 
 struct IQ4XS {
     static constexpr int len = 256, size = 136;
-    __device__ __forceinline__ static void unpack(const uint8_t *row, int g, float *out) {
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
         const uint8_t *block = row + (g >> 5) * size;
         int in = g & 31, run = in >> 2, upper = (in >> 1) & 1;
         int bottom = (block[4 + run / 2] >> (4 * (run & 1))) & 15, top = (block[2 + run / 4] >> (2 * (run & 3))) & 3;
@@ -86,7 +86,7 @@ struct IQ4XS {
 
 struct IQ4NL {
     static constexpr int len = 32, size = 18;
-    __device__ __forceinline__ static void unpack(const uint8_t *row, int g, float *out) {
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
         const uint8_t *block = row + (g >> 2) * size;
         looked_up<IQ4_TABLE>(block + 2 + (g & 1) * 8, (g >> 1) & 1, half_at(block), out);
     }
@@ -94,7 +94,7 @@ struct IQ4NL {
 
 struct MXFP4 {
     static constexpr int len = 32, size = 17;
-    __device__ __forceinline__ static void unpack(const uint8_t *row, int g, float *out) {
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
         const uint8_t *block = row + (g >> 2) * size;
         uint32_t e = *block;
         float scale = __uint_as_float(e < 2 ? 0x00200000u * (e + 1) : (e - 1) << 23);
@@ -104,7 +104,7 @@ struct MXFP4 {
 
 struct Q80 {
     static constexpr int len = 32, size = 34;
-    __device__ __forceinline__ static void unpack(const uint8_t *row, int g, float *out) {
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
         const uint8_t *block = row + (g >> 2) * size;
         float scale = half_at(block);
         for (int w = 0; w < 2; w++) {
@@ -114,32 +114,44 @@ struct Q80 {
     }
 };
 
+// Q8_0 with all numbers of a row first and then all its scales, so that every load is aligned. It takes the same bytes.
+struct Q80Split {
+    static constexpr int len = 32, size = 34;
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
+        float scale = half_at(row + blocks * 32 + (g >> 2) * 2);
+        uint2 q = ((const uint2 *)row)[g];
+        for (int j = 0; j < 4; j++) out[j] = scale * (int8_t)(q.x >> (8 * j));
+        for (int j = 0; j < 4; j++) out[4 + j] = scale * (int8_t)(q.y >> (8 * j));
+    }
+};
+
 struct F32 {
     static constexpr int len = 8, size = 32;
-    __device__ __forceinline__ static void unpack(const uint8_t *row, int g, float *out) {
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
         for (int j = 0; j < 8; j++) out[j] = ((const float *)row)[8 * g + j];
     }
 };
 struct F16 {
     static constexpr int len = 8, size = 16;
-    __device__ __forceinline__ static void unpack(const uint8_t *row, int g, float *out) {
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
         for (int j = 0; j < 8; j++) out[j] = half_at(row + 16 * g + 2 * j);
     }
 };
 struct BF16 {
     static constexpr int len = 8, size = 16;
-    __device__ __forceinline__ static void unpack(const uint8_t *row, int g, float *out) {
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
         for (int j = 0; j < 8; j++) out[j] = __uint_as_float((uint32_t)((const uint16_t *)row)[8 * g + j] << 16);
     }
 };
 
-// Calls WITH(Format) for a format's ggml number, and gives an error for any other, or if the block is another one.
+// Calls WITH(Format) for a format's ggml number, or 108 for the split Q8_0, and gives an error for any other, or if the block is another one.
 #define FOR_FORMAT(number, block_len, block_size, WITH)                                                        \
     switch (number) {                                                                                          \
         FORMAT_CASE(0, F32, block_len, block_size, WITH)                                                       \
         FORMAT_CASE(1, F16, block_len, block_size, WITH)                                                       \
         FORMAT_CASE(30, BF16, block_len, block_size, WITH)                                                     \
         FORMAT_CASE(8, Q80, block_len, block_size, WITH)                                                       \
+        FORMAT_CASE(108, Q80Split, block_len, block_size, WITH)                                                \
         FORMAT_CASE(12, Q45K<false>, block_len, block_size, WITH)                                              \
         FORMAT_CASE(13, Q45K<true>, block_len, block_size, WITH)                                               \
         FORMAT_CASE(14, Q6K, block_len, block_size, WITH)                                                      \

@@ -46,11 +46,11 @@ __global__ void route(const float *scores, const uint32_t *map, uint32_t *chosen
 }
 
 // A row of one matrix, times a vector. For a warp.
-template <typename Format> __device__ __forceinline__ float row_times(const uint8_t *row, int columns, const float *x) {
+template <typename Format> __device__ __forceinline__ float row_times(const uint8_t *row, int blocks, int columns, const float *x) {
     float sum = 0;
     for (int g = threadIdx.x % 32; g < columns / 8; g += 32) {
         float w[8];
-        Format::unpack(row, g, w);
+        Format::unpack(row, blocks, g, w);
         float4 a = ((const float4 *)x)[2 * g], b = ((const float4 *)x)[2 * g + 1];
         sum = fmaf(w[3], a.w, fmaf(w[2], a.z, fmaf(w[1], a.y, fmaf(w[0], a.x, sum))));
         sum = fmaf(w[7], b.w, fmaf(w[6], b.z, fmaf(w[5], b.y, fmaf(w[4], b.x, sum))));
@@ -66,7 +66,7 @@ __global__ void inner(const uint8_t *gates, const uint8_t *ups, const uint32_t *
     if (slot >= (uint32_t)room) return;
     int columns = blocks * Format::len, upper = threadIdx.x / 32;
     size_t row = ((size_t)slot * rows + blockIdx.x) * blocks * Format::size;
-    float sum = row_times<Format>((upper ? ups : gates) + row, columns, x + (size_t)(blockIdx.y / used) * columns);
+    float sum = row_times<Format>((upper ? ups : gates) + row, blocks, columns, x + (size_t)(blockIdx.y / used) * columns);
     __shared__ float up;
     if (threadIdx.x == 32) up = sum;
     __syncthreads();
@@ -83,7 +83,7 @@ __global__ void outer(const uint8_t *downs, const uint32_t *slots, const float *
         size_t at = (size_t)blockIdx.y * used + u;
         uint32_t slot = slots[at];
         if (slot < (uint32_t)room) {
-            float own = row_times<Format>(downs + ((size_t)slot * rows + blockIdx.x) * blocks * Format::size, columns, x + at * columns);
+            float own = row_times<Format>(downs + ((size_t)slot * rows + blockIdx.x) * blocks * Format::size, blocks, columns, x + at * columns);
             sum = fmaf(own, shares[at], sum);
         }
     }

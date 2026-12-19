@@ -2,20 +2,23 @@
 #include "formats.h"
 #include "shim.h"
 
-// One warp computes one row with up to AT_ONCE inputs, so that it unpacks each weight once for all of them.
-template <typename Format, int AT_ONCE>
+// A block has 8 warps. Each computes one row with up to AT_ONCE inputs, so that it unpacks each weight once for all of them.
+// If WIDE, all 8 share one row. That is faster for a few long rows, which would leave most of the card idle.
+template <typename Format, int AT_ONCE, bool WIDE>
 __global__ void multiply(const uint8_t *weights, int blocks, int rows, const float *x, float *y, int count) {
-    int row = blockIdx.x, first = blockIdx.y * AT_ONCE, columns = blocks * Format::len;
-    int inputs = min(count - first, AT_ONCE);
+    __shared__ float share[WIDE ? 8 * AT_ONCE : 1];
+    int warp = threadIdx.x / 32, row = WIDE ? blockIdx.x : blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+    int first = blockIdx.y * AT_ONCE, columns = blocks * Format::len, inputs = min(count - first, AT_ONCE);
     const uint8_t *own = weights + (size_t)row * blocks * Format::size;
     float sums[AT_ONCE] = {};
-    for (int g = threadIdx.x; g < columns / 8; g += 32) {
+    for (int g = WIDE ? threadIdx.x : threadIdx.x % 32; g < columns / 8; g += WIDE ? 256 : 32) {
         float w[8];
-        Format::unpack(own, g, w);
+        Format::unpack(own, blocks, g, w);
         for (int i = 0; i < inputs; i++) {
-            const float *in = x + (size_t)(first + i) * columns + 8 * g;
+            const float4 *in = (const float4 *)(x + (size_t)(first + i) * columns) + 2 * g;
             // 16 bytes at a time, since a load of 4 would touch just as many cache lines.
-            float4 a = ((const float4 *)in)[0], b = ((const float4 *)in)[1];
+            float4 a = in[0], b = in[1];
             float sum = fmaf(w[0], a.x, sums[i]);
             sum = fmaf(w[1], a.y, sum);
             sum = fmaf(w[2], a.z, sum);
@@ -27,16 +30,22 @@ __global__ void multiply(const uint8_t *weights, int blocks, int rows, const flo
         }
     }
     for (int i = 0; i < inputs; i++) {
+        for (int far = 16; far; far >>= 1) sums[i] += __shfl_xor_sync(0xffffffffu, sums[i], far);
+        if (WIDE && threadIdx.x % 32 == 0) share[i * 8 + warp] = sums[i];
+    }
+    if (WIDE) __syncthreads();
+    if (threadIdx.x % 32 || (WIDE && warp)) return;
+    for (int i = 0; i < inputs; i++) {
         float sum = sums[i];
-        for (int far = 16; far; far >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, far);
-        if (threadIdx.x == 0) y[(size_t)(first + i) * rows + row] = sum;
+        if (WIDE) for (int w = 1; w < 8; w++) sum += share[i * 8 + w];
+        y[(size_t)(first + i) * rows + row] = sum;
     }
 }
 
 template <typename Format> __global__ void unpack(const uint8_t *weights, int blocks, float *out) {
     int row = blockIdx.x, columns = blocks * Format::len;
     for (int g = threadIdx.x; g < columns / 8; g += 32)
-        Format::unpack(weights + (size_t)row * blocks * Format::size, g, out + (size_t)row * columns + 8 * g);
+        Format::unpack(weights + (size_t)row * blocks * Format::size, blocks, g, out + (size_t)row * columns + 8 * g);
 }
 
 extern "C" {
@@ -50,9 +59,13 @@ uint32_t shim_multiply(const Allocation *weights, const Packed *it, const Alloca
     const uint8_t *w = place<uint8_t>(weights, it->at);
     const float *in = place<float>(x, 4 * x_first);
     float *out = place<float>(y, 4 * y_first);
+    bool wide = it->rows <= 1024 && it->blocks * it->block_len >= 2048;
+    uint64_t across = wide ? it->rows : (it->rows + 7) / 8;
+#define START(Format, AT_ONCE, WIDE)                                                                           \
+    multiply<Format, AT_ONCE, WIDE><<<dim3(across, (count + AT_ONCE - 1) / AT_ONCE), 256>>>(w, it->blocks, it->rows, in, out, count)
 #define RUN(Format)                                                                                            \
-    (count == 1 ? (multiply<Format, 1><<<it->rows, 32>>>(w, it->blocks, it->rows, in, out, 1))                 \
-                : (multiply<Format, 8><<<dim3(it->rows, (count + 7) / 8), 32>>>(w, it->blocks, it->rows, in, out, count)), \
+    ((count == 1 ? (wide ? START(Format, 1, true) : START(Format, 1, false))                                   \
+                 : (wide ? START(Format, 8, true) : START(Format, 8, false))),                                 \
      cudaGetLastError())
     FOR_FORMAT(it->format, it->block_len, it->block_size, RUN)
 #undef RUN

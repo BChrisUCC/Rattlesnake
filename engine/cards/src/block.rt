@@ -2,7 +2,8 @@
 //! The weights of one block on a card, and the kernels that each part of it needs.
 
 use crate::scratch::{Scratch, most_and_chunks};
-use gpu::{Buffer, CudaError, Experts, Matrix, Refused, layers};
+use gguf::Quant;
+use gpu::{Buffer, CudaError, Experts, Matrix, Refused, layers, split};
 use qwen4::{Config, Files, LoadError};
 use std::sync::Arc;
 
@@ -64,12 +65,16 @@ pub struct Loader<'a> {
 impl Loader<'_> {
     #[unconfined]
     pub fn matrix(&self, name: &str, columns: usize, rows: usize) -> Result<Matrix, CardError> {
-        let (quant, bytes) = self.files.packed(name, columns, rows, 1)?;
+        let (quant, mut bytes) = self.files.packed(name, columns, rows, 1)?;
+        let split = if quant == Quant::Q8_0 { split(&bytes, columns / 32) } else { None };
+        let is_split = split.is_some();
+        if let Some(split) = split { bytes = split; }
         let mut buffer = Buffer::new(self.device, bytes.len() as u64)?;
         if !buffer.write(0, &bytes)? {
             return Err(CardError::Place("matrix"));
         }
-        Matrix::new(Arc::new(buffer), 0, quant, columns as u64, rows as u64).ok_or(CardError::Place("matrix"))
+        let matrix = Matrix::new(Arc::new(buffer), 0, quant, columns as u64, rows as u64);
+        (if is_split { matrix.and_then(|matrix| matrix.is_split()) } else { matrix }).ok_or(CardError::Place("matrix"))
     }
 
     #[unconfined]

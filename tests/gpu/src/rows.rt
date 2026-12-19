@@ -6,7 +6,7 @@
 //! `rows speed TYPE ROW BYTES X SECONDS`: times products with a matrix of 256 MB that repeats BYTES.
 
 use gguf::Quant;
-use gpu::{Buffer, Matrix, wait};
+use gpu::{Buffer, Matrix, split, wait};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,6 +22,16 @@ fn filled(device: i32, bytes: &[u8]) -> Buffer {
     let mut buffer = Buffer::new(device, bytes.len() as u64).unwrap();
     assert!(buffer.write(0, bytes).unwrap());
     buffer
+}
+
+/// Q8_0 is stored split if the variable SPLIT is set.
+#[unconfined]
+fn placed(device: i32, quant: Quant, bytes: &[u8], row: usize, rows: usize) -> Option<Matrix> {
+    if quant == Quant::Q8_0 && std::env::var("SPLIT").is_ok() {
+        let bytes = split(bytes, row / 32)?;
+        return Matrix::new(Arc::new(filled(device, &bytes)), 0, quant, row as u64, rows as u64)?.is_split();
+    }
+    Matrix::new(Arc::new(filled(device, bytes)), 0, quant, row as u64, rows as u64)
 }
 
 fn back(buffer: &Buffer, floats_in: usize) -> Vec<f32> {
@@ -41,7 +51,7 @@ fn main() {
     let size = row * quant.block_size() as usize / quant.block_len() as usize;
     if args[1] == "check" {
         let rows = bytes.len() / size;
-        let matrix = Matrix::new(Arc::new(filled(device, &bytes)), 0, quant, row as u64, rows as u64);
+        let matrix = placed(device, quant, &bytes, row, rows);
         let Some(matrix) = matrix else { println!("refused"); std::process::exit(1) };
         let mut weights = Buffer::new(device, (rows * row * 4) as u64).unwrap();
         matrix.unpack(&mut weights, 0).unwrap();
@@ -66,7 +76,7 @@ fn main() {
     let own = bytes.clone();
     while bytes.len() < 256 << 20 { bytes.extend_from_slice(&own); }
     let rows = bytes.len() / size;
-    let matrix = Matrix::new(Arc::new(filled(device, &bytes)), 0, quant, row as u64, rows as u64).unwrap();
+    let matrix = placed(device, quant, &bytes, row, rows).unwrap();
     for count in [1, 8] {
         let many: Vec<f32> = (0..count).flat_map(|_| x.clone()).collect();
         let inputs = filled(device, &bytes_of(&many));

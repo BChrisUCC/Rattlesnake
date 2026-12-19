@@ -73,6 +73,8 @@ def main():
         if name in ('F32', 'BF16'):
             v = rng.standard_normal((512, 2048)).astype(F); sane = v.view(np.uint8) if name == 'F32' else (v.view(np.uint32) >> 16).astype('<u2').view(np.uint8)
         run(name, sane.reshape(-1), row, f'{name}, random blocks')
+        # The cards have another kernel for many rows.
+        if eights: run(name, np.resize(sane, (1037,) + sane.shape[1:]).reshape(-1), row, f'{name}, 1037 rows')
         if name in ('F16', 'BF16'): raw = np.arange(65536, dtype='<u2').view(np.uint8)
         if name == 'MXFP4': raw[..., 0] %= 255   # 255 is NaN by the standard, and ggml reads it as a number
         run(name, raw.reshape(-1), row, f'{name}, every half' if name in ('F16', 'BF16') else f'{name}, any bytes', gate=False)

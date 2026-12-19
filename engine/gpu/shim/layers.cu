@@ -23,7 +23,7 @@ __device__ __forceinline__ float block_sum(float x, float *share) {
 
 // Divides each run of `size` by the root of its mean square. The weights repeat after `groups` runs.
 __global__ void norm(const float *x, const float *weights, float *out, int groups, int size, float epsilon) {
-    __shared__ float share[8];
+    __shared__ float share[16];
     size_t at = ((size_t)blockIdx.y * groups + blockIdx.x) * size;
     float sum = 0;
     for (int i = threadIdx.x; i < size; i += blockDim.x) sum = fmaf(x[at + i], x[at + i], sum);
@@ -43,18 +43,18 @@ __global__ void mix_low(const float *both, float *low, float *shares, int rank, 
 }
 
 __global__ void mix_sum(const float *gates, const float *normed, float *out, int streams, int hidden) {
-    size_t at = (size_t)blockIdx.x * streams * hidden;
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+    size_t at = (size_t)blockIdx.y * streams * hidden;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < hidden; i += gridDim.x * blockDim.x) {
         float sum = 0;
         for (int s = 0; s < streams; s++) sum += sigmoid(gates[at + s * hidden + i]) * normed[at + s * hidden + i];
-        out[(size_t)blockIdx.x * hidden + i] = sum * (1.0f / streams);
+        out[(size_t)blockIdx.y * hidden + i] = sum * (1.0f / streams);
     }
 }
 
 __global__ void inject(float *streams_of, const float *results, const float *shares, int streams, int hidden) {
     float share = shares[(size_t)blockIdx.y * streams + blockIdx.x];
     float *to = streams_of + ((size_t)blockIdx.y * streams + blockIdx.x) * hidden;
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) to[i] = fmaf(results[(size_t)blockIdx.y * hidden + i], share, to[i]);
+    for (int i = blockIdx.z * blockDim.x + threadIdx.x; i < hidden; i += gridDim.z * blockDim.x) to[i] = fmaf(results[(size_t)blockIdx.y * hidden + i], share, to[i]);
 }
 
 // Each thread has one channel. `recent` holds the inputs of the (kernel - 1) * step tokens before, the oldest first.
@@ -334,7 +334,7 @@ extern "C" {
 
 uint32_t shim_norm(const Allocation *x, const Allocation *weights, const Allocation *out, uint32_t n, uint32_t groups, uint32_t size, float epsilon) {
     START(x)
-    norm<<<dim3(groups, n), 256>>>(F(x), F(weights), F(out), groups, size, epsilon);
+    norm<<<dim3(groups, n), 512>>>(F(x), F(weights), F(out), groups, size, epsilon);
     return cudaGetLastError();
 }
 
@@ -354,13 +354,13 @@ uint32_t shim_mix_low_last(const Allocation *both, const Allocation *low, uint32
 
 uint32_t shim_mix_sum(const Allocation *gates, const Allocation *normed, const Allocation *out, uint32_t n, uint32_t streams, uint32_t hidden) {
     START(gates)
-    mix_sum<<<n, 256>>>(F(gates), F(normed), F(out), streams, hidden);
+    mix_sum<<<dim3(8, n), 256>>>(F(gates), F(normed), F(out), streams, hidden);
     return cudaGetLastError();
 }
 
 uint32_t shim_inject(const Allocation *to, const Allocation *results, const Allocation *shares, uint32_t n, uint32_t streams, uint32_t hidden) {
     START(to)
-    inject<<<dim3(streams, n), 256>>>(F(to), F(results), F(shares), streams, hidden);
+    inject<<<dim3(streams, n, 8), 256>>>(F(to), F(results), F(shares), streams, hidden);
     return cudaGetLastError();
 }
 
