@@ -53,9 +53,9 @@ These are a header read only, not the full Milestone 0 inventory or mismatch rep
 | 1 Core runtime & GGUF parser | **Finished, waiting for the owner's confirmation** | See below |
 | 2 Tokenizer & CPU forward (Qwen4) | Gates passed 2026-12-18 | See below |
 | 3 Memory planner & expert cache | Finished 2026-12-18 | Planner, cache, dispatcher and memory fit done, all connected to the cards |
-| 4 CUDA 12.9 backend | Gates pass, two planned paths open | `__dp4a` and Tensor Core products aren't built; the owner is asked whether to skip them for now |
-| 5a Qwen4 end to end | Runs, one gate open | The cosine limit is missed in long texts because of equal experts; the owner is asked. All other model gates pass on the cards |
-| 5b NemoChonk end to end | Runs, one gate open | The cosine limit is missed in one block of one long text, because of equal experts, as in 5a; the owner is asked. All other model gates pass on the cards, and all gates on the CPU |
+| 4 CUDA 12.9 backend | Gates pass, two planned paths open | `__dp4a` and Tensor Core products aren't built; they come next, now that 5a is done |
+| 5a Qwen4 end to end | Done (2026-12-19) | All model gates pass on the cards. The cosine gate skips what follows a proven tie between two experts, which the owner agreed to; see "The cosine gate and ties" |
+| 5b NemoChonk end to end | Done (2026-12-19) | All model gates pass on the cards, with the same rule for ties as 5a. On the CPU the gates that were run pass without it; greedy texts and 10,000 tokens were not run there |
 | 6 Server, hardening, benchmarks | Built, one gap open | Program, server, hardening checks, benchmark report and README exist. Open: the KV cache in `f16` and `q8_0` fails the model gates |
 
 ### Milestone 0 detail (2026-12-18)
@@ -146,9 +146,9 @@ Wait for the owner's confirmation of Milestone 1. Then Milestone 2: tokenizer an
 - Expert kernels load the input once for gate and up: 56.1 writing, 182.2 reading, 24 of 24 texts the same. They run at about 240 billion weights/s on the P100, close to the other kernels there, so a token is now mostly limited by the kernels (15.5 of 20.6 ms in the profile).
 - Repeated after these changes: 93 of 93 kernel checks on each card, plain and with split Q8_0, worst product error 5.1e-8 (limit 1e-4); cards against the CPU pass on 172 tokens in batches of 7: 7.8e-6 at worst after the last block, 55,040 of 55,040 expert choices equal; full build exit 0; 100 MB there and back on each card.
 - Not built: `__dp4a` and Tensor Core products on the 3060 Ti, `half2` on the P100 (the plan allows FP32 there), a separate copy stream (copies take 0.8 ms a token and are ordered with the kernels).
-- `__dp4a` and Tensor Core products are put off until after Milestone 5a. That is the recommendation made to the owner, who hasn't answered yet.
+- `__dp4a` and Tensor Core products were put off until after Milestone 5a, on a recommendation that the owner didn't answer directly. 5a is done, so they are next.
 
-### Milestone 5a, so far (2026-12-19)
+### Milestone 5a (2026-12-19)
 
 All on both cards, placed by the planner, batch 32, context 4096 (`tests/cards:check` with `tools/check_qwen4.py` and `tools/check_greedy.py`):
 
@@ -180,6 +180,24 @@ All on both cards, placed by the planner, batch 32, context 4096, against an FP3
 - The cause of the parting is the one of 5a. `tools/explain_nemochonk.py` finds 7 ties between experts (gaps from 1.2e-7 to 1.5e-5, less than rounding moves them; the median gap is 6.2e-3) and 27 tokens that follow an earlier one, and none without an explanation. Each part of a block alone is off by 5.1e-6 at most. 4,531 slots read back, 0 wrong.
 - Speed, planner's split (30 blocks on card 0, 10 on card 1): 36.8 tokens/s writing and 78.1 reading; 33.1 and 73.6 over the 24 prompts. The estimate of Milestone 0 was at most 36 at 32K context. Splits by hand at 14 to 24 gave 28.8 to 33.3 writing. Batches of 64 and 128 gave 37.2 and 37.0 writing, 64.9 and 62.0 reading.
 - 60.18% of uses had a slot where not all have one (55.85% on the prompts). The rest is computed on the CPU. The plan takes 48.77 GB of RAM and no disk. 36,864 bytes a token cross between the cards. Own swap 0. Loading takes 90 to 99 s.
+
+### The cosine gate and ties (2026-12-19)
+
+The owner agreed to relax the cosine gate for both models: it skips the part of a text after a proven tie between two experts. The rule is in `tools/ties.py`. A tie is proven if the engine and the reference choose other experts, the last one chosen and the first one left out are closer in the reference than twice what rounding moved the scores, and that movement is at most 1e-3 of the scores' spread. Skipped are the tie's token and the later ones of that text, from the tie's block on. The gates for top tokens, greedy texts and perplexity skip nothing.
+
+| On the cards, 24 prompts | Qwen4 | NemoChonk |
+|---|---|---|
+| Texts with a proven tie | 2 (`long`, `chat system`) | 1 (`long`) |
+| Skipped, of all states of a token after a block | 44.18% | 33.72% |
+| Worst cosine of the rest, after a block and at the end | 1.0000000 | 1.0000000 |
+| Worst cosine at the end with the skipped ones | 0.90109 | 0.99441 |
+| Top token, over everything | 99.27% | 100% |
+| Perplexity, over everything | +0.053% | +0.007% |
+
+- Qwen4's reference scores come from the official router, run on the saved reference states (`ROUTER=1 tools/reference/qwen4_golden.py`, 96 s). NemoChonk's are computed from the saved states and the weights.
+- `tools/check_ties.py` plants errors in Qwen4's saved outputs: five without a proven tie before them are all refused. A sixth, after a tie, isn't noticed by this gate, which is the price of the rule.
+- The sample texts (Milestone 5a: 26 tokens of 3 texts below 0.99 at the end) are extra and not part of the gate. Ties were not proved for them.
+- The 16-bit and 8-bit KV caches were not judged again by this rule.
 
 ### Milestone 6 (2026-12-19)
 

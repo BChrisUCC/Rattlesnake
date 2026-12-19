@@ -8,6 +8,8 @@ Writes, for all prompts one after another, in FP32: hidden_NN.bin (tokens x 8192
 top.npz (the five best logits of each position, and the log-probability of the token that follows), last.npz (all logits
 of each prompt's last position), and parts_NN.npz (the input and output of each sublayer, for the prompts in DETAIL).
 With LAST_ONLY=1 only the newest hidden_NN.bin stays.
+With ROUTER=1, in a folder that has all hidden_NN.bin, it writes only what the official routers say: router_NN.bin (all scores of
+each token) and chosen_NN.bin (the experts, 16 bits each). Each layer starts from the saved state before it, and no expert runs.
 It goes on after the last layer that has a parts_NN.npz, and starts itself anew when it holds too much memory.
 """
 import json, os, sys, threading, time
@@ -132,6 +134,24 @@ hidden = [h.repeat(1, 1, cfg.hc_count) for h in hidden]
 def save(name, parts):
     with open(os.path.join(out, name), 'wb') as f:
         for p in parts: f.write(p[0].numpy().astype('<f4').tobytes())
+if os.environ.get('ROUTER'):
+    class Gate(torch.nn.Module):  # only the router of the official block. What it gives on isn't used.
+        def __init__(self, gate): super().__init__(); self.gate = gate
+        def forward(self, x): self.logits, _, self.chosen = self.gate(x.view(-1, x.shape[-1])); return torch.zeros_like(x)
+    ends = np.cumsum([i.shape[1] for i in ids])
+    for n in range(n_layers):
+        m = build(M.Qwen4MoeTextDecoderLayer, layer_state(n), cfg, n); m.mlp = Gate(m.mlp.gate); scores, picks = [], []
+        if n:
+            saved = np.memmap(os.path.join(out, f'hidden_{n - 1:02d}.bin'), '<f4', 'r').reshape(-1, cfg.hc_count * cfg.hidden_size)
+            assert len(saved) == ends[-1], 'the folder has the outputs of other prompts'
+            hidden = [torch.from_numpy(np.array(saved[e - i.shape[1]:e]))[None] for i, e in zip(ids, ends)]
+        for k, h in enumerate(hidden):
+            m(h, position_embeddings=where[k], attention_mask=masks[k], conv_mask=None, cache=None, ple_input_ids=ids[k])
+            scores.append(m.mlp.logits[None]); picks.append(m.mlp.chosen.numpy().astype('<u2').tobytes())
+        save(f'router_{n:02d}.bin', scores)
+        with open(os.path.join(out, f'chosen_{n:02d}.bin'), 'wb') as f: f.write(b''.join(picks))
+        print(f'router {n:2d}', flush=True)
+    sys.exit()
 done = 0
 while os.path.exists(os.path.join(out, f'parts_{done:02d}.npz')): done += 1
 if done:

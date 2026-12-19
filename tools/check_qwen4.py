@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Compares the engine's pass with the reference's outputs (tools/reference/qwen4_golden.py or nemochonk_golden.py). Run it with
 ref/.venv/bin/python. Usage: check_qwen4.py PASS_PROGRAM SHARD_FOLDER GOLDEN_FOLDER WORK_FOLDER [--reuse|--only-run] [--final]
-With --final it leaves the blocks out and compares only what comes after them"""
+With --final it leaves the blocks out and compares only what comes after them.
+The cosine gate skips the part of a text after a proven tie between two experts (tools/ties.py), as the owner agreed on 2026-12-19:
+the tie's token and all later ones of that text, from the tie's block on. Everything else is compared, and the gates for the top
+tokens and the perplexity skip nothing. With --final no tie is looked for, so nothing is skipped."""
 import glob, json, os, subprocess, sys
 import numpy as np
+from ties import Ties
 program, shards, golden, work = sys.argv[1:5]
 prompts = json.load(open(os.path.join(golden, 'prompts.json')))
 lengths = [len(p['ids']) for p in prompts]; ends = np.cumsum(lengths); total = int(ends[-1])
@@ -24,14 +28,21 @@ def compare(a, b):
 bad = 0
 blocks = 0 if '--final' in sys.argv else len(glob.glob(os.path.join(golden, 'hidden_*.bin')))
 parts = {}; low = {}
+ties = Ties(golden, work, files, total) if blocks else None
+skipped = np.zeros(total, bool); count = left_out = 0
 for n in range(blocks):
     ours = np.fromfile(f'{work}/hidden_{n:02d}.bin', '<f4').reshape(total, -1)
     theirs = np.fromfile(f'{golden}/hidden_{n:02d}.bin', '<f4').reshape(total, -1)
-    cosine, error = compare(ours, theirs); at = int(cosine.argmin()); which = int(np.searchsorted(ends, at, 'right'))
-    short = cosine[:ends[-2]]
-    print(f'block {n:2d}: worst cosine {cosine.min():.7f} ({prompts[which]["name"]!r}, token {at - (ends[which] - lengths[which])}), short prompts {short.min():.7f}, median error {np.median(error):.1e}')
-    bad += cosine.min() < 0.99
-    for at in np.flatnonzero(cosine < 0.99999): low.setdefault(int(at), n)
+    cosine, error = compare(ours, theirs)
+    for token, gap, moved, spread in ties.find(n):
+        which = int(np.searchsorted(ends, token, 'right')); count += 1
+        if not skipped[token]: print(f'tie in block {n}: {prompts[which]["name"]!r}, token {token - (ends[which] - lengths[which])}, gap {gap:.1e}, rounding moved the scores by up to {moved:.1e}, their spread is {spread:.1e}')
+        skipped[token:ends[which]] = True
+    left_out += skipped.sum(); kept = np.where(skipped, 1.0, cosine)
+    at = int(kept.argmin()); which = int(np.searchsorted(ends, at, 'right'))
+    print(f'block {n:2d}: worst cosine {kept.min():.7f} ({prompts[which]["name"]!r}, token {at - (ends[which] - lengths[which])}), {skipped.sum()} tokens skipped, with them {cosine.min():.7f}, median error {np.median(error):.1e}')
+    bad += not kept.min() >= 0.99
+    for at in np.flatnonzero(kept < 0.99999): low.setdefault(int(at), n)
     saved = np.load(f'{golden}/parts_{n:02d}.npz')
     for key in saved.files:
         name, part = key.split('/', 1)
@@ -39,10 +50,11 @@ for n in range(blocks):
         i = [p['name'] for p in prompts].index(name); a = np.fromfile(f'{work}/part_{n:02d}_{i}_{part.replace("/", "_")}.bin', '<f4').reshape(saved[key].reshape(lengths[i], -1).shape)
         c, e = compare(a, saved[key].reshape(lengths[i], -1)); old = parts.get(part, (1, 0)); parts[part] = (min(old[0], c.min()), max(old[1], e.max()))
 for at, n in low.items(): w = int(np.searchsorted(ends, at, 'right')); print(f'below 0.99999 from block {n} on: {prompts[w]["name"]!r}, token {at - (ends[w] - lengths[w])}')
+if blocks: print(f'{count} proven ties; skipped {left_out} of {total * blocks} states of a token after a block ({left_out / (total * blocks):.2%}), in {len(set(np.searchsorted(ends, np.flatnonzero(skipped), "right")))} of {len(prompts)} texts')
 for part, (c, e) in sorted(parts.items()): print(f'part {part:15s} worst cosine {c:.7f}, worst relative error {e:.1e}')
 if os.path.exists(f'{golden}/final.bin'):
     ours, theirs = (np.fromfile(f'{folder}/final.bin', '<f4').reshape(total, -1) for folder in (work, golden))
-    c, e = compare(ours, theirs); print(f'final: worst cosine {c.min():.7f}, median error {np.median(e):.1e}'); bad += c.min() < 0.99
+    c, e = compare(ours, theirs); kept = np.where(skipped, 1.0, c); print(f'final: worst cosine {kept.min():.7f}, {skipped.sum()} tokens skipped, with them {c.min():.7f}, median error {np.median(e):.1e}'); bad += not kept.min() >= 0.99
     top = np.load(f'{golden}/top.npz')
     rows = np.array([[float(x) for x in line.split()] for line in open(f'{work}/top.txt')]); tokens, values = rows[:, 0:10:2].astype(int), rows[:, 1:10:2]
     same = tokens[:, 0] == top['tokens'][:, 0]; five = np.array([len(set(a) & set(b)) / 5 for a, b in zip(tokens, top['tokens'])])

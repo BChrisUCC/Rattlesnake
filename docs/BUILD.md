@@ -58,6 +58,9 @@ $PY tools/check_math.py bazel-bin/tests/math/maths
 $PY tools/reference/qwen4_prompts.py ref/qwen4-tokenizer.json ref/qwen4-encoding_qwen4.py PROMPT.md tests/golden/qwen4/prompts.json
 tools/reference/run_golden.sh QWEN4_FOLDER       # the official code's outputs for each layer, about 5 GB in tests/golden/qwen4
 $PY tools/check_qwen4.py bazel-bin/tests/qwen4/pass QWEN4_FOLDER tests/golden/qwen4 tests/golden/work
+ROUTER=1 THREADS=8 $PY tools/reference/qwen4_golden.py SHARD1 SHARD2 ref/qwen4-config.json tests/golden/qwen4/prompts.json tests/golden/qwen4   # the official routers' scores, to prove ties
+$PY tools/check_qwen4.py bazel-bin/tests/cards/check QWEN4_FOLDER tests/golden/qwen4 tests/golden/work_cards keep   # on the cards
+$PY tools/check_ties.py QWEN4_FOLDER tests/golden/qwen4 tests/golden/work_cards   # planted errors are refused
 tools/check_generation.sh QWEN4_FOLDER           # greedy tokens and perplexity, about an hour
 tools/rounded_pass.sh                            # a pass that rounds activations as llama.cpp does, see docs/MISMATCH.md
 ```
