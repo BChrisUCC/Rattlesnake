@@ -22,6 +22,8 @@ struct State<W: Drop> {
     job: Option<Arc<W>>,
     tasks: usize,
     stop: bool,
+    /// Whether a helper may be asleep, so that a new round has to wake it.
+    asleep: bool,
 }
 
 #[derive(Drop)]
@@ -66,6 +68,7 @@ fn help<W: Work + Drop + Send + Sync + 'static>(shared: Arc<Shared<W>>) {
         }
         let mut state = shared.state.lock();
         'sleep: while state.round == seen && !state.stop {
+            state.asleep = true;
             state = shared.start.wait(state);
         }
         if state.stop {
@@ -90,7 +93,7 @@ impl<W: Work + Drop + Send + Sync + 'static> Pool<W> {
     #[partial]
     pub fn new(threads: usize) -> Pool<W> {
         let shared = Arc::new(Shared {
-            state: Mutex::new(State { round: 0, job: None, tasks: 0, stop: false }),
+            state: Mutex::new(State { round: 0, job: None, tasks: 0, stop: false, asleep: false }),
             start: Condvar::new(),
             done: Condvar::new(),
             round: AtomicUsize::new(0),
@@ -116,8 +119,12 @@ impl<W: Work + Drop + Send + Sync + 'static> Pool<W> {
         state.tasks = tasks;
         state.round = state.round.wrapping_add(1);
         shared.round.store(state.round, Ordering::Release);
+        let asleep = state.asleep;
+        state.asleep = false;
         drop(state);
-        shared.start.notify_all();
+        if asleep {
+            shared.start.notify_all();
+        }
 
         take_tasks(&**job, &shared.next, tasks);
 

@@ -1,0 +1,95 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! `experts THREADS COUNT SECONDS`: experts with random Q4_K weights, as large as Qwen4's. Compares the dispatcher with a
+//! plain loop, then measures how long a token's experts take when 1 to 8 of them are computed on the CPU.
+
+use compute::{Expert, Factor, Matrix, Share, Workers, factors};
+use gguf::Quant;
+use std::sync::Arc;
+use std::time::Instant;
+
+fn random(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+fn matrices(state: &mut u64, columns: usize, rows: usize, count: usize) -> Vec<Matrix> {
+    let size = columns / 256 * 144 * rows * count;
+    let mut bytes = Vec::with_capacity(size);
+    while bytes.len() < size {
+        // Small exponents everywhere, so that no scale is infinite.
+        bytes.extend_from_slice(&(random(state) & 0xb7ff_b7ff_b7ff_b7ff).to_le_bytes());
+    }
+    Matrix::several(Quant::Q4K, columns, rows, count, bytes)
+}
+
+fn unpacked(matrix: &Matrix) -> Vec<Vec<f32>> {
+    (0..matrix.rows).map(|row| matrix.unpack(row)).collect()
+}
+
+fn times(matrix: &[Vec<f32>], x: &[f64]) -> Vec<f64> {
+    matrix.iter().map(|row| row.iter().zip(x).map(|(&a, &b)| a as f64 * b).sum()).collect()
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let threads: usize = args[1].parse().unwrap();
+    let count: usize = args[2].parse().unwrap();
+    let seconds: f64 = args[3].parse().unwrap();
+    let (hidden, size) = (2048, 512);
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let gates = matrices(&mut state, hidden, size, count);
+    let ups = matrices(&mut state, hidden, size, count);
+    let downs = matrices(&mut state, size, hidden, count);
+    let experts: Vec<Arc<Expert>> =
+        gates.into_iter().zip(ups).zip(downs).map(|((gate, up), down)| Arc::new(Expert { gate, up, down })).collect();
+    let mut workers = Workers::new(threads);
+
+    // Scales this large make huge numbers, so the inputs are tiny.
+    let x: Vec<f32> = (0..3 * hidden).map(|_| ((random(&mut state) % 2001) as f32 - 1000.0) * 1e-9).collect();
+    let inputs = factors(&x, hidden);
+    let choices: [&[(usize, f32)]; 4] = [&[(0, 0.5)], &[(0, 0.25), (2, 1.0)], &[], &[(1, 0.125), (0, 0.25), (2, 0.5)]];
+    let shares: Vec<Share> =
+        choices.iter().enumerate().map(|(i, own)| Share { expert: experts[i % count].clone(), inputs: own.to_vec() }).collect();
+    let mut got = vec![0.0f32; 3 * hidden];
+    workers.add_experts(shares, &inputs, &mut got, hidden);
+    let mut want = vec![0.0f64; 3 * hidden];
+    for (i, own) in choices.iter().enumerate() {
+        let expert = &experts[i % count];
+        let (gate, up, down) = (unpacked(&expert.gate), unpacked(&expert.up), unpacked(&expert.down));
+        for &(input, weight) in own.iter() {
+            let x: Vec<f64> = x[input * hidden..(input + 1) * hidden].iter().map(|&x| x as f64).collect();
+            let inner: Vec<f64> =
+                times(&gate, &x).iter().zip(times(&up, &x)).map(|(&gate, up)| gate / (1.0 + (-gate).exp()) * up).collect();
+            for (row, value) in times(&down, &inner).iter().enumerate() {
+                want[input * hidden + row] += value * weight as f64;
+            }
+        }
+    }
+    let error: f64 = got.iter().zip(&want).map(|(&a, &b)| (a as f64 - b).powi(2)).sum();
+    let all: f64 = want.iter().map(|&b| b * b).sum();
+    let error = (error / all).sqrt();
+    println!("{}: dispatcher against a plain FP64 loop, relative error {error:.1e}", if error < 1e-5 { "ok" } else { "FAILED" });
+    if !(error < 1e-5) {
+        std::process::exit(1);
+    }
+
+    let one: Arc<Vec<Factor>> = factors(&x[..hidden], hidden);
+    for missing in [1, 2, 4, 8] {
+        let start = Instant::now();
+        let mut rounds = 0;
+        let mut at = 0;
+        let mut out = vec![0.0f32; hidden];
+        while start.elapsed().as_secs_f64() < seconds {
+            let shares = (0..missing).map(|i| Share { expert: experts[(at + i) % count].clone(), inputs: vec![(0, 0.1)] }).collect();
+            workers.add_experts(shares, &one, &mut out, hidden);
+            at += missing;
+            rounds += 1;
+        }
+        let each = start.elapsed().as_secs_f64() / rounds as f64;
+        let weights = (3 * hidden * size * missing) as f64;
+        println!("    {missing} experts: {:.0} microseconds, {:.1} billion weights/s", each * 1e6, weights / each / 1e9);
+    }
+}
