@@ -53,10 +53,12 @@ impl Experts {
         Ok(expert)
     }
 
+    /// The results, and the experts that each token chose, the best first.
     #[unconfined]
-    pub fn run(&self, config: &Config, workers: &mut Workers, x: &[f32]) -> Result<Vec<f32>, LoadError> {
+    pub fn run(&self, config: &Config, workers: &mut Workers, x: &[f32]) -> Result<(Vec<f32>, Vec<u16>), LoadError> {
         let inputs = factors(x, config.hidden);
         let mut chosen: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
+        let mut choices = Vec::with_capacity(inputs.len() * config.experts_used);
         let mut scores = workers.multiply(&self.router, &inputs);
         for (token, scores) in scores.chunks_exact_mut(config.experts).enumerate() {
             softmax(scores);
@@ -65,6 +67,7 @@ impl Experts {
             order.truncate(config.experts_used);
             let total: f32 = order.iter().map(|&expert| scores[expert]).sum();
             for expert in order {
+                choices.push(expert as u16);
                 chosen.entry(expert).or_default().push((token, scores[expert] / total));
             }
         }
@@ -81,6 +84,6 @@ impl Experts {
         }
         let mut out = vec![0.0; x.len()];
         workers.add_experts(shares, &inputs, &mut out, config.hidden);
-        Ok(out)
+        Ok((out, choices))
     }
 }

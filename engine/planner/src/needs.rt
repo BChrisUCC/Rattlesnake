@@ -1,0 +1,113 @@
+#![dialect(Rust)]
+//! How many bytes each part of a model takes, from its files' headers.
+
+use gguf::Gguf;
+
+#[derive(Clone, Default)]
+pub struct Block {
+    /// All weights except the routed experts.
+    pub dense: u64,
+    /// What the block remembers: keys and values for the whole context, or a recurrent state.
+    pub state: u64,
+    /// The block's routed experts together, and how many there are.
+    pub experts: u64,
+    pub count: usize,
+}
+
+#[derive(Clone)]
+pub struct Needs {
+    pub blocks: Vec<Block>,
+    /// Experts that one token uses in a block.
+    pub used: usize,
+    pub embedding: u64,
+    /// The output matrix and what comes right before it.
+    pub output: u64,
+    /// A table of which each token reads a few rows.
+    pub table: u64,
+    /// Blocks that this engine leaves out.
+    pub skipped: u64,
+}
+
+/// `blk.12.ffn_norm.weight` gives 12 and `ffn_norm.weight`.
+fn block_of(name: &str) -> Option<(usize, &str)> {
+    let (number, part) = name.strip_prefix("blk.")?.split_once('.')?;
+    Some((number.parse().ok()?, part))
+}
+
+/// A setting that has one number for all blocks, or one for each.
+fn for_block(file: &Gguf, key: &str, block: usize) -> u64 {
+    if let Some(number) = file.number(key.as_bytes()) {
+        return number;
+    }
+    match file.words(key.as_bytes()) {
+        Some(words) => words.get(block).copied().unwrap_or(0) as u64,
+        None => 0,
+    }
+}
+
+/// `None` if the files don't describe a mixture of experts as both target models do.
+pub fn needs(headers: &[&Gguf], context: u64) -> Option<Needs> {
+    let first = *headers.first()?;
+    let arch = String::from_utf8(first.bytes(first.text(b"general.architecture")?).to_vec()).ok()?;
+    let key = |name: &str| format!("{arch}.{name}");
+    let number = |name: &str| first.number(key(name).as_bytes());
+    let all = number("block_count")?;
+    let main = all.checked_sub(number("nextn_predict_layers").unwrap_or(0))?;
+    if main == 0 || main > 4096 {
+        return None;
+    }
+    let count = number("expert_count")? as usize;
+    let used = number("expert_used_count")? as usize;
+    if count == 0 || used > count {
+        return None;
+    }
+    let mut needs = Needs { blocks: vec![Block::default(); main as usize], used, embedding: 0, output: 0, table: 0, skipped: 0 };
+    let mut is_recurrent = vec![false; main as usize];
+    for header in headers {
+        for tensor in header.tensors() {
+            let name = str::from_utf8(header.bytes_if_in(tensor.name)?).ok()?;
+            let Some((block, part)) = block_of(name) else {
+                if name.starts_with("per_layer_token_embd") {
+                    needs.table += tensor.size;
+                } else if name.starts_with("token_embd") {
+                    needs.embedding += tensor.size;
+                } else {
+                    needs.output += tensor.size;
+                }
+                continue;
+            };
+            let Some(own) = needs.blocks.get_mut(block) else {
+                needs.skipped += tensor.size;
+                continue;
+            };
+            if part.contains("_exps.") {
+                own.experts += tensor.size;
+                own.count = count;
+            } else {
+                own.dense += tensor.size;
+            }
+            if part.starts_with("ssm_") {
+                is_recurrent[block] = true;
+            }
+        }
+    }
+
+    for block in 0..needs.blocks.len() {
+        let own = &mut needs.blocks[block];
+        if is_recurrent[block] {
+            // A matrix for each head in FP32, and the last inputs of the convolution.
+            let size = number("ssm.state_size")?;
+            let inner = number("ssm.inner_size")?;
+            let channels = headers.iter().find_map(|header| header.tensor(format!("blk.{block}.ssm_conv1d.weight").as_bytes()))?;
+            own.state = inner * size * 4 + (channels.shape[0] - 1) * channels.shape[1] * 4;
+        } else {
+            // FP16 keys and values, and an FP32 key of the indexer for each group of tokens.
+            let heads = for_block(first, &key("attention.head_count_kv"), block);
+            let wide = number("attention.key_length")? + number("attention.value_length")?;
+            let indexer = number("attention.indexer.key_length").unwrap_or(0);
+            let group = for_block(first, &key("attention.compress_ratios"), block).max(1);
+            own.state = context * heads * wide * 2 + context.div_ceil(group) * indexer * 4;
+        }
+    }
+    Some(needs)
+}

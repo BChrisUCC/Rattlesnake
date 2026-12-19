@@ -110,3 +110,33 @@ pub fn detect() -> Option<Cpus> {
     }
     Some(Cpus { performance, siblings, efficient, has_v3 })
 }
+
+/// The number of KiB in the line of `/proc/meminfo` or `/proc/self/status` that starts with this name and a colon.
+pub fn kib_of(info: &str, name: &str) -> Option<u64> {
+    for line in info.lines() {
+        let mut words = line.split_ascii_whitespace();
+        if let Some(first) = words.next() {
+            if first.strip_suffix(':') == Some(name) {
+                return match words.next() {
+                    Some(number) => number.parse::<u64>().ok(),
+                    None => None,
+                };
+            }
+        }
+    }
+    None
+}
+
+/// Bytes that programs can take without making the machine swap, as Linux estimates it.
+#[unconfined]
+pub fn available_memory() -> Option<u64> {
+    let Ok(info) = fs::read_to_string("/proc/meminfo") else { return None };
+    kib_of(&info, "MemAvailable")?.checked_mul(1024)
+}
+
+/// Bytes of this program that are in swap. The engine wants 0.
+#[unconfined]
+pub fn own_swap() -> Option<u64> {
+    let Ok(info) = fs::read_to_string("/proc/self/status") else { return None };
+    kib_of(&info, "VmSwap")?.checked_mul(1024)
+}

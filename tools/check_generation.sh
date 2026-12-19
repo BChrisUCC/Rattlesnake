@@ -3,7 +3,7 @@
 # those texts and the perplexity sample once, which shows whether it would have written the same. Takes about an hour.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-PY=ref/.venv/bin/python out=tests/golden/greedy pass=bazel-bin/tests/qwen4/pass
+PY=ref/.venv/bin/python out=tests/golden/greedy pass=${PASS:-bazel-bin/tests/qwen4/pass}
 mkdir -p "$out"
 held() { systemd-run --user --scope -q -p MemoryMax="$1" -p MemorySwapMax=0 "${@:2}"; }
 $PY -c "import json

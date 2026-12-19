@@ -1,0 +1,93 @@
+#![dialect(Rust)]
+
+pub struct Cache {
+    /// The slot of each expert that has one, and the expert in each slot.
+    slot: Vec<Option<usize>>,
+    expert: Vec<Option<usize>>,
+    /// How often each expert was used lately. A use counts `growth` times as much as one a token earlier, so that
+    /// the old ones needn't be lowered for each token.
+    score: Vec<f64>,
+    weight: f64,
+    growth: f64,
+}
+
+/// A copy to make. The expert that is in the slot now loses it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Change {
+    pub expert: usize,
+    pub slot: usize,
+}
+
+/// Scores are scaled down when they get this large.
+const MOST: f64 = 1e200;
+
+impl Cache {
+    /// After `half_life` tokens a use counts half. The first experts get the slots.
+    pub fn new(experts: usize, slots: usize, half_life: f64) -> Cache {
+        assert!(slots <= experts && half_life > 0.0);
+        Cache {
+            slot: (0..experts).map(|expert| if expert < slots { Some(expert) } else { None }).collect(),
+            expert: (0..slots).map(Some).collect(),
+            score: vec![0.0; experts],
+            weight: 1.0,
+            growth: 2.0f64.powf(1.0 / half_life),
+        }
+    }
+
+    pub fn slot(&self, expert: usize) -> Option<usize> {
+        self.slot[expert]
+    }
+
+    pub fn expert(&self, slot: usize) -> Option<usize> {
+        self.expert[slot]
+    }
+
+    /// Counts the experts that one token used.
+    pub fn used(&mut self, experts: &[u16]) {
+        self.weight *= self.growth;
+        for &expert in experts {
+            self.score[expert as usize] += self.weight;
+        }
+        if self.weight > MOST {
+            for score in &mut self.score {
+                *score /= self.weight;
+            }
+            self.weight = 1.0;
+        }
+    }
+
+    /// The change that helps most, if an expert without a slot was used more than `margin` uses beyond one that has a slot.
+    pub fn best_change(&self, margin: f64) -> Option<Change> {
+        let mut wanted: Option<usize> = None;
+        for (expert, slot) in self.slot.iter().enumerate() {
+            if slot.is_none() && wanted.map_or(true, |best| self.score[expert] > self.score[best]) {
+                wanted = Some(expert);
+            }
+        }
+        let wanted = wanted?;
+        let mut worst: Option<(usize, f64)> = None;
+        for (slot, expert) in self.expert.iter().enumerate() {
+            let score = expert.map_or(-1.0, |expert| self.score[expert]);
+            if worst.map_or(true, |(_, least)| score < least) {
+                worst = Some((slot, score));
+            }
+        }
+        let (slot, least) = worst?;
+        if self.score[wanted] > least + margin * self.weight { Some(Change { expert: wanted, slot }) } else { None }
+    }
+
+    /// Takes the slot from its expert, before the copy is written. Until `finish`, nobody has it.
+    pub fn start(&mut self, change: Change) {
+        assert!(self.slot[change.expert].is_none());
+        if let Some(old) = self.expert[change.slot].take() {
+            self.slot[old] = None;
+        }
+    }
+
+    /// The copy is whole.
+    pub fn finish(&mut self, change: Change) {
+        assert!(self.expert[change.slot].is_none() && self.slot[change.expert].is_none());
+        self.expert[change.slot] = Some(change.expert);
+        self.slot[change.expert] = Some(change.slot);
+    }
+}

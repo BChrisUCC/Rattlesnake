@@ -1,0 +1,44 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! Replays which experts a model chose, and counts how many had a copy on the GPU.
+//! `hits CHOICES EXPERTS USED SLOTS HALF_LIFE MARGIN CHANGES`: CHOICES has 2 bytes for each expert, one token after another.
+//! CHANGES is how many copies a token may make. Prints hits, uses and copies made, for each tenth of the tokens.
+
+use cache::Cache;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let bytes = std::fs::read(&args[1]).unwrap();
+    let experts: usize = args[2].parse().unwrap();
+    let used: usize = args[3].parse().unwrap();
+    let slots: usize = args[4].parse().unwrap();
+    let margin: f64 = args[6].parse().unwrap();
+    let changes: usize = args[7].parse().unwrap();
+    let mut cache = Cache::new(experts, slots, args[5].parse().unwrap());
+    let tokens: Vec<Vec<u16>> =
+        bytes.chunks_exact(used * 2).map(|token| token.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()).collect();
+    for part in tokens.chunks(tokens.len().div_ceil(10)) {
+        let (mut hits, mut copies) = (0, 0);
+        for token in part {
+            hits += token.iter().filter(|&&expert| cache.slot(expert as usize).is_some()).count();
+            cache.used(token);
+            for _ in 0..changes {
+                if let Some(change) = cache.best_change(margin) {
+                    cache.start(change);
+                    cache.finish(change);
+                    copies += 1;
+                }
+            }
+            // Slots and experts name each other, and no slot is lost.
+            let mut found = 0;
+            for expert in 0..experts {
+                if let Some(slot) = cache.slot(expert) {
+                    assert!(cache.expert(slot) == Some(expert));
+                    found += 1;
+                }
+            }
+            assert!(found == slots);
+        }
+        println!("{hits} {} {copies}", part.len() * used);
+    }
+}

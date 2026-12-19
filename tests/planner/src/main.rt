@@ -1,0 +1,51 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! Prints the plan for a model, for people and for tools/check_plan.py.
+//! `plan CONTEXT RAM GPU0_FREE GPU1_FREE SCRATCH table|notable SHARD...`: sizes in MiB. RAM 0 takes what is available less 4 GiB.
+
+use planner::{Gpu, Machine, needs, plan};
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let number = |at: usize| args[at].parse::<u64>().unwrap();
+    let mut files = Vec::new();
+    for path in &args[7..] {
+        match files::open_gguf(path) {
+            Ok((_, header)) => files.push(header),
+            Err(_) => panic!("can't read {path}"),
+        }
+    }
+    let headers: Vec<&gguf::Gguf> = files.iter().collect();
+    let Some(needs) = needs(&headers, number(1)) else { panic!("not a model that the planner knows") };
+    let ram = match number(2) {
+        0 => cpu::available_memory().unwrap().saturating_sub(4 << 30),
+        mib => mib << 20,
+    };
+    let mut gpus = Vec::new();
+    // Speeds from docs/HOST_PROBE.md.
+    for (name, at, speed) in [("3060 Ti", 3, 580e9), ("P100", 4, 454e9)] {
+        if number(at) > 0 {
+            gpus.push(Gpu { name: name.to_string(), free: number(at) << 20, scratch: number(5) << 20, speed });
+        }
+    }
+    let machine = Machine { gpus, ram, ram_speed: 39.3e9, hop: 50e-6, table_in_ram: args[6] == "table" };
+    let plan = match plan(&needs, &machine) {
+        Ok(plan) => plan,
+        Err(refusal) => {
+            println!("refused {refusal:?}");
+            return;
+        }
+    };
+    println!("place dense state experts scratch total free");
+    for (which, card) in machine.gpus.iter().enumerate() {
+        let [dense, state, experts, scratch] = plan.on_gpu[which];
+        println!("GPU{which} {dense} {state} {experts} {scratch} {} {}", dense + state + experts + scratch, card.free);
+    }
+    println!("RAM {} {}", plan.ram, machine.ram);
+    println!("Disk {}", plan.disk);
+    println!("skipped {}", needs.skipped);
+    println!("pool {:?}", plan.pool);
+    println!("split {}", plan.gpu.iter().filter(|&&gpu| gpu == 0).count());
+    println!("slots {}", plan.slots.iter().map(|slots| slots.to_string()).collect::<Vec<String>>().join(" "));
+    println!("bound {:.1}", 1.0 / plan.seconds);
+}

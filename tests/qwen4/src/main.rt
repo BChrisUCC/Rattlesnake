@@ -17,6 +17,22 @@ struct Files {
     folder: String,
     detail: Vec<usize>,
     hidden: Option<(usize, File)>,
+    experts: Experts,
+}
+
+/// Writes which experts were chosen: for each pass, block and text 8 numbers of 2 bytes for each token.
+struct Experts(File);
+
+impl Trace for Experts {
+    fn see(&mut self, _: usize, _: usize, _: &str, _: &[f32]) {}
+
+    fn chose(&mut self, _: usize, _: usize, experts: &[u16]) {
+        let mut bytes = Vec::with_capacity(experts.len() * 2);
+        for expert in experts {
+            bytes.extend_from_slice(&expert.to_le_bytes());
+        }
+        self.0.write_all(&bytes).unwrap();
+    }
 }
 
 fn bytes_of(values: &[f32]) -> Vec<u8> {
@@ -46,12 +62,10 @@ impl Trace for Files {
             std::fs::write(&name, &bytes_of(values)).unwrap();
         }
     }
-}
 
-struct Nothing;
-
-impl Trace for Nothing {
-    fn see(&mut self, _: usize, _: usize, _: &str, _: &[f32]) {}
+    fn chose(&mut self, sequence: usize, block: usize, experts: &[u16]) {
+        self.experts.chose(sequence, block, experts);
+    }
 }
 
 fn fail(text: &str) -> ! {
@@ -78,7 +92,7 @@ fn main() {
     let start = Instant::now();
     if args[1] == "check" {
         let detail = if args.len() > 6 { args[6].split(',').map(|word| word.parse().unwrap()).collect() } else { Vec::new() };
-        let mut files = Files { folder: args[5].clone(), detail, hidden: None };
+        let mut files = Files { folder: args[5].clone(), detail, hidden: None, experts: Experts(File::create(&format!("{}/experts.bin", args[5])).unwrap()) };
         let last = match model.read(&mut workers, &mut sequences, &texts, true, &mut files) {
             Ok(last) => last,
             Err(error) => fail(&format!("{error:?}")),
@@ -109,10 +123,11 @@ fn main() {
         Err(error) => fail(&format!("{error:?}")),
     };
     let output = model.output().unwrap();
+    let mut chosen = Experts(File::create(&format!("{}.experts", args[4])).unwrap());
     let mut next = texts.clone();
     let mut written: Vec<Vec<u32>> = vec![Vec::new(); texts.len()];
     for step in 0..count {
-        let last = match model.read(&mut workers, &mut sequences, &next, false, &mut Nothing) {
+        let last = match model.read(&mut workers, &mut sequences, &next, false, &mut chosen) {
             Ok(last) => last,
             Err(error) => fail(&format!("{error:?}")),
         };

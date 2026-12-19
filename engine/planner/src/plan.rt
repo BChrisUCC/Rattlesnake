@@ -1,0 +1,178 @@
+#![dialect(Rust)]
+//! The choice of a place for each part.
+//!
+//! The first blocks go to the first GPU and the others to the second, so a token crosses between them once. What is left
+//! of each GPU's memory holds experts of the blocks that it runs.
+
+use crate::needs::Needs;
+use memory::Budget;
+
+#[derive(Clone)]
+pub struct Gpu {
+    pub name: String,
+    /// Bytes that are free, and how many of them stay free for buffers and the driver.
+    pub free: u64,
+    pub scratch: u64,
+    /// Bytes a second that its kernels read.
+    pub speed: f64,
+}
+
+#[derive(Clone)]
+pub struct Machine {
+    pub gpus: Vec<Gpu>,
+    /// The most that the engine may take of the RAM.
+    pub ram: u64,
+    pub ram_speed: f64,
+    /// Seconds to hand a block's missing experts to the CPU and to get the result.
+    pub hop: f64,
+    pub table_in_ram: bool,
+}
+
+/// Which routed experts the RAM holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pool {
+    /// All, so that a GPU's copy can be dropped at any time.
+    All,
+    /// Only those that start without a copy on a GPU. A dropped copy has to be read from the disk again.
+    Rest,
+    /// Not even those fit. This many bytes stay on the disk.
+    Part(u64),
+}
+
+#[derive(Clone)]
+pub struct Plan {
+    /// The GPU of each block, and how many experts of the block fit there.
+    pub gpu: Vec<usize>,
+    pub slots: Vec<usize>,
+    pub pool: Pool,
+    /// Bytes on each GPU: dense weights, states, experts, scratch.
+    pub on_gpu: Vec<[u64; 4]>,
+    pub ram: u64,
+    pub disk: u64,
+    /// A lower bound for the seconds that a token takes, if all experts are used equally often.
+    pub seconds: f64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The dense weights and the states don't fit on the GPUs.
+    GpusTooSmall,
+    /// Not even the token embedding fits.
+    RamTooSmall,
+}
+
+/// GPU buffers start at multiples of this.
+pub const SLOT_STEP: u64 = 256;
+
+fn rounded(bytes: u64) -> u64 {
+    bytes.next_multiple_of(SLOT_STEP)
+}
+
+fn take(budget: &mut Budget, bytes: u64) -> bool {
+    budget.reserve(bytes as usize)
+}
+
+/// The plan whose second GPU starts at block `split`.
+fn with_split(needs: &Needs, machine: &Machine, split: usize) -> Option<Plan> {
+    let blocks = needs.blocks.len();
+    let gpu: Vec<usize> = (0..blocks).map(|block| if block < split { 0 } else { 1 }).collect();
+    let mut slots = vec![0usize; blocks];
+    let mut on_gpu = vec![[0u64; 4]; machine.gpus.len()];
+    for (which, card) in machine.gpus.iter().enumerate() {
+        let own: Vec<usize> = (0..blocks).filter(|&block| gpu[block] == which).collect();
+        let mut budget = Budget::new(card.free as usize);
+        let mut dense: u64 = own.iter().map(|&block| rounded(needs.blocks[block].dense)).sum();
+        // The last block's GPU also makes the scores.
+        if gpu.last() == Some(&which) {
+            dense += rounded(needs.output);
+        }
+        let state: u64 = own.iter().map(|&block| rounded(needs.blocks[block].state)).sum();
+        if !take(&mut budget, card.scratch) || !take(&mut budget, dense) || !take(&mut budget, state) {
+            return None;
+        }
+        // One more slot for each block in turn, until none has room.
+        let mut experts = 0;
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for &block in &own {
+                let need = &needs.blocks[block];
+                if slots[block] < need.count {
+                    let size = rounded(need.experts / need.count as u64);
+                    if take(&mut budget, size) {
+                        slots[block] += 1;
+                        experts += size;
+                        grew = true;
+                    }
+                }
+            }
+        }
+        on_gpu[which] = [dense, state, experts, card.scratch];
+    }
+
+    let mut seconds = needs.output as f64 / machine.gpus[gpu[blocks - 1]].speed;
+    let mut rest = 0;
+    let mut pool = 0;
+    for (block, need) in needs.blocks.iter().enumerate() {
+        let speed = machine.gpus[gpu[block]].speed;
+        seconds += need.dense as f64 / speed;
+        if need.count > 0 {
+            let touched = need.experts as f64 * needs.used as f64 / need.count as f64;
+            let cached = slots[block] as f64 / need.count as f64;
+            seconds += touched * cached / speed + touched * (1.0 - cached) / machine.ram_speed;
+            if slots[block] < need.count {
+                seconds += machine.hop;
+            }
+            pool += need.experts;
+            rest += need.experts / need.count as u64 * (need.count - slots[block]) as u64;
+        }
+    }
+
+    let mut budget = Budget::new(machine.ram as usize);
+    if !take(&mut budget, needs.embedding) {
+        return None;
+    }
+    let (pool, missing) = if take(&mut budget, pool) {
+        (Pool::All, 0)
+    } else if take(&mut budget, rest) {
+        (Pool::Rest, 0)
+    } else {
+        let left = budget.left() as u64;
+        take(&mut budget, left);
+        (Pool::Part(rest - left), rest - left)
+    };
+    let table_fits = machine.table_in_ram && take(&mut budget, needs.table);
+    Some(Plan {
+        gpu,
+        slots,
+        pool,
+        on_gpu,
+        ram: machine.ram - budget.left() as u64,
+        disk: missing + if table_fits { 0 } else { needs.table },
+        seconds,
+    })
+}
+
+pub fn plan(needs: &Needs, machine: &Machine) -> Result<Plan, Refusal> {
+    assert!(machine.gpus.len() == 1 || machine.gpus.len() == 2, "a plan is for one or two GPUs");
+    if needs.embedding > machine.ram {
+        return Err(Refusal::RamTooSmall);
+    }
+    let blocks = needs.blocks.len();
+    let mut best: Option<Plan> = None;
+    for split in 0..=blocks {
+        if machine.gpus.len() == 1 && split < blocks {
+            continue;
+        }
+        if let Some(plan) = with_split(needs, machine, split) {
+            let better = match &best {
+                Some(best) => plan.seconds < best.seconds,
+                None => true,
+            };
+            if better {
+                best = Some(plan);
+            }
+        }
+    }
+    best.ok_or(Refusal::GpusTooSmall)
+}
