@@ -1,0 +1,161 @@
+//! The keys and values of earlier tokens in each form: what `store` writes is compared with the CPU's rounding, and attention
+//! over it has to give the same bits as attention over the rounded numbers kept as floats.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use gpu::layers::{Kept, attend, store};
+use gpu::{Buffer, CudaError, Refused, cards};
+
+#[derive(Debug)]
+enum Failed {
+    Cuda(CudaError),
+    Refused(Refused),
+}
+
+impl From<CudaError> for Failed {
+    fn from(error: CudaError) -> Failed { Failed::Cuda(error) }
+}
+
+impl From<Refused> for Failed {
+    fn from(error: Refused) -> Failed { Failed::Refused(error) }
+}
+
+const HEADS: usize = 2;
+const SHARED: usize = 4;
+const SIZE: usize = 256;
+const ROOM: usize = 192;
+const BEFORE: usize = 100;
+const N: usize = 28;
+
+fn noise(count: usize, seed: u32) -> Vec<f32> {
+    let mut state = seed;
+    let mut out = Vec::new();
+    for i in 0..count {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        // Runs of very different size, and some that are all 0.
+        let scale = [1.0f32, 37.0, 0.003, 0.0][i / 32 % 4];
+        out.push(((state >> 8) as f32 / 8388608.0 - 1.0) * scale);
+    }
+    out
+}
+
+fn bytes(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for value in values { out.extend_from_slice(&value.to_le_bytes()); }
+    out
+}
+
+fn sent(device: i32, values: &[f32]) -> Result<Buffer, CudaError> {
+    let mut buffer = Buffer::floats(device, values.len() as u64)?;
+    buffer.write(0, &bytes(values))?;
+    Ok(buffer)
+}
+
+fn received(buffer: &Buffer, count: usize) -> Result<Vec<u8>, CudaError> {
+    let mut out = vec![0u8; count * 4];
+    buffer.read(0, &mut out)?;
+    Ok(out)
+}
+
+/// Half floats by the definition: the nearest of the 2^-24 steps or of the 11-bit numbers, and the even one of two.
+fn half(x: f32) -> f32 {
+    let x = x as f64;
+    let mut step = 1.0f64 / 16777216.0;
+    while x.abs() >= step * 2048.0 { step *= 2.0; }
+    ((x / step).round_ties_even() * step) as f32
+}
+
+/// The same 32 numbers after `store`.
+fn rounded(run: &[f32], kept: Kept) -> Vec<f32> {
+    if kept == Kept::F32 { return run.to_vec(); }
+    if kept == Kept::F16 { return run.iter().map(|&x| half(x)).collect(); }
+    let most = run.iter().fold(0.0f32, |most, x| most.max(x.abs()));
+    let scale = half(most / 127.0);
+    let inverse = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+    run.iter().map(|&x| scale * (x * inverse).round().clamp(-127.0, 127.0)).collect()
+}
+
+/// The numbers of a row as the card keeps it.
+fn unpacked(row: &[u8], kept: Kept) -> Vec<f32> {
+    let half_at = |at: usize| {
+        let bits = row[at] as u32 | (row[at + 1] as u32) << 8;
+        let (sign, exponent, rest) = (bits >> 15, bits >> 10 & 31, bits & 1023);
+        let size = if exponent == 0 { rest as f32 / 16777216.0 } else { (1024 + rest) as f32 * 2f32.powi(exponent as i32 - 25) };
+        if sign == 1 { -size } else { size }
+    };
+    (0..SIZE).map(|i| match kept {
+        Kept::F32 => f32::from_le_bytes([row[i * 4], row[i * 4 + 1], row[i * 4 + 2], row[i * 4 + 3]]),
+        Kept::F16 => half_at(i * 2),
+        Kept::Q8 => half_at(SIZE + i / 32 * 2) * (row[i] as i8) as f32,
+    }).collect()
+}
+
+#[unconfined]
+fn check(device: i32, kept: Kept) -> Result<bool, Failed> {
+    let x = noise(N * HEADS * SIZE, 7);
+    let words = kept.words(SIZE as u32) as usize;
+    let cache = Buffer::floats(device, (HEADS * ROOM * words) as u64)?;
+    cache.zero()?;
+    store(&sent(device, &x)?, &cache, kept, N as u32, HEADS as u32, SIZE as u32, BEFORE as u32, ROOM as u32)?;
+    let raw = received(&cache, HEADS * ROOM * words)?;
+    // The whole cache as floats: 0 where nothing was stored.
+    let mut plain: Vec<f32> = Vec::new();
+    let mut wrong = 0;
+    for head in 0..HEADS {
+        for at in 0..ROOM {
+            let start = (head * ROOM + at) * words * 4;
+            let row = unpacked(&raw[start..start + words * 4], kept);
+            let mut want = vec![0.0f32; SIZE];
+            if at >= BEFORE && at < BEFORE + N {
+                let from = ((at - BEFORE) * HEADS + head) * SIZE;
+                want = x[from..from + SIZE].chunks(32).flat_map(|run| rounded(run, kept)).collect();
+            }
+            wrong += row.iter().zip(&want).filter(|(a, b)| a != b).count();
+            plain.extend_from_slice(&row);
+        }
+    }
+    let queries = sent(device, &noise(N * HEADS * SHARED * SIZE, 99))?;
+    // Each token may look at everything before it: 128 places in groups of 1.
+    let mut lists: Vec<u8> = Vec::new();
+    for token in 0..N {
+        let many = BEFORE + token + 1;
+        lists.extend_from_slice(&(many as u32).to_le_bytes());
+        for at in 0..128u32 { lists.extend_from_slice(&at.to_le_bytes()); }
+    }
+    let mut chosen = Buffer::floats(device, (N * 129) as u64)?;
+    chosen.write(0, &lists)?;
+    let floats = sent(device, &plain)?;
+    let run = |cache: &Buffer, kinds: [Kept; 2]| -> Result<Vec<u8>, Failed> {
+        let weights = Buffer::floats(device, (N * HEADS * SHARED * 192) as u64)?;
+        let parts = Buffer::floats(device, (N * HEADS * SHARED * 3 * SIZE) as u64)?;
+        let out = Buffer::floats(device, (N * HEADS * SHARED * SIZE) as u64)?;
+        attend(
+            &queries, cache, cache, &chosen, &weights, &parts, &out, N as u32, BEFORE as u32, HEADS as u32, SHARED as u32, SIZE as u32,
+            ROOM as u32, 1, 128, 3, 0, kinds,
+        )?;
+        Ok(received(&out, N * HEADS * SHARED * SIZE)?)
+    };
+    let (ours, theirs) = (run(&cache, [kept; 2])?, run(&floats, [Kept::F32; 2])?);
+    let differ = ours.chunks(4).zip(theirs.chunks(4)).filter(|(a, b)| a != b).count();
+    let some = ours.iter().any(|&byte| byte != 0);
+    println!("{wrong} of {} stored numbers differ, {differ} of {} results of attention differ", plain.len(), ours.len() / 4);
+    Ok(wrong == 0 && differ == 0 && some)
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let Ok(cards) = cards() else { println!("FAILED: no CUDA"); return 1 };
+    let mut bad: u8 = 0;
+    for card in &cards {
+        for (name, kept) in [("f32", Kept::F32), ("f16", Kept::F16), ("q8_0", Kept::Q8)] {
+            print!("card {}, {name}: ", card.device);
+            match check(card.device, kept) {
+                Ok(true) => println!("ok"),
+                Ok(false) => { println!("FAILED"); bad = 1; }
+                Err(error) => { println!("FAILED: {error:?}"); bad = 1; }
+            }
+        }
+    }
+    bad
+}

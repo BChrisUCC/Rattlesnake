@@ -51,6 +51,10 @@ trust.
 - **`engine/gpu` trusts its shim for these:** `shim_alloc` gives an address with as many bytes as it says, or an error.
   A copy touches only the range that it was given. A freed buffer isn't used again, since only `Buffer`'s drop frees it.
   CUDA's calls fit in the 100 KiB of stack that Rattle leaves for C code, unless the program's rule gives more.
+- **`keep_to` and `lock_memory`** (the shim's `sched_setaffinity` and `mlockall`) only change where threads run and whether
+  memory can be swapped out. If Linux refuses the lock, the program warns and goes on.
+- **The caches in 16 and 8 bits** (`shim_store`, `shim_attend`): the buffers' sizes are checked before the call. The shim
+  refuses a row size that doesn't belong to the format. That the numbers are right is tested (`tests/gpu:kv`), not proved.
 - **GPU kernels, the CUDA driver and runtime** are covered by tests only.
 - **Proofs say nothing about** speed, memory use, side channels, running out of stack or heap, or whether a model's
   answers are right.

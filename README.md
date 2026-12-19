@@ -26,6 +26,10 @@ rattlenode -m MODEL-00001-of-00002.gguf --serve
 The answer goes to standard output, the model's thoughts and the speeds to standard error. `--help` lists all options. The
 important ones are `--backend auto|cuda|cpu`, `--gpu N` for one card only, `--ctx-size`, `--ram-gib` and `--think`.
 
+`--cores all-fast|fast|any` says where the threads may run. `--cache-type-k` and `--cache-type-v` choose how the cards keep
+the keys and values of earlier tokens: `f32`, `f16` or `q8_0`. **Only `f32`, the default, passes the accuracy checks**
+(`PROGRESS.md`). The smaller ones need less memory on the cards, and the CPU backend doesn't have them.
+
 The first run has to read the model from the disk, 20 to 50 GB. The program takes as much RAM as is free, less 4 GB.
 
 ## Server

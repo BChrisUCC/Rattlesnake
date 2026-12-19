@@ -56,7 +56,7 @@ These are a header read only, not the full Milestone 0 inventory or mismatch rep
 | 4 CUDA 12.9 backend | Gates pass, two planned paths open | `__dp4a` and Tensor Core products aren't built; the owner is asked whether to skip them for now |
 | 5a Qwen4 end to end | Runs, one gate open | The cosine limit is missed in long texts because of equal experts; the owner is asked. All other model gates pass on the cards |
 | 5b NemoChonk end to end | Runs, one gate open | The cosine limit is missed in one block of one long text, because of equal experts, as in 5a; the owner is asked. All other model gates pass on the cards, and all gates on the CPU |
-| 6 Server, hardening, benchmarks | Started | `rattlenode` runs both as a command and as a server, and builds with its proof. Open: benchmark report, README, fuzzing of the server |
+| 6 Server, hardening, benchmarks | Built, two gaps open | Program, server, hardening checks, benchmark report and README exist. Open: the KV cache in `f16` and `q8_0` fails the model gates, and the CPU backend asks for memory for each token |
 
 ### Milestone 0 detail (2026-12-18)
 Done:
@@ -181,8 +181,24 @@ All on both cards, placed by the planner, batch 32, context 4096, against an FP3
 - Speed, planner's split (30 blocks on card 0, 10 on card 1): 36.8 tokens/s writing and 78.1 reading; 33.1 and 73.6 over the 24 prompts. The estimate of Milestone 0 was at most 36 at 32K context. Splits by hand at 14 to 24 gave 28.8 to 33.3 writing. Batches of 64 and 128 gave 37.2 and 37.0 writing, 64.9 and 62.0 reading.
 - 60.18% of uses had a slot where not all have one (55.85% on the prompts). The rest is computed on the CPU. The plan takes 48.77 GB of RAM and no disk. 36,864 bytes a token cross between the cards. Own swap 0. Loading takes 90 to 99 s.
 
-### Milestone 6, so far (2026-12-19)
+### Milestone 6 (2026-12-19)
 
-- `app:rattlenode` is one program for both models, the cards and the CPU, with a command line and a server. It has a conditional verdict. `tools/check_server.py`: all 33 checks pass with Qwen4.
+- `app:rattlenode` is one program for both models, the cards and the CPU, with a command line and a server. It has a conditional verdict. `tools/check_server.py`: all 33 checks pass with both models.
 - JSON and HTTP readers are proved, and agree with Python on 59,360 texts and 33 requests; 20,000 random requests didn't crash the HTTP reader.
-- On the cards, writing a token asks for no new memory: 0 requests counted after the 8th new token, in the pass (`tests/cards:write`, 24 texts) and in the program's loop with sampling (4 texts). The CPU backend still asks for memory for each token.
+- Hardening, with the final program: 3,000 damaged requests were each answered or closed and the server went on; 214 damaged model files each ended with a message and no crash, those that only differ in a text at the 1 GiB limit of the test. `tools/check_planted.sh`: all 16 planted bugs are refused.
+- On the cards, writing a token asks for no new memory: 0 requests counted after the 8th new token, in the pass (`tests/cards:write`, 24 texts) and in the program's loop with sampling (4 texts). **Open: the CPU backend still asks for memory for each token.**
+- Threads stay on the fast cores (`--cores`), memory is locked with `mlockall` where Linux allows it, and a placement table in bytes is printed before loading. Speeds: `docs/BENCHMARKS.md`.
+
+**KV cache formats** (`--cache-type-k`, `--cache-type-v`, only on the cards). Checked with keys and values in the same format, on the 24 prompts, last state only:
+
+| | Gate | Qwen4 f32 | Qwen4 f16 | Qwen4 q8_0 | NemoChonk f32 | NemoChonk f16 | NemoChonk q8_0 |
+|---|---|---|---|---|---|---|---|
+| Worst cosine | 0.99 | **0.90109** | **0.79654** | **0.70415** | 0.99441 | **0.95316** | **0.54587** |
+| Top token | 99% | 99.27% | **97.95%** | **95.45%** | 100% | 99.70% | **98.37%** |
+| Top-5 overlap | 90% | 98.83% | 95.64% | 93.00% | 99.93% | 99.45% | 97.36% |
+| Perplexity | 1% | +0.053% | +0.210% | +0.888% | +0.007% | +0.058% | +0.021% |
+
+- Bold fails. Qwen4 in f32 fails as in Milestone 5a, and NemoChonk in f32 fails only inside block 37 (Milestone 5b), which this table doesn't show. `f32` stays the default. Greedy texts and 10,000 tokens were not run with `f16` and `q8_0`.
+- The card's code is exact by itself: `tests/gpu:kv` finds 0 of 98,304 stored numbers and 0 of 57,344 results of attention different, for each format and card.
+- Why Qwen4 drifts: `tools/explain_kv.py` compares `f16` with `f32`. Where a block chooses other experts (11.7% of cases), it adds a median error of 2.4e-2, elsewhere 3.0e-5, and 91 of the 100 largest jumps come with other experts. So most of the drift is rounding that changes the choice. That is a correlation, not a proof. `q8_0` wasn't analysed this way.
+- **NemoChonk isn't explained fully:** for `f16`, `tools/explain_nemochonk.py` finds 8 ties, 53 tokens that follow an earlier one and 22 that it can't explain. Its limits were made for the smaller errors of `f32`, so they may not fit here.

@@ -109,6 +109,12 @@ tools/capped.sh 28G bazel-bin/app/rattlenode -m MODEL-00001-of-00002.gguf -p "He
 tools/capped.sh 28G python3 tools/check_server.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf
 ```
 
+Each form of the KV cache, first the card's code alone and then a whole model (`KV` is `f32`, `f16` or `q8_0`):
+```sh
+tools/build.sh //tests/gpu:kv //tests/cards:check && tools/capped.sh 4G bazel-bin/tests/gpu/kv
+KV=f16 tools/capped.sh 40G ref/.venv/bin/python tools/check_qwen4.py bazel-bin/tests/cards/check MODEL_FOLDER tests/golden/qwen4 tests/golden/work_kv --final
+```
+
 ## AnTT proof check
 ```sh
 tools/check_antt.sh     # about a second, uses the antt that stage 0 of the bootstrap built
