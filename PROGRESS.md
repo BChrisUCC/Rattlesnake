@@ -49,8 +49,8 @@ These are a header read only, not the full Milestone 0 inventory or mismatch rep
 ## Milestone status
 | Milestone | Status | Notes |
 |---|---|---|
-| 0 Ground truth & feasibility | **Done, waits for the owner's confirmation** | See below |
-| 1 Core runtime & GGUF parser | Not started | |
+| 0 Ground truth & feasibility | **Done**, confirmed by the owner 2026-12-18 | See below |
+| 1 Core runtime & GGUF parser | **In progress** | |
 | 2 Tokenizer & CPU forward (Qwen4) | Not started | |
 | 3 Memory planner & expert cache | Not started | |
 | 4 CUDA 12.9 backend | Not started | |
@@ -70,6 +70,9 @@ Done:
 - Rattle: compiler built from source in 1 h 35 min, stages 4 and 5 equal. Its `cat` sample proves and runs. Our `tests/rattle_smoke` proves and exits with 42, and two planted bugs are refused (`tools/check_rattle.sh`).
 - 15 of 15 of Rattle's tests pass for `cat`, `counter` and two C-call samples. The C-call samples are unproved builds. A proved binary with foreign axioms hasn't been tried.
 - The cheat sheet still has entries marked D, copied from the docs and not compiled here. Compile each before relying on it.
+
+### Milestone 1 detail
+- `Simd` speed (`bench/simd_speed`, one P core, L1, unproved): a 4-bit dot does 25 billion weights/s. RAM can feed one of 8 P cores about 8.7 billion 4-bit weights/s (39.3 GB/s over 8 cores at 4.5 bits). So `Simd` should be fast enough and no C kernels are planned. The library's int-to-float cast is 34 times slower than a conversion through the float's bits.
 
 ## Open issues / blockers
 - Rattle refuses `mmap`, `madvise`, `mlock` and `sched_setaffinity`, and has no AVX-VNNI or F16C. No verdict covers a program with both CUDA and an `asm fn`. See `docs/MISMATCH.md`, part A.

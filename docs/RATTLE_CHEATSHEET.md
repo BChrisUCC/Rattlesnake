@@ -96,6 +96,11 @@ induction over lists with its recursive call given to `omega`. The checker is
 `reduce_sum`, `sqrt`, `exp`, `ln`, `load_or`, `gather_or`. Integer lanes wrap and float lanes may be NaN, with no goals.
 - **Slow:** casts from or to floats, integer division, and swizzles with non-literal indices go one lane at a time
   (`skills/rattle/references/large.md`, step 9). Dequantizing needs int-to-float casts, so time this first.
+- **Measured here (C, `bench/simd_speed`, one P core, data in L1, unproved O3 build):** `i32x8.cast::<f32>()` 1.1 billion
+  numbers/s. Adding 0x4b400000 to the integer's bits, transmuting and subtracting 12582912.0 gives the same bits for
+  |x| < 2^22, at 38 billion/s. FP32 dot 43 billion weights/s, a Q4_K-shaped 4-bit dot 25 billion weights/s. Never use the cast in a hot loop.
+- There is no safe cast between a float vector and its bits: `unsafe { core::mem::transmute::<i32x8, f32x8>(bits) }`,
+  in a `let` of its own (a statement that starts with `unsafe {` ends at its brace).
 - There is no `f16` or `bf16` type in `library/core/src`.
 
 ## `asm fn` (`rattle/logic/assembly/README.md`) D

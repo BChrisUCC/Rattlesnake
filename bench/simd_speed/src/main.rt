@@ -1,0 +1,123 @@
+//! How fast `Simd` runs the inner loops that the CPU kernels need, in the L1 cache. An unproved speed test.
+
+#![targets("x86_64-linux")]
+
+use core::hint::black_box;
+use core::simd::StdFloat;
+use core::simd::ToBytes;
+use core::simd::prelude::*;
+use std::time::Instant;
+
+/// The library's cast.
+#[inline(never)]
+fn convert_cast(from: &[i32], to: &mut [f32]) {
+    let mut i = 0;
+    while i + 8 <= from.len() {
+        let x: f32x8 = i32x8::from_slice(&from[i..i + 8]).cast::<f32>();
+        x.copy_to_slice(&mut to[i..i + 8]);
+        i += 8;
+    }
+}
+
+/// Exact for |x| < 2^22: adds the integer to the bits of 1.5 * 2^23, and then takes that away as a float.
+#[inline(always)]
+fn small_to_float(x: i32x8) -> f32x8 {
+    let bits = x + i32x8::splat(0x4b40_0000);
+    let shifted: f32x8 = unsafe { core::mem::transmute::<i32x8, f32x8>(bits) };
+    shifted - f32x8::splat(12582912.0)
+}
+
+#[inline(never)]
+fn convert_bits(from: &[i32], to: &mut [f32]) {
+    let mut i = 0;
+    while i + 8 <= from.len() {
+        small_to_float(i32x8::from_slice(&from[i..i + 8])).copy_to_slice(&mut to[i..i + 8]);
+        i += 8;
+    }
+}
+
+#[inline(never)]
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let (mut s0, mut s1, mut s2, mut s3) = (f32x8::splat(0.0), f32x8::splat(0.0), f32x8::splat(0.0), f32x8::splat(0.0));
+    let mut i = 0;
+    while i + 32 <= a.len() {
+        s0 = f32x8::from_slice(&a[i..i + 8]).mul_add(f32x8::from_slice(&b[i..i + 8]), s0);
+        s1 = f32x8::from_slice(&a[i + 8..i + 16]).mul_add(f32x8::from_slice(&b[i + 8..i + 16]), s1);
+        s2 = f32x8::from_slice(&a[i + 16..i + 24]).mul_add(f32x8::from_slice(&b[i + 16..i + 24]), s2);
+        s3 = f32x8::from_slice(&a[i + 24..i + 32]).mul_add(f32x8::from_slice(&b[i + 24..i + 32]), s3);
+        i += 32;
+    }
+    (s0 + s1 + s2 + s3).reduce_sum()
+}
+
+#[inline(always)]
+fn widen_sum(x: i16x16) -> i32x8 {
+    // Sign-extends the low half and the high half of each 32-bit pair, and adds them.
+    let pairs = i32x8::from_le_bytes(x.to_le_bytes());
+    ((pairs << i32x8::splat(16)) >> i32x8::splat(16)) + (pairs >> i32x8::splat(16))
+}
+
+/// 32 four-bit numbers in each 16 bytes, times 32 signed bytes, with a scale for each 32. This is the shape of Q4_K.
+#[inline(never)]
+fn dot_q4(packed: &[u8], x: &[i8], scales: &[f32]) -> f32 {
+    let low = u8x16::splat(15);
+    let mut total = f32x8::splat(0.0);
+    let mut block = 0;
+    while block < scales.len() {
+        let bytes = u8x16::from_slice(&packed[block * 16..block * 16 + 16]);
+        let a: i16x16 = (bytes & low).cast::<i16>();
+        let b: i16x16 = (bytes >> u8x16::splat(4)).cast::<i16>();
+        let xa: i16x16 = i8x16::from_slice(&x[block * 32..block * 32 + 16]).cast::<i16>();
+        let xb: i16x16 = i8x16::from_slice(&x[block * 32 + 16..block * 32 + 32]).cast::<i16>();
+        let sum = widen_sum(a * xa + b * xb);
+        total = small_to_float(sum).mul_add(f32x8::splat(scales[block]), total);
+        block += 1;
+    }
+    total.reduce_sum()
+}
+
+fn report(name: &str, items: usize, unit: &str, start: Instant) {
+    let seconds = start.elapsed().as_secs_f64();
+    println!("{name}: {} million {unit}/s", (items as f64 / seconds / 1e6) as u64);
+}
+
+fn main() {
+    let count = 4096;
+    let rounds = 400_000;
+    let ints: Vec<i32> = (0..count).map(|i| (i as i32 * 7919) % 400_000 - 200_000).collect();
+    let mut floats: Vec<f32> = vec![0.0; count];
+    let mut other: Vec<f32> = vec![0.0; count];
+    convert_cast(&ints, &mut floats);
+    convert_bits(&ints, &mut other);
+    let mut i = 0;
+    while i < count {
+        if floats[i].to_bits() != other[i].to_bits() { println!("conversions differ at {i}"); return; }
+        i += 1;
+    }
+
+    let start = Instant::now();
+    for _ in 0..rounds / 10 { convert_cast(black_box(&ints), black_box(&mut floats)); }
+    report("i32 to f32, the library's cast", count * (rounds / 10), "numbers", start);
+
+    let start = Instant::now();
+    for _ in 0..rounds { convert_bits(black_box(&ints), black_box(&mut floats)); }
+    report("i32 to f32, through the bits", count * rounds, "numbers", start);
+
+    let start = Instant::now();
+    for _ in 0..rounds { black_box(dot_f32(black_box(&floats), black_box(&other))); }
+    report("f32 dot", count * rounds, "weights", start);
+
+    let packed: Vec<u8> = (0..count / 2).map(|i| (i * 37 % 256) as u8).collect();
+    let x: Vec<i8> = (0..count).map(|i| ((i * 91 % 255) as i32 - 127) as i8).collect();
+    let scales: Vec<f32> = (0..count / 32).map(|i| 1.0 + i as f32).collect();
+    let mut plain = 0.0f64;
+    for i in 0..count {
+        let byte = packed[i / 32 * 16 + i % 16] as i32;
+        let weight = if i % 32 < 16 { byte % 16 } else { byte / 16 };
+        plain += (weight * x[i] as i32) as f64 * scales[i / 32] as f64;
+    }
+    println!("4-bit dot: {}, one at a time: {plain}", dot_q4(&packed, &x, &scales));
+    let start = Instant::now();
+    for _ in 0..rounds { black_box(dot_q4(black_box(&packed), black_box(&x), black_box(&scales))); }
+    report("4-bit dot", count * rounds, "weights", start);
+}
