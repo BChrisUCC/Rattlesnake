@@ -116,7 +116,213 @@ __device__ __forceinline__ void q45k_run_u32(const uint8_t *row, int block_idx, 
         hi |= ((h1 >> run) & 0x01010101u) << 4;
     }
 }
+
+__device__ __forceinline__ uint32_t mxfp4_nibble_s8(uint32_t nibbles) {
+    uint32_t sel = (nibbles & 7u) | (((nibbles >> 8) & 7u) << 4) | (((nibbles >> 16) & 7u) << 8) | (((nibbles >> 24) & 7u) << 12);
+    uint32_t pos = __byte_perm(0x03020100u, 0x0c080604u, sel);
+    uint32_t neg = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, sel);
+    uint32_t sign = ((nibbles & 0x08080808u) >> 3) * 0xffu;
+    return (pos & ~sign) | (neg & sign);
+}
+
+__device__ __forceinline__ void mxfp4_run_s8(const uint8_t *row, int block_idx, int own, uint32_t &lo, uint32_t &hi, float &scale) {
+    const uint8_t *block = row + (size_t)block_idx * 17;
+    uint32_t e = *block;
+    scale = __uint_as_float(e < 2 ? 0x00200000u * (e + 1) : (e - 1) << 23);
+    const uint8_t *p = block + 1 + own * 4;
+    uint32_t w = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    lo = mxfp4_nibble_s8(w);
+    hi = mxfp4_nibble_s8(w >> 4);
+}
 #endif
+
+// INT8 Tensor Core grouped MoE inner (up + optional gate) for MXFP4 on sm_80+.
+// Each run of 32 columns is exactly 1 MXFP4 block (17 bytes), with no min term.
+template <int EIGHTS, bool GATED>
+__global__ void grouped_tensor_mxfp4_inner(const uint8_t *gates, const uint8_t *ups, const Tile *tiles, const uint32_t *tokens, const float *x, float *out,
+                                           int blocks, int rows, uint32_t room, uint32_t n, uint32_t uses) {
+#if GROUPED_TENSOR
+    constexpr int STAGES = 4;
+    constexpr int VECTORS = 8 * EIGHTS;
+    __shared__ uint32_t bytes[EIGHTS][3][STAGES][8][8];
+    __shared__ float scales[EIGHTS][STAGES][8];
+    const Tile tile = tiles[blockIdx.y];
+    if (tile.slot >= room || tile.count > VECTORS || tile.first > uses || tile.count > uses - tile.first) return;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, group = lane / 4, own = lane % 4;
+    const int columns = blocks * 32, runs = blocks;
+    const int row_base = blockIdx.x * 64 + warp * 16 + group;
+    const size_t row_size = (size_t)blocks * 17;
+    const size_t mat_size = (size_t)rows * row_size;
+    const uint8_t *up_base = ups + (size_t)tile.slot * mat_size;
+    const uint8_t *gate_base = GATED ? gates + (size_t)tile.slot * mat_size : nullptr;
+    const uint8_t *up_lo = up_base + min(row_base, rows - 1) * row_size;
+    const uint8_t *up_hi = up_base + min(row_base + 8, rows - 1) * row_size;
+    const uint8_t *gt_lo = GATED ? gate_base + min(row_base, rows - 1) * row_size : nullptr;
+    const uint8_t *gt_hi = GATED ? gate_base + min(row_base + 8, rows - 1) * row_size : nullptr;
+    float up_acc[EIGHTS][4] = {};
+    float gt_acc[EIGHTS][4] = {};
+    for (int rstart = 0; rstart < runs; rstart += STAGES) {
+        int my_run = rstart + warp;
+        if (my_run < runs) for (int e = 0; e < EIGHTS; e++) {
+            int i = 8 * e + group;
+            float v[8] = {};
+            if ((uint32_t)i < tile.count && tokens[tile.first + i] < n) {
+                int tok = (int)tokens[tile.first + i];
+                const float4 *in = (const float4 *)(x + (size_t)tok * columns + my_run * 32 + own * 8);
+                float4 p = in[0], q = in[1];
+                v[0] = p.x; v[1] = p.y; v[2] = p.z; v[3] = p.w; v[4] = q.x; v[5] = q.y; v[6] = q.z; v[7] = q.w;
+            }
+            uint32_t top = 0;
+            for (int k = 0; k < 8; k++) top = max(top, __float_as_uint(v[k]) & 0x7fffffffu);
+            top = max(top, __shfl_xor_sync(0xffffffffu, top, 1));
+            top = max(top, __shfl_xor_sync(0xffffffffu, top, 2));
+            float most = __uint_as_float(top), inverse = most > 1e-30f ? G_WHOLE / most : 0.0f;
+            uint32_t parts[3][2] = {};
+            for (int k = 0; k < 8; k++) {
+                uint32_t whole = (uint32_t)__float2int_rn(v[k] * inverse);
+                for (int p = 0; p < 3; p++) parts[p][k / 4] |= ((whole >> (8 * p)) & 255) << (8 * (k % 4));
+            }
+            for (int p = 0; p < 3; p++) {
+                bytes[e][p][warp][group][2 * own] = parts[p][0];
+                bytes[e][p][warp][group][2 * own + 1] = parts[p][1];
+            }
+            if (own == 0) scales[e][warp][group] = most > 1e-30f ? most / G_WHOLE : top > 0x7f800000u ? most : 0.0f;
+        }
+        __syncthreads();
+        for (int r = 0; r < STAGES && rstart + r < runs; r++) {
+            int run_abs = rstart + r;
+            uint32_t a[4];
+            float s_lo, s_hi;
+            mxfp4_run_s8(up_lo, run_abs, own, a[0], a[2], s_lo);
+            mxfp4_run_s8(up_hi, run_abs, own, a[1], a[3], s_hi);
+            for (int e = 0; e < EIGHTS; e++) {
+                int c[4] = {}, high[4];
+                uint32_t b0 = bytes[e][2][r][group][own], b1 = bytes[e][2][r][group][own + 4];
+                G_MMA("s8");
+                for (int i = 0; i < 4; i++) { high[i] = c[i]; c[i] = 0; }
+                b0 = bytes[e][1][r][group][own]; b1 = bytes[e][1][r][group][own + 4];
+                G_MMA("u8");
+                for (int i = 0; i < 4; i++) c[i] *= 256;
+                b0 = bytes[e][0][r][group][own]; b1 = bytes[e][0][r][group][own + 4];
+                G_MMA("u8");
+                for (int i = 0; i < 4; i++) {
+                    int vi = 2 * own + (i & 1);
+                    float dot_q = fmaf((float)high[i], 65536.0f, (float)c[i]);
+                    up_acc[e][i] = fmaf((i < 2 ? s_lo : s_hi) * scales[e][r][vi], dot_q, up_acc[e][i]);
+                }
+            }
+            if (GATED) {
+                mxfp4_run_s8(gt_lo, run_abs, own, a[0], a[2], s_lo);
+                mxfp4_run_s8(gt_hi, run_abs, own, a[1], a[3], s_hi);
+                for (int e = 0; e < EIGHTS; e++) {
+                    int c[4] = {}, high[4];
+                    uint32_t b0 = bytes[e][2][r][group][own], b1 = bytes[e][2][r][group][own + 4];
+                    G_MMA("s8");
+                    for (int i = 0; i < 4; i++) { high[i] = c[i]; c[i] = 0; }
+                    b0 = bytes[e][1][r][group][own]; b1 = bytes[e][1][r][group][own + 4];
+                    G_MMA("u8");
+                    for (int i = 0; i < 4; i++) c[i] *= 256;
+                    b0 = bytes[e][0][r][group][own]; b1 = bytes[e][0][r][group][own + 4];
+                    G_MMA("u8");
+                    for (int i = 0; i < 4; i++) {
+                        int vi = 2 * own + (i & 1);
+                        float dot_q = fmaf((float)high[i], 65536.0f, (float)c[i]);
+                        gt_acc[e][i] = fmaf((i < 2 ? s_lo : s_hi) * scales[e][r][vi], dot_q, gt_acc[e][i]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    for (int e = 0; e < EIGHTS; e++) for (int i = 0; i < 4; i++) {
+        uint32_t use = 8 * e + 2 * own + (i & 1);
+        int to = i < 2 ? row_base : row_base + 8;
+        if (to < rows && use < tile.count) {
+            float u = up_acc[e][i], g = gt_acc[e][i];
+            out[(size_t)(tile.first + use) * rows + to] = GATED ? g / (1.0f + expf(-g)) * u : clamp_squared(u);
+        }
+    }
+#endif
+}
+
+// INT8 Tensor Core grouped MoE outer (down) for MXFP4 on sm_80+.
+template <int EIGHTS>
+__global__ void grouped_tensor_mxfp4_outer(const uint8_t *downs, const Tile *tiles, const float *x, float *out, int blocks, int rows, uint32_t room, uint32_t uses) {
+#if GROUPED_TENSOR
+    constexpr int STAGES = 4;
+    constexpr int VECTORS = 8 * EIGHTS;
+    __shared__ uint32_t bytes[EIGHTS][3][STAGES][8][8];
+    __shared__ float scales[EIGHTS][STAGES][8];
+    const Tile tile = tiles[blockIdx.y];
+    if (tile.slot >= room || tile.count > VECTORS || tile.first > uses || tile.count > uses - tile.first) return;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, group = lane / 4, own = lane % 4;
+    const int columns = blocks * 32, runs = blocks;
+    const int row_base = blockIdx.x * 64 + warp * 16 + group;
+    const size_t row_size = (size_t)blocks * 17;
+    const size_t mat_size = (size_t)rows * row_size;
+    const uint8_t *dn_base = downs + (size_t)tile.slot * mat_size;
+    const uint8_t *dn_lo = dn_base + min(row_base, rows - 1) * row_size;
+    const uint8_t *dn_hi = dn_base + min(row_base + 8, rows - 1) * row_size;
+    float acc[EIGHTS][4] = {};
+    for (int rstart = 0; rstart < runs; rstart += STAGES) {
+        int my_run = rstart + warp;
+        if (my_run < runs) for (int e = 0; e < EIGHTS; e++) {
+            int i = 8 * e + group;
+            float v[8] = {};
+            if ((uint32_t)i < tile.count) {
+                const float4 *in = (const float4 *)(x + (size_t)(tile.first + i) * columns + my_run * 32 + own * 8);
+                float4 p = in[0], q = in[1];
+                v[0] = p.x; v[1] = p.y; v[2] = p.z; v[3] = p.w; v[4] = q.x; v[5] = q.y; v[6] = q.z; v[7] = q.w;
+            }
+            uint32_t top = 0;
+            for (int k = 0; k < 8; k++) top = max(top, __float_as_uint(v[k]) & 0x7fffffffu);
+            top = max(top, __shfl_xor_sync(0xffffffffu, top, 1));
+            top = max(top, __shfl_xor_sync(0xffffffffu, top, 2));
+            float most = __uint_as_float(top), inverse = most > 1e-30f ? G_WHOLE / most : 0.0f;
+            uint32_t parts[3][2] = {};
+            for (int k = 0; k < 8; k++) {
+                uint32_t whole = (uint32_t)__float2int_rn(v[k] * inverse);
+                for (int p = 0; p < 3; p++) parts[p][k / 4] |= ((whole >> (8 * p)) & 255) << (8 * (k % 4));
+            }
+            for (int p = 0; p < 3; p++) {
+                bytes[e][p][warp][group][2 * own] = parts[p][0];
+                bytes[e][p][warp][group][2 * own + 1] = parts[p][1];
+            }
+            if (own == 0) scales[e][warp][group] = most > 1e-30f ? most / G_WHOLE : top > 0x7f800000u ? most : 0.0f;
+        }
+        __syncthreads();
+        for (int r = 0; r < STAGES && rstart + r < runs; r++) {
+            int run_abs = rstart + r;
+            uint32_t a[4];
+            float s_lo, s_hi;
+            mxfp4_run_s8(dn_lo, run_abs, own, a[0], a[2], s_lo);
+            mxfp4_run_s8(dn_hi, run_abs, own, a[1], a[3], s_hi);
+            for (int e = 0; e < EIGHTS; e++) {
+                int c[4] = {}, high[4];
+                uint32_t b0 = bytes[e][2][r][group][own], b1 = bytes[e][2][r][group][own + 4];
+                G_MMA("s8");
+                for (int i = 0; i < 4; i++) { high[i] = c[i]; c[i] = 0; }
+                b0 = bytes[e][1][r][group][own]; b1 = bytes[e][1][r][group][own + 4];
+                G_MMA("u8");
+                for (int i = 0; i < 4; i++) c[i] *= 256;
+                b0 = bytes[e][0][r][group][own]; b1 = bytes[e][0][r][group][own + 4];
+                G_MMA("u8");
+                for (int i = 0; i < 4; i++) {
+                    int vi = 2 * own + (i & 1);
+                    float dot_q = fmaf((float)high[i], 65536.0f, (float)c[i]);
+                    acc[e][i] = fmaf((i < 2 ? s_lo : s_hi) * scales[e][r][vi], dot_q, acc[e][i]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    for (int e = 0; e < EIGHTS; e++) for (int i = 0; i < 4; i++) {
+        uint32_t use = 8 * e + 2 * own + (i & 1);
+        int to = i < 2 ? row_base : row_base + 8;
+        if (to < rows && use < tile.count) out[(size_t)(tile.first + use) * rows + to] = acc[e][i];
+    }
+#endif
+}
 
 // INT8 Tensor Core grouped MoE inner (up + optional gate) for Q4_K / Q5_K on sm_80+.
 // Uses 4 warps per block = 64 rows (16 rows/warp), and EIGHTS * 8 vectors = VECTORS.
@@ -352,6 +558,26 @@ static void start_tensor_outer(const uint8_t *downs, const Runs &runs, int run, 
     grouped_tensor_outer<FIVE, EIGHTS><<<grid, 128>>>(downs, tiles, x, out, it->blocks, it->rows, room, uses);
 }
 
+template <int EIGHTS>
+static void start_tensor_mxfp4_inner(const uint8_t *gates, const uint8_t *ups, const Runs &runs, int run, const uint32_t *tokens, const float *x, float *out,
+                                     const Packed *it, uint32_t room, uint32_t n, uint32_t uses) {
+    const Tile *tiles = runs.tiles;
+    for (int before = 0; before < run; before++) tiles += runs.many[before];
+    if (!runs.many[run]) return;
+    dim3 grid((it->rows + 63) / 64, runs.many[run]);
+    if (gates) grouped_tensor_mxfp4_inner<EIGHTS, true><<<grid, 128>>>(gates, ups, tiles, tokens, x, out, it->blocks, it->rows, room, n, uses);
+    else grouped_tensor_mxfp4_inner<EIGHTS, false><<<grid, 128>>>(gates, ups, tiles, tokens, x, out, it->blocks, it->rows, room, n, uses);
+}
+
+template <int EIGHTS>
+static void start_tensor_mxfp4_outer(const uint8_t *downs, const Runs &runs, int run, const float *x, float *out, const Packed *it, uint32_t room, uint32_t uses) {
+    const Tile *tiles = runs.tiles;
+    for (int before = 0; before < run; before++) tiles += runs.many[before];
+    if (!runs.many[run]) return;
+    dim3 grid((it->rows + 63) / 64, runs.many[run]);
+    grouped_tensor_mxfp4_outer<EIGHTS><<<grid, 128>>>(downs, tiles, x, out, it->blocks, it->rows, room, uses);
+}
+
 template <typename Format, int VECTORS>
 static void start_inner(const uint8_t *gates, const uint8_t *ups, const Runs &runs, int run, const uint32_t *tokens, const float *x, float *out,
                         const Packed *it, uint32_t room, uint32_t n, uint32_t uses) {
@@ -391,6 +617,13 @@ static uint32_t inner(const Allocation *weights, const uint8_t *gates, const Pac
             start_tensor_inner<true, 1>(gates, up, runs, 3, U(tokens), F(x), F(out), ups, room, n, uses);
             return cudaGetLastError();
         }
+    }
+    if (has_tensor(weights->device) && ups->format == 39 && ups->block_len == 32 && ups->block_size == 17) {
+        start_tensor_mxfp4_inner<8>(gates, up, runs, 0, U(tokens), F(x), F(out), ups, room, n, uses);
+        start_tensor_mxfp4_inner<4>(gates, up, runs, 1, U(tokens), F(x), F(out), ups, room, n, uses);
+        start_tensor_mxfp4_inner<2>(gates, up, runs, 2, U(tokens), F(x), F(out), ups, room, n, uses);
+        start_tensor_mxfp4_inner<1>(gates, up, runs, 3, U(tokens), F(x), F(out), ups, room, n, uses);
+        return cudaGetLastError();
     }
 #define ONE(Format, V, run) start_inner<Format, V>(gates, up, runs, run, U(tokens), F(x), F(out), ups, room, n, uses)
 #define RUN(Format) (ONE(Format, 64, 0), ONE(Format, 32, 1), ONE(Format, 16, 2), ONE(Format, 8, 3), cudaGetLastError())
@@ -437,6 +670,13 @@ uint32_t shim_grouped_outer(const Allocation *weights, const Packed *downs, uint
             start_tensor_outer<true, 1>(down, runs, 3, F(x), F(out), downs, room, uses);
             return cudaGetLastError();
         }
+    }
+    if (has_tensor(weights->device) && downs->format == 39 && downs->block_len == 32 && downs->block_size == 17) {
+        start_tensor_mxfp4_outer<8>(down, runs, 0, F(x), F(out), downs, room, uses);
+        start_tensor_mxfp4_outer<4>(down, runs, 1, F(x), F(out), downs, room, uses);
+        start_tensor_mxfp4_outer<2>(down, runs, 2, F(x), F(out), downs, room, uses);
+        start_tensor_mxfp4_outer<1>(down, runs, 3, F(x), F(out), downs, room, uses);
+        return cudaGetLastError();
     }
 #define ONE(Format, V, run) start_outer<Format, V>(down, runs, run, F(x), F(out), downs, room, uses)
 #define RUN(Format) (ONE(Format, 64, 0), ONE(Format, 32, 1), ONE(Format, 16, 2), ONE(Format, 8, 3), cudaGetLastError())
