@@ -4,7 +4,8 @@
 use crate::block::CardError;
 use crate::grouped::Sorted;
 use compute::Workers;
-use gpu::Buffer;
+use gpu::layers::AT_ONCE;
+use gpu::{Buffer, Matrix};
 
 pub struct Room {
     /// Bytes on their way to or from a card, or a packed row from the disk.
@@ -95,6 +96,21 @@ pub fn add_floats(buffer: &Buffer, count: usize, values: &mut Vec<f32>, bytes: &
 pub fn get_floats(buffer: &Buffer, count: usize, values: &mut Vec<f32>, bytes: &mut Vec<u8>) -> Result<(), CardError> {
     values.clear();
     add_floats(buffer, count, values, bytes)
+}
+
+/// Adds the scores of `wanted` tokens to a list. `x` has what comes before the output matrix, for `n` tokens of `width` floats, and the last
+/// of them are wanted. `scores` has room for `AT_ONCE` tokens, so more take turns.
+pub fn add_scores(
+    output: &Matrix, x: &Buffer, n: usize, wanted: usize, width: usize, vocabulary: usize, scores: &mut Buffer, made: &mut Vec<f32>, bytes: &mut Vec<u8>,
+) -> Result<(), CardError> {
+    let mut token = n - wanted;
+    while token < n {
+        let many = (n - token).min(AT_ONCE as usize);
+        output.multiply(x, (token * width) as u64, scores, 0, many as u64)?;
+        add_floats(scores, many * vocabulary, made, bytes)?;
+        token += many;
+    }
+    Ok(())
 }
 
 /// The same for the numbers of experts.

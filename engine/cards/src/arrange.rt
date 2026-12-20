@@ -7,8 +7,10 @@ use gguf::Gguf;
 use gpu::CudaError;
 use planner::{Gpu, Machine, Plan, needs, plan};
 
-/// Stays free on each card, for the driver and because it hands out small buffers in larger pieces.
-pub const SPARE: u64 = 256 << 20;
+/// Stays free on each card for the driver, which also needs tables for the memory that the card reads on its own.
+pub const SPARE: u64 = 128 << 20;
+/// What each block takes beyond its numbers, since CUDA hands out small buffers in pieces of 2 MiB. Measured: 6 MiB with Qwen4.
+const ROUNDING: u64 = 8 << 20;
 
 /// The places, and the plan that they come from. `states` has the bytes that each block remembers of a text, `scratch`
 /// makes the room for the values between the kernels on a card, and `scores` is what the scores of a batch take. `ram` is
@@ -18,7 +20,7 @@ pub fn arrange<S>(
 ) -> Result<(Vec<Place>, Plan), CardError> {
     let Some(mut needs) = needs(headers, context as u64) else { return Err(CardError::Place("a plan for this model")) };
     for (block, &state) in needs.blocks.iter_mut().zip(states) {
-        block.state = state;
+        block.state = state + ROUNDING;
     }
     let mut gpus = Vec::new();
     let mut devices = Vec::new();

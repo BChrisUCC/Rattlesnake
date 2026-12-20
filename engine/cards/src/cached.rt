@@ -7,11 +7,17 @@ use crate::grouped::Sorted;
 use crate::room::send;
 use cache::Cache;
 use compute::Expert;
-use gpu::{Buffer, Experts, Pinned};
+use gpu::{Buffer, Experts, Half, Pinned};
 use shards::LoadError;
 use std::sync::Arc;
+use std::time::Instant;
 
 const NOWHERE: u32 = u32::MAX;
+/// Over a slower link, copying takes as long as about so many uses on the CPU (3.3 GB/s against 39.3, docs/HOST_PROBE.md). It isn't
+/// worked out from the measured speed, since the same text should always be computed in the same way.
+const FEW: u32 = 12;
+/// From this many bytes a second on, copying an expert to the card takes about as long as a single use on the CPU.
+const FAST: f64 = 10e9;
 /// A use counts half after this many tokens. Best or close to it for 60 to 240 slots in tools/cache_hits.py.
 const HALF_LIFE: f64 = 128.0;
 
@@ -31,6 +37,8 @@ pub struct Cached {
     /// Slots that many blocks share, where missing experts pass through. None if every expert has a slot or the card has no such room.
     pub guests: Option<Experts>,
     pinned: Vec<Pinned>,
+    /// From how many uses on a missing expert passes through the guest slots. The CPU takes those with fewer.
+    least: u32,
 }
 
 impl Cached {
@@ -38,7 +46,7 @@ impl Cached {
     pub fn new(device: i32, count: usize, slots: usize, experts: Option<Experts>, guests: &Arc<Buffer>) -> Result<Cached, CardError> {
         let guests = match &experts { Some(experts) if slots < count => experts.like(guests, 2 * count as u32), _ => None };
         let cache = Cache::new(count, slots, HALF_LIFE);
-        let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count, guests, pinned: Vec::new() };
+        let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count, guests, pinned: Vec::new(), least: 1 };
         own.put_map(&mut Vec::new())?;
         if slots == count {
             own.cache = None;
@@ -63,6 +71,8 @@ impl Cached {
                 }
             }
         }
+        let speed = self.copy_speed(source)?;
+        self.least = if speed >= FAST { 1 } else { FEW };
         Ok(true)
     }
 
@@ -74,15 +84,67 @@ impl Cached {
     /// Sorts the uses of the experts that have a slot.
     pub fn sort(&self, chosen: &[u16], used: usize, sorted: &mut Sorted) {
         let guests = self.guests.as_ref().map_or(0, |guests| guests.room() as usize);
-        sorted.sort(chosen, used, self.count, guests, |expert| match &self.cache {
+        sorted.sort(chosen, used, self.count, guests, self.least, |expert| match &self.cache {
             Some(cache) => cache.slot(expert).map(|slot| slot as u32),
             None => Some(expert as u32),
         });
     }
 
+    /// How many bytes a second go from pinned memory to the card: the best of three tries with a few experts.
+    #[unconfined]
+    fn copy_speed(&self, source: &impl Source) -> Result<f64, CardError> {
+        let Some(guests) = &self.guests else { return Ok(FAST) };
+        let half = Half { device: self.map.device(), half: 0 };
+        let many = (guests.room() as usize / 2).min(self.count);
+        let mut best = 0.0f64;
+        for _ in 0..3 {
+            gpu::wait(half.device)?;
+            let start = Instant::now();
+            half.begin()?;
+            let mut bytes = 0;
+            for number in 0..many {
+                let own = source.expert(number)?;
+                let gate = own.gate.as_ref().map(|gate| gate.bytes());
+                bytes += own.up.bytes().len() + own.down.bytes().len() + gate.map_or(0, |gate| gate.len());
+                if !guests.fill_ahead(number as u32, gate, own.up.bytes(), own.down.bytes())? { return Err(CardError::Place("a guest slot")); }
+            }
+            half.written()?;
+            half.ready()?;
+            gpu::wait(half.device)?;
+            best = best.max(bytes as f64 / start.elapsed().as_secs_f64());
+        }
+        Ok(best)
+    }
+
+    /// Leaves nothing to the CPU for many tokens, so that two cards can work at the same time.
+    pub fn do_all(&mut self) {
+        self.least = 1;
+    }
+
+    /// The uses of each expert.
+    fn uses_of(&self, chosen: &[u16]) -> Vec<u32> {
+        let mut uses = vec![0; self.count];
+        for &expert in chosen {
+            uses[expert as usize] += 1;
+        }
+        uses
+    }
+
+    /// Whether the CPU computes an expert without a slot that has so many uses. `many` says whether the guest slots are in use.
+    fn is_for_cpu(&self, uses: u32, many: bool) -> bool {
+        !many || self.guests.is_none() || uses < self.least
+    }
+
+    /// Whether the CPU has to compute one of the experts that were chosen.
+    pub fn needs_help(&self, chosen: &[u16], many: bool) -> bool {
+        let Some(cache) = &self.cache else { return false };
+        let uses = self.uses_of(chosen);
+        (0..self.count).any(|expert| uses[expert] > 0 && cache.slot(expert).is_none() && self.is_for_cpu(uses[expert], many))
+    }
+
     /// Whether the cards do all of the work for many tokens.
     pub fn needs_no_help(&self) -> bool {
-        self.cache.is_none() || self.guests.is_some()
+        self.cache.is_none() || self.guests.is_some() && self.least == 1
     }
 
     pub fn is_whole(&self) -> bool {
@@ -101,12 +163,13 @@ impl Cached {
         misses > 0
     }
 
-    /// Lists the experts without a slot, with the tokens that chose them and their shares, in the order of their numbers.
-    pub fn missing(&self, chosen: &[u16], shares: &[f32], used: usize, uses: &mut Vec<(usize, usize, f32)>) {
+    /// Lists the experts that the CPU computes, with the tokens that chose them and their shares, in the order of their numbers.
+    pub fn missing(&self, chosen: &[u16], shares: &[f32], used: usize, many: bool, uses: &mut Vec<(usize, usize, f32)>) {
         uses.clear();
+        let all = self.uses_of(chosen);
         if let Some(cache) = &self.cache {
             for (at, &expert) in chosen.iter().enumerate() {
-                if cache.slot(expert as usize).is_none() {
+                if cache.slot(expert as usize).is_none() && self.is_for_cpu(all[expert as usize], many) {
                     uses.push((expert as usize, at / used, shares[at]));
                 }
             }
@@ -114,16 +177,24 @@ impl Cached {
         uses.sort_unstable_by_key(|&(expert, token, _)| (expert, token));
     }
 
-    /// Moves up to `most` experts in, where others are used less.
+    /// Moves up to `most` experts in, where others are used less. They go the fast way that the guests take, after all kernels so far.
     #[unconfined]
     pub fn move_in(&mut self, most: usize, source: &impl Source, counts: &mut Counts, bytes: &mut Vec<u8>) -> Result<(), CardError> {
         let mut changes = 0;
+        let ahead = Half { device: self.map.device(), half: 0 };
+        let fast = !self.pinned.is_empty();
         if let (Some(cache), Some(experts)) = (&mut self.cache, &self.experts) {
             while changes < most {
                 let Some(change) = cache.best_change(1.0) else { break };
                 let own = source.expert(change.expert)?;
+                if changes == 0 && fast {
+                    ahead.used()?;
+                    ahead.begin()?;
+                }
                 cache.start(change);
-                if !experts.fill(change.slot as u32, own.gate.as_ref().map(|gate| gate.bytes()), own.up.bytes(), own.down.bytes())? {
+                let (slot, gate) = (change.slot as u32, own.gate.as_ref().map(|gate| gate.bytes()));
+                let put = if fast { experts.fill_ahead(slot, gate, own.up.bytes(), own.down.bytes())? } else { experts.fill(slot, gate, own.up.bytes(), own.down.bytes())? };
+                if !put {
                     return Err(CardError::Place("a slot"));
                 }
                 cache.finish(change);
@@ -131,6 +202,10 @@ impl Cached {
             }
         }
         if changes > 0 {
+            if fast {
+                ahead.written()?;
+                ahead.ready()?;
+            }
             self.put_map(bytes)?;
             counts.copies += changes;
         }

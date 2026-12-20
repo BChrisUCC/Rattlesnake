@@ -13,6 +13,8 @@ found = re.search(r"tie in block (\d+): '(.*)', token (\d+),", clean)
 if not clean.endswith('all gates pass\n') or not found or found[2] != 'long': sys.exit('FAILED: the outputs themselves have to pass, with a tie in the long text')
 block, token = int(found[1]), int(found[3]); print(f'the first tie is at token {token} in block {block}', flush=True)
 assert block >= 1 and token > 500
+# The last state is after every block, so there the earliest tie of any block counts.
+earliest = min(int(t) for t in re.findall(r"tie in block \d+: 'long', token (\d+),", clean)); assert earliest >= 1
 def plant(folder, name, change):
     x = np.fromfile(f'{work}/{name}', '<f4').reshape(T, -1); change(x); os.remove(f'{folder}/{name}'); x.tofile(f'{folder}/{name}')
 def noise(x, t): x[t] += np.random.default_rng(1).normal(size=x.shape[1]) * x[t].std() * 0.3
@@ -27,7 +29,7 @@ cases = {
     'a wrong router that chooses another expert': (True, lambda f: (plant(f, 'router_10.bin', lambda x: flip(x, long + 500, 0.05)), other(f, long + 500), plant(f, 'hidden_10.bin', lambda x: noise(x, long + 500)))),
     'another expert although the scores are right': (True, lambda f: (other(f, long + 500), plant(f, 'hidden_10.bin', lambda x: noise(x, long + 500)))),
     'a wrong state in a short text': (True, lambda f: plant(f, 'hidden_20.bin', lambda x: noise(x, 5))),
-    'a wrong last state before the tie': (True, lambda f: plant(f, 'final.bin', lambda x: noise(x, long + 100))),
+    'a wrong last state before the tie': (True, lambda f: plant(f, 'final.bin', lambda x: noise(x, long + earliest - 1))),
     'a wrong state after the tie, which is skipped': (False, lambda f: plant(f, f'hidden_{block:02d}.bin', lambda x: noise(x, long + token + 1))),
 }
 def run(case):

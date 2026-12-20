@@ -11,6 +11,12 @@ use std::sync::Arc;
 
 /// From how many tokens on this is used. Fewer have too few uses of the same expert.
 pub const FROM: usize = 64;
+/// How many experts may move into a block's slots after a batch. A long text's batches don't need that, since the guest slots are nearly as
+/// fast. But after the last one, the slots should have what the next single tokens are likely to use.
+pub fn moves(n: usize, last: bool) -> usize {
+    if n < FROM { n.min(8) } else if last { 64 } else { 0 }
+}
+
 /// The bytes of the guest slots on a card, both halves together.
 const GUESTS: u64 = 96 << 20;
 /// No result, since this computer adds it.
@@ -42,8 +48,8 @@ pub struct Sorted {
 
 impl Sorted {
     /// `chosen` has `used` experts for each token. Experts without a slot get one of the `guests` slots, half of them in each wave.
-    /// With 0 guests, their uses are left out.
-    pub fn sort(&mut self, chosen: &[u16], used: usize, experts: usize, guests: usize, slot: impl Fn(usize) -> Option<u32>) {
+    /// With 0 guests, their uses are left out, as are those of experts without a slot that have fewer uses than `least`.
+    pub fn sort(&mut self, chosen: &[u16], used: usize, experts: usize, guests: usize, least: u32, slot: impl Fn(usize) -> Option<u32>) {
         self.next.clear();
         self.next.resize(experts, 0);
         for &expert in chosen {
@@ -56,8 +62,8 @@ impl Sorted {
         for expert in 0..experts {
             match slot(expert) {
                 Some(slot) => self.cut(expert, slot, &mut all),
-                None if self.next[expert] > 0 => self.guests.push(expert),
-                None => {}
+                None if self.next[expert] >= least.max(1) => self.guests.push(expert),
+                None => self.next[expert] = NOWHERE,
             }
         }
         self.own = self.flush();

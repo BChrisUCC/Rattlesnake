@@ -86,7 +86,7 @@ Run tests through `tools/capped.sh LIMIT COMMAND`, so that a bug can't use up th
 ```bash
 tools/capped.sh 20G tools/build.sh //engine/cards //tests/cards:all //tests/gpu:all
 # 24 texts; the planner chooses the split and the slots. The last two numbers are the batch and the context.
-tools/write.sh tests/golden/greedy/ids 32 plan 0 0 32 4096 > logs/cards_written
+tools/write.sh tests/golden/greedy/ids 32 plan 0 0 512 4096 > logs/cards_written
 python3 tools/check_written.py logs/cards_written tests/golden/greedy/texts.json
 # How long each kernel takes: split, slots on card 0 and on card 1.
 tools/gpu_profile.sh 21 150 250
@@ -94,7 +94,9 @@ tools/gpu_profile.sh 21 150 250
 
 The kernels alone, on card 0 or 1 (`DEVICE`). `SPLIT` stores Q8_0 as the engine does. `CLOSE` allows that several vectors at once
 round differently (by 1e-6 of the products' sizes), which the 3060 Ti's Tensor Cores need. `RATTLE_TENSOR=0` turns those off, in
-the engine too:
+the engine too. `RATTLE_TILES=0` turns the kernels for many vectors off, and `1` uses them for small matrices too, for tests.
+`RATTLE_OVERLAP=0` makes the two cards take turns. `SCORES=FILE` lets `tests/cards:write` save the scores, to compare two runs, and
+`BATCH` sets the batch of `tests/cards:check`:
 ```sh
 tools/build.sh //tests/gpu:rows //tests/gpu:experts
 DEVICE=0 SPLIT=1 CLOSE=1 tools/capped.sh 8G ref/.venv/bin/python tools/check_kernels.py bazel-bin/tests/gpu/rows --eights SHARDS
@@ -109,8 +111,8 @@ tools/read_profile.sh 40G SHARD1 SHARD2 tests/golden/work/ids_long   # how long 
 # The reference: both shards, the prompts and the work folder.
 ref/.venv/bin/python tools/reference/nemochonk_golden.py SHARD1 SHARD2 PROMPTS_JSON OUT_FOLDER
 tools/build.sh //tests/cards/... //tests/qwen4/...
-# Speed and text: `ids` has token numbers. Planner's split, batch 32, context 4096.
-tools/capped.sh 56G tools/write_nemo.sh IDS 128 plan 0 0 32 4096
+# Speed and text: `ids` has token numbers. Planner's split, batch 512, context 4096.
+tools/capped.sh 56G tools/write_nemo.sh IDS 128 plan 0 0 512 4096
 # Greedy and perplexity against the reference (about an hour).
 THREADS=8 tools/check_generation_nemo.sh
 ```

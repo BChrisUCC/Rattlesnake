@@ -1,29 +1,29 @@
 # Benchmarks (2026-12-19)
 
 `tools/bench.sh` made this table. Each run reads 4 texts (Qwen4: 85, 172, 216 and 600 tokens; NemoChonk: 81, 86, 101 and
-600) and writes 128 tokens after each, always the likeliest. Context 4096, batch 32, 8 CPU threads, the planner's own
+600) and writes 128 tokens after each, always the likeliest. Context 4096, batch 512, 8 CPU threads, the planner's own
 split, nothing else running. One run each. The texts of the two models differ, so don't compare the models by them.
 
 | Model | Where | Read, tokens/s | Written, tokens/s | Uses of experts with a slot | Swap, bytes |
 |---|---|---|---|---|---|
-| qwen4 | CPU, 8 threads | 16.1 | 8.5 | none on cards | 0 |
-| qwen4 | 3060 Ti and CPU | 70.5 | 54.9 | 74.02% | 0 |
-| qwen4 | P100 and CPU | 65.7 | 37.0 | 87.77% | 0 |
-| qwen4 | Both cards and CPU | 185.9 | 57.2 | 93.71% | 0 |
-| nemochonk | CPU, 8 threads | 13.3 | 5.6 | none on cards | 0 |
-| nemochonk | 3060 Ti and CPU | 46.5 | 40.1 | 44.40% | 0 |
-| nemochonk | P100 and CPU | 34.7 | 24.2 | 62.89% | 0 |
-| nemochonk | Both cards and CPU | 66.7 | 35.6 | 57.13% | 0 |
+| qwen4 | CPU, 8 threads | 17.3 | 8.5 | none on cards | 0 |
+| qwen4 | 3060 Ti and CPU | 250.4 | 56.0 | 54.33% | 0 |
+| qwen4 | P100 and CPU | 108.4 | 36.2 | 72.47% | 0 |
+| qwen4 | Both cards and CPU | 238.8 | 57.3 | 83.78% | 0 |
+| nemochonk | CPU, 8 threads | 13.2 | 5.6 | none on cards | 0 |
+| nemochonk | 3060 Ti and CPU | 150.5 | 39.6 | 26.51% | 0 |
+| nemochonk | P100 and CPU | 69.8 | 26.9 | 43.50% | 0 |
+| nemochonk | Both cards and CPU | 158.8 | 36.1 | 51.72% | 0 |
 
-- **NemoChonk writes a little faster on the 3060 Ti alone than on both cards**, 40.1 against 35.6 tokens/s here, and 38.3 to
-  40.0 against 35.8 to 36.2 in three earlier runs. Both cards read faster. `--gpu 0` chooses the 3060 Ti. Both cards stay
-  the default, since long prompts gain more than answers lose.
+- **Longer prompts read faster.** One text of 2,200 tokens on both cards, three runs each: Qwen4 400.8, 427.7 and 427.5 tokens/s, and 405.4
+  and 404.0 when Linux has none of its table's rows in memory. NemoChonk 246.9, 247.9 and 248.9. With `--batch-size 1024`, one run each:
+  430.1 and 295.2. Before the changes of 2026-12-19 ("Faster prompt reading" in `PROGRESS.md`) it was about 160 and 76.
+- **For texts this short, the 3060 Ti alone is as fast as both cards**, since the cards only overlap from two batches on. NemoChonk also
+  writes a little faster on it, 39.6 against 36.1 tokens/s. `--gpu 0` chooses it. Both cards stay the default because of long prompts.
 - All threads were on the fast cores (`--cores all-fast`, the default for up to 16 threads here). Reading speeds vary by
   several tokens/s from run to run.
-- The table is from before the 3060 Ti's Tensor Core products. With them, two runs each, the 3060 Ti alone reads 86.8 and 86.8
-  tokens/s with Qwen4 and 54.4 and 55.5 with NemoChonk. Without them, in the same session, it was 77.5 and 71.9, and 50.0 and
-  52.0. With both cards the difference was within the noise for these texts. Writing doesn't use them.
-- The column for slots only counts blocks in which not every expert has one. Other uses are computed on the CPU.
+- The column for slots only counts blocks in which not every expert has one. Other uses are computed on the CPU, or
+  for prompts by a card that gets a copy of the expert for a moment.
 - While a model runs, only rows of two tables come from the file: that of the token, and for Qwen4 also those of its lookup
   table. `rattlenode` prints how long that takes after each answer. Linux keeps rows in free memory that were read before.
 - After the text of 600 tokens on both cards, Qwen4 had read 12,359 rows from the file, at 0.8 microseconds each, so from

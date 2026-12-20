@@ -232,3 +232,43 @@ The owner agreed to relax the cosine gate for both models: it skips the part of 
 - The card's code is exact by itself: `tests/gpu:kv` finds 0 of 98,304 stored numbers and 0 of 57,344 results of attention different, for each format and card.
 - Why Qwen4 drifts: `tools/explain_kv.py` compares `f16` with `f32`. Where a block chooses other experts (11.7% of cases), it adds a median error of 2.4e-2, elsewhere 3.0e-5, and 91 of the 100 largest jumps come with other experts. So most of the drift is rounding that changes the choice. That is a correlation, not a proof. `q8_0` wasn't analysed this way.
 - NemoChonk with `f16` drifts in the same way. `tools/explain_kv_nemochonk.py` computes each choice from the saved states, in both runs. Where a block chooses other experts (1.44% of cases), it adds a median error of 2.7e-2, elsewhere 2.3e-5, and 99 of the 100 largest jumps come with other experts. This too is a correlation. `tools/explain_nemochonk.py`, whose limits were made for the smaller errors of `f32`, leaves 22 tokens without an explanation.
+
+### Faster prompt reading (2026-12-19)
+The owner asked for faster prefill, after what llama.cpp, Strata and others do.
+
+| Tokens/s, one text of 2,200 tokens, both cards | Before | After | With `--batch-size 1024` |
+|---|---|---|---|
+| Qwen4 | 160 | 401 to 428 | 430 |
+| NemoChonk | 76 | 247 to 249 | 295 |
+
+Short texts and single cards are in `docs/BENCHMARKS.md`. Writing: Qwen4 57.3 (57.2 before), NemoChonk 36.1 (35.6 before).
+
+What changed, in the order of the gain:
+- **Batches of 512 instead of 32, with the uses sorted by expert** (`engine/gpu/shim/grouped.cu`, `engine/cards/src/grouped.rt`). A block of threads unpacks 64 rows
+  and multiplies them with up to 64 vectors. For Q8_0 the P100 goes from 563 to 2,850 billion products/s at 256 vectors.
+- **Both cards at the same time.** While card 0 works on a batch, card 1 works on the one before. Qwen4 went from 268 to 406 tokens/s.
+- **Missing experts pass through guest slots on the card**, copied from pinned memory while the kernels work on the wave before. Over the P100's slow link
+  (3.3 GB/s), when that card works alone, experts with fewer than 12 uses in a batch stay on the CPU.
+- **The recurrences** read their memory once for each step instead of twice.
+- **Qwen4's table rows** are announced to Linux for the whole text at once. With none of them in memory: 445 instead of 299 tokens/s (batch 1,024).
+- Attention and the scores have room for 32 tokens and take turns, which leaves more slots for experts.
+
+Gates on the final version, batch 512, planner's split: both models pass.
+
+| Gate | Limit | Qwen4 | NemoChonk |
+|---|---|---|---|
+| Worst cosine, without what follows a proven tie | 0.99 | 1.0000000 | 1.0000000 |
+| Skipped, of all states of a token after a block | | 44.56%, all in one text | 38.46%, all in one text |
+| Top token, over everything | 99% | 3,533 of 3,559 (99.27%) | 3,306 of 3,306 |
+| Top-5 overlap, over everything | 90% | 98.83% | 99.93% |
+| Perplexity of the prompts, over everything | 1% | +0.0521% | +0.0064% |
+| First 32 greedy tokens, both cards and the P100 alone | 90% of prompts | 24 of 24 | 24 of 24 |
+
+- Kernels: 45 of 45 checks on each card, with and without tiles for small matrices, and 192 of 192 for the experts' kernels, half of them for the sorted ones.
+- The gates look at every block, so the cards take turns there. With both at once, all scores after the 2,200 tokens and after 63 more are the same bits as without.
+- Batches of 32 gave Qwen4 100% of the top tokens and skipped 11.92%. Other batches round differently, so ties fall elsewhere. The limit of 99% is close: 99.27%.
+- The perplexity on 10,000 tokens was not run again.
+
+Found on the way: summing 2,048 products in one chain rounded too much (top token 99.10%), so each strip of 32 is summed first. Qwen4 on the 3060 Ti alone ran out of memory,
+because CUDA rounds small buffers up to 2 MiB, which the planner now counts for each block. A case of `tools/check_ties.py` planted its error after a tie of a later block.
+Strata reads Qwen4 in Q8_0 on this machine at about 1,176 tokens/s, so there is still room.

@@ -4,12 +4,12 @@
 use crate::arrange::arrange;
 use crate::block::{Attention, CardError, Loader, Mixer, Recurrent, State, Table, get};
 use crate::cached::{Cached, Source};
-use crate::grouped::FROM;
+use crate::grouped::{FROM, moves};
 use crate::engine::{Counts, Engine, Place, Split, crossings, cut, overlapping};
-use crate::room::{Room, Sizes, add_floats, get_floats, get_numbers, put_floats};
+use crate::room::{Room, Sizes, add_scores, get_floats, get_numbers, put_floats};
 use crate::scratch::Scratch;
 use compute::{Expert, Workers};
-use gpu::layers::Kept;
+use gpu::layers::{AT_ONCE, Kept};
 use gpu::{Buffer, Experts, Matrix, layers};
 use memory::Budget;
 use planner::Plan;
@@ -121,6 +121,11 @@ impl Cards {
         for (number, block) in blocks.iter_mut().enumerate() {
             pinned &= block.experts.pin(&Pool(&config, model.block(number)?))?;
         }
+        if cut(blocks.iter().map(|block| block.card)).is_some() {
+            for block in &mut blocks {
+                block.experts.do_all();
+            }
+        }
         let device = places[config.blocks - 1].device;
         let loader = Loader::new(&model.files, device, "output")?;
         let sizes = Sizes {
@@ -132,7 +137,7 @@ impl Cards {
             counts: Counts { unpinned: !pinned, ..Counts::default() },
             last: Mixer::read(&config, &loader, last, 0)?,
             output: loader.matrix("output.weight", config.hidden, model.vocabulary())?,
-            scores: Buffer::floats(device, (batch * model.vocabulary()) as u64)?,
+            scores: Buffer::floats(device, (AT_ONCE as usize * model.vocabulary()) as u64)?,
             vocabulary: model.vocabulary(),
             config,
             blocks,
@@ -228,7 +233,7 @@ impl Cards {
             let many = self.blocks[first..].iter().take_while(|block| block.card == card).count();
             set_turns(config, model, before, n, &mut self.scratch[card], room)?;
             run(&fixed, &mut self.blocks[first..first + many], first, &sequence.states[first..first + many], &sequence.recent, &mut self.scratch[card], room,
-                counts, &mut |number| model.block(number), Some(&mut *workers), trace, n, before)?;
+                counts, &mut |number| model.block(number), Some(&mut *workers), trace, n, before, wanted > 0)?;
             first += many;
             if first < self.blocks.len() {
                 // Through the computer's memory, since the cards can't reach each other.
@@ -242,8 +247,7 @@ impl Cards {
         let s = &mut self.scratch[card];
         self.last.run(config, s, n)?;
         if trace.watches() { trace.see(0, config.blocks, "final", &get(&s.x, n * config.hidden)?); }
-        self.output.multiply(&s.x, ((n - wanted) * config.hidden) as u64, &mut self.scores, 0, wanted as u64)?;
-        add_floats(&self.scores, wanted * self.vocabulary, &mut self.made, &mut room.bytes)?;
+        add_scores(&self.output, &s.x, n, wanted, config.hidden, self.vocabulary, &mut self.scores, &mut self.made, &mut room.bytes)?;
         counts.tick(0, "a output")
     }
 
@@ -276,12 +280,12 @@ impl Cards {
             let near_before = before;
             let (first, second) = std::thread::join(
                 || -> Result<(), CardError> {
-                    let Some(&(tokens, _)) = parts.get(step) else { return Ok(()) };
+                    let Some(&(tokens, wanted)) = parts.get(step) else { return Ok(()) };
                     let n = tokens.len();
                     look_up(config, model, earlier, tokens, near_room)?;
                     set_turns(config, model, near_before, n, near_scratch, near_room)?;
                     run(&fixed, near_blocks, 0, near_states, recent, near_scratch, near_room, &mut near_counts, &mut |number| Ok(owns[number].clone()), None,
-                        &mut Blind, n, near_before)?;
+                        &mut Blind, n, near_before, wanted > 0)?;
                     get_floats(&near_scratch.streams, n * wide, &mut near_room.streams, &mut near_room.bytes)
                 },
                 || -> Result<(), CardError> {
@@ -293,11 +297,10 @@ impl Cards {
                     let far_before = near_before - n;
                     set_turns(config, model, far_before, n, far_scratch, far_room)?;
                     run(&fixed, far_blocks, cut, far_states, recent, far_scratch, far_room, &mut far_counts, &mut |number| Ok(owns[number].clone()), None,
-                        &mut Blind, n, far_before)?;
+                        &mut Blind, n, far_before, wanted > 0)?;
                     if wanted > 0 {
                         last.run(config, far_scratch, n)?;
-                        output.multiply(&far_scratch.x, ((n - wanted) * config.hidden) as u64, scores, 0, wanted as u64)?;
-                        add_floats(scores, wanted * vocabulary, made, &mut far_room.bytes)?;
+                        add_scores(output, &far_scratch.x, n, wanted, config.hidden, vocabulary, scores, made, &mut far_room.bytes)?;
                     }
                     Ok(())
                 },
@@ -373,7 +376,7 @@ fn set_turns(config: &Config, model: &Model, before: usize, n: usize, scratch: &
 #[unconfined]
 fn run(
     fixed: &Fixed, blocks: &mut [Block], first: usize, states: &[State], recent_inputs: &Buffer, s: &mut Scratch, room: &mut Room, counts: &mut Counts,
-    own: &mut impl FnMut(usize) -> Result<Arc<Own>, LoadError>, workers: Option<&mut Workers>, trace: &mut impl Trace, n: usize, before: usize,
+    own: &mut impl FnMut(usize) -> Result<Arc<Own>, LoadError>, workers: Option<&mut Workers>, trace: &mut impl Trace, n: usize, before: usize, last: bool,
 ) -> Result<(), CardError> {
     let mut workers = workers;
     let config = fixed.config;
@@ -425,7 +428,7 @@ fn run(
         if n >= FROM {
             room.chosen.clear();
             room.chosen.resize(n, 0);
-            room.sorted.sort(&room.chosen, 1, 1, 0, |_| Some(0));
+            room.sorted.sort(&room.chosen, 1, 1, 0, 1, |_| Some(0));
             s.group.run(&room.sorted, &block.shared, None, &Pool(config, own(number)?), &s.shared_shares, &s.x, &s.inner, &s.y, n, 1, config.hidden, false, &mut room.bytes)?;
         } else {
             block.shared.run(&s.zeros, &s.shared_shares, &s.x, &s.inner, &s.y, n as u32, 1, false)?;
@@ -438,10 +441,11 @@ fn run(
         if !block.experts.is_whole() || watches || many {
             get_numbers(&s.experts, n * used, &mut room.chosen, &mut room.bytes)?;
             trace.chose(0, number, &room.chosen);
-            if block.experts.note(&room.chosen, used, counts) && !(many && block.experts.guests.is_some()) {
+            let gaps = block.experts.note(&room.chosen, used, counts);
+            if gaps && block.experts.needs_help(&room.chosen, n >= FROM) {
                 get_floats(&s.expert_shares, n * used, &mut room.shares, &mut room.bytes)?;
                 get_floats(&s.x, n * config.hidden, &mut room.x, &mut room.bytes)?;
-                block.experts.missing(&room.chosen, &room.shares, used, &mut room.uses);
+                block.experts.missing(&room.chosen, &room.shares, used, n >= FROM, &mut room.uses);
                 misses = true;
             }
         }
@@ -465,7 +469,7 @@ fn run(
             layers::add(&s.y, &s.other, (n * config.hidden) as u32)?;
         }
         counts.tick(device, "9 experts on the CPU")?;
-        block.experts.move_in(n.min(8), &pool, counts, &mut room.bytes)?;
+        block.experts.move_in(moves(n, last), &pool, counts, &mut room.bytes)?;
         counts.tick(device, "9 moving experts")?;
         if watches { trace.see(0, number, "ffn/out", &get(&s.y, n * config.hidden)?); }
         layers::inject(&s.streams, &s.y, &s.shares, n as u32, s4, h)?;
@@ -493,7 +497,7 @@ impl Engine for Qwen4 {
             Some(places) => (places, None),
             None => {
                 let states: Vec<u64> = config.is_recurrent.iter().map(|&recurrent| State::bytes(config, recurrent, context, kept)).collect();
-                let scores = (batch * model.vocabulary() * 4) as u64;
+                let scores = (AT_ONCE as usize * model.vocabulary() * 4) as u64;
                 let (places, plan) =
                     arrange(&model.files.headers(), &states, context, scores, ram, split.only(), |device| Scratch::new(config, device, batch, context))?;
                 (places, Some(plan))
