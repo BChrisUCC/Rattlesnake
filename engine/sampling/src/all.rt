@@ -19,7 +19,7 @@ pub struct Settings {
 /// A score that isn't a number never comes next, and the list is empty if no score is one.
 pub fn probabilities(settings: &Settings, scores: &[f32], before: &[u32]) -> Vec<(u32, f64)> {
     let mut room = Room::default();
-    choose(settings, scores, before, &mut room);
+    choose(settings, scores, before, None, &mut room);
     room.kept
 }
 
@@ -31,14 +31,27 @@ struct Room {
     kept: Vec<(u32, f64)>,
 }
 
-/// Puts what `probabilities` gives into `room.kept`.
-fn choose(settings: &Settings, scores: &[f32], before: &[u32], room: &mut Room) {
+fn is_allowed(bits: &[u64], token: usize) -> bool {
+    match bits.get(token >> 6) {
+        Some(&word) => ((word >> (token & 63)) & 1) != 0,
+        None => false,
+    }
+}
+
+/// Puts what `probabilities` gives into `room.kept`, optionally restricting candidates to `allow_bits`.
+fn choose(settings: &Settings, scores: &[f32], before: &[u32], allow_bits: Option<&[u64]>, room: &mut Room) {
     let Room { left, seen, kept } = room;
     left.clear();
     seen.clear();
     kept.clear();
     for (token, &score) in scores.iter().enumerate() {
-        left.push((token as u32, if score.is_nan() { f32::NEG_INFINITY } else { score }));
+        let allowed = match allow_bits {
+            Some(bits) => is_allowed(bits, token),
+            None => true,
+        };
+        if allowed {
+            left.push((token as u32, if score.is_nan() { f32::NEG_INFINITY } else { score }));
+        }
     }
         if settings.repetition_penalty.is_finite() && settings.repetition_penalty > 0.0 && settings.repetition_penalty != 1.0 {
             seen.extend_from_slice(before);
@@ -156,10 +169,21 @@ impl Sampler {
 
     /// The next token, or nothing if no score is a number.
     pub fn pick(&mut self, scores: &[f32], before: &[u32]) -> Option<u32> {
+        self.pick_with_mask(scores, before, None)
+    }
+
+    /// The next token restricted to tokens whose bit is set in `allow_bits` (if provided).
+    /// Performs zero heap allocations when `reserve` has been called.
+    pub fn pick_with_mask(&mut self, scores: &[f32], before: &[u32], allow_bits: Option<&[u64]>) -> Option<u32> {
         let temp = if self.settings.temperature.is_nan() { 0.0 } else { self.settings.temperature };
         if temp <= 0.0 && self.settings.repetition_penalty == 1.0 {
             let mut best: Option<(u32, f32)> = None;
             for (token, &score) in scores.iter().enumerate() {
+                if let Some(bits) = allow_bits {
+                    if !is_allowed(bits, token) {
+                        continue;
+                    }
+                }
                 if !score.is_nan() && score != f32::NEG_INFINITY {
                     match best {
                         Some((_, b)) if score <= b => {}
@@ -169,7 +193,7 @@ impl Sampler {
             }
             return best.map(|(token, _)| token);
         }
-        choose(&self.settings, scores, before, &mut self.room);
+        choose(&self.settings, scores, before, allow_bits, &mut self.room);
         let mut rest = self.draw();
         let left = &self.room.kept;
         for &(token, probability) in left {

@@ -1,0 +1,262 @@
+#![dialect(Rust)]
+//! Pre-allocated decoding constraint controller for forced `tool_choice` (`required`, `any`, named tool).
+//! Performs zero heap allocations inside the decode loop.
+
+use crate::speaker::{Family, Speaker};
+use std::sync::Arc;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    Named(String),
+}
+
+enum Stage {
+    Inactive,
+    ForcePrefix { pos: usize },
+    NameChoice,
+}
+
+/// Token-level constraint attached to a `Job`.
+pub struct Constraint {
+    speaker: Option<Arc<Speaker>>,
+    /// If `true`, wait until `speaker.closes` (`</think>` or `[/THINK]`) before forcing/masking.
+    wait_think_close: bool,
+    think_close: u32,
+    stage: Stage,
+    /// Exact token sequence forced immediately after thinking closes.
+    prefix: Vec<u32>,
+    /// Target byte strings for `NameChoice` (Qwen4: `"{name}>"`, NemoChonk: `"{name}"`).
+    targets: Vec<Vec<u8>>,
+    /// Bytes emitted so far during `NameChoice` (pre-allocated to 128 bytes).
+    name_buf: Vec<u8>,
+    /// For `NameChoice` on NemoChonk, the `[ARGS]` token ends a complete tool name.
+    tool_close: u32,
+    family: Family,
+    /// Completed forced tool name, if matched.
+    pub matched_name: Option<String>,
+}
+
+impl Constraint {
+    pub fn none() -> Constraint {
+        Constraint {
+            speaker: None,
+            wait_think_close: false,
+            think_close: 0,
+            stage: Stage::Inactive,
+            prefix: Vec::new(),
+            targets: Vec::new(),
+            name_buf: Vec::new(),
+            tool_close: 0,
+            family: Family::Qwen4,
+            matched_name: None,
+        }
+    }
+
+    pub fn build(speaker: &Arc<Speaker>, choice: &ToolChoice, tool_names: &[String], thinking: bool) -> Constraint {
+        match choice {
+            ToolChoice::Auto | ToolChoice::None => Constraint::none(),
+            ToolChoice::Named(name) => Constraint::for_named(speaker, name, thinking),
+            ToolChoice::Required => {
+                if tool_names.len() == 1 {
+                    Constraint::for_named(speaker, &tool_names[0], thinking)
+                } else {
+                    Constraint::for_any(speaker, tool_names, thinking)
+                }
+            }
+        }
+    }
+
+    fn for_named(speaker: &Arc<Speaker>, name: &str, thinking: bool) -> Constraint {
+        let mut prefix = Vec::with_capacity(16);
+        prefix.push(speaker.tool_open);
+        match speaker.family {
+            Family::Qwen4 => {
+                let text = format!("\n<function={name}>\n");
+                speaker.tokenizer.encode(&text, false, &mut prefix);
+            }
+            Family::NemoChonk => {
+                speaker.tokenizer.encode(name, false, &mut prefix);
+                prefix.push(speaker.tool_close);
+                speaker.tokenizer.encode("{", false, &mut prefix);
+            }
+        }
+        Constraint {
+            speaker: Some(speaker.clone()),
+            wait_think_close: thinking,
+            think_close: speaker.closes,
+            stage: Stage::ForcePrefix { pos: 0 },
+            prefix,
+            targets: Vec::new(),
+            name_buf: Vec::new(),
+            tool_close: speaker.tool_close,
+            family: speaker.family,
+            matched_name: Some(String::from(name)),
+        }
+    }
+
+    fn for_any(speaker: &Arc<Speaker>, tool_names: &[String], thinking: bool) -> Constraint {
+        let mut prefix = Vec::with_capacity(16);
+        prefix.push(speaker.tool_open);
+        let mut targets = Vec::with_capacity(tool_names.len());
+        match speaker.family {
+            Family::Qwen4 => {
+                speaker.tokenizer.encode("\n<function=", false, &mut prefix);
+                for name in tool_names {
+                    let mut t = Vec::with_capacity(name.len() + 1);
+                    t.extend_from_slice(name.as_bytes());
+                    t.push(b'>');
+                    targets.push(t);
+                }
+            }
+            Family::NemoChonk => {
+                for name in tool_names {
+                    targets.push(name.as_bytes().to_vec());
+                }
+            }
+        }
+        Constraint {
+            speaker: Some(speaker.clone()),
+            wait_think_close: thinking,
+            think_close: speaker.closes,
+            stage: Stage::ForcePrefix { pos: 0 },
+            prefix,
+            targets,
+            name_buf: Vec::with_capacity(128),
+            tool_close: speaker.tool_close,
+            family: speaker.family,
+            matched_name: None,
+        }
+    }
+
+    /// True while forcing exact tokens or masking the tool-name trie (pauses n-gram drafting).
+    pub fn is_forcing_or_masking(&self) -> bool {
+        !self.wait_think_close && !matches!(self.stage, Stage::Inactive)
+    }
+
+    /// Returns the next forced token if in `ForcePrefix` and ready to emit.
+    pub fn next_forced(&self) -> Option<u32> {
+        if self.wait_think_close {
+            return None;
+        }
+        match self.stage {
+            Stage::ForcePrefix { pos } => self.prefix.get(pos).copied(),
+            _ => None,
+        }
+    }
+
+    /// Populates `mask` with allowed token IDs when in `NameChoice`.
+    /// Returns `true` if masking should be applied, `false` for unconstrained sampling.
+    pub fn fill_mask(&self, mask: &mut [u64]) -> bool {
+        if self.wait_think_close || !matches!(self.stage, Stage::NameChoice) {
+            return false;
+        }
+        let Some(speaker) = &self.speaker else { return false };
+        for word in mask.iter_mut() {
+            *word = 0;
+        }
+        let mut any = false;
+        let cur = &self.name_buf;
+        if self.family == Family::NemoChonk && self.targets.iter().any(|t| t == cur) {
+            let idx = self.tool_close as usize;
+            if let Some(word) = mask.get_mut(idx >> 6) {
+                *word |= 1u64 << (idx & 63);
+                any = true;
+            }
+        }
+        // Only examine tokens whose first byte continues at least one matching target.
+        let mut seen_first = [false; 256];
+        for tgt in &self.targets {
+            if cur.len() < tgt.len() && tgt[..cur.len()] == cur[..] {
+                seen_first[tgt[cur.len()] as usize] = true;
+            }
+        }
+        for (b, &wanted) in seen_first.iter().enumerate() {
+            if !wanted {
+                continue;
+            }
+            for &tok in &speaker.first_byte[b] {
+                let tb = speaker.tokenizer.bytes(tok);
+                let ok = self.targets.iter().any(|tgt| {
+                    if cur.len() >= tgt.len() || tgt[..cur.len()] != cur[..] {
+                        return false;
+                    }
+                    let rem = &tgt[cur.len()..];
+                    if tb.len() <= rem.len() {
+                        rem[..tb.len()] == tb[..]
+                    } else if self.family == Family::Qwen4 {
+                        // Allow a token like ">\n" that ends right after the closing '>' delimiter.
+                        tb[..rem.len()] == rem[..] && tb[rem.len()..].iter().all(|c| *c == b'\n' || *c == b' ' || *c == b'\r')
+                    } else {
+                        false
+                    }
+                });
+                if ok {
+                    let idx = tok as usize;
+                    if let Some(word) = mask.get_mut(idx >> 6) {
+                        *word |= 1u64 << (idx & 63);
+                        any = true;
+                    }
+                }
+            }
+        }
+        any
+    }
+
+    /// Advances the constraint state after `token` has been chosen/emitted.
+    pub fn observe(&mut self, token: u32) {
+        if matches!(self.stage, Stage::Inactive) {
+            return;
+        }
+        if self.wait_think_close {
+            if token == self.think_close {
+                self.wait_think_close = false;
+            }
+            return;
+        }
+        match self.stage {
+            Stage::ForcePrefix { pos } => {
+                if self.prefix.get(pos) == Some(&token) {
+                    let next = pos + 1;
+                    if next >= self.prefix.len() {
+                        self.stage = if self.targets.is_empty() { Stage::Inactive } else { Stage::NameChoice };
+                    } else {
+                        self.stage = Stage::ForcePrefix { pos: next };
+                    }
+                } else {
+                    self.stage = Stage::Inactive;
+                }
+            }
+            Stage::NameChoice => {
+                if self.family == Family::NemoChonk && token == self.tool_close {
+                    if let Some(t) = self.targets.iter().find(|t| **t == self.name_buf) {
+                        self.matched_name = String::from_utf8(t.clone()).ok();
+                    }
+                    self.stage = Stage::Inactive;
+                    return;
+                }
+                let Some(speaker) = &self.speaker else {
+                    self.stage = Stage::Inactive;
+                    return;
+                };
+                let tb = speaker.tokenizer.bytes(token);
+                let avail = self.name_buf.capacity().saturating_sub(self.name_buf.len());
+                let take = tb.len().min(avail);
+                self.name_buf.extend_from_slice(&tb[..take]);
+                if self.family == Family::Qwen4 {
+                    for tgt in &self.targets {
+                        if self.name_buf.len() >= tgt.len() && self.name_buf[..tgt.len()] == tgt[..] {
+                            let bare = &tgt[..tgt.len().saturating_sub(1)];
+                            self.matched_name = String::from_utf8(bare.to_vec()).ok();
+                            self.stage = Stage::Inactive;
+                            return;
+                        }
+                    }
+                }
+            }
+            Stage::Inactive => {}
+        }
+    }
+}

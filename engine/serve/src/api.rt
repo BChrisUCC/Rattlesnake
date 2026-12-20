@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 //! Requests and answers in the forms of OpenAI and Anthropic.
 
+use crate::constrain::{Constraint, ToolChoice};
 use crate::speaker::{Family, Speaker};
 use chat::{Call, Effort, Message, Role};
 use json::Value;
@@ -63,6 +64,8 @@ pub struct Ask {
     pub tool_specs: Vec<ToolSpec>,
     /// Whether the model may emit multiple tool calls in a single turn.
     pub allow_parallel: bool,
+    /// Active forced `tool_choice` constraint.
+    pub tool_choice: ToolChoice,
 }
 
 fn string(value: &Value) -> Option<String> {
@@ -254,22 +257,41 @@ fn parse_tool_definitions(form: Form, body: &Value) -> Result<(Vec<String>, Vec<
     Ok((tools, specs))
 }
 
-/// Returns `(allow_tools, disable_parallel_tool_use)`.
-fn parse_tool_choice_allows_tools(body: &Value) -> Result<(bool, bool), String> {
-    let Some(value) = field(body, "tool_choice") else { return Ok((true, false)) };
+/// Returns `(tool_choice, disable_parallel_tool_use)`.
+pub fn parse_tool_choice(body: &Value) -> Result<(ToolChoice, bool), String> {
+    let Some(value) = field(body, "tool_choice") else { return Ok((ToolChoice::Auto, false)) };
     match value {
         Value::Text(_) => match string(value).as_deref() {
-            Some("auto") => Ok((true, false)),
-            Some("none") => Ok((false, false)),
-            Some(other) => Err(format!("`tool_choice` `{other}` isn't supported; only `auto` or `none`")),
+            Some("auto") => Ok((ToolChoice::Auto, false)),
+            Some("none") => Ok((ToolChoice::None, false)),
+            Some("required") => Ok((ToolChoice::Required, false)),
+            Some(other) => Err(format!("`tool_choice` `{other}` isn't supported; use auto, none, required, or a function object")),
             None => Err(String::from("`tool_choice` has to be valid UTF-8")),
         },
         Value::Object(_) => {
             let disable_parallel = truth(value, "disable_parallel_tool_use")?;
             match field(value, "type").and_then(string).as_deref() {
-                Some("auto") => Ok((true, disable_parallel)),
-                Some("none") => Ok((false, disable_parallel)),
-                Some(other) => Err(format!("`tool_choice.type` `{other}` isn't supported; only `auto` or `none`")),
+                Some("auto") => Ok((ToolChoice::Auto, disable_parallel)),
+                Some("none") => Ok((ToolChoice::None, disable_parallel)),
+                Some("any") => Ok((ToolChoice::Required, disable_parallel)),
+                Some("tool") => {
+                    let Some(name) = field(value, "name").and_then(string) else {
+                        return Err(String::from("`tool_choice` with `type: \"tool\"` needs a `name`"));
+                    };
+                    validate_tool_name(&name)?;
+                    Ok((ToolChoice::Named(name), disable_parallel))
+                }
+                Some("function") => {
+                    let Some(function) = field(value, "function") else {
+                        return Err(String::from("`tool_choice` with `type: \"function\"` needs a `function` object"));
+                    };
+                    let Some(name) = field(function, "name").and_then(string) else {
+                        return Err(String::from("`tool_choice.function` needs a `name`"));
+                    };
+                    validate_tool_name(&name)?;
+                    Ok((ToolChoice::Named(name), disable_parallel))
+                }
+                Some(other) => Err(format!("`tool_choice.type` `{other}` isn't supported")),
                 None => Err(String::from("`tool_choice` needs a `type`")),
             }
         }
@@ -481,22 +503,32 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
     if whole(body, "n")?.unwrap_or(1) != 1 {
         return Err(String::from("`n` can only be 1"));
     }
-    let (tokens, thinking, tool_specs, allow_parallel) = if form == Form::Completion {
+    let (tokens, thinking, tool_specs, allow_parallel, tool_choice) = if form == Form::Completion {
         let Some(prompt) = field(body, "prompt").and_then(string) else { return Err(String::from("`prompt` has to be a string")) };
-        (speaker.plain(&prompt), false, Vec::new(), true)
+        (speaker.plain(&prompt), false, Vec::new(), true, ToolChoice::None)
     } else {
-        let (allow_tools, disable_parallel_choice) = parse_tool_choice_allows_tools(body)?;
+        let (tool_choice, disable_parallel_choice) = parse_tool_choice(body)?;
         let parallel_field = match field(body, "parallel_tool_calls") {
             None => true,
             Some(Value::Bool(b)) => *b,
             _ => return Err(String::from("`parallel_tool_calls` has to be true or false")),
         };
         let allow_parallel = parallel_field && !disable_parallel_choice;
+        let allow_tools = !matches!(tool_choice, ToolChoice::None);
         let (tools, tool_specs) = if allow_tools { parse_tool_definitions(form, body)? } else { (Vec::new(), Vec::new()) };
+        match &tool_choice {
+            ToolChoice::Required if tool_specs.is_empty() => {
+                return Err(String::from("`tool_choice: \"required\"` requires at least one tool in `tools`"));
+            }
+            ToolChoice::Named(name) if !tool_specs.iter().any(|s| &s.name == name) => {
+                return Err(format!("`tool_choice` names `{name}`, which isn't in `tools`"));
+            }
+            _ => {}
+        }
         let messages = conversation(body)?;
         let tokens = speaker.conversation(&messages, &tools, effort(form, body, speaker.family)?).ok_or("the model can't be asked like that")?;
         let thinking = speaker.starts_thinking(&tokens);
-        (tokens, thinking, tool_specs, allow_parallel)
+        (tokens, thinking, tool_specs, allow_parallel, tool_choice)
     };
     if tokens.is_empty() {
         return Err(String::from("the prompt is empty"));
@@ -535,6 +567,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
         reuses: field(body, "cache_prompt").is_none() || truth(body, "cache_prompt")?,
         tool_specs,
         allow_parallel,
+        tool_choice,
         stops: {
             let list = strings(body, if form == Form::Messages { "stop_sequences" } else { "stop" })?;
             if list.len() > 64 || list.iter().any(|s| s.len() > 256) {
