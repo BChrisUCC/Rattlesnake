@@ -1,0 +1,194 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! Unit and fuzz tests for the AnTT-proved `engine/grammar` crate.
+
+use grammar::{CompileError, Grammar, Target, get_bit, set_bit};
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn pick(&mut self, n: usize) -> usize {
+        (self.next() as usize) % n
+    }
+}
+
+fn fail(msg: &str) -> ! {
+    eprintln!("FAILED: {msg}");
+    std::process::exit(1)
+}
+
+fn matches_full(g: &Grammar, text: &str) -> bool {
+    let mut cur = g.initial_cursors();
+    cur = g.advance_bytes(&cur, text.as_bytes());
+    !cur.is_empty() && g.is_accepted(&cur)
+}
+
+fn parse_schema(s: &str) -> json::Value {
+    json::parse(s.as_bytes()).unwrap_or_else(|| fail(&format!("bad test schema: {s}")))
+}
+
+fn main() {
+    // 1. Bitset bounds
+    let mut mask = vec![0u64; 2];
+    set_bit(&mut mask, 0);
+    set_bit(&mut mask, 63);
+    set_bit(&mut mask, 64);
+    set_bit(&mut mask, 127);
+    set_bit(&mut mask, 99999); // safely ignored
+    if !get_bit(&mask, 0) || !get_bit(&mask, 63) || !get_bit(&mask, 64) || !get_bit(&mask, 127) {
+        fail("bitset set/get failed");
+    }
+    if get_bit(&mask, 1) || get_bit(&mask, 99999) {
+        fail("bitset unexpected set bit");
+    }
+
+    // 2. JSON target: required + optional + enum + number + bool + null + array + $ref
+    let schema = parse_schema(
+        "{\"type\":\"object\",\"$defs\":{\"tag\":{\"type\":\"string\"}},\"properties\":{\"city\":{\"type\":\"string\"},\"units\":{\"enum\":[\"c\",\"f\"]},\"count\":{\"type\":\"integer\"},\"score\":{\"type\":\"number\"},\"ok\":{\"type\":\"boolean\"},\"note\":{\"type\":[\"string\",\"null\"]},\"tags\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/tag\"}}},\"required\":[\"city\",\"units\"]}",
+    );
+    let g = Grammar::compile(&schema, Target::Json).unwrap_or_else(|e| fail(&format!("compile failed: {e:?}")));
+
+    for good in [
+        "{\"city\":\"Paris\",\"units\":\"c\"}",
+        "{ \"city\": \"New York\\n\", \"units\": \"f\", \"count\": -42, \"score\": 3.14e-2, \"ok\": true, \"note\": null, \"tags\": [\"a\", \"b\", \"c\"] }",
+        "{\"city\":\"Berlin\",\"units\":\"c\",\"tags\":[]}",
+        "{\"city\":\"Tokyo\",\"units\":\"f\",\"note\":\"warm\"}",
+    ] {
+        if !matches_full(&g, good) {
+            fail(&format!("expected JSON match for {good}"));
+        }
+        // Verify allowed_first_bytes agrees with step_byte
+        let mut cur = g.initial_cursors();
+        for &b in good.as_bytes() {
+            let table = g.allowed_first_bytes(&cur);
+            if !table[b as usize] {
+                fail(&format!("allowed_first_bytes missed {b} in {good}"));
+            }
+            cur = g.step_byte(&cur, b);
+        }
+    }
+
+    for bad in [
+        "{}",
+        "{\"city\":\"Paris\"}",
+        "{\"city\":\"Paris\",\"units\":\"k\"}",
+        "{\"city\":\"Paris\",\"units\":\"c\",\"count\":1.5}",
+        "{\"city\":\"Paris\",\"units\":\"c\",\"ok\":\"yes\"}",
+        "{\"city\":\"Paris\",\"units\":\"c\",\"extra\":1}",
+        "{\"city\":\"unterminated",
+        "{\"units\":\"c\",\"city\":\"Paris\"}",
+    ] {
+        if matches_full(&g, bad) {
+            fail(&format!("expected JSON rejection for {bad}"));
+        }
+    }
+
+    // 3. Long array verifies O(1) stack depth (100 elements > MAX_STACK=64)
+    let arr_schema = parse_schema("{\"type\":\"object\",\"properties\":{\"nums\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"required\":[\"nums\"]}");
+    let ga = Grammar::compile(&arr_schema, Target::Json).unwrap();
+    let mut big = String::from("{\"nums\":[");
+    for i in 0..100 {
+        if i > 0 { big.push(','); }
+        big.push_str(&i.to_string());
+    }
+    big.push_str("]}");
+    if !matches_full(&ga, &big) {
+        fail("100-element array failed (stack overflow?)");
+    }
+
+    // 4. Qwen4 XML target
+    let xml_schema = parse_schema(
+        "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"units\":{\"enum\":[\"c\",\"f\"]},\"days\":{\"type\":\"integer\"}},\"required\":[\"city\",\"units\"]}",
+    );
+    let gx = Grammar::compile(&xml_schema, Target::Qwen4Xml).unwrap();
+    let good_xml1 = "<parameter=city>\nParis\n</parameter>\n<parameter=units>\n\"c\"\n</parameter>\n</function>";
+    let good_xml2 = "<parameter=city>\nLondon\n</parameter>\n<parameter=units>\n\"f\"\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>";
+    let bad_xml1 = "<parameter=city>\nParis</parameter>evil\n</parameter>\n<parameter=units>\n\"c\"\n</parameter>\n</function>";
+    let bad_xml2 = "<parameter=city>\nParis\n</parameter>\n</function>"; // missing required units
+    if !matches_full(&gx, good_xml1) { fail("qwen4 xml good1 rejected"); }
+    if !matches_full(&gx, good_xml2) { fail("qwen4 xml good2 rejected"); }
+    if matches_full(&gx, bad_xml1) { fail("qwen4 xml allowed literal </parameter> injection"); }
+    if matches_full(&gx, bad_xml2) { fail("qwen4 xml allowed missing required param"); }
+
+    // 5. Security caps
+    let mut deep = String::from("{\"type\":\"string\"}");
+    for _ in 0..40 {
+        deep = format!("{{\"type\":\"array\",\"items\":{deep}}}");
+    }
+    if Grammar::compile(&parse_schema(&deep), Target::Json).err() != Some(CompileError::TooDeep) {
+        fail("expected TooDeep error for depth 40");
+    }
+    let mut many_enum = String::from("{\"enum\":[");
+    for i in 0..40 {
+        if i > 0 { many_enum.push(','); }
+        many_enum.push_str(&i.to_string());
+    }
+    many_enum.push_str("]}");
+    if Grammar::compile(&parse_schema(&many_enum), Target::Json).err() != Some(CompileError::TooManyBranches) {
+        fail("expected TooManyBranches error for 40 enum items");
+    }
+    if Grammar::compile(&parse_schema("{\"$ref\":\"https://evil.example/s.json\"}"), Target::Json).err() != Some(CompileError::Unsupported) {
+        fail("expected Unsupported error for remote $ref");
+    }
+    if Grammar::compile(&parse_schema("{\"enum\":[]}"), Target::Json).err() != Some(CompileError::InvalidSchema) {
+        fail("expected InvalidSchema error for empty enum");
+    }
+
+    // 6. Fuzz: 10,000 random JSON-like inputs against `g` -> never panics, and every accepted string parses as JSON.
+    let alphabet: [&str; 14] = ["{", "}", "[", "]", "\"", ":", ",", "city", "Paris", "units", "\"c\"", "123", "true", "null"];
+    let mut rng = Rng(0x517c_c1b7_2722_0a95);
+    let mut accepted = 0usize;
+    for _ in 0..10_000 {
+        let len = rng.pick(24);
+        let mut s = String::new();
+        for _ in 0..len {
+            s.push_str(alphabet[rng.pick(alphabet.len())]);
+        }
+        if matches_full(&g, &s) {
+            if json::parse(s.as_bytes()).is_none() {
+                fail(&format!("grammar accepted invalid JSON: {s:?}"));
+            }
+            accepted += 1;
+        }
+    }
+
+    // 7. Positive generation fuzz: randomly walk valid byte transitions from `g` and confirm every accepted string is valid JSON.
+    let mut generated = 0usize;
+    for _ in 0..200 {
+        let mut cur = g.initial_cursors();
+        let mut buf = Vec::new();
+        for _ in 0..120 {
+            if g.is_accepted(&cur) && rng.pick(4) == 0 {
+                break;
+            }
+            let table = g.allowed_first_bytes(&cur);
+            let mut choices = Vec::new();
+            for b in 0..256usize {
+                if table[b] && (b == b' ' as usize || (b >= 0x20 && b < 0x7f)) {
+                    choices.push(b as u8);
+                }
+            }
+            if choices.is_empty() {
+                break;
+            }
+            let chosen = choices[rng.pick(choices.len())];
+            buf.push(chosen);
+            cur = g.step_byte(&cur, chosen);
+        }
+        if g.is_accepted(&cur) {
+            if json::parse(&buf).is_none() {
+                fail(&format!("generated accepted bytes failed json::parse: {:?}", String::from_utf8_lossy(&buf)));
+            }
+            generated += 1;
+        }
+    }
+
+    println!("ok: all grammar unit & fuzz tests pass (neg_fuzz_accepted={accepted}, pos_gen_ok={generated})");
+}

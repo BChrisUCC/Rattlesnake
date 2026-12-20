@@ -1,8 +1,9 @@
 #![dialect(Rust)]
-//! Pre-allocated decoding constraint controller for forced `tool_choice` (`required`, `any`, named tool).
-//! Performs zero heap allocations inside the decode loop.
+//! Decoding constraint controller for forced `tool_choice` (`required`, `any`, named tool)
+//! and AnTT-proved `strict: true` JSON-Schema / Qwen4-XML grammar masking.
 
 use crate::speaker::{Family, Speaker};
+use grammar::{Cursor, Grammar, set_bit};
 use std::sync::Arc;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -17,6 +18,9 @@ enum Stage {
     Inactive,
     ForcePrefix { pos: usize },
     NameChoice,
+    WatchToolOpen,
+    WatchToolName,
+    GrammarArgs { idx: usize, cursors: Vec<Cursor> },
 }
 
 /// Token-level constraint attached to a `Job`.
@@ -30,10 +34,14 @@ pub struct Constraint {
     prefix: Vec<u32>,
     /// Target byte strings for `NameChoice` (Qwen4: `"{name}>"`, NemoChonk: `"{name}"`).
     targets: Vec<Vec<u8>>,
-    /// Bytes emitted so far during `NameChoice` (pre-allocated to 128 bytes).
+    /// Bytes emitted so far during `NameChoice` or `WatchToolName` (pre-allocated to 128 bytes).
     name_buf: Vec<u8>,
-    /// For `NameChoice` on NemoChonk, the `[ARGS]` token ends a complete tool name.
+    /// Compiled AnTT-proved grammars for tools with `strict: true`.
+    strict_grammars: Vec<(String, Grammar)>,
+    /// For NemoChonk `[ARGS]` or Qwen4 `</tool_call>`.
+    tool_open: u32,
     tool_close: u32,
+    ends: Vec<u32>,
     family: Family,
     /// Completed forced tool name, if matched.
     pub matched_name: Option<String>,
@@ -49,27 +57,53 @@ impl Constraint {
             prefix: Vec::new(),
             targets: Vec::new(),
             name_buf: Vec::new(),
+            strict_grammars: Vec::new(),
+            tool_open: 0,
             tool_close: 0,
+            ends: Vec::new(),
             family: Family::Qwen4,
             matched_name: None,
         }
     }
 
-    pub fn build(speaker: &Arc<Speaker>, choice: &ToolChoice, tool_names: &[String], thinking: bool) -> Constraint {
+    pub fn build(
+        speaker: &Arc<Speaker>, choice: &ToolChoice, tool_names: &[String], strict_grammars: Vec<(String, Grammar)>, thinking: bool,
+    ) -> Constraint {
         match choice {
-            ToolChoice::Auto | ToolChoice::None => Constraint::none(),
-            ToolChoice::Named(name) => Constraint::for_named(speaker, name, thinking),
+            ToolChoice::None => Constraint::none(),
+            ToolChoice::Auto => {
+                if strict_grammars.is_empty() {
+                    Constraint::none()
+                } else {
+                    Constraint {
+                        speaker: Some(speaker.clone()),
+                        wait_think_close: thinking,
+                        think_close: speaker.closes,
+                        stage: Stage::WatchToolOpen,
+                        prefix: Vec::new(),
+                        targets: Vec::new(),
+                        name_buf: Vec::with_capacity(128),
+                        strict_grammars,
+                        tool_open: speaker.tool_open,
+                        tool_close: speaker.tool_close,
+                        ends: speaker.ends.clone(),
+                        family: speaker.family,
+                        matched_name: None,
+                    }
+                }
+            }
+            ToolChoice::Named(name) => Constraint::for_named(speaker, name, strict_grammars, thinking),
             ToolChoice::Required => {
                 if tool_names.len() == 1 {
-                    Constraint::for_named(speaker, &tool_names[0], thinking)
+                    Constraint::for_named(speaker, &tool_names[0], strict_grammars, thinking)
                 } else {
-                    Constraint::for_any(speaker, tool_names, thinking)
+                    Constraint::for_any(speaker, tool_names, strict_grammars, thinking)
                 }
             }
         }
     }
 
-    fn for_named(speaker: &Arc<Speaker>, name: &str, thinking: bool) -> Constraint {
+    fn for_named(speaker: &Arc<Speaker>, name: &str, strict_grammars: Vec<(String, Grammar)>, thinking: bool) -> Constraint {
         let mut prefix = Vec::with_capacity(16);
         prefix.push(speaker.tool_open);
         match speaker.family {
@@ -90,14 +124,17 @@ impl Constraint {
             stage: Stage::ForcePrefix { pos: 0 },
             prefix,
             targets: Vec::new(),
-            name_buf: Vec::new(),
+            name_buf: Vec::with_capacity(128),
+            strict_grammars,
+            tool_open: speaker.tool_open,
             tool_close: speaker.tool_close,
+            ends: speaker.ends.clone(),
             family: speaker.family,
             matched_name: Some(String::from(name)),
         }
     }
 
-    fn for_any(speaker: &Arc<Speaker>, tool_names: &[String], thinking: bool) -> Constraint {
+    fn for_any(speaker: &Arc<Speaker>, tool_names: &[String], strict_grammars: Vec<(String, Grammar)>, thinking: bool) -> Constraint {
         let mut prefix = Vec::with_capacity(16);
         prefix.push(speaker.tool_open);
         let mut targets = Vec::with_capacity(tool_names.len());
@@ -125,15 +162,18 @@ impl Constraint {
             prefix,
             targets,
             name_buf: Vec::with_capacity(128),
+            strict_grammars,
+            tool_open: speaker.tool_open,
             tool_close: speaker.tool_close,
+            ends: speaker.ends.clone(),
             family: speaker.family,
             matched_name: None,
         }
     }
 
-    /// True while forcing exact tokens or masking the tool-name trie (pauses n-gram drafting).
+    /// True while forcing exact tokens or masking the name trie / grammar FSM (pauses n-gram drafting).
     pub fn is_forcing_or_masking(&self) -> bool {
-        !self.wait_think_close && !matches!(self.stage, Stage::Inactive)
+        !self.wait_think_close && matches!(self.stage, Stage::ForcePrefix { .. } | Stage::NameChoice | Stage::GrammarArgs { .. })
     }
 
     /// Returns the next forced token if in `ForcePrefix` and ready to emit.
@@ -147,12 +187,34 @@ impl Constraint {
         }
     }
 
-    /// Populates `mask` with allowed token IDs when in `NameChoice`.
+    fn activate_grammar(&self, name: &str, already_opened_brace: bool) -> Stage {
+        if let Some(idx) = self.strict_grammars.iter().position(|(n, _)| n == name) {
+            let g = &self.strict_grammars[idx].1;
+            let mut cursors = g.initial_cursors();
+            if already_opened_brace && self.family == Family::NemoChonk {
+                cursors = g.advance_bytes(&cursors, b"{");
+            }
+            if !cursors.is_empty() {
+                return Stage::GrammarArgs { idx, cursors };
+            }
+        }
+        if self.strict_grammars.is_empty() { Stage::Inactive } else { Stage::WatchToolOpen }
+    }
+
+    /// Populates `mask` with allowed token IDs when in `NameChoice` or `GrammarArgs`.
     /// Returns `true` if masking should be applied, `false` for unconstrained sampling.
     pub fn fill_mask(&self, mask: &mut [u64]) -> bool {
-        if self.wait_think_close || !matches!(self.stage, Stage::NameChoice) {
+        if self.wait_think_close {
             return false;
         }
+        match &self.stage {
+            Stage::NameChoice => self.fill_name_mask(mask),
+            Stage::GrammarArgs { idx, cursors } => self.fill_grammar_mask(*idx, cursors, mask),
+            _ => false,
+        }
+    }
+
+    fn fill_name_mask(&self, mask: &mut [u64]) -> bool {
         let Some(speaker) = &self.speaker else { return false };
         for word in mask.iter_mut() {
             *word = 0;
@@ -160,13 +222,9 @@ impl Constraint {
         let mut any = false;
         let cur = &self.name_buf;
         if self.family == Family::NemoChonk && self.targets.iter().any(|t| t == cur) {
-            let idx = self.tool_close as usize;
-            if let Some(word) = mask.get_mut(idx >> 6) {
-                *word |= 1u64 << (idx & 63);
-                any = true;
-            }
+            set_bit(mask, self.tool_close as usize);
+            any = true;
         }
-        // Only examine tokens whose first byte continues at least one matching target.
         let mut seen_first = [false; 256];
         for tgt in &self.targets {
             if cur.len() < tgt.len() && tgt[..cur.len()] == cur[..] {
@@ -187,18 +245,58 @@ impl Constraint {
                     if tb.len() <= rem.len() {
                         rem[..tb.len()] == tb[..]
                     } else if self.family == Family::Qwen4 {
-                        // Allow a token like ">\n" that ends right after the closing '>' delimiter.
                         tb[..rem.len()] == rem[..] && tb[rem.len()..].iter().all(|c| *c == b'\n' || *c == b' ' || *c == b'\r')
                     } else {
                         false
                     }
                 });
                 if ok {
-                    let idx = tok as usize;
-                    if let Some(word) = mask.get_mut(idx >> 6) {
-                        *word |= 1u64 << (idx & 63);
-                        any = true;
-                    }
+                    set_bit(mask, tok as usize);
+                    any = true;
+                }
+            }
+        }
+        any
+    }
+
+    fn fill_grammar_mask(&self, idx: usize, cursors: &[Cursor], mask: &mut [u64]) -> bool {
+        let Some(speaker) = &self.speaker else { return false };
+        let Some((_, g)) = self.strict_grammars.get(idx) else { return false };
+        for word in mask.iter_mut() {
+            *word = 0;
+        }
+        let mut any = false;
+        let accepted = g.is_accepted(cursors);
+        let qwen_at_start = self.family == Family::Qwen4 && cursors.iter().any(|c| c.node == g.start && c.sub == 0);
+        if accepted {
+            if self.family == Family::Qwen4 {
+                set_bit(mask, self.tool_close as usize);
+                any = true;
+            } else {
+                set_bit(mask, self.tool_open as usize);
+                for &end in &self.ends {
+                    set_bit(mask, end as usize);
+                }
+                any = true;
+            }
+        }
+        let allowed_first = g.allowed_first_bytes(cursors);
+        for (b, &wanted) in allowed_first.iter().enumerate() {
+            let ws_ok = (accepted && (b == b'\n' as usize || b == b' ' as usize || b == b'\r' as usize))
+                || (qwen_at_start && (b == b'\n' as usize || b == b'\r' as usize));
+            if !wanted && !ws_ok {
+                continue;
+            }
+            for &tok in &speaker.first_byte[b] {
+                let tb = speaker.tokenizer.bytes(tok);
+                if (accepted && tb.iter().all(|c| *c == b'\n' || *c == b' ' || *c == b'\r'))
+                    || (qwen_at_start && tb.iter().all(|c| *c == b'\n' || *c == b'\r'))
+                {
+                    set_bit(mask, tok as usize);
+                    any = true;
+                } else if g.accepts_bytes(cursors, tb) {
+                    set_bit(mask, tok as usize);
+                    any = true;
                 }
             }
         }
@@ -216,44 +314,140 @@ impl Constraint {
             }
             return;
         }
-        match self.stage {
+        let stage = std::mem::replace(&mut self.stage, Stage::Inactive);
+        match stage {
             Stage::ForcePrefix { pos } => {
                 if self.prefix.get(pos) == Some(&token) {
                     let next = pos + 1;
                     if next >= self.prefix.len() {
-                        self.stage = if self.targets.is_empty() { Stage::Inactive } else { Stage::NameChoice };
+                        if self.targets.is_empty() {
+                            if let Some(name) = self.matched_name.clone() {
+                                self.stage = self.activate_grammar(&name, true);
+                            } else {
+                                self.stage = if self.strict_grammars.is_empty() { Stage::Inactive } else { Stage::WatchToolOpen };
+                            }
+                        } else {
+                            self.stage = Stage::NameChoice;
+                        }
                     } else {
                         self.stage = Stage::ForcePrefix { pos: next };
                     }
-                } else {
-                    self.stage = Stage::Inactive;
                 }
             }
             Stage::NameChoice => {
                 if self.family == Family::NemoChonk && token == self.tool_close {
-                    if let Some(t) = self.targets.iter().find(|t| **t == self.name_buf) {
-                        self.matched_name = String::from_utf8(t.clone()).ok();
+                    let matched = self.targets.iter().find(|t| **t == self.name_buf).and_then(|t| String::from_utf8(t.clone()).ok());
+                    self.name_buf.clear();
+                    if let Some(name) = matched {
+                        self.matched_name = Some(name.clone());
+                        self.stage = self.activate_grammar(&name, false);
                     }
-                    self.stage = Stage::Inactive;
                     return;
                 }
-                let Some(speaker) = &self.speaker else {
-                    self.stage = Stage::Inactive;
-                    return;
-                };
+                let Some(speaker) = &self.speaker else { return };
                 let tb = speaker.tokenizer.bytes(token);
                 let avail = self.name_buf.capacity().saturating_sub(self.name_buf.len());
                 let take = tb.len().min(avail);
                 self.name_buf.extend_from_slice(&tb[..take]);
                 if self.family == Family::Qwen4 {
-                    for tgt in &self.targets {
-                        if self.name_buf.len() >= tgt.len() && self.name_buf[..tgt.len()] == tgt[..] {
-                            let bare = &tgt[..tgt.len().saturating_sub(1)];
-                            self.matched_name = String::from_utf8(bare.to_vec()).ok();
-                            self.stage = Stage::Inactive;
+                    let found = self.targets.iter().find(|tgt| self.name_buf.len() >= tgt.len() && self.name_buf[..tgt.len()] == tgt[..])
+                        .and_then(|tgt| String::from_utf8(tgt[..tgt.len().saturating_sub(1)].to_vec()).ok());
+                    if let Some(name) = found {
+                        self.name_buf.clear();
+                        self.matched_name = Some(name.clone());
+                        self.stage = self.activate_grammar(&name, false);
+                        return;
+                    }
+                }
+                self.stage = Stage::NameChoice;
+            }
+            Stage::WatchToolOpen => {
+                if token == self.tool_open {
+                    self.name_buf.clear();
+                    self.stage = Stage::WatchToolName;
+                } else {
+                    self.stage = Stage::WatchToolOpen;
+                }
+            }
+            Stage::WatchToolName => {
+                if self.family == Family::NemoChonk && token == self.tool_close {
+                    let name = String::from_utf8(self.name_buf.clone()).unwrap_or_default();
+                    let name = name.trim();
+                    self.name_buf.clear();
+                    self.stage = self.activate_grammar(name, false);
+                    return;
+                }
+                if self.family == Family::Qwen4 && token == self.tool_close {
+                    self.name_buf.clear();
+                    self.stage = Stage::WatchToolOpen;
+                    return;
+                }
+                let Some(speaker) = &self.speaker else { return };
+                let tb = speaker.tokenizer.bytes(token);
+                let avail = self.name_buf.capacity().saturating_sub(self.name_buf.len());
+                let take = tb.len().min(avail);
+                self.name_buf.extend_from_slice(&tb[..take]);
+                if self.family == Family::Qwen4 {
+                    if let Ok(s) = std::str::from_utf8(&self.name_buf) {
+                        if let Some(after) = s.trim_start().strip_prefix("<function=") {
+                            if let Some(gt) = after.find('>') {
+                                let name = String::from(after[..gt].trim());
+                                let rest = String::from(&after[gt + 1..]);
+                                self.name_buf.clear();
+                                let mut next_stage = self.activate_grammar(&name, false);
+                                if let Stage::GrammarArgs { idx, cursors } = &mut next_stage {
+                                    let trimmed = rest.trim_start_matches(|c| c == '\n' || c == '\r');
+                                    if !trimmed.is_empty() {
+                                        let g = &self.strict_grammars[*idx].1;
+                                        *cursors = g.advance_bytes(cursors, trimmed.as_bytes());
+                                    }
+                                }
+                                self.stage = next_stage;
+                                return;
+                            }
+                        } else if !"<function=".starts_with(s.trim_start()) && !s.trim_start().is_empty() {
+                            self.name_buf.clear();
+                            self.stage = Stage::WatchToolOpen;
                             return;
                         }
                     }
+                }
+                self.stage = Stage::WatchToolName;
+            }
+            Stage::GrammarArgs { idx, cursors } => {
+                let Some(speaker) = &self.speaker else { return };
+                let Some((_, g)) = self.strict_grammars.get(idx) else { return };
+                let accepted = g.is_accepted(&cursors);
+                if accepted && (token == self.tool_close || self.ends.contains(&token)) {
+                    self.stage = Stage::WatchToolOpen;
+                    return;
+                }
+                if accepted && token == self.tool_open {
+                    self.name_buf.clear();
+                    self.stage = Stage::WatchToolName;
+                    return;
+                }
+                let tb = speaker.tokenizer.bytes(token);
+                if accepted && tb.iter().all(|c| *c == b'\n' || *c == b' ' || *c == b'\r') {
+                    self.stage = Stage::GrammarArgs { idx, cursors };
+                    return;
+                }
+                // For Qwen4 XML, skip leading newlines right after `<function=NAME>`.
+                let slice = if self.family == Family::Qwen4 && cursors.iter().any(|c| c.node == g.start && c.sub == 0) {
+                    let s = tb.iter().position(|c| *c != b'\n' && *c != b'\r').unwrap_or(tb.len());
+                    &tb[s..]
+                } else {
+                    tb
+                };
+                if slice.is_empty() {
+                    self.stage = Stage::GrammarArgs { idx, cursors };
+                    return;
+                }
+                let next_cursors = g.advance_bytes(&cursors, slice);
+                if next_cursors.is_empty() {
+                    self.stage = Stage::WatchToolOpen;
+                } else {
+                    self.stage = Stage::GrammarArgs { idx, cursors: next_cursors };
                 }
             }
             Stage::Inactive => {}

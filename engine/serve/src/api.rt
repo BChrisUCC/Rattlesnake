@@ -4,6 +4,7 @@
 use crate::constrain::{Constraint, ToolChoice};
 use crate::speaker::{Family, Speaker};
 use chat::{Call, Effort, Message, Role};
+use grammar::{Grammar, Target as GrammarTarget};
 use json::Value;
 use sampling::Settings;
 
@@ -66,6 +67,8 @@ pub struct Ask {
     pub allow_parallel: bool,
     /// Active forced `tool_choice` constraint.
     pub tool_choice: ToolChoice,
+    /// Compiled AnTT-proved grammars for tools declared with `strict: true`.
+    pub strict_grammars: Vec<(String, Grammar)>,
 }
 
 fn string(value: &Value) -> Option<String> {
@@ -197,11 +200,13 @@ fn validate_tool_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_tool_definitions(form: Form, body: &Value) -> Result<(Vec<String>, Vec<ToolSpec>), String> {
-    let Some(value) = field(body, "tools") else { return Ok((Vec::new(), Vec::new())) };
+fn parse_tool_definitions(form: Form, body: &Value, family: Family) -> Result<(Vec<String>, Vec<ToolSpec>, Vec<(String, Grammar)>), String> {
+    let Some(value) = field(body, "tools") else { return Ok((Vec::new(), Vec::new(), Vec::new())) };
     let Some(items) = value.list() else { return Err(String::from("`tools` has to be a list")) };
+    let target = if family == Family::Qwen4 { GrammarTarget::Qwen4Xml } else { GrammarTarget::Json };
     let mut tools = Vec::with_capacity(items.len());
     let mut specs = Vec::with_capacity(items.len());
+    let mut grammars = Vec::new();
     for item in items {
         if !matches!(item, Value::Object(_)) {
             return Err(String::from("each tool has to be an object"));
@@ -215,15 +220,17 @@ fn parse_tool_definitions(form: Form, body: &Value) -> Result<(Vec<String>, Vec<
                 return Err(format!("duplicate tool `name` `{name}`"));
             }
             let strict = truth(item, "strict")?;
+            let params = field(item, "input_schema").cloned().unwrap_or_else(|| Value::Object(Vec::new()));
             if strict {
-                return Err(String::from("`strict: true` tool schemas are not supported yet"));
+                let compiled = Grammar::compile(&params, target)
+                    .map_err(|err| format!("strict tool schema for `{name}` rejected: {err:?}"))?;
+                grammars.push((name.clone(), compiled));
             }
             let mut fn_obj = Vec::new();
             fn_obj.push((b"name".to_vec(), Value::Text(name.clone().into_bytes())));
             if let Some(desc) = field(item, "description").and_then(string) {
                 fn_obj.push((b"description".to_vec(), Value::Text(desc.into_bytes())));
             }
-            let params = field(item, "input_schema").cloned().unwrap_or_else(|| Value::Object(Vec::new()));
             specs.push(extract_tool_spec(name, strict, Some(&params)));
             fn_obj.push((b"parameters".to_vec(), params));
             let wrapped = Value::Object(vec![
@@ -248,13 +255,18 @@ fn parse_tool_definitions(form: Form, body: &Value) -> Result<(Vec<String>, Vec<
             }
             let strict = truth(function, "strict")?;
             if strict {
-                return Err(String::from("`strict: true` tool schemas are not supported yet"));
+                let Some(params) = field(function, "parameters") else {
+                    return Err(format!("strict tool `{name}` requires a `parameters` schema"));
+                };
+                let compiled = Grammar::compile(params, target)
+                    .map_err(|err| format!("strict tool schema for `{name}` rejected: {err:?}"))?;
+                grammars.push((name.clone(), compiled));
             }
             specs.push(extract_tool_spec(name, strict, field(function, "parameters")));
             tools.push(write_json(item));
         }
     }
-    Ok((tools, specs))
+    Ok((tools, specs, grammars))
 }
 
 /// Returns `(tool_choice, disable_parallel_tool_use)`.
@@ -503,9 +515,9 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
     if whole(body, "n")?.unwrap_or(1) != 1 {
         return Err(String::from("`n` can only be 1"));
     }
-    let (tokens, thinking, tool_specs, allow_parallel, tool_choice) = if form == Form::Completion {
+    let (tokens, thinking, tool_specs, allow_parallel, tool_choice, strict_grammars) = if form == Form::Completion {
         let Some(prompt) = field(body, "prompt").and_then(string) else { return Err(String::from("`prompt` has to be a string")) };
-        (speaker.plain(&prompt), false, Vec::new(), true, ToolChoice::None)
+        (speaker.plain(&prompt), false, Vec::new(), true, ToolChoice::None, Vec::new())
     } else {
         let (tool_choice, disable_parallel_choice) = parse_tool_choice(body)?;
         let parallel_field = match field(body, "parallel_tool_calls") {
@@ -515,7 +527,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
         };
         let allow_parallel = parallel_field && !disable_parallel_choice;
         let allow_tools = !matches!(tool_choice, ToolChoice::None);
-        let (tools, tool_specs) = if allow_tools { parse_tool_definitions(form, body)? } else { (Vec::new(), Vec::new()) };
+        let (tools, tool_specs, strict_grammars) = if allow_tools { parse_tool_definitions(form, body, speaker.family)? } else { (Vec::new(), Vec::new(), Vec::new()) };
         match &tool_choice {
             ToolChoice::Required if tool_specs.is_empty() => {
                 return Err(String::from("`tool_choice: \"required\"` requires at least one tool in `tools`"));
@@ -528,7 +540,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
         let messages = conversation(body)?;
         let tokens = speaker.conversation(&messages, &tools, effort(form, body, speaker.family)?).ok_or("the model can't be asked like that")?;
         let thinking = speaker.starts_thinking(&tokens);
-        (tokens, thinking, tool_specs, allow_parallel, tool_choice)
+        (tokens, thinking, tool_specs, allow_parallel, tool_choice, strict_grammars)
     };
     if tokens.is_empty() {
         return Err(String::from("the prompt is empty"));
@@ -568,6 +580,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
         tool_specs,
         allow_parallel,
         tool_choice,
+        strict_grammars,
         stops: {
             let list = strings(body, if form == Form::Messages { "stop_sequences" } else { "stop" })?;
             if list.len() > 64 || list.iter().any(|s| s.len() > 256) {

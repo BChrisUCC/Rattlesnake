@@ -1,0 +1,678 @@
+//! AnTT-proved bounded schema-to-grammar compiler and byte-level pushdown automaton.
+//! Supports both RFC-8259 JSON (NemoChonk) and Qwen4 XML-parameter tool argument formats.
+//! Every index, shift, stack push, depth limit, and bitset write is bounds-checked and proved.
+
+#![targets("x86_64-linux")]
+
+use json::Value;
+
+pub const MAX_DEPTH: u32 = 32;
+pub const MAX_NODES: usize = 4096;
+pub const MAX_STACK: usize = 64;
+pub const MAX_CURSORS: usize = 64;
+pub const MAX_REFS: usize = 64;
+pub const MAX_BRANCHES: usize = 32;
+
+/// Target wire syntax for tool arguments.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Target {
+    Json,
+    Qwen4Xml,
+}
+
+/// Errors returned when a JSON Schema cannot be compiled safely within the caps.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum CompileError {
+    TooDeep,
+    TooLarge,
+    TooManyBranches,
+    Unsupported,
+    InvalidSchema,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Drop)]
+pub enum Node {
+    Accept,
+    Lit { bytes: Vec<u8>, next: usize },
+    Seq { first: usize, then: usize },
+    Alt { a: usize, b: usize },
+    JsonString { next: usize },
+    XmlString { next: usize },
+    JsonNumber { is_int: bool, next: usize },
+    OptWs { next: usize },
+    ArrTail { elem: usize, close: usize },
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Drop)]
+pub struct Grammar {
+    pub nodes: Vec<Node>,
+    pub start: usize,
+    pub target: Target,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Drop)]
+pub struct Cursor {
+    pub node: usize,
+    pub sub: u32,
+    pub stack: Vec<usize>,
+}
+
+/// Sets the bit for `token` in `mask` if `(token / 64) < mask.len()`.
+pub fn set_bit(mask: &mut [u64], token: usize)
+    ensures { length mask.new ≡ length mask.old }
+{
+    let word = token >> 6;
+    let bit = token & 63;
+    if let Some(slot) = mask.get_mut(word) {
+        *slot = *slot | (1u64 << bit);
+    }
+}
+
+/// Tests whether `token`'s bit is set in `mask`.
+pub fn get_bit(mask: &[u64], token: usize) -> bool {
+    let word = token >> 6;
+    let bit = token & 63;
+    match mask.get(word) {
+        Some(&slot) => ((slot >> bit) & 1u64) != 0u64,
+        None => false,
+    }
+}
+
+fn is_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+fn is_hex(b: u8) -> bool {
+    is_digit(b) || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
+}
+
+const XML_CLOSE_TAG: [u8; 12] = *b"</parameter>";
+
+fn push_node(nodes: &mut Vec<Node>, node: Node) -> Result<usize, CompileError> {
+    if nodes.len() >= MAX_NODES {
+        return Err(CompileError::TooLarge);
+    }
+    let id = nodes.len();
+    nodes.push(node);
+    Ok(id)
+}
+
+fn get_field<'a>(obj: &'a Value, key: &[u8]) -> Option<&'a Value> {
+    obj.get(key)
+}
+
+fn is_string_eq(val: &Value, expected: &[u8]) -> bool {
+    match val.text() {
+        Some(t) => *t == *expected,
+        None => false,
+    }
+}
+
+fn write_json_str(text: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    json::write_text(text, &mut out);
+    out
+}
+
+fn value_bytes(val: &Value) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    val.write(&mut out);
+    out
+}
+
+fn is_required(schema: &Value, key: &[u8]) -> bool {
+    match get_field(schema, b"required").and_then(|v| v.list()) {
+        Some(items) => {
+            for item in items {
+                if is_string_eq(item, key) {
+                    return true;
+                }
+            }
+            false
+        }
+        None => false,
+    }
+}
+
+fn resolve_local_ref<'a>(root: &'a Value, ref_bytes: &[u8]) -> Option<&'a Value> {
+    let prefix = b"#/$defs/";
+    if ref_bytes.len() <= prefix.len() {
+        return None;
+    }
+    if ref_bytes[..prefix.len()] != *prefix {
+        return None;
+    }
+    let name = &ref_bytes[prefix.len()..];
+    get_field(root, b"$defs")?.get(name)
+}
+
+fn resolve_legacy_ref<'a>(root: &'a Value, ref_bytes: &[u8]) -> Option<&'a Value> {
+    let prefix = b"#/definitions/";
+    if ref_bytes.len() <= prefix.len() {
+        return None;
+    }
+    if ref_bytes[..prefix.len()] != *prefix {
+        return None;
+    }
+    let name = &ref_bytes[prefix.len()..];
+    get_field(root, b"definitions")?.get(name)
+}
+
+/// Compiles a JSON Schema value into a bounded JSON-syntax grammar ending at `next`.
+fn compile_json(
+    root: &Value, schema: &Value, next: usize, depth: u32, nodes: &mut Vec<Node>,
+) -> Result<usize, CompileError> {
+    if depth >= MAX_DEPTH {
+        return Err(CompileError::TooDeep);
+    }
+    if let Some(ref_val) = get_field(schema, b"$ref") {
+        let Some(ref_bytes) = ref_val.text() else { return Err(CompileError::InvalidSchema) };
+        let target = match resolve_local_ref(root, ref_bytes) {
+            Some(v) => v,
+            None => match resolve_legacy_ref(root, ref_bytes) {
+                Some(v) => v,
+                None => return Err(CompileError::Unsupported),
+            },
+        };
+        return compile_json(root, target, next, depth + 1, nodes);
+    }
+    if let Some(enum_items) = get_field(schema, b"enum").and_then(|v| v.list()) {
+        if enum_items.is_empty() {
+            return Err(CompileError::InvalidSchema);
+        }
+        if enum_items.len() > MAX_BRANCHES {
+            return Err(CompileError::TooManyBranches);
+        }
+        let mut cur = push_node(nodes, Node::Lit { bytes: value_bytes(&enum_items[0]), next })?;
+        let mut i: usize = 1;
+        while i < enum_items.len() {
+            if let Some(item) = enum_items.get(i) {
+                let alt = push_node(nodes, Node::Lit { bytes: value_bytes(item), next })?;
+                cur = push_node(nodes, Node::Alt { a: alt, b: cur })?;
+            }
+            i += 1;
+        }
+        return Ok(cur);
+    }
+    if let Some(const_val) = get_field(schema, b"const") {
+        return push_node(nodes, Node::Lit { bytes: value_bytes(const_val), next });
+    }
+    if let Some(branches) = get_field(schema, b"anyOf").or_else(|| get_field(schema, b"oneOf")).and_then(|v| v.list()) {
+        if branches.is_empty() {
+            return Err(CompileError::InvalidSchema);
+        }
+        if branches.len() > MAX_BRANCHES {
+            return Err(CompileError::TooManyBranches);
+        }
+        let mut cur = compile_json(root, &branches[0], next, depth + 1, nodes)?;
+        let mut i: usize = 1;
+        while i < branches.len() {
+            if let Some(br) = branches.get(i) {
+                let alt = compile_json(root, br, next, depth + 1, nodes)?;
+                cur = push_node(nodes, Node::Alt { a: alt, b: cur })?;
+            }
+            i += 1;
+        }
+        return Ok(cur);
+    }
+    let Some(ty) = get_field(schema, b"type") else {
+        return Err(CompileError::Unsupported);
+    };
+    if let Some(ty_list) = ty.list() {
+        if ty_list.is_empty() {
+            return Err(CompileError::InvalidSchema);
+        }
+        if ty_list.len() > MAX_BRANCHES {
+            return Err(CompileError::TooManyBranches);
+        }
+        let mut cur = compile_json_type_name(root, schema, &ty_list[0], next, depth + 1, nodes)?;
+        let mut i: usize = 1;
+        while i < ty_list.len() {
+            if let Some(t) = ty_list.get(i) {
+                let alt = compile_json_type_name(root, schema, t, next, depth + 1, nodes)?;
+                cur = push_node(nodes, Node::Alt { a: alt, b: cur })?;
+            }
+            i += 1;
+        }
+        return Ok(cur);
+    }
+    compile_json_type_name(root, schema, ty, next, depth + 1, nodes)
+}
+
+fn compile_json_type_name(
+    root: &Value, schema: &Value, ty: &Value, next: usize, depth: u32, nodes: &mut Vec<Node>,
+) -> Result<usize, CompileError> {
+    if depth >= MAX_DEPTH {
+        return Err(CompileError::TooDeep);
+    }
+    let Some(name) = ty.text() else { return Err(CompileError::InvalidSchema) };
+    if *name == *b"string" {
+        return push_node(nodes, Node::JsonString { next });
+    }
+    if *name == *b"integer" {
+        return push_node(nodes, Node::JsonNumber { is_int: true, next });
+    }
+    if *name == *b"number" {
+        return push_node(nodes, Node::JsonNumber { is_int: false, next });
+    }
+    if *name == *b"boolean" {
+        let t = push_node(nodes, Node::Lit { bytes: b"true".to_vec(), next })?;
+        let f = push_node(nodes, Node::Lit { bytes: b"false".to_vec(), next })?;
+        return push_node(nodes, Node::Alt { a: t, b: f });
+    }
+    if *name == *b"null" {
+        return push_node(nodes, Node::Lit { bytes: b"null".to_vec(), next });
+    }
+    if *name == *b"array" {
+        let items_schema = match get_field(schema, b"items") {
+            Some(s) => s,
+            None => return Err(CompileError::Unsupported),
+        };
+        let close = push_node(nodes, Node::Lit { bytes: b"]".to_vec(), next })?;
+        let tail = push_node(nodes, Node::ArrTail { elem: 0, close })?;
+        let elem = compile_json(root, items_schema, tail, depth + 1, nodes)?;
+        let ws_elem = push_node(nodes, Node::OptWs { next: elem })?;
+        if let Some(slot) = nodes.get_mut(tail) {
+            *slot = Node::ArrTail { elem: ws_elem, close };
+        }
+        let body = push_node(nodes, Node::Alt { a: close, b: ws_elem })?;
+        let ws_open = push_node(nodes, Node::OptWs { next: body })?;
+        return push_node(nodes, Node::Lit { bytes: b"[".to_vec(), next: ws_open });
+    }
+    if *name == *b"object" {
+        return compile_json_object(root, schema, next, depth + 1, nodes);
+    }
+    Err(CompileError::Unsupported)
+}
+
+fn compile_json_object(
+    root: &Value, schema: &Value, next: usize, depth: u32, nodes: &mut Vec<Node>,
+) -> Result<usize, CompileError> {
+    if depth >= MAX_DEPTH {
+        return Err(CompileError::TooDeep);
+    }
+    let props = match get_field(schema, b"properties") {
+        Some(Value::Object(items)) => items,
+        None => {
+            // Empty object `{}`.
+            let close = push_node(nodes, Node::Lit { bytes: b"}".to_vec(), next })?;
+            let ws = push_node(nodes, Node::OptWs { next: close })?;
+            return push_node(nodes, Node::Lit { bytes: b"{".to_vec(), next: ws });
+        }
+        _ => return Err(CompileError::InvalidSchema),
+    };
+    if props.is_empty() {
+        let close = push_node(nodes, Node::Lit { bytes: b"}".to_vec(), next })?;
+        let ws = push_node(nodes, Node::OptWs { next: close })?;
+        return push_node(nodes, Node::Lit { bytes: b"{".to_vec(), next: ws });
+    }
+    // Emit properties in deterministic declared order.
+    let close = push_node(nodes, Node::Lit { bytes: b"}".to_vec(), next })?;
+    let ws_close = push_node(nodes, Node::OptWs { next: close })?;
+    // Track two continuations from right to left: `after_none` (no property emitted yet)
+    // and `after_some` (at least one property emitted, so the next needs a leading comma).
+    let mut after_none = ws_close;
+    let mut after_some = ws_close;
+    let mut idx = props.len();
+    while idx > 0 {
+        idx -= 1;
+        let Some((key, prop_schema)) = props.get(idx) else { break };
+        let req = is_required(schema, key);
+        // After this property finishes, we have definitely emitted at least one property.
+        let val_node_first = compile_json(root, prop_schema, after_some, depth + 1, nodes)?;
+        let ws_val_first = push_node(nodes, Node::OptWs { next: val_node_first })?;
+        let mut key_colon = write_json_str(key);
+        key_colon.push(b':');
+        let prop_first = push_node(nodes, Node::Lit { bytes: key_colon.clone(), next: ws_val_first })?;
+        let ws_prop_first = push_node(nodes, Node::OptWs { next: prop_first })?;
+
+        let comma_prop = push_node(nodes, Node::Lit { bytes: b",".to_vec(), next: ws_prop_first })?;
+        let ws_comma = push_node(nodes, Node::OptWs { next: comma_prop })?;
+
+        if req {
+            after_none = ws_prop_first;
+            after_some = ws_comma;
+        } else {
+            after_none = push_node(nodes, Node::Alt { a: ws_prop_first, b: after_none })?;
+            after_some = push_node(nodes, Node::Alt { a: ws_comma, b: after_some })?;
+        }
+    }
+    push_node(nodes, Node::Lit { bytes: b"{".to_vec(), next: after_none })
+}
+
+/// Compiles a Qwen4 XML parameter body:
+/// `<parameter=KEY>\nVAL\n</parameter>\n ... </function>`
+fn compile_qwen4_xml(root: &Value, schema: &Value, nodes: &mut Vec<Node>) -> Result<usize, CompileError> {
+    let accept = push_node(nodes, Node::Accept)?;
+    let close_fn = push_node(nodes, Node::Lit { bytes: b"</function>".to_vec(), next: accept })?;
+    let props = match get_field(schema, b"properties") {
+        Some(Value::Object(items)) => items,
+        None => return Ok(close_fn),
+        _ => return Err(CompileError::InvalidSchema),
+    };
+    let mut cur = close_fn;
+    let mut idx = props.len();
+    while idx > 0 {
+        idx -= 1;
+        let Some((key, prop_schema)) = props.get(idx) else { break };
+        let req = is_required(schema, key);
+        let after_val = push_node(nodes, Node::Lit { bytes: b"\n</parameter>\n".to_vec(), next: cur })?;
+        let val_is_string = match get_field(prop_schema, b"type").and_then(|v| v.text()) {
+            Some(t) => *t == *b"string",
+            None => false,
+        };
+        let val_node = if val_is_string && get_field(prop_schema, b"enum").is_none() && get_field(prop_schema, b"const").is_none() {
+            push_node(nodes, Node::XmlString { next: after_val })?
+        } else {
+            compile_json(root, prop_schema, after_val, 1, nodes)?
+        };
+        let mut open_tag = b"<parameter=".to_vec();
+        open_tag.extend_from_slice(key);
+        open_tag.extend_from_slice(b">\n");
+        let prop_node = push_node(nodes, Node::Lit { bytes: open_tag, next: val_node })?;
+        if req {
+            cur = prop_node;
+        } else {
+            cur = push_node(nodes, Node::Alt { a: prop_node, b: cur })?;
+        }
+    }
+    Ok(cur)
+}
+
+impl Grammar {
+    /// Compiles a JSON Schema into a bounded grammar for either JSON or Qwen4 XML arguments.
+    pub fn compile(schema: &Value, target: Target) -> Result<Grammar, CompileError> {
+        let mut nodes: Vec<Node> = Vec::new();
+        let start = match target {
+            Target::Json => {
+                let accept = push_node(&mut nodes, Node::Accept)?;
+                let ws_end = push_node(&mut nodes, Node::OptWs { next: accept })?;
+                compile_json(schema, schema, ws_end, 0, &mut nodes)?
+            }
+            Target::Qwen4Xml => compile_qwen4_xml(schema, schema, &mut nodes)?,
+        };
+        Ok(Grammar { nodes, start, target })
+    }
+
+    fn push_cursor(out: &mut Vec<Cursor>, cur: Cursor) {
+        if out.len() >= MAX_CURSORS {
+            return;
+        }
+        if !out.contains(&cur) {
+            out.push(cur);
+        }
+    }
+
+    /// Expands epsilon transitions (`Alt`, `Seq`, `OptWs`, empty `Lit`, `JsonNumber` exit) up to `MAX_CURSORS`.
+    fn expand_eps(&self, cursors: &mut Vec<Cursor>) {
+        let mut i: usize = 0;
+        while i < cursors.len() && cursors.len() < MAX_CURSORS {
+            let cur = cursors[i].clone();
+            i += 1;
+            let Some(node) = self.nodes.get(cur.node) else { continue };
+            match node {
+                Node::Accept => {
+                    if let Some(&ret) = cur.stack.last() {
+                        let mut st = cur.stack.clone();
+                        st.pop();
+                        Self::push_cursor(cursors, Cursor { node: ret, sub: 0, stack: st });
+                    }
+                }
+                Node::Lit { bytes, next } => {
+                    if bytes.is_empty() {
+                        Self::push_cursor(cursors, Cursor { node: *next, sub: 0, stack: cur.stack });
+                    }
+                }
+                Node::Seq { first, then } => {
+                    if cur.stack.len() < MAX_STACK {
+                        let mut st = cur.stack.clone();
+                        st.push(*then);
+                        Self::push_cursor(cursors, Cursor { node: *first, sub: 0, stack: st });
+                    }
+                }
+                Node::Alt { a, b } => {
+                    Self::push_cursor(cursors, Cursor { node: *a, sub: 0, stack: cur.stack.clone() });
+                    Self::push_cursor(cursors, Cursor { node: *b, sub: 0, stack: cur.stack });
+                }
+                Node::OptWs { next } => {
+                    Self::push_cursor(cursors, Cursor { node: *next, sub: 0, stack: cur.stack });
+                }
+                Node::XmlString { next } => {
+                    if cur.sub == 0 {
+                        Self::push_cursor(cursors, Cursor { node: *next, sub: 0, stack: cur.stack });
+                    }
+                }
+                Node::JsonNumber { next, .. } => {
+                    if cur.sub == 2 || cur.sub == 3 || cur.sub == 5 || cur.sub == 8 {
+                        Self::push_cursor(cursors, Cursor { node: *next, sub: 0, stack: cur.stack });
+                    }
+                }
+                Node::ArrTail { close, .. } => {
+                    Self::push_cursor(cursors, Cursor { node: *close, sub: 0, stack: cur.stack });
+                }
+                Node::JsonString { .. } => {}
+            }
+        }
+    }
+
+    pub fn initial_cursors(&self) -> Vec<Cursor> {
+        let mut cursors: Vec<Cursor> = Vec::new();
+        cursors.push(Cursor { node: self.start, sub: 0, stack: Vec::new() });
+        self.expand_eps(&mut cursors);
+        cursors
+    }
+
+    pub fn is_accepted(&self, cursors: &[Cursor]) -> bool {
+        for cur in cursors {
+            if cur.stack.is_empty() {
+                if let Some(Node::Accept) = self.nodes.get(cur.node) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Advances all active cursors by a single byte `b`.
+    pub fn step_byte(&self, cursors: &[Cursor], b: u8) -> Vec<Cursor> {
+        let mut next_cursors: Vec<Cursor> = Vec::new();
+        for cur in cursors {
+            if next_cursors.len() >= MAX_CURSORS {
+                break;
+            }
+            let Some(node) = self.nodes.get(cur.node) else { continue };
+            match node {
+                Node::Accept => {}
+                Node::Lit { bytes, next } => {
+                    if let Some(&want) = bytes.get(cur.sub as usize) {
+                        if b == want {
+                            if let Some(nxt_sub) = cur.sub.checked_add(1) {
+                                if nxt_sub as usize >= bytes.len() {
+                                    Self::push_cursor(&mut next_cursors, Cursor { node: *next, sub: 0, stack: cur.stack.clone() });
+                                } else {
+                                    Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: nxt_sub, stack: cur.stack.clone() });
+                                }
+                            }
+                        }
+                    }
+                }
+                Node::OptWs { .. } => {
+                    if is_ws(b) {
+                        Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 0, stack: cur.stack.clone() });
+                    }
+                }
+                Node::ArrTail { elem, .. } => {
+                    if is_ws(b) {
+                        Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 0, stack: cur.stack.clone() });
+                    } else if b == b',' {
+                        Self::push_cursor(&mut next_cursors, Cursor { node: *elem, sub: 0, stack: cur.stack.clone() });
+                    }
+                }
+                Node::JsonString { next } => match cur.sub {
+                    0 => {
+                        if b == b'"' {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 1, stack: cur.stack.clone() });
+                        }
+                    }
+                    1 => {
+                        if b == b'"' {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: *next, sub: 0, stack: cur.stack.clone() });
+                        } else if b == b'\\' {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 2, stack: cur.stack.clone() });
+                        } else if b >= 0x20 {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 1, stack: cur.stack.clone() });
+                        }
+                    }
+                    2 => {
+                        if b == b'"' || b == b'\\' || b == b'/' || b == b'b' || b == b'f' || b == b'n' || b == b'r' || b == b't' {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 1, stack: cur.stack.clone() });
+                        } else if b == b'u' {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 3, stack: cur.stack.clone() });
+                        }
+                    }
+                    3 | 4 | 5 => {
+                        if is_hex(b) {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: cur.sub + 1, stack: cur.stack.clone() });
+                        }
+                    }
+                    6 => {
+                        if is_hex(b) {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 1, stack: cur.stack.clone() });
+                        }
+                    }
+                    _ => {}
+                },
+                Node::XmlString { .. } => {
+                    if b != 0 {
+                        let matched = cur.sub as usize;
+                        if let Some(&want) = XML_CLOSE_TAG.get(matched) {
+                            if b == want {
+                                let nxt = matched + 1;
+                                // Reject completing literal "</parameter>" inside a string value.
+                                if nxt < XML_CLOSE_TAG.len() {
+                                    Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: nxt as u32, stack: cur.stack.clone() });
+                                }
+                            } else {
+                                let restart = if b == b'<' { 1u32 } else { 0u32 };
+                                Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: restart, stack: cur.stack.clone() });
+                            }
+                        } else {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 0, stack: cur.stack.clone() });
+                        }
+                    }
+                }
+                Node::JsonNumber { is_int, .. } => match cur.sub {
+                    0 => {
+                        if b == b'-' {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 1, stack: cur.stack.clone() });
+                        } else if b == b'0' {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 3, stack: cur.stack.clone() });
+                        } else if b >= b'1' && b <= b'9' {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 2, stack: cur.stack.clone() });
+                        }
+                    }
+                    1 => {
+                        if b == b'0' {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 3, stack: cur.stack.clone() });
+                        } else if b >= b'1' && b <= b'9' {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 2, stack: cur.stack.clone() });
+                        }
+                    }
+                    2 => {
+                        if is_digit(b) {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 2, stack: cur.stack.clone() });
+                        } else if !*is_int && b == b'.' {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 4, stack: cur.stack.clone() });
+                        } else if !*is_int && (b == b'e' || b == b'E') {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 6, stack: cur.stack.clone() });
+                        }
+                    }
+                    3 => {
+                        if !*is_int && b == b'.' {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 4, stack: cur.stack.clone() });
+                        } else if !*is_int && (b == b'e' || b == b'E') {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 6, stack: cur.stack.clone() });
+                        }
+                    }
+                    4 => {
+                        if is_digit(b) {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 5, stack: cur.stack.clone() });
+                        }
+                    }
+                    5 => {
+                        if is_digit(b) {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 5, stack: cur.stack.clone() });
+                        } else if b == b'e' || b == b'E' {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 6, stack: cur.stack.clone() });
+                        }
+                    }
+                    6 => {
+                        if b == b'+' || b == b'-' {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 7, stack: cur.stack.clone() });
+                        } else if is_digit(b) {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 8, stack: cur.stack.clone() });
+                        }
+                    }
+                    7 => {
+                        if is_digit(b) {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 8, stack: cur.stack.clone() });
+                        }
+                    }
+                    8 => {
+                        if is_digit(b) {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 8, stack: cur.stack.clone() });
+                        }
+                    }
+                    _ => {}
+                },
+                Node::Seq { .. } | Node::Alt { .. } => {}
+            }
+        }
+        self.expand_eps(&mut next_cursors);
+        next_cursors
+    }
+
+    /// Returns `true` if the byte slice is accepted as a continuation from `cursors`.
+    pub fn accepts_bytes(&self, cursors: &[Cursor], bytes: &[u8]) -> bool {
+        let mut cur = cursors.to_vec();
+        for &b in bytes {
+            cur = self.step_byte(&cur, b);
+            if cur.is_empty() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Advances `cursors` through every byte of `bytes`.
+    pub fn advance_bytes(&self, cursors: &[Cursor], bytes: &[u8]) -> Vec<Cursor> {
+        let mut cur = cursors.to_vec();
+        for &b in bytes {
+            cur = self.step_byte(&cur, b);
+            if cur.is_empty() {
+                break;
+            }
+        }
+        cur
+    }
+
+    /// Returns a 256-entry table indicating which first bytes have at least one valid transition.
+    pub fn allowed_first_bytes(&self, cursors: &[Cursor]) -> [bool; 256] {
+        let mut ok = [false; 256];
+        let mut b: usize = 0;
+        while b < 256 {
+            let nxt = self.step_byte(cursors, b as u8);
+            if !nxt.is_empty() {
+                if let Some(slot) = ok.get_mut(b) {
+                    *slot = true;
+                }
+            }
+            b += 1;
+        }
+        ok
+    }
+}
