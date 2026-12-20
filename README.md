@@ -80,9 +80,9 @@ It listens on `http://127.0.0.1:8080`, only for programs on this computer, and h
 
 | Path | |
 |---|---|
-| `POST /v1/chat/completions` | OpenAI's form, also as a stream. Thoughts are in `reasoning_content` |
+| `POST /v1/chat/completions` | OpenAI's form, also as a stream. Thoughts are in `reasoning_content`; supports `tools`, `tool_calls`, `role: "tool"`, and `tool_choice: "auto"\|"none"` |
 | `POST /v1/completions` | Continues a text, without the chat format |
-| `POST /v1/messages` | Anthropic's form, also as a stream, with blocks for thoughts and text |
+| `POST /v1/messages` | Anthropic's form, also as a stream, with blocks for thoughts, text, `tool_use`, and `tool_result` (`tool_choice: "auto"\|"none"`) |
 | `GET /v1/models`, `/health`, `/metrics` | `/metrics` is in Prometheus' form |
 
 It understands `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `seed`, `max_tokens`, `stop` (or

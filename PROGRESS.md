@@ -42,7 +42,7 @@ The project and its repository are called **Rattlesnake** (owner, 2026-12-20). T
 These are a header read only, not the full Milestone 0 inventory or mismatch report.
 
 ## Environment facts
-- `/mnt/Stuff` (model files) is a **SATA** SSD (Samsung 870 EVO), not NVMe. `/mnt/Models` is NVMe (980 PRO 1TB, 162 GB free on 2026-12-18).
+- **Storage (updated 2026-12-20):** active model files live on `/mnt/Models/hub` (NVMe Samsung 980 PRO 1TB, 79 GiB free; 6.7 GB/s sequential). `/mnt/Stuff` is a SATA SSD (Samsung 870 EVO, 567 MB/s sequential, 124 GiB free) whose old model blobs are symlinked to `/mnt/Models/hub`.
 - Probed 2026-12-18, details in `docs/HOST_PROBE.md`: RAM reads at 39 GB/s with 8 P cores (low, and the limit for CPU experts). SATA 567 MB/s sequential, NVMe 6.7 GB/s. P100 sits on a PCIe 3 **x4** link.
 - GPUs work since the reboot (driver 580.196.11). Free VRAM 7.5 + 11.6 GiB, no peer access, VRAM reads 580 and 454 GB/s, PCIe 24.3 and 3.3 GB/s. The desktop runs on the Intel GPU.
 - CUDA 12.9.86 is first on PATH. It refuses GCC 16, so use g++-14.
@@ -140,7 +140,7 @@ Nothing blocks v1.0. Known notes:
 - **KV cache in `f16` and `q8_0`:** kernel-exact (`tests/gpu:kv` 0 diffs) and all four keep prompt perplexity well below 1%, but even under the tie rule their `1e-3`–`1e-2` rounding flips downstream MoE routing choices vs an FP32-KV reference. Decision: `f32` is the v1-certified default (both models are mostly recurrent, so `f32` KV is already small); `f16`/`q8_0` remain opt-in with a startup warning.
 - **Qwen4's top token agrees at 99.27%, and the limit is 99%.** It was 100% with batches of 32. Any change to the rounding needs the gates again.
 - **NemoChonk CPU-only 10,000-token perplexity** was not run on the CPU backend (~18 min); CPU 24-prompt gates, CPU 24/24 greedy 32-token texts (0 allocs), and dual-GPU 10k perplexity (+0.0126%) all pass.
-- **Tool calls are supported** in the server (2026-12-20, Workstream 5): OpenAI and Anthropic non-streaming/streaming, 2-turn tool results, `tool_choice: "auto"|"none"` (`tools/check_tools.py` 9/9 on both models). Forced `tool_choice` returns 400.
+- **Tool calls are supported** in the server (2026-12-20, Workstream 5): OpenAI and Anthropic non-streaming/streaming, 2-turn tool results, `tool_choice: "auto"|"none"` (`tools/check_tools.py` 9/9 on both models). Forced `tool_choice`, incremental argument streaming, schema-aware Qwen4 type coercion, parallel tool-call test coverage, and CLI `--tools` are not yet implemented; `tools/check_unsloth.py` line 37 still asserts that `tools` are refused and needs updating.
 - The CPU reached 99 to 100 degrees within seconds under load on 2026-12-18, also after the fan repair. It wasn't measured again.
 - Rattle refuses `mmap`, `madvise`, `mlock` and `sched_setaffinity`, and has no AVX-VNNI or F16C. No verdict covers a program with both CUDA and an `asm fn`.
   The accepted ways around this are in `docs/MISMATCH.md`, part A.
@@ -349,7 +349,7 @@ Strata reads Qwen4 in Q8_0 on this machine at about 1,176 tokens/s, so there is 
 
 ### Serving both models to Unsloth (2026-12-19)
 `run-qwen4.sh` and `run-nemochonk.sh` start the server with room for 65,536 tokens (README, "Serve a model"). Unsloth's own client code passes
-all checks of `tools/check_unsloth.py` with both models, as the provider types llama.cpp and Custom. Tools aren't supported, so they have to stay off there.
+all checks of `tools/check_unsloth.py` with both models, as the provider types llama.cpp and Custom. *(Historical note: on 2026-12-19 tools were not yet supported and `tools/check_unsloth.py` line 37 asserted refusal; tool calling landed on 2026-12-20, see "Server tool calling" above.)*
 Long prompts with a hidden word: Qwen4 45,628 tokens at 539/s, NemoChonk 33,029 tokens at 289/s, both found it. Ctrl+C in a terminal ends it at once and frees the cards.
 
 ### Earlier chats are remembered (2026-12-19)

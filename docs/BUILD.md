@@ -1,6 +1,6 @@
 # Exact build commands
 
-Everything below was run on 2026-12-18 unless it says otherwise.
+Everything below was run on 2026-12-18 unless it says otherwise. Updated 2026-12-20 for v1.0 and post-v1.0 checks.
 
 ## Probes
 ```sh
@@ -40,7 +40,8 @@ echo hello | /mnt/Stuff/Engine/ref/bin/bazel run --distdir=/mnt/Stuff/Engine/ref
 ```sh
 tools/build.sh //engine/... //tests/...          # proves the crates and builds the test programs, exit 0 is the verdict
 tools/dev.sh //engine/kernels:kernels            # a quick proof trial of one crate, with no verdict
-tools/check_planted.sh                           # 13 planted bugs have to be refused. With a crate's name, only that crate's
+tools/check_planted.sh                           # 16 planted bugs have to be refused. With a crate's name, only that crate's
+python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 51 Rattle/CUDA FFI calls
 PY=ref/.venv/bin/python
 $PY tools/check_gguf.py bazel-bin/tests/gguf/dump bazel-bin/tests/gguf/fuzz 300000 QWEN4_SHARDS -- NEMOCHONK_SHARDS
 $PY tools/check_kernels.py bazel-bin/tests/kernels/rows [--speed] SHARDS
@@ -117,11 +118,15 @@ tools/capped.sh 56G tools/write_nemo.sh IDS 128 plan 0 0 512 4096
 THREADS=8 tools/check_generation_nemo.sh
 ```
 
-## The program (Milestone 6)
+## The program (Milestone 6 and post-v1.0)
+Default `--batch-size` is `1024`; models live on NVMe under `/mnt/Models/hub`.
 ```sh
 tools/build.sh //app:rattlenode
 tools/capped.sh 28G bazel-bin/app/rattlenode -m MODEL-00001-of-00002.gguf -p "Hello" -n 256
 tools/capped.sh 28G python3 tools/check_server.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf
+tools/capped.sh 28G python3 tools/check_tools.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf
+# Suffix-lookup speculative decoding (Qwen4 reaches ~91 tok/s on verbatim repeats):
+tools/capped.sh 28G python3 tools/check_server.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf --draft ngram --draft-k 4
 ```
 
 Requests for memory while writing, on the cards and on the CPU (should be 0):

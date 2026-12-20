@@ -1,6 +1,7 @@
 # Security
 
-**Status, Milestone 6.** `tools/check_server.py` checks the rules for the network on the running server,
+**Status: v1.0 + post-v1.0 (2026-12-20).** `tools/check_server.py` checks the rules for the network on the running server,
+`tools/check_tools.py` checks OpenAI/Anthropic tool-calling validation and refusals,
 `tools/fuzz_server.py` sends it damaged requests, and `tools/check_bad_models.py` gives the program damaged model files.
 
 - **Research preview.** Rattle and AnTT are unaudited, and may have soundness holes. Don't expose this engine to a
@@ -10,8 +11,10 @@
   and more than 32 connections. It never fetches a URL. There is no authentication in v1, so any local user can connect.
 - **Model files are untrusted input.** The parser refuses truncated, overlapping, out-of-range or oversized headers
   before it allocates, and names any unsupported quant type. Parsers get proofs and fuzzing.
-- **Chat input is untrusted text.** It must never turn into control tokens. Qwen4's official encoder separates the two,
-  and its Jinja template doesn't promise to.
+- **Chat input and tool payloads are untrusted text.** They must never turn into control tokens. Qwen4's official encoder and
+  NemoChonk's Tekken encoder separate control tokens from data; tool declarations, tool arguments, and tool results are parsed
+  through the AnTT-proven `engine/json` parser (nesting cap 64) and serialized as data text rather than control tokens.
+  The server does not execute tools locally — it only parses and returns structured tool-call requests to the client.
 - **Foreign code:** CUDA and the C shim can break every guarantee. All lengths, alignments and budgets are checked in
   Rattle before a call.
 - **Unproved builds** (`--unproved`, `proved = False`) don't check bounds or overflow at all. Use them for speed tests

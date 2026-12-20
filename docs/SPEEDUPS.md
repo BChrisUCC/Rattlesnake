@@ -1,15 +1,15 @@
-# Speedups to build next (2026-12-19)
+# Speedups (2026-12-19, updated 2026-12-20)
 
-Ordered by value for the work. The sketches are **not compiled or proved**. Paths under `llama.cpp/` and `Strata/` mean
+Ordered by value for the work. Sketches for unbuilt items are **not compiled or proved**. Paths under `llama.cpp/` and `Strata/` mean
 `/mnt/Stuff/llama.cpp` and `/mnt/Stuff/Strata-git/Strata`. Both are MIT licensed: keep their copyright notice if you port code.
 
-| # | Technique | Speeds up | Size of job |
-|---|---|---|---|
-| 1 | Keep the conversation between requests | Time to first token in chats | Small |
-| 2 | Draft with Qwen4's own MTP layer | Writing | Large |
-| 3 | Draft by looking up earlier text | Writing that repeats its input | Small, after 2's verify loop |
-| 4 | Integer Tensor Cores for the experts | Reading, on the 3060 Ti | Medium |
-| 5 | Larger batches | Reading long prompts | A test run |
+| # | Technique | Speeds up | Size of job | Status (2026-12-20) |
+|---|---|---|---|---|
+| 1 | Keep the conversation between requests | Time to first token in chats | Small | **Done** (`71f7efa`, `engine/reuse` + `saved.rt`; TTFT 0.7–0.8 s on 7k–10k chats) |
+| 2 | Draft with Qwen4's own MTP layer | Writing | Large | **Open** (reuses `Snap` verify/rollback loop from #3) |
+| 3 | Draft by looking up earlier text | Writing that repeats its input | Small, after 2's verify loop | **Done** (`528de3c`, `--draft ngram --draft-k N`; Qwen4 58.4 → 91.1 tok/s on code repeats, 0 regression on free text) |
+| 4 | Integer Tensor Cores for the experts | Reading, on the 3060 Ti | Medium | **Partial** (`8853998`, `MXFP4` done: 2.5× on card 0, NemoChonk +34–36% prefill; `Q4_K`/`Q5_K` still open) |
+| 5 | Larger batches | Reading long prompts | A test run | **Partial** (`8853998`, default raised to `1024`: Qwen4 615.5 tok/s, NemoChonk 370.7 tok/s at 8k; `2048` untested) |
 
 ## 1. Keep the conversation between requests
 

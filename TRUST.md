@@ -1,6 +1,6 @@
 # What is proved, tested and trusted
 
-**Status, Milestones 2 to 6.** Update the first table at each milestone. "Proved" means that `tools/build.sh //engine/...`
+**Status: v1.0 + post-v1.0 (2026-12-20).** Update the first table whenever trust boundaries change. "Proved" means that `tools/build.sh //engine/...`
 checks it. Every proved crate is also free of overflow, bad indices and other memory errors in our own code.
 
 | Part | Proved | Only tested |
@@ -14,13 +14,13 @@ checks it. Every proved crate is also free of overflow, bad indices and other me
 | `engine/tokenizer` | For any text: no bad index or overflow, each character and each piece ends after it starts and inside the text, and so does each control token that is found | That the tokens are the right ones (`tools/check_tokenizer.py`) |
 | `engine/math`, `engine/chat`, `engine/sampling`, `engine/qwen4` | Memory safety only. They are in Rattle's Rust dialect, where a bad index, a wrong length or an overflow stops the program | All numbers and tokens (`tools/check_math.py`, `check_chat.py`, `check_sampling.py`, `check_qwen4.py`, `check_generation.sh`) |
 | `engine/compute`, `engine/planner`, `engine/cache` | Memory safety only, in the Rust dialect. The planner counts every byte through the proved `engine/memory` budget | The dispatcher's numbers (`tests/compute`), the plans (`tools/check_plan.py`), the cache's choices (`tests/cache`) |
-| `engine/gpu`, memory on the cards | For each copy, the place and the length fit in the buffer before CUDA is called | That bytes come back the same from both cards (`tests/gpu`) |
-| `engine/gpu`, kernels | Before each launch, that every buffer is as large as the kernel's contract says | The kernels themselves: bit-exact unpacking and products against numpy on both cards (`tools/check_kernels.py`), and the experts' kernels against FP64 sums (`tools/check_experts.py`) |
+| `engine/gpu`, memory on the cards | For each copy (`shim_write`, `shim_read`, `shim_write_ahead`) and on-card D2D snapshot copy (`shim_copy`), the device, offset and length fit in the buffer(s) before CUDA is called | That bytes come back the same from both cards (`tests/gpu`), plus `tools/check_ffi.py` (51/51 1:1 signature match between Rattle and CUDA shim) |
+| `engine/gpu`, kernels | Before each launch, that every buffer is as large as the kernel's contract says | The kernels themselves: bit-exact unpacking and products against numpy on both cards (`tools/check_kernels.py`), and the experts' kernels (including `MXFP4` INT8 Tensor Core grouped kernels on `sm_86`) against FP64 sums (`tools/check_experts.py`) |
 | `engine/cards` | Memory safety only, in the Rust dialect | The whole pass against the CPU pass (`tests/cards:compare`), and texts against the official code's (`tools/check_written.py`) |
 | `engine/reuse`, what is kept of earlier texts | Memory safety only, in the Rust dialect. The limit is checked with the proved `engine/memory` budget | That the scores are those of the whole text, and that the limit holds: random chats with a stand-in (`tests/reuse`), both models (`tests/cards:back`), and the server |
 | `engine/json` | For any bytes: no bad index or overflow, and each value ends after it starts and inside the text | That the values are the right ones (37,290 valid and 22,070 other texts against Python, `tools/check_web.py`), and that the nesting limit of 64 holds |
 | `engine/http` | For any bytes: no bad index or overflow, and lines end inside the request | That heads are read as HTTP says: 33 requests by hand, 146 cut ones, 20,000 random ones (`tools/check_web.py`) |
-| `engine/nemochonk`, `engine/host`, `engine/serve` | Memory safety only, in the Rust dialect | `tools/check_qwen4.py` on both models, `tools/check_server.py` |
+| `engine/nemochonk`, `engine/host`, `engine/serve` | Memory safety only, in the Rust dialect | `tools/check_qwen4.py` on both models, `tools/check_server.py` (44/44), `tools/check_tools.py` (9/9) |
 | CUDA kernels, scheduling | Not planned | `tools/check_kernels.py`, and the whole pass |
 
 `tools/check_planted.sh` plants bugs in copies of these crates, and each is refused by a proof or the type checker. `tests/rattle_smoke` and `tests/antt_smoke` do the same for Rattle and AnTT themselves.
@@ -48,7 +48,7 @@ trust.
 - **All C and CUDA code is trusted.** Once it is linked, each foreign contract is an axiom, one false axiom voids every
   guarantee including memory safety, libc starts the process, and the verdict covers MIR only. Read
   `NAME.verdict.axioms` after each build.
-- **Copies go through pinned memory in the shim** (`engine/gpu/shim/memory.cu`, 40 MiB a card). A write returns before the card has the bytes; that they arrive in order, and that a pinned part isn't used again too early, is tested with 100 MB on both cards (`tests/gpu:cards`), not proved.
+- **Copies go through pinned memory in the shim** (`engine/gpu/shim/memory.cu`, 40 MiB a card). A write returns before the card has the bytes; that they arrive in order, and that a pinned part isn't used again too early, is tested with 100 MB on both cards (`tests/gpu:cards`), not proved. On-card state rollback (`shim_copy`, used by `--draft ngram`) checks matching device and length in Rattle; CUDA's `cudaMemcpyAsync` execution is trusted and tested end to end via exact-match decode checks.
 - **`engine/gpu` trusts its shim for these:** `shim_alloc` gives an address with as many bytes as it says, or an error.
   A copy touches only the range that it was given. A freed buffer isn't used again, since only `Buffer`'s drop frees it.
   CUDA's calls fit in the 100 KiB of stack that Rattle leaves for C code, unless the program's rule gives more.

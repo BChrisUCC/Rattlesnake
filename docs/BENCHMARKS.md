@@ -1,4 +1,4 @@
-# Benchmarks (2026-12-19)
+# Benchmarks (2026-12-19, updated 2026-12-20)
 
 `tools/bench.sh` made this table. Each run reads 4 texts (Qwen4: 85, 172, 216 and 600 tokens; NemoChonk: 81, 86, 101 and
 600) and writes 128 tokens after each, always the likeliest. Context 4096, batch 512, 8 CPU threads, the planner's own
