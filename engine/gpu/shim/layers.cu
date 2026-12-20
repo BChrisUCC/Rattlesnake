@@ -57,8 +57,60 @@ __global__ void convolve(const float *x, int stride, float *recent, const float 
     }
 }
 
-// One block has one value head, and a thread for each column of its memory. The tokens follow each other. Reading and writing the
-// memory takes most of the time, so the pass that adds a token's change also takes the product that the next token needs.
+// Register-cached specialization of delta for size == 128: keeps each thread's column of memory
+// entirely in registers across the whole token loop, loading and storing global memory only once.
+template <int SIZE>
+__global__ void delta_reg(const float *qkv, const float *gates, int gate_stride, const float *rates, float *memory, const float *fade,
+                          const float *bias, const float *weights, float *out, int n, int key_heads, int value_heads, float epsilon) {
+    __shared__ float query[2][SIZE], key[2][SIZE], share[8];
+    int head = blockIdx.x, j = threadIdx.x;
+    float *own = memory + (size_t)head * SIZE * SIZE;
+    float col[SIZE];
+    #pragma unroll 4
+    for (int i = 0; i < SIZE; i++) col[i] = own[i * SIZE + j];
+    float change = 0, kept = 0;
+    for (int t = -1; t < n; t++) {
+        const float *next_query = query[(t + 1) & 1], *next_key = key[(t + 1) & 1], *own_query = query[t & 1], *own_key = key[t & 1];
+        float next_change = 0, next_kept = 0;
+        bool more = t + 1 < n;
+        __syncthreads();
+        if (more) {
+            const float *in = qkv + (size_t)(t + 1) * (2 * key_heads + value_heads) * SIZE;
+            float q = in[(head % key_heads) * SIZE + j], k = in[(key_heads + head % key_heads) * SIZE + j];
+            next_change = in[(2 * key_heads + head) * SIZE + j];
+            q *= 1.0f / sqrtf(block_sum(q * q, share) + 1e-6f);
+            k *= 1.0f / sqrtf(block_sum(k * k, share) + 1e-6f);
+            q *= 1.0f / sqrtf((float)SIZE);
+            __syncthreads();
+            query[(t + 1) & 1][j] = q;
+            key[(t + 1) & 1][j] = k;
+            __syncthreads();
+            float y = rates[(size_t)(t + 1) * 2 * value_heads + value_heads + head] + bias[head];
+            next_kept = expf(fade[head] * (fmaxf(y, 0.0f) + log1pf(expf(-fabsf(y)))));
+        }
+        if (t < 0) {
+            #pragma unroll 4
+            for (int i = 0; i < SIZE; i++) next_change = fmaf(col[i] * next_kept, -next_key[i], next_change);
+        } else {
+            float read = 0;
+            #pragma unroll 4
+            for (int i = 0; i < SIZE; i++) {
+                float m = fmaf(change, own_key[i], col[i] * kept);
+                col[i] = m;
+                read = fmaf(m, own_query[i], read);
+                if (more) next_change = fmaf(m * next_kept, -next_key[i], next_change);
+            }
+            float by = 1.0f / sqrtf(block_sum(read * read, share) / SIZE + epsilon);
+            out[((size_t)t * value_heads + head) * SIZE + j] = read * by * weights[j] * sigmoid(gates[(size_t)t * gate_stride + head * SIZE + j]);
+        }
+        if (more) change = next_change * sigmoid(rates[(size_t)(t + 1) * 2 * value_heads + head]);
+        kept = next_kept;
+    }
+    #pragma unroll 4
+    for (int i = 0; i < SIZE; i++) own[i * SIZE + j] = col[i];
+}
+
+// One block has one value head, and a thread for each column of its memory. The tokens follow each other.
 __global__ void delta(const float *qkv, const float *gates, int gate_stride, const float *rates, float *memory, const float *fade,
                       const float *bias, const float *weights, float *out, int n, int key_heads, int value_heads, int size, float epsilon) {
     // Two of each, for a token and the next one.
@@ -252,6 +304,20 @@ __device__ __forceinline__ int chosen_at(const uint32_t *list, int j, int tokens
 
 // The products of 64 keys with the queries of all heads that share them. A warp has a key.
 // Puts keys or values behind those that each head has. Each thread does 32 numbers.
+// Coalesced store for F32/F16 using up to 256 threads per block.
+template <int KIND>
+__global__ void store_coalesced(const float *x, uint32_t *cache, int heads, int size, int before, int capacity) {
+    const float *from = x + ((size_t)blockIdx.y * heads + blockIdx.x) * size;
+    uint32_t *row = cache + ((size_t)blockIdx.x * capacity + before + blockIdx.y) * kv_words(KIND, size);
+    if (KIND == KV_F32) {
+        float *to = (float *)row;
+        for (int i = threadIdx.x; i < size; i += blockDim.x) to[i] = from[i];
+    } else {
+        uint16_t *to = (uint16_t *)row;
+        for (int i = threadIdx.x; i < size; i += blockDim.x) to[i] = __half_as_ushort(__float2half_rn(from[i]));
+    }
+}
+
 template <int KIND>
 __global__ void store(const float *x, uint32_t *cache, int heads, int size, int before, int capacity) {
     const float *from = x + ((size_t)blockIdx.y * heads + blockIdx.x) * size + threadIdx.x * 32;
@@ -404,8 +470,13 @@ uint32_t shim_delta(const Allocation *qkv, const Allocation *projected, const Al
     REFUSE_IF(!key_heads)
     START(qkv)
     uint32_t wide = (2 * key_heads + value_heads) * size;
-    delta<<<value_heads, size>>>(F(qkv), F(projected) + wide, wide + value_heads * size, F(rates), F(memory), F(fade), F(bias),
-                                 F(weights), F(out), n, key_heads, value_heads, size, epsilon);
+    if (size == 128 && n >= 8) {
+        delta_reg<128><<<value_heads, 128>>>(F(qkv), F(projected) + wide, wide + value_heads * size, F(rates), F(memory), F(fade), F(bias),
+                                             F(weights), F(out), n, key_heads, value_heads, epsilon);
+    } else {
+        delta<<<value_heads, size>>>(F(qkv), F(projected) + wide, wide + value_heads * size, F(rates), F(memory), F(fade), F(bias),
+                                     F(weights), F(out), n, key_heads, value_heads, size, epsilon);
+    }
     return cudaGetLastError();
 }
 
@@ -425,8 +496,8 @@ uint32_t shim_append(const Allocation *x, const Allocation *cache, uint32_t n, u
 }
 
 uint32_t shim_group_keys(const Allocation *x, const Allocation *weights, const Allocation *turns, const Allocation *groups,
-                         const Allocation *sums, uint32_t n, uint32_t before, uint32_t size, uint32_t pairs, uint32_t group, float epsilon) {
-    REFUSE_IF(size % LANES || size > 1024 || !group)
+                         const Allocation *sums, uint32_t n, uint32_t before, uint32_t size, uint32_t pairs, uint32_t group, uint32_t rooms, float epsilon) {
+    REFUSE_IF(size % LANES || size > 1024 || !group || !rooms)
     START(x)
     group_keys<<<1, size>>>(F(x), F(weights), F(turns), F(groups), F(sums), n, before, size, pairs, group, epsilon);
     return cudaGetLastError();
@@ -493,8 +564,10 @@ uint32_t shim_store(const Allocation *x, const Allocation *cache, uint32_t n, ui
     REFUSE_IF(size % 128 || size > 8192 || kind > KV_Q8 || words != kv_words(kind, size))
     START(x)
     dim3 grid(heads, n);
-#define STORE(KIND) store<KIND><<<grid, size / 32>>>(F(x), U(cache), heads, size, before, capacity)
-    if (kind == KV_F32) STORE(KV_F32); else if (kind == KV_F16) STORE(KV_F16); else STORE(KV_Q8);
+    uint32_t threads = size < 256 ? size : 256;
+    if (kind == KV_F32) store_coalesced<KV_F32><<<grid, threads>>>(F(x), U(cache), heads, size, before, capacity);
+    else if (kind == KV_F16) store_coalesced<KV_F16><<<grid, threads>>>(F(x), U(cache), heads, size, before, capacity);
+    else store<KV_Q8><<<grid, size / 32>>>(F(x), U(cache), heads, size, before, capacity);
     return cudaGetLastError();
 }
 

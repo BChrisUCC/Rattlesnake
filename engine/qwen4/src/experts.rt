@@ -77,8 +77,11 @@ impl Experts {
             softmax(scores);
             let mut order = room(config.experts);
             order.extend(0..config.experts);
+            if config.experts_used < order.len() {
+                order.select_nth_unstable_by(config.experts_used - 1, |&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+                order.truncate(config.experts_used);
+            }
             order.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
-            order.truncate(config.experts_used);
             let total: f32 = order.iter().map(|&expert| scores[expert]).sum();
             for &expert in order.iter() {
                 choices.push(expert as u16);
@@ -89,8 +92,8 @@ impl Experts {
         uses.sort_unstable_by_key(|&(expert, token, _)| (expert, token));
         let mut gates = workers.multiply(&self.shared_gate, &inputs);
         sigmoid(&mut gates);
-        // In parts, so that one thread doesn't do the shared expert for all tokens.
-        uses.extend(gates.iter().enumerate().map(|(token, &gate)| (config.experts + token / 8, token, gate)));
+        // Single expert ID so `Workers::add_chosen` reads shared-expert weights once per batch instead of ceil(batch / 8) times.
+        uses.extend(gates.iter().enumerate().map(|(token, &gate)| (config.experts, token, gate)));
         let mut out = zeros(x.len());
         let expert = |number: usize| if number < config.experts { self.expert(config, number) } else { Ok(self.shared.clone()) };
         workers.add_chosen(&uses, expert, x, &mut out, config.hidden)?;

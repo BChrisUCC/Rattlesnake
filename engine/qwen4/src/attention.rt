@@ -61,11 +61,19 @@ impl AttentionState {
         if self.tokens > 0 { self.keys[0].len() / self.tokens * tokens } else { 0 }
     }
 
+    pub fn mark_bytes(&self) -> usize {
+        self.sum.len() * 4
+    }
+
     /// The rows of the first tokens. `go_back` has to follow before they are used.
     pub fn copy(&self, tokens: usize) -> AttentionState {
+        let tokens = tokens.min(self.tokens);
         let end = self.floats(tokens);
         let first = |rows: &Vec<Vec<f32>>| rows.iter().map(|row| row[..end].to_vec()).collect();
-        AttentionState { tokens, keys: first(&self.keys), values: first(&self.values), groups: self.groups.clone(), sum: self.sum.clone() }
+        let group_size = self.sum.len().max(1);
+        let max_groups = (self.groups.len() / group_size).min(tokens);
+        let groups = self.groups[..max_groups * group_size].to_vec();
+        AttentionState { tokens, keys: first(&self.keys), values: first(&self.values), groups, sum: self.sum.clone() }
     }
 
     /// Takes the rows of a copy, and keeps its own room.
@@ -193,8 +201,10 @@ impl Attention {
                 }
             }
             // The earlier group wins a tie.
-            best.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
-            best.truncate(most);
+            if most > 0 && most < best.len() {
+                best.select_nth_unstable_by(most - 1, |&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+                best.truncate(most);
+            }
             best.sort_unstable();
         }
         let mut chosen = room((most + 1) * config.group);

@@ -27,6 +27,10 @@ pub struct TableState {
 }
 
 impl TableState {
+    pub fn mark_bytes(&self) -> usize {
+        self.before.len() * 4 + self.recent.len() * 4
+    }
+
     pub fn new(config: &Config) -> TableState {
         let frames = (config.table_kernel - 1) * config.ngram;
         TableState {
@@ -82,12 +86,32 @@ pub fn look_up_into(
 ) -> Result<(), LoadError> {
     rows.clear();
     found.clear();
-    for &token in tokens {
-        add_rows_of(config, token, before, rows);
-        before.remove(0);
-        before.push(token);
+    if before.len() <= 16 {
+        let len = before.len();
+        let mut stack = [0u32; 16];
+        stack[..len].copy_from_slice(before);
+        for &token in tokens {
+            add_rows_of(config, token, &stack[..len], rows);
+            if len > 0 {
+                stack.copy_within(1..len, 0);
+                stack[len - 1] = token;
+            }
+        }
+        files.add_rows(TABLE, config.table_width, rows, bytes, found)?;
+        before.copy_from_slice(&stack[..len]);
+        return Ok(());
     }
-    files.add_rows(TABLE, config.table_width, rows, bytes, found)
+    let mut saved = before.clone();
+    for &token in tokens {
+        add_rows_of(config, token, &saved, rows);
+        if !saved.is_empty() {
+            saved.remove(0);
+            saved.push(token);
+        }
+    }
+    files.add_rows(TABLE, config.table_width, rows, bytes, found)?;
+    *before = saved;
+    Ok(())
 }
 
 impl Table {
@@ -124,14 +148,18 @@ impl Table {
             rms_norm(&mut query, &self.query_norm, hidden, config.epsilon);
             let value = &values[token * hidden..(token + 1) * hidden];
             let mut own = room(wide);
-            for (key, query) in key.chunks_exact(hidden).zip(query.chunks_exact(hidden)) {
+            own.resize(wide, 0.0);
+            for (stream_idx, (key, query)) in key.chunks_exact(hidden).zip(query.chunks_exact(hidden)).enumerate() {
                 let match_ = product(key, query) / (hidden as f32).sqrt();
-                let root = match_.abs().max(1e-6).sqrt();
-                let mut gate = [if match_ > 0.0 { root } else if match_ < 0.0 { -root } else { 0.0 }];
-                sigmoid(&mut gate);
-                let mut part = zeros(hidden);
-                add_scaled(&mut part, value, gate[0]);
-                own.extend_from_slice(&part);
+                let gate = if match_.is_nan() {
+                    0.0
+                } else {
+                    let root = match_.abs().max(1e-6).sqrt();
+                    let g = if match_ > 0.0 { root } else if match_ < 0.0 { -root } else { 0.0 };
+                    1.0 / (1.0 + (-g).exp())
+                };
+                let dst = &mut own[stream_idx * hidden..(stream_idx + 1) * hidden];
+                add_scaled(dst, value, gate);
             }
             gated.extend_from_slice(&own);
             rms_norm(&mut own, &self.conv_norm, hidden, config.epsilon);

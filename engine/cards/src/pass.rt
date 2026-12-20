@@ -102,7 +102,7 @@ impl Cards {
         }
         let mut scratch = Vec::new();
         for &device in &devices {
-            scratch.push(Scratch::new(&config, device, batch, context)?);
+            scratch.push(Scratch::new(&config, device, batch, context, places[config.table_block].device == device)?);
         }
         let mut blocks = Vec::new();
         for (number, place) in places.iter().enumerate() {
@@ -134,7 +134,8 @@ impl Cards {
         for (number, block) in blocks.iter_mut().enumerate() {
             pinned &= block.experts.pin(&Pool(&config, model.block(number)?))?;
         }
-        if cut(blocks.iter().map(|block| block.card)).is_some() {
+        let overlaps = std::env::var("RATTLE_OVERLAP").map_or(true, |text| text != "0");
+        if overlaps && cut(blocks.iter().map(|block| block.card)).is_some() {
             for block in &mut blocks {
                 block.experts.do_all();
             }
@@ -440,27 +441,21 @@ fn run(
         counts.tick(device, "6 router")?;
         block.shared_gate.multiply(&s.x, 0, &mut s.shared_scores, 0, n as u64)?;
         layers::gate_share(&s.shared_scores, &s.shared_shares, n as u32)?;
-        if n >= FROM {
-            room.chosen.clear();
-            room.chosen.resize(n, 0);
-            room.sorted.sort(&room.chosen, 1, 1, 0, 1, |_| Some(0));
-            s.group.run(&room.sorted, &block.shared, None, &Pool(config, own(number)?), &s.shared_shares, &s.x, &s.inner, &s.y, n, 1, config.hidden, false, &mut room.bytes)?;
-        } else {
-            block.shared.run(&s.zeros, &s.shared_shares, &s.x, &s.inner, &s.y, n as u32, 1, false)?;
-        }
+        block.shared.run(&s.zeros, &s.shared_shares, &s.x, &s.inner, &s.y, n as u32, 1, false)?;
         counts.tick(device, "7 shared expert")?;
-        // What this computer needs for its share, before the card starts on its own.
-        let mut misses = false;
         let pool = Pool(config, own(number)?);
         let many = n >= FROM;
+        // Fetch routing metadata on stream 0 BEFORE launching `experts.run`, because synchronous D2H
+        // on stream 0 would otherwise wait for `experts.run` to finish and serialize GPU experts with CPU misses!
+        let mut misses = false;
         if !block.experts.is_whole() || watches || many {
             get_numbers(&s.experts, n * used, &mut room.chosen, &mut room.bytes)?;
             trace.chose(0, number, &room.chosen);
             let gaps = block.experts.note(&room.chosen, used, counts);
-            if gaps && block.experts.needs_help(&room.chosen, n >= FROM) {
+            if gaps && block.experts.needs_help(&room.chosen, many) {
                 get_floats(&s.expert_shares, n * used, &mut room.shares, &mut room.bytes)?;
                 get_floats(&s.x, n * config.hidden, &mut room.x, &mut room.bytes)?;
-                block.experts.missing(&room.chosen, &room.shares, used, n >= FROM, &mut room.uses);
+                block.experts.missing(&room.chosen, &room.shares, used, many, &mut room.uses);
                 misses = true;
             }
         }
@@ -480,8 +475,8 @@ fn run(
             room.out.clear();
             room.out.resize(room.x.len(), 0.0);
             workers.add_chosen(&room.uses, |number| pool.expert(number), &room.x, &mut room.out, config.hidden)?;
-            put_floats(&mut s.other, &room.out, &mut room.bytes)?;
-            layers::add(&s.y, &s.other, (n * config.hidden) as u32)?;
+            put_floats(&mut s.normed, &room.out, &mut room.bytes)?;
+            layers::add(&s.y, &s.normed, (n * config.hidden) as u32)?;
         }
         counts.tick(device, "9 experts on the CPU")?;
         block.experts.move_in(moves(n, last), &pool, counts, &mut room.bytes)?;
@@ -547,7 +542,7 @@ impl Engine for Qwen4 {
                 let states: Vec<u64> = config.is_recurrent.iter().map(|&recurrent| State::bytes(config, recurrent, context, kept)).collect();
                 let scores = (AT_ONCE as usize * model.vocabulary() * 4) as u64;
                 let (places, plan) =
-                    arrange(&model.files.headers(), &states, context, scores, ram, split.only(), |device| Scratch::new(config, device, batch, context))?;
+                    arrange(&model.files.headers(), &states, context, scores, ram, split.only(), |device| Scratch::new(config, device, batch, context, true))?;
                 (places, Some(plan))
             }
         };

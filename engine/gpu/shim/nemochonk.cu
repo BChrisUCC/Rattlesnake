@@ -46,9 +46,83 @@ __global__ void clamped_square(float *x, uint64_t count) {
     for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < count; i += (uint64_t)gridDim.x * blockDim.x) x[i] = clamp_squared(x[i]);
 }
 
-// The gated delta product. One block has one head, whose memory has a row for each number of the key. A thread has a number
-// of the key, and a part of a column of the memory. The tokens follow each other, with `updates` steps each. Reading and writing
-// the memory takes most of the time, so the pass that adds a step's change also takes the product that the next step needs.
+// Register-cached specialization of delta_product for common fixed dimensions.
+template <int SIZE, int VALUE_SIZE>
+__global__ void delta_product_reg(const float *queries, const float *keys, const float *values, const float *gates, const float *fades, const float *corrects,
+                                  float *memory, const float *speed, const float *bias, const float *weights, float *out, int n, int heads,
+                                  int updates, float least, float epsilon) {
+    constexpr int WAYS = SIZE / VALUE_SIZE;
+    __shared__ float query[SIZE], key[2][SIZE], part[SIZE], share[8];
+    int head = blockIdx.x, tid = threadIdx.x, j = tid % VALUE_SIZE, way = tid / VALUE_SIZE;
+    float *own = memory + (size_t)head * SIZE * VALUE_SIZE;
+    float col[VALUE_SIZE];
+    #pragma unroll 4
+    for (int r = 0; r < VALUE_SIZE; r++) col[r] = own[(way + r * WAYS) * VALUE_SIZE + j];
+    float root = 1.0f / sqrtf((float)SIZE);
+    float change = 0, kept = 1;
+    int steps = n * updates;
+    for (int step = -1; step < steps; step++) {
+        int next = step + 1;
+        bool more = next < steps, reads = step >= 0 && next % updates == 0;
+        const float *own_key = key[step & 1], *next_key = key[next & 1];
+        size_t next_place = (size_t)next * heads + head;
+        float next_kept = 1;
+        __syncthreads();
+        if (more) {
+            float k = keys[next_place * SIZE + tid];
+            k *= 1.0f / sqrtf(block_sum(k * k, share) + 1e-6f);
+            __syncthreads();
+            key[next & 1][tid] = k;
+            if (next % updates == 0) {
+                float y = fades[(size_t)(next / updates) * heads + head] + bias[head];
+                next_kept = expf(fmaxf(speed[head] * (fmaxf(y, 0.0f) + log1pf(expf(-fabsf(y)))), least));
+            }
+        }
+        if (reads) {
+            float q = queries[((size_t)(step / updates) * heads + head) * SIZE + tid];
+            q = q * (1.0f / sqrtf(block_sum(q * q, share) + 1e-6f)) * root;
+            __syncthreads();
+            query[tid] = q;
+        }
+        __syncthreads();
+        float held = 0, read = 0;
+        #pragma unroll 4
+        for (int r = 0; r < VALUE_SIZE; r++) {
+            int i = way + r * WAYS;
+            float m = col[r];
+            if (step >= 0) {
+                m = fmaf(change, own_key[i], m * kept);
+                col[r] = m;
+                if (reads) read = fmaf(m, query[i], read);
+            }
+            if (more) held = fmaf(m * next_kept, next_key[i], held);
+        }
+        if (more) {
+            part[tid] = held;
+            __syncthreads();
+            held = 0;
+            for (int w = 0; w < WAYS; w++) held += part[w * VALUE_SIZE + j];
+            change = (values[next_place * VALUE_SIZE + j] - held) * (1.0f / (1.0f + expf(-corrects[next_place])));
+            __syncthreads();
+        }
+        if (reads) {
+            part[tid] = read;
+            __syncthreads();
+            read = 0;
+            for (int w = 0; w < WAYS; w++) read += part[w * VALUE_SIZE + j];
+            size_t place = ((size_t)(step / updates) * heads + head) * VALUE_SIZE + j;
+            float gate = gates[place];
+            read *= gate * sigmoid(gate);
+            float by = 1.0f / sqrtf(block_sum(way == 0 ? read * read : 0.0f, share) / VALUE_SIZE + epsilon);
+            if (way == 0) out[place] = read * by * weights[head * VALUE_SIZE + j];
+        }
+        kept = next_kept;
+    }
+    #pragma unroll 4
+    for (int r = 0; r < VALUE_SIZE; r++) own[(way + r * WAYS) * VALUE_SIZE + j] = col[r];
+}
+
+// The gated delta product. One block has one head, whose memory has a row for each number of the key.
 __global__ void delta_product(const float *queries, const float *keys, const float *values, const float *gates, const float *fades, const float *corrects,
                               float *memory, const float *speed, const float *bias, const float *weights, float *out, int n, int heads,
                               int size, int value_size, int updates, float least, float epsilon) {
@@ -122,16 +196,36 @@ __global__ void delta_product(const float *queries, const float *keys, const flo
 __global__ void route_biased(const float *scores, const float *bias, const uint32_t *map, uint32_t *chosen, uint32_t *slots, float *shares,
                              int experts, int used, float scale) {
     __shared__ uint64_t top[8];
+    __shared__ uint32_t keys[512];
+    __shared__ float sigs[512];
     int tid = threadIdx.x, warp = tid / LANES;
     const float *own = scores + (size_t)blockIdx.x * experts;
+    const bool use_cache = experts <= 512;
+    if (use_cache) {
+        for (int e = tid; e < experts; e += blockDim.x) {
+            float s = sigmoid(own[e]);
+            float ranked = s + bias[e];
+            uint32_t bits = __float_as_uint(isnan(ranked) ? -INFINITY : ranked);
+            keys[e] = bits >> 31 ? ~bits : bits | 0x80000000u;
+            sigs[e] = s;
+        }
+        __syncthreads();
+    }
     size_t to = (size_t)blockIdx.x * used;
     uint64_t last = ~0ull;
     float mine_share = 0, total = 0;
     for (int u = 0; u < used; u++) {
         uint64_t mine = 0;
         for (int e = tid; e < experts; e += blockDim.x) {
-            uint32_t bits = __float_as_uint(sigmoid(own[e]) + bias[e]);
-            uint64_t code = (uint64_t)(bits >> 31 ? ~bits : bits | 0x80000000u) << 32 | (uint32_t)(experts - e);
+            uint32_t key;
+            if (use_cache) {
+                key = keys[e];
+            } else {
+                float ranked = sigmoid(own[e]) + bias[e];
+                uint32_t bits = __float_as_uint(isnan(ranked) ? -INFINITY : ranked);
+                key = bits >> 31 ? ~bits : bits | 0x80000000u;
+            }
+            uint64_t code = (uint64_t)key << 32 | (uint32_t)(experts - e);
             if (code < last && code > mine) mine = code;
         }
         for (int far = 16; far; far >>= 1) {
@@ -144,7 +238,7 @@ __global__ void route_biased(const float *scores, const float *bias, const uint3
         for (int w = 0; w < 8; w++) if (top[w] > mine) mine = top[w];
         last = mine;
         uint32_t expert = experts - (uint32_t)mine;
-        float score = sigmoid(own[expert]);
+        float score = use_cache ? sigs[expert] : sigmoid(own[expert]);
         total += score;
         if (tid == u) {
             mine_share = score;
@@ -152,7 +246,7 @@ __global__ void route_biased(const float *scores, const float *bias, const uint3
             slots[to + u] = map[expert];
         }
     }
-    if (tid < used) shares[to + tid] = mine_share / total * scale;
+    if (tid < used) shares[to + tid] = total > 0.0f ? mine_share / total * scale : scale / (float)used;
 }
 
 extern "C" {
@@ -190,8 +284,16 @@ uint32_t shim_delta_product(const Allocation *queries, const Allocation *keys, c
                             uint32_t value_size, uint32_t updates, float least, float epsilon) {
     REFUSE_IF(size % LANES || size > 256 || !value_size || size % value_size || !updates)
     START(queries)
-    delta_product<<<heads, size>>>(F(queries), F(keys), F(values), F(gates), F(fades), F(corrects), F(memory), F(speed), F(bias), F(weights),
-                                   F(out), n, heads, size, value_size, updates, least, epsilon);
+    if (size == 128 && value_size == 64 && n >= 8) {
+        delta_product_reg<128, 64><<<heads, 128>>>(F(queries), F(keys), F(values), F(gates), F(fades), F(corrects), F(memory), F(speed), F(bias), F(weights),
+                                                   F(out), n, heads, updates, least, epsilon);
+    } else if (size == 128 && value_size == 128 && n >= 8) {
+        delta_product_reg<128, 128><<<heads, 128>>>(F(queries), F(keys), F(values), F(gates), F(fades), F(corrects), F(memory), F(speed), F(bias), F(weights),
+                                                    F(out), n, heads, updates, least, epsilon);
+    } else {
+        delta_product<<<heads, size>>>(F(queries), F(keys), F(values), F(gates), F(fades), F(corrects), F(memory), F(speed), F(bias), F(weights),
+                                       F(out), n, heads, size, value_size, updates, least, epsilon);
+    }
     return cudaGetLastError();
 }
 

@@ -185,8 +185,10 @@ uint32_t shim_write_ahead(const Allocation *to, uint64_t at, const uint8_t *from
     bool found = false;
     {
         std::lock_guard<std::mutex> own(pinned_lock);
-        for (const Range &range : pinned)
-            found |= from >= range.from && (size_t)(from - range.from) <= range.len && len <= range.len - (from - range.from);
+        for (const Range &range : pinned) {
+            uintptr_t p = (uintptr_t)from, base = (uintptr_t)range.from;
+            found |= p >= base && (size_t)(p - base) <= range.len && len <= range.len - (size_t)(p - base);
+        }
     }
     if (!found) return shim_write(to, at, from, len);
     std::lock_guard<std::mutex> own(lock_of(to->device));

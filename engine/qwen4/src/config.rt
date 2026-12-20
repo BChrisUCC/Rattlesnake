@@ -66,9 +66,12 @@ fn list(file: &Gguf, key: &str) -> Option<Vec<u64>> {
     }
     let mut numbers = Vec::new();
     for bytes in file.bytes(pair.value).chunks_exact(width) {
-        let mut number = 0;
+        let mut number = 0u64;
         for &byte in bytes.iter().rev() {
             number = number * 256 + byte as u64;
+        }
+        if (pair.kind == 5 && number >= 0x8000_0000) || (pair.kind == 11 && number >= 0x8000_0000_0000_0000) {
+            return None;
         }
         numbers.push(number);
     }
@@ -86,11 +89,14 @@ impl Config {
             Some(span) if file.bytes(span) == b"qwen4exp" => {}
             _ => return None,
         }
-        let blocks = size(file, "block_count")? - file.number(b"qwen4exp.nextn_predict_layers").unwrap_or(0) as usize;
+        let blocks = size(file, "block_count")?.checked_sub(file.number(b"qwen4exp.nextn_predict_layers").unwrap_or(0) as usize)?;
+        if blocks == 0 {
+            return None;
+        }
         let is_recurrent: Vec<bool> = list(file, "attention.recurrent_layers")?.iter().map(|&flag| flag != 0).collect();
         let ratios = list(file, "attention.compress_ratios")?;
         let table_blocks = list(file, "ple.layers")?;
-        if is_recurrent.len() < blocks || ratios.len() < blocks || table_blocks.len() != 1 {
+        if is_recurrent.len() < blocks || ratios.len() < blocks || table_blocks.len() != 1 || table_blocks[0] as usize >= blocks {
             return None;
         }
         // One group size has to serve all attention layers.
@@ -128,7 +134,11 @@ impl Config {
             experts_used: size(file, "expert_used_count")?,
             expert_size: size(file, "expert_feed_forward_length")?,
             table_block: table_blocks[0] as usize,
-            ngram: size(file, "ple.ngram_size")?,
+            ngram: {
+                let n = size(file, "ple.ngram_size")?;
+                if n < 2 { return None; }
+                n
+            },
             heads_per_ngram: size(file, "ple.heads_per_ngram")?,
             table_kernel: size(file, "ple.conv_kernel")?,
             table_width: size(file, "embedding_length_per_layer_input")?,

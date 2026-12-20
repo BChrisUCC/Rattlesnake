@@ -27,7 +27,7 @@ macro_rules! on_host {
             /// How many tokens it has, and what the blocks remember.
             type Sequence = (usize, $model::Sequence);
             type Mark = (usize, $model::Mark);
-            type Copy = $model::Copy;
+            type Copy = (usize, $model::Copy);
 
             #[unconfined]
             fn mark(&self, sequence: &(usize, $model::Sequence)) -> Result<(usize, $model::Mark), CardError> { Ok((sequence.0, sequence.1.mark())) }
@@ -38,12 +38,13 @@ macro_rules! on_host {
                 Ok(())
             }
             #[unconfined]
-            fn copy(&self, sequence: &(usize, $model::Sequence), tokens: usize) -> Result<$model::Copy, CardError> {
-                if tokens > sequence.0 { Err(CardError::TooLong) } else { Ok(sequence.1.copy(tokens)) }
+            fn copy(&self, sequence: &(usize, $model::Sequence), tokens: usize) -> Result<(usize, $model::Copy), CardError> {
+                if tokens > sequence.0 { Err(CardError::TooLong) } else { Ok((tokens, sequence.1.copy(tokens))) }
             }
             #[unconfined]
-            fn put_back(&self, sequence: &mut (usize, $model::Sequence), copy: &$model::Copy) -> Result<(), CardError> {
-                sequence.1.put_back(&self.model.config, copy);
+            fn put_back(&self, sequence: &mut (usize, $model::Sequence), copy: &(usize, $model::Copy)) -> Result<(), CardError> {
+                sequence.1.put_back(&self.model.config, &copy.1);
+                sequence.0 = copy.0;
                 Ok(())
             }
             fn mark_bytes(&self, sequence: &(usize, $model::Sequence)) -> usize { sequence.1.mark_bytes() }
@@ -58,6 +59,10 @@ macro_rules! on_host {
                 let mut budget = Budget::new(ram as usize);
                 model.load(&mut budget)?;
                 let output = model.output()?;
+                if !budget.reserve(output.bytes().len()) {
+                    return Err(CardError::Place("not enough RAM for the output weights"));
+                }
+                let batch = batch.max(1);
                 Ok(($name { model, output, counts: Counts::default(), batch, context, scores: Vec::new(), part: [Vec::with_capacity(batch)] }, None))
             }
 

@@ -361,17 +361,18 @@ impl Table {
     }
 
     /// From the rows in `found` and the streams to `gated`.
+    /// Reuses `gates`, `normed`, `y`, and `other`, which are all dead before `before_memory.run`.
     pub fn run(&self, config: &Config, s: &mut Scratch, recent: &Buffer, n: usize) -> Result<(), CardError> {
         let (tokens, streams, hidden) = (n as u32, config.streams as u32, config.hidden as u32);
-        self.key.multiply(&s.found, 0, &mut s.table_keys, 0, n as u64)?;
-        self.value.multiply(&s.found, 0, &mut s.table_values, 0, n as u64)?;
-        layers::norm(&s.table_keys, &self.key_norm, &s.table_keys, tokens, streams, hidden, config.epsilon)?;
-        layers::norm(&s.streams, &self.query_norm, &s.table_queries, tokens, streams, hidden, config.epsilon)?;
-        layers::table_gate(&s.table_keys, &s.table_queries, &s.table_values, &s.gated, tokens, streams, hidden)?;
+        self.key.multiply(&s.found, 0, &mut s.gates, 0, n as u64)?;
+        self.value.multiply(&s.found, 0, &mut s.y, 0, n as u64)?;
+        layers::norm(&s.gates, &self.key_norm, &s.gates, tokens, streams, hidden, config.epsilon)?;
+        layers::norm(&s.streams, &self.query_norm, &s.normed, tokens, streams, hidden, config.epsilon)?;
+        layers::table_gate(&s.gates, &s.normed, &s.y, &s.gated, tokens, streams, hidden)?;
         layers::norm(&s.gated, &self.conv_norm, &s.other, tokens, streams, hidden, config.epsilon)?;
         let wide = streams * hidden;
-        layers::convolve(&s.other, recent, &self.conv, &s.near, wide, tokens, wide, config.table_kernel as u32, config.ngram as u32)?;
-        layers::add(&s.gated, &s.near, tokens * wide)?;
+        layers::convolve(&s.other, recent, &self.conv, &s.gates, wide, tokens, wide, config.table_kernel as u32, config.ngram as u32)?;
+        layers::add(&s.gated, &s.gates, tokens * wide)?;
         Ok(())
     }
 }

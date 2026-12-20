@@ -40,11 +40,7 @@ pub struct Scratch {
     /// Slot 0 for each token, for the shared expert.
     pub zeros: Buffer,
     pub found: Buffer,
-    pub table_keys: Buffer,
-    pub table_queries: Buffer,
-    pub table_values: Buffer,
     pub gated: Buffer,
-    pub near: Buffer,
     pub other: Buffer,
     pub group: Group,
 }
@@ -57,8 +53,9 @@ pub fn most_and_chunks(config: &Config) -> (usize, usize) {
 
 impl Scratch {
     /// For up to `n` tokens at once, and texts of up to `context` tokens.
-    pub fn new(config: &Config, device: i32, n: usize, context: usize) -> Result<Scratch, CudaError> {
+    pub fn new(config: &Config, device: i32, n: usize, context: usize, has_table: bool) -> Result<Scratch, CudaError> {
         let floats = |each: usize| Buffer::floats(device, (n * each) as u64);
+        let table_floats = |each: usize| Buffer::floats(device, if has_table { (n * each) as u64 } else { 1 });
         // Attention takes turns with these.
         let few = |each: usize| Buffer::floats(device, (AT_ONCE as usize * each) as u64);
         let wide = config.hidden * config.streams;
@@ -97,13 +94,9 @@ impl Scratch {
             shared_scores: floats(1)?,
             shared_shares: floats(1)?,
             zeros: floats(1)?,
-            found: floats(config.table_sizes.len() * config.table_width)?,
-            table_keys: floats(wide)?,
-            table_queries: floats(wide)?,
-            table_values: floats(config.hidden)?,
-            gated: floats(wide)?,
-            near: floats(wide)?,
-            other: floats(wide)?,
+            found: table_floats(config.table_sizes.len() * config.table_width)?,
+            gated: table_floats(wide)?,
+            other: table_floats(wide)?,
             group: Group::new(device, n, config.experts_used, config.hidden)?,
         })
     }

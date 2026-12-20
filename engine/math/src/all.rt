@@ -130,15 +130,26 @@ pub fn convolve(x: &[f32], recent: &mut Vec<f32>, weights: &[f32], kernel: usize
         places.extend((0..wide).map(|c| weights[c * kernel + k]));
     }
     let mut out = room(x.len());
-    for token in 0..x.len() / wide {
-        let mut sum = zeros(wide);
-        for (k, weights) in places.chunks_exact(wide).enumerate() {
+    out.resize(x.len(), 0.0);
+    let tokens = x.len() / wide;
+    for token in 0..tokens {
+        let dst = &mut out[token * wide..(token + 1) * wide];
+        for (k, w) in places.chunks_exact(wide).enumerate() {
             let at = (token + k * step) * wide;
-            let mut part = copy(&all[at..at + wide]);
-            multiply_by(&mut part, weights);
-            add_scaled(&mut sum, &part, 1.0);
+            let src = &all[at..at + wide];
+            let mut i = 0;
+            while i + 8 <= wide {
+                let d = f32x8::from_slice(&dst[i..i + 8]);
+                let s = f32x8::from_slice(&src[i..i + 8]);
+                let wk = f32x8::from_slice(&w[i..i + 8]);
+                dst[i..i + 8].copy_from_slice(&s.mul_add(wk, d).to_array());
+                i += 8;
+            }
+            while i < wide {
+                dst[i] = src[i].mul_add(w[i], dst[i]);
+                i += 1;
+            }
         }
-        out.extend_from_slice(&sum);
     }
     recent.clear();
     recent.extend_from_slice(&all[all.len() - before * wide..]);

@@ -5,16 +5,27 @@
 
 // The best `used` experts of each token, the best first, and the lower number if two are equal. Their shares add up to 1.
 __global__ void route(const float *scores, const uint32_t *map, uint32_t *chosen, uint32_t *slots, float *shares, int experts, int used) {
-    __shared__ float share[8];
+    __shared__ float share[8], cached[512];
     __shared__ uint64_t top[8];
     int tid = threadIdx.x, warp = tid / 32;
     const float *own = scores + (size_t)blockIdx.x * experts;
     float best = -INFINITY;
-    for (int e = tid; e < experts; e += 256) best = fmaxf(best, own[e]);
+    for (int e = tid; e < experts; e += 256) {
+        float v = own[e];
+        if (!isnan(v)) best = fmaxf(best, v);
+    }
     for (int far = 16; far; far >>= 1) best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, far));
     if (tid % 32 == 0) share[warp] = best;
     __syncthreads();
     for (int w = 0; w < 8; w++) best = fmaxf(best, share[w]);
+    const bool use_cache = experts <= 512;
+    if (use_cache) {
+        for (int e = tid; e < experts; e += 256) {
+            float v = own[e];
+            cached[e] = isnan(v) ? 0.0f : (best == -INFINITY ? 0.0f : expf(v - best));
+        }
+        __syncthreads();
+    }
     uint64_t last = ~0ull;
     float first = 0, total = 0;
     uint32_t *to = chosen + (size_t)blockIdx.x * used;
@@ -22,7 +33,14 @@ __global__ void route(const float *scores, const uint32_t *map, uint32_t *chosen
     for (int u = 0; u < used; u++) {
         uint64_t mine = 0;
         for (int e = tid; e < experts; e += 256) {
-            uint64_t code = (uint64_t)__float_as_uint(expf(own[e] - best)) << 32 | (uint32_t)(experts - e);
+            float w;
+            if (use_cache) {
+                w = cached[e];
+            } else {
+                float v = own[e];
+                w = isnan(v) ? 0.0f : (best == -INFINITY ? 0.0f : expf(v - best));
+            }
+            uint64_t code = (uint64_t)__float_as_uint(w) << 32 | (uint32_t)(experts - e);
             if (code < last && code > mine) mine = code;
         }
         for (int far = 16; far; far >>= 1) {
@@ -42,7 +60,7 @@ __global__ void route(const float *scores, const uint32_t *map, uint32_t *chosen
             slots[(size_t)blockIdx.x * used + u] = map[expert];
         }
     }
-    if (tid < used) shares[(size_t)blockIdx.x * used + tid] = first / total;
+    if (tid < used) shares[(size_t)blockIdx.x * used + tid] = total > 0.0f ? first / total : 1.0f / (float)used;
 }
 
 // A row of one matrix, times a vector. For a warp.

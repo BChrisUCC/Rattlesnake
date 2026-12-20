@@ -24,9 +24,9 @@ impl Dense {
     }
 
     pub fn run(&self, config: &Config, workers: &mut Workers, x: &[f32]) -> Held<f32> {
-        // In parts, so that one thread doesn't do it for all tokens.
+        // Single expert ID so dense/shared weights are unpacked once per batch (Workers already shards rows across threads).
         let mut uses = room(x.len() / config.hidden);
-        uses.extend((0..x.len() / config.hidden).map(|token| (token / 8, token, 1.0f32)));
+        uses.extend((0..x.len() / config.hidden).map(|token| (0, token, 1.0f32)));
         let mut out = zeros(x.len());
         let done: Result<(), LoadError> = workers.add_chosen(&uses, |_| Ok(self.0.clone()), x, &mut out, config.hidden);
         done.expect("the expert is there");
@@ -116,12 +116,17 @@ impl Experts {
             ranks.extend(scores.iter().zip(&self.bias).map(|(&score, &bias)| score + bias));
             let mut order = room(config.experts);
             order.extend(0..config.experts);
+            if config.experts_used < order.len() {
+                order.select_nth_unstable_by(config.experts_used - 1, |&a, &b| ranks[b].total_cmp(&ranks[a]).then(a.cmp(&b)));
+                order.truncate(config.experts_used);
+            }
             order.sort_unstable_by(|&a, &b| ranks[b].total_cmp(&ranks[a]).then(a.cmp(&b)));
-            order.truncate(config.experts_used);
             let total: f32 = order.iter().map(|&expert| scores[expert]).sum();
+            let fallback = config.expert_scale / order.len().max(1) as f32;
             for &expert in order.iter() {
                 choices.push(expert as u16);
-                uses.push((expert, token, scores[expert] / total * config.expert_scale));
+                let share = if total > 0.0 { scores[expert] / total * config.expert_scale } else { fallback };
+                uses.push((expert, token, share));
             }
         }
         // The uses of an expert follow each other, in the order of the tokens.

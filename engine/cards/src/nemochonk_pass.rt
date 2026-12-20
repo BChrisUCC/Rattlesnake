@@ -283,8 +283,8 @@ fn run(
         block.input.mix(config, &s.streams, &s.x, n)?;
         if watches { trace.see(0, number, "mixer/in", &get(&s.x, n * hidden)?); }
 
-        // The experts read the streams from before the mixer. So this computer can start on its share, while the card
-        // runs the mixer, the shared expert and its own experts.
+        // Fetch routing metadata right after `routing.choose` (before the mixer) because synchronous D2H
+        // on stream 0 would otherwise wait for the mixer to finish before CPU misses can even be discovered.
         let mut misses = false;
         if let Work::Experts { before, routing, experts, .. } = &mut block.work {
             before.mix(config, &s.streams, &s.early, n)?;
@@ -347,8 +347,9 @@ fn run(
                     room.out.resize(room.x.len(), 0.0);
                     workers.add_chosen(&room.uses, |number| pool.expert(number), &room.x, &mut room.out, config.latent)?;
                     if on_card {
-                        put_floats(&mut s.other, &room.out, &mut room.bytes)?;
-                        gpu::layers::add(&s.sum, &s.other, (n * config.latent) as u32)?;
+                        // `s.small` is dead once GPU `experts.run` finishes before CPU misses add into `s.sum`.
+                        put_floats(&mut s.small, &room.out, &mut room.bytes)?;
+                        gpu::layers::add(&s.sum, &s.small, (n * config.latent) as u32)?;
                     } else {
                         put_floats(&mut s.sum, &room.out, &mut room.bytes)?;
                     }
@@ -446,7 +447,8 @@ impl Engine for NemoChonk {
                 pinned &= experts.pin(&Own(&config, pool))?;
             }
         }
-        if cut(blocks.iter().map(|block| block.card)).is_some() {
+        let overlaps = std::env::var("RATTLE_OVERLAP").map_or(true, |text| text != "0");
+        if overlaps && cut(blocks.iter().map(|block| block.card)).is_some() {
             for block in &mut blocks {
                 if let Work::Experts { experts, .. } = &mut block.work {
                     experts.do_all();
