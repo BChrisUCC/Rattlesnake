@@ -19,7 +19,7 @@ Scope for v1 (laser-focused — do NOT build deferred v2 features):
   2. **Mistral 5 NemoChonk-Nano-95B-A7B-Preview**, Unsloth `UD-Q4_K_XL` (49.7 GiB, 2 shards) — **second, Milestone 5b, only after Qwen4 works.** A hard NemoChonk problem must never block Qwen4.
      - `/mnt/Models/hub/models--unsloth--NemoChonk-Nano-95B-A7B-Preview-GGUF/snapshots/25d0e9572ce7fec24a70273d1b1e745f5f052290/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf`
      - `/mnt/Models/hub/models--unsloth--NemoChonk-Nano-95B-A7B-Preview-GGUF/snapshots/25d0e9572ce7fec24a70273d1b1e745f5f052290/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf`
-  *(Old SATA copies remain under `/mnt/Stuff/Models/hub/` pending owner OK to remove or symlink.)*
+  *(Old `/mnt/Stuff/Models/hub/blobs/` backing files are symlinked to these NVMe copies.)*
   **Both are required v1 deliverables:** the engine must run both of these GGUFs end to end and pass the gates on each.
   *(v2: DeepSeek-V4.1-Flash with its Engram sidecar and SSD expert streaming, and NemoChonk-Flash-422B. Keep the graph IR extensible for them, but do not implement their model-specific paths in v1.)*
 </role_and_mission>
@@ -49,7 +49,7 @@ Optimize memory placement, SIMD dispatch, thread scheduling, and kernel selectio
   1. **RTX 3060 Ti** (GA104, `sm_86`, 8 GiB GDDR6X, ~608 GB/s, PCIe 4.0): Tensor Cores (`FP16`/`BF16`/`INT8`/`INT4` `mma`), `__dp4a`. No native FP8/FP4.
   2. **Tesla P100 PCIe 12GB** (`sm_60`, 12 GiB HBM2, ~549 GB/s, PCIe 3.0): fast `FP16` (`half2`) and `FP32`. **No Tensor Cores, no `BF16`, no `__dp4a`, no native FP8/FP4.**
   - **Assume no peer-to-peer (P2P) between the two GPUs** (different generations, likely different root ports). All cross-GPU traffic goes **through pinned host RAM** (device→pinned host→device, overlapped with async streams). Milestone 0 checks `cudaDeviceCanAccessPeer` and reports; only use P2P if it is actually available and measured faster.
-- **Local model files:** exact paths are in `<role_and_mission>`. Verified NVMe copies now live on `/mnt/Models` (Samsung 980 PRO, 79 GiB free after copy on 2026-12-20). Old SATA copies on `/mnt/Stuff` (Samsung 870 EVO, 41 GiB free) remain untouched pending owner OK to delete or symlink.
+- **Local model files:** exact paths are in `<role_and_mission>`. Verified NVMe copies live on `/mnt/Models` (Samsung 980 PRO, 79 GiB free on 2026-12-20). The 4 old backing blobs under `/mnt/Stuff/Models/hub/blobs/` have been replaced with symlinks to `/mnt/Models/hub/` (`/mnt/Stuff` now has 124 GiB free).
 </target_hardware_profile>
 
 <rattle_install_and_ground_truth_rules>

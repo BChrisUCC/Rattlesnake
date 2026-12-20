@@ -19,7 +19,7 @@ The project and its repository are called **Rattlesnake** (owner, 2026-12-20). T
 - Agents: main work on Claude Opus; simple tasks (searches, boilerplate, running tests, log summaries) delegated to Sonnet subagents.
 - **Models (2026-12-18): Unsloth GGUFs of NemoChonk-Nano-95B-A7B-Preview and Qwen4-35B-A3B**, from `/mnt/Stuff/Models/hub/` (owner: "Use Unsloth Qwen4 and NemoChonk"). Qwen4 replaces DeepSeek-V4.1 in v1; DeepSeek (with Engram sidecar and SSD expert streaming) and NemoChonk-Flash-422B are deferred to v2. Previous versions: `PROMPT.md.bak-deepseek`, `PROGRESS.md.bak-deepseek`.
 - SSD streaming is not a v1 requirement: bounded `pread64` overflow only if Milestone 3 shows a model exceeds the VRAM + RAM cap. Qwen4's lookup table may live in RAM or on disk.
-- Models are copied to `/mnt/Models/hub/` (NVMe, verified by SHA-256 on 2026-12-20). Old SATA copies under `/mnt/Stuff/Models/hub/` are untouched pending owner OK to delete/symlink.
+- Models are on `/mnt/Models/hub/` (NVMe, verified by SHA-256 on 2026-12-20). The 4 backing blobs under `/mnt/Stuff/Models/hub/blobs/` were replaced with symlinks to `/mnt/Models/hub/` (freed 83 GiB on `/mnt/Stuff`, now 124G free).
 - **Mismatch report accepted (owner, 2026-12-18)**, see `docs/MISMATCH.md`:
   - Weights are read with `pread64`. `mlock` and thread pinning go in the C shim.
   - The CUDA binary links libc, and its verdict covers MIR only, with the C code trusted.
@@ -147,10 +147,9 @@ Nothing blocks v1.0. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-20)
-All six planned workstreams are complete. Optional follow-ups:
-1. Delete or symlink the old SATA model copies under `/mnt/Stuff/Models/hub/` once the owner confirms (saves ~83 GiB on `/mnt/Stuff`).
-2. Qwen4 native MTP drafting (block 40, `blk.40.nextn.*`, ~530 MiB VRAM) reusing the on-card `Snap` verify loop added in Workstream 6.2.
-3. v2 models (`PROMPT.md`): DeepSeek-V4.1-Flash (Engram + NVMe expert streaming) and NemoChonk-Flash-422B.
+All six planned workstreams and the SATA→NVMe symlink cleanup are complete. Optional follow-ups:
+1. Qwen4 native MTP drafting (block 40, `blk.40.nextn.*`, ~530 MiB VRAM) reusing the on-card `Snap` verify loop added in Workstream 6.2.
+2. v2 models (`PROMPT.md`): DeepSeek-V4.1-Flash (Engram + NVMe expert streaming) and NemoChonk-Flash-422B.
 
 ### Faster prefill (`MXFP4` Tensor Cores, `batch=1024`) & suffix speculative decode (2026-12-20)
 - **`MXFP4` INT8 Tensor Core grouped MoE kernels (`engine/gpu/shim/grouped.cu`, commit `8853998`):**
@@ -181,7 +180,7 @@ Added OpenAI and Anthropic tool calling using the existing chat encoders (`engin
 - `tools/check_server.py`: **44/44 pass** on both Qwen4 (61.1 tok/s decode, 0 swap) and NemoChonk (42.2 tok/s decode, 0 swap).
 
 ### NVMe move (2026-12-20)
-Both models (~83 GiB, resolved with `rsync -aL`) were copied to `/mnt/Models/hub/` and verified byte-for-byte via `sha256sum` against the HF blob hashes (`d37d1909…`, `419b9385…`, `acaa1922…`, `c874ab8b…`). All 7 scripts point to `/mnt/Models/hub/`. `/mnt/Models` has 79G free; `/mnt/Stuff` has 41G free (28.8G freed by deleting temp `tests/golden/ws2_*` and `ws3_*`). Old SATA copies under `/mnt/Stuff/Models/hub/` remain untouched pending owner OK.
+Both models (~83 GiB, resolved with `rsync -aL`) were copied to `/mnt/Models/hub/` and verified byte-for-byte via `sha256sum` against the HF blob hashes (`d37d1909…`, `419b9385…`, `acaa1922…`, `c874ab8b…`). All 7 scripts point to `/mnt/Models/hub/`. The 4 backing blobs under `/mnt/Stuff/Models/hub/blobs/` were replaced with symlinks to `/mnt/Models/hub/`, leaving all old snapshot paths working transparently. `/mnt/Models` has 79G free; `/mnt/Stuff` has 124G free (28.8G from temp `tests/golden/ws2_*`/`ws3_*` + 83G from SATA blobs).
 
 | 2,200 tok, batch 512, dual GPU | Qwen4 SATA | Qwen4 NVMe | NemoChonk SATA | NemoChonk NVMe |
 |---|---|---|---|---|

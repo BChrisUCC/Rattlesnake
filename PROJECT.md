@@ -39,9 +39,6 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 | Post-`v1.0` (2026-12-20) | Hardening & RAII guards (`tools/check_ffi.py` 51/51), zero-alloc fix in Qwen4 table lookup, NVMe model move (SHA-256 verified, 4.2×–4.4× faster loads), OpenAI/Anthropic tool calling (`tools/check_tools.py` 9/9 on both models), `MXFP4` INT8 Tensor Core grouped MoE kernels (2.5× faster on card 0), default `--batch-size 1024`, and opt-in `--draft ngram` speculative decode with lazy on-card `Snap` rollback |
 
 ## Still to do
-**Pending confirmation**
-- Delete or symlink the old SATA model copies under `/mnt/Stuff/Models/hub/` (~83 GiB) once the owner confirms.
-
 **Optional next, not decided**
 - Qwen4 native MTP drafting (block 40, `blk.40.nextn.*`, ~530 MiB VRAM), reusing the on-card `Snap` verify/rollback loop.
 - NemoChonk CPU-only 10,000-token perplexity (~18 min; CPU 24-prompt gates, CPU 24/24 greedy, and dual-GPU 10k perplexity all pass).
@@ -78,4 +75,4 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 | Text to tokens and back, choosing the next one | `tokenizer`, `chat`, `sampling` |
 | Server and remembered chats | `http`, `json`, `serve`, `reuse` |
 
-The model files are outside of this folder, in `/mnt/Models/hub` (NVMe copy; old SATA copy in `/mnt/Stuff/Models/hub`), and Rattle is in `/mnt/Stuff/rattle`.
+The model files are outside of this folder, in `/mnt/Models/hub` (NVMe; old `/mnt/Stuff/Models/hub` paths symlink to them), and Rattle is in `/mnt/Stuff/rattle`.
