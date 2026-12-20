@@ -21,6 +21,9 @@ pub struct Speaker {
     /// The tokens around the model's thoughts.
     pub opens: u32,
     pub closes: u32,
+    /// The tokens that mark tool calls (Qwen4: `<tool_call>`/`</tool_call>`, NemoChonk: `[TOOL_CALLS]`/`[ARGS]`).
+    pub tool_open: u32,
+    pub tool_close: u32,
     /// How many tokens a text may have.
     pub context: usize,
     /// What the file recommends, or plain drawing.
@@ -31,9 +34,9 @@ impl Speaker {
     /// `None` if the file isn't one of the two models, or lacks what they have.
     pub fn new(file: &Gguf, context: usize) -> Option<Speaker> {
         let text = |key: &[u8]| Some(String::from_utf8_lossy(file.bytes_if_in(file.text(key)?)?).into_owned());
-        let (family, opens, closes, ends) = match text(b"general.architecture")?.as_str() {
-            "qwen4exp" => (Family::Qwen4, "<think>", "</think>", vec!["<|im_end|>", "<|endoftext|>"]),
-            "nemochonk" => (Family::NemoChonk, "[THINK]", "[/THINK]", vec!["</s>"]),
+        let (family, opens, closes, tool_open, tool_close, ends) = match text(b"general.architecture")?.as_str() {
+            "qwen4exp" => (Family::Qwen4, "<think>", "</think>", "<tool_call>", "</tool_call>", vec!["<|im_end|>", "<|endoftext|>"]),
+            "nemochonk" => (Family::NemoChonk, "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", vec!["</s>"]),
             _ => return None,
         };
         let tokenizer = Tokenizer::load(file).ok()?;
@@ -43,6 +46,7 @@ impl Speaker {
             if tokens.len() == 1 { Some(tokens[0]) } else { None }
         };
         let (opens, closes) = (one(opens)?, one(closes)?);
+        let (tool_open, tool_close) = (one(tool_open)?, one(tool_close)?);
         let mut all = Vec::new();
         for mark in ends {
             all.push(one(mark)?);
@@ -57,14 +61,14 @@ impl Speaker {
             min_p: 0.0,
         };
         let name = text(b"general.name").unwrap_or_else(|| String::from("local-model"));
-        Some(Speaker { family, name, tokenizer, ends: all, opens, closes, context, settings })
+        Some(Speaker { family, name, tokenizer, ends: all, opens, closes, tool_open, tool_close, context, settings })
     }
 
     /// The conversation's tokens, up to where the model's answer starts. `None` if the model can't be asked like that.
-    pub fn conversation(&self, messages: &[Message], effort: Effort) -> Option<Vec<u32>> {
+    pub fn conversation(&self, messages: &[Message], tools: &[String], effort: Effort) -> Option<Vec<u32>> {
         match self.family {
-            Family::Qwen4 => Some(chat::encode(&self.tokenizer, messages, &[], effort, true, false)),
-            Family::NemoChonk => chat::encode_nemochonk(&self.tokenizer, messages, &[], effort, None),
+            Family::Qwen4 => Some(chat::encode(&self.tokenizer, messages, tools, effort, true, false)),
+            Family::NemoChonk => chat::encode_nemochonk(&self.tokenizer, messages, tools, effort, None),
         }
     }
 

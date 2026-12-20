@@ -2,7 +2,7 @@
 //! Requests and answers in the forms of OpenAI and Anthropic.
 
 use crate::speaker::{Family, Speaker};
-use chat::{Effort, Message, Role};
+use chat::{Call, Effort, Message, Role};
 use json::Value;
 use sampling::Settings;
 
@@ -28,6 +28,8 @@ pub struct Ask {
     pub counts: bool,
     /// Whether what is known of earlier texts may be used. llama.cpp's name for it is `cache_prompt`.
     pub reuses: bool,
+    /// Whether tool declarations were sent in this request (enables tool-call output parsing).
+    pub has_tools: bool,
 }
 
 fn string(value: &Value) -> Option<String> {
@@ -76,9 +78,98 @@ fn strings(body: &Value, name: &str) -> Result<Vec<String>, String> {
     }
 }
 
-/// The parts of a message: its text, and its thoughts.
-fn content(value: Option<&Value>) -> Result<(Vec<String>, String), String> {
-    let (mut texts, mut thoughts) = (Vec::new(), String::new());
+fn write_json(value: &Value) -> String {
+    let mut out = Vec::new();
+    value.write(&mut out);
+    String::from_utf8(out).unwrap_or_else(|_| String::from("{}"))
+}
+
+fn parse_tool_arguments(obj: &Value) -> (String, Vec<(String, String)>) {
+    let raw = write_json(obj);
+    let mut args = Vec::new();
+    if let Value::Object(pairs) = obj {
+        for (k, v) in pairs {
+            if let Ok(key) = String::from_utf8(k.clone()) {
+                let val = match v {
+                    Value::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                    _ => write_json(v),
+                };
+                args.push((key, val));
+            }
+        }
+    }
+    (raw, args)
+}
+
+fn parse_tool_definitions(form: Form, body: &Value) -> Result<Vec<String>, String> {
+    let Some(value) = field(body, "tools") else { return Ok(Vec::new()) };
+    let Some(items) = value.list() else { return Err(String::from("`tools` has to be a list")) };
+    let mut tools = Vec::with_capacity(items.len());
+    for item in items {
+        if !matches!(item, Value::Object(_)) {
+            return Err(String::from("each tool has to be an object"));
+        }
+        if form == Form::Messages {
+            let Some(name) = field(item, "name").and_then(string) else {
+                return Err(String::from("each tool needs a `name`"));
+            };
+            if name.is_empty() {
+                return Err(String::from("a tool `name` can't be empty"));
+            }
+            let mut fn_obj = Vec::new();
+            fn_obj.push((b"name".to_vec(), Value::Text(name.into_bytes())));
+            if let Some(desc) = field(item, "description").and_then(string) {
+                fn_obj.push((b"description".to_vec(), Value::Text(desc.into_bytes())));
+            }
+            let params = field(item, "input_schema").cloned().unwrap_or_else(|| Value::Object(Vec::new()));
+            fn_obj.push((b"parameters".to_vec(), params));
+            let wrapped = Value::Object(vec![
+                (b"type".to_vec(), Value::Text(b"function".to_vec())),
+                (b"function".to_vec(), Value::Object(fn_obj)),
+            ]);
+            tools.push(write_json(&wrapped));
+        } else {
+            let kind = field(item, "type").and_then(string);
+            if kind.as_deref() != Some("function") {
+                return Err(String::from("each tool has to have `type`: `function`"));
+            }
+            let Some(function) = field(item, "function") else {
+                return Err(String::from("each tool needs a `function` object"));
+            };
+            let Some(name) = field(function, "name").and_then(string) else {
+                return Err(String::from("each tool function needs a `name`"));
+            };
+            if name.is_empty() {
+                return Err(String::from("a tool function `name` can't be empty"));
+            }
+            tools.push(write_json(item));
+        }
+    }
+    Ok(tools)
+}
+
+fn parse_tool_choice_allows_tools(body: &Value) -> Result<bool, String> {
+    let Some(value) = field(body, "tool_choice") else { return Ok(true) };
+    match value {
+        Value::Text(_) => match string(value).as_deref() {
+            Some("auto") => Ok(true),
+            Some("none") => Ok(false),
+            Some(other) => Err(format!("`tool_choice` `{other}` isn't supported; only `auto` or `none`")),
+            None => Err(String::from("`tool_choice` has to be valid UTF-8")),
+        },
+        Value::Object(_) => match field(value, "type").and_then(string).as_deref() {
+            Some("auto") => Ok(true),
+            Some("none") => Ok(false),
+            Some(other) => Err(format!("`tool_choice.type` `{other}` isn't supported; only `auto` or `none`")),
+            None => Err(String::from("`tool_choice` needs a `type`")),
+        },
+        _ => Err(String::from("`tool_choice` has to be a string or an object")),
+    }
+}
+
+/// The parts of a message: its text, thoughts, assistant tool calls, and Anthropic tool results.
+fn content(value: Option<&Value>) -> Result<(Vec<String>, String, Vec<Call>, Vec<(String, Vec<String>)>), String> {
+    let (mut texts, mut thoughts, mut calls, mut results) = (Vec::new(), String::new(), Vec::new(), Vec::new());
     match value {
         None | Some(Value::Null) => {}
         Some(Value::Text(_)) => texts.push(string(value.unwrap()).ok_or("a text isn't UTF-8")?),
@@ -88,6 +179,21 @@ fn content(value: Option<&Value>) -> Result<(Vec<String>, String), String> {
                 match part("type").as_deref() {
                     Some("text") => texts.push(part("text").ok_or("a text part has no `text`")?),
                     Some("thinking") => thoughts.push_str(&part("thinking").ok_or("a thinking part has no `thinking`")?),
+                    Some("tool_use") => {
+                        let name = part("name").ok_or("a `tool_use` part has no `name`")?;
+                        let id = part("id");
+                        let input = field(item, "input").cloned().unwrap_or_else(|| Value::Object(Vec::new()));
+                        if !matches!(input, Value::Object(_)) {
+                            return Err(String::from("a `tool_use` `input` has to be an object"));
+                        }
+                        let (json, arguments) = parse_tool_arguments(&input);
+                        calls.push(Call { id, name, json, arguments });
+                    }
+                    Some("tool_result") => {
+                        let call_id = part("tool_use_id").ok_or("a `tool_result` part has no `tool_use_id`")?;
+                        let (res_texts, _, _, _) = content(field(item, "content"))?;
+                        results.push((call_id, res_texts));
+                    }
                     Some(kind) => return Err(format!("parts of the type `{kind}` aren't supported, only text")),
                     None => return Err(String::from("a part of `content` has no `type`")),
                 }
@@ -95,14 +201,16 @@ fn content(value: Option<&Value>) -> Result<(Vec<String>, String), String> {
         }
         _ => return Err(String::from("`content` has to be a string or a list of parts")),
     }
-    Ok((texts, thoughts))
+    Ok((texts, thoughts, calls, results))
 }
 
 fn conversation(body: &Value) -> Result<Vec<Message>, String> {
-    let message = |role: Role, content: Vec<String>, reasoning: String| Message { role, content, reasoning, calls: Vec::new(), call_id: None };
+    let message = |role: Role, content: Vec<String>, reasoning: String, calls: Vec<Call>, call_id: Option<String>| {
+        Message { role, content, reasoning, calls, call_id }
+    };
     let mut all = Vec::new();
     if let Some(system) = field(body, "system") {
-        all.push(message(Role::System, content(Some(system))?.0, String::new()));
+        all.push(message(Role::System, content(Some(system))?.0, String::new(), Vec::new(), None));
     }
     let Some(items) = field(body, "messages").and_then(|value| value.list()) else { return Err(String::from("`messages` has to be a list")) };
     for item in items {
@@ -110,17 +218,39 @@ fn conversation(body: &Value) -> Result<Vec<Message>, String> {
             Some("system" | "developer") => Role::System,
             Some("user") => Role::User,
             Some("assistant") => Role::Assistant,
+            Some("tool") => Role::Tool,
             Some(other) => return Err(format!("the role `{other}` isn't supported")),
             None => return Err(String::from("a message has no `role`")),
         };
-        if let Some(calls) = field(item, "tool_calls") {
-            match calls {
-                Value::List(items) if items.is_empty() => {}
+        let (texts, mut thoughts, mut calls, results) = content(item.get(b"content"))?;
+        if let Some(raw_calls) = field(item, "tool_calls") {
+            match raw_calls {
                 Value::Null => {}
-                _ => return Err(String::from("calls of tools aren't supported")),
+                Value::List(list) => {
+                    for call in list {
+                        let id = field(call, "id").and_then(string);
+                        let function = field(call, "function").ok_or("a tool call has no `function`")?;
+                        let name = field(function, "name").and_then(string).ok_or("a tool call has no `function.name`")?;
+                        let args_obj = match field(function, "arguments") {
+                            None | Some(Value::Null) => Value::Object(Vec::new()),
+                            Some(Value::Text(_)) => {
+                                let arg_str = string(field(function, "arguments").unwrap()).ok_or("tool call `arguments` isn't UTF-8")?;
+                                if arg_str.trim().is_empty() {
+                                    Value::Object(Vec::new())
+                                } else {
+                                    json::parse(arg_str.as_bytes()).ok_or("tool call `arguments` isn't valid JSON")?
+                                }
+                            }
+                            Some(obj @ Value::Object(_)) => obj.clone(),
+                            _ => return Err(String::from("tool call `arguments` has to be a JSON string or object")),
+                        };
+                        let (json, arguments) = parse_tool_arguments(&args_obj);
+                        calls.push(Call { id, name, json, arguments });
+                    }
+                }
+                _ => return Err(String::from("`tool_calls` has to be a list")),
             }
         }
-        let (texts, mut thoughts) = content(item.get(b"content"))?;
         if let Some(reasoning) = field(item, "reasoning_content") {
             if let Some(text) = string(reasoning) {
                 if thoughts.is_empty() {
@@ -130,11 +260,21 @@ fn conversation(body: &Value) -> Result<Vec<Message>, String> {
                 }
             }
         }
-        all.push(message(role, texts, thoughts));
+        let call_id = if role == Role::Tool { field(item, "tool_call_id").and_then(string) } else { None };
+        if role == Role::User && !results.is_empty() {
+            for (res_id, res_texts) in results {
+                all.push(message(Role::Tool, res_texts, String::new(), Vec::new(), Some(res_id)));
+            }
+            if !texts.is_empty() {
+                all.push(message(Role::User, texts, thoughts, Vec::new(), None));
+            }
+        } else {
+            all.push(message(role, texts, thoughts, calls, call_id));
+        }
     }
     match all.last() {
-        Some(last) if last.role == Role::User => Ok(all),
-        _ => Err(String::from("the last message has to be the user's")),
+        Some(last) if last.role == Role::User || last.role == Role::Tool => Ok(all),
+        _ => Err(String::from("the last message has to be the user's or a tool result")),
     }
 }
 
@@ -195,7 +335,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
         return Err(String::from("the body has to be an object"));
     }
     // Better refused than silently left out.
-    for name in ["tools", "functions", "logprobs", "logit_bias", "suffix"] {
+    for name in ["functions", "logprobs", "logit_bias", "suffix"] {
         match field(body, name) {
             None | Some(Value::Null) | Some(Value::Bool(false)) => {}
             Some(Value::List(items)) if items.is_empty() => {}
@@ -226,14 +366,17 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
     if whole(body, "n")?.unwrap_or(1) != 1 {
         return Err(String::from("`n` can only be 1"));
     }
-    let (tokens, thinking) = if form == Form::Completion {
+    let (tokens, thinking, has_tools) = if form == Form::Completion {
         let Some(prompt) = field(body, "prompt").and_then(string) else { return Err(String::from("`prompt` has to be a string")) };
-        (speaker.plain(&prompt), false)
+        (speaker.plain(&prompt), false, false)
     } else {
+        let allow_tools = parse_tool_choice_allows_tools(body)?;
+        let tools = if allow_tools { parse_tool_definitions(form, body)? } else { Vec::new() };
+        let has_tools = !tools.is_empty();
         let messages = conversation(body)?;
-        let tokens = speaker.conversation(&messages, effort(form, body, speaker.family)?).ok_or("the model can't be asked like that")?;
+        let tokens = speaker.conversation(&messages, &tools, effort(form, body, speaker.family)?).ok_or("the model can't be asked like that")?;
         let thinking = speaker.starts_thinking(&tokens);
-        (tokens, thinking)
+        (tokens, thinking, has_tools)
     };
     if tokens.is_empty() {
         return Err(String::from("the prompt is empty"));
@@ -270,6 +413,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
         },
         most,
         reuses: field(body, "cache_prompt").is_none() || truth(body, "cache_prompt")?,
+        has_tools,
         stops: {
             let list = strings(body, if form == Form::Messages { "stop_sequences" } else { "stop" })?;
             if list.len() > 64 || list.iter().any(|s| s.len() > 256) {

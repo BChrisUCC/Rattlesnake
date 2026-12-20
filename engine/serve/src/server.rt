@@ -2,7 +2,7 @@
 //! The server. Each connection has a thread and brings one request.
 
 use crate::api::{Ask, Form, failure, quoted, understand};
-use crate::output::{Output, Piece};
+use crate::output::{Output, Piece, ToolCall};
 use crate::line::events;
 use crate::run::{End, Event, Job, Numbers};
 use crate::speaker::Speaker;
@@ -258,6 +258,8 @@ struct Teller<'a> {
     /// For Anthropic's form: how many blocks were begun, and whether the open one has thoughts.
     blocks: usize,
     open: Option<bool>,
+    /// For OpenAI's streaming form: how many tool calls were streamed so far.
+    tool_index: usize,
 }
 
 impl Teller<'_> {
@@ -293,29 +295,62 @@ impl Teller<'_> {
 
     #[unconfined]
     fn piece(&mut self, piece: &Piece) -> std::io::Result<()> {
-        let (text, thinks) = match piece { Piece::Thought(text) => (quoted(text), true), Piece::Text(text) => (quoted(text), false) };
-        match self.form {
-            Form::Chat => {
-                let name = if thinks { "reasoning_content" } else { "content" };
-                let data = self.chunk(&format!("{{\"index\":0,\"delta\":{{\"{name}\":{text}}},\"finish_reason\":null}}"), "");
-                self.send("", &data)
-            }
-            Form::Completion => {
-                let data = self.chunk(&format!("{{\"index\":0,\"text\":{text},\"logprobs\":null,\"finish_reason\":null}}"), "");
-                self.send("", &data)
-            }
-            Form::Messages => {
-                if self.open != Some(thinks) {
-                    self.close()?;
-                    let block = if thinks { "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}" } else { "{\"type\":\"text\",\"text\":\"\"}" };
-                    let data = format!("{{\"type\":\"content_block_start\",\"index\":{},\"content_block\":{block}}}", self.blocks);
-                    self.send("content_block_start", &data)?;
-                    self.open = Some(thinks);
-                    self.blocks += 1;
+        match piece {
+            Piece::ToolCall(call) => {
+                let id = quoted(&call.id);
+                let name = quoted(&call.name);
+                match self.form {
+                    Form::Chat => {
+                        let args = quoted(&call.arguments);
+                        let index = self.tool_index;
+                        self.tool_index += 1;
+                        let data = self.chunk(
+                            &format!("{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{index},\"id\":{id},\"type\":\"function\",\"function\":{{\"name\":{name},\"arguments\":{args}}}}}]}},\"finish_reason\":null}}"),
+                            "",
+                        );
+                        self.send("", &data)
+                    }
+                    Form::Completion => Ok(()),
+                    Form::Messages => {
+                        self.close()?;
+                        let index = self.blocks;
+                        self.blocks += 1;
+                        let start_data = format!("{{\"type\":\"content_block_start\",\"index\":{index},\"content_block\":{{\"type\":\"tool_use\",\"id\":{id},\"name\":{name},\"input\":{{}}}}}}");
+                        self.send("content_block_start", &start_data)?;
+                        let delta_data = format!("{{\"type\":\"content_block_delta\",\"index\":{index},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{}}}}}", quoted(&call.arguments));
+                        self.send("content_block_delta", &delta_data)?;
+                        let stop_data = format!("{{\"type\":\"content_block_stop\",\"index\":{index}}}");
+                        self.send("content_block_stop", &stop_data)
+                    }
                 }
-                let (kind, name) = if thinks { ("thinking_delta", "thinking") } else { ("text_delta", "text") };
-                let data = format!("{{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"{kind}\",\"{name}\":{text}}}}}", self.blocks - 1);
-                self.send("content_block_delta", &data)
+            }
+            Piece::Thought(text) | Piece::Text(text) => {
+                let thinks = matches!(piece, Piece::Thought(_));
+                let text = quoted(text);
+                match self.form {
+                    Form::Chat => {
+                        let name = if thinks { "reasoning_content" } else { "content" };
+                        let data = self.chunk(&format!("{{\"index\":0,\"delta\":{{\"{name}\":{text}}},\"finish_reason\":null}}"), "");
+                        self.send("", &data)
+                    }
+                    Form::Completion => {
+                        let data = self.chunk(&format!("{{\"index\":0,\"text\":{text},\"logprobs\":null,\"finish_reason\":null}}"), "");
+                        self.send("", &data)
+                    }
+                    Form::Messages => {
+                        if self.open != Some(thinks) {
+                            self.close()?;
+                            let block = if thinks { "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}" } else { "{\"type\":\"text\",\"text\":\"\"}" };
+                            let data = format!("{{\"type\":\"content_block_start\",\"index\":{},\"content_block\":{block}}}", self.blocks);
+                            self.send("content_block_start", &data)?;
+                            self.open = Some(thinks);
+                            self.blocks += 1;
+                        }
+                        let (kind, name) = if thinks { ("thinking_delta", "thinking") } else { ("text_delta", "text") };
+                        let data = format!("{{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"{kind}\",\"{name}\":{text}}}}}", self.blocks - 1);
+                        self.send("content_block_delta", &data)
+                    }
+                }
             }
         }
     }
@@ -364,7 +399,7 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
     let read = ask.tokens.len();
     let mut teller = Teller {
         form: ask.form, id: format!("{kind}_{:x}{number:x}", now.as_micros()), name: quoted(&shared.speaker.name), created: now.as_secs(), stream, read, known: 0,
-        blocks: 0, open: None,
+        blocks: 0, open: None, tool_index: 0,
     };
     let (events, heard) = events(ask.most);
     let job = Job {
@@ -373,8 +408,8 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
     if jobs.send(job).is_err() {
         return respond(teller.stream, 500, "application/json", &failure(ask.form, "the engine has stopped", true));
     }
-    let mut output = Output::new(&shared.speaker, ask.stops, ask.thinking, ask.form != Form::Completion);
-    let (mut written, mut begun, mut pieces, mut end) = (0, false, Vec::new(), End::Full);
+    let mut output = Output::new(&shared.speaker, ask.stops, ask.thinking, ask.form != Form::Completion, ask.has_tools, &teller.id);
+    let (mut written, mut begun, mut pieces, mut end, mut saw_tool_call) = (0, false, Vec::new(), End::Full, false);
     loop {
         let event = heard.next().unwrap_or(Event::Failed(String::from("the engine has stopped")));
         let new = match event {
@@ -395,6 +430,9 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
                 return if begun { teller.send("error", &text) } else { respond(teller.stream, 500, "application/json", &text) };
             }
         };
+        if new.iter().any(|piece| matches!(piece, Piece::ToolCall(_))) {
+            saw_tool_call = true;
+        }
         if ask.streams {
             if !begun {
                 teller.start()?;
@@ -413,25 +451,42 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
     }
     drop(heard);
     let stop = output.stopped.as_ref().map_or(String::from("null"), |stop| quoted(stop));
-    let reason = match (ask.form, output.stopped.is_some(), end) {
-        (Form::Messages, true, _) => "stop_sequence",
-        (Form::Messages, _, End::Finished) => "end_turn",
-        (Form::Messages, _, End::Full) => "max_tokens",
-        (_, true, _) | (_, _, End::Finished) => "stop",
+    let reason = match (ask.form, output.stopped.is_some(), saw_tool_call, end) {
+        (Form::Messages, true, _, _) => "stop_sequence",
+        (Form::Messages, _, true, End::Finished) => "tool_use",
+        (Form::Messages, _, _, End::Finished) => "end_turn",
+        (Form::Messages, _, _, End::Full) => "max_tokens",
+        (_, true, _, _) => "stop",
+        (Form::Chat, _, true, End::Finished) => "tool_calls",
+        (_, _, _, End::Finished) => "stop",
         _ => "length",
     };
     if ask.streams {
         return teller.finish(reason, &stop, written, ask.counts);
     }
-    let (mut thoughts, mut text) = (String::new(), String::new());
+    let (mut thoughts, mut text, mut tool_calls): (String, String, Vec<&ToolCall>) = (String::new(), String::new(), Vec::new());
     for piece in &pieces {
-        match piece { Piece::Thought(part) => thoughts.push_str(part), Piece::Text(part) => text.push_str(part) }
+        match piece {
+            Piece::Thought(part) => thoughts.push_str(part),
+            Piece::Text(part) => text.push_str(part),
+            Piece::ToolCall(call) => tool_calls.push(call),
+        }
     }
     let (id, name, created) = (&teller.id, &teller.name, teller.created);
     let body = match ask.form {
         Form::Chat => {
             let reasoning = if thoughts.is_empty() { String::new() } else { format!(",\"reasoning_content\":{}", quoted(&thoughts)) };
-            format!("{{\"id\":\"{id}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":{name},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{reasoning}}},\"logprobs\":null,\"finish_reason\":\"{reason}\"}}],\"usage\":{}}}", quoted(&text), usage(read, teller.known, written))
+            let content_json = if text.is_empty() && !tool_calls.is_empty() { String::from("null") } else { quoted(&text) };
+            let calls_json = if tool_calls.is_empty() {
+                String::new()
+            } else {
+                let items: Vec<String> = tool_calls
+                    .iter()
+                    .map(|c| format!("{{\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}", quoted(&c.id), quoted(&c.name), quoted(&c.arguments)))
+                    .collect();
+                format!(",\"tool_calls\":[{}]", items.join(","))
+            };
+            format!("{{\"id\":\"{id}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":{name},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_json}{reasoning}{calls_json}}},\"logprobs\":null,\"finish_reason\":\"{reason}\"}}],\"usage\":{}}}", usage(read, teller.known, written))
         }
         Form::Completion => format!("{{\"id\":\"{id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":{name},\"choices\":[{{\"index\":0,\"text\":{},\"logprobs\":null,\"finish_reason\":\"{reason}\"}}],\"usage\":{}}}", quoted(&text), usage(read, teller.known, written)),
         Form::Messages => {
@@ -441,6 +496,9 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
             }
             if !text.is_empty() {
                 blocks.push(format!("{{\"type\":\"text\",\"text\":{}}}", quoted(&text)));
+            }
+            for c in &tool_calls {
+                blocks.push(format!("{{\"type\":\"tool_use\",\"id\":{},\"name\":{},\"input\":{}}}", quoted(&c.id), quoted(&c.name), c.arguments));
             }
             format!("{{\"id\":\"{id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":{name},\"content\":[{}],\"stop_reason\":\"{reason}\",\"stop_sequence\":{stop},\"usage\":{{\"input_tokens\":{},\"cache_read_input_tokens\":{},\"cache_creation_input_tokens\":0,\"output_tokens\":{written}}}}}", blocks.join(","), read - teller.known, teller.known)
         }

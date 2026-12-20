@@ -1,12 +1,21 @@
 #![dialect(Rust)]
 //! Turns the model's tokens into text, as they come.
 
-use crate::speaker::Speaker;
+use crate::speaker::{Family, Speaker};
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// Valid JSON object string representing the call arguments.
+    pub arguments: String,
+}
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Piece {
     Thought(String),
     Text(String),
+    ToolCall(ToolCall),
 }
 
 pub struct Output<'a> {
@@ -15,6 +24,13 @@ pub struct Output<'a> {
     thinking: bool,
     /// Without this, marks of thoughts are left out like other control tokens.
     splits: bool,
+    tools: bool,
+    tool_prefix: String,
+    call_count: usize,
+    in_tool: bool,
+    in_args: bool,
+    tool_name: String,
+    tool_buf: String,
     /// Bytes that don't make a whole character yet.
     bytes: Vec<u8>,
     /// Text that may be the start of a stop.
@@ -28,9 +44,26 @@ pub struct Output<'a> {
 }
 
 impl<'a> Output<'a> {
-    pub fn new(speaker: &'a Speaker, stops: Vec<String>, thinking: bool, splits: bool) -> Output<'a> {
+    pub fn new(speaker: &'a Speaker, stops: Vec<String>, thinking: bool, splits: bool, tools: bool, tool_prefix: &str) -> Output<'a> {
         let stops = stops.into_iter().filter(|stop| !stop.is_empty()).collect();
-        Output { speaker, stops, thinking, splits, bytes: Vec::new(), held: String::new(), trims: false, trim_newlines: 0, stopped: None }
+        Output {
+            speaker,
+            stops,
+            thinking,
+            splits,
+            tools,
+            tool_prefix: String::from(tool_prefix),
+            call_count: 0,
+            in_tool: false,
+            in_args: false,
+            tool_name: String::new(),
+            tool_buf: String::new(),
+            bytes: Vec::new(),
+            held: String::new(),
+            trims: false,
+            trim_newlines: 0,
+            stopped: None,
+        }
     }
 
     pub fn push(&mut self, token: u32) -> Vec<Piece> {
@@ -39,17 +72,61 @@ impl<'a> Output<'a> {
             return out;
         }
         if self.splits && (token == self.speaker.opens || token == self.speaker.closes) {
+            if self.in_tool {
+                self.finish_tool(&mut out);
+            }
             self.flush(&mut out);
             self.thinking = token == self.speaker.opens;
             self.trims = true;
             self.trim_newlines = 2;
             return out;
         }
+        if self.tools && !self.thinking {
+            if token == self.speaker.tool_open {
+                if self.in_tool {
+                    if self.speaker.family == Family::NemoChonk {
+                        self.finish_tool(&mut out);
+                    } else {
+                        self.flush_tool_raw(&mut out);
+                    }
+                } else {
+                    self.flush(&mut out);
+                }
+                self.in_tool = true;
+                self.in_args = false;
+                self.tool_name.clear();
+                self.tool_buf.clear();
+                return out;
+            }
+            if token == self.speaker.tool_close && self.in_tool {
+                match self.speaker.family {
+                    Family::Qwen4 => self.finish_tool(&mut out),
+                    Family::NemoChonk => {
+                        let text = self.characters(true);
+                        if !self.in_args {
+                            self.tool_name.push_str(&text);
+                            self.in_args = true;
+                        } else {
+                            self.tool_buf.push_str(&text);
+                        }
+                    }
+                }
+                return out;
+            }
+        }
         if self.speaker.tokenizer.is_control(token) {
             return out;
         }
         self.bytes.extend_from_slice(self.speaker.tokenizer.bytes(token));
         let text = self.characters(false);
+        if self.in_tool {
+            if self.speaker.family == Family::NemoChonk && !self.in_args {
+                self.tool_name.push_str(&text);
+            } else {
+                self.tool_buf.push_str(&text);
+            }
+            return out;
+        }
         self.add(text, &mut out);
         out
     }
@@ -58,9 +135,64 @@ impl<'a> Output<'a> {
     pub fn finish(&mut self) -> Vec<Piece> {
         let mut out = Vec::new();
         if self.stopped.is_none() {
+            if self.in_tool {
+                self.finish_tool(&mut out);
+            }
             self.flush(&mut out);
         }
         out
+    }
+
+    fn next_call_id(&mut self) -> String {
+        let id = format!("call_{}_{}", self.tool_prefix, self.call_count);
+        self.call_count += 1;
+        id
+    }
+
+    fn flush_tool_raw(&mut self, out: &mut Vec<Piece>) {
+        let rest = self.characters(true);
+        if self.speaker.family == Family::NemoChonk && !self.in_args {
+            self.tool_name.push_str(&rest);
+        } else {
+            self.tool_buf.push_str(&rest);
+        }
+        self.in_tool = false;
+        self.in_args = false;
+        let mut raw = std::mem::take(&mut self.tool_name);
+        raw.push_str(&std::mem::take(&mut self.tool_buf));
+        if !raw.is_empty() {
+            out.push(Piece::Text(raw));
+        }
+    }
+
+    fn finish_tool(&mut self, out: &mut Vec<Piece>) {
+        let rest = self.characters(true);
+        if self.speaker.family == Family::NemoChonk && !self.in_args {
+            self.tool_name.push_str(&rest);
+        } else {
+            self.tool_buf.push_str(&rest);
+        }
+        self.in_tool = false;
+        self.in_args = false;
+        let name_buf = std::mem::take(&mut self.tool_name);
+        let body_buf = std::mem::take(&mut self.tool_buf);
+        let parsed = match self.speaker.family {
+            Family::Qwen4 => parse_qwen4_tool(&body_buf),
+            Family::NemoChonk => parse_nemochonk_tool(&name_buf, &body_buf),
+        };
+        match parsed {
+            Some((name, arguments)) => {
+                let id = self.next_call_id();
+                out.push(Piece::ToolCall(ToolCall { id, name, arguments }));
+            }
+            None => {
+                let mut raw = name_buf;
+                raw.push_str(&body_buf);
+                if !raw.is_empty() {
+                    out.push(Piece::Text(raw));
+                }
+            }
+        }
     }
 
     fn flush(&mut self, out: &mut Vec<Piece>) {
@@ -160,4 +292,79 @@ impl<'a> Output<'a> {
         }
         out.push(if self.thinking { Piece::Thought(text) } else { Piece::Text(text) });
     }
+}
+
+/// Strips at most one leading `\n` and one trailing `\n` from XML parameter bodies.
+fn strip_one_newline_pair(text: &str) -> &str {
+    let text = text.strip_prefix('\n').unwrap_or(text);
+    text.strip_suffix('\n').unwrap_or(text)
+}
+
+/// Parses Qwen4's `<function=NAME>\n<parameter=KEY>\nVAL\n</parameter>\n</function>` format.
+fn parse_qwen4_tool(body: &str) -> Option<(String, String)> {
+    let trimmed = body.trim();
+    let after_open = trimmed.strip_prefix("<function=")?;
+    let name_end = after_open.find('>')?;
+    let name = after_open[..name_end].trim();
+    if name.is_empty() {
+        return None;
+    }
+    let after_name = &after_open[name_end + 1..];
+    let fn_end = after_name.rfind("</function>")?;
+    let mut rest = &after_name[..fn_end];
+    let mut out = Vec::new();
+    out.push(b'{');
+    let mut first = true;
+    while let Some(param_start) = rest.find("<parameter=") {
+        let after_param = &rest[param_start + 11..];
+        let key_end = after_param.find('>')?;
+        let key = after_param[..key_end].trim();
+        let after_key = &after_param[key_end + 1..];
+        let val_end = after_key.find("</parameter>")?;
+        let raw_val = strip_one_newline_pair(&after_key[..val_end]);
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        json::write_text(key.as_bytes(), &mut out);
+        out.push(b':');
+        let trimmed_val = raw_val.trim();
+        let mut wrote_raw = false;
+        if !trimmed_val.is_empty() {
+            if let Some(val) = json::parse(trimmed_val.as_bytes()) {
+                match val {
+                    json::Value::Text(_) => {}
+                    _ => {
+                        val.write(&mut out);
+                        wrote_raw = true;
+                    }
+                }
+            }
+        }
+        if !wrote_raw {
+            json::write_text(raw_val.as_bytes(), &mut out);
+        }
+        rest = &after_key[val_end + 12..];
+    }
+    out.push(b'}');
+    Some((String::from(name), String::from_utf8(out).ok()?))
+}
+
+/// Parses NemoChonk's `[TOOL_CALLS]NAME[ARGS]{...}` format.
+fn parse_nemochonk_tool(name: &str, body: &str) -> Option<(String, String)> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Some((String::from(name), String::from("{}")));
+    }
+    let val = json::parse(trimmed.as_bytes())?;
+    if !matches!(val, json::Value::Object(_)) {
+        return None;
+    }
+    let mut out = Vec::new();
+    val.write(&mut out);
+    Some((String::from(name), String::from_utf8(out).ok()?))
 }

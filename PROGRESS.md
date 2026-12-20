@@ -140,16 +140,21 @@ Nothing blocks v1.0. Known notes:
 - **KV cache in `f16` and `q8_0`:** kernel-exact (`tests/gpu:kv` 0 diffs) and all four keep prompt perplexity well below 1%, but even under the tie rule their `1e-3`–`1e-2` rounding flips downstream MoE routing choices vs an FP32-KV reference. Decision: `f32` is the v1-certified default (both models are mostly recurrent, so `f32` KV is already small); `f16`/`q8_0` remain opt-in with a startup warning.
 - **Qwen4's top token agrees at 99.27%, and the limit is 99%.** It was 100% with batches of 32. Any change to the rounding needs the gates again.
 - **NemoChonk CPU-only 10,000-token perplexity** was not run on the CPU backend (~18 min); CPU 24-prompt gates, CPU 24/24 greedy 32-token texts (0 allocs), and dual-GPU 10k perplexity (+0.0126%) all pass.
-- **Tool calls are refused by the server** (planned next in Workstream 5).
+- **Tool calls are supported** in the server (2026-12-20, Workstream 5): OpenAI and Anthropic non-streaming/streaming, 2-turn tool results, `tool_choice: "auto"|"none"` (`tools/check_tools.py` 9/9 on both models). Forced `tool_choice` returns 400.
 - The CPU reached 99 to 100 degrees within seconds under load on 2026-12-18, also after the fan repair. It wasn't measured again.
 - Rattle refuses `mmap`, `madvise`, `mlock` and `sched_setaffinity`, and has no AVX-VNNI or F16C. No verdict covers a program with both CUDA and an `asm fn`.
   The accepted ways around this are in `docs/MISMATCH.md`, part A.
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-20)
-Workstream 4 (NVMe copy) is done. Next:
-1. Add tool calling in the server (OpenAI, Anthropic, Unsloth).
-2. Faster prefill (`--batch-size 1024`/`2048`, Tensor Core coverage) and speculative decode (suffix/n-gram + Qwen4 MTP).
+Workstream 5 (tool calling) is done. Next:
+1. Faster prefill (`--batch-size 1024`/`2048`, Tensor Core coverage) and speculative decode feasibility/implementation (suffix/n-gram + Qwen4 MTP).
+
+### Server tool calling (2026-12-20)
+Added OpenAI and Anthropic tool calling using the existing chat encoders (`engine/chat`) and `json::Value::write`. Changes in `engine/serve/src/{lib,speaker,output,api,server}.rt` and `app/src/main.rt`.
+- `tools/build.sh //engine/serve //app:rattlenode`: exit 0 (proved).
+- `tools/check_tools.py`: **9/9 pass** on both Qwen4 and NemoChonk (OpenAI non-stream + stream + turn 2, Anthropic non-stream + stream + turn 2, `tool_choice=none`, forced `tool_choice=required` refused, unnamed tool refused).
+- `tools/check_server.py`: **44/44 pass** on both Qwen4 (61.1 tok/s decode, 0 swap) and NemoChonk (42.2 tok/s decode, 0 swap).
 
 ### NVMe move (2026-12-20)
 Both models (~83 GiB, resolved with `rsync -aL`) were copied to `/mnt/Models/hub/` and verified byte-for-byte via `sha256sum` against the HF blob hashes (`d37d1909…`, `419b9385…`, `acaa1922…`, `c874ab8b…`). All 7 scripts point to `/mnt/Models/hub/`. `/mnt/Models` has 79G free; `/mnt/Stuff` has 41G free (28.8G freed by deleting temp `tests/golden/ws2_*` and `ws3_*`). Old SATA copies under `/mnt/Stuff/Models/hub/` remain untouched pending owner OK.
