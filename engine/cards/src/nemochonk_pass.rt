@@ -11,6 +11,7 @@ use crate::pass::Blind;
 use crate::nemochonk_block::{Attention, Dense, Reader, Recurrent, Routing, State, Writer};
 use crate::room::{Room, Sizes, add_scores, get_floats, get_numbers, put_floats};
 use crate::nemochonk_scratch::Scratch;
+use crate::saved::{self, Copy, Mark, Rows};
 use compute::{Expert, Workers};
 
 use gpu::layers::{AT_ONCE, Kept};
@@ -76,6 +77,17 @@ pub struct NemoChonk {
 pub struct NemoChonkSequence {
     tokens: usize,
     states: Vec<State>,
+}
+
+impl NemoChonkSequence {
+    /// What changes in place, and what has rows for the tokens.
+    fn pieces(&self, config: &Config, kept: [Kept; 2]) -> (Vec<&Buffer>, Vec<Rows>) {
+        let (mut fixed, mut rows) = (Vec::new(), Vec::new());
+        for state in &self.states {
+            state.pieces(config, kept, &mut fixed, &mut rows);
+        }
+        (fixed, rows)
+    }
 }
 
 /// Empty slots for experts.
@@ -357,6 +369,37 @@ fn run(
 
 impl Engine for NemoChonk {
     type Sequence = NemoChonkSequence;
+    type Mark = Mark;
+    type Copy = Copy;
+
+    #[unconfined]
+    fn mark(&self, sequence: &NemoChonkSequence) -> Result<Mark, CardError> {
+        saved::mark(sequence.tokens, &sequence.pieces(&self.config, self.kept).0, &[])
+    }
+
+    #[unconfined]
+    fn go_back(&self, sequence: &mut NemoChonkSequence, mark: &Mark) -> Result<(), CardError> {
+        saved::go_back(&sequence.pieces(&self.config, self.kept).0, mark)?;
+        sequence.tokens = mark.tokens;
+        Ok(())
+    }
+
+    #[unconfined]
+    fn copy(&self, sequence: &NemoChonkSequence, tokens: usize) -> Result<Copy, CardError> {
+        if tokens > sequence.tokens {
+            return Err(CardError::TooLong);
+        }
+        saved::copy(&sequence.pieces(&self.config, self.kept).1, tokens)
+    }
+
+    #[unconfined]
+    fn put_back(&self, sequence: &mut NemoChonkSequence, copy: &Copy) -> Result<(), CardError> {
+        saved::put_back(&sequence.pieces(&self.config, self.kept).1, copy)
+    }
+
+    fn mark_bytes(&self, sequence: &NemoChonkSequence) -> usize { saved::mark_bytes(&sequence.pieces(&self.config, self.kept).0) }
+    fn copy_bytes(&self, sequence: &NemoChonkSequence, tokens: usize) -> usize { saved::copy_bytes(&sequence.pieces(&self.config, self.kept).1, tokens) }
+
 
     #[unconfined]
     fn open(paths: &[String], split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64) -> Result<(NemoChonk, Option<Plan>), CardError> {
@@ -468,8 +511,10 @@ impl Engine for NemoChonk {
             && self.blocks.iter().all(|block| match &block.work { Work::Experts { experts, .. } => experts.needs_no_help(), _ => true });
         if let (true, Some(cut)) = (whole && self.overlaps, cut(self.blocks.iter().map(|block| block.card))) {
             done = overlapping(tokens.len(), self.batch);
-            let parts: Vec<(&[u32], usize)> = tokens.chunks(self.batch).take(done).enumerate().map(|(number, part)| (part, wanted(number, part))).collect();
-            self.overlap(sequence, &parts, cut)?;
+            if done > 0 {
+                let parts: Vec<(&[u32], usize)> = tokens.chunks(self.batch).take(done).enumerate().map(|(number, part)| (part, wanted(number, part))).collect();
+                self.overlap(sequence, &parts, cut)?;
+            }
         }
         for (number, part) in tokens.chunks(self.batch).enumerate().skip(done) {
             self.batch(workers, sequence, part, wanted(number, part), trace)?;

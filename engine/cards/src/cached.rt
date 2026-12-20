@@ -39,6 +39,8 @@ pub struct Cached {
     pinned: Vec<Pinned>,
     /// From how many uses on a missing expert passes through the guest slots. The CPU takes those with fewer.
     least: u32,
+    /// The uses of each expert, as `count_uses` found them.
+    uses: Vec<u32>,
 }
 
 impl Cached {
@@ -46,7 +48,7 @@ impl Cached {
     pub fn new(device: i32, count: usize, slots: usize, experts: Option<Experts>, guests: &Arc<Buffer>) -> Result<Cached, CardError> {
         let guests = match &experts { Some(experts) if slots < count => experts.like(guests, 2 * count as u32), _ => None };
         let cache = Cache::new(count, slots, HALF_LIFE);
-        let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count, guests, pinned: Vec::new(), least: 1 };
+        let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count, guests, pinned: Vec::new(), least: 1, uses: vec![0; count] };
         own.put_map(&mut Vec::new())?;
         if slots == count {
             own.cache = None;
@@ -121,13 +123,12 @@ impl Cached {
         self.least = 1;
     }
 
-    /// The uses of each expert.
-    fn uses_of(&self, chosen: &[u16]) -> Vec<u32> {
-        let mut uses = vec![0; self.count];
+    /// Counts the uses of each expert.
+    fn count_uses(&mut self, chosen: &[u16]) {
+        self.uses.fill(0);
         for &expert in chosen {
-            uses[expert as usize] += 1;
+            self.uses[expert as usize] += 1;
         }
-        uses
     }
 
     /// Whether the CPU computes an expert without a slot that has so many uses. `many` says whether the guest slots are in use.
@@ -136,10 +137,10 @@ impl Cached {
     }
 
     /// Whether the CPU has to compute one of the experts that were chosen.
-    pub fn needs_help(&self, chosen: &[u16], many: bool) -> bool {
+    pub fn needs_help(&mut self, chosen: &[u16], many: bool) -> bool {
+        self.count_uses(chosen);
         let Some(cache) = &self.cache else { return false };
-        let uses = self.uses_of(chosen);
-        (0..self.count).any(|expert| uses[expert] > 0 && cache.slot(expert).is_none() && self.is_for_cpu(uses[expert], many))
+        (0..self.count).any(|expert| self.uses[expert] > 0 && cache.slot(expert).is_none() && self.is_for_cpu(self.uses[expert], many))
     }
 
     /// Whether the cards do all of the work for many tokens.
@@ -164,12 +165,12 @@ impl Cached {
     }
 
     /// Lists the experts that the CPU computes, with the tokens that chose them and their shares, in the order of their numbers.
-    pub fn missing(&self, chosen: &[u16], shares: &[f32], used: usize, many: bool, uses: &mut Vec<(usize, usize, f32)>) {
+    pub fn missing(&mut self, chosen: &[u16], shares: &[f32], used: usize, many: bool, uses: &mut Vec<(usize, usize, f32)>) {
         uses.clear();
-        let all = self.uses_of(chosen);
+        self.count_uses(chosen);
         if let Some(cache) = &self.cache {
             for (at, &expert) in chosen.iter().enumerate() {
-                if cache.slot(expert as usize).is_none() && self.is_for_cpu(all[expert as usize], many) {
+                if cache.slot(expert as usize).is_none() && self.is_for_cpu(self.uses[expert as usize], many) {
                     uses.push((expert as usize, at / used, shares[at]));
                 }
             }

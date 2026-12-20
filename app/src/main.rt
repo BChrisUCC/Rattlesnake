@@ -34,6 +34,7 @@ rattlenode -m MODEL.gguf --serve [options]       serves on this computer
                           f32, f16 or q8_0: how the cards keep the keys and values of earlier tokens (default f32)
       --batch-size N      tokens read at once (default 512)
       --ram-gib N         the most RAM to take (default: what is free, less 4)
+      --cache-gib N       RAM of that for earlier chats, so that the server only reads what is new in a prompt (default 2, 0 for none)
       --threads N         threads that compute (default 8)
       --cores KIND        all-fast: on the fast cores. fast: only on the first thread of each. any: where Linux wants
                           (default all-fast, if it has enough threads)
@@ -61,6 +62,7 @@ struct Options {
     context: usize,
     batch: usize,
     ram: Option<u64>,
+    cache: u64,
     threads: usize,
     pins: Option<String>,
     kept: [Kept; 2],
@@ -82,7 +84,7 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 fn options() -> Options {
     let mut out = Options {
         model: String::new(), prompt: None, system: None, raw: false, most: 1024, effort: Effort::High, temperature: None, top_k: None, top_p: None,
-        min_p: None, penalty: None, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 512, ram: None, threads: 8, pins: None, kept: [Kept::F32; 2],
+        min_p: None, penalty: None, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 512, ram: None, cache: 2 << 30, threads: 8, pins: None, kept: [Kept::F32; 2],
         serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None,
     };
     let mut args = std::env::args().skip(1);
@@ -120,6 +122,7 @@ fn options() -> Options {
             "--ctx-size" => out.context = parsed(&name, value),
             "--batch-size" => out.batch = parsed(&name, value),
             "--ram-gib" => out.ram = Some(parsed::<u64>(&name, value).saturating_mul(1 << 30)),
+            "--cache-gib" => out.cache = parsed::<u64>(&name, value).saturating_mul(1 << 30),
             "--threads" => out.threads = parsed(&name, value),
             "--cache-type-k" | "--cache-type-v" => {
                 let kept = match value.as_str() { "f32" => Kept::F32, "f16" => Kept::F16, "q8_0" => Kept::Q8, _ => stop("a cache type is f32, f16 or q8_0") };
@@ -202,6 +205,8 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
     keep_to_cores(options);
     if !gpu::lock_memory() { eprintln!("Linux doesn't let the memory be locked, so it could go to swap"); }
     let ram = options.ram.unwrap_or_else(|| cpu::available_memory().unwrap_or(0).saturating_sub(4 << 30));
+    let cache = if options.serves { options.cache } else { 0 };
+    let ram = ram.saturating_sub(cache);
     let (mut engine, plan) = match E::open(paths, Split::Planned { only: options.gpu }, options.batch, options.context, options.kept, ram) {
         Ok(opened) => opened,
         Err(error) => stop(&format!("can't load the model: {error:?}")),
@@ -232,7 +237,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
         eprintln!("listening on http://{}:{}", options.host, options.port);
         let (speaker, shown, port) = (speaker.clone(), numbers.clone(), options.port);
         std::thread::spawn(move || listen(listener, port, speaker, jobs, shown));
-        work(&mut engine, &mut workers, waiting, numbers);
+        if let Err(error) = work(&mut engine, &mut workers, waiting, numbers, options.batch, cache as usize) { stop(&format!("no room for a text: {error:?}")); }
         return;
     }
 
@@ -251,11 +256,11 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
         for line in lines.lines() {
             let tokens: Vec<u32> = line.split_whitespace().map(|word| parsed("--bench", String::from(word))).collect();
             let (events, heard) = events(options.most);
-            let _ = jobs.send(Job { tokens, settings, seed, most: options.most, ends: Vec::new(), events });
+            let _ = jobs.send(Job { tokens, settings, seed, most: options.most, ends: Vec::new(), reuses: false, events });
             unheard.push(heard);
         }
         drop(jobs);
-        work(&mut engine, &mut workers, waiting, numbers.clone());
+        if let Err(error) = work(&mut engine, &mut workers, waiting, numbers.clone(), options.batch, 0) { stop(&format!("no room for a text: {error:?}")); }
         let sum = numbers.lock().unwrap().clone();
         let hits = if sum.uses > 0 { format!("{:.2}%", 100.0 - 100.0 * sum.misses as f64 / sum.uses as f64) } else { String::from("no") };
         println!("read {} tokens at {:.1}/s, wrote {} at {:.1}/s, {hits} hits, {} bytes in swap", sum.read, sum.read as f64 / sum.reading, sum.written,
@@ -275,7 +280,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
     let most = options.most.min(options.context - tokens.len());
     let thinking = !options.raw && speaker.starts_thinking(&tokens);
     let (events, heard) = events(most);
-    let _ = jobs.send(Job { tokens, settings, seed, most, ends: speaker.ends.clone(), events });
+    let _ = jobs.send(Job { tokens, settings, seed, most, ends: speaker.ends.clone(), reuses: false, events });
     drop(jobs);
     let (splits, teller) = (!options.raw, speaker.clone());
     // The thoughts go to standard error, so that standard output has only the answer.
@@ -290,6 +295,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
         };
         while let Some(event) = heard.next() {
             match event {
+                Event::Known(_) => {}
                 Event::Token(token) => show(output.push(token)),
                 Event::End(end) => {
                     show(output.finish());
@@ -300,6 +306,6 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
             }
         }
     });
-    work(&mut engine, &mut workers, waiting, numbers);
+    if let Err(error) = work(&mut engine, &mut workers, waiting, numbers, options.batch, 0) { stop(&format!("no room for a text: {error:?}")); }
     let _ = printer.join();
 }

@@ -5,6 +5,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 program=$here/bazel-bin/app/rattlenode
 port=${PORT:-8080}
 context=${CONTEXT:-$CONTEXT_DEFAULT}
+cache=${CACHE:-$CACHE_DEFAULT}
 
 [ -x "$program" ] || { echo "The program isn't built yet. Build it with: cd $here && tools/build.sh //app:rattlenode" >&2; exit 1; }
 [ -r "$MODEL" ] || { echo "The model file is missing: $MODEL" >&2; exit 1; }
@@ -17,14 +18,15 @@ busy=$(nvidia-smi --query-compute-apps=name,used_memory --format=csv,noheader 2>
 [ -z "$busy" ] || printf 'These programs already use memory on the cards. If loading fails or is slow, close them first:\n%s\n\n' "$busy" >&2
 
 cat >&2 <<END
-Loading $NAME. The server is ready once it says "listening".
+Loading $NAME. It takes a minute or two. Questions asked before that wait.
 
   Address for Unsloth   http://127.0.0.1:$port/v1
   Model name            $NAME
   API key               none, leave it empty
   Longest chat          $context tokens
+  RAM for past chats    $cache GiB
 
 Ctrl+C stops it.
 
 END
-exec "$program" -m "$MODEL" --serve --port "$port" --ctx-size "$context" "$@"
+exec "$program" -m "$MODEL" --serve --port "$port" --ctx-size "$context" --cache-gib "$cache" "$@"

@@ -1,0 +1,98 @@
+#![dialect(Rust)]
+//! Takes copies of what the blocks remember of a text to the computer's memory, and puts them back.
+//!
+//! Attention has a row for each token, which later tokens don't change. So going back to an earlier place only needs what
+//! changes in place: the recurrent blocks' matrices, the convolutions' inputs, and the sums of unfinished groups.
+
+use crate::block::CardError;
+use gpu::Buffer;
+
+/// What changes in place, after so many tokens.
+pub struct Mark {
+    pub tokens: usize,
+    pub(crate) parts: Vec<Vec<u8>>,
+    /// The tokens before, where a model needs them.
+    pub(crate) before: Vec<u32>,
+}
+
+/// The rows of the first tokens, and how many tokens.
+pub struct Copy {
+    pub tokens: usize,
+    parts: Vec<Vec<u8>>,
+}
+
+/// Rows in a buffer: for each head room for the whole context, `bytes` for each `group` of tokens.
+pub(crate) struct Rows<'a> {
+    pub buffer: &'a Buffer,
+    pub heads: usize,
+    pub bytes: usize,
+    pub group: usize,
+}
+
+impl Rows<'_> {
+    fn stride(&self) -> usize { self.buffer.len() as usize / self.heads }
+    /// A group that has only begun isn't there yet.
+    fn used(&self, tokens: usize) -> usize { tokens / self.group * self.bytes }
+}
+
+fn refused(done: bool) -> Result<(), CardError> {
+    if done { Ok(()) } else { Err(CardError::Place("a text's copy")) }
+}
+
+#[unconfined]
+pub(crate) fn mark(tokens: usize, fixed: &[&Buffer], before: &[u32]) -> Result<Mark, CardError> {
+    let mut parts = Vec::with_capacity(fixed.len());
+    for buffer in fixed {
+        let mut part = vec![0; buffer.len() as usize];
+        refused(buffer.read(0, &mut part)?)?;
+        parts.push(part);
+    }
+    Ok(Mark { tokens, parts, before: before.to_vec() })
+}
+
+#[unconfined]
+pub(crate) fn go_back(fixed: &[&Buffer], mark: &Mark) -> Result<(), CardError> {
+    refused(fixed.len() == mark.parts.len() && fixed.iter().zip(&mark.parts).all(|(buffer, part)| buffer.len() == part.len() as u64))?;
+    for (buffer, part) in fixed.iter().zip(&mark.parts) {
+        refused(buffer.write(0, part)?)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn mark_bytes(fixed: &[&Buffer]) -> usize {
+    fixed.iter().map(|buffer| buffer.len() as usize).sum()
+}
+
+pub(crate) fn copy_bytes(rows: &[Rows], tokens: usize) -> usize {
+    rows.iter().map(|rows| rows.heads * rows.used(tokens)).sum()
+}
+
+#[unconfined]
+pub(crate) fn copy(rows: &[Rows], tokens: usize) -> Result<Copy, CardError> {
+    let mut parts = Vec::with_capacity(rows.len());
+    for rows in rows {
+        let used = rows.used(tokens);
+        let mut part = vec![0; rows.heads * used];
+        if used > 0 {
+            for (head, own) in part.chunks_mut(used).enumerate() {
+                refused(rows.buffer.read((head * rows.stride()) as u64, own)?)?;
+            }
+        }
+        parts.push(part);
+    }
+    Ok(Copy { tokens, parts })
+}
+
+#[unconfined]
+pub(crate) fn put_back(rows: &[Rows], copy: &Copy) -> Result<(), CardError> {
+    refused(rows.len() == copy.parts.len() && rows.iter().zip(&copy.parts).all(|(rows, part)| part.len() == rows.heads * rows.used(copy.tokens)))?;
+    for (rows, part) in rows.iter().zip(&copy.parts) {
+        let used = rows.used(copy.tokens);
+        if used > 0 {
+            for (head, own) in part.chunks(used).enumerate() {
+                refused(rows.buffer.write((head * rows.stride()) as u64, own)?)?;
+            }
+        }
+    }
+    Ok(())
+}

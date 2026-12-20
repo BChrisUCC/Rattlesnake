@@ -130,6 +130,13 @@ tools/write.sh tests/golden/greedy/ids 32 plan 0 0 32 4096 > /dev/null
 ON=cpu tools/write.sh tests/golden/greedy/ids 32 plan 0 0 32 4096 > /dev/null
 ```
 
+What is kept of earlier texts: what to keep, with a stand-in for the model, then whether a model gives the same scores after it went back
+(`IDS` has two texts as token numbers, one a line; `ON=cpu` runs it without the cards). `tools/check_server.py` asks the server.
+```sh
+tools/build.sh //tests/reuse/... //tests/cards:back && tools/capped.sh 8G bazel-bin/tests/reuse/chats
+tools/capped.sh 28G bazel-bin/tests/cards/back MODEL-00001-of-00002.gguf MODEL-00002-of-00002.gguf IDS 512 8192
+```
+
 Each form of the KV cache, first the card's code alone and then a whole model (`KV` is `f32`, `f16` or `q8_0`):
 ```sh
 tools/build.sh //tests/gpu:kv //tests/cards:check && tools/capped.sh 4G bazel-bin/tests/gpu/kv

@@ -177,6 +177,9 @@ fn metrics(numbers: &Arc<Mutex<Numbers>>) -> String {
     line("requests_total", "counter", "Answers, also those that failed", own.requests.to_string());
     line("requests_failed_total", "counter", "Answers that failed", own.failed.to_string());
     line("prompt_tokens_total", "counter", "Tokens read", own.read.to_string());
+    line("prompt_tokens_known_total", "counter", "Tokens of prompts that were known from earlier texts", own.known.to_string());
+    line("known_texts_bytes", "gauge", "RAM for what is known of earlier texts", own.kept_bytes.to_string());
+    line("known_texts", "gauge", "Earlier texts in RAM, beside the last one", own.kept_texts.to_string());
     line("generated_tokens_total", "counter", "Tokens written", own.written.to_string());
     line("prompt_seconds_total", "counter", "Seconds spent on reading", format!("{:.6}", own.reading));
     line("generation_seconds_total", "counter", "Seconds spent on writing", format!("{:.6}", own.writing));
@@ -218,6 +221,8 @@ struct Teller<'a> {
     created: u64,
     stream: &'a mut TcpStream,
     read: usize,
+    /// How many of them were known from earlier texts.
+    known: usize,
     /// For Anthropic's form: how many blocks were begun, and whether the open one has thoughts.
     blocks: usize,
     open: Option<bool>,
@@ -246,8 +251,8 @@ impl Teller<'_> {
             Form::Completion => Ok(()),
             Form::Messages => {
                 let data = format!(
-                    "{{\"type\":\"message_start\",\"message\":{{\"id\":\"{}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":{},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{},\"output_tokens\":0}}}}}}",
-                    self.id, self.name, self.read,
+                    "{{\"type\":\"message_start\",\"message\":{{\"id\":\"{}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":{},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{},\"cache_read_input_tokens\":{},\"cache_creation_input_tokens\":0,\"output_tokens\":0}}}}}}",
+                    self.id, self.name, self.read - self.known, self.known,
                 );
                 self.send("message_start", &data)
             }
@@ -300,7 +305,7 @@ impl Teller<'_> {
                 let data = self.chunk(&format!("{{\"index\":0,{empty},\"finish_reason\":\"{reason}\"}}"), "");
                 self.send("", &data)?;
                 if counts {
-                    let data = self.chunk("", &format!(",\"usage\":{}", usage(self.read, written)));
+                    let data = self.chunk("", &format!(",\"usage\":{}", usage(self.read, self.known, written)));
                     self.send("", &data)?;
                 }
                 self.send("", "[DONE]")
@@ -315,8 +320,8 @@ impl Teller<'_> {
     }
 }
 
-fn usage(read: usize, written: usize) -> String {
-    format!("{{\"prompt_tokens\":{read},\"completion_tokens\":{written},\"total_tokens\":{}}}", read + written)
+fn usage(read: usize, known: usize, written: usize) -> String {
+    format!("{{\"prompt_tokens\":{read},\"completion_tokens\":{written},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{known}}}}}", read + written)
 }
 
 #[unconfined]
@@ -326,12 +331,12 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
     let kind = match ask.form { Form::Chat => "chatcmpl", Form::Completion => "cmpl", Form::Messages => "msg" };
     let read = ask.tokens.len();
     let mut teller = Teller {
-        form: ask.form, id: format!("{kind}_{:x}{number:x}", now.as_micros()), name: quoted(&shared.speaker.name), created: now.as_secs(), stream, read,
+        form: ask.form, id: format!("{kind}_{:x}{number:x}", now.as_micros()), name: quoted(&shared.speaker.name), created: now.as_secs(), stream, read, known: 0,
         blocks: 0, open: None,
     };
     let (events, heard) = events(ask.most);
     let job = Job {
-        tokens: ask.tokens, settings: ask.settings, seed: ask.seed.unwrap_or(now.as_nanos() as u64), most: ask.most, ends: shared.speaker.ends.clone(), events,
+        tokens: ask.tokens, settings: ask.settings, seed: ask.seed.unwrap_or(now.as_nanos() as u64), most: ask.most, ends: shared.speaker.ends.clone(), reuses: ask.reuses, events,
     };
     if jobs.send(job).is_err() {
         return respond(teller.stream, 500, "application/json", &failure(ask.form, "the engine has stopped", true));
@@ -341,6 +346,10 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
     loop {
         let event = heard.next().unwrap_or(Event::Failed(String::from("the engine has stopped")));
         let new = match event {
+            Event::Known(known) => {
+                teller.known = known;
+                continue;
+            }
             Event::Token(token) => {
                 written += 1;
                 output.push(token)
@@ -390,9 +399,9 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
     let body = match ask.form {
         Form::Chat => {
             let reasoning = if thoughts.is_empty() { String::new() } else { format!(",\"reasoning_content\":{}", quoted(&thoughts)) };
-            format!("{{\"id\":\"{id}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":{name},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{reasoning}}},\"logprobs\":null,\"finish_reason\":\"{reason}\"}}],\"usage\":{}}}", quoted(&text), usage(read, written))
+            format!("{{\"id\":\"{id}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":{name},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{reasoning}}},\"logprobs\":null,\"finish_reason\":\"{reason}\"}}],\"usage\":{}}}", quoted(&text), usage(read, teller.known, written))
         }
-        Form::Completion => format!("{{\"id\":\"{id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":{name},\"choices\":[{{\"index\":0,\"text\":{},\"logprobs\":null,\"finish_reason\":\"{reason}\"}}],\"usage\":{}}}", quoted(&text), usage(read, written)),
+        Form::Completion => format!("{{\"id\":\"{id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":{name},\"choices\":[{{\"index\":0,\"text\":{},\"logprobs\":null,\"finish_reason\":\"{reason}\"}}],\"usage\":{}}}", quoted(&text), usage(read, teller.known, written)),
         Form::Messages => {
             let mut blocks = Vec::new();
             if !thoughts.is_empty() {
@@ -401,7 +410,7 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
             if !text.is_empty() {
                 blocks.push(format!("{{\"type\":\"text\",\"text\":{}}}", quoted(&text)));
             }
-            format!("{{\"id\":\"{id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":{name},\"content\":[{}],\"stop_reason\":\"{reason}\",\"stop_sequence\":{stop},\"usage\":{{\"input_tokens\":{read},\"output_tokens\":{written}}}}}", blocks.join(","))
+            format!("{{\"id\":\"{id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":{name},\"content\":[{}],\"stop_reason\":\"{reason}\",\"stop_sequence\":{stop},\"usage\":{{\"input_tokens\":{},\"cache_read_input_tokens\":{},\"cache_creation_input_tokens\":0,\"output_tokens\":{written}}}}}", blocks.join(","), read - teller.known, teller.known)
         }
     };
     respond(teller.stream, 200, "application/json", &body)

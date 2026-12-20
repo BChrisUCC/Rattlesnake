@@ -7,6 +7,7 @@ use crate::cached::{Cached, Source};
 use crate::grouped::{FROM, moves};
 use crate::engine::{Counts, Engine, Place, Split, crossings, cut, overlapping};
 use crate::room::{Room, Sizes, add_scores, get_floats, get_numbers, put_floats};
+use crate::saved::{self, Copy, Mark, Rows};
 use crate::scratch::Scratch;
 use compute::{Expert, Workers};
 use gpu::layers::{AT_ONCE, Kept};
@@ -73,6 +74,18 @@ pub struct CardSequence {
     /// The tokens before, and the inputs of the table's convolution.
     before: Vec<u32>,
     recent: Buffer,
+}
+
+impl CardSequence {
+    /// What changes in place, and what has rows for the tokens.
+    fn pieces(&self, config: &Config, kept: [Kept; 2]) -> (Vec<&Buffer>, Vec<Rows>) {
+        let (mut fixed, mut rows) = (Vec::new(), Vec::new());
+        for state in &self.states {
+            state.pieces(config, kept, &mut fixed, &mut rows);
+        }
+        fixed.push(&self.recent);
+        (fixed, rows)
+    }
 }
 
 impl Cards {
@@ -204,8 +217,10 @@ impl Cards {
         let whole = self.counts.timer.is_none() && !trace.watches() && model.is_loaded() && self.blocks.iter().all(|block| block.experts.needs_no_help());
         if let (true, Some(cut)) = (whole && self.overlaps, cut(self.blocks.iter().map(|block| block.card))) {
             done = overlapping(tokens.len(), self.batch);
-            let parts: Vec<(&[u32], usize)> = tokens.chunks(self.batch).take(done).enumerate().map(|(number, part)| (part, wanted(number, part))).collect();
-            self.overlap(model, sequence, &parts, cut)?;
+            if done > 0 {
+                let parts: Vec<(&[u32], usize)> = tokens.chunks(self.batch).take(done).enumerate().map(|(number, part)| (part, wanted(number, part))).collect();
+                self.overlap(model, sequence, &parts, cut)?;
+            }
         }
         for (number, part) in tokens.chunks(self.batch).enumerate().skip(done) {
             self.batch(model, workers, sequence, part, wanted(number, part), trace)?;
@@ -487,6 +502,39 @@ pub struct Qwen4 {
 
 impl Engine for Qwen4 {
     type Sequence = CardSequence;
+    type Mark = Mark;
+    type Copy = Copy;
+
+    #[unconfined]
+    fn mark(&self, sequence: &CardSequence) -> Result<Mark, CardError> {
+        saved::mark(sequence.tokens, &sequence.pieces(&self.cards.config, self.cards.kept).0, &sequence.before)
+    }
+
+    #[unconfined]
+    fn go_back(&self, sequence: &mut CardSequence, mark: &Mark) -> Result<(), CardError> {
+        saved::go_back(&sequence.pieces(&self.cards.config, self.cards.kept).0, mark)?;
+        sequence.tokens = mark.tokens;
+        sequence.before.clear();
+        sequence.before.extend_from_slice(&mark.before);
+        Ok(())
+    }
+
+    #[unconfined]
+    fn copy(&self, sequence: &CardSequence, tokens: usize) -> Result<Copy, CardError> {
+        if tokens > sequence.tokens {
+            return Err(CardError::TooLong);
+        }
+        saved::copy(&sequence.pieces(&self.cards.config, self.cards.kept).1, tokens)
+    }
+
+    #[unconfined]
+    fn put_back(&self, sequence: &mut CardSequence, copy: &Copy) -> Result<(), CardError> {
+        saved::put_back(&sequence.pieces(&self.cards.config, self.cards.kept).1, copy)
+    }
+
+    fn mark_bytes(&self, sequence: &CardSequence) -> usize { saved::mark_bytes(&sequence.pieces(&self.cards.config, self.cards.kept).0) }
+    fn copy_bytes(&self, sequence: &CardSequence, tokens: usize) -> usize { saved::copy_bytes(&sequence.pieces(&self.cards.config, self.cards.kept).1, tokens) }
+
 
     #[unconfined]
     fn open(paths: &[String], split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64) -> Result<(Qwen4, Option<Plan>), CardError> {

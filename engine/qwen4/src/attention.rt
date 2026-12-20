@@ -21,6 +21,13 @@ pub struct Attention {
     indexer_key_norm: Vec<f32>,
 }
 
+/// What it takes to go back to an earlier token.
+pub struct AttentionMark {
+    tokens: usize,
+    groups: usize,
+    sum: Vec<f32>,
+}
+
 pub struct AttentionState {
     /// How many tokens there were.
     tokens: usize,
@@ -33,6 +40,50 @@ pub struct AttentionState {
 }
 
 impl AttentionState {
+    pub fn mark(&self) -> AttentionMark {
+        AttentionMark { tokens: self.tokens, groups: self.groups.len(), sum: self.sum.clone() }
+    }
+
+    /// Forgets the tokens after the mark.
+    pub fn go_back(&mut self, mark: &AttentionMark) {
+        assert!(mark.tokens <= self.tokens && mark.groups <= self.groups.len());
+        let end = self.floats(mark.tokens);
+        for row in self.keys.iter_mut().chain(self.values.iter_mut()) {
+            row.truncate(end);
+        }
+        self.groups.truncate(mark.groups);
+        self.sum.copy_from_slice(&mark.sum);
+        self.tokens = mark.tokens;
+    }
+
+    /// How long a head's keys of so many tokens are.
+    fn floats(&self, tokens: usize) -> usize {
+        if self.tokens > 0 { self.keys[0].len() / self.tokens * tokens } else { 0 }
+    }
+
+    /// The rows of the first tokens. `go_back` has to follow before they are used.
+    pub fn copy(&self, tokens: usize) -> AttentionState {
+        let end = self.floats(tokens);
+        let first = |rows: &Vec<Vec<f32>>| rows.iter().map(|row| row[..end].to_vec()).collect();
+        AttentionState { tokens, keys: first(&self.keys), values: first(&self.values), groups: self.groups.clone(), sum: self.sum.clone() }
+    }
+
+    /// Takes the rows of a copy, and keeps its own room.
+    pub fn put_back(&mut self, copy: &AttentionState) {
+        for (own, row) in self.keys.iter_mut().chain(self.values.iter_mut()).zip(copy.keys.iter().chain(&copy.values)) {
+            own.clear();
+            own.extend_from_slice(row);
+        }
+        self.groups.clear();
+        self.groups.extend_from_slice(&copy.groups);
+        self.sum.copy_from_slice(&copy.sum);
+        self.tokens = copy.tokens;
+    }
+
+    pub fn copy_bytes(&self, tokens: usize) -> usize {
+        (2 * self.keys.len() * self.floats(tokens.min(self.tokens)) + self.groups.len()) * 4
+    }
+
     pub fn new(config: &Config, context: usize) -> AttentionState {
         let heads = || (0..config.kv_heads).map(|_| Vec::with_capacity(context * config.head_size)).collect();
         AttentionState {

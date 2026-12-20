@@ -3,6 +3,7 @@
 
 use crate::scratch::{Scratch, most_and_chunks};
 use gguf::Quant;
+use crate::saved::Rows;
 use gpu::layers::Kept;
 use gpu::{Buffer, CudaError, Experts, Matrix, Refused, layers, split};
 use qwen4::{Config, Files, LoadError};
@@ -240,6 +241,20 @@ impl State {
             groups: floats(context / config.group * config.indexer_size)?,
             sums: floats(config.indexer_size)?,
         })
+    }
+
+    /// What changes in place, and what has a row for each token or group.
+    pub fn pieces<'a>(&'a self, config: &Config, kept: [Kept; 2], fixed: &mut Vec<&'a Buffer>, rows: &mut Vec<Rows<'a>>) {
+        match self {
+            State::Recurrent { recent, memory } => fixed.extend([recent, memory]),
+            State::Attention { keys, values, groups, sums } => {
+                fixed.push(sums);
+                let row = |which: usize| kept[which].words(config.head_size as u32) as usize * 4;
+                rows.push(Rows { buffer: keys, heads: config.kv_heads, bytes: row(0), group: 1 });
+                rows.push(Rows { buffer: values, heads: config.kv_heads, bytes: row(1), group: 1 });
+                rows.push(Rows { buffer: groups, heads: 1, bytes: config.indexer_size * 4, group: config.group });
+            }
+        }
     }
 }
 

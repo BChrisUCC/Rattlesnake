@@ -1,0 +1,124 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! `back SHARD1 SHARD2 IDS BATCH CONTEXT`: goes back to marks in a text, and puts it back after another one, and compares the scores with
+//! those of reading it at once. IDS has two texts, each a line of token numbers, the first of at least 3 batches. The marks are at
+//! whole batches, so that the same batches are read and the scores should have the same bits, as long as the same card or processor
+//! computes each expert. With one at another token they only have to be close. ON=cpu runs it without the cards.
+
+use cards::{CardError, Engine, Kept, NemoChonk, Qwen4, Split};
+use compute::Workers;
+use host::{HostNemoChonk, HostQwen4};
+use shards::{LoadError, Trace};
+use std::time::Instant;
+
+struct Nothing;
+
+impl Trace for Nothing {
+    fn watches(&self) -> bool { false }
+    fn see(&mut self, _: usize, _: usize, _: &str, _: &[f32]) {}
+    fn chose(&mut self, _: usize, _: usize, _: &[u16]) {}
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let done = if std::env::var("ON").as_deref() == Ok("cpu") {
+        run::<HostQwen4>(&args).or_else(|error| if matches!(error, CardError::Load(LoadError::WrongModel)) { run::<HostNemoChonk>(&args) } else { Err(error) })
+    } else {
+        run::<Qwen4>(&args).or_else(|error| if matches!(error, CardError::Load(LoadError::WrongModel)) { run::<NemoChonk>(&args) } else { Err(error) })
+    };
+    if done.unwrap() { println!("all checks pass"); } else { println!("FAILED"); std::process::exit(1); }
+}
+
+fn best(scores: &[f32]) -> u32 {
+    let mut best = 0;
+    for (token, &score) in scores.iter().enumerate() { if score > scores[best] { best = token; } }
+    best as u32
+}
+
+/// The scores after the text and after each of some more tokens, the likely ones of the first call.
+#[unconfined]
+fn after<E: Engine>(cards: &mut E, workers: &mut Workers, sequence: &mut E::Sequence, rest: &[u32], more: &mut Vec<u32>) -> Result<Vec<f32>, CardError> {
+    cards.read(workers, sequence, rest, false, &mut Nothing)?;
+    let mut all = cards.scores().to_vec();
+    for at in 0..12 {
+        if more.len() == at { more.push(best(cards.scores())); }
+        cards.read(workers, sequence, &[more[at]], false, &mut Nothing)?;
+        all.extend_from_slice(cards.scores());
+    }
+    Ok(all)
+}
+
+#[unconfined]
+fn run<E: Engine>(args: &[String]) -> Result<bool, CardError> {
+    let (batch, context): (usize, usize) = (args[4].parse().unwrap(), args[5].parse().unwrap());
+    let free = cpu::available_memory().unwrap().saturating_sub(4 << 30);
+    let (mut cards, _) = E::open(&args[1..3], Split::Planned { only: None }, batch, context, [Kept::F32; 2], free)?;
+    let mut workers = Workers::new(8);
+    cards.reserve(&mut workers);
+    let texts: Vec<Vec<u32>> = std::fs::read_to_string(&args[3]).unwrap().lines().map(|line| line.split_whitespace().map(|word| word.parse().unwrap()).collect()).collect();
+    let (text, other) = (&texts[0], &texts[1]);
+    let middle = text.len() / batch / 2 * batch;
+    assert!(middle > 0 && text.len() > middle + batch);
+    let mut more = Vec::new();
+    // Twice, to see how much changes on its own, since experts move between the cards and the processor.
+    let mut sequence = cards.sequence()?;
+    let start = cards.mark(&sequence)?;
+    after(&mut cards, &mut workers, &mut sequence, text, &mut more)?;
+    let mut sequence = cards.sequence()?;
+    let whole = after(&mut cards, &mut workers, &mut sequence, text, &mut more)?;
+    let vocabulary = cards.vocabulary();
+    let mut good = true;
+    let mut compare = |name: &str, scores: &[f32], limit: f32| {
+        let most = scores.iter().zip(&whole).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let same = scores.iter().zip(&whole).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let tops = scores.chunks(vocabulary).zip(whole.chunks(vocabulary)).filter(|(a, b)| best(a) == best(b)).count();
+        let ok = most <= limit && scores.len() == whole.len();
+        good &= ok;
+        println!("{} {name}: {same} of {} scores have other bits, by at most {most:.3e}, top token the same at {tops} of 13", if ok { "ok    " } else { "FAILED" }, whole.len());
+    };
+    cards.go_back(&mut sequence, &start)?;
+    let again = after(&mut cards, &mut workers, &mut sequence, text, &mut more)?;
+    compare("back to the start", &again, 0.5);
+
+    cards.go_back(&mut sequence, &start)?;
+    cards.read(&mut workers, &mut sequence, &text[..middle], false, &mut Nothing)?;
+    let clock = Instant::now();
+    let mark = cards.mark(&sequence)?;
+    println!("       a mark after {middle} tokens: {} bytes, {:.1} ms", cards.mark_bytes(&sequence), clock.elapsed().as_secs_f64() * 1000.0);
+    cards.read(&mut workers, &mut sequence, other, false, &mut Nothing)?;
+    let clock = Instant::now();
+    cards.go_back(&mut sequence, &mark)?;
+    println!("       back to it: {:.1} ms", clock.elapsed().as_secs_f64() * 1000.0);
+    let again = after(&mut cards, &mut workers, &mut sequence, &text[middle..], &mut more)?;
+    compare("back to a mark after other tokens", &again, 0.5);
+
+    let clock = Instant::now();
+    let copy = cards.copy(&sequence, middle)?;
+    println!("       a copy of {middle} tokens: {} bytes, {:.1} ms", cards.copy_bytes(&sequence, middle), clock.elapsed().as_secs_f64() * 1000.0);
+    cards.go_back(&mut sequence, &start)?;
+    cards.read(&mut workers, &mut sequence, other, false, &mut Nothing)?;
+    cards.read(&mut workers, &mut sequence, text, false, &mut Nothing)?;
+    cards.read(&mut workers, &mut sequence, other, false, &mut Nothing)?;
+    let clock = Instant::now();
+    cards.put_back(&mut sequence, &copy)?;
+    cards.go_back(&mut sequence, &mark)?;
+    println!("       put back: {:.1} ms", clock.elapsed().as_secs_f64() * 1000.0);
+    let again = after(&mut cards, &mut workers, &mut sequence, &text[middle..], &mut more)?;
+    compare("put back after another text", &again, 0.5);
+
+    let odd = middle + batch / 3 + 1;
+    cards.go_back(&mut sequence, &start)?;
+    cards.read(&mut workers, &mut sequence, &text[..odd], false, &mut Nothing)?;
+    let mark = cards.mark(&sequence)?;
+    cards.read(&mut workers, &mut sequence, other, false, &mut Nothing)?;
+    cards.go_back(&mut sequence, &mark)?;
+    let again = after(&mut cards, &mut workers, &mut sequence, &text[odd..], &mut more)?;
+    compare("a mark within a batch", &again, 2.0);
+    // What would come out if the state after the mark wasn't taken back.
+    cards.go_back(&mut sequence, &start)?;
+    cards.read(&mut workers, &mut sequence, other, false, &mut Nothing)?;
+    let wrong = after(&mut cards, &mut workers, &mut sequence, &text[middle..], &mut more)?;
+    let most = wrong.iter().zip(&whole).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    println!("{} another start gives other scores, by up to {most:.1}", if most > 2.0 { "ok    " } else { good = false; "FAILED" });
+    Ok(good)
+}

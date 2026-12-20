@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 //! The pass through all blocks.
 
-use crate::attention::AttentionState;
+use crate::attention::{AttentionMark, AttentionState};
 use crate::config::Config;
 use crate::model::{Memory, Model, Work};
 use crate::recurrent::RecurrentState;
@@ -25,7 +25,69 @@ impl Sequence {
     pub fn new(config: &Config, context: usize) -> Sequence {
         Sequence { states: (0..config.blocks).map(|_| None).collect(), context }
     }
+
+    /// What it takes to come back here. The rows of earlier tokens aren't in it, since later ones don't change them.
+    pub fn mark(&self) -> Mark {
+        Mark(self.states.iter().map(|state| match state {
+            None => Place::Nothing,
+            Some(State::Recurrent(state)) => Place::Recurrent(state.clone()),
+            Some(State::Attention(state)) => Place::Attention(state.mark()),
+        }).collect())
+    }
+
+    /// Forgets the tokens after the mark.
+    pub fn go_back(&mut self, mark: &Mark) {
+        for (state, mark) in self.states.iter_mut().zip(&mark.0) {
+            match (&mut *state, mark) {
+                (_, Place::Nothing) => *state = None,
+                (_, Place::Recurrent(mark)) => *state = Some(State::Recurrent(mark.clone())),
+                (Some(State::Attention(state)), Place::Attention(mark)) => state.go_back(mark),
+                _ => panic!("a block has another kind of state"),
+            }
+        }
+    }
+
+    /// The rows of the first tokens.
+    pub fn copy(&self, tokens: usize) -> Copy {
+        Copy(self.states.iter().map(|state| match state { Some(State::Attention(state)) => Some(state.copy(tokens)), _ => None }).collect())
+    }
+
+    /// Puts another text's rows in the place of these. `go_back` to one of its marks has to follow.
+    pub fn put_back(&mut self, config: &Config, copy: &Copy) {
+        for (state, copy) in self.states.iter_mut().zip(&copy.0) {
+            if let Some(copy) = copy {
+                if !matches!(state, Some(State::Attention(_))) {
+                    *state = Some(State::Attention(AttentionState::new(config, self.context)));
+                }
+                if let Some(State::Attention(state)) = state {
+                    state.put_back(copy);
+                }
+            }
+        }
+    }
+
+    pub fn mark_bytes(&self) -> usize {
+        self.states.iter().map(|state| match state { Some(State::Recurrent(state)) => state.bytes(), _ => 0 }).sum()
+    }
+
+    pub fn copy_bytes(&self, tokens: usize) -> usize {
+        self.states.iter().map(|state| match state { Some(State::Attention(state)) => state.copy_bytes(tokens), _ => 0 }).sum()
+    }
 }
+
+/// What a block needs to go back.
+enum Place {
+    /// Before the first token.
+    Nothing,
+    Recurrent(RecurrentState),
+    Attention(AttentionMark),
+}
+
+/// What it takes to go back to an earlier token.
+pub struct Mark(Vec<Place>);
+
+/// What attention remembers of a text's first tokens.
+pub struct Copy(Vec<Option<AttentionState>>);
 
 impl Model {
     /// Reads the next tokens of each sequence, and gives the final hidden state of each token. `forget` drops what a

@@ -23,6 +23,11 @@ pub struct Attention {
 }
 
 /// The vectors of all tokens so far.
+/// What it takes to go back to an earlier token.
+pub struct AttentionMark {
+    tokens: usize,
+}
+
 pub struct AttentionState {
     tokens: usize,
     keys: Vec<f32>,
@@ -31,6 +36,44 @@ pub struct AttentionState {
 }
 
 impl AttentionState {
+    pub fn mark(&self) -> AttentionMark { AttentionMark { tokens: self.tokens } }
+
+    fn parts(&self) -> [&Vec<f32>; 3] { [&self.keys, &self.values, &self.indexer_keys] }
+
+    /// How long a part of so many tokens is.
+    fn floats(&self, part: &Vec<f32>, tokens: usize) -> usize {
+        if self.tokens > 0 { part.len() / self.tokens * tokens } else { 0 }
+    }
+
+    /// Forgets the tokens after the mark.
+    pub fn go_back(&mut self, mark: &AttentionMark) {
+        assert!(mark.tokens <= self.tokens);
+        let [keys, values, indexer_keys] = self.parts().map(|part| self.floats(part, mark.tokens));
+        self.keys.truncate(keys);
+        self.values.truncate(values);
+        self.indexer_keys.truncate(indexer_keys);
+        self.tokens = mark.tokens;
+    }
+
+    /// The rows of the first tokens.
+    pub fn copy(&self, tokens: usize) -> AttentionState {
+        let [keys, values, indexer_keys] = self.parts().map(|part| part[..self.floats(part, tokens)].to_vec());
+        AttentionState { tokens, keys, values, indexer_keys }
+    }
+
+    /// Takes the rows of a copy, and keeps its own room.
+    pub fn put_back(&mut self, copy: &AttentionState) {
+        for (own, part) in [&mut self.keys, &mut self.values, &mut self.indexer_keys].into_iter().zip(copy.parts()) {
+            own.clear();
+            own.extend_from_slice(part);
+        }
+        self.tokens = copy.tokens;
+    }
+
+    pub fn copy_bytes(&self, tokens: usize) -> usize {
+        self.parts().iter().map(|part| self.floats(part, tokens.min(self.tokens)) * 4).sum()
+    }
+
     /// With room for this many tokens.
     pub fn new(config: &Config, context: usize) -> AttentionState {
         AttentionState {

@@ -94,9 +94,15 @@ impl Split {
 
 /// Where the blocks change from the first card to the second, if they do so exactly once.
 pub(crate) fn cut(cards: impl Iterator<Item = usize>) -> Option<usize> {
-    let cards: Vec<usize> = cards.collect();
-    let changes: Vec<usize> = (1..cards.len()).filter(|&at| cards[at] != cards[at - 1]).collect();
-    if changes.len() == 1 { Some(changes[0]) } else { None }
+    let (mut last, mut found) = (None, None);
+    for (at, card) in cards.enumerate() {
+        if last.is_some_and(|last| last != card) {
+            if found.is_some() { return None; }
+            found = Some(at);
+        }
+        last = Some(card);
+    }
+    found
 }
 
 /// How many batches of `tokens` two cards can read at the same time, each a batch behind the other. A short one at the end doesn't
@@ -110,6 +116,10 @@ pub(crate) fn overlapping(tokens: usize, batch: usize) -> usize {
 pub trait Engine: Sized {
     /// One text, and what each block remembers of it.
     type Sequence;
+    /// What it takes to bring a text back to an earlier place.
+    type Mark;
+    /// What attention remembers of a text's first tokens.
+    type Copy;
 
     /// Loads a model, and takes at most `ram` bytes of the computer's memory. `batch` is the most tokens at once, and
     /// `context` in a text. `kept` is the form of the keys and the values of earlier tokens. `LoadError::WrongModel` comes before anything is loaded.
@@ -124,6 +134,20 @@ pub trait Engine: Sized {
     fn vocabulary(&self) -> usize;
     fn counts(&mut self) -> &mut Counts;
     fn sequence(&self) -> Result<Self::Sequence, CardError>;
+    #[unconfined]
+    fn mark(&self, sequence: &Self::Sequence) -> Result<Self::Mark, CardError>;
+    /// Forgets the tokens after the mark. The sequence has to have had the same tokens up to there.
+    #[unconfined]
+    fn go_back(&self, sequence: &mut Self::Sequence, mark: &Self::Mark) -> Result<(), CardError>;
+    /// Of the first `tokens`, of which there has to be a mark too.
+    #[unconfined]
+    fn copy(&self, sequence: &Self::Sequence, tokens: usize) -> Result<Self::Copy, CardError>;
+    /// Puts another text in the sequence's place. It can only be used after `go_back` to a mark of that text.
+    #[unconfined]
+    fn put_back(&self, sequence: &mut Self::Sequence, copy: &Self::Copy) -> Result<(), CardError>;
+    /// About what `mark` and `copy` take of the computer's memory.
+    fn mark_bytes(&self, sequence: &Self::Sequence) -> usize;
+    fn copy_bytes(&self, sequence: &Self::Sequence, tokens: usize) -> usize;
     /// Makes room in the workers for what a pass gives them.
     fn reserve(&self, workers: &mut Workers);
     /// Reads the next tokens of a text. `scores` then has those of all tokens, or only of the last one.

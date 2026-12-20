@@ -113,8 +113,9 @@ fn run<E: Engine>(args: &[String]) -> Result<(), CardError> {
             written += 1;
         }
         writing += start.elapsed().as_secs_f64();
-        seen.extend(cards.scores().iter().flat_map(|score| score.to_le_bytes()));
+        // Before this program's own list grows.
         if tokens.len() > 8 { requests += REQUESTS.load(Ordering::Relaxed) - before; }
+        seen.extend(cards.scores().iter().flat_map(|score| score.to_le_bytes()));
         if let Some(timer) = cards.counts().timer.take() {
             for (part, seconds) in &timer.parts {
                 eprintln!("{part}: {:.2} ms a token", seconds * 1000.0 / (number(4) - 8) as f64);
@@ -140,7 +141,7 @@ fn whole_loop<E: Engine>(cards: &mut E, workers: &mut Workers, args: &[String]) 
     for line in std::fs::read_to_string(&args[3]).unwrap().lines() {
         let tokens: Vec<u32> = line.split_whitespace().map(|word| word.parse().unwrap()).collect();
         let (events, own) = serve::events(most);
-        jobs.send(serve::Job { tokens, settings, seed: 1, most, ends: Vec::new(), events }).unwrap();
+        jobs.send(serve::Job { tokens, settings, seed: 1, most, ends: Vec::new(), reuses: true, events }).unwrap();
         heard.push(own);
     }
     drop(jobs);
@@ -161,7 +162,7 @@ fn whole_loop<E: Engine>(cards: &mut E, workers: &mut Workers, args: &[String]) 
         }
         (requests, tokens)
     });
-    serve::work(cards, workers, waiting, Default::default());
+    serve::work(cards, workers, waiting, Default::default(), args[8].parse().unwrap(), 1 << 30).unwrap();
     let (requests, tokens) = listener.join().unwrap();
     println!("{requests} requests for memory after the first 8 new tokens of each text, {tokens} tokens, {} requests in all", REQUESTS.load(Ordering::Relaxed));
 }

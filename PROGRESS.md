@@ -272,3 +272,41 @@ Gates on the final version, batch 512, planner's split: both models pass.
 Found on the way: summing 2,048 products in one chain rounded too much (top token 99.10%), so each strip of 32 is summed first. Qwen4 on the 3060 Ti alone ran out of memory,
 because CUDA rounds small buffers up to 2 MiB, which the planner now counts for each block. A case of `tools/check_ties.py` planted its error after a tie of a later block.
 Strata reads Qwen4 in Q8_0 on this machine at about 1,176 tokens/s, so there is still room.
+
+### Serving both models to Unsloth (2026-12-19)
+`run-qwen4.sh` and `run-nemochonk.sh` start the server with room for 65,536 tokens (README, "Serve a model"). Unsloth's own client code passes
+all checks of `tools/check_unsloth.py` with both models, as the provider types llama.cpp and Custom. Tools aren't supported, so they have to stay off there.
+Long prompts with a hidden word: Qwen4 45,628 tokens at 539/s, NemoChonk 33,029 tokens at 289/s, both found it. Ctrl+C in a terminal ends it at once and frees the cards.
+
+### Earlier chats are remembered (2026-12-19)
+The owner asked for prompt caching. It is in RAM only, since `PROMPT.md` leaves a cache on disk out of the first version.
+
+How it works:
+- Attention keeps a row for each token, so going back only means to forget the later ones. The recurrent blocks, Qwen4's running sums and its
+  table's last rows change in place, so they are copied at certain places, the marks: about 64 MiB each for Qwen4 and 32 MiB for NemoChonk
+  (`engine/cards/src/saved.rt`, and the same for the CPU passes).
+- `engine/reuse` decides: a mark at each prompt's end, and after each 8,192 tokens of a long one, at most 8 a text. If another text comes, the old
+  one's rows are copied to RAM first, for texts of 256 tokens or more. The oldest go when the limit is reached. The proved `engine/memory` budget
+  checks the limit, but which texts are found is only tested.
+
+Time to the first token on both cards, in one chat (`temperature` 0, one run):
+
+| | Qwen4 | NemoChonk |
+|---|---|---|
+| First question, about a long document | 19.25 s (9,990 tokens) | 24.46 s (7,228 tokens) |
+| Second question, after a request for a title in between | 0.71 s | 0.82 s |
+| Back after another long chat, the same question again | 0.18 s | 0.08 s |
+| Fifth question | 0.27 s | 0.22 s |
+| The same with `cache_prompt: false` | 19.54 s | 24.53 s |
+
+Checks, on the final version:
+- `tests/reuse:chats`: 23,776 random prompts and 224 failures with a stand-in for the model. The scores are always those of the whole text, and the bytes stay below the limit.
+- `tests/cards:back`: scores after going back, and after another text took its place, against reading at once, for 13 tokens. On the CPU the same bits, for both models.
+  On the cards they differ by at most 0.00001, with marks at whole batches. With a mark within a batch, which is the usual case in a chat, it is up to 0.047 for Qwen4 and
+  0.00001 for NemoChonk, since other batches round differently. The top token was the same each time.
+- `tools/check_server.py`: 44 of 44 for both models, 6 of them new: the same prompt, a next turn, another chat in between, an edited turn, and the counts.
+- 24 of 24 greedy texts are the same for both models, and 0 bytes in swap. The gates weren't run again, since the passes compute the same as before.
+
+Found on the way: since "Faster prompt reading", each new token asked for memory about 27 times for Qwen4 and 49 times for NemoChonk, and started two threads for nothing,
+so the 0 under Milestone 6 was no longer true. Both are fixed: it is 0 again for both models, in the pass and in the program's loop with sampling (24 texts each).
+The test also counted its own list, which is fixed too.

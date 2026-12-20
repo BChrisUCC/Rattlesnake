@@ -1,0 +1,178 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! Random chats with a stand-in for the model, whose scores depend on every token that it has read. Like the real ones it keeps a
+//! row for each token, which later texts overwrite, and a state that can't go back. The scores always have to be those of the
+//! whole text, the bytes have to stay below the limit, and the usual ways to go on with a chat have to find their place.
+
+use reuse::{Memory, Reader};
+
+const ROOM: usize = 60000;
+
+struct Model {
+    rows: Vec<u64>,
+    tokens: usize,
+    state: u64,
+    scores: Vec<f32>,
+    read: usize,
+    /// Fails at so many more calls, if above 0.
+    fails: usize,
+}
+
+fn mix(state: u64, token: u32) -> u64 { (state ^ token as u64).wrapping_mul(0x9E3779B97F4A7C15).rotate_left(23).wrapping_add(1) }
+
+/// What the scores have to be after these tokens: from the state, and from all rows.
+fn expected(tokens: &[u32]) -> Vec<f32> {
+    let (mut state, mut sum) = (7, 0u64);
+    for &token in tokens {
+        state = mix(state, token);
+        sum = sum.wrapping_mul(31).wrapping_add(state);
+    }
+    vec![(state >> 44) as f32, (sum >> 44) as f32]
+}
+
+impl Reader for Model {
+    type Mark = (usize, u64);
+    type Copy = Vec<u64>;
+    type Error = &'static str;
+    fn read(&mut self, tokens: &[u32]) -> Result<(), &'static str> {
+        assert!(!tokens.is_empty());
+        for (number, &token) in tokens.iter().enumerate() {
+            if self.fails > 0 {
+                self.fails -= 1;
+                // In the middle of a batch, so the state is of no use any more.
+                if self.fails == 0 && number > 0 { return Err("failed"); }
+            }
+            self.state = mix(self.state, token);
+            self.rows[self.tokens] = self.state;
+            self.tokens += 1;
+            self.read += 1;
+        }
+        let sum = self.rows[..self.tokens].iter().fold(0u64, |sum, &row| sum.wrapping_mul(31).wrapping_add(row));
+        self.scores = vec![(self.state >> 44) as f32, (sum >> 44) as f32];
+        Ok(())
+    }
+    fn scores(&self) -> &[f32] { &self.scores }
+    fn mark(&self) -> Result<(usize, u64), &'static str> { Ok((self.tokens, self.state)) }
+    fn go_back(&mut self, mark: &(usize, u64)) -> Result<(), &'static str> {
+        (self.tokens, self.state) = *mark;
+        self.scores = vec![-1.0];
+        Ok(())
+    }
+    fn copy(&self, tokens: usize) -> Result<Vec<u64>, &'static str> {
+        assert!(tokens <= self.tokens);
+        Ok(self.rows[..tokens].to_vec())
+    }
+    fn put_back(&mut self, copy: &Vec<u64>) -> Result<(), &'static str> {
+        self.rows[..copy.len()].copy_from_slice(copy);
+        Ok(())
+    }
+    fn mark_bytes(&self) -> usize { 5000 }
+    fn copy_bytes(&self, tokens: usize) -> usize { tokens * 8 }
+    fn batch(&self) -> usize { 512 }
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, end: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 33) as usize) % end
+    }
+    fn text(&mut self, count: usize) -> Vec<u32> { (0..count).map(|_| self.below(3) as u32).collect() }
+}
+
+struct Run { model: Model, memory: Memory<Model>, limit: usize }
+
+impl Run {
+    fn new(limit: usize) -> Run {
+        let model = Model { rows: vec![0; ROOM], tokens: 0, state: 7, scores: Vec::new(), read: 0, fails: 0 };
+        let memory = Memory::new(&model, ROOM, limit).unwrap();
+        Run { model, memory, limit }
+    }
+    /// Reads a prompt and writes an answer. Gives how many tokens were found.
+    fn ask(&mut self, prompt: &[u32], answer: &[u32], reuses: bool) -> Option<usize> {
+        let before = self.model.read;
+        let Ok(found) = self.memory.read(&mut self.model, prompt, reuses) else { return None };
+        let scores = found.scores.unwrap_or_else(|| self.model.scores.clone());
+        assert!(scores == expected(prompt), "wrong scores after {} tokens, {} of them found", prompt.len(), found.reused);
+        assert!(self.model.read - before == prompt.len() - found.reused);
+        let mut text = prompt.to_vec();
+        for &token in answer {
+            if self.memory.go_on(&mut self.model, token).is_err() { return None; }
+            text.push(token);
+        }
+        if !answer.is_empty() { assert!(self.model.scores == expected(&text), "wrong scores in the answer"); }
+        assert!(self.memory.used() <= self.limit, "{} bytes of {}", self.memory.used(), self.limit);
+        Some(found.reused)
+    }
+}
+
+fn main() {
+    let mut random = Random(1);
+    let plenty = 1 << 30;
+    // A chat whose earlier answers lose their thoughts: what was found is the whole prompt before.
+    let mut run = Run::new(plenty);
+    let (first, answer, next) = (random.text(1000), random.text(200), [vec![9], random.text(50)].concat());
+    assert!(run.ask(&first, &answer, true) == Some(0));
+    let second = [&first[..], &next].concat();
+    assert!(run.ask(&second, &answer, true) == Some(1000));
+    // Asked again, with another answer.
+    assert!(run.ask(&second, &random.text(99), true) == Some(second.len()));
+    // Another chat in between, and back.
+    let other = [vec![8], random.text(700)].concat();
+    assert!(run.ask(&other, &answer, true) == Some(0));
+    assert!(run.memory.others() == 1);
+    assert!(run.ask(&second, &answer, true) == Some(second.len()));
+    assert!(run.ask(&other, &answer, true) == Some(other.len()));
+    // An earlier turn is edited, and then the old one goes on.
+    assert!(run.ask(&[&first[..], &[7, 7, 7]].concat(), &answer, true) == Some(1000));
+    assert!(run.ask(&[&second[..], &[6]].concat(), &answer, true) == Some(second.len()));
+    // The answer goes on as it was written.
+    let whole = [&second[..], &[6], &answer].concat();
+    assert!(run.ask(&[&whole[..], &[5, 5]].concat(), &[], true) == Some(whole.len()));
+    // Without the memory.
+    assert!(run.ask(&second, &answer, false) == Some(0));
+    // A long document with another question.
+    let long = random.text(30000);
+    assert!(run.ask(&[&long[..], &[9, 1]].concat(), &answer, true) == Some(0));
+    assert!(run.ask(&[&long[..], &[8, 1]].concat(), &answer, true) == Some(24576));
+    println!("ok     the usual ways to go on with a chat");
+
+    // Without any room, only a text that simply goes on is found.
+    let mut run = Run::new(0);
+    assert!(run.ask(&first, &[], true) == Some(0));
+    assert!(run.ask(&second, &[], true) == Some(1000));
+    assert!(run.ask(&second, &[], true) == Some(0));
+    println!("ok     a limit of 0");
+
+    let (mut asked, mut reused, mut all, mut failed, mut most) = (0, 0, 0, 0, 0);
+    for round in 0..400 {
+        let mut run = Run::new([0, 4000, 9000, 30000, 100000, 1000000, plenty][round % 7]);
+        let mut chats: Vec<Vec<u32>> = vec![Vec::new()];
+        for _ in 0..60 {
+            let which = random.below(chats.len());
+            let mut prompt = chats[which].clone();
+            match random.below(8) {
+                0 => prompt = random.text(1),
+                1 => { let end = random.below(prompt.len() + 1); prompt.truncate(end); }
+                2 => {}
+                _ => { let many = [3, 40, 300, 900, 9000][random.below(5)]; let more = random.below(many); prompt.extend(random.text(more)); }
+            }
+            if prompt.is_empty() { prompt.push(1); }
+            prompt.truncate(ROOM - 1000);
+            let many = random.below(60);
+            let answer = random.text(many);
+            if round % 5 == 4 && random.below(10) == 0 { run.model.fails = 1 + random.below(700); }
+            match run.ask(&prompt, &answer, random.below(20) > 0) {
+                Some(found) => { reused += found; all += prompt.len(); asked += 1; }
+                None => failed += 1,
+            }
+            run.model.fails = 0;
+            most = most.max(run.memory.others());
+            if random.below(2) == 0 { prompt.extend(&answer); }
+            if chats.len() < 6 && random.below(3) == 0 { chats.push(prompt); } else { chats[which] = prompt; }
+        }
+    }
+    assert!(failed > 50 && most > 3);
+    println!("ok     {asked} random prompts, {failed} with a failure, {:.0}% of their tokens found, up to {most} other texts", 100.0 * reused as f64 / all as f64);
+}

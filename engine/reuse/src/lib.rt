@@ -1,0 +1,264 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! Keeps what the model remembers of earlier texts, so that a text with the same start is only read from where it differs.
+//!
+//! The model has one text at a time, and can only go back to places that were marked, since its recurrent blocks can't run
+//! backwards. Marks are set at the end of each prompt, and within long ones. If another text comes and marks would be lost,
+//! the old text is copied first. All of that stays below a limit of bytes, and the texts that weren't used for the longest
+//! time go first.
+
+use memory::Budget;
+use std::sync::Arc;
+
+/// Marks within a long prompt are about so many tokens apart.
+const APART: usize = 8192;
+/// The most marks in a text.
+const MOST: usize = 8;
+/// Shorter texts are read again sooner than copied.
+const SHORT: usize = 256;
+
+/// A model with the one text that it has read.
+pub trait Reader {
+    type Mark;
+    type Copy;
+    type Error;
+    #[unconfined]
+    fn read(&mut self, tokens: &[u32]) -> Result<(), Self::Error>;
+    /// The scores that the last `read` made for the next token.
+    fn scores(&self) -> &[f32];
+    #[unconfined]
+    fn mark(&self) -> Result<Self::Mark, Self::Error>;
+    /// Forgets the tokens after a mark of this text.
+    #[unconfined]
+    fn go_back(&mut self, mark: &Self::Mark) -> Result<(), Self::Error>;
+    #[unconfined]
+    fn copy(&self, tokens: usize) -> Result<Self::Copy, Self::Error>;
+    /// Puts another text in this one's place. `go_back` to a mark of that text follows.
+    #[unconfined]
+    fn put_back(&mut self, copy: &Self::Copy) -> Result<(), Self::Error>;
+    fn mark_bytes(&self) -> usize;
+    fn copy_bytes(&self, tokens: usize) -> usize;
+    /// The most tokens that are read at once.
+    fn batch(&self) -> usize;
+}
+
+struct Place<M> {
+    tokens: usize,
+    mark: M,
+    /// For the token after it, if the prompt ended here.
+    scores: Vec<f32>,
+    bytes: usize,
+}
+
+struct Text<R: Reader> {
+    tokens: Vec<u32>,
+    places: Vec<Arc<Place<R::Mark>>>,
+    copy: R::Copy,
+    bytes: usize,
+}
+
+pub struct Memory<R: Reader> {
+    /// Before the first token.
+    start: R::Mark,
+    /// What the model has read of the present text, and its marks in their order.
+    tokens: Vec<u32>,
+    places: Vec<Arc<Place<R::Mark>>>,
+    /// The one that was used last is at the end.
+    texts: Vec<Text<R>>,
+    limit: usize,
+}
+
+/// What a prompt found.
+pub struct Found {
+    /// So many tokens didn't have to be read.
+    pub reused: usize,
+    /// The scores for the next token, if nothing had to be read. Else the model has them.
+    pub scores: Option<Vec<f32>>,
+}
+
+/// How many tokens two texts have in common at their start.
+pub fn common(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(a, b)| a == b).count()
+}
+
+/// The last place from which the prompt can go on. At its end, the scores have to be there.
+fn last<M>(places: &[Arc<Place<M>>], common: usize, prompt: usize) -> Option<usize> {
+    places.iter().rposition(|place| place.tokens <= common && (place.tokens < prompt || !place.scores.is_empty()))
+}
+
+impl<R: Reader> Memory<R> {
+    /// For a model that hasn't read anything yet. `room` is how many tokens a text may have, and `limit` the bytes for marks and copies.
+    #[unconfined]
+    pub fn new(reader: &R, room: usize, limit: usize) -> Result<Memory<R>, R::Error> {
+        Ok(Memory { start: reader.mark()?, tokens: Vec::with_capacity(room), places: Vec::with_capacity(MOST + 1), texts: Vec::new(), limit })
+    }
+
+    /// The bytes of all marks and copies. A mark in two texts counts twice.
+    pub fn used(&self) -> usize {
+        let own = |places: &[Arc<Place<R::Mark>>]| places.iter().map(|place| place.bytes).sum::<usize>();
+        own(&self.places) + self.texts.iter().map(|text| text.bytes + own(&text.places)).sum::<usize>()
+    }
+
+    /// Other texts than the present one.
+    pub fn others(&self) -> usize { self.texts.len() }
+
+    /// Lets old texts go until there is room for `bytes` more. False if there can't be.
+    fn make_room(&mut self, bytes: usize) -> bool {
+        loop {
+            let mut budget = Budget::new(self.limit);
+            if budget.reserve(self.used()) && budget.reserve(bytes) {
+                return true;
+            }
+            if self.texts.is_empty() {
+                return false;
+            }
+            self.texts.remove(0);
+        }
+    }
+
+    /// Back to nothing. The other texts stay.
+    #[unconfined]
+    fn forget(&mut self, reader: &mut R) -> Result<(), R::Error> {
+        self.tokens.clear();
+        self.places.clear();
+        reader.go_back(&self.start)
+    }
+
+    /// Copies the present text up to its last mark, if there is room.
+    #[unconfined]
+    fn keep(&mut self, reader: &R) -> Result<(), R::Error> {
+        let Some(end) = self.places.last().map(|place| place.tokens) else { return Ok(()) };
+        let bytes = reader.copy_bytes(end);
+        // Its marks are counted already.
+        if end >= SHORT && self.make_room(bytes) {
+            let copy = reader.copy(end)?;
+            self.texts.push(Text { tokens: self.tokens[..end].to_vec(), places: self.places.clone(), copy, bytes });
+            self.places.clear();
+        }
+        Ok(())
+    }
+
+    /// Marks the present end, if there is room.
+    #[unconfined]
+    fn set_mark(&mut self, reader: &R, has_scores: bool) -> Result<(), R::Error> {
+        let tokens = self.tokens.len();
+        if self.places.last().map_or(false, |place| place.tokens == tokens) {
+            return Ok(());
+        }
+        if self.places.len() >= MOST {
+            // The one goes that leaves the smallest gap.
+            let gap = |at: usize| {
+                let before = if at == 0 { 0 } else { self.places[at - 1].tokens };
+                (if at + 1 < self.places.len() { self.places[at + 1].tokens } else { tokens }) - before
+            };
+            let mut least = 0;
+            for at in 1..self.places.len() {
+                if gap(at) < gap(least) { least = at; }
+            }
+            self.places.remove(least);
+        }
+        let scores = if has_scores { reader.scores().to_vec() } else { Vec::new() };
+        let bytes = reader.mark_bytes() + scores.len() * 4;
+        if self.make_room(bytes) {
+            self.places.push(Arc::new(Place { tokens, mark: reader.mark()?, scores, bytes }));
+        }
+        Ok(())
+    }
+
+    /// Goes to the place from which a prompt can go on, and gives its number of tokens.
+    #[unconfined]
+    fn find(&mut self, reader: &mut R, prompt: &[u32]) -> Result<usize, R::Error> {
+        let same = common(&self.tokens, prompt);
+        let goes_on = same == self.tokens.len() && same < prompt.len();
+        let place = last(&self.places, same, prompt.len());
+        let own = if goes_on { same } else { place.map_or(0, |at| self.places[at].tokens) };
+        let mut best = (own, None);
+        for (number, text) in self.texts.iter().enumerate() {
+            if let Some(at) = last(&text.places, common(&text.tokens, prompt), prompt.len()) {
+                if text.places[at].tokens > best.0 { best = (text.places[at].tokens, Some((number, at))); }
+            }
+        }
+        if let (_, Some((number, at))) = best {
+            // Taken out first, so that the present text's copy can't push it out.
+            let text = self.texts.remove(number);
+            self.keep(reader)?;
+            self.forget(reader)?;
+            reader.put_back(&text.copy)?;
+            reader.go_back(&text.places[at].mark)?;
+            self.tokens.extend_from_slice(&text.tokens[..best.0]);
+            self.places.extend(text.places[..=at].iter().cloned());
+            // Where the texts part, the old one stays too.
+            if at + 1 < text.places.len() && self.make_room(text.bytes + text.places.iter().map(|place| place.bytes).sum::<usize>()) {
+                self.texts.push(text);
+            }
+            self.make_room(0);
+            return Ok(best.0);
+        }
+        if goes_on {
+            return Ok(own);
+        }
+        let kept = place.map_or(0, |at| at + 1);
+        let mark = place.map(|at| self.places[at].clone());
+        if kept < self.places.len() {
+            self.keep(reader)?;
+        }
+        match mark {
+            Some(mark) => {
+                reader.go_back(&mark.mark)?;
+                self.tokens.truncate(own);
+                // `keep` may have moved them to the copy.
+                if self.places.is_empty() {
+                    if let Some(text) = self.texts.last() { self.places.extend(text.places[..kept].iter().cloned()); }
+                }
+                self.places.truncate(kept);
+            }
+            None => self.forget(reader)?,
+        }
+        // Marks that are in two texts now count twice.
+        self.make_room(0);
+        Ok(own)
+    }
+
+    /// Reads a prompt, or what is new in it. After an error, the next prompt starts from nothing.
+    #[unconfined]
+    pub fn read(&mut self, reader: &mut R, prompt: &[u32], reuses: bool) -> Result<Found, R::Error> {
+        let done = self.try_read(reader, prompt, reuses);
+        if done.is_err() {
+            let _ = self.forget(reader);
+        }
+        done
+    }
+
+    #[unconfined]
+    fn try_read(&mut self, reader: &mut R, prompt: &[u32], reuses: bool) -> Result<Found, R::Error> {
+        let reused = if reuses { self.find(reader, prompt)? } else {
+            self.keep(reader)?;
+            self.forget(reader)?;
+            0
+        };
+        if reused == prompt.len() {
+            let scores = self.places.last().map(|place| place.scores.clone());
+            return Ok(Found { reused, scores });
+        }
+        let batch = reader.batch().max(1);
+        // Whole batches, so that the marks don't change how a text is cut.
+        let step = batch * (APART / batch).max(1);
+        let mut rest = &prompt[reused..];
+        while !rest.is_empty() {
+            let (part, after) = rest.split_at(if rest.len() > step { step } else { rest.len() });
+            reader.read(part)?;
+            self.tokens.extend_from_slice(part);
+            rest = after;
+            self.set_mark(reader, rest.is_empty())?;
+        }
+        Ok(Found { reused, scores: None })
+    }
+
+    /// Reads one more token of the answer.
+    #[unconfined]
+    pub fn go_on(&mut self, reader: &mut R, token: u32) -> Result<(), R::Error> {
+        let done = reader.read(&[token]);
+        if done.is_ok() { self.tokens.push(token); } else { let _ = self.forget(reader); }
+        done
+    }
+}

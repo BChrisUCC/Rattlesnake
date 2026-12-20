@@ -50,8 +50,21 @@ llama.cpp, the switch for thinking works for Qwen4 (NemoChonk always thinks). Wi
 **Leave Unsloth's tools off**, such as web search or code: the server refuses requests with tools. Don't load a model in Unsloth itself at the
 same time, since it needs the same cards.
 
-A chat can have 65,536 tokens. `CONTEXT=131072 ./run-qwen4.sh` allows longer ones, and `PORT=8081 ./run-qwen4.sh` uses another port. Other options of the program can follow the
-script's name. `tools/check_unsloth.py` tests a running server with Unsloth's own client code.
+A chat can have 65,536 tokens. `CONTEXT=131072 ./run-qwen4.sh` allows longer ones, and `PORT=8081 ./run-qwen4.sh` uses another port. Other options of the
+program can follow the script's name. `tools/check_unsloth.py` tests a running server with Unsloth's own client code.
+
+### Earlier chats are remembered
+The server keeps what the model remembers of the last chats, so a next question only needs its new tokens to be read, also after another chat
+in between. Nothing has to be switched on. It stays in RAM only: nothing goes to disk, and it is gone when the server stops.
+
+- It works for texts with the same start: the next question, the same question again, an edited one, or another question about a long document.
+  The model can go back to the end of each earlier prompt and to about every 8,192nd token of a long one, at most 8 places a chat.
+  What is after that place is read again.
+- `CACHE=4 ./run-qwen4.sh` sets how many GiB of RAM it may take (`--cache-gib`, 0 for none). The scripts allow 8 for Qwen4 and 2 for
+  NemoChonk. If it is full, the chats that weren't used for the longest time go first.
+- Answers have the number of tokens that weren't read again: `usage.prompt_tokens_details.cached_tokens` in OpenAI's form and
+  `cache_read_input_tokens` in Anthropic's. `/metrics` has the sum, and the memory in use.
+- `"cache_prompt": false` in a request reads its whole prompt again.
 
 ## Server
 It listens on `http://127.0.0.1:8080`, only for programs on this computer, and has no password.

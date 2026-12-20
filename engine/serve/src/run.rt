@@ -2,8 +2,9 @@
 //! The thread that runs the model. It takes one job after another.
 
 use crate::line::Events;
-use cards::Engine;
+use cards::{CardError, Engine};
 use compute::Workers;
+use reuse::{Memory, Reader};
 use sampling::{Sampler, Settings};
 use shards::Trace;
 use std::sync::mpsc::Receiver;
@@ -18,6 +19,8 @@ pub struct Job {
     pub most: usize,
     /// Tokens that end the answer.
     pub ends: Vec<u32>,
+    /// Whether what is known of earlier texts may be used.
+    pub reuses: bool,
     pub events: Events,
 }
 
@@ -30,6 +33,8 @@ pub enum End {
 }
 
 pub enum Event {
+    /// The prompt is read. So many of its tokens were known already.
+    Known(usize),
     Token(u32),
     End(End),
     Failed(String),
@@ -41,6 +46,8 @@ pub struct Numbers {
     pub requests: u64,
     pub failed: u64,
     pub read: u64,
+    /// Tokens of prompts that were known from earlier texts.
+    pub known: u64,
     pub written: u64,
     /// Sums of seconds.
     pub reading: f64,
@@ -53,6 +60,9 @@ pub struct Numbers {
     pub uses: u64,
     pub misses: u64,
     pub copies: u64,
+    /// What is known of earlier texts: its bytes, and how many texts beside the last one.
+    pub kept_bytes: u64,
+    pub kept_texts: u64,
     /// Bytes that each token takes from one card to another.
     pub crossing: u64,
     /// Bytes of this program in swap when it was ready. Any more since then is the engine's fault.
@@ -62,7 +72,7 @@ pub struct Numbers {
 
 /// Where memory is used, and the share of the computing time of threads that were last seen on fast cores.
 #[unconfined]
-fn memory() -> String {
+fn memory_used() -> String {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let mut out = format!("RAM {} MiB", cpu::kib_of(&status, "VmRSS").unwrap_or(0) >> 10);
     for card in gpu::cards().unwrap_or_default() {
@@ -102,12 +112,46 @@ impl Trace for Nothing {
     fn chose(&mut self, _: usize, _: usize, _: &[u16]) {}
 }
 
-/// Takes jobs until nobody can send one any more.
+/// The model with the text that it has read.
+struct Present<'a, E: Engine> {
+    engine: &'a mut E,
+    workers: &'a mut Workers,
+    sequence: E::Sequence,
+    batch: usize,
+}
+
+impl<E: Engine> Reader for Present<'_, E> {
+    type Mark = E::Mark;
+    type Copy = E::Copy;
+    type Error = CardError;
+    #[unconfined]
+    fn read(&mut self, tokens: &[u32]) -> Result<(), CardError> { self.engine.read(self.workers, &mut self.sequence, tokens, false, &mut Nothing) }
+    fn scores(&self) -> &[f32] { self.engine.scores() }
+    #[unconfined]
+    fn mark(&self) -> Result<E::Mark, CardError> { self.engine.mark(&self.sequence) }
+    #[unconfined]
+    fn go_back(&mut self, mark: &E::Mark) -> Result<(), CardError> { self.engine.go_back(&mut self.sequence, mark) }
+    #[unconfined]
+    fn copy(&self, tokens: usize) -> Result<E::Copy, CardError> { self.engine.copy(&self.sequence, tokens) }
+    #[unconfined]
+    fn put_back(&mut self, copy: &E::Copy) -> Result<(), CardError> { self.engine.put_back(&mut self.sequence, copy) }
+    fn mark_bytes(&self) -> usize { self.engine.mark_bytes(&self.sequence) }
+    fn copy_bytes(&self, tokens: usize) -> usize { self.engine.copy_bytes(&self.sequence, tokens) }
+    fn batch(&self) -> usize { self.batch }
+}
+
+/// Takes jobs until nobody can send one any more. `batch` is the most tokens at once, and `limit` how many bytes of the computer's
+/// memory may go to what is known of earlier texts.
 #[unconfined]
-pub fn work<E: Engine>(engine: &mut E, workers: &mut Workers, jobs: Receiver<Job>, numbers: Arc<Mutex<Numbers>>) {
+pub fn work<E: Engine>(
+    engine: &mut E, workers: &mut Workers, jobs: Receiver<Job>, numbers: Arc<Mutex<Numbers>>, batch: usize, limit: usize,
+) -> Result<(), CardError> {
     engine.reserve(workers);
+    let (sequence, room) = (engine.sequence()?, engine.context());
+    let mut present = Present { engine, workers, sequence, batch };
+    let mut memory = Memory::new(&present, room, limit)?;
     while let Ok(job) = jobs.recv() {
-        let failed = match answer(engine, workers, &job, &numbers) {
+        let failed = match answer(&mut present, &mut memory, &job, &numbers) {
             Ok(()) => 0,
             Err(reason) => {
                 eprintln!("a request failed: {reason}");
@@ -115,33 +159,38 @@ pub fn work<E: Engine>(engine: &mut E, workers: &mut Workers, jobs: Receiver<Job
                 1
             }
         };
-        let counts = engine.counts();
+        let counts = present.engine.counts();
         let mut numbers = numbers.lock().unwrap();
         numbers.requests += 1;
         numbers.failed += failed;
         (numbers.uses, numbers.misses, numbers.copies) = (counts.uses as u64, counts.misses as u64, counts.copies as u64);
+        (numbers.kept_bytes, numbers.kept_texts) = (memory.used() as u64, memory.others() as u64);
     }
+    Ok(())
 }
 
 #[unconfined]
-fn answer<E: Engine>(engine: &mut E, workers: &mut Workers, job: &Job, numbers: &Arc<Mutex<Numbers>>) -> Result<(), String> {
-    let (uses, misses) = (engine.counts().uses, engine.counts().misses);
+fn answer<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Present<'a, E>>, job: &Job, numbers: &Arc<Mutex<Numbers>>) -> Result<(), String> {
+    let (uses, misses) = (present.engine.counts().uses, present.engine.counts().misses);
     let before = shards::rows_read();
     let start = Instant::now();
-    let mut sequence = engine.sequence().map_err(|error| format!("{error:?}"))?;
-    engine.read(workers, &mut sequence, &job.tokens, false, &mut Nothing).map_err(|error| format!("{error:?}"))?;
+    let found = memory.read(present, &job.tokens, job.reuses).map_err(|error| format!("{error:?}"))?;
+    let _ = job.events.send(Event::Known(found.reused));
+    let known = found.scores;
     let first = start.elapsed().as_secs_f64();
     let begun = Instant::now();
     let mut sampler = Sampler::new(job.settings, job.seed);
     let mut passes = 0;
     let mut end = End::Full;
-    let most = job.most.min(engine.context().saturating_sub(job.tokens.len()));
+    let most = job.most.min(present.engine.context().saturating_sub(job.tokens.len()));
     // From here on, no token needs new memory.
     let mut text = Vec::with_capacity(job.tokens.len() + most);
     text.extend_from_slice(&job.tokens);
-    sampler.reserve(engine.vocabulary(), job.tokens.len() + most);
+    sampler.reserve(present.engine.vocabulary(), job.tokens.len() + most);
     for written in 0..most {
-        let Some(token) = sampler.pick(engine.scores(), &text) else { return Err(String::from("no score is a number")) };
+        // The scores of a prompt that was known as a whole were kept with it.
+        let scores = match &known { Some(scores) if written == 0 => &scores[..], _ => present.engine.scores() };
+        let Some(token) = sampler.pick(scores, &text) else { return Err(String::from("no score is a number")) };
         if job.ends.contains(&token) {
             end = End::Finished;
             break;
@@ -152,25 +201,28 @@ fn answer<E: Engine>(engine: &mut E, workers: &mut Workers, job: &Job, numbers: 
             break;
         }
         if written + 1 < most {
-            engine.read(workers, &mut sequence, &[token], false, &mut Nothing).map_err(|error| format!("{error:?}"))?;
+            memory.go_on(present, token).map_err(|error| format!("{error:?}"))?;
             passes += 1;
         }
     }
     let writing = begun.elapsed().as_secs_f64();
     let _ = job.events.send(Event::End(end));
-    let (uses, misses) = (engine.counts().uses - uses, engine.counts().misses - misses);
+    let (uses, misses) = (present.engine.counts().uses - uses, present.engine.counts().misses - misses);
     let mut numbers = numbers.lock().unwrap();
-    numbers.read += job.tokens.len() as u64;
+    let read = job.tokens.len() - found.reused;
+    numbers.read += read as u64;
+    numbers.known += found.reused as u64;
     numbers.written += (text.len() - job.tokens.len()) as u64;
     numbers.reading += first;
     numbers.writing += writing;
     numbers.first = first;
-    numbers.read_speed = job.tokens.len() as f64 / first;
+    // Without new tokens there is no speed.
+    if read > 0 { numbers.read_speed = read as f64 / first; }
     numbers.write_speed = if passes > 0 { passes as f64 / writing } else { 0.0 };
     let hits = if uses > 0 { format!(", {:.1}% of the experts on the cards", 100.0 - 100.0 * misses as f64 / uses as f64) } else { String::new() };
     eprintln!(
-        "read {} tokens at {:.1}/s, first token after {:.2} s, wrote {} at {:.1}/s{hits}, {} bytes in swap; {}{}", job.tokens.len(),
-        numbers.read_speed, first, text.len() - job.tokens.len(), numbers.write_speed, cpu::own_swap().unwrap_or(0), disk(before, shards::rows_read()), memory(),
+        "read {} tokens at {:.1}/s, {} more were known, first token after {:.2} s, wrote {} at {:.1}/s{hits}, {} bytes in swap; {}{}", read,
+        if read > 0 { numbers.read_speed } else { 0.0 }, found.reused, first, text.len() - job.tokens.len(), numbers.write_speed, cpu::own_swap().unwrap_or(0), disk(before, shards::rows_read()), memory_used(),
     );
     Ok(())
 }
