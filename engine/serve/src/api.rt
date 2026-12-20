@@ -61,6 +61,8 @@ pub struct Ask {
     pub reuses: bool,
     /// Tool schema summaries for declared tools (non-empty enables tool-call output parsing).
     pub tool_specs: Vec<ToolSpec>,
+    /// Whether the model may emit multiple tool calls in a single turn.
+    pub allow_parallel: bool,
 }
 
 fn string(value: &Value) -> Option<String> {
@@ -179,6 +181,19 @@ fn extract_tool_spec(name: String, strict: bool, params_schema: Option<&Value>) 
     ToolSpec { name, strict, params }
 }
 
+fn validate_tool_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err(String::from("a tool `name` can't be empty"));
+    }
+    if name.len() > 128 {
+        return Err(String::from("a tool `name` can't exceed 128 bytes"));
+    }
+    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.') {
+        return Err(format!("invalid tool `name` `{name}`: only ASCII letters, digits, `_`, `-`, `.` allowed"));
+    }
+    Ok(())
+}
+
 fn parse_tool_definitions(form: Form, body: &Value) -> Result<(Vec<String>, Vec<ToolSpec>), String> {
     let Some(value) = field(body, "tools") else { return Ok((Vec::new(), Vec::new())) };
     let Some(items) = value.list() else { return Err(String::from("`tools` has to be a list")) };
@@ -192,8 +207,13 @@ fn parse_tool_definitions(form: Form, body: &Value) -> Result<(Vec<String>, Vec<
             let Some(name) = field(item, "name").and_then(string) else {
                 return Err(String::from("each tool needs a `name`"));
             };
-            if name.is_empty() {
-                return Err(String::from("a tool `name` can't be empty"));
+            validate_tool_name(&name)?;
+            if specs.iter().any(|s: &ToolSpec| s.name == name) {
+                return Err(format!("duplicate tool `name` `{name}`"));
+            }
+            let strict = truth(item, "strict")?;
+            if strict {
+                return Err(String::from("`strict: true` tool schemas are not supported yet"));
             }
             let mut fn_obj = Vec::new();
             fn_obj.push((b"name".to_vec(), Value::Text(name.clone().into_bytes())));
@@ -201,7 +221,6 @@ fn parse_tool_definitions(form: Form, body: &Value) -> Result<(Vec<String>, Vec<
                 fn_obj.push((b"description".to_vec(), Value::Text(desc.into_bytes())));
             }
             let params = field(item, "input_schema").cloned().unwrap_or_else(|| Value::Object(Vec::new()));
-            let strict = truth(item, "strict").unwrap_or(false);
             specs.push(extract_tool_spec(name, strict, Some(&params)));
             fn_obj.push((b"parameters".to_vec(), params));
             let wrapped = Value::Object(vec![
@@ -220,10 +239,14 @@ fn parse_tool_definitions(form: Form, body: &Value) -> Result<(Vec<String>, Vec<
             let Some(name) = field(function, "name").and_then(string) else {
                 return Err(String::from("each tool function needs a `name`"));
             };
-            if name.is_empty() {
-                return Err(String::from("a tool function `name` can't be empty"));
+            validate_tool_name(&name)?;
+            if specs.iter().any(|s: &ToolSpec| s.name == name) {
+                return Err(format!("duplicate tool `name` `{name}`"));
             }
-            let strict = truth(function, "strict").unwrap_or(false);
+            let strict = truth(function, "strict")?;
+            if strict {
+                return Err(String::from("`strict: true` tool schemas are not supported yet"));
+            }
             specs.push(extract_tool_spec(name, strict, field(function, "parameters")));
             tools.push(write_json(item));
         }
@@ -231,21 +254,25 @@ fn parse_tool_definitions(form: Form, body: &Value) -> Result<(Vec<String>, Vec<
     Ok((tools, specs))
 }
 
-fn parse_tool_choice_allows_tools(body: &Value) -> Result<bool, String> {
-    let Some(value) = field(body, "tool_choice") else { return Ok(true) };
+/// Returns `(allow_tools, disable_parallel_tool_use)`.
+fn parse_tool_choice_allows_tools(body: &Value) -> Result<(bool, bool), String> {
+    let Some(value) = field(body, "tool_choice") else { return Ok((true, false)) };
     match value {
         Value::Text(_) => match string(value).as_deref() {
-            Some("auto") => Ok(true),
-            Some("none") => Ok(false),
+            Some("auto") => Ok((true, false)),
+            Some("none") => Ok((false, false)),
             Some(other) => Err(format!("`tool_choice` `{other}` isn't supported; only `auto` or `none`")),
             None => Err(String::from("`tool_choice` has to be valid UTF-8")),
         },
-        Value::Object(_) => match field(value, "type").and_then(string).as_deref() {
-            Some("auto") => Ok(true),
-            Some("none") => Ok(false),
-            Some(other) => Err(format!("`tool_choice.type` `{other}` isn't supported; only `auto` or `none`")),
-            None => Err(String::from("`tool_choice` needs a `type`")),
-        },
+        Value::Object(_) => {
+            let disable_parallel = truth(value, "disable_parallel_tool_use")?;
+            match field(value, "type").and_then(string).as_deref() {
+                Some("auto") => Ok((true, disable_parallel)),
+                Some("none") => Ok((false, disable_parallel)),
+                Some(other) => Err(format!("`tool_choice.type` `{other}` isn't supported; only `auto` or `none`")),
+                None => Err(String::from("`tool_choice` needs a `type`")),
+            }
+        }
         _ => Err(String::from("`tool_choice` has to be a string or an object")),
     }
 }
@@ -274,7 +301,12 @@ fn content(value: Option<&Value>) -> Result<(Vec<String>, String, Vec<Call>, Vec
                     }
                     Some("tool_result") => {
                         let call_id = part("tool_use_id").ok_or("a `tool_result` part has no `tool_use_id`")?;
-                        let (res_texts, _, _, _) = content(field(item, "content"))?;
+                        let is_error = truth(item, "is_error")?;
+                        let (mut res_texts, _, _, _) = content(field(item, "content"))?;
+                        if is_error {
+                            let joined = res_texts.join("\n");
+                            res_texts = vec![format!("{{\"is_error\":true,\"content\":{}}}", quoted(&joined))];
+                        }
                         results.push((call_id, res_texts));
                     }
                     Some(kind) => return Err(format!("parts of the type `{kind}` aren't supported, only text")),
@@ -449,16 +481,22 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
     if whole(body, "n")?.unwrap_or(1) != 1 {
         return Err(String::from("`n` can only be 1"));
     }
-    let (tokens, thinking, tool_specs) = if form == Form::Completion {
+    let (tokens, thinking, tool_specs, allow_parallel) = if form == Form::Completion {
         let Some(prompt) = field(body, "prompt").and_then(string) else { return Err(String::from("`prompt` has to be a string")) };
-        (speaker.plain(&prompt), false, Vec::new())
+        (speaker.plain(&prompt), false, Vec::new(), true)
     } else {
-        let allow_tools = parse_tool_choice_allows_tools(body)?;
+        let (allow_tools, disable_parallel_choice) = parse_tool_choice_allows_tools(body)?;
+        let parallel_field = match field(body, "parallel_tool_calls") {
+            None => true,
+            Some(Value::Bool(b)) => *b,
+            _ => return Err(String::from("`parallel_tool_calls` has to be true or false")),
+        };
+        let allow_parallel = parallel_field && !disable_parallel_choice;
         let (tools, tool_specs) = if allow_tools { parse_tool_definitions(form, body)? } else { (Vec::new(), Vec::new()) };
         let messages = conversation(body)?;
         let tokens = speaker.conversation(&messages, &tools, effort(form, body, speaker.family)?).ok_or("the model can't be asked like that")?;
         let thinking = speaker.starts_thinking(&tokens);
-        (tokens, thinking, tool_specs)
+        (tokens, thinking, tool_specs, allow_parallel)
     };
     if tokens.is_empty() {
         return Err(String::from("the prompt is empty"));
@@ -496,6 +534,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
         most,
         reuses: field(body, "cache_prompt").is_none() || truth(body, "cache_prompt")?,
         tool_specs,
+        allow_parallel,
         stops: {
             let list = strings(body, if form == Form::Messages { "stop_sequences" } else { "stop" })?;
             if list.len() > 64 || list.iter().any(|s| s.len() > 256) {

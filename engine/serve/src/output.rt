@@ -26,6 +26,7 @@ pub struct Output<'a> {
     /// Without this, marks of thoughts are left out like other control tokens.
     splits: bool,
     tools: bool,
+    allow_parallel: bool,
     tool_specs: Vec<ToolSpec>,
     tool_prefix: String,
     call_count: usize,
@@ -43,10 +44,14 @@ pub struct Output<'a> {
     trim_newlines: usize,
     /// The stop that was found. Nothing comes after it.
     pub stopped: Option<String>,
+    /// True once one complete tool call was emitted while parallel tool calls are disabled.
+    pub tool_limit_reached: bool,
 }
 
 impl<'a> Output<'a> {
-    pub fn new(speaker: &'a Speaker, stops: Vec<String>, thinking: bool, splits: bool, tool_specs: Vec<ToolSpec>, tool_prefix: &str) -> Output<'a> {
+    pub fn new(
+        speaker: &'a Speaker, stops: Vec<String>, thinking: bool, splits: bool, tool_specs: Vec<ToolSpec>, allow_parallel: bool, tool_prefix: &str,
+    ) -> Output<'a> {
         let stops = stops.into_iter().filter(|stop| !stop.is_empty()).collect();
         let tools = !tool_specs.is_empty();
         Output {
@@ -55,6 +60,7 @@ impl<'a> Output<'a> {
             thinking,
             splits,
             tools,
+            allow_parallel,
             tool_specs,
             tool_prefix: String::from(tool_prefix),
             call_count: 0,
@@ -67,12 +73,13 @@ impl<'a> Output<'a> {
             trims: false,
             trim_newlines: 0,
             stopped: None,
+            tool_limit_reached: false,
         }
     }
 
     pub fn push(&mut self, token: u32) -> Vec<Piece> {
         let mut out = Vec::new();
-        if self.stopped.is_some() {
+        if self.stopped.is_some() || self.tool_limit_reached {
             return out;
         }
         if self.splits && (token == self.speaker.opens || token == self.speaker.closes) {
@@ -188,7 +195,9 @@ impl<'a> Output<'a> {
             Some((name, arguments, trailing)) => {
                 let id = self.next_call_id();
                 out.push(Piece::ToolCall(ToolCall { id, name, arguments }));
-                if !trailing.is_empty() {
+                if !self.allow_parallel {
+                    self.tool_limit_reached = true;
+                } else if !trailing.is_empty() {
                     self.add(trailing, out);
                 }
             }
