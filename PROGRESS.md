@@ -3,7 +3,7 @@
 Read this first in every session. Update it at the end of each milestone (and on any major decision, blocker, or measurement), then git-commit.
 
 ## Goal
-A standalone, GGUF-only local LLM inference engine written in Anthropic's Rattle (with AnTT proofs) for x86-64 Linux: one binary with a CLI and a localhost OpenAI/Anthropic-compatible HTTP/SSE server. Targets: Qwen4-35B-A3B first, then Mistral 5 NemoChonk-Nano-95B-A7B-Preview (both Unsloth GGUFs, both required in v1). Full spec: `PROMPT.md`.
+A standalone, GGUF-only local LLM inference engine written in Anthropic's Rattle (with AnTT proofs) for x86-64 Linux: one binary with a CLI and a localhost OpenAI/Anthropic-compatible HTTP/SSE server. Targets: Qwen4-35B-A3B first, then Mistral 5 NemoChonk-Nano-95B-A7B-Preview (both Unsloth GGUFs, both required in v1). Full spec: `PROMPT.md`. Overview of what exists and what is left: `PROJECT.md`.
 
 ## Decisions (2026-12-18)
 - Backends: **CPU (pure Rattle) + CUDA 12.9 only. No Vulkan.** If only CUDA 13+ is installed, build `sm_86` only and run the P100's share on CPU.
@@ -57,6 +57,14 @@ These are a header read only, not the full Milestone 0 inventory or mismatch rep
 | 5a Qwen4 end to end | Done (2026-12-19) | All model gates pass on the cards. The cosine gate skips what follows a proven tie between two experts, which the owner agreed to; see "The cosine gate and ties" |
 | 5b NemoChonk end to end | Done (2026-12-19) | All model gates pass on the cards, with the same rule for ties as 5a. On the CPU the gates that were run pass without it; greedy texts and 10,000 tokens were not run there |
 | 6 Server, hardening, benchmarks | Built, one gap open | Program, server, hardening checks, benchmark report and README exist. Open: the KV cache in `f16` and `q8_0` fails the model gates |
+
+After the milestones, on the owner's requests (all 2026-12-19, details at the end of this file):
+
+| Work | Status | Result |
+|---|---|---|
+| Faster prompt reading | Done | 2,200 tokens on both cards: Qwen4 160 to 401-428 tokens/s, NemoChonk 76 to 247-249 |
+| Run scripts for Unsloth | Done | `run-qwen4.sh`, `run-nemochonk.sh`. Tested with Unsloth's client code, not in its app |
+| Prompt caching | Done | Next question in a long chat starts after 0.7 s (Qwen4, 10,000 tokens) and 0.8 s (NemoChonk, 7,300), instead of about 20 and 25 s |
 
 ### Milestone 0 detail (2026-12-18)
 Done:
@@ -125,13 +133,24 @@ with 32 generated tokens each and five sample texts of 2,000 tokens (14,327 toke
 - The whole model on both cards against the CPU pass: 1.1e-5 relative error at worst after the last block, all expert choices equal (two texts).
 - 24 of 24 prompts give the same 32 tokens. First speed: 26.5 tokens/s writing and 45 reading, with 140 and 240 slots, not tuned.
 
-## Open issues / blockers
-- Rattle refuses `mmap`, `madvise`, `mlock` and `sched_setaffinity`, and has no AVX-VNNI or F16C. No verdict covers a program with both CUDA and an `asm fn`. See `docs/MISMATCH.md`, part A.
-- **The CPU reaches 99 to 100 degrees within seconds when 8 cores multiply**, also after the owner's fan repair (44 when idle). The kernel had counted 366,887 package throttle events since boot. Long runs will be slower than the short ones above, so check cooling before benchmarks.
-- A `llama-server` with 54 GB of locked memory was running during these tests (not ours). Only 2 GB were free, so tests with weights of many GB are still to do.
+## Open issues / blockers (2026-12-20)
+Nothing blocks the use of either model. Open:
+- **KV cache in `f16` and `q8_0` fails the model gates** for both models, so `f32` stays the default. `PROMPT.md` asks for both formats. Most of the
+  drift comes with other expert choices ("KV cache formats" below). They were not judged again with the rule for ties.
+- **Qwen4's top token agrees at 99.27%, and the limit is 99%.** It was 100% with batches of 32. Any change to the rounding needs the gates again.
+- **Not run on the latest version:** perplexity on 10,000 tokens since batches of 512 (the shorter one over the prompts was run), and all model gates since
+  prompt caching, where only the greedy texts and the scores after going back were compared. NemoChonk's greedy texts and 10,000 tokens never ran on the CPU backend.
+- **Tool calls are refused by the server**, so Unsloth's tools have to stay off. `PROMPT.md` doesn't ask for them.
+- The CPU reached 99 to 100 degrees within seconds under load on 2026-12-18, also after the fan repair. It wasn't measured again.
+- Rattle refuses `mmap`, `madvise`, `mlock` and `sched_setaffinity`, and has no AVX-VNNI or F16C. No verdict covers a program with both CUDA and an `asm fn`.
+  The accepted ways around this are in `docs/MISMATCH.md`, part A.
+- Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
-## Next step
-Wait for the owner's confirmation of Milestone 1. Then Milestone 2: tokenizer and CPU forward pass for Qwen4, with the RMSNorm, softmax and RoPE gates.
+## Next step (2026-12-20)
+1. The owner's confirmation of Milestone 1 is still not recorded.
+2. Run what is missing under "Not run on the latest version".
+3. Close the gap of Milestone 6: find a 16-bit or 8-bit KV cache that passes, or ask the owner whether `f32` alone is enough for v1.
+4. After that the owner chooses. `docs/SPEEDUPS.md` has ideas for more speed, and `PROJECT.md` lists them with what `PROMPT.md` puts off to v2.
 
 ### Milestones 3 and 4, later on 2026-12-18
 

@@ -87,3 +87,4 @@ See `docs/BENCHMARKS.md`. `tools/bench.sh` measures it again.
 
 ## Files
 `engine/` has the parts, `app/` the program, `tests/` and `tools/` the checks, `PROGRESS.md` the results of each milestone.
+`PROJECT.md` says what is done and what is left.
