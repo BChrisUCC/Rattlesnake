@@ -38,15 +38,24 @@ pub fn listen(listener: TcpListener, port: u16, speaker: Arc<Speaker>, jobs: Sen
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
         let _ = stream.set_nodelay(true);
         if shared.open.fetch_add(1, Ordering::SeqCst) >= MOST_CONNECTIONS {
+            // Never stall the accept thread on a slow client when overloaded.
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
             let _ = respond(&mut stream, 503, "application/json", &failure(Form::Chat, "too many connections", true));
             shared.open.fetch_sub(1, Ordering::SeqCst);
             continue;
         }
+        struct OpenGuard(Arc<Shared>);
+        impl Drop for OpenGuard {
+            fn drop(&mut self) {
+                self.0.open.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let guard = OpenGuard(shared.clone());
         let (shared, jobs) = (shared.clone(), jobs.clone());
-        std::thread::spawn(move || {
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _guard = guard;
             let _ = connection(&mut stream, &shared, &jobs);
             let _ = stream.shutdown(Shutdown::Both);
-            shared.open.fetch_sub(1, Ordering::SeqCst);
         });
     }
 }
@@ -78,14 +87,19 @@ fn respond(stream: &mut TcpStream, status: u16, kind: &str, body: &str) -> std::
 /// The bytes of a request with its whole body, or the status to refuse it with. None if the client went away.
 #[unconfined]
 fn receive(stream: &mut TcpStream) -> Option<Result<(Vec<u8>, Head), u16>> {
-    let mut bytes = Vec::new();
-    let mut part = vec![0u8; 65536];
+    let mut bytes = Vec::with_capacity(4096);
+    let mut part = [0u8; 4096];
     let start = std::time::Instant::now();
     let head = loop {
         match read(&bytes, MOST_BODY) {
             Request::Whole(head) => break head,
             Request::Bad(status) => return Some(Err(status)),
-            Request::Part => {}
+            Request::Part => {
+                // Reject bare CR without LF promptly instead of stalling until timeout.
+                if bytes.windows(2).any(|w| w[0] == b'\r' && w[1] != b'\n') {
+                    return Some(Err(400));
+                }
+            }
         }
         let count = stream.read(&mut part).ok()?;
         // A client that sends a byte now and then can't hold a connection for long.
@@ -94,17 +108,29 @@ fn receive(stream: &mut TcpStream) -> Option<Result<(Vec<u8>, Head), u16>> {
         }
         bytes.extend_from_slice(&part[..count]);
     };
-    if head.waits {
-        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").ok()?;
+    Some(Ok((bytes, head)))
+}
+
+#[unconfined]
+fn receive_body(stream: &mut TcpStream, bytes: &mut Vec<u8>, head: &Head) -> bool {
+    let need = head.body + head.length;
+    if bytes.len() >= need {
+        return true;
     }
-    while bytes.len() < head.body + head.length {
-        let count = stream.read(&mut part).ok()?;
+    if head.waits && stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
+        return false;
+    }
+    bytes.reserve(need - bytes.len());
+    let mut part = [0u8; 16384];
+    let start = std::time::Instant::now();
+    while bytes.len() < need {
+        let Ok(count) = stream.read(&mut part) else { return false };
         if count == 0 || start.elapsed() > Duration::from_secs(60) {
-            return None;
+            return false;
         }
         bytes.extend_from_slice(&part[..count]);
     }
-    Some(Ok((bytes, head)))
+    true
 }
 
 #[unconfined]
@@ -113,7 +139,7 @@ fn connection(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>) -> st
     let (status, body) = match receive(stream) {
         None => return Ok(()),
         Some(Err(status)) => refuse(status, "the request can't be read"),
-        Some(Ok((bytes, head))) => {
+        Some(Ok((mut bytes, head))) => {
             let local = |host: &[u8]| is_local(host, shared.port);
             let host = head.host.map_or(false, |host| local(bytes_of(&bytes, host)));
             // Only pages from this computer may ask.
@@ -131,7 +157,11 @@ fn connection(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>) -> st
             };
             let is_json = head.kind.map_or(false, |mut kind| {
                 let own = bytes_of(&bytes, kind);
-                kind.end = kind.start + own.iter().position(|&byte| byte == b';').unwrap_or(own.len());
+                let mut end = own.iter().position(|&byte| byte == b';').unwrap_or(own.len());
+                while end > 0 && (own[end - 1] == b' ' || own[end - 1] == b'\t') {
+                    end -= 1;
+                }
+                kind.end = kind.start + end;
                 is_word(&bytes, kind, b"application/json")
             });
             if !host || !origin {
@@ -141,6 +171,8 @@ fn connection(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>) -> st
                     refuse(405, "use POST here")
                 } else if !is_json {
                     refuse(415, "the Content-Type has to be application/json")
+                } else if !receive_body(stream, &mut bytes, &head) {
+                    return Ok(());
                 } else {
                     match understand(form, &bytes[head.body..head.body + head.length], &shared.speaker) {
                         Ok(ask) => return answer(stream, shared, jobs, ask),

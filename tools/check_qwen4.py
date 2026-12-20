@@ -60,7 +60,10 @@ if os.path.exists(f'{golden}/final.bin'):
     same = tokens[:, 0] == top['tokens'][:, 0]; five = np.array([len(set(a) & set(b)) / 5 for a, b in zip(tokens, top['tokens'])])
     margin = top['values'][:, 0] - top['values'][:, 1]
     print(f'top token equal at {same.sum()} of {total} positions ({same.mean():.4%}), top-5 overlap {five.mean():.4%}; largest reference margin where they differ {margin[~same].max() if (~same).any() else 0:.4f}')
-    seen = ~np.isnan(rows[:, 10]); a, b = -rows[seen, 10].mean(), -top['logprob'][seen].mean()
+    seen = ~np.isnan(top['logprob'])
+    if not np.isfinite(rows[seen, 10]).all():
+        print('FAILED: non-finite logprob in engine output'); bad += 1
+    a, b = -rows[seen, 10].mean(), -top['logprob'][seen].mean()
     print(f'perplexity {np.exp(a):.5f}, reference {np.exp(b):.5f}, {np.exp(a - b) - 1:+.4%}; largest logit difference at the top {np.abs(values[:, 0] - top["values"][:, 0])[same].max():.4f}')
-    bad += same.mean() < 0.99 or five.mean() < 0.9 or abs(np.exp(a - b) - 1) > 0.01
+    bad += same.mean() < 0.99 or five.mean() < 0.9 or not (abs(np.exp(a - b) - 1) <= 0.01)
 print('FAILED' if bad else 'all gates pass'); sys.exit(bool(bad))

@@ -40,10 +40,20 @@ struct Shared<W: Drop> {
 }
 
 /// The thread that calls `run` works too, so there is one helper less than there are threads.
-#[derive(Drop)]
 pub struct Pool<W: Drop> {
     shared: Arc<Shared<W>>,
     helpers: usize,
+}
+
+impl<W: Drop> Drop for Pool<W> {
+    #[partial]
+    fn drop(&mut self) {
+        let mut state = self.shared.state.lock();
+        state.stop = true;
+        self.shared.round.store(state.round.wrapping_add(1), Ordering::Release);
+        drop(state);
+        self.shared.start.notify_all();
+    }
 }
 
 #[partial]
@@ -54,6 +64,21 @@ fn take_tasks<W: Work>(job: &W, next: &AtomicUsize, tasks: usize) {
             return;
         }
         job.run(task);
+    }
+}
+
+struct Finish<'a, W: Drop> {
+    shared: &'a Shared<W>,
+}
+
+impl<'a, W: Drop> Drop for Finish<'a, W> {
+    #[partial]
+    fn drop(&mut self) {
+        if self.shared.busy.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // With the lock, the caller is either asleep already or still has to look at `busy`.
+            drop(self.shared.state.lock());
+            self.shared.done.notify_one();
+        }
     }
 }
 
@@ -78,13 +103,9 @@ fn help<W: Work + Drop + Send + Sync + 'static>(shared: Arc<Shared<W>>) {
         let tasks = state.tasks;
         let job = state.job.clone();
         drop(state);
+        let _finish = Finish { shared: &*shared };
         if let Some(job) = job {
             take_tasks(&*job, &shared.next, tasks);
-        }
-        if shared.busy.fetch_sub(1, Ordering::AcqRel) == 1 {
-            // With the lock, the caller is either asleep already or still has to look at `busy`.
-            drop(shared.state.lock());
-            shared.done.notify_one();
         }
     }
 }
@@ -111,6 +132,14 @@ impl<W: Work + Drop + Send + Sync + 'static> Pool<W> {
     /// Does tasks 0 to `tasks - 1`, each once, and returns when all are done. No helper keeps the job.
     #[partial]
     pub fn run(&mut self, job: &Arc<W>, tasks: usize) {
+        if self.helpers == 0 {
+            let mut task = 0;
+            while task < tasks {
+                job.run(task);
+                task += 1;
+            }
+            return;
+        }
         let shared = &*self.shared;
         shared.next.store(0, Ordering::Relaxed);
         shared.busy.store(self.helpers, Ordering::Relaxed);
@@ -142,12 +171,5 @@ impl<W: Work + Drop + Send + Sync + 'static> Pool<W> {
 
     /// Lets the helpers return. They finish on their own.
     #[partial]
-    pub fn stop(self) {
-        let mut state = self.shared.state.lock();
-        state.stop = true;
-        // A helper that looks for a new round sees one.
-        self.shared.round.store(state.round.wrapping_add(1), Ordering::Release);
-        drop(state);
-        self.shared.start.notify_all();
-    }
+    pub fn stop(self) {}
 }

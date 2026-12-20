@@ -19,8 +19,10 @@ pub struct Output<'a> {
     bytes: Vec<u8>,
     /// Text that may be the start of a stop.
     held: String,
-    /// Whether white space comes next that separates the thoughts from the answer.
+    /// Whether leading post-thinking delimiter newlines should be stripped.
     trims: bool,
+    /// Remaining newlines allowed to be stripped as the post-thinking separator.
+    trim_newlines: usize,
     /// The stop that was found. Nothing comes after it.
     pub stopped: Option<String>,
 }
@@ -28,7 +30,7 @@ pub struct Output<'a> {
 impl<'a> Output<'a> {
     pub fn new(speaker: &'a Speaker, stops: Vec<String>, thinking: bool, splits: bool) -> Output<'a> {
         let stops = stops.into_iter().filter(|stop| !stop.is_empty()).collect();
-        Output { speaker, stops, thinking, splits, bytes: Vec::new(), held: String::new(), trims: false, stopped: None }
+        Output { speaker, stops, thinking, splits, bytes: Vec::new(), held: String::new(), trims: false, trim_newlines: 0, stopped: None }
     }
 
     pub fn push(&mut self, token: u32) -> Vec<Piece> {
@@ -40,6 +42,7 @@ impl<'a> Output<'a> {
             self.flush(&mut out);
             self.thinking = token == self.speaker.opens;
             self.trims = true;
+            self.trim_newlines = 2;
             return out;
         }
         if self.speaker.tokenizer.is_control(token) {
@@ -95,7 +98,30 @@ impl<'a> Output<'a> {
         }
     }
 
-    fn add(&mut self, text: String, out: &mut Vec<Piece>) {
+    fn add(&mut self, mut text: String, out: &mut Vec<Piece>) {
+        // Strip only the post-thinking separator newlines BEFORE stop-string checks,
+        // preserving intentional leading indentation in Markdown or code blocks.
+        if self.trims {
+            let mut cut = 0;
+            for ch in text.chars() {
+                if ch == '\n' && self.trim_newlines > 0 {
+                    cut += 1;
+                    self.trim_newlines -= 1;
+                } else if ch == '\r' && self.trim_newlines > 0 {
+                    cut += 1;
+                } else {
+                    break;
+                }
+            }
+            if cut > 0 {
+                text.drain(..cut);
+            }
+            if text.is_empty() {
+                return;
+            }
+            self.trims = false;
+            self.trim_newlines = 0;
+        }
         if self.thinking || self.stops.is_empty() {
             self.give(text, out);
             return;
@@ -109,10 +135,15 @@ impl<'a> Output<'a> {
             self.give(held, out);
             return;
         }
-        // The longest end of the text that a stop starts with has to wait.
+        // Only inspect the tail bounded by the longest stop string (O(max_stop * stops)).
+        let max_stop = self.stops.iter().map(|s| s.len()).max().unwrap_or(0);
+        let mut scan_from = self.held.len().saturating_sub(max_stop);
+        while scan_from < self.held.len() && !self.held.is_char_boundary(scan_from) {
+            scan_from += 1;
+        }
         let mut keep = 0;
-        for (at, _) in self.held.char_indices() {
-            let end = &self.held[at..];
+        for (offset, _) in self.held[scan_from..].char_indices() {
+            let end = &self.held[scan_from + offset..];
             if self.stops.iter().any(|stop| stop.starts_with(end)) {
                 keep = end.len();
                 break;
@@ -124,11 +155,9 @@ impl<'a> Output<'a> {
     }
 
     fn give(&mut self, text: String, out: &mut Vec<Piece>) {
-        let text = if self.trims { String::from(text.trim_start()) } else { text };
         if text.is_empty() {
             return;
         }
-        self.trims = false;
         out.push(if self.thinking { Piece::Thought(text) } else { Piece::Text(text) });
     }
 }

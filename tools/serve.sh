@@ -9,7 +9,10 @@ cache=${CACHE:-$CACHE_DEFAULT}
 
 [ -x "$program" ] || { echo "The program isn't built yet. Build it with: cd $here && tools/build.sh //app:rattlenode" >&2; exit 1; }
 [ -r "$MODEL" ] || { echo "The model file is missing: $MODEL" >&2; exit 1; }
-if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+host=${HOST:-127.0.0.1}
+check_host=$host
+[ "$check_host" = "::1" ] || [ "$check_host" = "0.0.0.0" ] && check_host=127.0.0.1
+if (exec 3<>"/dev/tcp/$check_host/$port") 2>/dev/null; then
     echo "Something already answers on port $port, maybe the other model. Stop it first, or choose another port: PORT=8081 $0" >&2
     exit 1
 fi

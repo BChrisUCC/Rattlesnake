@@ -72,11 +72,15 @@ pub struct Numbers {
 
 /// Where memory is used, and the share of the computing time of threads that were last seen on fast cores.
 #[unconfined]
-fn memory_used() -> String {
+fn memory_used(active_devices: &[i32]) -> String {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let mut out = format!("RAM {} MiB", cpu::kib_of(&status, "VmRSS").unwrap_or(0) >> 10);
-    for card in gpu::cards().unwrap_or_default() {
-        out.push_str(&format!(", card {} {} MiB", card.device, (card.total - card.free) >> 20));
+    if !active_devices.is_empty() {
+        for card in gpu::cards().unwrap_or_default() {
+            if active_devices.contains(&card.device) {
+                out.push_str(&format!(", card {} {} MiB", card.device, (card.total - card.free) >> 20));
+            }
+        }
     }
     if let Some(share) = fast_share() { out.push_str(&format!(", {:.0}% of CPU time on fast cores", share * 100.0)); }
     out
@@ -150,8 +154,10 @@ pub fn work<E: Engine>(
     let (sequence, room) = (engine.sequence()?, engine.context());
     let mut present = Present { engine, workers, sequence, batch };
     let mut memory = Memory::new(&present, room, limit)?;
+    let mut sampler = Sampler::new(Settings { repetition_penalty: 1.0, temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 }, 0);
+    sampler.reserve(present.engine.vocabulary(), room);
     while let Ok(job) = jobs.recv() {
-        let failed = match answer(&mut present, &mut memory, &job, &numbers) {
+        let failed = match answer(&mut present, &mut memory, &mut sampler, &job, &numbers) {
             Ok(()) => 0,
             Err(reason) => {
                 eprintln!("a request failed: {reason}");
@@ -170,7 +176,12 @@ pub fn work<E: Engine>(
 }
 
 #[unconfined]
-fn answer<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Present<'a, E>>, job: &Job, numbers: &Arc<Mutex<Numbers>>) -> Result<(), String> {
+fn answer<'a, E: Engine>(
+    present: &mut Present<'a, E>, memory: &mut Memory<Present<'a, E>>, sampler: &mut Sampler, job: &Job, numbers: &Arc<Mutex<Numbers>>,
+) -> Result<(), String> {
+    if !job.events.has_listener() {
+        return Ok(());
+    }
     let (uses, misses) = (present.engine.counts().uses, present.engine.counts().misses);
     let before = shards::rows_read();
     let start = Instant::now();
@@ -179,7 +190,7 @@ fn answer<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Prese
     let known = found.scores;
     let first = start.elapsed().as_secs_f64();
     let begun = Instant::now();
-    let mut sampler = Sampler::new(job.settings, job.seed);
+    sampler.reset(job.settings, job.seed);
     let mut passes = 0;
     let mut end = End::Full;
     let most = job.most.min(present.engine.context().saturating_sub(job.tokens.len()));
@@ -220,9 +231,12 @@ fn answer<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Prese
     if read > 0 { numbers.read_speed = read as f64 / first; }
     numbers.write_speed = if passes > 0 { passes as f64 / writing } else { 0.0 };
     let hits = if uses > 0 { format!(", {:.1}% of the experts on the cards", 100.0 - 100.0 * misses as f64 / uses as f64) } else { String::new() };
+    let mut active_devices: Vec<i32> = present.engine.places().iter().map(|place| place.device).collect();
+    active_devices.sort_unstable();
+    active_devices.dedup();
     eprintln!(
         "read {} tokens at {:.1}/s, {} more were known, first token after {:.2} s, wrote {} at {:.1}/s{hits}, {} bytes in swap; {}{}", read,
-        if read > 0 { numbers.read_speed } else { 0.0 }, found.reused, first, text.len() - job.tokens.len(), numbers.write_speed, cpu::own_swap().unwrap_or(0), disk(before, shards::rows_read()), memory_used(),
+        if read > 0 { numbers.read_speed } else { 0.0 }, found.reused, first, text.len() - job.tokens.len(), numbers.write_speed, cpu::own_swap().unwrap_or(0), disk(before, shards::rows_read()), memory_used(&active_devices),
     );
     Ok(())
 }

@@ -67,19 +67,26 @@ fn add_range(cpus: &mut Vec<usize>, start: Option<usize>, end: Option<usize>) ->
     true
 }
 
-/// Whether a line that starts with `flags` has the word.
+/// Whether every `flags` line has the flag word after its colon.
 pub fn has_flag(info: &str, flag: &str) -> bool {
+    let mut saw_flags = false;
     for line in info.lines() {
         if line.starts_with("flags") {
-            for word in line.split_ascii_whitespace() {
+            let Some((_, rest)) = line.split_once(':') else { continue };
+            saw_flags = true;
+            let mut found = false;
+            for word in rest.split_ascii_whitespace() {
                 if word == flag {
-                    return true;
+                    found = true;
+                    break;
                 }
             }
-            return false;
+            if !found {
+                return false;
+            }
         }
     }
-    false
+    saw_flags
 }
 
 #[unconfined]
@@ -96,17 +103,32 @@ pub fn detect() -> Option<Cpus> {
     let Ok(info) = fs::read_to_string("/proc/cpuinfo") else { return None };
     let has_v3 = has_flag(&info, "avx2") && has_flag(&info, "fma") && has_flag(&info, "bmi2");
     // Only a machine with two kinds of cores has the first two lists.
+    let online = list_at("/sys/devices/system/cpu/online")?;
     let fast = match list_at("/sys/devices/cpu_core/cpus") {
-        Some(cpus) => cpus,
-        None => list_at("/sys/devices/system/cpu/online")?,
+        Some(cpus) => {
+            let mut kept: Vec<usize> = Vec::new();
+            for cpu in cpus {
+                if online.contains(&cpu) {
+                    kept.push(cpu);
+                }
+            }
+            if kept.is_empty() { online.clone() } else { kept }
+        }
+        None => online.clone(),
     };
-    let efficient = list_at("/sys/devices/cpu_atom/cpus").unwrap_or(Vec::new());
+    let efficient: Vec<usize> = list_at("/sys/devices/cpu_atom/cpus")
+        .unwrap_or(Vec::new())
+        .into_iter()
+        .filter(|cpu| online.contains(cpu))
+        .collect();
     let mut performance: Vec<usize> = Vec::new();
     let mut siblings: Vec<usize> = Vec::new();
     for &cpu in &fast {
         let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
-        let threads = list_at(&path)?;
-        if threads.first() == Some(&cpu) { performance.push(cpu); } else { siblings.push(cpu); }
+        match list_at(&path) {
+            Some(threads) if threads.first() != Some(&cpu) => siblings.push(cpu),
+            _ => performance.push(cpu),
+        }
     }
     Some(Cpus { performance, siblings, efficient, has_v3 })
 }

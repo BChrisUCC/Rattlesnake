@@ -40,16 +40,16 @@ fn choose(settings: &Settings, scores: &[f32], before: &[u32], room: &mut Room) 
     for (token, &score) in scores.iter().enumerate() {
         left.push((token as u32, if score.is_nan() { f32::NEG_INFINITY } else { score }));
     }
-    if settings.repetition_penalty != 1.0 {
-        seen.extend_from_slice(before);
-        seen.sort_unstable();
-        seen.dedup();
-        for &mut token in seen.iter_mut() {
-            if let Some((_, score)) = left.get_mut(token as usize) {
-                *score = if *score < 0.0 { *score * settings.repetition_penalty } else { *score / settings.repetition_penalty };
+        if settings.repetition_penalty.is_finite() && settings.repetition_penalty > 0.0 && settings.repetition_penalty != 1.0 {
+            seen.extend_from_slice(before);
+            seen.sort_unstable();
+            seen.dedup();
+            for &mut token in seen.iter_mut() {
+                if let Some((_, score)) = left.get_mut(token as usize) {
+                    *score = if *score < 0.0 { *score * settings.repetition_penalty } else { *score / settings.repetition_penalty };
+                }
             }
         }
-    }
     let mut best = (0, f32::NEG_INFINITY);
     for &(token, score) in left.iter() {
         if score > best.1 {
@@ -59,8 +59,21 @@ fn choose(settings: &Settings, scores: &[f32], before: &[u32], room: &mut Room) 
     if best.1 == f32::NEG_INFINITY {
         return;
     }
-    if settings.temperature <= 0.0 {
+    let temp = if settings.temperature.is_nan() { 0.0 } else { settings.temperature };
+    if temp <= 0.0 {
         kept.push((best.0, 1.0));
+        return;
+    }
+    if best.1 == f32::INFINITY {
+        for &(token, score) in left.iter() {
+            if score == f32::INFINITY {
+                kept.push((token, 1.0));
+            }
+        }
+        let share = 1.0 / kept.len() as f64;
+        for (_, value) in kept.iter_mut() {
+            *value = share;
+        }
         return;
     }
 
@@ -72,27 +85,33 @@ fn choose(settings: &Settings, scores: &[f32], before: &[u32], room: &mut Room) 
     }
     for &(token, score) in left.iter() {
         if score != f32::NEG_INFINITY {
-            kept.push((token, ((score as f64 - best.1 as f64) / settings.temperature as f64).exp()));
+            kept.push((token, ((score as f64 - best.1 as f64) / temp as f64).exp()));
         }
     }
-    if settings.min_p > 0.0 && settings.top_p >= 1.0 {
+    let min_p = if settings.min_p.is_nan() { 0.0 } else { settings.min_p.clamp(0.0, 1.0) };
+    let top_p = if settings.top_p.is_nan() { 1.0 } else { settings.top_p.clamp(0.0, 1.0) };
+    if min_p > 0.0 && top_p >= 1.0 {
         // The best token's value is 1 here.
-        kept.retain(|&(_, value)| value >= settings.min_p as f64);
+        kept.retain(|&(_, value)| value >= min_p as f64);
     }
-    kept.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    if settings.top_p < 1.0 {
+    if settings.top_k > 0 || top_p < 1.0 {
+        kept.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    }
+    if top_p < 1.0 {
         let total: f64 = kept.iter().map(|&(_, value)| value).sum();
         let mut sum = 0.0;
         let mut count = 0;
         for &(_, value) in kept.iter() {
-            if count > 0 && sum >= settings.top_p as f64 * total {
+            if count > 0 && sum >= top_p as f64 * total {
                 break;
             }
             sum += value;
             count += 1;
         }
         kept.truncate(count);
-        kept.retain(|&(_, value)| value >= settings.min_p as f64);
+        if min_p > 0.0 {
+            kept.retain(|&(_, value)| value >= min_p as f64);
+        }
     }
     let total: f64 = kept.iter().map(|&(_, value)| value).sum();
     for (_, value) in kept.iter_mut() {
@@ -119,6 +138,12 @@ impl Sampler {
         self.room.seen.reserve(tokens);
     }
 
+    /// Reconfigures this sampler for a new request without freeing its reserved buffers.
+    pub fn reset(&mut self, settings: Settings, seed: u64) {
+        self.settings = settings;
+        self.state = seed;
+    }
+
     /// A number from 0 up to 1, from the generator SplitMix64.
     fn draw(&mut self) -> f64 {
         self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -131,6 +156,19 @@ impl Sampler {
 
     /// The next token, or nothing if no score is a number.
     pub fn pick(&mut self, scores: &[f32], before: &[u32]) -> Option<u32> {
+        let temp = if self.settings.temperature.is_nan() { 0.0 } else { self.settings.temperature };
+        if temp <= 0.0 && self.settings.repetition_penalty == 1.0 {
+            let mut best: Option<(u32, f32)> = None;
+            for (token, &score) in scores.iter().enumerate() {
+                if !score.is_nan() && score != f32::NEG_INFINITY {
+                    match best {
+                        Some((_, b)) if score <= b => {}
+                        _ => best = Some((token as u32, score)),
+                    }
+                }
+            }
+            return best.map(|(token, _)| token);
+        }
         choose(&self.settings, scores, before, &mut self.room);
         let mut rest = self.draw();
         let left = &self.room.kept;

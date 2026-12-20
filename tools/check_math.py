@@ -32,5 +32,5 @@ bad = 0
 for name in NAMES:
     v = [worst[name, s] for s in (1e-3, 1, 10, 100)]; print(f'  {name:10s}', *(f'{x:.1e}' for x in v))
     # RoPE keeps its input's size, so an error of 1e-5 at size 100 would be finer than FP32 itself.
-    if name in NAMES[:3] + NAMES[7:]: bad += max(v[:3] if name == 'RoPE' else v) > 1e-5
+    bad += max(v[:3] if name == 'RoPE' else v) > 1e-5
 print('FAILED' if bad else 'the gates pass (RoPE up to size 10)'); sys.exit(bool(bad))

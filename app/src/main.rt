@@ -111,11 +111,27 @@ fn options() -> Options {
                 "max" => Effort::Highest,
                 _ => stop("--think is off, low, high or max"),
             },
-            "--temp" => out.temperature = Some(parsed(&name, value)),
+            "--temp" => {
+                let v: f32 = parsed(&name, value);
+                if !v.is_finite() || v < 0.0 || v > 2.0 { stop("--temp must be between 0 and 2"); }
+                out.temperature = Some(v);
+            }
             "--top-k" => out.top_k = Some(parsed(&name, value)),
-            "--top-p" => out.top_p = Some(parsed(&name, value)),
-            "--min-p" => out.min_p = Some(parsed(&name, value)),
-            "--repeat-penalty" => out.penalty = Some(parsed(&name, value)),
+            "--top-p" => {
+                let v: f32 = parsed(&name, value);
+                if !v.is_finite() || v < 0.0 || v > 1.0 { stop("--top-p must be between 0 and 1"); }
+                out.top_p = Some(v);
+            }
+            "--min-p" => {
+                let v: f32 = parsed(&name, value);
+                if !v.is_finite() || v < 0.0 || v > 1.0 { stop("--min-p must be between 0 and 1"); }
+                out.min_p = Some(v);
+            }
+            "--repeat-penalty" => {
+                let v: f32 = parsed(&name, value);
+                if !v.is_finite() || v < 0.1 || v > 10.0 { stop("--repeat-penalty must be between 0.1 and 10"); }
+                out.penalty = Some(v);
+            }
             "--seed" => out.seed = Some(parsed(&name, value)),
             "--backend" => out.backend = value,
             "--gpu" => out.gpu = Some(parsed(&name, value)),
@@ -202,7 +218,9 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
             Err(error) => stop(&format!("can't listen on port {}: {error}", options.port)),
         }
     } else { None };
-    keep_to_cores(options);
+    if listener.is_none() {
+        keep_to_cores(options);
+    }
     if !gpu::lock_memory() { eprintln!("Linux doesn't let the memory be locked, so it could go to swap"); }
     let ram = options.ram.unwrap_or_else(|| cpu::available_memory().unwrap_or(0).saturating_sub(4 << 30));
     let cache = if options.serves { options.cache } else { 0 };
@@ -211,7 +229,6 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
         Ok(opened) => opened,
         Err(error) => stop(&format!("can't load the model: {error:?}")),
     };
-    let mut workers = Workers::new(options.threads);
     eprintln!("{} loaded in {:.1} s, at most {} tokens in a text", speaker.name, start.elapsed().as_secs_f64(), options.context);
     if let Some(plan) = &plan {
         // The plan in bytes. What it calls states is the KV cache and what the recurrent blocks remember.
@@ -234,12 +251,17 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
     let speaker = Arc::new(speaker);
     let (jobs, waiting) = channel::<Job>();
     if let Some(listener) = listener {
-        eprintln!("listening on http://{}:{}", options.host, options.port);
-        let (speaker, shown, port) = (speaker.clone(), numbers.clone(), options.port);
+        let port = listener.local_addr().map(|addr| addr.port()).unwrap_or(options.port);
+        eprintln!("listening on http://{}:{port}", options.host);
+        let (speaker, shown) = (speaker.clone(), numbers.clone());
+        // Spawn HTTP listener BEFORE core-pinning so network/JSON/tokenizer threads don't preempt compute workers on P-cores.
         std::thread::spawn(move || listen(listener, port, speaker, jobs, shown));
+        keep_to_cores(options);
+        let mut workers = Workers::new(options.threads);
         if let Err(error) = work(&mut engine, &mut workers, waiting, numbers, options.batch, cache as usize) { stop(&format!("no room for a text: {error:?}")); }
         return;
     }
+    let mut workers = Workers::new(options.threads);
 
     let own = speaker.settings;
     let settings = Settings {
@@ -252,19 +274,46 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
     let seed = options.seed.unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos() as u64));
     if let Some(path) = &options.bench {
         let lines = match std::fs::read_to_string(path) { Ok(lines) => lines, Err(error) => stop(&format!("can't read {path}: {error}")) };
-        let mut unheard = Vec::new();
+        let (jobs_tx, waiting_rx) = (jobs, waiting);
+        let mut sent = 0usize;
+        let mut heard_all = Vec::new();
         for line in lines.lines() {
             let tokens: Vec<u32> = line.split_whitespace().map(|word| parsed("--bench", String::from(word))).collect();
+            if tokens.is_empty() {
+                continue;
+            }
+            if tokens.len() >= options.context {
+                stop(&format!("--bench prompt has {} tokens, context is {}", tokens.len(), options.context));
+            }
             let (events, heard) = events(options.most);
-            let _ = jobs.send(Job { tokens, settings, seed, most: options.most, ends: Vec::new(), reuses: false, events });
-            unheard.push(heard);
+            let _ = jobs_tx.send(Job { tokens, settings, seed, most: options.most, ends: Vec::new(), reuses: false, events });
+            heard_all.push(heard);
+            sent += 1;
         }
-        drop(jobs);
-        if let Err(error) = work(&mut engine, &mut workers, waiting, numbers.clone(), options.batch, 0) { stop(&format!("no room for a text: {error:?}")); }
+        drop(jobs_tx);
+        if sent == 0 {
+            stop("--bench file has no prompts");
+        }
+        let drainer = std::thread::spawn(move || {
+            let mut failed: Option<String> = None;
+            for heard in heard_all {
+                while let Some(event) = heard.next() {
+                    if let serve::Event::Failed(message) = event {
+                        failed = Some(message);
+                    }
+                }
+            }
+            failed
+        });
+        if let Err(error) = work(&mut engine, &mut workers, waiting_rx, numbers.clone(), options.batch, 0) { stop(&format!("no room for a text: {error:?}")); }
+        if let Ok(Some(message)) = drainer.join() {
+            stop(&format!("--bench failed: {message}"));
+        }
         let sum = numbers.lock().unwrap().clone();
         let hits = if sum.uses > 0 { format!("{:.2}%", 100.0 - 100.0 * sum.misses as f64 / sum.uses as f64) } else { String::from("no") };
-        println!("read {} tokens at {:.1}/s, wrote {} at {:.1}/s, {hits} hits, {} bytes in swap", sum.read, sum.read as f64 / sum.reading, sum.written,
-            sum.written.saturating_sub(sum.requests) as f64 / sum.writing, cpu::own_swap().unwrap_or(0));
+        let read_tps = if sum.reading > 0.0 { sum.read as f64 / sum.reading } else { 0.0 };
+        let write_tps = if sum.writing > 0.0 { sum.written.saturating_sub(sum.requests) as f64 / sum.writing } else { 0.0 };
+        println!("read {} tokens at {read_tps:.1}/s, wrote {} at {write_tps:.1}/s, {hits} hits, {} bytes in swap", sum.read, sum.written, cpu::own_swap().unwrap_or(0));
         return;
     }
 

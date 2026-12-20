@@ -178,7 +178,7 @@ impl Files {
     pub fn expect_rows(&self, name: &str, wanted: &[u64]) -> Result<(), LoadError> {
         let (file, tensor) = self.find(name)?;
         let rows = tensor.shape[1];
-        if wanted.iter().any(|&row| row >= rows) {
+        if rows == 0 || tensor.shape[2] != 1 || tensor.shape[3] != 1 || wanted.iter().any(|&row| row >= rows) {
             return Err(LoadError::WrongShape(String::from(name)));
         }
         let size = tensor.size / rows;
@@ -193,17 +193,19 @@ impl Files {
     pub fn add_rows(&self, name: &str, columns: usize, wanted: &[u64], bytes: &mut Vec<u8>, numbers: &mut Vec<f32>) -> Result<(), LoadError> {
         let (file, tensor) = self.find(name)?;
         let rows = tensor.shape[1];
-        if tensor.shape[0] != columns as u64 || tensor.shape[2] != 1 || wanted.iter().any(|&row| row >= rows) {
+        if rows == 0 || tensor.shape[0] != columns as u64 || tensor.shape[2] != 1 || tensor.shape[3] != 1 || wanted.iter().any(|&row| row >= rows) {
             return Err(LoadError::WrongShape(String::from(name)));
         }
         let size = (tensor.size / rows) as usize;
         bytes.clear();
         bytes.resize(size, 0);
+        let original_len = numbers.len();
         let begun = Instant::now();
         for &row in wanted {
             let start = numbers.len();
             numbers.resize(start + columns, 0.0);
             if read_exact_at(file, bytes, tensor.start + row * size as u64).is_err() || !compute::decode(tensor.quant, bytes, &mut numbers[start..]) {
+                numbers.truncate(original_len);
                 return Err(LoadError::CantRead(String::from(name)));
             }
         }

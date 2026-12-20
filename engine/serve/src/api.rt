@@ -113,12 +113,22 @@ fn conversation(body: &Value) -> Result<Vec<Message>, String> {
             Some(other) => return Err(format!("the role `{other}` isn't supported")),
             None => return Err(String::from("a message has no `role`")),
         };
-        if field(item, "tool_calls").is_some() {
-            return Err(String::from("calls of tools aren't supported"));
+        if let Some(calls) = field(item, "tool_calls") {
+            match calls {
+                Value::List(items) if items.is_empty() => {}
+                Value::Null => {}
+                _ => return Err(String::from("calls of tools aren't supported")),
+            }
         }
         let (texts, mut thoughts) = content(item.get(b"content"))?;
-        if let Some(reasoning) = field(item, "reasoning_content").and_then(string) {
-            thoughts = reasoning;
+        if let Some(reasoning) = field(item, "reasoning_content") {
+            if let Some(text) = string(reasoning) {
+                if thoughts.is_empty() {
+                    thoughts = text;
+                } else if !text.is_empty() {
+                    thoughts.push_str(&text);
+                }
+            }
         }
         all.push(message(role, texts, thoughts));
     }
@@ -130,7 +140,10 @@ fn conversation(body: &Value) -> Result<Vec<Message>, String> {
 
 fn effort(form: Form, body: &Value, family: Family) -> Result<Effort, String> {
     let mut effort = Effort::High;
-    if let Some(word) = field(body, "reasoning_effort").and_then(string) {
+    if let Some(value) = field(body, "reasoning_effort") {
+        let Some(word) = string(value) else {
+            return Err(String::from("`reasoning_effort` has to be a string"));
+        };
         effort = match word.as_str() {
             "none" | "off" => Effort::Off,
             "minimal" | "low" => Effort::Low,
@@ -140,10 +153,20 @@ fn effort(form: Form, body: &Value, family: Family) -> Result<Effort, String> {
         };
     }
     if form == Form::Messages {
-        match field(body, "thinking").and_then(|thinking| field(thinking, "type")).and_then(string).as_deref() {
-            Some("disabled") => effort = Effort::Off,
-            Some("enabled" | "adaptive") | None => {}
-            Some(_) => return Err(String::from("`thinking` has to be enabled, adaptive or disabled")),
+        if let Some(thinking) = field(body, "thinking") {
+            if !matches!(thinking, Value::Object(_)) {
+                return Err(String::from("`thinking` has to be an object"));
+            }
+            if let Some(kind_val) = field(thinking, "type") {
+                let Some(kind) = string(kind_val) else {
+                    return Err(String::from("`thinking.type` has to be a string"));
+                };
+                match kind.as_str() {
+                    "disabled" => effort = Effort::Off,
+                    "enabled" | "adaptive" => {}
+                    _ => return Err(String::from("`thinking` has to be enabled, adaptive or disabled")),
+                }
+            }
         }
     }
     // llama.cpp's and vLLM's way to set what the chat template reads, which Unsloth uses. NemoChonk's template has no such switch.
@@ -174,14 +197,30 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
     // Better refused than silently left out.
     for name in ["tools", "functions", "logprobs", "logit_bias", "suffix"] {
         match field(body, name) {
-            None | Some(Value::Bool(false)) => {}
+            None | Some(Value::Null) | Some(Value::Bool(false)) => {}
             Some(Value::List(items)) if items.is_empty() => {}
+            Some(Value::Object(items)) if name == "logit_bias" && items.is_empty() => {}
             _ => return Err(format!("`{name}` isn't supported")),
         }
     }
-    if let Some(kind) = field(body, "response_format").and_then(|format| field(format, "type")).and_then(string) {
-        if kind != "text" {
-            return Err(String::from("`response_format` can only be text"));
+    for name in ["frequency_penalty", "presence_penalty"] {
+        if let Some(v) = float(body, name, -2.0, 2.0)? {
+            if v != 0.0 {
+                return Err(format!("`{name}` isn't supported"));
+            }
+        }
+    }
+    if let Some(format) = field(body, "response_format") {
+        if !matches!(format, Value::Object(_)) {
+            return Err(String::from("`response_format` has to be an object"));
+        }
+        if let Some(kind_val) = field(format, "type") {
+            let Some(kind) = string(kind_val) else {
+                return Err(String::from("`response_format.type` has to be a string"));
+            };
+            if kind != "text" {
+                return Err(String::from("`response_format` can only be text"));
+            }
         }
     }
     if whole(body, "n")?.unwrap_or(1) != 1 {
@@ -225,12 +264,28 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
                 None => float(body, "repeat_penalty", 0.1, 10.0)?.unwrap_or(own.repetition_penalty),
             },
         },
-        seed: whole(body, "seed")?,
+        seed: match field(body, "seed") {
+            Some(Value::Number(n)) if n.as_slice() == b"-1" => None,
+            _ => whole(body, "seed")?,
+        },
         most,
         reuses: field(body, "cache_prompt").is_none() || truth(body, "cache_prompt")?,
-        stops: strings(body, if form == Form::Messages { "stop_sequences" } else { "stop" })?,
+        stops: {
+            let list = strings(body, if form == Form::Messages { "stop_sequences" } else { "stop" })?;
+            if list.len() > 64 || list.iter().any(|s| s.len() > 256) {
+                return Err(String::from("too many or too long stop strings"));
+            }
+            list
+        },
         streams: truth(body, "stream")?,
-        counts: match field(body, "stream_options") { Some(options) => truth(options, "include_usage")?, None => false },
+        counts: match field(body, "stream_options") {
+            Some(Value::Object(options_obj)) => {
+                let _ = options_obj;
+                truth(field(body, "stream_options").unwrap(), "include_usage")?
+            }
+            Some(Value::Null) | None => false,
+            _ => return Err(String::from("`stream_options` has to be an object")),
+        },
     })
 }
 

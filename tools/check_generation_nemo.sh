@@ -14,5 +14,5 @@ $PY tools/reference/nemochonk_sample.py "${shards[0]}" tests/golden/nemochonk/pr
   /mnt/Stuff/rattle/rattle/docs/GUIDE.md PROMPT.md
 tools/capped.sh 57G $PY tools/check_qwen4.py bazel-bin/tests/cards/check "$M" "$out" "$out/work" --only-run --final
 DETAIL='' LAST_ONLY=1 tools/capped.sh 24G $PY -u tools/reference/nemochonk_golden.py "${shards[@]}" "$out/prompts.json" "$out" > logs/nemo_greedy_reference.log
-$PY tools/check_qwen4.py bazel-bin/tests/cards/check "$M" "$out" "$out/work" --reuse --final || true
+$PY tools/check_qwen4.py bazel-bin/tests/cards/check "$M" "$out" "$out/work" --reuse --final
 $PY tools/check_greedy.py "$out/prompts.json" "$out" "$out/work"
