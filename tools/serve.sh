@@ -6,6 +6,10 @@ program=$here/bazel-bin/app/rattlenode
 port=${PORT:-8080}
 context=${CONTEXT:-$CONTEXT_DEFAULT}
 cache=${CACHE:-$CACHE_DEFAULT}
+batch=${BATCH:-${BATCH_DEFAULT:-1024}}
+draft=${DRAFT:-${DRAFT_DEFAULT:-none}}
+draft_k=${DRAFT_K:-${DRAFT_K_DEFAULT:-4}}
+threads=${THREADS:-8}
 
 [ -x "$program" ] || { echo "The program isn't built yet. Build it with: cd $here && tools/build.sh //app:rattlenode" >&2; exit 1; }
 [ -r "$MODEL" ] || { echo "The model file is missing: $MODEL" >&2; exit 1; }
@@ -28,8 +32,11 @@ Loading $NAME. It takes a minute or two. Questions asked before that wait.
   API key               none, leave it empty
   Longest chat          $context tokens
   RAM for past chats    $cache GiB
+  Prefill batch size    $batch tokens
+  Draft decoding        $draft (k=$draft_k)
+  CPU threads           $threads (all-fast)
 
 Ctrl+C stops it.
 
 END
-exec "$program" -m "$MODEL" --serve --port "$port" --ctx-size "$context" --cache-gib "$cache" "$@"
+exec "$program" -m "$MODEL" --serve --port "$port" --ctx-size "$context" --cache-gib "$cache" --batch-size "$batch" --threads "$threads" --cores all-fast --draft "$draft" --draft-k "$draft_k" "$@"

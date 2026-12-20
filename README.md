@@ -57,7 +57,9 @@ llama.cpp, the switch for thinking works for Qwen4 (NemoChonk always thinks). Wi
 OpenAI and Anthropic tool calling (`tools`, `tool_calls`/`tool_use`, `role: "tool"`/`tool_result`, streaming and non-streaming, `tool_choice: "auto"|"none"`) are supported for both models; forced `tool_choice` modes are refused with status 400. Don't load a model in Unsloth itself at the
 same time, since it needs the same cards.
 
-A chat can have 65,536 tokens. `CONTEXT=131072 ./run-qwen4.sh` allows longer ones, and `PORT=8081 ./run-qwen4.sh` uses another port. Other options of the
+A chat can have 65,536 tokens. `CONTEXT=131072 ./run-qwen4.sh` allows longer ones, `PORT=8081 ./run-qwen4.sh` uses another port,
+`BATCH=512` overrides the prefill batch size (default `1024`), and `DRAFT=ngram|none` / `DRAFT_K=N` configures suffix-lookup
+speculative decoding (`run-qwen4.sh` enables `ngram`, `k=4`; `run-nemochonk.sh` keeps `none`). Other options of the
 program can follow the script's name. `tools/check_unsloth.py` tests a running server with Unsloth's own client code.
 
 ### Earlier chats are remembered
