@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 //! Turns the model's tokens into text, as they come.
 
+use crate::api::{ParamKind, ToolSpec};
 use crate::speaker::{Family, Speaker};
 
 #[derive(Clone, PartialEq, Debug)]
@@ -25,6 +26,7 @@ pub struct Output<'a> {
     /// Without this, marks of thoughts are left out like other control tokens.
     splits: bool,
     tools: bool,
+    tool_specs: Vec<ToolSpec>,
     tool_prefix: String,
     call_count: usize,
     in_tool: bool,
@@ -44,14 +46,16 @@ pub struct Output<'a> {
 }
 
 impl<'a> Output<'a> {
-    pub fn new(speaker: &'a Speaker, stops: Vec<String>, thinking: bool, splits: bool, tools: bool, tool_prefix: &str) -> Output<'a> {
+    pub fn new(speaker: &'a Speaker, stops: Vec<String>, thinking: bool, splits: bool, tool_specs: Vec<ToolSpec>, tool_prefix: &str) -> Output<'a> {
         let stops = stops.into_iter().filter(|stop| !stop.is_empty()).collect();
+        let tools = !tool_specs.is_empty();
         Output {
             speaker,
             stops,
             thinking,
             splits,
             tools,
+            tool_specs,
             tool_prefix: String::from(tool_prefix),
             call_count: 0,
             in_tool: false,
@@ -177,13 +181,16 @@ impl<'a> Output<'a> {
         let name_buf = std::mem::take(&mut self.tool_name);
         let body_buf = std::mem::take(&mut self.tool_buf);
         let parsed = match self.speaker.family {
-            Family::Qwen4 => parse_qwen4_tool(&body_buf),
-            Family::NemoChonk => parse_nemochonk_tool(&name_buf, &body_buf),
+            Family::Qwen4 => parse_qwen4_tool_with_specs(&body_buf, &self.tool_specs).map(|(n, a)| (n, a, String::new())),
+            Family::NemoChonk => parse_nemochonk_tool_with_trailing(&name_buf, &body_buf),
         };
         match parsed {
-            Some((name, arguments)) => {
+            Some((name, arguments, trailing)) => {
                 let id = self.next_call_id();
                 out.push(Piece::ToolCall(ToolCall { id, name, arguments }));
+                if !trailing.is_empty() {
+                    self.add(trailing, out);
+                }
             }
             None => {
                 let mut raw = name_buf;
@@ -300,8 +307,55 @@ fn strip_one_newline_pair(text: &str) -> &str {
     text.strip_suffix('\n').unwrap_or(text)
 }
 
-/// Parses Qwen4's `<function=NAME>\n<parameter=KEY>\nVAL\n</parameter>\n</function>` format.
-fn parse_qwen4_tool(body: &str) -> Option<(String, String)> {
+/// Finds the matching `</parameter>` closing tag in `after_key`, skipping literal `</parameter>` tags
+/// that appear inside parameter string values (e.g. code or XML snippets).
+fn find_param_end(after_key: &str, spec: Option<&ToolSpec>) -> Option<usize> {
+    let tag = "</parameter>";
+    let mut search_from = 0usize;
+    let mut fallback: Option<usize> = None;
+    let mut structural: Option<usize> = None;
+    while let Some(rel) = after_key[search_from..].find(tag) {
+        let pos = search_from + rel;
+        if fallback.is_none() {
+            fallback = Some(pos);
+        }
+        let after_tag = after_key[pos + tag.len()..].trim_start();
+        if after_tag.is_empty() {
+            // Last candidate before end of function body: definitely closes this parameter.
+            return Some(pos);
+        }
+        if let Some(rest) = after_tag.strip_prefix("<parameter=") {
+            // Check whether the next parameter name looks real (and matches schema if known).
+            let next_ok = if let Some(gt) = rest.find('>') {
+                let next_key = rest[..gt].trim();
+                let valid_name = !next_key.is_empty() && next_key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
+                if valid_name {
+                    match spec {
+                        Some(s) if !s.params.is_empty() => s.params.iter().any(|(k, _)| k == next_key),
+                        _ => true,
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if next_ok {
+                structural = Some(pos);
+                // If preceded by a newline, prefer it immediately as the genuine XML delimiter.
+                if pos > 0 && after_key.as_bytes()[pos - 1] == b'\n' {
+                    return Some(pos);
+                }
+            }
+        }
+        search_from = pos + tag.len();
+    }
+    structural.or(fallback)
+}
+
+/// Parses Qwen4's `<function=NAME>\n<parameter=KEY>\nVAL\n</parameter>\n</function>` format
+/// with schema-aware typing so string parameters are never coerced into numbers/booleans/nulls.
+pub fn parse_qwen4_tool_with_specs(body: &str, specs: &[ToolSpec]) -> Option<(String, String)> {
     let trimmed = body.trim();
     let after_open = trimmed.strip_prefix("<function=")?;
     let name_end = after_open.find('>')?;
@@ -309,6 +363,7 @@ fn parse_qwen4_tool(body: &str) -> Option<(String, String)> {
     if name.is_empty() {
         return None;
     }
+    let spec = specs.iter().find(|s| s.name == name);
     let after_name = &after_open[name_end + 1..];
     let fn_end = after_name.rfind("</function>")?;
     let mut rest = &after_name[..fn_end];
@@ -320,7 +375,7 @@ fn parse_qwen4_tool(body: &str) -> Option<(String, String)> {
         let key_end = after_param.find('>')?;
         let key = after_param[..key_end].trim();
         let after_key = &after_param[key_end + 1..];
-        let val_end = after_key.find("</parameter>")?;
+        let val_end = find_param_end(after_key, spec)?;
         let raw_val = strip_one_newline_pair(&after_key[..val_end]);
         if !first {
             out.push(b',');
@@ -328,21 +383,36 @@ fn parse_qwen4_tool(body: &str) -> Option<(String, String)> {
         first = false;
         json::write_text(key.as_bytes(), &mut out);
         out.push(b':');
-        let trimmed_val = raw_val.trim();
-        let mut wrote_raw = false;
-        if !trimmed_val.is_empty() {
-            if let Some(val) = json::parse(trimmed_val.as_bytes()) {
-                match val {
-                    json::Value::Text(_) => {}
-                    _ => {
-                        val.write(&mut out);
-                        wrote_raw = true;
-                    }
+        let kind = spec.map_or(ParamKind::Any, |s| s.param_kind(key));
+        match kind {
+            ParamKind::String => {
+                json::write_text(raw_val.as_bytes(), &mut out);
+            }
+            ParamKind::NullableString => {
+                if raw_val.trim() == "null" {
+                    out.extend_from_slice(b"null");
+                } else {
+                    json::write_text(raw_val.as_bytes(), &mut out);
                 }
             }
-        }
-        if !wrote_raw {
-            json::write_text(raw_val.as_bytes(), &mut out);
+            _ => {
+                let trimmed_val = raw_val.trim();
+                let mut wrote_raw = false;
+                if !trimmed_val.is_empty() {
+                    if let Some(val) = json::parse(trimmed_val.as_bytes()) {
+                        match val {
+                            json::Value::Text(_) => {}
+                            _ => {
+                                val.write(&mut out);
+                                wrote_raw = true;
+                            }
+                        }
+                    }
+                }
+                if !wrote_raw {
+                    json::write_text(raw_val.as_bytes(), &mut out);
+                }
+            }
         }
         rest = &after_key[val_end + 12..];
     }
@@ -350,21 +420,26 @@ fn parse_qwen4_tool(body: &str) -> Option<(String, String)> {
     Some((String::from(name), String::from_utf8(out).ok()?))
 }
 
-/// Parses NemoChonk's `[TOOL_CALLS]NAME[ARGS]{...}` format.
-fn parse_nemochonk_tool(name: &str, body: &str) -> Option<(String, String)> {
+/// Parses NemoChonk's `[TOOL_CALLS]NAME[ARGS]{...}` format, returning `(name, args_json, trailing_text)`
+/// so any prose emitted after the closing `}` is preserved as normal text instead of failing the call.
+pub fn parse_nemochonk_tool_with_trailing(name: &str, body: &str) -> Option<(String, String, String)> {
     let name = name.trim();
     if name.is_empty() {
         return None;
     }
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return Some((String::from(name), String::from("{}")));
+    let lead_trimmed = body.trim_start();
+    if lead_trimmed.is_empty() {
+        return Some((String::from(name), String::from("{}"), String::new()));
     }
-    let val = json::parse(trimmed.as_bytes())?;
+    if !lead_trimmed.starts_with('{') {
+        return None;
+    }
+    let (val, end) = json::parse_prefix(lead_trimmed.as_bytes())?;
     if !matches!(val, json::Value::Object(_)) {
         return None;
     }
     let mut out = Vec::new();
     val.write(&mut out);
-    Some((String::from(name), String::from_utf8(out).ok()?))
+    let trailing = String::from(&lead_trimmed[end..]);
+    Some((String::from(name), String::from_utf8(out).ok()?, trailing))
 }

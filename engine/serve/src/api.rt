@@ -13,6 +13,37 @@ pub enum Form {
     Messages,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ParamKind {
+    String,
+    NullableString,
+    Number,
+    Integer,
+    Boolean,
+    Null,
+    Array,
+    Object,
+    Any,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolSpec {
+    pub name: String,
+    pub strict: bool,
+    pub params: Vec<(String, ParamKind)>,
+}
+
+impl ToolSpec {
+    pub fn param_kind(&self, param: &str) -> ParamKind {
+        for (k, v) in &self.params {
+            if k == param {
+                return *v;
+            }
+        }
+        ParamKind::Any
+    }
+}
+
 /// A request that was understood.
 pub struct Ask {
     pub form: Form,
@@ -28,8 +59,8 @@ pub struct Ask {
     pub counts: bool,
     /// Whether what is known of earlier texts may be used. llama.cpp's name for it is `cache_prompt`.
     pub reuses: bool,
-    /// Whether tool declarations were sent in this request (enables tool-call output parsing).
-    pub has_tools: bool,
+    /// Tool schema summaries for declared tools (non-empty enables tool-call output parsing).
+    pub tool_specs: Vec<ToolSpec>,
 }
 
 fn string(value: &Value) -> Option<String> {
@@ -101,10 +132,58 @@ fn parse_tool_arguments(obj: &Value) -> (String, Vec<(String, String)>) {
     (raw, args)
 }
 
-fn parse_tool_definitions(form: Form, body: &Value) -> Result<Vec<String>, String> {
-    let Some(value) = field(body, "tools") else { return Ok(Vec::new()) };
+fn param_kind_of(schema: &Value) -> ParamKind {
+    match field(schema, "type") {
+        Some(Value::Text(_)) => match string(field(schema, "type").unwrap()).as_deref() {
+            Some("string") => ParamKind::String,
+            Some("number") => ParamKind::Number,
+            Some("integer") => ParamKind::Integer,
+            Some("boolean") => ParamKind::Boolean,
+            Some("null") => ParamKind::Null,
+            Some("array") => ParamKind::Array,
+            Some("object") => ParamKind::Object,
+            _ => ParamKind::Any,
+        },
+        Some(Value::List(items)) => {
+            let mut has_string = false;
+            let mut has_null = false;
+            let mut other = false;
+            for item in items {
+                match string(item).as_deref() {
+                    Some("string") => has_string = true,
+                    Some("null") => has_null = true,
+                    _ => other = true,
+                }
+            }
+            if has_string && !other {
+                if has_null { ParamKind::NullableString } else { ParamKind::String }
+            } else {
+                ParamKind::Any
+            }
+        }
+        _ => ParamKind::Any,
+    }
+}
+
+fn extract_tool_spec(name: String, strict: bool, params_schema: Option<&Value>) -> ToolSpec {
+    let mut params = Vec::new();
+    if let Some(schema) = params_schema {
+        if let Some(Value::Object(props)) = field(schema, "properties") {
+            for (k, v) in props {
+                if let Ok(key) = String::from_utf8(k.clone()) {
+                    params.push((key, param_kind_of(v)));
+                }
+            }
+        }
+    }
+    ToolSpec { name, strict, params }
+}
+
+fn parse_tool_definitions(form: Form, body: &Value) -> Result<(Vec<String>, Vec<ToolSpec>), String> {
+    let Some(value) = field(body, "tools") else { return Ok((Vec::new(), Vec::new())) };
     let Some(items) = value.list() else { return Err(String::from("`tools` has to be a list")) };
     let mut tools = Vec::with_capacity(items.len());
+    let mut specs = Vec::with_capacity(items.len());
     for item in items {
         if !matches!(item, Value::Object(_)) {
             return Err(String::from("each tool has to be an object"));
@@ -117,11 +196,13 @@ fn parse_tool_definitions(form: Form, body: &Value) -> Result<Vec<String>, Strin
                 return Err(String::from("a tool `name` can't be empty"));
             }
             let mut fn_obj = Vec::new();
-            fn_obj.push((b"name".to_vec(), Value::Text(name.into_bytes())));
+            fn_obj.push((b"name".to_vec(), Value::Text(name.clone().into_bytes())));
             if let Some(desc) = field(item, "description").and_then(string) {
                 fn_obj.push((b"description".to_vec(), Value::Text(desc.into_bytes())));
             }
             let params = field(item, "input_schema").cloned().unwrap_or_else(|| Value::Object(Vec::new()));
+            let strict = truth(item, "strict").unwrap_or(false);
+            specs.push(extract_tool_spec(name, strict, Some(&params)));
             fn_obj.push((b"parameters".to_vec(), params));
             let wrapped = Value::Object(vec![
                 (b"type".to_vec(), Value::Text(b"function".to_vec())),
@@ -142,10 +223,12 @@ fn parse_tool_definitions(form: Form, body: &Value) -> Result<Vec<String>, Strin
             if name.is_empty() {
                 return Err(String::from("a tool function `name` can't be empty"));
             }
+            let strict = truth(function, "strict").unwrap_or(false);
+            specs.push(extract_tool_spec(name, strict, field(function, "parameters")));
             tools.push(write_json(item));
         }
     }
-    Ok(tools)
+    Ok((tools, specs))
 }
 
 fn parse_tool_choice_allows_tools(body: &Value) -> Result<bool, String> {
@@ -366,17 +449,16 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
     if whole(body, "n")?.unwrap_or(1) != 1 {
         return Err(String::from("`n` can only be 1"));
     }
-    let (tokens, thinking, has_tools) = if form == Form::Completion {
+    let (tokens, thinking, tool_specs) = if form == Form::Completion {
         let Some(prompt) = field(body, "prompt").and_then(string) else { return Err(String::from("`prompt` has to be a string")) };
-        (speaker.plain(&prompt), false, false)
+        (speaker.plain(&prompt), false, Vec::new())
     } else {
         let allow_tools = parse_tool_choice_allows_tools(body)?;
-        let tools = if allow_tools { parse_tool_definitions(form, body)? } else { Vec::new() };
-        let has_tools = !tools.is_empty();
+        let (tools, tool_specs) = if allow_tools { parse_tool_definitions(form, body)? } else { (Vec::new(), Vec::new()) };
         let messages = conversation(body)?;
         let tokens = speaker.conversation(&messages, &tools, effort(form, body, speaker.family)?).ok_or("the model can't be asked like that")?;
         let thinking = speaker.starts_thinking(&tokens);
-        (tokens, thinking, has_tools)
+        (tokens, thinking, tool_specs)
     };
     if tokens.is_empty() {
         return Err(String::from("the prompt is empty"));
@@ -413,7 +495,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
         },
         most,
         reuses: field(body, "cache_prompt").is_none() || truth(body, "cache_prompt")?,
-        has_tools,
+        tool_specs,
         stops: {
             let list = strings(body, if form == Form::Messages { "stop_sequences" } else { "stop" })?;
             if list.len() > 64 || list.iter().any(|s| s.len() > 256) {

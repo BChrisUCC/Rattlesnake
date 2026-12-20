@@ -10,14 +10,15 @@ address = validate_provider_base_url(sys.argv[1] if len(sys.argv) > 1 else 'http
 def check(name, ok, seen=''):
     global bad; bad += not ok; print('ok    ' if ok else 'FAILED', name, '' if ok else str(seen)[:400], flush=True)
 async def ask(client, model, messages, **more):
-    text = thoughts = ''; usage = error = end = None; start = time.time(); first = None
+    text = thoughts = ''; usage = error = end = None; tool_calls = []; start = time.time(); first = None
     async for line in client.stream_chat_completion(messages=messages, model=model, **more):
         if not line.startswith('data:') or line[5:].strip() == '[DONE]': continue
         data = json.loads(line[5:]); error = data.get('error') or error; usage = data.get('usage') or usage
         for choice in data.get('choices') or []:
             delta = choice.get('delta') or {}; text += delta.get('content') or ''; thoughts += delta.get('reasoning_content') or ''; end = choice.get('finish_reason') or end
-            if first is None and (delta.get('content') or delta.get('reasoning_content')): first = time.time() - start
-    return dict(text=text, thoughts=thoughts, usage=usage, error=error, end=end, first=first, all=time.time() - start)
+            if delta.get('tool_calls'): tool_calls.extend(delta['tool_calls'])
+            if first is None and (delta.get('content') or delta.get('reasoning_content') or delta.get('tool_calls')): first = time.time() - start
+    return dict(text=text, thoughts=thoughts, tool_calls=tool_calls, usage=usage, error=error, end=end, first=first, all=time.time() - start)
 async def main():
     for kind in ('llama_cpp', 'custom'):
         client = ExternalProviderClient(provider_type=kind, base_url=address, api_key='')
@@ -33,7 +34,8 @@ async def main():
             a = await ask(client, model, chat, enable_thinking=True, reasoning_effort=effort, **usual); check(f'{kind}: effort {effort}', 'Rome' in a['text'] and not a['error'], a)
         chat += [{'role': 'assistant', 'content': 'Rome'}, {'role': 'user', 'content': [{'type': 'text', 'text': 'And of France? One word.'}]}]
         a = await ask(client, model, chat, **usual); check(f'{kind}: a second turn', 'Paris' in a['text'] and not a['error'], a)
-        tool = [{'type': 'function', 'function': {'name': 'web_search', 'description': 'Searches', 'parameters': {'type': 'object', 'properties': {}}}}]
-        a = await ask(client, model, chat, tools=tool, **usual); check(f'{kind}: tools are refused with a reason: {a["error"]}', bool(a['error']) and not a['text'], a)
+        tool = [{'type': 'function', 'function': {'name': 'web_search', 'description': 'Searches the web', 'parameters': {'type': 'object', 'properties': {'query': {'type': 'string'}}, 'required': ['query']}}}]
+        a = await ask(client, model, chat + [{'role': 'user', 'content': 'Use the web_search tool to search for Rattle language.'}], tools=tool, **usual)
+        check(f'{kind}: tools accepted ({len(a["tool_calls"])} call(s))', not a['error'] and (bool(a['tool_calls']) or bool(a['text'])), a)
         await client.close()
 asyncio.run(main()); print('FAILED' if bad else 'all checks pass'); sys.exit(bool(bad))

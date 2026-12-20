@@ -1,0 +1,156 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! Unit and fuzz tests for tool-call parsing and `json::parse_prefix`.
+
+use serve::{ParamKind, ToolSpec, parse_nemochonk_tool_with_trailing, parse_qwen4_tool_with_specs};
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn pick(&mut self, n: usize) -> usize {
+        (self.next() as usize) % n
+    }
+}
+
+fn fail(msg: &str) -> ! {
+    eprintln!("FAILED: {msg}");
+    std::process::exit(1)
+}
+
+fn assert_eq_str(name: &str, got: &str, want: &str) {
+    if got != want {
+        fail(&format!("{name}: got {got:?}, want {want:?}"));
+    }
+}
+
+fn main() {
+    // 1. json::parse_prefix
+    let cases_prefix: [(&[u8], usize, &str); 5] = [
+        (b"{\"a\":1}", 7, "{\"a\":1}"),
+        (b"  {\"a\":1} trailing", 9, "{\"a\":1}"),
+        (b"{\"s\":\"a}b\\\"}\"} rest", 14, "{\"s\":\"a}b\\\"}\"}"),
+        (b"[1,2,3]x", 7, "[1,2,3]"),
+        (b"42!", 2, "42"),
+    ];
+    for (input, want_end, want_json) in cases_prefix {
+        let Some((val, end)) = json::parse_prefix(input) else {
+            fail(&format!("parse_prefix rejected {:?}", String::from_utf8_lossy(input)));
+        };
+        if end != want_end {
+            fail(&format!("parse_prefix end for {:?}: got {end}, want {want_end}", String::from_utf8_lossy(input)));
+        }
+        let mut out = Vec::new();
+        val.write(&mut out);
+        assert_eq_str("parse_prefix", &String::from_utf8(out).unwrap(), want_json);
+    }
+    for bad in [b"".as_slice(), b"   ", b"{", b"{\"a\":", b"xyz"] {
+        if json::parse_prefix(bad).is_some() {
+            fail(&format!("parse_prefix unexpectedly accepted {:?}", String::from_utf8_lossy(bad)));
+        }
+    }
+
+    // 2. Qwen4 schema-aware typing (string never coerced into number/bool/null/array)
+    let specs = vec![ToolSpec {
+        name: String::from("write_note"),
+        strict: false,
+        params: vec![
+            (String::from("id"), ParamKind::String),
+            (String::from("flag"), ParamKind::String),
+            (String::from("opt"), ParamKind::NullableString),
+            (String::from("count"), ParamKind::Integer),
+            (String::from("enabled"), ParamKind::Boolean),
+            (String::from("tags"), ParamKind::Array),
+            (String::from("body"), ParamKind::String),
+        ],
+    }];
+    let xml = "\n<function=write_note>\n\
+<parameter=id>\n123\n</parameter>\n\
+<parameter=flag>\ntrue\n</parameter>\n\
+<parameter=opt>\nnull\n</parameter>\n\
+<parameter=count>\n42\n</parameter>\n\
+<parameter=enabled>\nfalse\n</parameter>\n\
+<parameter=tags>\n[\"a\", \"b\"]\n</parameter>\n\
+<parameter=body>\n<parameter=fake>hi</parameter>\nline2\n</parameter>\n\
+</function>\n";
+    let Some((name, args)) = parse_qwen4_tool_with_specs(xml, &specs) else {
+        fail("qwen4 parse returned None");
+    };
+    assert_eq_str("qwen4 name", &name, "write_note");
+    assert_eq_str(
+        "qwen4 args",
+        &args,
+        "{\"id\":\"123\",\"flag\":\"true\",\"opt\":null,\"count\":42,\"enabled\":false,\"tags\":[\"a\",\"b\"],\"body\":\"<parameter=fake>hi</parameter>\\nline2\"}",
+    );
+
+    // NullableString with non-null numeric-looking value stays quoted string
+    let xml2 = "<function=write_note>\n<parameter=opt>\n999\n</parameter>\n<parameter=body>\n</function>\n</parameter>\n</function>";
+    let Some((n2, a2)) = parse_qwen4_tool_with_specs(xml2, &specs) else {
+        fail("qwen4 xml2 returned None");
+    };
+    assert_eq_str("qwen4 xml2 name", &n2, "write_note");
+    assert_eq_str("qwen4 xml2 args", &a2, "{\"opt\":\"999\",\"body\":\"</function>\"}");
+
+    // Malformed Qwen4 XML returns None
+    for bad in ["", "<function=>\n</function>", "no xml here", "<function=foo>\n<parameter=x>\nabc"] {
+        if parse_qwen4_tool_with_specs(bad, &specs).is_some() {
+            fail(&format!("qwen4 unexpectedly parsed {bad:?}"));
+        }
+    }
+
+    // 3. NemoChonk trailing text preservation
+    let Some((nn, aa, tt)) = parse_nemochonk_tool_with_trailing("get_weather", "{\"city\":\"Paris\",\"meta\":{\"a\":\"x}y\\\"\"}} Sure!") else {
+        fail("nemochonk trailing parse returned None");
+    };
+    assert_eq_str("nemo name", &nn, "get_weather");
+    assert_eq_str("nemo args", &aa, "{\"city\":\"Paris\",\"meta\":{\"a\":\"x}y\\\"\"}}");
+    assert_eq_str("nemo trailing", &tt, " Sure!");
+
+    let Some((nn2, aa2, tt2)) = parse_nemochonk_tool_with_trailing("ping", "   ") else {
+        fail("nemochonk empty parse returned None");
+    };
+    assert_eq_str("nemo empty name", &nn2, "ping");
+    assert_eq_str("nemo empty args", &aa2, "{}");
+    assert_eq_str("nemo empty trailing", &tt2, "");
+
+    for bad in ["[1,2]", "\"str\"", "123", "{bad", "prefix {}"] {
+        if parse_nemochonk_tool_with_trailing("fn", bad).is_some() {
+            fail(&format!("nemochonk unexpectedly parsed {bad:?}"));
+        }
+    }
+
+    // 4. Fuzz both parsers (20,000 random inputs): no panics, and every Some output is valid JSON.
+    let alphabet: [&str; 16] = [
+        "<function=", ">", "</function>", "<parameter=", "</parameter>", "\n", "{", "}", "[", "]", "\"", "\\", ":", ",", "a", "1",
+    ];
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut q_ok = 0usize;
+    let mut n_ok = 0usize;
+    for _ in 0..10_000 {
+        let len = rng.pick(20);
+        let mut s = String::new();
+        for _ in 0..len {
+            s.push_str(alphabet[rng.pick(alphabet.len())]);
+        }
+        if let Some((_, json_str)) = parse_qwen4_tool_with_specs(&s, &specs) {
+            if json::parse(json_str.as_bytes()).is_none() {
+                fail(&format!("qwen4 fuzz emitted invalid JSON {json_str:?} from {s:?}"));
+            }
+            q_ok += 1;
+        }
+        if let Some((_, json_str, _)) = parse_nemochonk_tool_with_trailing("f", &s) {
+            if json::parse(json_str.as_bytes()).is_none() {
+                fail(&format!("nemochonk fuzz emitted invalid JSON {json_str:?} from {s:?}"));
+            }
+            n_ok += 1;
+        }
+    }
+
+    println!("ok: all tool parser tests pass (fuzz accepted qwen4={q_ok}, nemochonk={n_ok})");
+}
