@@ -31,3 +31,18 @@ split, nothing else running. One run each. The texts of the two models differ, s
 - Between the cards go 32,768 bytes a token for Qwen4 and 36,864 for NemoChonk.
 
 Machine: RTX 3060 Ti 8 GB (card 0), Tesla P100 12 GB (card 1), 64 GB of RAM, CUDA 12.9. The CPU kernels use AVX2.
+
+## 2026-12-20 update (NVMe, `batch=1024`, `MXFP4` Tensor Cores, `--draft ngram`)
+
+Models copied to NVMe (`/mnt/Models/hub`). Dual GPU, `ctx=16384`, 0 bytes swap:
+
+| Model | Load time (SATA → NVMe) | 2,200 tok prefill (`b512` → `b1024`) | 8,000 tok prefill (`b512` → `b1024`) | Decode (64 tok) |
+|---|---|---|---|---|
+| Qwen4 | 86.3 s → **20.7 s** | 438.0 → **511.0 tok/s** | 522.7 → **615.5 tok/s** | 53.0–54.6 tok/s |
+| NemoChonk | 102.6 s → **23.2 s** | 252.2 → **342.1 tok/s** | 272.3 → **370.7 tok/s** | 36.0–38.1 tok/s |
+
+- `MXFP4` INT8 Tensor Cores (`engine/gpu/shim/grouped.cu`) cut NemoChonk card-0 `grouped_outer<MXFP4>` from **2,148.3 → 848.3 ms (2.53×)** and `grouped_inner<MXFP4>` from **1,122.9 → 458.9 ms (2.45×)**.
+- Suffix-lookup speculative decoding (`--draft ngram --draft-k 4`, `--temp 0`):
+  - Qwen4 verbatim Python repeat: **58.4 → 91.1 tok/s (+56.0%)**, 68/72 accepted, exact match.
+  - Qwen4 free text: **52.3 → 52.6 tok/s** (no regression), 8/25 accepted, exact match.
+  - NemoChonk verbatim Python repeat: **38.1 → 37.8 tok/s**, 111/127 accepted, exact match.

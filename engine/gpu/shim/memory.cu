@@ -239,6 +239,14 @@ uint32_t shim_read(const Allocation *from, uint64_t at, uint8_t *to, size_t len)
     return error;
 }
 
+uint32_t shim_copy(const Allocation *to, const Allocation *from) {
+    if (to->device != from->device || to->len != from->len) return cudaErrorInvalidValue;
+    std::lock_guard<std::mutex> own(lock_of(to->device));
+    cudaError_t error = cudaSetDevice(to->device);
+    if (error) return error;
+    return cudaMemcpyAsync((void *)to->address, (const void *)from->address, to->len, cudaMemcpyDeviceToDevice, 0);
+}
+
 uint32_t shim_zero(const Allocation *it) {
     cudaError_t error = cudaSetDevice(it->device);
     return error ? error : cudaMemset((void *)it->address, 0, it->len);

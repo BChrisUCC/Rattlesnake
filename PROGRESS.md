@@ -147,8 +147,32 @@ Nothing blocks v1.0. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-20)
-Workstream 5 (tool calling) is done. Next:
-1. Faster prefill (`--batch-size 1024`/`2048`, Tensor Core coverage) and speculative decode feasibility/implementation (suffix/n-gram + Qwen4 MTP).
+All six planned workstreams are complete. Optional follow-ups:
+1. Delete or symlink the old SATA model copies under `/mnt/Stuff/Models/hub/` once the owner confirms (saves ~83 GiB on `/mnt/Stuff`).
+2. Qwen4 native MTP drafting (block 40, `blk.40.nextn.*`, ~530 MiB VRAM) reusing the on-card `Snap` verify loop added in Workstream 6.2.
+3. v2 models (`PROMPT.md`): DeepSeek-V4.1-Flash (Engram + NVMe expert streaming) and NemoChonk-Flash-422B.
+
+### Faster prefill (`MXFP4` Tensor Cores, `batch=1024`) & suffix speculative decode (2026-12-20)
+- **`MXFP4` INT8 Tensor Core grouped MoE kernels (`engine/gpu/shim/grouped.cu`, commit `8853998`):**
+  - `nsys` (`batch=1024`, 2,200 tok) showed NemoChonk card 0 (`grouped_outer<MXFP4>` 2,148 ms + `grouped_inner<MXFP4>` 1,123 ms) was 52.7% of its runtime.
+  - With `grouped_tensor_mxfp4_inner`/`outer` (`__byte_perm` E2M1→int8 lookup, `mma.sync.m16n8k32`): card 0 `outer` **2,148.3 → 848.3 ms (2.53×)**, `inner` **1,122.9 → 458.9 ms (2.45×)**, total card-0 kernels **6,208 → 4,238 ms (-31.7%)**.
+  - `tools/check_experts.py`: `failed: 0` (max MXFP4 Tensor Core relative error `1.08e-5`, limit `1e-4`).
+- **Default `--batch-size` raised to `1024` (`app/src/main.rt`, commit `8853998`):**
+  - Prefill on NVMe (`ctx=16384`, dual GPU, 0 swap):
+    - Qwen4: 2,200 tok **480.5 → 511.0 tok/s (+6.3%)**, 8,000 tok **522.7 → 615.5 tok/s (+17.8%)** (decode 54.6 → 54.3).
+    - NemoChonk: 2,200 tok **254.9 → 342.1 tok/s (+34.2% incl. MXFP4-TC)**, 8,000 tok **272.3 → 370.7 tok/s (+36.1% incl. MXFP4-TC)** (decode 33.9 → 36.0).
+  - Full gates at `batch=1024`:
+    - NemoChonk (`MXFP4-TC`): 24 prompts pass (`1.0000000`, 13 ties / 34.40% skipped, top-1 **100.0000%**, top-5 99.9335%, ppl +0.0063%); 10k ppl **4.064490** vs 4.064251 (**+0.00588%**); top-1 **99.9787%**; greedy **24/24**.
+    - Qwen4: 24 prompts pass (`1.0000000`, 14 ties / 44.63% skipped, top-1 **99.2695%**, top-5 98.8255%, ppl +0.0499%); 10k ppl **3.540286** vs 3.539051 (**+0.03491%**); top-1 **99.7348%**; greedy **24/24**.
+- **Verify-latency probe (`k=1, 2, 4, 8` tokens, cold dual GPU):**
+  - Qwen4: `k=1` 32.6 ms, `k=2` 42.6 ms (1.31×), `k=4` 65.4 ms (2.00×), `k=8` 106.2 ms (3.26×).
+  - NemoChonk: `k=1` 43.7 ms, `k=2` 71.7 ms (1.64×), `k=4` 171.7 ms (3.93×), `k=8` 238.8 ms (5.46×).
+- **Suffix/n-gram speculative decoding (`--draft ngram --draft-k N`, default `none`):**
+  - Added `shim_copy` (on-card D2D copy, 51/51 FFI parity), lazy `saved::Snap` (62 MiB VRAM total on Qwen4, 32 MiB on NemoChonk; 0 bytes when `--draft none`), `suffix_draft` + exact-distribution verify/rollback loop in `engine/serve/src/run.rt`.
+  - Qwen4 verbatim Python repeat (`--temp 0`): `--draft none` 58.4 tok/s → **`--draft ngram --draft-k 4` 91.1 tok/s (+56.0%**, 68/72 accepted, 20 passes, byte-exact match), `k=8` **90.7 tok/s** (76/80 accepted, 12 passes, exact match).
+  - Qwen4 free text (`--temp 0`): 52.3 → **52.6 tok/s** (zero regression, 8/25 accepted, exact match).
+  - NemoChonk verbatim Python repeat (`--temp 0`): 38.1 → 37.8 tok/s (111/127 accepted, exact match; CPU miss overhead on 4× unique experts cancels verify savings).
+  - Final regressions: `check_server.py` **44/44 pass** on Qwen4 (with `--draft ngram`) and NemoChonk; `check_tools.py` **9/9 pass** on both models; `0` bytes swap.
 
 ### Server tool calling (2026-12-20)
 Added OpenAI and Anthropic tool calling using the existing chat encoders (`engine/chat`) and `json::Value::write`. Changes in `engine/serve/src/{lib,speaker,output,api,server}.rt` and `app/src/main.rt`.

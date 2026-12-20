@@ -50,6 +50,46 @@ pub(crate) fn mark(tokens: usize, fixed: &[&Buffer], before: &[u32]) -> Result<M
     Ok(Mark { tokens, parts, before: before.to_vec() })
 }
 
+/// On-card snapshot of fixed in-place states (for fast D2D speculative rollback).
+pub struct Snap {
+    pub tokens: usize,
+    parts: Vec<Buffer>,
+    pub(crate) before: Vec<u32>,
+}
+
+#[unconfined]
+pub(crate) fn snap_save(snap: &mut Option<Snap>, tokens: usize, fixed: &[&Buffer], before: &[u32]) -> Result<(), CardError> {
+    let need_alloc = match snap {
+        Some(existing) => existing.parts.len() != fixed.len()
+            || existing.parts.iter().zip(fixed).any(|(a, b)| a.device() != b.device() || a.len() != b.len()),
+        None => true,
+    };
+    if need_alloc {
+        let mut parts = Vec::with_capacity(fixed.len());
+        for buffer in fixed {
+            parts.push(Buffer::new(buffer.device(), buffer.len())?);
+        }
+        *snap = Some(Snap { tokens, parts, before: Vec::with_capacity(before.len()) });
+    }
+    let existing = snap.as_mut().unwrap();
+    existing.tokens = tokens;
+    existing.before.clear();
+    existing.before.extend_from_slice(before);
+    for (dst, src) in existing.parts.iter().zip(fixed) {
+        refused(dst.copy_from(src)?)?;
+    }
+    Ok(())
+}
+
+#[unconfined]
+pub(crate) fn snap_restore(snap: &Snap, fixed: &[&Buffer]) -> Result<(), CardError> {
+    refused(fixed.len() == snap.parts.len() && fixed.iter().zip(&snap.parts).all(|(a, b)| a.device() == b.device() && a.len() == b.len()))?;
+    for (dst, src) in fixed.iter().zip(&snap.parts) {
+        refused(dst.copy_from(src)?)?;
+    }
+    Ok(())
+}
+
 #[unconfined]
 pub(crate) fn go_back(fixed: &[&Buffer], mark: &Mark) -> Result<(), CardError> {
     refused(fixed.len() == mark.parts.len() && fixed.iter().zip(&mark.parts).all(|(buffer, part)| buffer.len() == part.len() as u64))?;

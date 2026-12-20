@@ -25,6 +25,12 @@ pub struct Job {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Draft {
+    None,
+    Ngram { most: usize },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum End {
     /// The model ended its answer.
     Finished,
@@ -144,11 +150,45 @@ impl<E: Engine> Reader for Present<'_, E> {
     fn batch(&self) -> usize { self.batch }
 }
 
+/// Looks for the longest suffix match (3..=8 tokens) of `history` in the preceding window (up to 4096 tokens),
+/// and appends up to `max_draft` following tokens into `out`.
+fn suffix_draft(history: &[u32], min_match: usize, max_draft: usize, out: &mut Vec<u32>) {
+    out.clear();
+    let len = history.len();
+    if max_draft == 0 || len < min_match + 1 {
+        return;
+    }
+    let max_n = 8.min(len - 1);
+    let search_start = len.saturating_sub(4096);
+    for n in (min_match..=max_n).rev() {
+        let needle = &history[len - n..len];
+        let mut pos = len - n;
+        while pos > search_start {
+            pos -= 1;
+            if &history[pos..pos + n] == needle {
+                let start = pos + n;
+                let end = (start + max_draft).min(len - 1);
+                if end > start {
+                    out.extend_from_slice(&history[start..end]);
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Takes jobs until nobody can send one any more. `batch` is the most tokens at once, and `limit` how many bytes of the computer's
 /// memory may go to what is known of earlier texts.
 #[unconfined]
 pub fn work<E: Engine>(
     engine: &mut E, workers: &mut Workers, jobs: Receiver<Job>, numbers: Arc<Mutex<Numbers>>, batch: usize, limit: usize,
+) -> Result<(), CardError> {
+    work_with_draft(engine, workers, jobs, numbers, batch, limit, Draft::None)
+}
+
+#[unconfined]
+pub fn work_with_draft<E: Engine>(
+    engine: &mut E, workers: &mut Workers, jobs: Receiver<Job>, numbers: Arc<Mutex<Numbers>>, batch: usize, limit: usize, draft: Draft,
 ) -> Result<(), CardError> {
     engine.reserve(workers);
     let (sequence, room) = (engine.sequence()?, engine.context());
@@ -156,8 +196,11 @@ pub fn work<E: Engine>(
     let mut memory = Memory::new(&present, room, limit)?;
     let mut sampler = Sampler::new(Settings { repetition_penalty: 1.0, temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 }, 0);
     sampler.reserve(present.engine.vocabulary(), room);
+    let mut snap: Option<E::Snap> = None;
+    let mut draft_buf: Vec<u32> = Vec::with_capacity(16);
+    let mut verify_buf: Vec<u32> = Vec::with_capacity(16);
     while let Ok(job) = jobs.recv() {
-        let failed = match answer(&mut present, &mut memory, &mut sampler, &job, &numbers) {
+        let failed = match answer(&mut present, &mut memory, &mut sampler, &job, &numbers, draft, &mut snap, &mut draft_buf, &mut verify_buf) {
             Ok(()) => 0,
             Err(reason) => {
                 eprintln!("a request failed: {reason}");
@@ -178,6 +221,7 @@ pub fn work<E: Engine>(
 #[unconfined]
 fn answer<'a, E: Engine>(
     present: &mut Present<'a, E>, memory: &mut Memory<Present<'a, E>>, sampler: &mut Sampler, job: &Job, numbers: &Arc<Mutex<Numbers>>,
+    draft: Draft, snap: &mut Option<E::Snap>, draft_buf: &mut Vec<u32>, verify_buf: &mut Vec<u32>,
 ) -> Result<(), String> {
     if !job.events.has_listener() {
         return Ok(());
@@ -192,28 +236,133 @@ fn answer<'a, E: Engine>(
     let begun = Instant::now();
     sampler.reset(job.settings, job.seed);
     let mut passes = 0;
+    let mut draft_attempted = 0u64;
+    let mut draft_accepted = 0u64;
     let mut end = End::Full;
+    let vocab = present.engine.vocabulary();
     let most = job.most.min(present.engine.context().saturating_sub(job.tokens.len()));
     // From here on, no token needs new memory.
     let mut text = Vec::with_capacity(job.tokens.len() + most);
     text.extend_from_slice(&job.tokens);
-    sampler.reserve(present.engine.vocabulary(), job.tokens.len() + most);
-    for written in 0..most {
-        // The scores of a prompt that was known as a whole were kept with it.
-        let scores = match &known { Some(scores) if written == 0 => &scores[..], _ => present.engine.scores() };
+    sampler.reserve(vocab, job.tokens.len() + most);
+    let mut written = 0usize;
+    let mut pending: Option<u32> = None;
+    if most > 0 {
+        let scores = match &known { Some(scores) => &scores[..], _ => present.engine.scores() };
         let Some(token) = sampler.pick(scores, &text) else { return Err(String::from("no score is a number")) };
         if job.ends.contains(&token) {
             end = End::Finished;
+        } else {
+            text.push(token);
+            written = 1;
+            if job.events.send(Event::Token(token)) {
+                pending = Some(token);
+            }
+        }
+    }
+    while let Some(t0) = pending.take() {
+        if written >= most {
             break;
         }
-        text.push(token);
-        // If nobody listens any more, the answer ends here.
-        if !job.events.send(Event::Token(token)) {
-            break;
+        let max_k = match draft {
+            Draft::None => 0,
+            Draft::Ngram { most: k } => k.min(most - written).min(8),
+        };
+        if max_k > 0 {
+            suffix_draft(&text, 3, max_k, draft_buf);
+        } else {
+            draft_buf.clear();
         }
-        if written + 1 < most {
-            memory.go_on(present, token).map_err(|error| format!("{error:?}"))?;
+        if draft_buf.is_empty() {
+            memory.go_on(present, t0).map_err(|error| format!("{error:?}"))?;
             passes += 1;
+            let Some(token) = sampler.pick(present.engine.scores(), &text) else { return Err(String::from("no score is a number")) };
+            if job.ends.contains(&token) {
+                end = End::Finished;
+                break;
+            }
+            text.push(token);
+            written += 1;
+            if !job.events.send(Event::Token(token)) {
+                break;
+            }
+            pending = Some(token);
+            continue;
+        }
+        let m = draft_buf.len();
+        draft_attempted += m as u64;
+        present.engine.snap_save(&present.sequence, snap).map_err(|error| format!("{error:?}"))?;
+        verify_buf.clear();
+        verify_buf.push(t0);
+        verify_buf.extend_from_slice(draft_buf);
+        if let Err(error) = present.engine.read(present.workers, &mut present.sequence, verify_buf, true, &mut Nothing) {
+            memory.reset_after_error(present);
+            return Err(format!("{error:?}"));
+        }
+        passes += 1;
+        let mut matched_all = true;
+        let mut stopped = false;
+        for i in 0..m {
+            let scores = &present.engine.scores()[i * vocab..(i + 1) * vocab];
+            let Some(u) = sampler.pick(scores, &text) else {
+                memory.reset_after_error(present);
+                return Err(String::from("no score is a number"));
+            };
+            if job.ends.contains(&u) {
+                end = End::Finished;
+                let s = snap.as_ref().unwrap();
+                present.engine.snap_restore(&mut present.sequence, s).map_err(|error| format!("{error:?}"))?;
+                present.engine.read(present.workers, &mut present.sequence, &verify_buf[..i + 1], false, &mut Nothing).map_err(|error| format!("{error:?}"))?;
+                memory.record(&verify_buf[..i + 1]);
+                stopped = true;
+                matched_all = false;
+                break;
+            }
+            text.push(u);
+            written += 1;
+            let live = job.events.send(Event::Token(u));
+            if !live || u != draft_buf[i] {
+                let s = snap.as_ref().unwrap();
+                present.engine.snap_restore(&mut present.sequence, s).map_err(|error| format!("{error:?}"))?;
+                present.engine.read(present.workers, &mut present.sequence, &verify_buf[..i + 1], false, &mut Nothing).map_err(|error| format!("{error:?}"))?;
+                memory.record(&verify_buf[..i + 1]);
+                if live {
+                    pending = Some(u);
+                } else {
+                    stopped = true;
+                }
+                matched_all = false;
+                break;
+            }
+            draft_accepted += 1;
+            if written >= most {
+                if i + 1 < m {
+                    let s = snap.as_ref().unwrap();
+                    present.engine.snap_restore(&mut present.sequence, s).map_err(|error| format!("{error:?}"))?;
+                    present.engine.read(present.workers, &mut present.sequence, &verify_buf[..i + 1], false, &mut Nothing).map_err(|error| format!("{error:?}"))?;
+                    memory.record(&verify_buf[..i + 1]);
+                } else {
+                    memory.record(verify_buf);
+                }
+                stopped = true;
+                matched_all = false;
+                break;
+            }
+        }
+        if matched_all && !stopped {
+            memory.record(verify_buf);
+            let scores = &present.engine.scores()[m * vocab..(m + 1) * vocab];
+            let Some(u) = sampler.pick(scores, &text) else { return Err(String::from("no score is a number")) };
+            if job.ends.contains(&u) {
+                end = End::Finished;
+                break;
+            }
+            text.push(u);
+            written += 1;
+            if !job.events.send(Event::Token(u)) {
+                break;
+            }
+            pending = Some(u);
         }
     }
     let writing = begun.elapsed().as_secs_f64();
@@ -229,13 +378,14 @@ fn answer<'a, E: Engine>(
     numbers.first = first;
     // Without new tokens there is no speed.
     if read > 0 { numbers.read_speed = read as f64 / first; }
-    numbers.write_speed = if passes > 0 { passes as f64 / writing } else { 0.0 };
+    numbers.write_speed = if written > 1 { (written - 1) as f64 / writing } else if passes > 0 { passes as f64 / writing } else { 0.0 };
     let hits = if uses > 0 { format!(", {:.1}% of the experts on the cards", 100.0 - 100.0 * misses as f64 / uses as f64) } else { String::new() };
+    let spec = if draft_attempted > 0 { format!(", draft {draft_accepted}/{draft_attempted} accepted ({passes} passes)") } else { String::new() };
     let mut active_devices: Vec<i32> = present.engine.places().iter().map(|place| place.device).collect();
     active_devices.sort_unstable();
     active_devices.dedup();
     eprintln!(
-        "read {} tokens at {:.1}/s, {} more were known, first token after {:.2} s, wrote {} at {:.1}/s{hits}, {} bytes in swap; {}{}", read,
+        "read {} tokens at {:.1}/s, {} more were known, first token after {:.2} s, wrote {} at {:.1}/s{hits}{spec}, {} bytes in swap; {}{}", read,
         if read > 0 { numbers.read_speed } else { 0.0 }, found.reused, first, text.len() - job.tokens.len(), numbers.write_speed, cpu::own_swap().unwrap_or(0), disk(before, shards::rows_read()), memory_used(&active_devices),
     );
     Ok(())

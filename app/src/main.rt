@@ -7,7 +7,7 @@ use chat::{Effort, Message, Role};
 use compute::Workers;
 use host::{HostNemoChonk, HostQwen4};
 use sampling::Settings;
-use serve::{End, Event, Family, Job, Numbers, Output, Piece, Speaker, events, listen, work};
+use serve::{Draft, End, Event, Family, Job, Numbers, Output, Piece, Speaker, events, listen, work_with_draft};
 use shards::Files;
 use std::io::Write;
 use std::net::TcpListener;
@@ -38,6 +38,8 @@ rattlenode -m MODEL.gguf --serve [options]       serves on this computer
       --threads N         threads that compute (default 8)
       --cores KIND        all-fast: on the fast cores. fast: only on the first thread of each. any: where Linux wants
                           (default all-fast, if it has enough threads)
+      --draft KIND        none or ngram: suffix-lookup speculative decoding (default none)
+      --draft-k N         tokens drafted per speculative step, 1 to 8 (default 4)
       --serve             starts the server
       --host ADDRESS      127.0.0.1, ::1 or localhost. Others are refused
       --port N            (default 8080)
@@ -65,6 +67,8 @@ struct Options {
     cache: u64,
     threads: usize,
     pins: Option<String>,
+    draft: String,
+    draft_k: usize,
     kept: [Kept; 2],
     serves: bool,
     host: String,
@@ -84,7 +88,7 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 fn options() -> Options {
     let mut out = Options {
         model: String::new(), prompt: None, system: None, raw: false, most: 1024, effort: Effort::High, temperature: None, top_k: None, top_p: None,
-        min_p: None, penalty: None, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, threads: 8, pins: None, kept: [Kept::F32; 2],
+        min_p: None, penalty: None, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, threads: 8, pins: None, draft: String::from("none"), draft_k: 4, kept: [Kept::F32; 2],
         serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None,
     };
     let mut args = std::env::args().skip(1);
@@ -145,6 +149,8 @@ fn options() -> Options {
                 out.kept[if name == "--cache-type-k" { 0 } else { 1 }] = kept;
             }
             "--cores" => out.pins = Some(value),
+            "--draft" => out.draft = value,
+            "--draft-k" => out.draft_k = parsed(&name, value),
             "--host" => out.host = value,
             "--port" => out.port = parsed(&name, value),
             "--bench" => out.bench = Some(value),
@@ -157,6 +163,8 @@ fn options() -> Options {
     if out.context == 0 || out.context % 128 != 0 || out.context > 1 << 20 { stop("--ctx-size has to be a multiple of 128, up to 1048576"); }
     if out.batch == 0 || out.batch > 1024 { stop("--batch-size goes from 1 to 1024"); }
     if out.threads == 0 || out.threads > 64 { stop("--threads goes from 1 to 64"); }
+    if !["none", "ngram"].contains(&out.draft.as_str()) { stop("--draft is none or ngram"); }
+    if out.draft_k == 0 || out.draft_k > 8 { stop("--draft-k goes from 1 to 8"); }
     if !["127.0.0.1", "::1", "localhost"].contains(&out.host.as_str()) { stop("--host can only be this computer: 127.0.0.1, ::1 or localhost"); }
     out
 }
@@ -261,7 +269,8 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
         std::thread::spawn(move || listen(listener, port, speaker, jobs, shown));
         keep_to_cores(options);
         let mut workers = Workers::new(options.threads);
-        if let Err(error) = work(&mut engine, &mut workers, waiting, numbers, options.batch, cache as usize) { stop(&format!("no room for a text: {error:?}")); }
+        let draft = if options.draft == "ngram" { Draft::Ngram { most: options.draft_k } } else { Draft::None };
+        if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, cache as usize, draft) { stop(&format!("no room for a text: {error:?}")); }
         return;
     }
     let mut workers = Workers::new(options.threads);
@@ -308,7 +317,8 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
             }
             failed
         });
-        if let Err(error) = work(&mut engine, &mut workers, waiting_rx, numbers.clone(), options.batch, 0) { stop(&format!("no room for a text: {error:?}")); }
+        let draft = if options.draft == "ngram" { Draft::Ngram { most: options.draft_k } } else { Draft::None };
+        if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting_rx, numbers.clone(), options.batch, 0, draft) { stop(&format!("no room for a text: {error:?}")); }
         if let Ok(Some(message)) = drainer.join() {
             stop(&format!("--bench failed: {message}"));
         }
@@ -359,6 +369,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
             }
         }
     });
-    if let Err(error) = work(&mut engine, &mut workers, waiting, numbers, options.batch, 0) { stop(&format!("no room for a text: {error:?}")); }
+    let draft = if options.draft == "ngram" { Draft::Ngram { most: options.draft_k } } else { Draft::None };
+    if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, 0, draft) { stop(&format!("no room for a text: {error:?}")); }
     let _ = printer.join();
 }

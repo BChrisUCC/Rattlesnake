@@ -33,7 +33,11 @@ the keys and values of earlier tokens: `f32`, `f16` or `q8_0`. **`f32` (the defa
 FP32-reference parity.** `f16` and `q8_0` are available opt-in (they keep prompt perplexity within 1%, though rounding flips
 MoE routing choices vs FP32 KV, so a startup warning is printed). The CPU backend doesn't have them.
 
-The first run has to read the model from the disk, 20 to 50 GB. The program takes as much RAM as is free, less 4 GB.
+`--draft ngram --draft-k 4` turns on suffix-lookup speculative decoding (default `none`). On Qwen4 it reaches ~91 tok/s on
+verbatim code/text repetition with exact output parity and zero regression on free text; it uses ~62 MiB extra VRAM lazily.
+The default `--batch-size` is `1024`.
+
+The first run has to read the model from the disk, 20 to 50 GB (~21–23 s from NVMe). The program takes as much RAM as is free, less 4 GB.
 
 ## Serve a model, for Unsloth and others
 ```sh
