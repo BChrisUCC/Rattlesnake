@@ -16,7 +16,21 @@ pub struct ToolCall {
 pub enum Piece {
     Thought(String),
     Text(String),
-    ToolCall(ToolCall),
+    ToolStart { index: usize, id: String, name: String },
+    ToolArgsDelta { index: usize, delta: String },
+    ToolEnd { index: usize },
+}
+
+enum ToolState {
+    None,
+    NemoName,
+    NemoArgs { index: usize, depth: usize, in_string: bool, escape: bool, started_json: bool },
+    QwenHeader,
+    QwenBetween { index: usize, name: String, param_count: usize },
+    QwenParamName { index: usize, name: String, param_count: usize },
+    QwenParamString { index: usize, name: String, param_count: usize, stripped_lead_nl: bool, pending: String },
+    QwenParamBuffered { index: usize, name: String, param_count: usize, key: String, kind: ParamKind, buf: String },
+    QwenDone,
 }
 
 pub struct Output<'a> {
@@ -30,8 +44,7 @@ pub struct Output<'a> {
     tool_specs: Vec<ToolSpec>,
     tool_prefix: String,
     call_count: usize,
-    in_tool: bool,
-    in_args: bool,
+    tool_state: ToolState,
     tool_name: String,
     tool_buf: String,
     /// Bytes that don't make a whole character yet.
@@ -64,8 +77,7 @@ impl<'a> Output<'a> {
             tool_specs,
             tool_prefix: String::from(tool_prefix),
             call_count: 0,
-            in_tool: false,
-            in_args: false,
+            tool_state: ToolState::None,
             tool_name: String::new(),
             tool_buf: String::new(),
             bytes: Vec::new(),
@@ -83,7 +95,7 @@ impl<'a> Output<'a> {
             return out;
         }
         if self.splits && (token == self.speaker.opens || token == self.speaker.closes) {
-            if self.in_tool {
+            if !matches!(self.tool_state, ToolState::None) {
                 self.finish_tool(&mut out);
             }
             self.flush(&mut out);
@@ -94,35 +106,39 @@ impl<'a> Output<'a> {
         }
         if self.tools && !self.thinking {
             if token == self.speaker.tool_open {
-                if self.in_tool {
-                    if self.speaker.family == Family::NemoChonk {
-                        self.finish_tool(&mut out);
-                    } else {
-                        self.flush_tool_raw(&mut out);
+                if !matches!(self.tool_state, ToolState::None) {
+                    self.finish_tool(&mut out);
+                    if self.tool_limit_reached {
+                        return out;
                     }
                 } else {
                     self.flush(&mut out);
                 }
-                self.in_tool = true;
-                self.in_args = false;
                 self.tool_name.clear();
                 self.tool_buf.clear();
+                self.tool_state = match self.speaker.family {
+                    Family::Qwen4 => ToolState::QwenHeader,
+                    Family::NemoChonk => ToolState::NemoName,
+                };
                 return out;
             }
-            if token == self.speaker.tool_close && self.in_tool {
+            if token == self.speaker.tool_close && !matches!(self.tool_state, ToolState::None) {
                 match self.speaker.family {
-                    Family::Qwen4 => self.finish_tool(&mut out),
+                    Family::Qwen4 => {
+                        self.finish_tool(&mut out);
+                        return out;
+                    }
                     Family::NemoChonk => {
                         let text = self.characters(true);
-                        if !self.in_args {
+                        if matches!(self.tool_state, ToolState::NemoName) {
                             self.tool_name.push_str(&text);
-                            self.in_args = true;
+                            self.start_nemo_args(&mut out);
                         } else {
-                            self.tool_buf.push_str(&text);
+                            self.feed_tool_text(text, &mut out);
                         }
+                        return out;
                     }
                 }
-                return out;
             }
         }
         if self.speaker.tokenizer.is_control(token) {
@@ -130,11 +146,9 @@ impl<'a> Output<'a> {
         }
         self.bytes.extend_from_slice(self.speaker.tokenizer.bytes(token));
         let text = self.characters(false);
-        if self.in_tool {
-            if self.speaker.family == Family::NemoChonk && !self.in_args {
-                self.tool_name.push_str(&text);
-            } else {
-                self.tool_buf.push_str(&text);
+        if !matches!(self.tool_state, ToolState::None) {
+            if !text.is_empty() {
+                self.feed_tool_text(text, &mut out);
             }
             return out;
         }
@@ -146,7 +160,7 @@ impl<'a> Output<'a> {
     pub fn finish(&mut self) -> Vec<Piece> {
         let mut out = Vec::new();
         if self.stopped.is_none() {
-            if self.in_tool {
+            if !matches!(self.tool_state, ToolState::None) {
                 self.finish_tool(&mut out);
             }
             self.flush(&mut out);
@@ -154,59 +168,468 @@ impl<'a> Output<'a> {
         out
     }
 
-    fn next_call_id(&mut self) -> String {
-        let id = format!("call_{}_{}", self.tool_prefix, self.call_count);
+    fn next_call_id(&mut self) -> (usize, String) {
+        let index = self.call_count;
+        let id = format!("call_{}_{}", self.tool_prefix, index);
         self.call_count += 1;
-        id
+        (index, id)
     }
 
-    fn flush_tool_raw(&mut self, out: &mut Vec<Piece>) {
-        let rest = self.characters(true);
-        if self.speaker.family == Family::NemoChonk && !self.in_args {
-            self.tool_name.push_str(&rest);
-        } else {
-            self.tool_buf.push_str(&rest);
+    fn mark_tool_end(&mut self, index: usize, out: &mut Vec<Piece>) {
+        out.push(Piece::ToolEnd { index });
+        if !self.allow_parallel {
+            self.tool_limit_reached = true;
         }
-        self.in_tool = false;
-        self.in_args = false;
-        let mut raw = std::mem::take(&mut self.tool_name);
-        raw.push_str(&std::mem::take(&mut self.tool_buf));
-        if !raw.is_empty() {
-            out.push(Piece::Text(raw));
+    }
+
+    fn start_nemo_args(&mut self, out: &mut Vec<Piece>) {
+        let name = std::mem::take(&mut self.tool_name);
+        let name = name.trim();
+        if name.is_empty() {
+            self.tool_state = ToolState::None;
+            return;
+        }
+        let (index, id) = self.next_call_id();
+        out.push(Piece::ToolStart { index, id, name: String::from(name) });
+        self.tool_state = ToolState::NemoArgs { index, depth: 0, in_string: false, escape: false, started_json: false };
+    }
+
+    fn feed_tool_text(&mut self, text: String, out: &mut Vec<Piece>) {
+        match &self.tool_state {
+            ToolState::NemoName => {
+                self.tool_name.push_str(&text);
+            }
+            ToolState::NemoArgs { .. } => {
+                self.feed_nemo_args(&text, out);
+            }
+            ToolState::QwenDone => {
+                // Swallow trailing whitespace between `</function>` and `</tool_call>`.
+            }
+            _ => {
+                self.tool_buf.push_str(&text);
+                self.pump_qwen(false, out);
+            }
+        }
+    }
+
+    fn feed_nemo_args(&mut self, text: &str, out: &mut Vec<Piece>) {
+        let ToolState::NemoArgs { index, mut depth, mut in_string, mut escape, mut started_json } = self.tool_state else {
+            return;
+        };
+        let bytes = text.as_bytes();
+        let mut emit_start: Option<usize> = None;
+        let mut emit_end: Option<usize> = None;
+        let mut malformed_at: Option<usize> = None;
+        for (i, &b) in bytes.iter().enumerate() {
+            if !started_json {
+                if b.is_ascii_whitespace() {
+                    continue;
+                }
+                if b == b'{' {
+                    started_json = true;
+                    depth = 1;
+                    emit_start = Some(i);
+                } else {
+                    malformed_at = Some(i);
+                    break;
+                }
+            } else {
+                if emit_start.is_none() {
+                    emit_start = Some(i);
+                }
+                if in_string {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_string = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                emit_end = Some(i + 1);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(bad_at) = malformed_at {
+            out.push(Piece::ToolArgsDelta { index, delta: String::from("{}") });
+            self.tool_state = ToolState::None;
+            self.mark_tool_end(index, out);
+            if !self.tool_limit_reached && bad_at < text.len() {
+                self.add(String::from(&text[bad_at..]), out);
+            }
+            return;
+        }
+        if let Some(start) = emit_start {
+            let end = emit_end.unwrap_or(bytes.len());
+            if end > start {
+                out.push(Piece::ToolArgsDelta { index, delta: String::from(&text[start..end]) });
+            }
+        }
+        if let Some(end) = emit_end {
+            self.tool_state = ToolState::None;
+            self.mark_tool_end(index, out);
+            if !self.tool_limit_reached && end < text.len() {
+                self.add(String::from(&text[end..]), out);
+            }
+        } else {
+            self.tool_state = ToolState::NemoArgs { index, depth, in_string, escape, started_json };
+        }
+    }
+
+    fn param_kind(&self, tool_name: &str, key: &str) -> ParamKind {
+        self.tool_specs.iter().find(|s| s.name == tool_name).map_or(ParamKind::Any, |s| s.param_kind(key))
+    }
+
+    fn next_param_looks_valid(&self, tool_name: &str, after_tag: &str) -> bool {
+        let trimmed = after_tag.trim_start();
+        if trimmed.starts_with("</function>") {
+            return true;
+        }
+        if let Some(rest) = trimmed.strip_prefix("<parameter=") {
+            let Some(gt) = rest.find('>') else { return false };
+            let next_key = rest[..gt].trim();
+            let valid_name = !next_key.is_empty() && next_key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
+            if !valid_name {
+                return false;
+            }
+            if let Some(spec) = self.tool_specs.iter().find(|s| s.name == tool_name) {
+                if !spec.params.is_empty() {
+                    return spec.params.iter().any(|(k, _)| k == next_key);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Length of the longest suffix of `s` that is a prefix of `tag`.
+    fn partial_tag_len(s: &str, tag: &str) -> usize {
+        let max = s.len().min(tag.len().saturating_sub(1));
+        for k in (1..=max).rev() {
+            if s.ends_with(&tag[..k]) {
+                return k;
+            }
+        }
+        0
+    }
+
+    fn pump_qwen(&mut self, eof: bool, out: &mut Vec<Piece>) {
+        let tag_close_param = "</parameter>";
+        loop {
+            let state = std::mem::replace(&mut self.tool_state, ToolState::None);
+            match state {
+                ToolState::QwenHeader => {
+                    let trimmed_len = self.tool_buf.len() - self.tool_buf.trim_start().len();
+                    if trimmed_len > 0 {
+                        self.tool_buf.drain(..trimmed_len);
+                    }
+                    if self.tool_buf.is_empty() {
+                        self.tool_state = ToolState::QwenHeader;
+                        return;
+                    }
+                    if let Some(after_open) = self.tool_buf.strip_prefix("<function=") {
+                        if let Some(gt) = after_open.find('>') {
+                            let name = String::from(after_open[..gt].trim());
+                            let consume = 10 + gt + 1;
+                            self.tool_buf.drain(..consume);
+                            if name.is_empty() {
+                                self.tool_state = ToolState::None;
+                                let raw = std::mem::take(&mut self.tool_buf);
+                                if !raw.is_empty() {
+                                    out.push(Piece::Text(raw));
+                                }
+                                return;
+                            }
+                            let (index, id) = self.next_call_id();
+                            out.push(Piece::ToolStart { index, id, name: name.clone() });
+                            out.push(Piece::ToolArgsDelta { index, delta: String::from("{") });
+                            self.tool_state = ToolState::QwenBetween { index, name, param_count: 0 };
+                            continue;
+                        }
+                        self.tool_state = ToolState::QwenHeader;
+                        return;
+                    }
+                    // Still possibly a prefix of "<function=" unless EOF or definitely mismatched.
+                    if !eof && "<function=".starts_with(self.tool_buf.as_str()) {
+                        self.tool_state = ToolState::QwenHeader;
+                        return;
+                    }
+                    // Malformed header before ToolStart -> fall back to plain text.
+                    let raw = std::mem::take(&mut self.tool_buf);
+                    if !raw.is_empty() {
+                        out.push(Piece::Text(raw));
+                    }
+                    self.tool_state = ToolState::None;
+                    return;
+                }
+                ToolState::QwenBetween { index, name, param_count } => {
+                    let trimmed_len = self.tool_buf.len() - self.tool_buf.trim_start().len();
+                    if trimmed_len > 0 {
+                        self.tool_buf.drain(..trimmed_len);
+                    }
+                    if self.tool_buf.starts_with("<parameter=") {
+                        self.tool_buf.drain(..11);
+                        self.tool_state = ToolState::QwenParamName { index, name, param_count };
+                        continue;
+                    }
+                    if self.tool_buf.starts_with("</function>") {
+                        self.tool_buf.drain(..11);
+                        out.push(Piece::ToolArgsDelta { index, delta: String::from("}") });
+                        self.tool_state = ToolState::QwenDone;
+                        self.mark_tool_end(index, out);
+                        return;
+                    }
+                    if !eof && (self.tool_buf.is_empty() || "<parameter=".starts_with(self.tool_buf.as_str()) || "</function>".starts_with(self.tool_buf.as_str())) {
+                        self.tool_state = ToolState::QwenBetween { index, name, param_count };
+                        return;
+                    }
+                    // Stray unexpected text or EOF inside QwenBetween: close cleanly.
+                    if eof {
+                        out.push(Piece::ToolArgsDelta { index, delta: String::from("}") });
+                        self.tool_state = ToolState::None;
+                        self.mark_tool_end(index, out);
+                        return;
+                    }
+                    // Skip unrecognized single byte until next tag.
+                    if let Some(next_tag) = self.tool_buf.find('<') {
+                        if next_tag > 0 {
+                            self.tool_buf.drain(..next_tag);
+                            self.tool_state = ToolState::QwenBetween { index, name, param_count };
+                            continue;
+                        }
+                    }
+                    self.tool_buf.clear();
+                    self.tool_state = ToolState::QwenBetween { index, name, param_count };
+                    return;
+                }
+                ToolState::QwenParamName { index, name, param_count } => {
+                    if let Some(gt) = self.tool_buf.find('>') {
+                        let key = String::from(self.tool_buf[..gt].trim());
+                        self.tool_buf.drain(..gt + 1);
+                        let kind = self.param_kind(&name, &key);
+                        if kind == ParamKind::String {
+                            let mut prefix = String::new();
+                            if param_count > 0 {
+                                prefix.push(',');
+                            }
+                            let mut key_json = Vec::new();
+                            json::write_text(key.as_bytes(), &mut key_json);
+                            prefix.push_str(&String::from_utf8(key_json).unwrap_or_else(|_| String::from("\"\"")));
+                            prefix.push_str(":\"");
+                            out.push(Piece::ToolArgsDelta { index, delta: prefix });
+                            self.tool_state = ToolState::QwenParamString {
+                                index,
+                                name,
+                                param_count: param_count + 1,
+                                stripped_lead_nl: false,
+                                pending: String::new(),
+                            };
+                        } else {
+                            self.tool_state = ToolState::QwenParamBuffered {
+                                index,
+                                name,
+                                param_count,
+                                key,
+                                kind,
+                                buf: String::new(),
+                            };
+                        }
+                        continue;
+                    }
+                    if eof {
+                        out.push(Piece::ToolArgsDelta { index, delta: String::from("}") });
+                        self.tool_state = ToolState::None;
+                        self.mark_tool_end(index, out);
+                        return;
+                    }
+                    self.tool_state = ToolState::QwenParamName { index, name, param_count };
+                    return;
+                }
+                ToolState::QwenParamString { index, name, param_count, mut stripped_lead_nl, mut pending } => {
+                    let incoming = std::mem::take(&mut self.tool_buf);
+                    pending.push_str(&incoming);
+                    if !stripped_lead_nl {
+                        if let Some(rest) = pending.strip_prefix('\n') {
+                            pending = String::from(rest);
+                            stripped_lead_nl = true;
+                        } else if !pending.is_empty() || eof {
+                            stripped_lead_nl = true;
+                        }
+                    }
+                    let mut closed = false;
+                    let mut search_from = 0usize;
+                    let mut emit_up_to = 0usize;
+                    let mut need_more_lookahead = false;
+                    while let Some(rel) = pending[search_from..].find(tag_close_param) {
+                        let pos = search_from + rel;
+                        let after = &pending[pos + tag_close_param.len()..];
+                        let after_trim = after.trim_start();
+                        if !eof && (after_trim.is_empty()
+                            || "<parameter=".starts_with(after_trim)
+                            || (after_trim.len() < "</function>".len() && "</function>".starts_with(after_trim))
+                            || (after_trim.starts_with("<parameter=") && !after_trim.contains('>')))
+                        {
+                            // Wait for enough lookahead to distinguish real closing tag from literal text.
+                            emit_up_to = pos;
+                            need_more_lookahead = true;
+                            break;
+                        }
+                        if eof && after_trim.is_empty() || self.next_param_looks_valid(&name, after) {
+                            let body = pending[..pos].strip_suffix('\n').unwrap_or(&pending[..pos]);
+                            if !body.is_empty() {
+                                let mut escaped = String::new();
+                                push_json_escaped(body, &mut escaped);
+                                out.push(Piece::ToolArgsDelta { index, delta: escaped });
+                            }
+                            out.push(Piece::ToolArgsDelta { index, delta: String::from("\"") });
+                            self.tool_buf = String::from(after);
+                            closed = true;
+                            break;
+                        }
+                        // Literal `</parameter>` inside string value — skip past it and keep searching.
+                        search_from = pos + tag_close_param.len();
+                    }
+                    if closed {
+                        self.tool_state = ToolState::QwenBetween { index, name, param_count };
+                        continue;
+                    }
+                    if eof {
+                        let body = pending.strip_suffix('\n').unwrap_or(&pending);
+                        if !body.is_empty() {
+                            let mut escaped = String::new();
+                            push_json_escaped(body, &mut escaped);
+                            out.push(Piece::ToolArgsDelta { index, delta: escaped });
+                        }
+                        out.push(Piece::ToolArgsDelta { index, delta: String::from("\"}") });
+                        self.tool_state = ToolState::None;
+                        self.mark_tool_end(index, out);
+                        return;
+                    }
+                    let safe_end = if need_more_lookahead {
+                        emit_up_to
+                    } else {
+                        let tail = Self::partial_tag_len(&pending, tag_close_param);
+                        let mut cut = pending.len().saturating_sub(tail);
+                        // Also keep one trailing '\n' in case the next chunk starts with `</parameter>`.
+                        if cut > 0 && pending.as_bytes()[cut - 1] == b'\n' {
+                            cut -= 1;
+                        }
+                        cut
+                    };
+                    let safe_end = if need_more_lookahead && safe_end > 0 && pending.as_bytes()[safe_end - 1] == b'\n' {
+                        safe_end - 1
+                    } else {
+                        safe_end
+                    };
+                    if safe_end > 0 && pending.is_char_boundary(safe_end) {
+                        let mut escaped = String::new();
+                        push_json_escaped(&pending[..safe_end], &mut escaped);
+                        out.push(Piece::ToolArgsDelta { index, delta: escaped });
+                        pending.drain(..safe_end);
+                    }
+                    self.tool_state = ToolState::QwenParamString { index, name, param_count, stripped_lead_nl, pending };
+                    return;
+                }
+                ToolState::QwenParamBuffered { index, name, param_count, key, kind, mut buf } => {
+                    let incoming = std::mem::take(&mut self.tool_buf);
+                    buf.push_str(&incoming);
+                    let mut closed = false;
+                    let mut search_from = 0usize;
+                    while let Some(rel) = buf[search_from..].find(tag_close_param) {
+                        let pos = search_from + rel;
+                        let after = &buf[pos + tag_close_param.len()..];
+                        let after_trim = after.trim_start();
+                        if !eof && (after_trim.is_empty()
+                            || "<parameter=".starts_with(after_trim)
+                            || (after_trim.len() < "</function>".len() && "</function>".starts_with(after_trim))
+                            || (after_trim.starts_with("<parameter=") && !after_trim.contains('>')))
+                        {
+                            self.tool_state = ToolState::QwenParamBuffered { index, name, param_count, key, kind, buf };
+                            return;
+                        }
+                        if (eof && after_trim.is_empty()) || self.next_param_looks_valid(&name, after) {
+                            let raw_val = strip_one_newline_pair(&buf[..pos]);
+                            let delta = format_typed_param(param_count, &key, raw_val, kind);
+                            out.push(Piece::ToolArgsDelta { index, delta });
+                            self.tool_buf = String::from(after);
+                            closed = true;
+                            break;
+                        }
+                        search_from = pos + tag_close_param.len();
+                    }
+                    if closed {
+                        self.tool_state = ToolState::QwenBetween { index, name, param_count: param_count + 1 };
+                        continue;
+                    }
+                    if eof {
+                        let raw_val = strip_one_newline_pair(&buf);
+                        let mut delta = format_typed_param(param_count, &key, raw_val, kind);
+                        delta.push('}');
+                        out.push(Piece::ToolArgsDelta { index, delta });
+                        self.tool_state = ToolState::None;
+                        self.mark_tool_end(index, out);
+                        return;
+                    }
+                    self.tool_state = ToolState::QwenParamBuffered { index, name, param_count, key, kind, buf };
+                    return;
+                }
+                ToolState::QwenDone => {
+                    self.tool_state = ToolState::QwenDone;
+                    return;
+                }
+                ToolState::None | ToolState::NemoName | ToolState::NemoArgs { .. } => {
+                    self.tool_state = state;
+                    return;
+                }
+            }
         }
     }
 
     fn finish_tool(&mut self, out: &mut Vec<Piece>) {
         let rest = self.characters(true);
-        if self.speaker.family == Family::NemoChonk && !self.in_args {
-            self.tool_name.push_str(&rest);
-        } else {
-            self.tool_buf.push_str(&rest);
+        if !rest.is_empty() {
+            self.feed_tool_text(rest, out);
         }
-        self.in_tool = false;
-        self.in_args = false;
-        let name_buf = std::mem::take(&mut self.tool_name);
-        let body_buf = std::mem::take(&mut self.tool_buf);
-        let parsed = match self.speaker.family {
-            Family::Qwen4 => parse_qwen4_tool_with_specs(&body_buf, &self.tool_specs).map(|(n, a)| (n, a, String::new())),
-            Family::NemoChonk => parse_nemochonk_tool_with_trailing(&name_buf, &body_buf),
-        };
-        match parsed {
-            Some((name, arguments, trailing)) => {
-                let id = self.next_call_id();
-                out.push(Piece::ToolCall(ToolCall { id, name, arguments }));
-                if !self.allow_parallel {
-                    self.tool_limit_reached = true;
-                } else if !trailing.is_empty() {
-                    self.add(trailing, out);
-                }
-            }
-            None => {
-                let mut raw = name_buf;
-                raw.push_str(&body_buf);
+        let state = std::mem::replace(&mut self.tool_state, ToolState::None);
+        match state {
+            ToolState::None => {}
+            ToolState::NemoName => {
+                let raw = std::mem::take(&mut self.tool_name);
                 if !raw.is_empty() {
                     out.push(Piece::Text(raw));
                 }
+            }
+            ToolState::NemoArgs { index, started_json, .. } => {
+                if !started_json {
+                    out.push(Piece::ToolArgsDelta { index, delta: String::from("{}") });
+                }
+                self.mark_tool_end(index, out);
+            }
+            ToolState::QwenHeader => {
+                let raw = std::mem::take(&mut self.tool_buf);
+                if !raw.is_empty() {
+                    out.push(Piece::Text(raw));
+                }
+            }
+            ToolState::QwenDone => {
+                self.tool_buf.clear();
+            }
+            other => {
+                self.tool_state = other;
+                self.pump_qwen(true, out);
+                self.tool_buf.clear();
+                self.tool_state = ToolState::None;
             }
         }
     }
@@ -308,6 +731,56 @@ impl<'a> Output<'a> {
         }
         out.push(if self.thinking { Piece::Thought(text) } else { Piece::Text(text) });
     }
+}
+
+fn push_json_escaped(text: &str, out: &mut String) {
+    let mut bytes = Vec::with_capacity(text.len() + 2);
+    json::write_text(text.as_bytes(), &mut bytes);
+    if bytes.len() >= 2 {
+        if let Ok(inner) = std::str::from_utf8(&bytes[1..bytes.len() - 1]) {
+            out.push_str(inner);
+        }
+    }
+}
+
+fn format_typed_param(param_count: usize, key: &str, raw_val: &str, kind: ParamKind) -> String {
+    let mut out = Vec::new();
+    if param_count > 0 {
+        out.push(b',');
+    }
+    json::write_text(key.as_bytes(), &mut out);
+    out.push(b':');
+    match kind {
+        ParamKind::String => {
+            json::write_text(raw_val.as_bytes(), &mut out);
+        }
+        ParamKind::NullableString => {
+            if raw_val.trim() == "null" {
+                out.extend_from_slice(b"null");
+            } else {
+                json::write_text(raw_val.as_bytes(), &mut out);
+            }
+        }
+        _ => {
+            let trimmed_val = raw_val.trim();
+            let mut wrote_raw = false;
+            if !trimmed_val.is_empty() {
+                if let Some(val) = json::parse(trimmed_val.as_bytes()) {
+                    match val {
+                        json::Value::Text(_) => {}
+                        _ => {
+                            val.write(&mut out);
+                            wrote_raw = true;
+                        }
+                    }
+                }
+            }
+            if !wrote_raw {
+                json::write_text(raw_val.as_bytes(), &mut out);
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| String::from("\"\":null"))
 }
 
 /// Strips at most one leading `\n` and one trailing `\n` from XML parameter bodies.

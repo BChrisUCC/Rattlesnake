@@ -255,11 +255,11 @@ struct Teller<'a> {
     read: usize,
     /// How many of them were known from earlier texts.
     known: usize,
-    /// For Anthropic's form: how many blocks were begun, and whether the open one has thoughts.
+    /// For Anthropic's form: how many blocks were begun, and whether a text/thinking or tool block is open.
     blocks: usize,
     open: Option<bool>,
-    /// For OpenAI's streaming form: how many tool calls were streamed so far, and whether tools are declared.
-    tool_index: usize,
+    tool_block_open: bool,
+    /// Whether tools are declared (controls clean OpenAI SSE role chunk).
     has_tools: bool,
 }
 
@@ -302,16 +302,13 @@ impl Teller<'_> {
     #[unconfined]
     fn piece(&mut self, piece: &Piece) -> std::io::Result<()> {
         match piece {
-            Piece::ToolCall(call) => {
-                let id = quoted(&call.id);
-                let name = quoted(&call.name);
+            Piece::ToolStart { index, id, name } => {
+                let id = quoted(id);
+                let name = quoted(name);
                 match self.form {
                     Form::Chat => {
-                        let args = quoted(&call.arguments);
-                        let index = self.tool_index;
-                        self.tool_index += 1;
                         let data = self.chunk(
-                            &format!("{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{index},\"id\":{id},\"type\":\"function\",\"function\":{{\"name\":{name},\"arguments\":{args}}}}}]}},\"finish_reason\":null}}"),
+                            &format!("{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{index},\"id\":{id},\"type\":\"function\",\"function\":{{\"name\":{name},\"arguments\":\"\"}}}}]}},\"finish_reason\":null}}"),
                             "",
                         );
                         self.send("", &data)
@@ -319,17 +316,36 @@ impl Teller<'_> {
                     Form::Completion => Ok(()),
                     Form::Messages => {
                         self.close()?;
-                        let index = self.blocks;
+                        let block_index = self.blocks;
                         self.blocks += 1;
-                        let start_data = format!("{{\"type\":\"content_block_start\",\"index\":{index},\"content_block\":{{\"type\":\"tool_use\",\"id\":{id},\"name\":{name},\"input\":{{}}}}}}");
-                        self.send("content_block_start", &start_data)?;
-                        let delta_data = format!("{{\"type\":\"content_block_delta\",\"index\":{index},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{}}}}}", quoted(&call.arguments));
-                        self.send("content_block_delta", &delta_data)?;
-                        let stop_data = format!("{{\"type\":\"content_block_stop\",\"index\":{index}}}");
-                        self.send("content_block_stop", &stop_data)
+                        self.tool_block_open = true;
+                        let start_data = format!("{{\"type\":\"content_block_start\",\"index\":{block_index},\"content_block\":{{\"type\":\"tool_use\",\"id\":{id},\"name\":{name},\"input\":{{}}}}}}");
+                        self.send("content_block_start", &start_data)
                     }
                 }
             }
+            Piece::ToolArgsDelta { index, delta } => match self.form {
+                Form::Chat => {
+                    let data = self.chunk(
+                        &format!("{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{index},\"function\":{{\"arguments\":{}}}}}]}},\"finish_reason\":null}}", quoted(delta)),
+                        "",
+                    );
+                    self.send("", &data)
+                }
+                Form::Completion => Ok(()),
+                Form::Messages => {
+                    if self.tool_block_open {
+                        let delta_data = format!("{{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{}}}}}", self.blocks - 1, quoted(delta));
+                        self.send("content_block_delta", &delta_data)
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            Piece::ToolEnd { .. } => match self.form {
+                Form::Chat | Form::Completion => Ok(()),
+                Form::Messages => self.close(),
+            },
             Piece::Thought(text) | Piece::Text(text) => {
                 let thinks = matches!(piece, Piece::Thought(_));
                 let text = quoted(text);
@@ -363,7 +379,8 @@ impl Teller<'_> {
 
     #[unconfined]
     fn close(&mut self) -> std::io::Result<()> {
-        if self.open.take().is_some() {
+        if self.open.take().is_some() || self.tool_block_open {
+            self.tool_block_open = false;
             let data = format!("{{\"type\":\"content_block_stop\",\"index\":{}}}", self.blocks - 1);
             self.send("content_block_stop", &data)?;
         }
@@ -406,7 +423,7 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
     let has_tools = !ask.tool_specs.is_empty();
     let mut teller = Teller {
         form: ask.form, id: format!("{kind}_{:x}{number:x}", now.as_micros()), name: quoted(&shared.speaker.name), created: now.as_secs(), stream, read, known: 0,
-        blocks: 0, open: None, tool_index: 0, has_tools,
+        blocks: 0, open: None, tool_block_open: false, has_tools,
     };
     let (events, heard) = events(ask.most);
     let job = Job {
@@ -437,7 +454,7 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
                 return if begun { teller.send("error", &text) } else { respond(teller.stream, 500, "application/json", &text) };
             }
         };
-        if new.iter().any(|piece| matches!(piece, Piece::ToolCall(_))) {
+        if new.iter().any(|piece| matches!(piece, Piece::ToolStart { .. })) {
             saw_tool_call = true;
         }
         if ask.streams {
@@ -471,12 +488,23 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
     if ask.streams {
         return teller.finish(reason, &stop, written, ask.counts);
     }
-    let (mut thoughts, mut text, mut tool_calls): (String, String, Vec<&ToolCall>) = (String::new(), String::new(), Vec::new());
+    let (mut thoughts, mut text, mut tool_calls): (String, String, Vec<ToolCall>) = (String::new(), String::new(), Vec::new());
     for piece in &pieces {
         match piece {
             Piece::Thought(part) => thoughts.push_str(part),
             Piece::Text(part) => text.push_str(part),
-            Piece::ToolCall(call) => tool_calls.push(call),
+            Piece::ToolStart { index, id, name } => {
+                while tool_calls.len() <= *index {
+                    tool_calls.push(ToolCall { id: String::new(), name: String::new(), arguments: String::new() });
+                }
+                tool_calls[*index] = ToolCall { id: id.clone(), name: name.clone(), arguments: String::new() };
+            }
+            Piece::ToolArgsDelta { index, delta } => {
+                if let Some(call) = tool_calls.get_mut(*index) {
+                    call.arguments.push_str(delta);
+                }
+            }
+            Piece::ToolEnd { .. } => {}
         }
     }
     let (id, name, created) = (&teller.id, &teller.name, teller.created);
@@ -489,7 +517,10 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
             } else {
                 let items: Vec<String> = tool_calls
                     .iter()
-                    .map(|c| format!("{{\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}", quoted(&c.id), quoted(&c.name), quoted(&c.arguments)))
+                    .map(|c| {
+                        let args = if c.arguments.is_empty() { "{}" } else { &c.arguments };
+                        format!("{{\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}", quoted(&c.id), quoted(&c.name), quoted(args))
+                    })
                     .collect();
                 format!(",\"tool_calls\":[{}]", items.join(","))
             };
@@ -505,7 +536,8 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
                 blocks.push(format!("{{\"type\":\"text\",\"text\":{}}}", quoted(&text)));
             }
             for c in &tool_calls {
-                blocks.push(format!("{{\"type\":\"tool_use\",\"id\":{},\"name\":{},\"input\":{}}}", quoted(&c.id), quoted(&c.name), c.arguments));
+                let args = if c.arguments.is_empty() { "{}" } else { &c.arguments };
+                blocks.push(format!("{{\"type\":\"tool_use\",\"id\":{},\"name\":{},\"input\":{}}}", quoted(&c.id), quoted(&c.name), args));
             }
             format!("{{\"id\":\"{id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":{name},\"content\":[{}],\"stop_reason\":\"{reason}\",\"stop_sequence\":{stop},\"usage\":{{\"input_tokens\":{},\"cache_read_input_tokens\":{},\"cache_creation_input_tokens\":0,\"output_tokens\":{written}}}}}", blocks.join(","), read - teller.known, teller.known)
         }
