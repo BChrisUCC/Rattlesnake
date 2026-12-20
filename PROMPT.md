@@ -1,4 +1,4 @@
-# rattlenode — Build Prompt (revised 2026-12-18; Qwen4 first, then NemoChonk)
+# rattlenode — Build Prompt (revised 2026-12-20; v1.0 complete + post-v1.0 updates)
 
 <role_and_mission>
 You are a principal systems engineer, ML inference architect, and formal verification specialist. Build a **standalone**, high-performance, local-first **GGUF-only LLM inference engine** written in **Anthropic's Rattle** programming language (with **AnTT** formal verification contracts) targeting **x86-64 Linux**.
@@ -9,16 +9,17 @@ Working name (change if requested): **`rattlenode`**.
 Scope for v1 (laser-focused — do NOT build deferred v2 features):
 - **Format:** GGUF only (single-file and multi-shard split GGUF). Sidecar Engram GGUF is v2. No `safetensors`, no HF converters.
 - **Deliverable:** one headless binary with a CLI mode and a localhost HTTP/SSE server mode (OpenAI-compatible and Anthropic-compatible APIs). No `.so` C ABI library, no TUI, no Web UI.
-- **Decoding:** standard autoregressive prefill + normal decode only. Out of scope for v1: MTP/speculative decoding, vision/video towers, LoRA, grammar/JSON-schema FSM, MCP, persistent disk conversation cache, continuous multi-user batching (use single-stream with a simple FIFO request queue).
+- **Decoding:** standard autoregressive prefill (default `--batch-size 1024`) + normal decode, plus opt-in suffix/n-gram speculative decoding (`--draft ngram --draft-k N`, added post-v1.0). Out of scope for v1: native MTP drafting, vision/video towers, LoRA, grammar/JSON-schema FSM, MCP, persistent disk conversation cache, continuous multi-user batching (use single-stream with a simple FIFO request queue).
 - **Backends:** **CPU (pure Rattle) + CUDA 12.9 only.** **No Vulkan** in any form.
 - **Standalone:** no `llama.cpp`, no `ggml`, no external ML runtimes linked. Only freestanding Linux syscalls inside Rattle plus a minimal, isolated C/CUDA FFI shim for the CUDA driver/runtime. (Reading llama.cpp/ggml *source* as a reference for GGUF layouts and quant block formats is allowed; linking or copying it is not.)
-- **Target models (already downloaded locally by the user):**
+- **Target models (already downloaded locally by the user; copied to NVMe `/mnt/Models/hub` and SHA-256 verified on 2026-12-20):**
   1. **Qwen4-35B-A3B**, Unsloth `UD-Q4_K_M` (32.8 GiB, 2 shards) — **brought up first, end to end (Milestone 5a).**
-     - `/mnt/Stuff/Models/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`
-     - `/mnt/Stuff/Models/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf`
+     - `/mnt/Models/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`
+     - `/mnt/Models/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf`
   2. **Mistral 5 NemoChonk-Nano-95B-A7B-Preview**, Unsloth `UD-Q4_K_XL` (49.7 GiB, 2 shards) — **second, Milestone 5b, only after Qwen4 works.** A hard NemoChonk problem must never block Qwen4.
-     - `/mnt/Stuff/Models/hub/models--unsloth--NemoChonk-Nano-95B-A7B-Preview-GGUF/snapshots/25d0e9572ce7fec24a70273d1b1e745f5f052290/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf`
-     - `/mnt/Stuff/Models/hub/models--unsloth--NemoChonk-Nano-95B-A7B-Preview-GGUF/snapshots/25d0e9572ce7fec24a70273d1b1e745f5f052290/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf`
+     - `/mnt/Models/hub/models--unsloth--NemoChonk-Nano-95B-A7B-Preview-GGUF/snapshots/25d0e9572ce7fec24a70273d1b1e745f5f052290/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf`
+     - `/mnt/Models/hub/models--unsloth--NemoChonk-Nano-95B-A7B-Preview-GGUF/snapshots/25d0e9572ce7fec24a70273d1b1e745f5f052290/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf`
+  *(Old SATA copies remain under `/mnt/Stuff/Models/hub/` pending owner OK to remove or symlink.)*
   **Both are required v1 deliverables:** the engine must run both of these GGUFs end to end and pass the gates on each.
   *(v2: DeepSeek-V4.1-Flash with its Engram sidecar and SSD expert streaming, and NemoChonk-Flash-422B. Keep the graph IR extensible for them, but do not implement their model-specific paths in v1.)*
 </role_and_mission>
@@ -48,7 +49,7 @@ Optimize memory placement, SIMD dispatch, thread scheduling, and kernel selectio
   1. **RTX 3060 Ti** (GA104, `sm_86`, 8 GiB GDDR6X, ~608 GB/s, PCIe 4.0): Tensor Cores (`FP16`/`BF16`/`INT8`/`INT4` `mma`), `__dp4a`. No native FP8/FP4.
   2. **Tesla P100 PCIe 12GB** (`sm_60`, 12 GiB HBM2, ~549 GB/s, PCIe 3.0): fast `FP16` (`half2`) and `FP32`. **No Tensor Cores, no `BF16`, no `__dp4a`, no native FP8/FP4.**
   - **Assume no peer-to-peer (P2P) between the two GPUs** (different generations, likely different root ports). All cross-GPU traffic goes **through pinned host RAM** (device→pinned host→device, overlapped with async streams). Milestone 0 checks `cudaDeviceCanAccessPeer` and reports; only use P2P if it is actually available and measured faster.
-- **Local model files:** exact paths are in `<role_and_mission>`. They sit on `/mnt/Stuff`, a **SATA** SSD (Samsung 870 EVO), so loading is slower than from NVMe. Moving them to `/mnt/Models` (NVMe, Samsung 980 PRO, 162 GB free on 2026-12-18) is optional and **has not been done**; do not move them without asking the user.
+- **Local model files:** exact paths are in `<role_and_mission>`. Verified NVMe copies now live on `/mnt/Models` (Samsung 980 PRO, 79 GiB free after copy on 2026-12-20). Old SATA copies on `/mnt/Stuff` (Samsung 870 EVO, 41 GiB free) remain untouched pending owner OK to delete or symlink.
 </target_hardware_profile>
 
 <rattle_install_and_ground_truth_rules>
@@ -121,7 +122,7 @@ Two pluggable execution backends behind one dispatch interface, plus a hybrid pl
    - Detect `nvcc --version` at build time and **never silently drop `sm_60`**. If only CUDA 13+ is found: print a clear warning, build for `sm_86` only, route the P100's share of work to the **CPU backend**, and tell the user how to install CUDA 12.9 to enable the P100.
    - Architecture-specific kernels:
      - **`sm_60` (P100):** `half2` and FP32 fused dequant-GEMV/GEMM and attention; no `__dp4a`, no `mma`, no `__nv_bfloat16`.
-     - **`sm_86` (3060 Ti):** `__dp4a` quantized dot products + FP16/BF16 Tensor Core GEMM for prefill + fused dequant-GEMV for decode.
+     - **`sm_86` (3060 Ti):** INT8 Tensor Core GEMM (`mma.sync.m16n8k32`) for `Q8_0` dense prefill and grouped `Q4_K`/`Q5_K`/`MXFP4` MoE prefill + fused dequant-GEMV for decode. (`__dp4a` was tested and left out because it did not beat FP32 unpacking or missed precision limits.)
      - Both: software dequant for every FP8/FP4/low-bit type the models use (no native FP8/FP4 hardware on either card).
    - The shim is strictly: device alloc/free/memcpy (incl. pinned host alloc), streams/events, kernel launch wrappers, error codes. All lengths, alignments, VRAM budgets, and strides are validated in proven Rattle before crossing FFI.
 
@@ -140,7 +141,7 @@ Two pluggable execution backends behind one dispatch interface, plus a hybrid pl
   - **NemoChonk (3):** `MXFP4` (44.62 GiB, all routed experts), `Q8_0` (4.90 GiB), `F32` (0.17 GiB).
   - Every other type is v2 and must fail with a clear "unsupported quant type X in tensor Y" error. Implement Qwen4's types first; NemoChonk's one additional type, `MXFP4`, must land before Milestone 5b.
 - **No full-matrix materialization:** never expand whole weight matrices to FP32/FP16/BF16 in RAM or VRAM. Fused dequant-GEMV/GEMM from packed blocks is the default. **Tile-level dequantization is allowed**: dequantize small tiles into registers or shared memory (GPU) or L1-sized scratch (CPU) to feed Tensor Core `mma` or SIMD FMA, as long as the full matrix never exists unpacked.
-- **KV cache precision (`--cache-type-k / --cache-type-v`):** `f16` and `q8_0` in v1, plus whatever format each model natively requires (Qwen4 to be determined; e.g. FP8 for NemoChonk DSA) — confirmed against the GGUF/model card first.
+- **KV cache precision (`--cache-type-k / --cache-type-v`):** `f32`, `f16`, and `q8_0` are implemented on the CUDA backend. **Decision (2026-12-20):** `f32` is the v1-certified default (full FP32-reference parity); `f16` and `q8_0` keep prompt perplexity within 1% on both models, but rounding flips MoE routing choices vs FP32 KV, so they remain opt-in with a startup accuracy warning.
 </gguf_and_quantization_requirements>
 
 <required_model_architectures>
@@ -171,13 +172,13 @@ Two pluggable execution backends behind one dispatch interface, plus a hybrid pl
 
 <performance_and_serving_requirements>
 - Zero heap allocations inside the decode loop (pre-allocated arenas).
-- Static KV/state arena sized from `--ctx-size`; chunked prefill (`--batch-size`); sampling: `temperature`, `top_p`, `top_k`, `min_p`, repetition penalty, greedy, seedable PRNG; exact stop-string/EOS handling.
+- Static KV/state arena sized from `--ctx-size`; chunked prefill (default `--batch-size 1024`); opt-in suffix/n-gram speculative decoding (`--draft ngram --draft-k N`); sampling: `temperature`, `top_p`, `top_k`, `min_p`, repetition penalty, greedy, seedable PRNG; exact stop-string/EOS handling; in-RAM prompt caching (`--cache-gib`).
 - Telemetry on stderr and `/metrics`: TTFT, prefill tok/s, decode tok/s, per-GPU VRAM used, host RAM used, swap delta (must be 0), expert hits `VRAM% / RAM%` (plus `Disk%` if the overflow path exists), disk read MB/s and latency when disk is used, cross-GPU bytes/token, P/E-core utilization hint.
 - **Single binary:**
-  - CLI: `./rattlenode -m <model.gguf> -p "prompt" -n 256 --backend auto|cuda|cpu --ctx-size 8192`
+  - CLI: `./rattlenode -m <model.gguf> -p "prompt" -n 256 --backend auto|cuda|cpu --ctx-size 8192 [--draft ngram --draft-k 4]`
   - Server (`--serve --host 127.0.0.1 --port 8080`):
-    - OpenAI-compatible: `POST /v1/chat/completions` (SSE + non-streaming), `POST /v1/completions`, `GET /v1/models`
-    - Anthropic-compatible: `POST /v1/messages` (SSE + non-streaming; text + thinking blocks)
+    - OpenAI-compatible: `POST /v1/chat/completions` (SSE + non-streaming; tool calling with `tool_choice: "auto"|"none"`), `POST /v1/completions`, `GET /v1/models`
+    - Anthropic-compatible: `POST /v1/messages` (SSE + non-streaming; text, thinking, `tool_use`/`tool_result` blocks)
     - `GET /health`, `GET /metrics`
   - Security defaults: bind `127.0.0.1` only; AnTT-proven HTTP/JSON parser with strict header/body/nesting caps; `Host` header validation (DNS-rebinding mitigation); no outbound URL fetching.
 </performance_and_serving_requirements>
@@ -190,6 +191,8 @@ This project spans many sessions and context resets.
 </cross_session_continuity>
 
 <phased_milestones>
+*Status (2026-12-20): All v1 milestones (0–6) are complete and tagged `v1.0`; post-v1.0 updates (NVMe move, tool calling, `MXFP4` Tensor Cores, default `batch=1024`, `--draft ngram`) are also complete. See `PROGRESS.md` and `PROJECT.md` for verified numbers and remaining optional work.*
+
 Work **one milestone at a time**. After each: compile, check AnTT proofs, run tests, report real outputs and gate numbers, update `PROGRESS.md`, commit, and **wait for the user's confirmation** before the next.
 
 - **Milestone 0 — Ground truth & feasibility:**

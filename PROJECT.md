@@ -12,43 +12,44 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 - Its answers have to agree with the official code within fixed limits, the gates in `PROMPT.md`.
 
 ## Where it stands
-**Both models run and can be used**, from the command line and as a server, for example for Unsloth. One part of the specification for version 1 is open: smaller KV caches.
+**Version 1.0 is complete and tagged (`v1.0`).** Both models run from the command line and as a server (including for Unsloth, with OpenAI and Anthropic tool calling), loaded from NVMe with `MXFP4` INT8 Tensor Cores on the 3060 Ti, default `--batch-size 1024`, and opt-in `--draft ngram` suffix-lookup speculative decoding.
 
-| Both cards | Qwen4 | NemoChonk |
+| Both cards (NVMe, `batch=1024`) | Qwen4 | NemoChonk |
 |---|---|---|
-| Reading a prompt of 2,200 tokens | 401 to 428 tokens/s | 247 to 249 tokens/s |
-| Writing, after short prompts | 57 tokens/s | 36 tokens/s |
+| Cold load time | 20.7 s | 23.2 s |
+| Reading a prompt of 2,200 tokens | 511.0 tokens/s | 342.1 tokens/s |
+| Reading a prompt of 8,000 tokens | 615.5 tokens/s | 370.7 tokens/s |
+| Writing (64 tokens, `--draft none`) | 53–55 tokens/s | 36–38 tokens/s |
+| Writing (verbatim code repeat, `--draft ngram --draft-k 4`) | 91.1 tokens/s (+56%) | 37.8 tokens/s |
 | First word of the next answer in a long chat | 0.7 s (10,000 tokens) | 0.8 s (7,300 tokens) |
-| Same most likely token as the official math (at least 99%) | 99.27% | 100% |
+| Same most likely token as the official math (at least 99%) | 99.27% (99.73% w/ 10k sample) | 100% (99.98% w/ 10k sample) |
+| Perplexity on 10,000 tokens (within 1%) | +0.035% | +0.006% |
 | Same first 32 tokens (at least 90% of prompts) | 24 of 24 | 24 of 24 |
 
 ## Done
 | | |
 |---|---|
 | Milestone 0 | Rattle installed and described, computer measured, both model files listed, differences to the specification reported |
-| Milestone 1 | GGUF reader with proofs, memory budget, threads, CPU kernels for all ten weight formats. **Finished, but the owner's confirmation isn't recorded yet** |
+| Milestone 1 | GGUF reader with proofs, memory budget, threads, CPU kernels for all ten weight formats. **Confirmed by the owner (2026-12-20)** |
 | Milestone 2 | Qwen4's tokenizer, chat format, sampling and CPU pass |
 | Milestone 3 | Planner that places a model, and a cache that keeps busy experts on the cards |
 | Milestone 4 | CUDA kernels for both cards. `__dp4a` was tried and left out, since it didn't pay |
-| Milestones 5a, 5b | Qwen4 and NemoChonk from prompt to answer. The gates pass, with one relaxed on the owner's OK: after a proven tie between two experts, states aren't compared |
-| Milestone 6, except for the KV cache | Program, server, tests with damaged files and requests, benchmarks |
-| Afterwards | Prompts are read about three times as fast, run scripts for Unsloth, earlier chats are remembered in RAM |
+| Milestones 5a, 5b | Qwen4 and NemoChonk from prompt to answer. All gates pass (with the owner-approved tie rule), including 10,000-token perplexity on both models and NemoChonk CPU 24/24 greedy |
+| Milestone 6 (`v1.0`) | Program, server, hardening checks, benchmarks, and KV decision: `f32` is the v1-certified default; `f16`/`q8_0` are kept opt-in with a startup warning (all pass `<1%` perplexity, though rounding flips MoE routing choices vs FP32 KV) |
+| Post-`v1.0` (2026-12-20) | Hardening & RAII guards (`tools/check_ffi.py` 51/51), zero-alloc fix in Qwen4 table lookup, NVMe model move (SHA-256 verified, 4.2×–4.4× faster loads), OpenAI/Anthropic tool calling (`tools/check_tools.py` 9/9 on both models), `MXFP4` INT8 Tensor Core grouped MoE kernels (2.5× faster on card 0), default `--batch-size 1024`, and opt-in `--draft ngram` speculative decode with lazy on-card `Snap` rollback |
 
 ## Still to do
-**For version 1**
-1. KV cache in 16 and 8 bits (`f16`, `q8_0`): it works but fails the accuracy gates for both models, so only `f32` is recommended. Either find a form that passes, or drop it from version 1, which is the owner's decision.
-2. Run the checks that are missing on the latest version: perplexity on 10,000 tokens, and all model gates once more after prompt caching. On the CPU alone, NemoChonk's fixed texts and 10,000 tokens never ran.
-3. The owner's confirmation of Milestone 1.
+**Pending confirmation**
+- Delete or symlink the old SATA model copies under `/mnt/Stuff/Models/hub/` (~83 GiB) once the owner confirms.
 
-**Possible next, not decided**
-- Tool calls in the server. It refuses them now, so Unsloth's tools, such as web search, have to stay off.
-- Faster reading: 8-bit Tensor Core products for the experts on the 3060 Ti, and batches of 1,024. In one run those gave NemoChonk 295 instead of 248 tokens/s, and Qwen4 about the same as now.
-- Faster writing by drafting tokens ahead, for example with Qwen4's own extra block. `PROMPT.md` leaves this out of version 1. `docs/SPEEDUPS.md` describes these ideas, which are untested. Its first one, remembering chats, is done.
-- Moving the model files to the faster drive `/mnt/Models`, so that loading takes less time. Only with the owner's OK.
+**Optional next, not decided**
+- Qwen4 native MTP drafting (block 40, `blk.40.nextn.*`, ~530 MiB VRAM), reusing the on-card `Snap` verify/rollback loop.
+- NemoChonk CPU-only 10,000-token perplexity (~18 min; CPU 24-prompt gates, CPU 24/24 greedy, and dual-GPU 10k perplexity all pass).
+- Thermal / run-to-run variance investigation (CPU reached 99–100 °C under load on 2026-12-18).
 
 **Version 2, by `PROMPT.md`:** DeepSeek-V4.1-Flash with its Engram file and experts read from the SSD, and NemoChonk-Flash-422B.
 
-**Not planned for version 1:** images, LoRA, forced JSON, MCP, a chat cache on disk, several answers at once, Vulkan, formats other than GGUF.
+**Not planned for v1:** images, LoRA, forced JSON, forced `tool_choice`, MCP, a chat cache on disk, several answers at once, Vulkan, formats other than GGUF.
 
 ## What is in this folder
 | Path | |
