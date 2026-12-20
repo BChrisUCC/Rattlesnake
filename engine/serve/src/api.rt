@@ -144,6 +144,15 @@ fn effort(form: Form, body: &Value, family: Family) -> Result<Effort, String> {
             Some(_) => return Err(String::from("`thinking` has to be enabled, adaptive or disabled")),
         }
     }
+    // llama.cpp's and vLLM's way to set what the chat template reads, which Unsloth uses. NemoChonk's template has no such switch.
+    if let Some(value) = field(body, "chat_template_kwargs") {
+        if !matches!(value, Value::Object(_)) {
+            return Err(String::from("`chat_template_kwargs` has to be an object"));
+        }
+        if field(value, "enable_thinking").is_some() && !truth(value, "enable_thinking")? && family == Family::Qwen4 {
+            effort = Effort::Off;
+        }
+    }
     if effort == Effort::Off && family == Family::NemoChonk {
         return Err(String::from("this model always thinks, so thinking can't be turned off"));
     }
@@ -208,7 +217,11 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
             top_p: float(body, "top_p", 0.0, 1.0)?.unwrap_or(own.top_p),
             top_k: whole(body, "top_k")?.map_or(own.top_k, |top| top as usize),
             min_p: float(body, "min_p", 0.0, 1.0)?.unwrap_or(own.min_p),
-            repetition_penalty: float(body, "repetition_penalty", 0.1, 10.0)?.unwrap_or(own.repetition_penalty),
+            // The second name is llama.cpp's.
+            repetition_penalty: match float(body, "repetition_penalty", 0.1, 10.0)? {
+                Some(penalty) => penalty,
+                None => float(body, "repeat_penalty", 0.1, 10.0)?.unwrap_or(own.repetition_penalty),
+            },
         },
         seed: whole(body, "seed")?,
         most,

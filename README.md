@@ -32,6 +32,27 @@ the keys and values of earlier tokens: `f32`, `f16` or `q8_0`. **Only `f32`, the
 
 The first run has to read the model from the disk, 20 to 50 GB. The program takes as much RAM as is free, less 4 GB.
 
+## Serve a model, for Unsloth and others
+```sh
+./run-qwen4.sh
+./run-nemochonk.sh
+```
+Run one at a time, since each takes both cards. It is ready once it prints `listening`. Ctrl+C stops it.
+
+| | |
+|---|---|
+| Address (base URL) | `http://127.0.0.1:8080/v1` |
+| API key | none, leave it empty |
+| Model names | `Qwen4-35B-A3B`, `NemoChonk-Nano-95B-A7B-Preview`. The server answers to any name |
+
+In Unsloth Studio: Settings, Connections, Add Provider, llama.cpp. Enter the address above, and pick the model from the list. With the type
+llama.cpp, the switch for thinking works for Qwen4 (NemoChonk always thinks). With Custom, it isn't sent unless you set it up there.
+**Leave Unsloth's tools off**, such as web search or code: the server refuses requests with tools. Don't load a model in Unsloth itself at the
+same time, since it needs the same cards.
+
+A chat can have 65,536 tokens. `CONTEXT=131072 ./run-qwen4.sh` allows longer ones, and `PORT=8081 ./run-qwen4.sh` uses another port. Other options of the program can follow the
+script's name. `tools/check_unsloth.py` tests a running server with Unsloth's own client code.
+
 ## Server
 It listens on `http://127.0.0.1:8080`, only for programs on this computer, and has no password.
 
@@ -43,7 +64,8 @@ It listens on `http://127.0.0.1:8080`, only for programs on this computer, and h
 | `GET /v1/models`, `/health`, `/metrics` | `/metrics` is in Prometheus' form |
 
 It understands `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `seed`, `max_tokens`, `stop` (or
-`stop_sequences`), `reasoning_effort`, and Anthropic's `thinking` switch. Without them, the model file's defaults count.
+`stop_sequences`), `reasoning_effort`, and Anthropic's `thinking` switch. From llama.cpp it also knows `repeat_penalty` and
+`chat_template_kwargs` with `enable_thinking`. Without them, the model file's defaults count.
 One answer is written at a time, and others wait. Tools, images, `n` above 1 and `logprobs` are refused with status 400.
 NemoChonk can't stop thinking.
 

@@ -1,0 +1,30 @@
+#!/bin/bash
+# Starts the server for one model. run-qwen4.sh and run-nemochonk.sh use it, with MODEL and NAME set.
+# Options after the script's name go to the program, and win over those here.
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+program=$here/bazel-bin/app/rattlenode
+port=${PORT:-8080}
+context=${CONTEXT:-$CONTEXT_DEFAULT}
+
+[ -x "$program" ] || { echo "The program isn't built yet. Build it with: cd $here && tools/build.sh //app:rattlenode" >&2; exit 1; }
+[ -r "$MODEL" ] || { echo "The model file is missing: $MODEL" >&2; exit 1; }
+if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+    echo "Something already answers on port $port, maybe the other model. Stop it first, or choose another port: PORT=8081 $0" >&2
+    exit 1
+fi
+# Another program on the cards, such as a model loaded in Unsloth, leaves too little room.
+busy=$(nvidia-smi --query-compute-apps=name,used_memory --format=csv,noheader 2>/dev/null | sort -u)
+[ -z "$busy" ] || printf 'These programs already use memory on the cards. If loading fails or is slow, close them first:\n%s\n\n' "$busy" >&2
+
+cat >&2 <<END
+Loading $NAME. The server is ready once it says "listening".
+
+  Address for Unsloth   http://127.0.0.1:$port/v1
+  Model name            $NAME
+  API key               none, leave it empty
+  Longest chat          $context tokens
+
+Ctrl+C stops it.
+
+END
+exec "$program" -m "$MODEL" --serve --port "$port" --ctx-size "$context" "$@"
