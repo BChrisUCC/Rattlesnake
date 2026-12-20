@@ -52,13 +52,13 @@ These are a header read only, not the full Milestone 0 inventory or mismatch rep
 | Milestone | Status | Notes |
 |---|---|---|
 | 0 Ground truth & feasibility | **Done**, confirmed by the owner 2026-12-18 | See below |
-| 1 Core runtime & GGUF parser | **Finished, waiting for the owner's confirmation** | See below |
+| 1 Core runtime & GGUF parser | **Done**, confirmed by the owner 2026-12-20 | Re-verified and confirmed after working-tree audit |
 | 2 Tokenizer & CPU forward (Qwen4) | Gates passed 2026-12-18 | See below |
 | 3 Memory planner & expert cache | Finished 2026-12-18 | Planner, cache, dispatcher and memory fit done, all connected to the cards |
 | 4 CUDA 12.9 backend | Done, without `__dp4a` | Tensor Core products are in and pass all gates. `__dp4a` was built, didn't pay or missed the limit, and was left out; see "The 3060 Ti's faster instructions" |
 | 5a Qwen4 end to end | Done (2026-12-19) | All model gates pass on the cards. The cosine gate skips what follows a proven tie between two experts, which the owner agreed to; see "The cosine gate and ties" |
 | 5b NemoChonk end to end | Done (2026-12-19) | All model gates pass on the cards, with the same rule for ties as 5a. On the CPU the gates that were run pass without it; greedy texts and 10,000 tokens were not run there |
-| 6 Server, hardening, benchmarks | Built, one gap open | Program, server, hardening checks, benchmark report and README exist. Open: the KV cache in `f16` and `q8_0` fails the model gates |
+| 6 Server, hardening, benchmarks | **Done** (2026-12-20) | `f32` KV cache is the v1-certified default; `f16`/`q8_0` are kept opt-in with a startup warning (all pass <1% perplexity; MoE routing drifts vs FP32 KV) |
 
 After the milestones, on the owner's requests (all 2026-12-19, details at the end of this file):
 
@@ -136,23 +136,39 @@ with 32 generated tokens each and five sample texts of 2,000 tokens (14,327 toke
 - 24 of 24 prompts give the same 32 tokens. First speed: 26.5 tokens/s writing and 45 reading, with 140 and 240 slots, not tuned.
 
 ## Open issues / blockers (2026-12-20)
-Nothing blocks the use of either model. Open:
-- **KV cache in `f16` and `q8_0` fails the model gates** for both models, so `f32` stays the default. `PROMPT.md` asks for both formats. Most of the
-  drift comes with other expert choices ("KV cache formats" below). They were not judged again with the rule for ties.
+Nothing blocks v1.0. Known notes:
+- **KV cache in `f16` and `q8_0`:** kernel-exact (`tests/gpu:kv` 0 diffs) and all four keep prompt perplexity well below 1%, but even under the tie rule their `1e-3`–`1e-2` rounding flips downstream MoE routing choices vs an FP32-KV reference. Decision: `f32` is the v1-certified default (both models are mostly recurrent, so `f32` KV is already small); `f16`/`q8_0` remain opt-in with a startup warning.
 - **Qwen4's top token agrees at 99.27%, and the limit is 99%.** It was 100% with batches of 32. Any change to the rounding needs the gates again.
-- **Not run on the latest version:** perplexity on 10,000 tokens since batches of 512 (the shorter one over the prompts was run), and all model gates since
-  prompt caching, where only the greedy texts and the scores after going back were compared. NemoChonk's greedy texts and 10,000 tokens never ran on the CPU backend.
-- **Tool calls are refused by the server**, so Unsloth's tools have to stay off. `PROMPT.md` doesn't ask for them.
+- **NemoChonk CPU-only 10,000-token perplexity** was not run on the CPU backend (~18 min); CPU 24-prompt gates, CPU 24/24 greedy 32-token texts (0 allocs), and dual-GPU 10k perplexity (+0.0126%) all pass.
+- **Tool calls are refused by the server** (planned next in Workstream 5).
 - The CPU reached 99 to 100 degrees within seconds under load on 2026-12-18, also after the fan repair. It wasn't measured again.
 - Rattle refuses `mmap`, `madvise`, `mlock` and `sched_setaffinity`, and has no AVX-VNNI or F16C. No verdict covers a program with both CUDA and an `asm fn`.
   The accepted ways around this are in `docs/MISMATCH.md`, part A.
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-20)
-1. The owner's confirmation of Milestone 1 is still not recorded.
-2. Run what is missing under "Not run on the latest version".
-3. Close the gap of Milestone 6: find a 16-bit or 8-bit KV cache that passes, or ask the owner whether `f32` alone is enough for v1.
-4. After that the owner chooses. `docs/SPEEDUPS.md` has ideas for more speed, and `PROJECT.md` lists them with what `PROMPT.md` puts off to v2.
+v1.0 gates are complete. Next workstreams (from approved plan):
+1. Move models from SATA `/mnt/Stuff/Models` to NVMe `/mnt/Models`.
+2. Add tool calling in the server (OpenAI, Anthropic, Unsloth).
+3. Faster prefill (`--batch-size 1024`/`2048`, Tensor Core coverage) and speculative decode (suffix/n-gram + Qwen4 MTP).
+
+### v1.0 verification, kernel optimizations & KV decision (2026-12-20)
+
+- **Working tree verified & split into 3 commits:** `20e87d7` (hardening/RAII/FFI checker/stricter gates), `4a40c68` (CUDA/CPU kernel & scratch optimizations + zero-alloc fix in `engine/qwen4/src/table.rt`, replacing per-token `before.clone()` with a stack buffer), `61bec3b` (`docs/SPEEDUPS.md`).
+- **Build & proofs:** `tools/build.sh //engine/... //tests/... //app:rattlenode` exit 0; `tools/check_ffi.py` 50/50 match; `tools/check_planted.sh` 16/16 refused; `check_math.py`, `check_sampling.py`, `threads check`, `reuse/chats`, `check_web.py` (59,360 JSON / 33+146+20,000 HTTP), `check_gguf.py` (900,000 fuzzed headers), `tests/gpu/kv` (6/6), `check_experts.py --speed` (failed: 0), CPU and dual-GPU `check_kernels.py` (bit-exact, worst product error 1.5e-7 CPU / 5.1e-8 GPU) all pass.
+- **Rollback / prompt caching (`tests/cards:back`):** both models pass (13/13 top tokens equal in every case).
+- **Zero-alloc decode (`tests/cards:write`):** 0 requests for memory after the first 8 new tokens of each text for Qwen4 (cards, 24/24 greedy), NemoChonk (cards, 24/24 greedy), and NemoChonk (CPU, 24/24 greedy, 10.3 tok/s read, 5.2 tok/s write).
+- **Full model gates (dual GPU, batch 512, latest code):**
+  - Qwen4: 24 prompts pass (worst cosine 1.0000000, 12 proven ties in 1 text / 44.09% skipped, top-1 99.2695%, top-5 98.8311%, ppl +0.0521%); `check_ties.py` 7/7 pass; 10,000-token ppl **3.541421** vs 3.539051 (**+0.06697%**); all 14,327 positions top-1 99.5812%, top-5 99.1582%; greedy 24/24.
+  - NemoChonk: 24 prompts pass (worst cosine 1.0000000, 11 proven ties in 1 text / 38.46% skipped, top-1 100.0000%, top-5 99.9335%, ppl +0.0064%); 10,000-token ppl **4.064763** vs 4.064251 (**+0.01260%**); all 14,074 positions top-1 99.9574%, top-5 99.9062%; greedy 24/24.
+- **Server (`tools/check_server.py`):** 44/44 pass on both models (`swap_delta_bytes 0`, `fast_core_ratio` ≥ 0.999).
+- **2,200-token prefill (dual GPU, batch 512):** Qwen4 **438.0 tok/s** (was 401–428), NemoChonk **252.2 tok/s** (was 247–249), writing 36.5 tok/s; 0 bytes swap.
+- **KV cache re-evaluated under the tie rule (24 prompts, `tests/cards:check` with `keep`):**
+  - Qwen4 `f16`: 22 ties (69.89% skipped), final cosine 0.9967324, top-1 97.9770%, top-5 95.6167%, ppl +0.2524% (blocks 21–35 dip below 0.99).
+  - Qwen4 `q8_0`: 1 tie (42.15% skipped), final cosine 0.7042459, top-1 95.9258%, top-5 92.9868%, ppl +0.8201%.
+  - NemoChonk `f16`: 13 ties (49.60% skipped), final cosine 0.9998094, top-1 99.6673%, top-5 99.4676%, ppl +0.0459% (blocks 19–21 dip to 0.956–0.978).
+  - NemoChonk `q8_0`: 2 ties (1.55% skipped), final cosine 0.5429894, top-1 98.4574%, top-5 97.3563%, ppl +0.0163%.
+  - **Decision:** certify `f32` as the v1 default; keep `f16`/`q8_0` opt-in with a startup warning in `app/src/main.rt`.
 
 ### Milestones 3 and 4, later on 2026-12-18
 

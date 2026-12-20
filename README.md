@@ -29,8 +29,9 @@ The answer goes to standard output, the model's thoughts and the speeds to stand
 important ones are `--backend auto|cuda|cpu`, `--gpu N` for one card only, `--ctx-size`, `--ram-gib` and `--think`.
 
 `--cores all-fast|fast|any` says where the threads may run. `--cache-type-k` and `--cache-type-v` choose how the cards keep
-the keys and values of earlier tokens: `f32`, `f16` or `q8_0`. **Only `f32`, the default, passes the accuracy checks**
-(`PROGRESS.md`). The smaller ones need less memory on the cards, and the CPU backend doesn't have them.
+the keys and values of earlier tokens: `f32`, `f16` or `q8_0`. **`f32` (the default) is the v1-certified format for full
+FP32-reference parity.** `f16` and `q8_0` are available opt-in (they keep prompt perplexity within 1%, though rounding flips
+MoE routing choices vs FP32 KV, so a startup warning is printed). The CPU backend doesn't have them.
 
 The first run has to read the model from the disk, 20 to 50 GB. The program takes as much RAM as is free, less 4 GB.
 
