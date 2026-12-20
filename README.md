@@ -1,6 +1,8 @@
-# rattlenode
+# Rattlesnake
 
-A server and command line for two language models on one computer, written in Rattle and CUDA:
+A from-scratch LLM inference engine in Rattle and CUDA for consumer GPUs plus CPU. It runs Qwen4-35B-A3B and NemoChonk (mixture-of-experts GGUF models) with fast prefill, prompt caching and an OpenAI-compatible server for Unsloth.
+
+The program itself is called `rattlenode`. It has a command line and a server, for two models on one computer:
 
 - **Qwen4-35B-A3B** (`UD-Q4_K_M`, two files)
 - **NemoChonk-Nano-95B-A7B-Preview** (`UD-Q4_K_XL`, two files)

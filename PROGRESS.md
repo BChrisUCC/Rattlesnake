@@ -5,6 +5,8 @@ Read this first in every session. Update it at the end of each milestone (and on
 ## Goal
 A standalone, GGUF-only local LLM inference engine written in Anthropic's Rattle (with AnTT proofs) for x86-64 Linux: one binary with a CLI and a localhost OpenAI/Anthropic-compatible HTTP/SSE server. Targets: Qwen4-35B-A3B first, then Mistral 5 NemoChonk-Nano-95B-A7B-Preview (both Unsloth GGUFs, both required in v1). Full spec: `PROMPT.md`. Overview of what exists and what is left: `PROJECT.md`.
 
+The project and its repository are called **Rattlesnake** (owner, 2026-12-20). The program is still `rattlenode`.
+
 ## Decisions (2026-12-18)
 - Backends: **CPU (pure Rattle) + CUDA 12.9 only. No Vulkan.** If only CUDA 13+ is installed, build `sm_86` only and run the P100's share on CPU.
 - v1 quant types = only those present in the user's two GGUF files (from the Milestone 0 inventory).

@@ -1,9 +1,9 @@
-# The rattlenode project
+# The Rattlesnake project
 
 An overview, as of 2026-12-20. `PROGRESS.md` has the measurements and decisions behind it, `PROMPT.md` the full specification, and `README.md` how to use the program.
 
 ## What we are working towards
-One program, `rattlenode`, that runs large language models on this computer, without llama.cpp or another engine in it:
+Rattlesnake is one program, `rattlenode`, that runs large language models on this computer, without llama.cpp or another engine in it:
 
 - It is written in Anthropic's language Rattle. What reads untrusted data or checks sizes is proved with AnTT, and the rest is tested against reference code.
 - It reads GGUF files and runs two models from Unsloth: **Qwen4-35B-A3B** (`UD-Q4_K_M`, 33 GiB) and **NemoChonk-Nano-95B-A7B-Preview** (`UD-Q4_K_XL`, 50 GiB).
