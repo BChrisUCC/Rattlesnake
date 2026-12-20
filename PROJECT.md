@@ -77,4 +77,4 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 | Text to tokens and back, choosing the next one | `tokenizer`, `chat`, `sampling` |
 | Server and remembered chats | `http`, `json`, `serve`, `reuse` |
 
-The model files are outside of this folder, in `/mnt/Stuff/Models/hub`, and Rattle is in `/mnt/Stuff/rattle`.
+The model files are outside of this folder, in `/mnt/Models/hub` (NVMe copy; old SATA copy in `/mnt/Stuff/Models/hub`), and Rattle is in `/mnt/Stuff/rattle`.

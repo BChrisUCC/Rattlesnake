@@ -3,7 +3,7 @@
 # and reads those texts and the perplexity sample. Then the reference reads them once, which takes about an hour.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-M=/mnt/Stuff/Models/hub/models--unsloth--NemoChonk-Nano-95B-A7B-Preview-GGUF/snapshots/25d0e9572ce7fec24a70273d1b1e745f5f052290/UD-Q4_K_XL
+M=/mnt/Models/hub/models--unsloth--NemoChonk-Nano-95B-A7B-Preview-GGUF/snapshots/25d0e9572ce7fec24a70273d1b1e745f5f052290/UD-Q4_K_XL
 PY=ref/.venv/bin/python out=tests/golden/greedy_nemo shards=("$M"/*.gguf)
 mkdir -p "$out"
 $PY -c "import json

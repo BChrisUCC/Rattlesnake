@@ -19,7 +19,7 @@ The project and its repository are called **Rattlesnake** (owner, 2026-12-20). T
 - Agents: main work on Claude Opus; simple tasks (searches, boilerplate, running tests, log summaries) delegated to Sonnet subagents.
 - **Models (2026-12-18): Unsloth GGUFs of NemoChonk-Nano-95B-A7B-Preview and Qwen4-35B-A3B**, from `/mnt/Stuff/Models/hub/` (owner: "Use Unsloth Qwen4 and NemoChonk"). Qwen4 replaces DeepSeek-V4.1 in v1; DeepSeek (with Engram sidecar and SSD expert streaming) and NemoChonk-Flash-422B are deferred to v2. Previous versions: `PROMPT.md.bak-deepseek`, `PROGRESS.md.bak-deepseek`.
 - SSD streaming is not a v1 requirement: bounded `pread64` overflow only if Milestone 3 shows a model exceeds the VRAM + RAM cap. Qwen4's lookup table may live in RAM or on disk.
-- Models stay on the SATA SSD; moving them to `/mnt/Models` (NVMe) is optional and not done.
+- Models are copied to `/mnt/Models/hub/` (NVMe, verified by SHA-256 on 2026-12-20). Old SATA copies under `/mnt/Stuff/Models/hub/` are untouched pending owner OK to delete/symlink.
 - **Mismatch report accepted (owner, 2026-12-18)**, see `docs/MISMATCH.md`:
   - Weights are read with `pread64`. `mlock` and thread pinning go in the C shim.
   - The CUDA binary links libc, and its verdict covers MIR only, with the C code trusted.
@@ -29,12 +29,12 @@ The project and its repository are called **Rattlesnake** (owner, 2026-12-20). T
 
 ## Model files (headers read 2026-12-18; tensor data reaches exactly to end of file, shard tensor counts match)
 **NemoChonk**, UD-Q4_K_XL, 49.70 GiB of tensors, 1048 tensors, arch `nemochonk`. Snapshot folder:
-`/mnt/Stuff/Models/hub/models--unsloth--NemoChonk-Nano-95B-A7B-Preview-GGUF/snapshots/25d0e9572ce7fec24a70273d1b1e745f5f052290/`
+`/mnt/Models/hub/models--unsloth--NemoChonk-Nano-95B-A7B-Preview-GGUF/snapshots/25d0e9572ce7fec24a70273d1b1e745f5f052290/`
 - `UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf` (and `-00002-of-00002`)
 - Types: MXFP4 44.62 GiB (all routed experts), Q8_0 4.90 GiB, F32 0.17 GiB
 
 **Qwen4**, UD-Q4_K_M, 32.76 GiB of tensors, 912 tensors, arch `qwen4exp`. Snapshot folder:
-`/mnt/Stuff/Models/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/400b9113d44de8dfb8541a690aebbeaf8f597d3b/`
+`/mnt/Models/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/400b9113d44de8dfb8541a690aebbeaf8f597d3b/`
 - `UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf` (and `-00002-of-00002`)
 - Types: IQ4_NL 10.73 GiB (one n-gram per-layer embedding table, shard 2), Q5_K 9.12, Q4_K 6.75, Q8_0 2.24, IQ4_XS 2.12, Q6_K 1.64, F32 0.09, BF16 0.07, F16 <0.01
 - Use snapshot `400b9113…`; the older `baa46a43…` is missing shard 1.
@@ -147,10 +147,19 @@ Nothing blocks v1.0. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-20)
-v1.0 gates are complete. Next workstreams (from approved plan):
-1. Move models from SATA `/mnt/Stuff/Models` to NVMe `/mnt/Models`.
-2. Add tool calling in the server (OpenAI, Anthropic, Unsloth).
-3. Faster prefill (`--batch-size 1024`/`2048`, Tensor Core coverage) and speculative decode (suffix/n-gram + Qwen4 MTP).
+Workstream 4 (NVMe copy) is done. Next:
+1. Add tool calling in the server (OpenAI, Anthropic, Unsloth).
+2. Faster prefill (`--batch-size 1024`/`2048`, Tensor Core coverage) and speculative decode (suffix/n-gram + Qwen4 MTP).
+
+### NVMe move (2026-12-20)
+Both models (~83 GiB, resolved with `rsync -aL`) were copied to `/mnt/Models/hub/` and verified byte-for-byte via `sha256sum` against the HF blob hashes (`d37d1909…`, `419b9385…`, `acaa1922…`, `c874ab8b…`). All 7 scripts point to `/mnt/Models/hub/`. `/mnt/Models` has 79G free; `/mnt/Stuff` has 41G free (28.8G freed by deleting temp `tests/golden/ws2_*` and `ws3_*`). Old SATA copies under `/mnt/Stuff/Models/hub/` remain untouched pending owner OK.
+
+| 2,200 tok, batch 512, dual GPU | Qwen4 SATA | Qwen4 NVMe | NemoChonk SATA | NemoChonk NVMe |
+|---|---|---|---|---|
+| Load time | 86.3 s | **20.7 s** | 102.6 s | **23.2 s** |
+| Prefill | 438.0 tok/s | **464.3 tok/s** | 252.2 tok/s | **257.3 tok/s** |
+| Decode (64 tok) | 47.9 tok/s | **53.0 tok/s** | 36.5 tok/s | **38.1 tok/s** |
+| File reads | 27.2 MB/s (5.5 µs) | **44.3 MB/s (3.4 µs)** | 59.5 MB/s (54.8 µs) | **105.4 MB/s (31.0 µs)** |
 
 ### v1.0 verification, kernel optimizations & KV decision (2026-12-20)
 

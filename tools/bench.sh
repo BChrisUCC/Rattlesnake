@@ -4,7 +4,7 @@
 # after each, always the likeliest. Run it on an idle machine. It takes about 20 minutes, mostly for loading.
 # The results go to standard output as a Markdown table, and each run's whole output to logs/bench/.
 cd "$(dirname "$0")/.."
-H=/mnt/Stuff/Models/hub
+H=/mnt/Models/hub
 qwen4=($H/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_M/*-00001-of-*.gguf)
 nemochonk=($H/models--unsloth--NemoChonk-Nano-95B-A7B-Preview-GGUF/snapshots/25d0e9572ce7fec24a70273d1b1e745f5f052290/UD-Q4_K_XL/*-00001-of-*.gguf)
 mkdir -p logs/bench
