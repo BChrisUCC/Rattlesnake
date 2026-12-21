@@ -21,7 +21,7 @@ checks it. Every proved crate is also free of overflow, bad indices and other me
 | `engine/json` | For any bytes: no bad index or overflow, and each value ends after it starts and inside the text (including `parse_prefix`) | That the values are the right ones (37,290 valid and 22,070 other texts against Python, `tools/check_web.py`), and that the nesting limit of 64 holds |
 | `engine/grammar` | For any schema or byte stream: no bad index, overflow, or bad bit shift; bounded depth (32), node count (4096), stack (64), cursor count (64), and branch count (32); `set_bit` preserves mask length | JSON and Qwen4-XML compilation and matching, 10,000 negative fuzz inputs + 101 positive random walks (`tests/grammar:check`), 3 planted bugs refused |
 | `engine/http` | For any bytes: no bad index or overflow, and lines end inside the request | That heads are read as HTTP says: 33 requests by hand, 146 cut ones, 20,000 random ones (`tools/check_web.py`) |
-| `engine/nemochonk`, `engine/host`, `engine/serve` | Memory safety only, in the Rust dialect | `tools/check_qwen4.py` on both models, `tools/check_server.py` (44/44), `tools/check_tools.py`, `tests/serve:tools` (unit + 20,000 fuzz inputs) |
+| `engine/nemochonk`, `engine/host`, `engine/serve` | Memory safety only, in the Rust dialect | `tools/check_qwen4.py` on both models, `tools/check_server.py` (44/44 on both models), `tools/check_tools.py` (22/22 on both models), `tests/serve:tools` (unit + 20,000 fuzz inputs) |
 | CUDA kernels, scheduling | Not planned | `tools/check_kernels.py`, and the whole pass |
 
 `tools/check_planted.sh` plants bugs in copies of these crates, and each is refused by a proof or the type checker. `tests/rattle_smoke` and `tests/antt_smoke` do the same for Rattle and AnTT themselves.

@@ -40,7 +40,7 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 
 ## Still to do
 **Optional next, not decided**
-- Run expanded live GPU `tools/check_tools.py`, `tools/check_server.py`, and updated `tools/check_unsloth.py` on both models once the GPUs/RAM are free (both GPUs occupied during 2026-12-20 implementation).
+- Run updated `tools/check_unsloth.py` against Unsloth Studio's Python environment (all live `check_tools.py` 22/22 and `check_server.py` 44/44 gates pass on both models as of 2026-12-20).
 - Qwen4 native MTP drafting (block 40, `blk.40.nextn.*`, ~530 MiB VRAM), reusing the on-card `Snap` verify/rollback loop.
 - Q4_K / Q5_K INT8 Tensor Core grouped MoE kernels on the 3060 Ti (see `docs/SPEEDUPS.md` #4) and `--batch-size 2048` evaluation (#5).
 - NemoChonk CPU-only 10,000-token perplexity (~18 min; CPU 24-prompt gates, CPU 24/24 greedy, and dual-GPU 10k perplexity all pass).
