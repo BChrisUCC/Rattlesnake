@@ -600,6 +600,39 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
     })
 }
 
+/// Loads OpenAI-format tool definitions from a JSON array string and parses a CLI `--tool-choice` mode.
+pub fn load_cli_tools(
+    json_bytes: &[u8], family: Family, choice_str: &str,
+) -> Result<(Vec<String>, Vec<ToolSpec>, ToolChoice, Vec<(String, Grammar)>), String> {
+    let tool_choice = match choice_str {
+        "auto" => ToolChoice::Auto,
+        "none" => ToolChoice::None,
+        "required" => ToolChoice::Required,
+        name => {
+            validate_tool_name(name)?;
+            ToolChoice::Named(String::from(name))
+        }
+    };
+    if matches!(tool_choice, ToolChoice::None) {
+        return Ok((Vec::new(), Vec::new(), tool_choice, Vec::new()));
+    }
+    let Some(list) = json::parse(json_bytes) else {
+        return Err(String::from("`--tools` file isn't valid JSON"));
+    };
+    let wrapper = Value::Object(vec![(b"tools".to_vec(), list)]);
+    let (tools, specs, grammars) = parse_tool_definitions(Form::Chat, &wrapper, family)?;
+    match &tool_choice {
+        ToolChoice::Required if specs.is_empty() => {
+            return Err(String::from("`--tool-choice required` requires at least one tool in `--tools`"));
+        }
+        ToolChoice::Named(name) if !specs.iter().any(|s| &s.name == name) => {
+            return Err(format!("`--tool-choice` names `{name}`, which isn't in `--tools`"));
+        }
+        _ => {}
+    }
+    Ok((tools, specs, tool_choice, grammars))
+}
+
 /// A string in JSON.
 pub fn quoted(text: &str) -> String {
     let mut out = Vec::new();

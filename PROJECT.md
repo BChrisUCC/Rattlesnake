@@ -36,11 +36,11 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 | Milestone 4 | CUDA kernels for both cards. `__dp4a` was tried and left out, since it didn't pay |
 | Milestones 5a, 5b | Qwen4 and NemoChonk from prompt to answer. All gates pass (with the owner-approved tie rule), including 10,000-token perplexity on both models and NemoChonk CPU 24/24 greedy |
 | Milestone 6 (`v1.0`) | Program, server, hardening checks, benchmarks, and KV decision: `f32` is the v1-certified default; `f16`/`q8_0` are kept opt-in with a startup warning (all pass `<1%` perplexity, though rounding flips MoE routing choices vs FP32 KV) |
-| Post-`v1.0` (2026-12-20) | Hardening & RAII guards (`tools/check_ffi.py` 51/51), zero-alloc fix in Qwen4 table lookup, NVMe model move (SHA-256 verified, 4.2×–4.4× faster loads), OpenAI/Anthropic tool calling (`tools/check_tools.py` 9/9 on both models), `MXFP4` INT8 Tensor Core grouped MoE kernels (2.5× faster on card 0), default `--batch-size 1024`, and opt-in `--draft ngram` speculative decode with lazy on-card `Snap` rollback |
+| Post-`v1.0` (2026-12-20) | Hardening & RAII guards (`tools/check_ffi.py` 51/51), zero-alloc fix in Qwen4 table lookup, NVMe model move (SHA-256 verified, 4.2×–4.4× faster loads), `MXFP4` INT8 Tensor Core grouped MoE kernels (2.5× faster on card 0), default `--batch-size 1024`, opt-in `--draft ngram` speculative decode with lazy on-card `Snap` rollback, and full 6-phase tool calling (schema-aware parser hardening, `json::parse_prefix`, parallel call limits, Anthropic `is_error`, incremental SSE streaming, forced `tool_choice`, AnTT-proved `engine/grammar` for `strict: true`, and CLI `--tools`) |
 
 ## Still to do
 **Optional next, not decided**
-- Full/production tool calling follow-ups (baseline `auto`/`none` is live in `36d0350`): update `tools/check_unsloth.py`, add forced `tool_choice` (`required`/`any`/named tool), incremental tool-call streaming, schema-aware Qwen4 argument typing & brace-delimited NemoChonk parsing, `parallel_tool_calls`/`is_error` handling, and CLI `--tools`.
+- Run expanded live GPU `tools/check_tools.py`, `tools/check_server.py`, and updated `tools/check_unsloth.py` on both models once the GPUs/RAM are free (both GPUs occupied during 2026-12-20 implementation).
 - Qwen4 native MTP drafting (block 40, `blk.40.nextn.*`, ~530 MiB VRAM), reusing the on-card `Snap` verify/rollback loop.
 - Q4_K / Q5_K INT8 Tensor Core grouped MoE kernels on the 3060 Ti (see `docs/SPEEDUPS.md` #4) and `--batch-size 2048` evaluation (#5).
 - NemoChonk CPU-only 10,000-token perplexity (~18 min; CPU 24-prompt gates, CPU 24/24 greedy, and dual-GPU 10k perplexity all pass).

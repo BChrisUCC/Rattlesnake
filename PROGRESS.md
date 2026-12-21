@@ -140,16 +140,15 @@ Nothing blocks v1.0. Known notes:
 - **KV cache in `f16` and `q8_0`:** kernel-exact (`tests/gpu:kv` 0 diffs) and all four keep prompt perplexity well below 1%, but even under the tie rule their `1e-3`–`1e-2` rounding flips downstream MoE routing choices vs an FP32-KV reference. Decision: `f32` is the v1-certified default (both models are mostly recurrent, so `f32` KV is already small); `f16`/`q8_0` remain opt-in with a startup warning.
 - **Qwen4's top token agrees at 99.27%, and the limit is 99%.** It was 100% with batches of 32. Any change to the rounding needs the gates again.
 - **NemoChonk CPU-only 10,000-token perplexity** was not run on the CPU backend (~18 min); CPU 24-prompt gates, CPU 24/24 greedy 32-token texts (0 allocs), and dual-GPU 10k perplexity (+0.0126%) all pass.
-- **Tool calls are supported** in the server (2026-12-20, Workstream 5): OpenAI and Anthropic non-streaming/streaming, 2-turn tool results, `tool_choice: "auto"|"none"` (`tools/check_tools.py` 9/9 on both models). Forced `tool_choice`, incremental argument streaming, schema-aware Qwen4 type coercion, parallel tool-call test coverage, and CLI `--tools` are not yet implemented; `tools/check_unsloth.py` line 37 still asserts that `tools` are refused and needs updating.
+- **Tool calls (Phases 1–6 complete 2026-12-20):** Full OpenAI & Anthropic tool calling is implemented across `engine/json`, `engine/grammar` (AnTT-proved), `engine/sampling`, `engine/serve`, and `app/src/main.rt` (`1a6afdc`, `1caa626`, `32a8790`, `0cb2766`, `15756f8`, + Phase 6 CLI `--tools`). All builds, AnTT proofs, 19/19 planted bugs, 51/51 FFI parity, `tests/grammar:check` (neg=0, pos=101), `tests/serve:tools` (20k fuzz), `check_sampling.py`, and `check_web.py` pass. **Pending live GPU runs:** `tools/check_tools.py`, `tools/check_server.py`, `tools/check_unsloth.py`, and CLI `--tools` smoke tests on both models were deferred because an external process (PID 1259381) held both GPUs and ~31 GiB RAM.
 - The CPU reached 99 to 100 degrees within seconds under load on 2026-12-18, also after the fan repair. It wasn't measured again.
 - Rattle refuses `mmap`, `madvise`, `mlock` and `sched_setaffinity`, and has no AVX-VNNI or F16C. No verdict covers a program with both CUDA and an `asm fn`.
   The accepted ways around this are in `docs/MISMATCH.md`, part A.
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-20)
-All six planned workstreams and the SATA→NVMe symlink cleanup are complete. Optional follow-ups:
-1. Qwen4 native MTP drafting (block 40, `blk.40.nextn.*`, ~530 MiB VRAM) reusing the on-card `Snap` verify loop added in Workstream 6.2.
-2. v2 models (`PROMPT.md`): DeepSeek-V4.1-Flash (Engram + NVMe expert streaming) and NemoChonk-Flash-422B.
+1. Once PID 1259381 releases both GPUs and RAM, run the expanded live end-to-end tool-calling checks (`tools/check_tools.py`, `tools/check_server.py`, `tools/check_unsloth.py`, and CLI `--tools` / `--tool-choice required`) on both Qwen4 and NemoChonk, and record results here.
+2. Optional follow-ups: Qwen4 native MTP drafting (block 40, `blk.40.nextn.*`, ~530 MiB VRAM) reusing the on-card `Snap` verify loop, `Q4_K`/`Q5_K` Tensor Core grouped MoE kernels, and v2 models (`PROMPT.md`: DeepSeek-V4.1-Flash, NemoChonk-Flash-422B).
 
 ### Faster prefill (`MXFP4` Tensor Cores, `batch=1024`) & suffix speculative decode (2026-12-20)
 - **`MXFP4` INT8 Tensor Core grouped MoE kernels (`engine/gpu/shim/grouped.cu`, commit `8853998`):**
@@ -173,7 +172,17 @@ All six planned workstreams and the SATA→NVMe symlink cleanup are complete. Op
   - NemoChonk verbatim Python repeat (`--temp 0`): 38.1 → 37.8 tok/s (111/127 accepted, exact match; CPU miss overhead on 4× unique experts cancels verify savings).
   - Final regressions: `check_server.py` **44/44 pass** on Qwen4 (with `--draft ngram`) and NemoChonk; `check_tools.py` **9/9 pass** on both models; `0` bytes swap.
 
-### Server tool calling (2026-12-20)
+### Server tool calling — Phases 1–6 (2026-12-20)
+- **Phase 1 (`1a6afdc`):** Proved `json::parse_prefix`, `ToolSpec`/`ParamKind` schema-aware Qwen4 typing (string params never coerced), embedded `</parameter>` resilience, NemoChonk trailing-text preservation, `app/src/main.rt` quoted `call.name`, updated `tools/check_unsloth.py`, added `tests/serve:tools`.
+- **Phase 2 (`1caa626`):** `parallel_tool_calls: false` & `disable_parallel_tool_use: true` single-call limit, Anthropic `tool_result.is_error`, strict tool-name validation (`[A-Za-z0-9_.-]{1,128}`, no duplicates), clean OpenAI SSE role chunk when tools are declared.
+- **Phase 3 (`32a8790`):** Incremental `Piece::ToolStart` / `ToolArgsDelta` / `ToolEnd` SSE streaming for both NemoChonk JSON and Qwen4 XML→JSON, with non-streaming reassembly sharing the same state machine.
+- **Phase 4 (`0cb2766`):** Forced `tool_choice` (`required`, `any`, named OpenAI/Anthropic), zero-alloc `Sampler::pick_with_mask`, `Speaker::first_byte` 256-bucket vocab index, `engine/serve/src/constrain.rt` (pauses `--draft ngram` only while forcing/masking).
+- **Phase 5 (`15756f8`):** New AnTT-proved pure-Rattle crate `engine/grammar` (JSON + Qwen4-XML PDA, depth/node/stack/cursor/branch caps, O(1) stack arrays, `$ref`/`$defs`, enums, `anyOf`/`oneOf`, XML `</parameter>` rejection) wired into `strict: true`.
+- **Phase 6:** CLI `--tools FILE` and `--tool-choice auto|none|required|<name>` (`serve::load_cli_tools`), expanded `tools/check_tools.py`, updated `tests/cards/src/write.rt`.
+- **Verified offline gates:** `tools/build.sh //engine/... //tests/... //app:rattlenode` exit 0; `tools/check_ffi.py` 51/51; `tools/check_planted.sh` **19/19 refused** (incl. 3 new `engine/grammar` checks); `tests/grammar:check` pass (`neg_fuzz_accepted=0`, `pos_gen_ok=101`); `tests/serve:tools` pass (`qwen4=118`, `nemochonk=602`); `check_sampling.py` 132/132 exact (max diff `5.5e-08`); `check_web.py` 59,360 JSON / 33+146+20,000 HTTP pass.
+- **Deferred (GPUs/RAM occupied by external PID 1259381):** live `tools/check_tools.py`, `tools/check_server.py`, `tools/check_unsloth.py`, and CLI `--tools` runs on both models.
+
+### Server tool calling — baseline (2026-12-20)
 Added OpenAI and Anthropic tool calling using the existing chat encoders (`engine/chat`) and `json::Value::write`. Changes in `engine/serve/src/{lib,speaker,output,api,server}.rt` and `app/src/main.rt`.
 - `tools/build.sh //engine/serve //app:rattlenode`: exit 0 (proved).
 - `tools/check_tools.py`: **9/9 pass** on both Qwen4 and NemoChonk (OpenAI non-stream + stream + turn 2, Anthropic non-stream + stream + turn 2, `tool_choice=none`, forced `tool_choice=required` refused, unnamed tool refused).

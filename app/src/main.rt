@@ -40,6 +40,8 @@ rattlenode -m MODEL.gguf --serve [options]       serves on this computer
                           (default all-fast, if it has enough threads)
       --draft KIND        none or ngram: suffix-lookup speculative decoding (default none)
       --draft-k N         tokens drafted per speculative step, 1 to 8 (default 4)
+      --tools FILE        JSON file with an OpenAI-format tools array (CLI mode)
+      --tool-choice MODE  auto, none, required, or a tool name (default auto when --tools is set)
       --serve             starts the server
       --host ADDRESS      127.0.0.1, ::1 or localhost. Others are refused
       --port N            (default 8080)
@@ -69,6 +71,8 @@ struct Options {
     pins: Option<String>,
     draft: String,
     draft_k: usize,
+    tools_file: Option<String>,
+    tool_choice: String,
     kept: [Kept; 2],
     serves: bool,
     host: String,
@@ -88,7 +92,7 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 fn options() -> Options {
     let mut out = Options {
         model: String::new(), prompt: None, system: None, raw: false, most: 1024, effort: Effort::High, temperature: None, top_k: None, top_p: None,
-        min_p: None, penalty: None, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, threads: 8, pins: None, draft: String::from("none"), draft_k: 4, kept: [Kept::F32; 2],
+        min_p: None, penalty: None, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, threads: 8, pins: None, draft: String::from("none"), draft_k: 4, tools_file: None, tool_choice: String::from("auto"), kept: [Kept::F32; 2],
         serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None,
     };
     let mut args = std::env::args().skip(1);
@@ -151,6 +155,8 @@ fn options() -> Options {
             "--cores" => out.pins = Some(value),
             "--draft" => out.draft = value,
             "--draft-k" => out.draft_k = parsed(&name, value),
+            "--tools" => out.tools_file = Some(value),
+            "--tool-choice" => out.tool_choice = value,
             "--host" => out.host = value,
             "--port" => out.port = parsed(&name, value),
             "--bench" => out.bench = Some(value),
@@ -331,23 +337,37 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
     }
 
     let prompt = options.prompt.clone().unwrap_or_default();
+    let (tool_strs, tool_specs, tool_choice, strict_grammars) = if let Some(path) = &options.tools_file {
+        if options.raw {
+            stop("--tools can't be used with --raw");
+        }
+        let bytes = match std::fs::read(path) { Ok(b) => b, Err(e) => stop(&format!("can't read {path}: {e}")) };
+        match serve::load_cli_tools(&bytes, speaker.family, &options.tool_choice) {
+            Ok(loaded) => loaded,
+            Err(e) => stop(&e),
+        }
+    } else {
+        (Vec::new(), Vec::new(), serve::ToolChoice::None, Vec::new())
+    };
     let tokens = if options.raw { speaker.plain(&prompt) } else {
         let message = |role: Role, text: &str| Message { role, content: vec![String::from(text)], reasoning: String::new(), calls: Vec::new(), call_id: None };
         let mut messages = Vec::new();
         if let Some(system) = &options.system { messages.push(message(Role::System, system)); }
         messages.push(message(Role::User, &prompt));
-        match speaker.conversation(&messages, &[], options.effort) { Some(tokens) => tokens, None => stop("NemoChonk always thinks. Use --think low, high or max") }
+        match speaker.conversation(&messages, &tool_strs, options.effort) { Some(tokens) => tokens, None => stop("NemoChonk always thinks. Use --think low, high or max") }
     };
     if tokens.is_empty() || tokens.len() >= options.context { stop(&format!("the prompt has {} tokens, and the context {}", tokens.len(), options.context)); }
     let most = options.most.min(options.context - tokens.len());
     let thinking = !options.raw && speaker.starts_thinking(&tokens);
+    let tool_names: Vec<String> = tool_specs.iter().map(|s| s.name.clone()).collect();
+    let constraint = Constraint::build(&speaker, &tool_choice, &tool_names, strict_grammars, thinking);
     let (events, heard) = events(most);
-    let _ = jobs.send(Job { tokens, settings, seed, most, ends: speaker.ends.clone(), reuses: false, constraint: Constraint::none(), events });
+    let _ = jobs.send(Job { tokens, settings, seed, most, ends: speaker.ends.clone(), reuses: false, constraint, events });
     drop(jobs);
     let (splits, teller) = (!options.raw, speaker.clone());
     // The thoughts go to standard error, so that standard output has only the answer.
     let printer = std::thread::spawn(move || {
-        let mut output = Output::new(&teller, Vec::new(), thinking, splits, Vec::new(), true, "cli");
+        let mut output = Output::new(&teller, Vec::new(), thinking, splits, tool_specs, true, "cli");
         let show = |pieces: Vec<Piece>| for piece in pieces {
             match piece {
                 Piece::Thought(text) => eprint!("{text}"),

@@ -54,7 +54,7 @@ Run one at a time, since each takes both cards. It is ready once it prints `list
 
 In Unsloth Studio: Settings, Connections, Add Provider, llama.cpp. Enter the address above, and pick the model from the list. With the type
 llama.cpp, the switch for thinking works for Qwen4 (NemoChonk always thinks). With Custom, it isn't sent unless you set it up there.
-OpenAI and Anthropic tool calling (`tools`, `tool_calls`/`tool_use`, `role: "tool"`/`tool_result`, streaming and non-streaming, `tool_choice: "auto"|"none"`) are supported for both models; forced `tool_choice` modes are refused with status 400. Don't load a model in Unsloth itself at the
+OpenAI and Anthropic tool calling (`tools`, incremental streaming `tool_calls`/`tool_use`, `role: "tool"`/`tool_result` with `is_error`, `parallel_tool_calls`/`disable_parallel_tool_use`, `tool_choice: "auto"|"none"|"required"|"any"` or named tool, and `strict: true` schema-constrained arguments via the AnTT-proved `engine/grammar` crate) are supported for both models. Don't load a model in Unsloth itself at the
 same time, since it needs the same cards.
 
 A chat can have 65,536 tokens. `CONTEXT=131072 ./run-qwen4.sh` allows longer ones, `PORT=8081 ./run-qwen4.sh` uses another port,
@@ -80,15 +80,16 @@ It listens on `http://127.0.0.1:8080`, only for programs on this computer, and h
 
 | Path | |
 |---|---|
-| `POST /v1/chat/completions` | OpenAI's form, also as a stream. Thoughts are in `reasoning_content`; supports `tools`, `tool_calls`, `role: "tool"`, and `tool_choice: "auto"\|"none"` |
+| `POST /v1/chat/completions` | OpenAI's form, also as a stream. Thoughts are in `reasoning_content`; full tool calling (`auto`, `none`, `required`, named, `parallel_tool_calls`, `strict: true`, incremental SSE) |
 | `POST /v1/completions` | Continues a text, without the chat format |
-| `POST /v1/messages` | Anthropic's form, also as a stream, with blocks for thoughts, text, `tool_use`, and `tool_result` (`tool_choice: "auto"\|"none"`) |
+| `POST /v1/messages` | Anthropic's form, also as a stream, with blocks for thoughts, text, `tool_use`, and `tool_result` (`is_error`, `auto`/`none`/`any`/named, `disable_parallel_tool_use`, `strict: true`, incremental SSE) |
 | `GET /v1/models`, `/health`, `/metrics` | `/metrics` is in Prometheus' form |
 
 It understands `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `seed`, `max_tokens`, `stop` (or
 `stop_sequences`), `reasoning_effort`, and Anthropic's `thinking` switch. From llama.cpp it also knows `repeat_penalty` and
 `chat_template_kwargs` with `enable_thinking`. Without them, the model file's defaults count.
-One answer is written at a time, and others wait. Images, `n` above 1, `logprobs` and forced `tool_choice` are refused with status 400.
+One answer is written at a time, and others wait. Images, `n` above 1, and `logprobs` are refused with status 400.
+In CLI mode, `--tools FILE --tool-choice auto|none|required|<name>` enables tool calling and emits structured JSON on stdout.
 NemoChonk can't stop thinking.
 
 ## Speed

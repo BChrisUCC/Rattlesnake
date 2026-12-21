@@ -12,8 +12,11 @@
 - **Model files are untrusted input.** The parser refuses truncated, overlapping, out-of-range or oversized headers
   before it allocates, and names any unsupported quant type. Parsers get proofs and fuzzing.
 - **Chat input and tool payloads are untrusted text.** They must never turn into control tokens. Qwen4's official encoder and
-  NemoChonk's Tekken encoder separate control tokens from data; tool declarations, tool arguments, and tool results are parsed
-  through the AnTT-proven `engine/json` parser (nesting cap 64) and serialized as data text rather than control tokens.
+  NemoChonk's Tekken encoder separate control tokens from data; tool names are restricted to `[A-Za-z0-9_.-]{1,128}` and
+  duplicates are rejected; tool declarations, tool arguments, and tool results are parsed through the AnTT-proven
+  `engine/json` parser (nesting cap 64) and serialized as data text rather than control tokens.
+  `strict: true` tool schemas are compiled through the AnTT-proven `engine/grammar` crate with hard caps (depth 32,
+  nodes 4096, stack 64, cursors 64, branches 32; local `#/$defs/`/`#/definitions/` refs only, no remote `$ref`).
   The server does not execute tools locally — it only parses and returns structured tool-call requests to the client.
 - **Foreign code:** CUDA and the C shim can break every guarantee. All lengths, alignments and budgets are checked in
   Rattle before a call.
