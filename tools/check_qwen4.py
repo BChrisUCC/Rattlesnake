@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compares the engine's pass with the reference's outputs (tools/reference/qwen4_golden.py or nemochonk_golden.py). Run it with
+"""Compares the engine's pass with the reference's outputs (tools/reference/qwen4_golden.py, nemochonk_golden.py or muse_glimmer_golden.py). Run it with
 ref/.venv/bin/python. Usage: check_qwen4.py PASS_PROGRAM SHARD_FOLDER GOLDEN_FOLDER WORK_FOLDER [--reuse|--only-run] [--final]
 With --final it leaves the blocks out and compares only what comes after them.
 The cosine gate skips the part of a text after a proven tie between two experts (tools/ties.py), as the owner agreed on 2026-12-19:
@@ -12,7 +12,7 @@ program, shards, golden, work = sys.argv[1:5]
 prompts = json.load(open(os.path.join(golden, 'prompts.json')))
 lengths = [len(p['ids']) for p in prompts]; ends = np.cumsum(lengths); total = int(ends[-1])
 DETAIL = [i for i, p in enumerate(prompts) if p['name'] in ('capitals', 'chat turns', 'two texts')]
-files = sorted(glob.glob(os.path.join(shards, '*.gguf')))
+files = [shards] if os.path.isfile(shards) else sorted(glob.glob(os.path.join(shards, '*.gguf')))   # a model in one file is named itself
 os.makedirs(work, exist_ok=True)
 if '--reuse' not in sys.argv:
     with open(os.path.join(work, 'ids'), 'w') as f: f.writelines(' '.join(map(str, p['ids'])) + '\n' for p in prompts)
@@ -28,13 +28,15 @@ def compare(a, b):
 bad = 0
 blocks = 0 if '--final' in sys.argv else len(glob.glob(os.path.join(golden, 'hidden_*.bin')))
 parts = {}; low = {}
-ties = Ties(golden, work, files, total) if blocks else None
+# Only a model with experts can have ties.
+has_experts = any(os.path.exists(f'{golden}/{name}') for name in ('router_00.bin', 'experts.npz'))
+ties = Ties(golden, work, files, total) if blocks and has_experts else None
 skipped = np.zeros(total, bool); count = left_out = 0
 for n in range(blocks):
     ours = np.fromfile(f'{work}/hidden_{n:02d}.bin', '<f4').reshape(total, -1)
     theirs = np.fromfile(f'{golden}/hidden_{n:02d}.bin', '<f4').reshape(total, -1)
     cosine, error = compare(ours, theirs)
-    for token, gap, moved, spread in ties.find(n):
+    for token, gap, moved, spread in ties.find(n) if ties else []:
         which = int(np.searchsorted(ends, token, 'right')); count += 1
         if not skipped[token]: print(f'tie in block {n}: {prompts[which]["name"]!r}, token {token - (ends[which] - lengths[which])}, gap {gap:.1e}, rounding moved the scores by up to {moved:.1e}, their spread is {spread:.1e}')
         skipped[token:ends[which]] = True

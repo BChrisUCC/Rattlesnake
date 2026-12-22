@@ -19,8 +19,10 @@ Scope for v1 (laser-focused — do NOT build deferred v2 features):
   2. **Mistral 5 NemoChonk-Nano-95B-A7B-Preview**, Unsloth `UD-Q4_K_XL` (49.7 GiB, 2 shards) — **second, Milestone 5b, only after Qwen4 works.** A hard NemoChonk problem must never block Qwen4.
      - `/mnt/Models/hub/models--unsloth--NemoChonk-Nano-95B-A7B-Preview-GGUF/snapshots/25d0e9572ce7fec24a70273d1b1e745f5f052290/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf`
      - `/mnt/Models/hub/models--unsloth--NemoChonk-Nano-95B-A7B-Preview-GGUF/snapshots/25d0e9572ce7fec24a70273d1b1e745f5f052290/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf`
-  *(Old `/mnt/Stuff/Models/hub/blobs/` backing files are symlinked to these NVMe copies.)*
-  **Both are required v1 deliverables:** the engine must run both of these GGUFs end to end and pass the gates on each.
+  3. **Muse-Glimmer-1.5-30B**, Unsloth `UD-Q6_K_XL` (24.44 GiB, one file) — **third target, added by the owner on 2026-12-21, after v1.0 (Milestone 7).** It has to pass the same gates.
+     - `/mnt/Stuff/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf`
+  *(Old `/mnt/Stuff/Models/hub/blobs/` backing files of the first two are symlinked to these NVMe copies.)*
+  **The first two are the required v1 deliverables:** the engine must run both of these GGUFs end to end and pass the gates on each.
   *(v2: DeepSeek-V4.1-Flash with its Engram sidecar and SSD expert streaming, and NemoChonk-Flash-422B. Keep the graph IR extensible for them, but do not implement their model-specific paths in v1.)*
 </role_and_mission>
 
@@ -168,6 +170,11 @@ Two pluggable execution backends behind one dispatch interface, plus a hybrid pl
    - Hidden size 3,072; Tekken tokenizer (`n4-v6`, ~262,144 vocab) from GGUF metadata; chat template + reasoning effort (`low` / `high` / `max`).
    - Memory plan: dense + routers + shared + KV/GDP state in VRAM; hot experts cached across remaining VRAM; full warm expert pool in RAM under the cap; coldest experts from disk only if Milestone 3 shows the model exceeds the VRAM + RAM cap.
 
+3. **Muse-Glimmer-1.5-30B (GGUF) — third target, Milestone 7 (after v1.0):**
+   - 52 dense blocks without experts, so the tie rule never applies: 39 with a 2,048-token window and RoPE, and every 4th (13) over the whole text without RoPE. Hidden size 6,656, 32 heads, 2 KV heads, vocab 202,048. See `docs/MISMATCH_MUSE_GLIMMER.md`.
+   - The reference is the official `muse_glimmer` code in transformers, in FP32 on the GGUF's dequantized weights. At least one golden prompt is longer than the window.
+   - The chat format is the template in the GGUF, without a date. Its vision tower and `dflash` draft model are out of scope.
+
 **v2 candidates (do not implement in v1):**
 - **DeepSeek-V4.1-Flash-1214:** as described, 552B backbone + 196B Engram conditional memory, causal encoder-decoder (20 + 20 layers), CSA2/HSI + SWA attention, FP4 KV cache, mHC. Its Q2 backbone is roughly 140+ GiB, so it needs SSD streaming of cold experts and Engram rows. Unverified.
 - **NemoChonk-Flash-422B.**
@@ -219,6 +226,7 @@ Work **one milestone at a time**. After each: compile, check AnTT proofs, run te
 - **Milestone 5a — Qwen4-35B-A3B end to end:** dual-GPU + RAM generation, with the lookup table in RAM or read from disk; pass all model gates; tune the split; report real prefill/decode tok/s vs the Milestone 0 estimate, hit rates, cross-GPU bytes/token, zero swap growth.
 - **Milestone 5b — NemoChonk-Nano-95B-A7B-Preview end to end:** mismatch report first; add its Tekken tokenizer (tokenizer gate), chat template, and primitives (GDP, DSA + indexer, 3-stream residual, latent shortcut MoE), plus any remaining `MXFP4` kernels (CPU, `sm_60`, `sm_86`), passing the kernel and per-layer gates. Dual-GPU + RAM (+ disk only if needed) generation; pass all model gates; report the same numbers as 5a.
 - **Milestone 6 — Server, hardening, benchmarks:** OpenAI + Anthropic HTTP/SSE endpoints, security tests (malformed GGUF, oversized HTTP/JSON, bad `Host`), CLI polish, reproducible benchmark report for **both models** (Qwen4, then NemoChonk) across `--backend cpu|cuda` (P100 only, 3060 Ti only, dual-GPU hybrid), complete `README.md`.
+- **Milestone 7 — Muse-Glimmer-1.5-30B end to end (after v1.0):** dual-GPU + RAM generation; pass the tokenizer gate, the chat template check and all model gates on at least 20 prompts; server and tool-calling checks on the cards.
 </phased_milestones>
 
 <interaction_protocol>

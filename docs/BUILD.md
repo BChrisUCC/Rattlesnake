@@ -160,9 +160,18 @@ tools/capped.sh 4G bazel-bin/tests/muse_glimmer/test_muse_glimmer_cpu --gpu-pari
 tools/capped.sh 8G bazel-bin/tests/muse_glimmer/test_muse_glimmer_cpu --smoke "$MODEL"
 # Tokenizer gate (inkling2 / GPT-4o pre-tokenizer, 46,922 texts):
 tools/capped.sh 6G ref/.venv/bin/python tools/check_tokenizer.py bazel-bin/tests/tokenizer/tokens "$MODEL" inkling2
+# Chat format against the GGUF's own template, 3,000 random conversations:
+tools/capped.sh 6G ref/.venv/bin/python tools/check_chat_muse_glimmer.py bazel-bin/tests/chat/turns "$MODEL"
+# Model gates on the cards. The official code's outputs (about 8 minutes, 7.3 GB), then ours (about 10 minutes, another 7.3 GB):
+G=tests/golden/muse_glimmer     # its prompts.json was made by tools/reference/muse_glimmer_prompts.py from an older PROMPT.md
+THREADS=16 tools/capped.sh 30G ref/.venv/bin/python -u tools/reference/muse_glimmer_golden.py "$MODEL" $G/prompts.json $G
+BATCH=512 tools/capped.sh 30G ref/.venv/bin/python tools/check_qwen4.py bazel-bin/tests/cards/check "$MODEL" $G tests/golden/work_muse
+tools/check_generation_muse.sh   # first 32 tokens and 10,000-token perplexity, about half an hour
 # CLI & live HTTP/SSE server + ATEM strict tool-calling gate:
 tools/capped.sh 36G bazel-bin/app/rattlenode -m "$MODEL" --raw --temp 0 -n 6 -p "The capital of Italy is"
-tools/capped.sh 36G python3 tools/check_muse_glimmer_server.py bazel-bin/app/rattlenode "$MODEL" --backend cpu --ctx-size 512 --batch-size 64 --threads 16 --cache-gib 1
+tools/capped.sh 36G python3 tools/check_muse_glimmer_server.py bazel-bin/app/rattlenode "$MODEL" --ctx-size 4096   # on the cards; `--backend cpu` works too
+tools/capped.sh 36G python3 tools/check_tools.py bazel-bin/app/rattlenode "$MODEL"
+tools/capped.sh 36G python3 tools/check_server.py bazel-bin/app/rattlenode "$MODEL"
 ```
 
 ## AnTT proof check

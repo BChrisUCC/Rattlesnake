@@ -92,7 +92,7 @@ It understands `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `
 `chat_template_kwargs` with `enable_thinking`. Without them, the model file's defaults count.
 One answer is written at a time, and others wait. Images, `n` above 1, and `logprobs` are refused with status 400.
 In CLI mode, `--tools FILE --tool-choice auto|none|required|<name>` enables tool calling and emits structured JSON on stdout.
-NemoChonk can't stop thinking.
+NemoChonk and Muse Glimmer can't stop thinking. A request to turn it off is refused with status 400, except for `enable_thinking`, which they ignore.
 
 ## Speed
 See `docs/BENCHMARKS.md`. `tools/bench.sh` measures it again.

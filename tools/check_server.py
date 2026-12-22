@@ -12,7 +12,7 @@ while not any('listening' in l for l in log):
     if server.poll() is not None: sys.exit('the server ended:\n' + '\n'.join(log))
     time.sleep(.2)
 def check(name, ok, seen=''):
-    global bad; bad += not ok; print('ok    ' if ok else 'FAILED', name, '' if ok else str(seen)[:300])
+    global bad; bad += not ok; print('ok    ' if ok else 'FAILED', name, '' if ok else str(seen)[:300], flush=True)
 def ask(path, body=None, method=None, **headers):
     c = http.client.HTTPConnection('127.0.0.1', PORT, timeout=300)
     data = None if body is None else body if isinstance(body, bytes) else json.dumps(body).encode()
@@ -26,7 +26,7 @@ def raw(data, wait=5):
     s.close(); return out
 try:
     check('health', ask('/health') == (200, '{"status":"ok"}'))
-    s, t = ask('/v1/models'); name = json.loads(t)['data'][0]['id']; entry = json.loads(t)['data'][0]; check('models: ' + name, s == 200 and entry['max_model_len'] == entry['meta']['n_ctx'] >= 128, t); nemo = 'Nemo' in name
+    s, t = ask('/v1/models'); name = json.loads(t)['data'][0]['id']; entry = json.loads(t)['data'][0]; check('models: ' + name, s == 200 and entry['max_model_len'] == entry['meta']['n_ctx'] >= 128, t); always = 'Nemo' in name or 'Muse' in name   # models that can't stop thinking
     question = [{'role': 'user', 'content': 'What is the capital of Italy? Answer with one word.'}]; small = dict(temperature=0, max_tokens=400)
     s, t = ask('/v1/chat/completions', dict(model='x', messages=question, **small)); a = json.loads(t); m = a['choices'][0]['message']
     check('chat', s == 200 and 'Rome' in m['content'] and a['choices'][0]['finish_reason'] == 'stop' and m.get('reasoning_content') and a['usage']['total_tokens'] == a['usage']['prompt_tokens'] + a['usage']['completion_tokens'], t)
@@ -42,8 +42,8 @@ try:
     s, t = ask('/v1/completions', dict(prompt='One, two, three, four, five, six,', temperature=0, max_tokens=40, stop=['nine', 'ten'])); c = json.loads(t)['choices'][0]; check('stop string', c['text'] == ' seven, eight, ' and c['finish_reason'] == 'stop', t)
     s, t = ask('/v1/messages', dict(messages=question, temperature=0, max_tokens=3)); check('cut off', json.loads(t)['stop_reason'] == 'max_tokens' and json.loads(t)['usage']['output_tokens'] == 3, t)
     one, two = (ask('/v1/completions', dict(prompt='Once upon a time', seed=7, max_tokens=24))[1] for _ in range(2)); check('a seed gives the same text', json.loads(one)['choices'] == json.loads(two)['choices'])
-    s, t = ask('/v1/messages', dict(messages=question, thinking={'type': 'disabled'}, **small)); check('thinking turned off', s == 400 if nemo else [x['type'] for x in json.loads(t)['content']] == ['text'], t)
-    s, t = ask('/v1/chat/completions', dict(messages=question, chat_template_kwargs={'enable_thinking': False}, **small)); k = json.loads(t)['choices'][0]['message']; check("the template's switch for thinking", s == 200 and 'Rome' in k['content'] and bool(k.get('reasoning_content')) == nemo, t)
+    s, t = ask('/v1/messages', dict(messages=question, thinking={'type': 'disabled'}, **small)); check('thinking turned off', s == 400 if always else [x['type'] for x in json.loads(t)['content']] == ['text'], t)
+    s, t = ask('/v1/chat/completions', dict(messages=question, chat_template_kwargs={'enable_thinking': False}, **small)); k = json.loads(t)['choices'][0]['message']; check("the template's switch for thinking", s == 200 and 'Rome' in k['content'] and bool(k.get('reasoning_content')) == always, t)
     s, t = ask('/v1/chat/completions', dict(messages=question, chat_template_kwargs={'enable_thinking': True}, **small)); check('the same switch turned on', s == 200 and json.loads(t)['choices'][0]['message'] == m, t)
     count = dict(prompt='One, two, three, four, five, six,', temperature=0, max_tokens=24); penalty = [json.loads(ask('/v1/completions', {**count, **more})[1])['choices'][0]['text'] for more in ({}, {'repetition_penalty': 1.8}, {'repeat_penalty': 1.8})]; check('both names of the repeat penalty', penalty[1] == penalty[2] != penalty[0], penalty)
     # What is known of earlier texts: the same prompt, a next turn, another chat in between, and an edited turn.
