@@ -10,4 +10,6 @@ CACHE_DEFAULT=2
 BATCH_DEFAULT=512
 DRAFT_DEFAULT=none
 DRAFT_K_DEFAULT=4
+# The layers on the processor are limited by the RAM's speed, and 16 threads get more of it than 8 (4.4 against 3.8 tokens/s).
+THREADS=${THREADS:-16}
 . "$(dirname "$(readlink -f "$0")")/tools/serve.sh"

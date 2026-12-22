@@ -82,12 +82,13 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-21 | Muse Glimmer 1.5 — M1–M6 Full Integration | **Done** | `engine/muse_glimmer` (CPU) + `engine/gpu/shim/muse_glimmer.cu` (8 CUDA kernels, `sm_60`/`sm_86` parity `<= 1.43e-6`, `check_ffi.py` 59/59) + `cards::MuseGlimmer` hybrid GPU+CPU + `inkling2` tokenizer (46,922 texts, 0 diffs) + Muse Glimmer chat/ATEM grammar (`Target::AtemXml`) + CLI & live HTTP/SSE server (`check_muse_glimmer_server.py` 6/6, 0 swap) |
 | 2026-12-21 | Muse Glimmer 1.5 — Hybrid Performance Tuning | **Done** | Coalesced SWAR `multiply_q6k_decode` (`KROWS=2` `sm_86`, `KROWS=4/8` `sm_60`) + deferred-scale `multiply_q80split`, AnTT-proved 8-way CPU `q8_0_x8`/`q6_k_x8`, packed `GpuBlock` norms & `GpuScratch` aliasing (`gpu0=17, gpu1=27, cpu=8`), 3-producer pipelined GPU load: load **11.1–11.6 s → 5.1 s**, prefill **14.0 → 24.9 tok/s (28.0 tok/s @ 262 tok)**, decode **3.9 → 4.9–5.0 tok/s**, 0 swap |
 | 2026-12-21 | Muse Glimmer 1.5 — Model gates (Milestone 7) | **Done** | 24 prompts, 5,271 tokens: worst cosine 0.9999961, top token 100%, perplexity +0.0001%; first 32 tokens 24 of 24; 10,000-token perplexity equal to 6 digits; chat format fixed, 0 of 3,000 conversations differ from the GGUF's template |
+| 2026-12-22 | Muse Glimmer 1.5 — Sliding KV memory | **Done** | The 39 windowed blocks keep 2,816 tokens on the cards instead of the whole context: at `--ctx-size 32768` 3.6 → 4.4 tok/s; 24 prompts, a 4,000-token text, going back in a text, and the server and tool checks pass |
 
-## Open issues / blockers (2026-12-21)
+## Open issues / blockers (2026-12-22)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - **KV cache in `f16` and `q8_0`:** kernel-exact (`tests/gpu:kv` 0 diffs) and all four keep prompt perplexity well below 1%, but even under the tie rule their `1e-3`–`1e-2` rounding flips downstream MoE routing choices vs an FP32-KV reference (and at 16K context on Qwen4, `f32` decode is faster: 56.5 vs 49.2 tok/s). Decision: `f32` is the v1-certified default; `f16`/`q8_0` remain opt-in with a startup warning.
 - **Qwen4's top token agrees at 99.47% (rerun 2026-12-21, batch 1024), and the limit is 99%.** It was 99.27% on 2026-12-20 and 100% with batches of 32. Any change to the rounding needs the gates again.
-- **Muse Glimmer passes the model gates on both cards (2026-12-21).** Its full server and tool-calling checks on the cards: `check_tools.py` 22 of 22, `check_server.py` 40 of 44 in one run and the other 4 in a second run of that part with less thinking (log entry of 2026-12-21).
+- **Muse Glimmer passes the model gates on both cards (2026-12-21, 24 prompts again 2026-12-22).** On the cards with a context of 32,768: `check_tools.py` 22 of 22, `check_server.py` 44 of 44 in one run, `check_muse_glimmer_server.py` 6 of 6 (2026-12-22).
 - **NemoChonk CPU-only 10,000-token perplexity** was not run on the CPU backend (~18 min); CPU 24-prompt gates, CPU 24/24 greedy 32-token texts (0 allocs), and dual-GPU 10k perplexity (+0.00588% at `batch=1024`) all pass.
 - **Tool calls (Phases 1–6 complete and live-verified 2026-12-20; `allow_bits` + `repetition_penalty` sampling bug fixed 2026-12-21):** Full OpenAI & Anthropic tool calling is implemented across `engine/json`, `engine/grammar` (AnTT-proved), `engine/sampling`, `engine/serve`, and `app/src/main.rt`. All offline and live GPU gates pass on both **Qwen4-35B-A3B** and **NemoChonk-Nano-95B-A7B**: `tools/check_tools.py` **22/22** on both models, `tools/check_server.py` **44/44** on both models (0 swap delta), and CLI `--tools --tool-choice required` smoke tests pass.
 - The CPU reached 99 to 100 degrees within seconds under load on 2026-12-18, also after the fan repair. It wasn't measured again.
@@ -95,9 +96,9 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
   The accepted ways around this are in `docs/MISMATCH.md`, part A.
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
-## Next step (2026-12-21)
+## Next step (2026-12-22)
 All three models pass the model gates. The work is on the local branch `muse-glimmer-checkpoint`, not pushed. Open, for the owner to decide:
-1. Which model gets faster first, Muse Glimmer or Qwen4 (`PROJECT.md`, `docs/SPEEDUPS.md`).
+1. Whether to build drafting with Muse Glimmer's `dflash` model (`docs/SPEEDUPS.md`, row 9). Draft models are out of scope in `PROMPT.md` so far, and the gain isn't measured.
 2. Whether to copy Muse Glimmer's 24 GB file to the NVMe drive.
 
 ## Detailed chronological log
@@ -581,3 +582,12 @@ The model has no experts, so no tie was looked for and no state was skipped. 0 b
 **`check_chat_nemochonk.py` failed at first (153 of 3,000), not from these changes.** Since `4a40c68` (2026-12-20) a tool's result is written once if two calls share an id, and the template writes it twice. The check now gives each call its own id: 0 of 3,000 differ. `check_chat.py` on Qwen4: 0 of 3,000.
 
 **Server and tools on the cards:** `check_muse_glimmer_server.py` 6 of 6 (before the `medium` change). `check_tools.py` 22 of 22 (21 minutes). `check_server.py` 40 of 44 in one run (27 minutes): in the other 4, about remembered chats, the counts of known tokens were right, but the model listed all 120 items in its thoughts and reached the test's limit of 400 tokens before it answered. The script now asks Muse Glimmer those questions with `reasoning_effort: low` and 1,200 tokens, with the same expected answers, and all checks of that part pass. The whole script was not run again after that edit. 0 bytes in swap.
+
+### Muse Glimmer keeps only its window on the cards (2026-12-22)
+39 of the 52 blocks look back 2,048 tokens, but reserved KV memory for the whole context. On the cards they now hold 2,816 tokens (window 2,048, plus 128 and 640 to spare). When that is full, the last 2,176 tokens are copied through RAM to its start (`engine/cards/src/muse_glimmer_pass.rt`; no kernel or FFI change). A mark saves the windows, so that a text can go back. Blocks on the CPU keep all tokens, as before.
+
+- **Speed at `--ctx-size 32768`, 16 threads, 24 tokens written:** 278–293 ms per token before, 227 ms after (3.6 → 4.4 tok/s), split 17 / 26 / 9. The server check wrote 44 to 63 tokens at 4.2 tok/s. At `--ctx-size 4096` nothing changes (4.6 tok/s).
+- `run-muse-glimmer.sh` uses 16 threads by default instead of 8 (264 ms per token with 8).
+- **Gates, both cards:** 24 prompts, top token 5,271 of 5,271, worst cosine 0.9999961, perplexity +0.0001%. A text of 4,000 tokens, over which the memory moves: top token 4,000 of 4,000, worst cosine 0.9999996, perplexity +0.0000%. The first-32-tokens and 10,000-token gates were not run again.
+- **Going back (`tests/cards:back`, now also for one-file models, 4,400 and 900 tokens, context 8,192):** back to the start, to a mark and from a copy, 0 scores have other bits. A mark within a batch differs by at most 1.717e-5, with the same top tokens. The test first ran out of card memory, as it held two texts at once; it now frees the first.
+- **Server, context 32,768, 16 threads:** `check_tools.py` 22 of 22 (19 minutes), `check_server.py` 44 of 44 in one run (12 minutes), `check_muse_glimmer_server.py` 6 of 6. 0 bytes in swap in the last one.

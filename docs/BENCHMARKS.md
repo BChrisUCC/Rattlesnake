@@ -85,6 +85,16 @@ Measured with `tools/capped.sh 36G` (`MemorySwapMax=0`, 16 P-core threads `--cor
 | Hybrid baseline (`gpu0=16, gpu1=26, cpu=10`) | 11.1–11.6 s | 14.0 tok/s (n=47) | 3.9 tok/s | — | 7,180 / 11,650 MiB | **0 B** |
 | **Hybrid tuned (`gpu0=17, gpu1=27, cpu=8`)** | **5.1 s** | **24.9 tok/s** (n=36) / **28.0 tok/s** (n=262) | **4.9–5.0 tok/s** | — | 5,442 MiB RAM; 7,560 / 12,044 MiB | **0 B** |
 
+**With the server's context of 32,768 tokens (2026-12-22, 16 threads, 24 tokens written, 0 bytes in swap):**
+
+| | Blocks on card 0 / card 1 / CPU | Per token | Decode |
+|---|---|---|---|
+| Full-context KV in every block | not printed | 278–293 ms | 3.6 tok/s |
+| Sliding KV of 2,816 tokens in the 39 windowed blocks | 17 / 26 / 9 | 227 ms | **4.4 tok/s** |
+| The same with 8 threads | 17 / 26 / 9 | 264 ms | 3.8 tok/s |
+
+With `--ctx-size 4096` the split stays 17 / 27 / 8 and the speed 4.6 tok/s.
+
 - All 8 Muse Glimmer CUDA kernels (`engine/gpu/shim/muse_glimmer.cu`) pass CPU vs GPU parity on both RTX 3060 Ti (`sm_86`) and Tesla P100 (`sm_60`) within `1.43e-6`. Arch-tuned `multiply_q6k_decode` (`KROWS=2` on `sm_86`, `KROWS=4/8` on `sm_60` to avoid 24 KB L1/Tex thrashing) + deferred-scale `multiply_q80split` pass `tools/check_kernels.py` bit-exact (`1.2e-8`–`1.6e-8` max product error on both cards and CPU).
 - Per-stage steady timing (`RATTLE_PROFILE=1`, `n=1` decode ~199 ms): `gpu0=16.4 ms`, `gpu1=46.5 ms`, `cpu=97–105 ms` (95% of 39.3 GB/s DDR RAM BW), `output=32–35 ms`.
 - Model file currently resides on SATA `/mnt/Stuff` (567 MB/s); moving to NVMe `/mnt/Models` would reduce cold-cache reads further.

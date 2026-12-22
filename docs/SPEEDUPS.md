@@ -12,6 +12,8 @@ Ordered by value for the work. Sketches for unbuilt items are **not compiled or 
 | 5 | Larger batches | Reading long prompts | A test run | **Partial** (`8853998`, default raised to `1024`: Qwen4 615.5 tok/s, NemoChonk 370.7 tok/s at 8k; `2048` untested) |
 | 6 | Parallel single-pass load, fast exact sampling, async `move_in` | Cold load, decode sampling, H2D overlap | Medium | **Done** (2026-12-21: Qwen4 load 20.7 → 8.7–9.7 s & -2.5 GiB RAM, NemoChonk 23.2 → 14.1–18.4 s; 132/132 exact sampling) |
 | 7 | Muse Glimmer hybrid tuning (SWAR `Q6_K`, 8-way CPU prefill, pipelined load) | Load, prefill, decode | Medium | **Done** (2026-12-21: load 11.1–11.6 → 5.1 s, prefill 14.0 → 24.9–28.0 tok/s, decode 3.9 → 4.9–5.0 tok/s; 0 swap) |
+| 8 | Muse Glimmer: small sliding KV memory for the 39 windowed blocks | Writing and reading with long contexts | Medium | **Done** (2026-12-22: at `--ctx-size 32768` 9 blocks left on the CPU, 3.6 → 4.4 tok/s) |
+| 9 | Muse Glimmer: draft with the `dflash` model beside it | Writing | Large | **Open**, needs the owner's decision, since draft models are out of scope in `PROMPT.md` |
 
 ## 1. Keep the conversation between requests
 

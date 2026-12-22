@@ -61,7 +61,7 @@ same time, since it needs the same cards.
 
 A chat can have 65,536 tokens. `CONTEXT=131072 ./run-qwen4.sh` allows longer ones, `PORT=8081 ./run-qwen4.sh` uses another port,
 `BATCH=512` overrides the prefill batch size (default `1024`), and `DRAFT=ngram|none` / `DRAFT_K=N` configures suffix-lookup
-speculative decoding (`run-qwen4.sh` enables `ngram`, `k=4`; `run-nemochonk.sh` keeps `none`). Other options of the
+speculative decoding (`run-qwen4.sh` enables `ngram`, `k=4`; `run-nemochonk.sh` keeps `none`). `THREADS=N` sets the threads on the processor (8, and 16 for Muse Glimmer). Other options of the
 program can follow the script's name. `tools/check_unsloth.py` tests a running server with Unsloth's own client code.
 
 ### Earlier chats are remembered

@@ -234,8 +234,33 @@ enum BlockState {
     Cpu(AttentionState),
 }
 
+/// Tokens beyond the window that a windowed block keeps at least, so that a draft can be taken back.
+const BEYOND: usize = 128;
+/// Tokens that fit after those before the block's memory has to move.
+const AHEAD: usize = 640;
+
+/// How many tokens a block's memory on a card holds. A windowed block never reads further back than its window.
+fn kv_room(config: &Config, number: usize, context: usize) -> usize {
+    if config.is_swa[number] { kv_room_windowed(config, context) } else { context }
+}
+
+fn kv_room_windowed(config: &Config, context: usize) -> usize {
+    context.min(config.sliding_window + BEYOND + AHEAD)
+}
+
+/// What windowed blocks on the cards need to go on from a place in the text. The other blocks keep all tokens.
+pub struct MuseGlimmerMark {
+    tokens: usize,
+    /// The first token in `windows`.
+    base: usize,
+    /// Keys and values, empty for the blocks that don't need them.
+    windows: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
 pub struct MuseGlimmerSequence {
     tokens: usize,
+    /// The token at the start of the windowed blocks' memory on the cards.
+    base: usize,
     states: Vec<BlockState>,
 }
 
@@ -283,11 +308,66 @@ impl MuseGlimmer {
     fn scratch_for(&mut self, device: i32) -> &mut GpuScratch {
         self.scratches.iter_mut().find(|s| s.device == device).expect("scratch for device")
     }
+
+    /// The windowed blocks' keys and values on the cards, from token `from` to the end.
+    #[unconfined]
+    fn windows(&self, sequence: &MuseGlimmerSequence, from: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CardError> {
+        let row = self.config.kv_heads * self.config.head_size * 4;
+        let (at, len) = ((from - sequence.base) * row, (sequence.tokens - from) * row);
+        let mut out = Vec::with_capacity(sequence.states.len());
+        for (number, state) in sequence.states.iter().enumerate() {
+            match state {
+                BlockState::Gpu(kv) if self.config.is_swa[number] && len > 0 => {
+                    let (mut keys, mut values) = (vec![0u8; len], vec![0u8; len]);
+                    if !kv.k.read(at as u64, &mut keys)? || !kv.v.read(at as u64, &mut values)? {
+                        return Err(CardError::Place("a window lies outside of its memory"));
+                    }
+                    out.push((keys, values));
+                }
+                _ => out.push((Vec::new(), Vec::new())),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Puts what `windows` gave at the start of the blocks' memory. `base` is its first token.
+    #[unconfined]
+    fn put_windows(&self, sequence: &mut MuseGlimmerSequence, windows: &[(Vec<u8>, Vec<u8>)], base: usize) -> Result<(), CardError> {
+        for (state, (keys, values)) in sequence.states.iter().zip(windows) {
+            if let BlockState::Gpu(kv) = state {
+                if !keys.is_empty() && (!kv.k.write(0, keys)? || !kv.v.write(0, values)?) {
+                    return Err(CardError::Place("a window lies outside of its memory"));
+                }
+            }
+        }
+        sequence.base = base;
+        Ok(())
+    }
+
+    /// Makes room at the end of the windowed blocks' memory. It happens every `AHEAD` tokens, so the way through RAM costs little.
+    #[unconfined]
+    fn move_windows(&self, sequence: &mut MuseGlimmerSequence) -> Result<(), CardError> {
+        let from = sequence.tokens - (self.config.sliding_window + BEYOND);
+        let windows = self.windows(sequence, from)?;
+        self.put_windows(sequence, &windows, from)
+    }
+
+    /// Forgets the tokens from `tokens` on.
+    fn cut(&self, sequence: &mut MuseGlimmerSequence, tokens: usize) {
+        sequence.tokens = tokens;
+        for state in &mut sequence.states {
+            if let BlockState::Cpu(cpu_st) = state {
+                if tokens <= cpu_st.tokens {
+                    cpu_st.truncate(tokens);
+                }
+            }
+        }
+    }
 }
 
 impl Engine for MuseGlimmer {
     type Sequence = MuseGlimmerSequence;
-    type Mark = usize;
+    type Mark = MuseGlimmerMark;
     type Snap = usize;
     type Copy = MuseGlimmerCopy;
 
@@ -305,7 +385,6 @@ impl Engine for MuseGlimmer {
         // Cap per-GPU scratch batch to 128 to maximize GPU block residency (~38 MiB/card scratch).
         let batch = batch.max(1).min(context.max(1)).min(128);
         let kv_width = config.kv_heads * config.head_size;
-        let kv_per_block = (context as u64) * (kv_width as u64) * 2 * 4;
         let scratch_bytes = GpuScratch::bytes(&config, batch);
         let spare = (SPARE / 2).min(48 << 20);
 
@@ -334,7 +413,8 @@ impl Engine for MuseGlimmer {
 
         for number in 0..config.blocks {
             // Packed single matrix buffer + single norm buffer (~2 MiB CUDA rounding total per block).
-            let need = block_weight_bytes(&files, number) + kv_per_block + (2 << 20);
+            let kv_bytes = |tokens: usize| (tokens as u64) * (kv_width as u64) * 2 * 4;
+            let need = block_weight_bytes(&files, number) + kv_bytes(kv_room(&config, number, context)) + (2 << 20);
             if let Some(first) = hand_first {
                 if number == first && card_idx == 0 && free_vram.len() > 1 {
                     card_idx = 1;
@@ -353,7 +433,7 @@ impl Engine for MuseGlimmer {
                 used_on_card = 0;
             }
             if assigned < 0 {
-                cpu_ram_needed += block_weight_bytes(&files, number) + kv_per_block;
+                cpu_ram_needed += block_weight_bytes(&files, number) + kv_bytes(context);
             }
             places.push(Place { device: assigned, slots: 0 });
         }
@@ -538,10 +618,10 @@ impl Engine for MuseGlimmer {
     #[unconfined]
     fn sequence(&self) -> Result<MuseGlimmerSequence, CardError> {
         let kv_width = self.config.kv_heads * self.config.head_size;
-        let kv_floats = (self.context * kv_width) as u64;
         let mut states = Vec::with_capacity(self.config.blocks);
-        for place in &self.places {
+        for (number, place) in self.places.iter().enumerate() {
             if place.device >= 0 {
+                let kv_floats = (kv_room(&self.config, number, self.context) * kv_width) as u64;
                 let k = Buffer::floats(place.device, kv_floats)?;
                 let v = Buffer::floats(place.device, kv_floats)?;
                 states.push(BlockState::Gpu(GpuKv { k, v }));
@@ -549,28 +629,22 @@ impl Engine for MuseGlimmer {
                 states.push(BlockState::Cpu(AttentionState::new(&self.config, self.context)));
             }
         }
-        Ok(MuseGlimmerSequence { tokens: 0, states })
+        Ok(MuseGlimmerSequence { tokens: 0, base: 0, states })
     }
 
     #[unconfined]
-    fn mark(&self, sequence: &MuseGlimmerSequence) -> Result<usize, CardError> {
-        Ok(sequence.tokens)
+    fn mark(&self, sequence: &MuseGlimmerSequence) -> Result<MuseGlimmerMark, CardError> {
+        let base = sequence.base.max(sequence.tokens.saturating_sub(self.config.sliding_window + BEYOND));
+        Ok(MuseGlimmerMark { tokens: sequence.tokens, base, windows: self.windows(sequence, base)? })
     }
 
     #[unconfined]
-    fn go_back(&self, sequence: &mut MuseGlimmerSequence, mark: &usize) -> Result<(), CardError> {
-        let target = *mark;
-        if target > sequence.tokens {
+    fn go_back(&self, sequence: &mut MuseGlimmerSequence, mark: &MuseGlimmerMark) -> Result<(), CardError> {
+        if mark.tokens > sequence.tokens {
             return Err(CardError::TooLong);
         }
-        sequence.tokens = target;
-        for state in &mut sequence.states {
-            if let BlockState::Cpu(cpu_st) = state {
-                if target <= cpu_st.tokens {
-                    cpu_st.truncate(target);
-                }
-            }
-        }
+        self.put_windows(sequence, &mark.windows, mark.base)?;
+        self.cut(sequence, mark.tokens);
         Ok(())
     }
 
@@ -582,7 +656,12 @@ impl Engine for MuseGlimmer {
 
     #[unconfined]
     fn snap_restore(&self, sequence: &mut MuseGlimmerSequence, snap: &usize) -> Result<(), CardError> {
-        self.go_back(sequence, snap)
+        // A draft is much shorter than `BEYOND`, so the window before it is still there.
+        if *snap > sequence.tokens || (sequence.base > 0 && *snap < sequence.base + self.config.sliding_window) {
+            return Err(CardError::TooLong);
+        }
+        self.cut(sequence, *snap);
+        Ok(())
     }
 
     #[unconfined]
@@ -591,11 +670,16 @@ impl Engine for MuseGlimmer {
             return Err(CardError::TooLong);
         }
         let kv_width = self.config.kv_heads * self.config.head_size;
+        // The marks have the windows, and one of them follows a copy.
         let byte_len = tokens * kv_width * 4;
         let mut kv_bytes = Vec::with_capacity(self.config.blocks);
         let mut cpu_states = Vec::with_capacity(self.config.blocks);
-        for state in &sequence.states {
+        for (number, state) in sequence.states.iter().enumerate() {
             match state {
+                BlockState::Gpu(_) if self.config.is_swa[number] => {
+                    kv_bytes.push((Vec::new(), Vec::new()));
+                    cpu_states.push(None);
+                }
                 BlockState::Gpu(kv) => {
                     let mut kb = vec![0u8; byte_len];
                     let mut vb = vec![0u8; byte_len];
@@ -637,10 +721,15 @@ impl Engine for MuseGlimmer {
         Ok(())
     }
 
-    fn mark_bytes(&self, _: &MuseGlimmerSequence) -> usize { 0 }
+    fn mark_bytes(&self, sequence: &MuseGlimmerSequence) -> usize {
+        let held = (sequence.tokens - sequence.base).min(self.config.sliding_window + BEYOND);
+        let windowed = (0..self.config.blocks).filter(|&number| self.places[number].device >= 0 && self.config.is_swa[number]).count();
+        windowed * held * self.config.kv_heads * self.config.head_size * 2 * 4
+    }
 
     fn copy_bytes(&self, _: &MuseGlimmerSequence, tokens: usize) -> usize {
-        self.config.blocks * tokens * self.config.kv_heads * self.config.head_size * 2 * 4
+        let whole = (0..self.config.blocks).filter(|&number| self.places[number].device < 0 || !self.config.is_swa[number]).count();
+        whole * tokens * self.config.kv_heads * self.config.head_size * 2 * 4
     }
 
     #[unconfined]
@@ -663,6 +752,10 @@ impl Engine for MuseGlimmer {
                 (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
             let n = part.len();
             let start_pos = sequence.tokens;
+            let held = start_pos - sequence.base;
+            if held + n > kv_room_windowed(&self.config, self.context) {
+                self.move_windows(sequence)?;
+            }
 
             // 1. Embed on CPU + unweighted RMSNorm (M0 finding M1).
             self.room.rows.clear();
@@ -695,6 +788,8 @@ impl Engine for MuseGlimmer {
                         }
                         let tb = Instant::now();
                         let s = self.scratches.iter_mut().find(|s| s.device == dev).unwrap();
+                        let kv_room = kv_room(&self.config, number, self.context) as u32;
+                        let kv_at = (if is_swa { start_pos - sequence.base } else { start_pos }) as u32;
                         kernels::rms_norm_weighted(&s.hidden, &gb.norms, gb.off_attn_norm, &s.normed, n as u32, hidden as u32, self.config.epsilon)?;
                         gb.attn_q.multiply(&s.normed, 0, &mut s.ffn_gate, 0, n as u64)?;
                         gb.attn_k.multiply(&s.normed, 0, &mut s.k, 0, n as u64)?;
@@ -709,12 +804,12 @@ impl Engine for MuseGlimmer {
                             &s.k, &gb.norms, gb.off_k_norm, n as u32, self.config.kv_heads as u32, self.config.head_size as u32,
                             start_pos as u32, self.config.epsilon, self.config.rope_base, is_swa,
                         )?;
-                        kernels::kv_write(&s.k, &kv.k, n as u32, start_pos as u32, kv_width as u32, self.context as u32)?;
-                        kernels::kv_write(&s.v, &kv.v, n as u32, start_pos as u32, kv_width as u32, self.context as u32)?;
+                        kernels::kv_write(&s.k, &kv.k, n as u32, kv_at, kv_width as u32, kv_room)?;
+                        kernels::kv_write(&s.v, &kv.v, n as u32, kv_at, kv_width as u32, kv_room)?;
                         kernels::attn_swa(
-                            &s.ffn_gate, &kv.k, &kv.v, &s.attn_out, n as u32, start_pos as u32,
+                            &s.ffn_gate, &kv.k, &kv.v, &s.attn_out, n as u32, kv_at,
                             self.config.heads as u32, self.config.kv_heads as u32, self.config.head_size as u32,
-                            self.config.sliding_window as u32, is_swa, self.context as u32,
+                            self.config.sliding_window as u32, is_swa, kv_room,
                         )?;
                         kernels::gate_sigmoid(&s.attn_out, &s.ffn_up, (n * q_width) as u64)?;
                         gb.attn_output.multiply(&s.attn_out, 0, &mut s.sub, 0, n as u64)?;

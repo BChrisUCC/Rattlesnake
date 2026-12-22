@@ -143,6 +143,7 @@ What is kept of earlier texts: what to keep, with a stand-in for the model, then
 ```sh
 tools/build.sh //tests/reuse/... //tests/cards:back && tools/capped.sh 8G bazel-bin/tests/reuse/chats
 tools/capped.sh 28G bazel-bin/tests/cards/back MODEL-00001-of-00002.gguf MODEL-00002-of-00002.gguf IDS 512 8192
+tools/capped.sh 30G bazel-bin/tests/cards/back MUSE_GLIMMER.gguf IDS 128 8192   # texts of 4,400 and 900 tokens, so that its sliding memory moves
 ```
 
 Each form of the KV cache, first the card's code alone and then a whole model (`KV` is `f32`, `f16` or `q8_0`):
