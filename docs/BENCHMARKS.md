@@ -91,6 +91,7 @@ Both cards, planner's split, `--ctx-size 32768`, `f32` KV, one run each, 0 bytes
 The program itself with the scripts' settings (`--ctx-size 65536`, 8,193 tokens): NemoChonk 506.7 tok/s, Qwen4 713.8 tok/s with `batch=1024`.
 Writing didn't get slower: NemoChonk 30.7 tok/s with 1,024 and 31.8 with 2,048. More threads don't help these two models:
 with 16 instead of 8 they write 24 instead of 31 to 34 tok/s (NemoChonk) and 31 to 34 instead of 43 to 48 (Qwen4).
+These are first answers after a start. From the second on, Qwen4 writes 54 to 57 tok/s (8 threads, context 16,384, the same text again).
 
 ## Muse Glimmer 1.5 (30B, `UD-Q6_K_XL`, 24.44 GiB) — 2026-12-21
 

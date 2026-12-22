@@ -1,6 +1,6 @@
 # Security
 
-**Status: v1.0 + post-v1.0 (2026-12-20).** `tools/check_server.py` checks the rules for the network on the running server,
+**Status: v1.0 + post-v1.0 (2026-12-22).** `tools/check_server.py` checks the rules for the network on the running server,
 `tools/check_tools.py` checks OpenAI/Anthropic tool-calling validation and refusals,
 `tools/fuzz_server.py` sends it damaged requests, and `tools/check_bad_models.py` gives the program damaged model files.
 
@@ -24,4 +24,4 @@
   and never on untrusted input.
 - **No `seccomp`:** Rattle's model refuses that call, so sandboxing has to come from outside, such as systemd.
 
-There is no contact for reports yet, since the project is private.
+The repository is public, but there is no contact for reports yet.

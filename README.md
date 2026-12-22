@@ -56,7 +56,7 @@ Run one at a time, since each takes both cards. It is ready once it prints `list
 
 In Unsloth Studio: Settings, Connections, Add Provider, llama.cpp. Enter the address above, and pick the model from the list. With the type
 llama.cpp, the switch for thinking works for Qwen4 (NemoChonk always thinks). With Custom, it isn't sent unless you set it up there.
-OpenAI and Anthropic tool calling (`tools`, incremental streaming `tool_calls`/`tool_use`, `role: "tool"`/`tool_result` with `is_error`, `parallel_tool_calls`/`disable_parallel_tool_use`, `tool_choice: "auto"|"none"|"required"|"any"` or named tool, and `strict: true` schema-constrained arguments via the AnTT-proved `engine/grammar` crate) are supported for both models. Don't load a model in Unsloth itself at the
+OpenAI and Anthropic tool calling (`tools`, incremental streaming `tool_calls`/`tool_use`, `role: "tool"`/`tool_result` with `is_error`, `parallel_tool_calls`/`disable_parallel_tool_use`, `tool_choice: "auto"|"none"|"required"|"any"` or named tool, and `strict: true` schema-constrained arguments via the AnTT-proved `engine/grammar` crate) are supported for all three models. Don't load a model in Unsloth itself at the
 same time, since it needs the same cards.
 
 A chat can have 65,536 tokens. `CONTEXT=131072 ./run-qwen4.sh` allows longer ones, `PORT=8081 ./run-qwen4.sh` uses another port,

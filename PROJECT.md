@@ -1,6 +1,6 @@
 # The Rattlesnake project
 
-An overview, as of 2026-12-21. `PROGRESS.md` has the measurements and decisions behind it, `PROMPT.md` the full specification, `AGENTS.md` the AI workflow and documentation sync rules, and `README.md` how to use the program.
+An overview, as of 2026-12-22. `PROGRESS.md` has the measurements and decisions behind it, `PROMPT.md` the full specification, `AGENTS.md` the AI workflow and documentation sync rules, and `README.md` how to use the program.
 
 ## What we are working towards
 Rattlesnake is one program, `rattlenode`, that runs large language models on this computer, without llama.cpp or another engine in it:
@@ -12,7 +12,7 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 - Its answers have to agree with the official code within fixed limits, the gates in `PROMPT.md`.
 
 ## Where it stands
-**Version 1.0 is complete and tagged (`v1.0`).** Both models run from the command line and as a server (including for Unsloth, with OpenAI and Anthropic tool calling), loaded from NVMe with `MXFP4` INT8 Tensor Cores on the 3060 Ti, default `--batch-size 1024`, and opt-in `--draft ngram` suffix-lookup speculative decoding.
+**Version 1.0 is complete and tagged (`v1.0`).** Qwen4, NemoChonk and, since then, Muse Glimmer run from the command line and as a server (including for Unsloth, with OpenAI and Anthropic tool calling), loaded from NVMe with `MXFP4` INT8 Tensor Cores on the 3060 Ti, default `--batch-size 1024`, and opt-in `--draft ngram` suffix-lookup speculative decoding.
 
 | Both cards (NVMe, `batch=1024`) | Qwen4 | NemoChonk |
 |---|---|---|
@@ -20,7 +20,7 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 | Reading a prompt of 2,200 tokens | 511.0 tokens/s | 342.1 tokens/s |
 | Reading a prompt of 8,000 tokens | 615.5 tokens/s | 370.7 tokens/s |
 | The same since 2026-12-22 (NemoChonk with `batch=2048`) | 667–714 tokens/s | 507 tokens/s |
-| Writing (64 tokens, `--draft none`) | 53–55 tokens/s | 36–38 tokens/s |
+| Writing (64 tokens, `--draft none`; the first answer after a start is slower) | 53–55 tokens/s | 36–38 tokens/s |
 | Writing (verbatim code repeat, `--draft ngram --draft-k 4`) | 91–98 tokens/s (adaptive) | 37.8 tokens/s |
 | First word of the next answer in a long chat | 0.7 s (10,000 tokens) | 0.8 s (7,300 tokens) |
 | Same most likely token as the official math (at least 99%) | 99.47% (99.79% w/ 10k sample) | 100% (99.99% w/ 10k sample) |
@@ -47,6 +47,8 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 
 ## Still to do
 **Optional next, not decided**
+- A license for the public repository, and drafting with Muse Glimmer's `dflash` model (`docs/SPEEDUPS.md`, row 9).
+- Faster card kernels for 2 to 8 tokens at once, which drafting and short messages need.
 - Run updated `tools/check_unsloth.py` against Unsloth Studio's Python environment (all live `check_tools.py` 22/22 and `check_server.py` 44/44 gates pass on both models as of 2026-12-20).
 - Qwen4 native MTP drafting (block 40, `blk.40.nextn.*`, ~530 MiB VRAM), reusing the on-card `Snap` verify/rollback loop.
 - Q4_K / Q5_K INT8 Tensor Core grouped MoE kernels on the 3060 Ti (see `docs/SPEEDUPS.md` #4) and `--batch-size 2048` evaluation (#5).

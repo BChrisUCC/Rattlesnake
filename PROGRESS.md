@@ -19,7 +19,7 @@ The project and its repository are called **Rattlesnake** (owner, 2026-12-20). T
 - **Agents & documentation workflow (updated 2026-12-21):** primary agent owns architecture, `.rt`/`.antt` proofs, kernel math, and numerical debugging; fast/bounded subagents handle codebase/log research, `tools/capped.sh` test runs, and cross-file `.md` drift audits (`AGENTS.md`, `.agents/skills/update-docs/SKILL.md`, `tools/check_docs.py`).
 - **Models (2026-12-18): Unsloth GGUFs of NemoChonk-Nano-95B-A7B-Preview and Qwen4-35B-A3B**, from `/mnt/Stuff/Models/hub/` (owner: "Use Unsloth Qwen4 and NemoChonk"). Qwen4 replaces DeepSeek-V4.1 in v1; DeepSeek (with Engram sidecar and SSD expert streaming) and NemoChonk-Flash-422B are deferred to v2. Previous versions: `PROMPT.md.bak-deepseek`, `PROGRESS.md.bak-deepseek`.
 - SSD streaming is not a v1 requirement: bounded `pread64` overflow only if Milestone 3 shows a model exceeds the VRAM + RAM cap. Qwen4's lookup table may live in RAM or on disk.
-- Models are on `/mnt/Models/hub/` (NVMe, verified by SHA-256 on 2026-12-20). The 4 backing blobs under `/mnt/Stuff/Models/hub/blobs/` were replaced with symlinks to `/mnt/Models/hub/` (freed 83 GiB on `/mnt/Stuff`, now 124G free).
+- Models are on `/mnt/Models/hub/` (NVMe, verified by SHA-256 on 2026-12-20). The 4 backing blobs under `/mnt/Stuff/Models/hub/blobs/` were replaced with symlinks to `/mnt/Models/hub/` (freed 83 GiB on `/mnt/Stuff`, 124G free then, 12G on 2026-12-22).
 - **Mismatch report accepted (owner, 2026-12-18)**, see `docs/MISMATCH.md`:
   - Weights are read with `pread64`. `mlock` and thread pinning go in the C shim.
   - The CUDA binary links libc, and its verdict covers MIR only, with the C code trusted.
@@ -48,7 +48,7 @@ The project and its repository are called **Rattlesnake** (owner, 2026-12-20). T
 These are a header read only, not the full Milestone 0 inventory or mismatch report.
 
 ## Environment facts
-- **Storage (updated 2026-12-20):** active model files live on `/mnt/Models/hub` (NVMe Samsung 980 PRO 1TB, 79 GiB free; 6.7 GB/s sequential). `/mnt/Stuff` is a SATA SSD (Samsung 870 EVO, 567 MB/s sequential, 124 GiB free) whose old model blobs are symlinked to `/mnt/Models/hub`.
+- **Storage (updated 2026-12-20):** active model files live on `/mnt/Models/hub` (NVMe Samsung 980 PRO 1TB, 79 GiB free; 6.7 GB/s sequential). `/mnt/Stuff` is a SATA SSD (Samsung 870 EVO, 567 MB/s sequential, 12 GiB free on 2026-12-22) whose old model blobs are symlinked to `/mnt/Models/hub`.
 - Probed 2026-12-18, details in `docs/HOST_PROBE.md`: RAM reads at 39 GB/s with 8 P cores (low, and the limit for CPU experts). SATA 567 MB/s sequential, NVMe 6.7 GB/s. P100 sits on a PCIe 3 **x4** link.
 - GPUs work since the reboot (driver 580.196.11). Free VRAM 7.5 + 11.6 GiB, no peer access, VRAM reads 580 and 454 GB/s, PCIe 24.3 and 3.3 GB/s. The desktop runs on the Intel GPU.
 - CUDA 12.9.86 is first on PATH. It refuses GCC 16, so use g++-14.
@@ -94,7 +94,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - **Muse Glimmer passes the model gates on both cards (2026-12-21, 24 prompts again 2026-12-22).** On the cards with a context of 32,768: `check_tools.py` 22 of 22, `check_server.py` 44 of 44 in one run, `check_muse_glimmer_server.py` 6 of 6 (2026-12-22).
 - **NemoChonk CPU-only 10,000-token perplexity** was not run on the CPU backend (~18 min); CPU 24-prompt gates, CPU 24/24 greedy 32-token texts (0 allocs), and dual-GPU 10k perplexity (+0.00588% at `batch=1024`) all pass.
 - **Tool calls (Phases 1–6 complete and live-verified 2026-12-20; `allow_bits` + `repetition_penalty` sampling bug fixed 2026-12-21):** Full OpenAI & Anthropic tool calling is implemented across `engine/json`, `engine/grammar` (AnTT-proved), `engine/sampling`, `engine/serve`, and `app/src/main.rt`. All offline and live GPU gates pass on both **Qwen4-35B-A3B** and **NemoChonk-Nano-95B-A7B**: `tools/check_tools.py` **22/22** on both models, `tools/check_server.py` **44/44** on both models (0 swap delta), and CLI `--tools --tool-choice required` smoke tests pass.
-- The CPU reached 99 to 100 degrees within seconds under load on 2026-12-18, also after the fan repair. It wasn't measured again.
+- The CPU reached 99 to 100 degrees within seconds under load on 2026-12-18, also after the fan repair. It reached 91 degrees in short runs on 2026-12-22.
 - Rattle refuses `mmap`, `madvise`, `mlock` and `sched_setaffinity`, and has no AVX-VNNI or F16C. No verdict covers a program with both CUDA and an `asm fn`.
   The accepted ways around this are in `docs/MISMATCH.md`, part A.
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
@@ -647,3 +647,10 @@ Writing fell from 4.3 tok/s after 97 tokens to 2.8 tok/s after 3,000. Two causes
 - **16 tokens:** the tile kernels took over at exactly 16 vectors and were slower there. They now start at 17. The blocks of 16 tokens: card 0 212 → 132 ms, card 1 640 → 412 ms. The rule holds for all three models.
 - **Guests from 9 tokens on a fast link** (`GUESTS_FROM`, 16 before): the card does the processor's 9 blocks for short messages too. Whole reads at `--ctx-size 32768`, 8 threads: 9 tokens 696 → 573 ms, 12 tokens 882 → 656 ms, 15 tokens 1,153 → 751 ms. With 5 to 8 tokens the gain (61 to 254 ms) is left out, since the card's own blocks come back afterwards, which can hold up the next token (not measured).
 - **Checks:** 24 prompts, 4 of them ending in a read of 13 or 14 tokens: 5,271 of 5,271, worst cosine 0.9999990, perplexity +0.0001%. `check_kernels.py` on both cards 93 ok, none failed. Qwen4's and NemoChonk's whole gates weren't run again: for them only products of exactly 16 vectors change.
+
+### Writing speed of Qwen4 and NemoChonk looked at again (2026-12-22)
+The runs of 2026-12-22 wrote more slowly than those of 2026-12-20 (Qwen4 43 to 48 tok/s against 53 to 55). No slowdown was found in the program:
+- One start for each text of 300 tokens, 64 written, 8 threads, two runs each: Qwen4 41.1 and 52.7 tok/s with a context of 16,384, 48.5 and 36.0 with 32,768. NemoChonk 35.1 and 32.4, 32.4 and 34.3. The runs differ more than the contexts do.
+- One start for six answers (Qwen4, the same text six times, 128 written, context 16,384): **47.9, then 54.1, 56.2, 56.0, 57.1, 57.1 tok/s**, and 43.8, then 54.5 to 56.8 in a second start. The first answer is slow. Its 7,276 rows from the table file take 16 to 21 microseconds each instead of 0.6, together 0.11 to 0.15 s, part of it while reading. The rest of the difference isn't explained; the experts on the cards still have to settle then.
+- So compare writing speeds only from the second answer on. The old program wasn't built again for this. NemoChonk was only measured with one answer for each start.
+- The processor reached 91 degrees in these runs (99 to 100 on 2026-12-18).
