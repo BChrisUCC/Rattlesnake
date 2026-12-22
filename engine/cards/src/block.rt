@@ -170,12 +170,22 @@ impl Mixer {
     pub fn run(&self, config: &Config, s: &mut Scratch, n: usize) -> Result<(), CardError> {
         let (tokens, streams, hidden, rank) = (n as u32, config.streams as u32, config.hidden as u32, config.low_rank as u32);
         layers::norm(&s.streams, &self.norm, &s.normed, tokens, streams, hidden, config.epsilon)?;
-        self.down.multiply(&s.normed, 0, &mut s.both, 0, n as u64)?;
-        if self.streams == 0 {
-            // The low rank's scale is still the number of streams.
-            layers::mix_low_last(&s.both, &s.low, tokens, rank, streams)?;
+        // The last mixer makes no shares, but its low rank's scale is still the number of streams.
+        let is_last = self.streams == 0;
+        if n == 1 && self.down.can_mix_down() {
+            // One kernel instead of two, with the same bits.
+            if is_last {
+                self.down.mix_down_last(&s.normed, &s.low, rank, streams)?;
+            } else {
+                self.down.mix_down(&s.normed, &s.low, &s.shares, rank, streams)?;
+            }
         } else {
-            layers::mix_low(&s.both, &s.low, &s.shares, tokens, rank, streams)?;
+            self.down.multiply(&s.normed, 0, &mut s.both, 0, n as u64)?;
+            if is_last {
+                layers::mix_low_last(&s.both, &s.low, tokens, rank, streams)?;
+            } else {
+                layers::mix_low(&s.both, &s.low, &s.shares, tokens, rank, streams)?;
+            }
         }
         self.up.multiply(&s.low, 0, &mut s.gates, 0, n as u64)?;
         layers::mix_sum(&s.gates, &s.normed, &s.x, tokens, streams, hidden)?;

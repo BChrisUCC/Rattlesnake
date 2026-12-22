@@ -79,6 +79,29 @@ mod shim {
                 × ((x_first + count * (it.now.blocks * it.now.block_len)) * 4 ≤ x.now.len)
                 × ((y_first + count * it.now.rows) * 4 ≤ y.now.len)
             };
+        /// The product of one vector, and `shim_mix_low` of it.
+        pub safe fn shim_mix_down(
+            weights: &Allocation, it: &Packed, x: &Allocation, low: &Allocation, shares: &Allocation, rank: u32, streams: u32,
+        ) -> u32
+            requires {
+                (x.now.device ≡ weights.now.device) × (low.now.device ≡ weights.now.device) × (shares.now.device ≡ weights.now.device)
+                × (it.now.rows ≡ rank + streams)
+                × (it.now.at + it.now.rows * (it.now.blocks * it.now.block_size) ≤ weights.now.len)
+                × ((it.now.blocks * it.now.block_len) * 4 ≤ x.now.len)
+                × (rank * 4 ≤ low.now.len)
+                × (streams * 4 ≤ shares.now.len)
+            };
+        /// The same with `shim_mix_low_last`.
+        pub safe fn shim_mix_down_last(
+            weights: &Allocation, it: &Packed, x: &Allocation, low: &Allocation, rank: u32, streams: u32,
+        ) -> u32
+            requires {
+                (x.now.device ≡ weights.now.device) × (low.now.device ≡ weights.now.device)
+                × (it.now.rows ≡ rank)
+                × (it.now.at + it.now.rows * (it.now.blocks * it.now.block_size) ≤ weights.now.len)
+                × ((it.now.blocks * it.now.block_len) * 4 ≤ x.now.len)
+                × (rank * 4 ≤ low.now.len)
+            };
         /// Each matrix stands for `room` of them, one after another. A slot past the last is left out.
         pub safe fn shim_inner(
             weights: &Allocation, gates: &Packed, ups: &Packed, room: u32, slots: &Allocation, x: &Allocation, out: &Allocation,
@@ -428,6 +451,44 @@ impl Matrix {
             return Err(Refused::Place("multiply"));
         }
         started(shim::shim_multiply(weights, it, &x.it, x_first, &y.it, y_first, count))
+    }
+
+    /// Whether `mix_down` and `mix_down_last` can take this matrix. They give the bits of `multiply` with one vector and then
+    /// `layers::mix_low` or `layers::mix_low_last`.
+    pub fn can_mix_down(&self) -> bool {
+        let it = &self.it;
+        it.format == 108 && it.block_len == 32 && it.block_size == 34 && it.blocks >= 64 && it.rows <= 1024 && it.rows > 0
+    }
+
+    /// The low rank input of a mixer's second product and the shares of the streams, from one token's vector.
+    pub fn mix_down(&self, x: &Buffer, low: &Buffer, shares: &Buffer, rank: u32, streams: u32) -> Result<(), Refused> {
+        let (weights, it) = (&self.buffer.it, &self.it);
+        let Some(row) = it.blocks.checked_mul(it.block_size) else { return Err(Refused::Place("mix_down")) };
+        let Some(columns) = it.blocks.checked_mul(it.block_len) else { return Err(Refused::Place("mix_down")) };
+        let fits = it.rows == rank as u64 + streams as u64
+            && ends_by(it.at, it.rows, row, 1, weights.len)
+            && layers::fits1(&x.it, weights.device, columns)
+            && layers::fits1(&low.it, weights.device, rank as u64)
+            && layers::fits1(&shares.it, weights.device, streams as u64);
+        if !fits {
+            return Err(Refused::Place("mix_down"));
+        }
+        started(shim::shim_mix_down(weights, it, &x.it, &low.it, &shares.it, rank, streams))
+    }
+
+    /// The same for the last mixer, which makes no shares.
+    pub fn mix_down_last(&self, x: &Buffer, low: &Buffer, rank: u32, streams: u32) -> Result<(), Refused> {
+        let (weights, it) = (&self.buffer.it, &self.it);
+        let Some(row) = it.blocks.checked_mul(it.block_size) else { return Err(Refused::Place("mix_down_last")) };
+        let Some(columns) = it.blocks.checked_mul(it.block_len) else { return Err(Refused::Place("mix_down_last")) };
+        let fits = it.rows == rank as u64
+            && ends_by(it.at, it.rows, row, 1, weights.len)
+            && layers::fits1(&x.it, weights.device, columns)
+            && layers::fits1(&low.it, weights.device, rank as u64);
+        if !fits {
+            return Err(Refused::Place("mix_down_last"));
+        }
+        started(shim::shim_mix_down_last(weights, it, &x.it, &low.it, rank, streams))
     }
 
     /// Unpacks the whole matrix. Only tests do this.

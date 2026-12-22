@@ -1,4 +1,5 @@
 // The parts of the layers that aren't products with packed matrices. `n` is always the number of tokens.
+#include "formats.h"
 #include "parts.h"
 
 // Divides each run of `size` by the root of its mean square. The weights repeat after `groups` runs.
@@ -20,6 +21,32 @@ __global__ void mix_low(const float *both, float *low, float *shares, int rank, 
         low[(size_t)blockIdx.x * rank + i] = x * sigmoid(x);
     }
     if (shares && threadIdx.x < streams) shares[(size_t)blockIdx.x * streams + threadIdx.x] = 2.0f * sigmoid(own[rank + threadIdx.x] * by);
+}
+
+// `multiply_q80split<1, true>` and then `mix_low` in one kernel, with the same bits: any change there belongs here too. A block has one row.
+__global__ void mix_down(const uint8_t *weights, int blocks, const float *x, float *low, float *shares, int rank, int streams) {
+    __shared__ float share[8];
+    int warp = threadIdx.x / 32, lane = threadIdx.x & 31, row = blockIdx.x;
+    const uint8_t *own = weights + (size_t)row * blocks * 34;
+    const uint2 *nums = (const uint2 *)own;
+    const uint8_t *scales = own + blocks * 32;
+    float sum = 0;
+    for (int g = threadIdx.x; g < blocks * 4; g += 256) {
+        float scale = half_at(scales + (g >> 2) * 2);
+        uint2 q = nums[g];
+        float4 a = ((const float4 *)x)[2 * g], b = ((const float4 *)x)[2 * g + 1];
+        float d0 = fmaf((float)(int8_t)(q.x >> 24), a.w, fmaf((float)(int8_t)(q.x >> 16), a.z, fmaf((float)(int8_t)(q.x >> 8), a.y, (float)(int8_t)(q.x) * a.x)));
+        float d1 = fmaf((float)(int8_t)(q.y >> 24), b.w, fmaf((float)(int8_t)(q.y >> 16), b.z, fmaf((float)(int8_t)(q.y >> 8), b.y, (float)(int8_t)(q.y) * b.x)));
+        sum = fmaf(scale, d0 + d1, sum);
+    }
+    sum = warp_sum(sum);
+    if (lane == 0) share[warp] = sum;
+    __syncthreads();
+    if (threadIdx.x) return;
+    for (int w = 1; w < 8; w++) sum += share[w];
+    float v = sum * (1.0f / streams);
+    if (row < rank) low[row] = v * sigmoid(v);
+    else shares[row - rank] = 2.0f * sigmoid(v);
 }
 
 __global__ void mix_sum(const float *gates, const float *normed, float *out, int streams, int hidden) {
@@ -443,6 +470,26 @@ uint32_t shim_mix_low_last(const Allocation *both, const Allocation *low, uint32
     START(both)
     mix_low<<<n, 256>>>(F(both), F(low), nullptr, rank, streams);
     return cudaGetLastError();
+}
+
+// For one vector and a wide matrix of split Q8_0. All its rows are `rank`, and then `streams` if there are shares.
+static uint32_t start_mix_down(const Allocation *weights, const Packed *it, const Allocation *x, const Allocation *low, float *shares,
+                               uint32_t rank, uint32_t streams) {
+    REFUSE_IF(it->format != 108 || it->block_len != 32 || it->block_size != 34 || it->blocks < 64 || it->rows > 1024 || !it->rows || !streams)
+    START(weights)
+    mix_down<<<it->rows, 256>>>(place<uint8_t>(weights, it->at), it->blocks, F(x), F(low), shares, rank, streams);
+    return cudaGetLastError();
+}
+
+uint32_t shim_mix_down(const Allocation *weights, const Packed *it, const Allocation *x, const Allocation *low, const Allocation *shares,
+                       uint32_t rank, uint32_t streams) {
+    REFUSE_IF(it->rows != (uint64_t)rank + streams)
+    return start_mix_down(weights, it, x, low, F(shares), rank, streams);
+}
+
+uint32_t shim_mix_down_last(const Allocation *weights, const Packed *it, const Allocation *x, const Allocation *low, uint32_t rank, uint32_t streams) {
+    REFUSE_IF(it->rows != rank)
+    return start_mix_down(weights, it, x, low, nullptr, rank, streams);
 }
 
 uint32_t shim_mix_sum(const Allocation *gates, const Allocation *normed, const Allocation *out, uint32_t n, uint32_t streams, uint32_t hidden) {
