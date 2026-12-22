@@ -1,0 +1,133 @@
+#![dialect(Rust)]
+//! Sequential 52-block CPU forward pass for Muse Glimmer 1.5.
+
+use crate::attention::{AttentionMark, AttentionState};
+use crate::config::Config;
+use crate::model::Model;
+use crate::sandwich::{apply_post_norm_residual, apply_pre_norm, finish_logits, norm_embeddings};
+use compute::Workers;
+use math::{Held, rms_norm, room};
+use shards::{LoadError, Trace};
+
+/// One sequence and its per-block KV states.
+pub struct Sequence {
+    states: Vec<Option<AttentionState>>,
+    context: usize,
+}
+
+#[derive(Clone)]
+pub struct Mark(Vec<Option<AttentionMark>>);
+
+pub struct Copy(Vec<Option<AttentionState>>);
+
+impl Sequence {
+    pub fn new(config: &Config, context: usize) -> Sequence {
+        Sequence { states: (0..config.blocks).map(|_| None).collect(), context }
+    }
+
+    pub fn mark(&self) -> Mark {
+        Mark(self.states.iter().map(|s| s.as_ref().map(|a| a.mark())).collect())
+    }
+
+    pub fn go_back(&mut self, mark: &Mark) {
+        for (state, mark) in self.states.iter_mut().zip(&mark.0) {
+            match (&mut *state, mark) {
+                (_, None) => *state = None,
+                (Some(state), Some(m)) => state.go_back(m),
+                (None, Some(_)) => panic!("a block has no state for its mark"),
+            }
+        }
+    }
+
+    pub fn copy(&self, tokens: usize) -> Copy {
+        Copy(self.states.iter().map(|s| s.as_ref().map(|a| a.copy(tokens))).collect())
+    }
+
+    pub fn put_back(&mut self, config: &Config, copy: &Copy) {
+        for (state, copy) in self.states.iter_mut().zip(&copy.0) {
+            if let Some(copy) = copy {
+                let target = state.get_or_insert_with(|| AttentionState::new(config, self.context));
+                target.put_back(copy);
+            }
+        }
+    }
+
+    pub fn mark_bytes(&self) -> usize {
+        0
+    }
+
+    pub fn copy_bytes(&self, tokens: usize) -> usize {
+        self.states.iter().map(|s| s.as_ref().map_or(0, |a| a.copy_bytes(tokens))).sum()
+    }
+}
+
+impl Model {
+    /// Runs the 52-block pass and final RMSNorm, returning final hidden states for each sequence.
+    #[unconfined]
+    pub fn read(
+        &mut self,
+        workers: &mut Workers,
+        sequences: &mut [Sequence],
+        tokens: &[Vec<u32>],
+        forget: bool,
+        trace: &mut impl Trace,
+    ) -> Result<Held<Held<f32>>, LoadError> {
+        assert!(sequences.len() == tokens.len());
+        let config = self.config.clone();
+        let files = self.files.clone();
+        let mut hiddens: Held<Held<f32>> = room(tokens.len());
+        for seq_tokens in tokens {
+            let (mut rows, mut bytes) = (room::<u64>(seq_tokens.len()), room::<u8>(config.hidden * 4));
+            let mut found = room::<f32>(seq_tokens.len() * config.hidden);
+            rows.extend(seq_tokens.iter().map(|&tok| tok as u64));
+            files.add_rows("token_embd.weight", config.hidden, &rows, &mut bytes, &mut found)?;
+            // Critical M0 finding (M1): unweighted RMSNorm (eps = 1e-5) immediately after token_embd lookup.
+            norm_embeddings(&mut found, config.hidden, config.epsilon);
+            hiddens.push(found);
+        }
+
+        for number in 0..config.blocks {
+            let block = self.block(number)?;
+            let is_swa = config.is_swa[number];
+            for (which, (sequence, hidden)) in sequences.iter_mut().zip(hiddens.iter_mut()).enumerate() {
+                if tokens[which].is_empty() {
+                    continue;
+                }
+                let x = apply_pre_norm(hidden, &block.attn_norm, config.hidden, config.epsilon);
+                trace.see(which, number, "attn/in", &x);
+                let state = sequence.states[number].get_or_insert_with(|| AttentionState::new(&config, sequence.context));
+                let mut y = block.attention.run(&config, workers, state, is_swa, &self.rope, &x);
+                apply_post_norm_residual(hidden, &mut y, &block.post_attention_norm, config.hidden, config.post_epsilon);
+                trace.see(which, number, "attn/out", &y);
+
+                let ffn_in = apply_pre_norm(hidden, &block.ffn_norm, config.hidden, config.epsilon);
+                trace.see(which, number, "ffn/in", &ffn_in);
+                let mut ffn_out = block.ffn.run(&config, workers, &ffn_in);
+                apply_post_norm_residual(hidden, &mut ffn_out, &block.post_ffw_norm, config.hidden, config.post_epsilon);
+                trace.see(which, number, "ffn/out", &ffn_out);
+
+                trace.see(which, number, "hidden", hidden);
+                if forget {
+                    sequence.states[number] = None;
+                }
+            }
+        }
+
+        let norm = self.final_norm()?;
+        for (which, hidden) in hiddens.iter_mut().enumerate() {
+            if tokens[which].is_empty() {
+                continue;
+            }
+            for row in hidden.chunks_exact_mut(config.hidden) {
+                rms_norm(row, &norm, config.hidden, config.epsilon);
+            }
+            trace.see(which, config.blocks, "final", hidden);
+        }
+        Ok(hiddens)
+    }
+
+    /// Applies `logit_scale` and `final_logit_softcapping` to raw `output.weight` logits.
+    pub fn finish_scores(&self, scores: &mut [f32]) {
+        finish_logits(scores, self.config.logit_scale, self.config.softcap);
+    }
+}

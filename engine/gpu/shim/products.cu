@@ -45,6 +45,162 @@ __global__ void multiply(const uint8_t *weights, int blocks, int rows, const flo
     }
 }
 
+__device__ __forceinline__ float dot4_swar_f32(uint32_t q4, float4 xv) {
+    float xs = xv.x + xv.y + xv.z + xv.w;
+    float r = -32.0f * xs;
+    r = fmaf((float)(q4 & 0xffu), xv.x, r);
+    r = fmaf((float)((q4 >> 8) & 0xffu), xv.y, r);
+    r = fmaf((float)((q4 >> 16) & 0xffu), xv.z, r);
+    r = fmaf((float)(q4 >> 24), xv.w, r);
+    return r;
+}
+
+// Fast decode (count == 1) Q6_K matvec: 16 threads per super-block (2 super-blocks/warp),
+// SWAR 4-byte extraction with folded -32 bias, KROWS rows per warp to reuse `x` in registers.
+// `sm_60` (24 KB L1/Tex) prefers KROWS=8 to eliminate `x` thrashing; `sm_86` (128 KB L1) prefers KROWS=2.
+template <int WARPS, int KROWS>
+__global__ __launch_bounds__(WARPS * 32)
+void multiply_q6k_decode(const uint8_t *__restrict__ weights, int blocks, int rows, const float *__restrict__ x, float *__restrict__ y) {
+    int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
+    int r0 = (blockIdx.x * WARPS + warp) * KROWS;
+    if (r0 >= rows) return;
+    int sb_off = lane >> 4, t = lane & 15, p = t >> 3, l = t & 7, is = l >> 2;
+    float sums[KROWS] = {};
+    for (int b = sb_off; b < blocks; b += 2) {
+        const float4 *xb = (const float4 *)(x + (size_t)b * 256 + p * 128 + l * 4);
+        float4 x0 = __ldg(xb), x1 = __ldg(xb + 8), x2 = __ldg(xb + 16), x3 = __ldg(xb + 24);
+        #pragma unroll
+        for (int k = 0; k < KROWS; k++) {
+            int rk = r0 + k;
+            if (rk < rows) {
+                const uint8_t *blk = weights + ((size_t)rk * blocks + b) * 210;
+                const uint16_t *ql0p = (const uint16_t *)(blk + p * 64 + l * 4);
+                const uint16_t *ql1p = (const uint16_t *)(blk + p * 64 + 32 + l * 4);
+                const uint16_t *qhp  = (const uint16_t *)(blk + 128 + p * 32 + l * 4);
+                uint32_t ql0 = (uint32_t)__ldg(ql0p) | ((uint32_t)__ldg(ql0p + 1) << 16);
+                uint32_t ql1 = (uint32_t)__ldg(ql1p) | ((uint32_t)__ldg(ql1p + 1) << 16);
+                uint32_t qh0 = (uint32_t)__ldg(qhp)  | ((uint32_t)__ldg(qhp + 1) << 16);
+                uint32_t q0 = (ql0 & 0x0f0f0f0fu) | (((qh0     ) & 0x03030303u) << 4);
+                uint32_t q1 = (ql1 & 0x0f0f0f0fu) | (((qh0 >> 2) & 0x03030303u) << 4);
+                uint32_t q2 = ((ql0 >> 4) & 0x0f0f0f0fu) | (((qh0 >> 4) & 0x03030303u) << 4);
+                uint32_t q3 = ((ql1 >> 4) & 0x0f0f0f0fu) | (((qh0 >> 6) & 0x03030303u) << 4);
+                float d = __half2float(__ushort_as_half(__ldg((const uint16_t *)(blk + 208))));
+                const int8_t *sc = (const int8_t *)(blk + 192 + p * 8 + is);
+                float s0 = d * __ldg(sc + 0), s1 = d * __ldg(sc + 2), s2 = d * __ldg(sc + 4), s3 = d * __ldg(sc + 6);
+                sums[k] = fmaf(s0, dot4_swar_f32(q0, x0),
+                          fmaf(s1, dot4_swar_f32(q1, x1),
+                          fmaf(s2, dot4_swar_f32(q2, x2),
+                          fmaf(s3, dot4_swar_f32(q3, x3), sums[k]))));
+            }
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < KROWS; k++) {
+        for (int far = 16; far; far >>= 1) sums[k] += __shfl_xor_sync(0xffffffffu, sums[k], far);
+        if (!lane && r0 + k < rows) y[r0 + k] = sums[k];
+    }
+}
+
+// Coalesced Q6_K matvec for batched / wide shapes.
+// Every ql and qh byte is loaded exactly once via 2-byte aligned loads (210 is even), with deferred scaling.
+template <int AT_ONCE, bool WIDE>
+__global__ void multiply_q6k(const uint8_t *weights, int blocks, int rows, const float *x, float *y, int count) {
+    __shared__ float share[WIDE ? 8 * AT_ONCE : 1];
+    int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
+    int row = WIDE ? blockIdx.x : blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+    int first = blockIdx.y * AT_ONCE, columns = blocks * 256, inputs = min(count - first, AT_ONCE);
+    const uint8_t *own = weights + (size_t)row * blocks * 210;
+    int p = lane >> 4, l = lane & 15, is = l >> 3;
+    float sums[AT_ONCE] = {};
+    for (int b = WIDE ? warp : 0; b < blocks; b += WIDE ? 8 : 1) {
+        const uint8_t *blk = own + (size_t)b * 210;
+        uint16_t ql0 = *(const uint16_t *)(blk + p * 64 + l * 2);
+        uint16_t ql1 = *(const uint16_t *)(blk + p * 64 + 32 + l * 2);
+        uint16_t qh0 = *(const uint16_t *)(blk + 128 + p * 32 + l * 2);
+        float d = half_at(blk + 208);
+        const int8_t *sc = (const int8_t *)(blk + 192 + p * 8 + is);
+        float s0 = d * sc[0], s1 = d * sc[2], s2 = d * sc[4], s3 = d * sc[6];
+
+        float q0a = (float)((int)((ql0 & 0x0f) | ((qh0 & 0x03) << 4)) - 32);
+        float q0b = (float)((int)(((ql0 >> 8) & 0x0f) | (((qh0 >> 8) & 0x03) << 4)) - 32);
+        float q1a = (float)((int)((ql1 & 0x0f) | (((qh0 >> 2) & 0x03) << 4)) - 32);
+        float q1b = (float)((int)(((ql1 >> 8) & 0x0f) | (((qh0 >> 10) & 0x03) << 4)) - 32);
+        float q2a = (float)((int)(((ql0 >> 4) & 0x0f) | (((qh0 >> 4) & 0x03) << 4)) - 32);
+        float q2b = (float)((int)(((ql0 >> 12) & 0x0f) | (((qh0 >> 12) & 0x03) << 4)) - 32);
+        float q3a = (float)((int)(((ql1 >> 4) & 0x0f) | (((qh0 >> 6) & 0x03) << 4)) - 32);
+        float q3b = (float)((int)(((ql1 >> 12) & 0x0f) | (((qh0 >> 14) & 0x03) << 4)) - 32);
+
+        size_t x_off = (size_t)b * 256 + p * 128 + l * 2;
+        for (int i = 0; i < inputs; i++) {
+            const float *xb = x + (size_t)(first + i) * columns + x_off;
+            float2 x0 = *(const float2 *)(xb);
+            float2 x1 = *(const float2 *)(xb + 32);
+            float2 x2 = *(const float2 *)(xb + 64);
+            float2 x3 = *(const float2 *)(xb + 96);
+            float v = s0 * fmaf(q0a, x0.x, q0b * x0.y);
+            v = fmaf(s1, fmaf(q1a, x1.x, q1b * x1.y), v);
+            v = fmaf(s2, fmaf(q2a, x2.x, q2b * x2.y), v);
+            sums[i] = fmaf(s3, fmaf(q3a, x3.x, q3b * x3.y), sums[i] + v);
+        }
+    }
+    for (int i = 0; i < inputs; i++) {
+        for (int far = 16; far; far >>= 1) sums[i] += __shfl_xor_sync(0xffffffffu, sums[i], far);
+        if (WIDE && lane == 0) share[i * 8 + warp] = sums[i];
+    }
+    if (WIDE) __syncthreads();
+    if (lane || (WIDE && warp)) return;
+    for (int i = 0; i < inputs; i++) {
+        float sum = sums[i];
+        if (WIDE) for (int w = 1; w < 8; w++) sum += share[i * 8 + w];
+        y[(size_t)(first + i) * rows + row] = sum;
+    }
+}
+
+// Deferred-scale Q8_0 split matvec: unpacks int8s once and applies the block scale after the 8-element dot product.
+template <int AT_ONCE, bool WIDE>
+__global__ void multiply_q80split(const uint8_t *weights, int blocks, int rows, const float *x, float *y, int count) {
+    __shared__ float share[WIDE ? 8 * AT_ONCE : 1];
+    int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
+    int row = WIDE ? blockIdx.x : blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+    int first = blockIdx.y * AT_ONCE, columns = blocks * 32, inputs = min(count - first, AT_ONCE);
+    const uint8_t *own = weights + (size_t)row * blocks * 34;
+    const uint2 *nums = (const uint2 *)own;
+    const uint8_t *scales = own + blocks * 32;
+    float sums[AT_ONCE] = {};
+    for (int g = WIDE ? threadIdx.x : lane; g < columns / 8; g += WIDE ? 256 : 32) {
+        float scale = half_at(scales + (g >> 2) * 2);
+        uint2 q = nums[g];
+        float w0 = (float)(int8_t)(q.x);
+        float w1 = (float)(int8_t)(q.x >> 8);
+        float w2 = (float)(int8_t)(q.x >> 16);
+        float w3 = (float)(int8_t)(q.x >> 24);
+        float w4 = (float)(int8_t)(q.y);
+        float w5 = (float)(int8_t)(q.y >> 8);
+        float w6 = (float)(int8_t)(q.y >> 16);
+        float w7 = (float)(int8_t)(q.y >> 24);
+        for (int i = 0; i < inputs; i++) {
+            const float4 *in = (const float4 *)(x + (size_t)(first + i) * columns) + 2 * g;
+            float4 a = in[0], b = in[1];
+            float d0 = fmaf(w3, a.w, fmaf(w2, a.z, fmaf(w1, a.y, w0 * a.x)));
+            float d1 = fmaf(w7, b.w, fmaf(w6, b.z, fmaf(w5, b.y, w4 * b.x)));
+            sums[i] = fmaf(scale, d0 + d1, sums[i]);
+        }
+    }
+    for (int i = 0; i < inputs; i++) {
+        for (int far = 16; far; far >>= 1) sums[i] += __shfl_xor_sync(0xffffffffu, sums[i], far);
+        if (WIDE && lane == 0) share[i * 8 + warp] = sums[i];
+    }
+    if (WIDE) __syncthreads();
+    if (lane || (WIDE && warp)) return;
+    for (int i = 0; i < inputs; i++) {
+        float sum = sums[i];
+        if (WIDE) for (int w = 1; w < 8; w++) sum += share[i * 8 + w];
+        y[(size_t)(first + i) * rows + row] = sum;
+    }
+}
+
 template <typename Format> __global__ void unpack(const uint8_t *weights, int blocks, float *out) {
     int row = blockIdx.x, columns = blocks * Format::len;
     for (int g = threadIdx.x; g < columns / 8; g += 32)
@@ -77,6 +233,42 @@ uint32_t shim_multiply(const Allocation *weights, const Packed *it, const Alloca
         return tensor_multiply(w, it->blocks, it->rows, in, out, count);
     bool wide = it->rows <= 1024 && it->blocks * it->block_len >= 2048;
     uint64_t across = wide ? it->rows : (it->rows + 7) / 8;
+    if (it->format == 14 && it->block_len == 256 && it->block_size == 210) {
+        if (count == 1 && !wide) {
+            static int cc[8];
+            int dev = weights->device;
+            if (dev >= 0 && dev < 8 && !cc[dev]) {
+                int maj = 0, min = 0;
+                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+                cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
+                cc[dev] = maj * 10 + min;
+            }
+            if (dev >= 0 && dev < 8 && cc[dev] < 70) {
+                if (it->rows >= 6000) {
+                    multiply_q6k_decode<4, 8><<<((it->rows + 7) / 8 + 3) / 4, 128>>>(w, it->blocks, it->rows, in, out);
+                } else {
+                    multiply_q6k_decode<4, 4><<<((it->rows + 3) / 4 + 3) / 4, 128>>>(w, it->blocks, it->rows, in, out);
+                }
+            } else {
+                multiply_q6k_decode<4, 2><<<((it->rows + 1) / 2 + 3) / 4, 128>>>(w, it->blocks, it->rows, in, out);
+            }
+            return cudaGetLastError();
+        }
+#define START_Q6K(AT_ONCE, WIDE)                                                                               \
+    multiply_q6k<AT_ONCE, WIDE><<<dim3(across, (count + AT_ONCE - 1) / AT_ONCE), 256>>>(w, it->blocks, it->rows, in, out, count)
+        (count == 1 ? (wide ? START_Q6K(1, true) : START_Q6K(1, false))
+                    : (wide ? START_Q6K(8, true) : START_Q6K(8, false)));
+#undef START_Q6K
+        return cudaGetLastError();
+    }
+    if (it->format == 108 && it->block_len == 32 && it->block_size == 34) {
+#define START_Q8S(AT_ONCE, WIDE)                                                                               \
+    multiply_q80split<AT_ONCE, WIDE><<<dim3(across, (count + AT_ONCE - 1) / AT_ONCE), 256>>>(w, it->blocks, it->rows, in, out, count)
+        (count == 1 ? (wide ? START_Q8S(1, true) : START_Q8S(1, false))
+                    : (wide ? START_Q8S(8, true) : START_Q8S(8, false)));
+#undef START_Q8S
+        return cudaGetLastError();
+    }
 #define START(Format, AT_ONCE, WIDE)                                                                           \
     multiply<Format, AT_ONCE, WIDE><<<dim3(across, (count + AT_ONCE - 1) / AT_ONCE), 256>>>(w, it->blocks, it->rows, in, out, count)
 #define RUN(Format)                                                                                            \

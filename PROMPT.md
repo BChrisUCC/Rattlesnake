@@ -1,4 +1,4 @@
-# rattlenode — Build Prompt (revised 2026-12-20; v1.0 complete + post-v1.0 updates)
+# rattlenode — Build Prompt (revised 2026-12-21; v1.0 complete + post-v1.0 updates)
 
 <role_and_mission>
 You are a principal systems engineer, ML inference architect, and formal verification specialist. Build a **standalone**, high-performance, local-first **GGUF-only LLM inference engine** written in **Anthropic's Rattle** programming language (with **AnTT** formal verification contracts) targeting **x86-64 Linux**.
@@ -9,7 +9,7 @@ Working name (change if requested): **`rattlenode`**.
 Scope for v1 (laser-focused — do NOT build deferred v2 features):
 - **Format:** GGUF only (single-file and multi-shard split GGUF). Sidecar Engram GGUF is v2. No `safetensors`, no HF converters.
 - **Deliverable:** one headless binary with a CLI mode and a localhost HTTP/SSE server mode (OpenAI-compatible and Anthropic-compatible APIs). No `.so` C ABI library, no TUI, no Web UI.
-- **Decoding:** standard autoregressive prefill (default `--batch-size 1024`) + normal decode, plus opt-in suffix/n-gram speculative decoding (`--draft ngram --draft-k N`, added post-v1.0). Out of scope for v1: native MTP drafting, vision/video towers, LoRA, grammar/JSON-schema FSM, MCP, persistent disk conversation cache, continuous multi-user batching (use single-stream with a simple FIFO request queue).
+- **Decoding:** standard autoregressive prefill (default `--batch-size 1024`) + normal decode, plus opt-in adaptive suffix/n-gram speculative decoding (`--draft ngram --draft-k N`, added post-v1.0) and AnTT-proved schema-constrained tool arguments (`engine/grammar` for `strict: true`, added post-v1.0). Out of scope for v1: native MTP drafting, vision/video towers, LoRA, general free-form `response_format` JSON mode, MCP, persistent disk conversation cache, continuous multi-user batching (use single-stream with a simple FIFO request queue).
 - **Backends:** **CPU (pure Rattle) + CUDA 12.9 only.** **No Vulkan** in any form.
 - **Standalone:** no `llama.cpp`, no `ggml`, no external ML runtimes linked. Only freestanding Linux syscalls inside Rattle plus a minimal, isolated C/CUDA FFI shim for the CUDA driver/runtime. (Reading llama.cpp/ggml *source* as a reference for GGUF layouts and quant block formats is allowed; linking or copying it is not.)
 - **Target models (already downloaded locally by the user; copied to NVMe `/mnt/Models/hub` and SHA-256 verified on 2026-12-20):**
@@ -25,10 +25,13 @@ Scope for v1 (laser-focused — do NOT build deferred v2 features):
 </role_and_mission>
 
 <agent_usage>
-- The main agent runs on **Claude Opus** and owns all design decisions, Rattle/AnTT code, kernel code, numerical debugging, and milestone reports.
-- Delegate **simple, well-scoped tasks to Claude Sonnet subagents**: file and repo searches, reading/summarizing long docs or logs, boilerplate and fixture generation, running build/test commands and summarizing their output, collecting hardware probe output.
-- Give each subagent a precise brief (paths, exact command, what to return). Review its result before relying on it; a subagent's claim that something passes is not evidence — check the real output.
-- Never delegate proof writing, kernel math, or anything that decides correctness.
+Workspace AI rules live in **`AGENTS.md`** (mirrored by `CLAUDE.md`) and `.agents/skills/update-docs/SKILL.md` so any coding agent automatically loads project invariants and documentation hygiene rules.
+- **Primary agent responsibilities (model-agnostic — never delegate):** all architecture and memory-placement decisions, Rattle/AnTT `.rt` and `.antt` code, SIMD and CUDA kernel math, numerical gate debugging, and final verification of raw test outputs.
+- **Subagent delegation (fast / read-only or bounded workers):**
+  - **Exploration & log triage:** codebase searches, inspecting GGUF metadata or reference files under `ref/`, and summarizing long build, benchmark, or `nsys` logs.
+  - **Bounded execution:** running builds, unit tests, and benchmarks wrapped in `tools/capped.sh <LIMIT> <CMD>` after checking `nvidia-smi` and `free -h`.
+  - **Documentation & `.md` drift audit:** before closing any milestone, feature, optimization, or benchmark session, delegate (or execute) a cross-file audit across the project's markdown documentation map (see `<cross_session_continuity>`) and run `python3 tools/check_docs.py`.
+- Give each subagent a precise brief (paths, exact command, what to return). Review its result before relying on it; a subagent's claim that something passes or is in sync is not evidence — inspect the real command output and `git diff`.
 </agent_usage>
 
 <source_of_truth_rules>
@@ -69,7 +72,7 @@ Rattle (`anthropics/rattle`, released Dec 17, 2026) is a **research preview**. Y
 
 **AnTT proofs required** (memory safety, bounds, no overflow/wrap, termination where applicable):
 - GGUF parser (header, KV metadata, tensor descriptors, alignment, shard handling).
-- HTTP request parser and JSON parser/serializer.
+- HTTP request parser, JSON parser/serializer (including prefix parsing), and `strict: true` tool-schema compiler/pushdown matcher (`engine/grammar`).
 - Arena/scratch allocator and the RAM/VRAM budgeter.
 - Every bounds/length/alignment/stride/budget check performed **before** crossing the FFI boundary.
 - Tokenizer input handling (UTF-8 decoding, buffer bounds).
@@ -171,27 +174,34 @@ Two pluggable execution backends behind one dispatch interface, plus a hybrid pl
 </required_model_architectures>
 
 <performance_and_serving_requirements>
-- Zero heap allocations inside the decode loop (pre-allocated arenas).
-- Static KV/state arena sized from `--ctx-size`; chunked prefill (default `--batch-size 1024`); opt-in suffix/n-gram speculative decoding (`--draft ngram --draft-k N`); sampling: `temperature`, `top_p`, `top_k`, `min_p`, repetition penalty, greedy, seedable PRNG; exact stop-string/EOS handling; in-RAM prompt caching (`--cache-gib`).
-- Telemetry on stderr and `/metrics`: TTFT, prefill tok/s, decode tok/s, per-GPU VRAM used, host RAM used, swap delta (must be 0), expert hits `VRAM% / RAM%` (plus `Disk%` if the overflow path exists), disk read MB/s and latency when disk is used, cross-GPU bytes/token, P/E-core utilization hint.
+- Zero heap allocations inside the decode loop (pre-allocated arenas and bitsets).
+- Parallel single-pass model loading; static KV/state arena sized from `--ctx-size`; chunked prefill (default `--batch-size 1024`); opt-in suffix/n-gram speculative decoding with adaptive EWMA/cooldown backoff (`--draft ngram --draft-k N`); sampling: `temperature`, `top_p`, `top_k`, `min_p`, zero-alloc bitset repetition penalty, token-masking for constrained generation, greedy, seedable PRNG; exact stop-string/EOS handling; in-RAM prompt caching (`--cache-gib`).
+- Telemetry on stderr and `/metrics`: TTFT, prefill tok/s, decode tok/s, per-GPU VRAM used, host RAM used + peak (`rattlenode_ram_hwm_bytes`), swap delta (must be 0), expert hits `VRAM% / RAM%` (plus `Disk%` if the overflow path exists), disk read MB/s and latency when disk is used, cross-GPU bytes/token, P/E-core utilization hint, prompt-cache hits/bytes, and speculative draft totals (`rattlenode_draft_attempted_total`, `rattlenode_draft_accepted_total`).
 - **Single binary:**
-  - CLI: `./rattlenode -m <model.gguf> -p "prompt" -n 256 --backend auto|cuda|cpu --ctx-size 8192 [--draft ngram --draft-k 4]`
+  - CLI: `./rattlenode -m <model.gguf> -p "prompt" -n 256 --backend auto|cuda|cpu --ctx-size 8192 [--draft ngram --draft-k 4] [--tools tools.json --tool-choice auto|none|required|<name>]`
   - Server (`--serve --host 127.0.0.1 --port 8080`):
-    - OpenAI-compatible: `POST /v1/chat/completions` (SSE + non-streaming; tool calling with `tool_choice: "auto"|"none"`), `POST /v1/completions`, `GET /v1/models`
-    - Anthropic-compatible: `POST /v1/messages` (SSE + non-streaming; text, thinking, `tool_use`/`tool_result` blocks)
+    - OpenAI-compatible: `POST /v1/chat/completions` (SSE + non-streaming; full tool calling with `tool_choice: "auto"|"none"|"required"` or named tool, `parallel_tool_calls`, `strict: true` schema grammar, and incremental SSE `tool_calls` deltas), `POST /v1/completions`, `GET /v1/models`
+    - Anthropic-compatible: `POST /v1/messages` (SSE + non-streaming; text, thinking, `tool_use`/`tool_result` blocks with `is_error`, `tool_choice: "auto"|"none"|"any"` or named tool, `disable_parallel_tool_use`, `strict: true`, and incremental SSE deltas)
     - `GET /health`, `GET /metrics`
-  - Security defaults: bind `127.0.0.1` only; AnTT-proven HTTP/JSON parser with strict header/body/nesting caps; `Host` header validation (DNS-rebinding mitigation); no outbound URL fetching.
+  - Security defaults: bind `127.0.0.1` only; AnTT-proven HTTP/JSON/grammar parsers with strict header/body/nesting/state caps; `Host`/`Origin` header validation (DNS-rebinding mitigation); no outbound URL fetching.
 </performance_and_serving_requirements>
 
 <cross_session_continuity>
-This project spans many sessions and context resets.
-- **`/mnt/Stuff/Engine/PROGRESS.md`** is the single source of truth for status. **Read it first in every session.** Update it at the end of every milestone and whenever a significant decision, blocker, or measurement happens. Keep sections: Goal, Decisions, Environment facts, Milestone status (with real gate numbers), Open issues/blockers, Next step.
-- **Commit to git at the end of every milestone** (and at sensible checkpoints within one) with a message naming the milestone. Never leave a milestone's work uncommitted.
-- Re-read `docs/RATTLE_CHEATSHEET.md` at session start.
+This project spans many sessions, tools, and context resets.
+- **Session start:** Read `AGENTS.md`, `PROJECT.md`, the top summary sections of `PROGRESS.md`, and (before editing `.rt`/`.antt`) `docs/RATTLE_CHEATSHEET.md`.
+- **`/mnt/Stuff/Engine/PROGRESS.md`** is the canonical engineering log. Keep its top sections (`Goal`, `Decisions`, `Model files`, `Environment facts`, `Milestone status` + `Post-v1.0 work`, `Open issues / blockers`, `Next step`) updated in place, and **append** detailed dated entries (`### <Title> (YYYY-MM-DD)`) strictly in chronological order at the bottom under `## Detailed chronological log` — never insert new entries in the middle of older dates.
+- **Synchronize the full markdown graph in the same session** (see `AGENTS.md` and `.agents/skills/update-docs/SKILL.md`):
+  - `PROJECT.md` (executive overview, headline numbers, crate directory table, open items)
+  - `README.md` (CLI/server flags, load/decode speed expectations, API usage)
+  - `TRUST.md` and `SECURITY.md` (every `engine/` crate, AnTT proof boundaries, FFI/async stream assumptions, parser limits)
+  - `docs/BENCHMARKS.md` and `docs/SPEEDUPS.md` (measured speeds, negative/measure-first results, optimization status)
+  - `docs/BUILD.md` and `docs/RATTLE_CHEATSHEET.md` (new test/check commands and verified Rattle/AnTT patterns)
+  - `PROMPT.md` (when scope, capabilities, or workflow rules evolve; never edit historical `*.bak-*` snapshots)
+- **Automated check & git discipline:** Run `python3 tools/check_docs.py` after updating `.md` files, and commit completed milestones or coherent checkpoints with a clear message naming the work unit.
 </cross_session_continuity>
 
 <phased_milestones>
-*Status (2026-12-20): All v1 milestones (0–6) are complete and tagged `v1.0`; post-v1.0 updates (NVMe move, tool calling, `MXFP4` Tensor Cores, default `batch=1024`, `--draft ngram`) are also complete. See `PROGRESS.md` and `PROJECT.md` for verified numbers and remaining optional work.*
+*Status (2026-12-21): All v1 milestones (0–6) are complete and tagged `v1.0`; post-v1.0 updates (NVMe move, 6-phase tool calling with AnTT-proved `engine/grammar`, `MXFP4` Tensor Cores, default `batch=1024`, adaptive `--draft ngram`, parallel single-pass model loading, zero-alloc bitset exact sampling, and async `move_in` overlap) are also complete. See `PROGRESS.md` and `PROJECT.md` for verified numbers and remaining optional/v2 work.*
 
 Work **one milestone at a time**. After each: compile, check AnTT proofs, run tests, report real outputs and gate numbers, update `PROGRESS.md`, commit, and **wait for the user's confirmation** before the next.
 
@@ -212,12 +222,11 @@ Work **one milestone at a time**. After each: compile, check AnTT proofs, run te
 </phased_milestones>
 
 <interaction_protocol>
-For every milestone, structure the report as:
+For every milestone or post-v1.0 work unit, structure the report as:
 1. **Verified facts & files inspected** (exact commands run and files read).
 2. **AnTT contracts proven vs. trust assumptions** (what is proven, what is only tested, what is trusted FFI).
-3. **Implementation & build/test commands** (files created/changed, real compiler/prover/test output, gate numbers).
-4. **Known issues / next milestone gate** (no silent stubs or fake benchmarks; for any Rattle/AnTT bug or CUDA version conflict, show the exact diagnostic and the smallest verified workaround).
-Then update `PROGRESS.md`, commit, and stop.
+3. **Implementation & build/test commands** (files created/changed, real compiler/prover/test output, gate numbers, including negative/measure-first findings).
+4. **Documentation synchronized & open items** (which `.md` files were updated per `<cross_session_continuity>`, `python3 tools/check_docs.py` output, and any remaining issues or next steps — no silent stubs or fake benchmarks; for any Rattle/AnTT bug or CUDA conflict, show the exact diagnostic and smallest verified workaround).
 
-Begin with **Milestone 0**: read `PROGRESS.md`, check/clone `anthropics/rattle`, inspect its docs, Skills, and demos, probe this machine, and inventory the two GGUF models at the paths in `<role_and_mission>`.
+For ongoing post-v1.0 or v2 sessions: start by reading `AGENTS.md`, `PROJECT.md`, and the top summary sections of `PROGRESS.md` (`Milestone status`, `Open issues / blockers`, `Next step`), confirm GPU/RAM availability (`nvidia-smi`, `free -h`), and keep all affected `.md` files synchronized before stopping.
 </interaction_protocol>

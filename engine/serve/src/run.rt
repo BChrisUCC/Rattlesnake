@@ -77,6 +77,8 @@ pub struct Numbers {
     /// Bytes of this program in swap when it was ready. Any more since then is the engine's fault.
     pub swap_before: u64,
     pub threads: u64,
+    pub draft_attempted: u64,
+    pub draft_accepted: u64,
 }
 
 /// Where memory is used, and the share of the computing time of threads that were last seen on fast cores.
@@ -259,6 +261,13 @@ fn answer<'a, E: Engine>(
     let mut passes = 0;
     let mut draft_attempted = 0u64;
     let mut draft_accepted = 0u64;
+    let base_k = match draft {
+        Draft::None => 0,
+        Draft::Ngram { most: k } => k.min(8),
+    };
+    let mut effective_k = base_k;
+    let mut ewma_accept = 0.5f64;
+    let mut cooldown = 0usize;
     let mut end = End::Full;
     let vocab = present.engine.vocabulary();
     let most = job.most.min(present.engine.context().saturating_sub(job.tokens.len()));
@@ -285,13 +294,13 @@ fn answer<'a, E: Engine>(
         if written >= most {
             break;
         }
-        let max_k = if job.constraint.is_forcing_or_masking() {
+        let max_k = if job.constraint.is_forcing_or_masking() || base_k == 0 {
+            0
+        } else if cooldown > 0 {
+            cooldown -= 1;
             0
         } else {
-            match draft {
-                Draft::None => 0,
-                Draft::Ngram { most: k } => k.min(most - written).min(8),
-            }
+            effective_k.min(most - written)
         };
         if max_k > 0 {
             suffix_draft(&text, 3, max_k, draft_buf);
@@ -316,6 +325,7 @@ fn answer<'a, E: Engine>(
         }
         let m = draft_buf.len();
         draft_attempted += m as u64;
+        let accepted_before = draft_accepted;
         present.engine.snap_save(&present.sequence, snap).map_err(|error| format!("{error:?}"))?;
         verify_buf.clear();
         verify_buf.push(t0);
@@ -389,6 +399,20 @@ fn answer<'a, E: Engine>(
             }
             pending = Some(u);
         }
+        if base_k > 0 {
+            let step_accepted = (draft_accepted - accepted_before) as usize;
+            let rate = step_accepted as f64 / m as f64;
+            ewma_accept = 0.7 * ewma_accept + 0.3 * rate;
+            if ewma_accept < 0.25 {
+                if effective_k <= 1 && step_accepted == 0 {
+                    cooldown = 4;
+                } else {
+                    effective_k = (effective_k / 2).max(1);
+                }
+            } else if ewma_accept > 0.65 && effective_k < base_k {
+                effective_k = (effective_k + 1).min(base_k);
+            }
+        }
     }
     let writing = begun.elapsed().as_secs_f64();
     let _ = job.events.send(Event::End(end));
@@ -401,6 +425,8 @@ fn answer<'a, E: Engine>(
     numbers.reading += first;
     numbers.writing += writing;
     numbers.first = first;
+    numbers.draft_attempted += draft_attempted;
+    numbers.draft_accepted += draft_accepted;
     // Without new tokens there is no speed.
     if read > 0 { numbers.read_speed = read as f64 / first; }
     numbers.write_speed = if written > 1 { (written - 1) as f64 / writing } else if passes > 0 { passes as f64 / writing } else { 0.0 };

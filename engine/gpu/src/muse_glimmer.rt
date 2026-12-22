@@ -1,0 +1,173 @@
+//! Proved CUDA FFI bindings for Muse Glimmer 1.5 layers.
+
+use crate::layers::{fits1, fits2, fits3};
+use crate::{Buffer, Refused, started};
+
+mod shim {
+    use crate::Allocation;
+
+    unsafe extern "C" {
+        pub safe fn shim_muse_rms_norm_weighted(
+            x: &Allocation, w: &Allocation, w_off: u32, out: &Allocation, n: u32, size: u32, eps: f32,
+        ) -> u32
+            requires {
+                (w.now.device ≡ x.now.device)
+                × (out.now.device ≡ x.now.device)
+                × ((n * size) * 4 ≤ x.now.len)
+                × ((w_off + size) * 4 ≤ w.now.len)
+                × ((n * size) * 4 ≤ out.now.len)
+            };
+
+        pub safe fn shim_muse_post_norm_add(
+            res: &Allocation, sub: &Allocation, w: &Allocation, w_off: u32, n: u32, size: u32, eps: f32,
+        ) -> u32
+            requires {
+                (sub.now.device ≡ res.now.device)
+                × (w.now.device ≡ res.now.device)
+                × ((n * size) * 4 ≤ res.now.len)
+                × ((n * size) * 4 ≤ sub.now.len)
+                × ((w_off + size) * 4 ≤ w.now.len)
+            };
+
+        pub safe fn shim_muse_qk_norm_rope(
+            qk: &Allocation, w: &Allocation, w_off: u32, n: u32, heads: u32, head_size: u32, start_pos: u32, eps: f32, rope_base: f32, apply_rope: u32,
+        ) -> u32
+            requires {
+                (w.now.device ≡ qk.now.device)
+                × ((n * (heads * head_size)) * 4 ≤ qk.now.len)
+                × ((w_off + head_size) * 4 ≤ w.now.len)
+            };
+
+        pub safe fn shim_muse_kv_write(
+            src: &Allocation, dst: &Allocation, n: u32, start_pos: u32, kv_width: u32, room: u32,
+        ) -> u32
+            requires {
+                (dst.now.device ≡ src.now.device)
+                × ((n * kv_width) * 4 ≤ src.now.len)
+                × ((room * kv_width) * 4 ≤ dst.now.len)
+                × (start_pos + n ≤ room)
+            };
+
+        pub safe fn shim_muse_attn_swa(
+            q: &Allocation, k_cache: &Allocation, v_cache: &Allocation, out: &Allocation,
+            n: u32, start_pos: u32, heads: u32, kv_heads: u32, head_size: u32, window: u32, is_swa: u32, room: u32,
+        ) -> u32
+            requires {
+                (k_cache.now.device ≡ q.now.device)
+                × (v_cache.now.device ≡ q.now.device)
+                × (out.now.device ≡ q.now.device)
+                × ((n * (heads * head_size)) * 4 ≤ q.now.len)
+                × ((room * (kv_heads * head_size)) * 4 ≤ k_cache.now.len)
+                × ((room * (kv_heads * head_size)) * 4 ≤ v_cache.now.len)
+                × ((n * (heads * head_size)) * 4 ≤ out.now.len)
+                × (start_pos + n ≤ room)
+            };
+
+        pub safe fn shim_muse_gate_sigmoid(
+            out: &Allocation, gate: &Allocation, count: u64,
+        ) -> u32
+            requires {
+                (gate.now.device ≡ out.now.device)
+                × (count * 4 ≤ out.now.len)
+                × (count * 4 ≤ gate.now.len)
+            };
+
+        pub safe fn shim_muse_silu_mul(
+            gate: &Allocation, up: &Allocation, count: u64,
+        ) -> u32
+            requires {
+                (up.now.device ≡ gate.now.device)
+                × (count * 4 ≤ gate.now.len)
+                × (count * 4 ≤ up.now.len)
+            };
+
+        pub safe fn shim_muse_softcap(
+            logits: &Allocation, count: u64, scale: f32, cap: f32,
+        ) -> u32
+            requires {
+                (count * 4 ≤ logits.now.len)
+            };
+    }
+}
+
+pub fn rms_norm_weighted(x: &Buffer, w: &Buffer, w_off: u32, out: &Buffer, n: u32, size: u32, eps: f32) -> Result<(), Refused> {
+    let fits = fits2(&x.it, x.it.device, n as u64, size as u64)
+        && fits1(&w.it, x.it.device, (w_off as u64) + (size as u64))
+        && fits2(&out.it, x.it.device, n as u64, size as u64);
+    if !fits {
+        return Err(Refused::Place("muse_rms_norm_weighted"));
+    }
+    started(shim::shim_muse_rms_norm_weighted(&x.it, &w.it, w_off, &out.it, n, size, eps))
+}
+
+pub fn post_norm_add(res: &Buffer, sub: &Buffer, w: &Buffer, w_off: u32, n: u32, size: u32, eps: f32) -> Result<(), Refused> {
+    let fits = fits2(&res.it, res.it.device, n as u64, size as u64)
+        && fits2(&sub.it, res.it.device, n as u64, size as u64)
+        && fits1(&w.it, res.it.device, (w_off as u64) + (size as u64));
+    if !fits {
+        return Err(Refused::Place("muse_post_norm_add"));
+    }
+    started(shim::shim_muse_post_norm_add(&res.it, &sub.it, &w.it, w_off, n, size, eps))
+}
+
+pub fn qk_norm_rope(
+    qk: &Buffer, w: &Buffer, w_off: u32, n: u32, heads: u32, head_size: u32, start_pos: u32, eps: f32, rope_base: f32, apply_rope: bool,
+) -> Result<(), Refused> {
+    let fits = fits3(&qk.it, qk.it.device, n as u64, heads as u64, head_size as u64)
+        && fits1(&w.it, qk.it.device, (w_off as u64) + (head_size as u64));
+    if !fits {
+        return Err(Refused::Place("muse_qk_norm_rope"));
+    }
+    let flag: u32 = if apply_rope { 1 } else { 0 };
+    started(shim::shim_muse_qk_norm_rope(&qk.it, &w.it, w_off, n, heads, head_size, start_pos, eps, rope_base, flag))
+}
+
+pub fn kv_write(src: &Buffer, dst: &Buffer, n: u32, start_pos: u32, kv_width: u32, room: u32) -> Result<(), Refused> {
+    let fits = fits2(&src.it, src.it.device, n as u64, kv_width as u64)
+        && fits2(&dst.it, src.it.device, room as u64, kv_width as u64)
+        && n <= room && start_pos <= room - n;
+    if !fits {
+        return Err(Refused::Place("muse_kv_write"));
+    }
+    started(shim::shim_muse_kv_write(&src.it, &dst.it, n, start_pos, kv_width, room))
+}
+
+pub fn attn_swa(
+    q: &Buffer, k_cache: &Buffer, v_cache: &Buffer, out: &Buffer,
+    n: u32, start_pos: u32, heads: u32, kv_heads: u32, head_size: u32, window: u32, is_swa: bool, room: u32,
+) -> Result<(), Refused> {
+    let fits = fits3(&q.it, q.it.device, n as u64, heads as u64, head_size as u64)
+        && fits3(&k_cache.it, q.it.device, room as u64, kv_heads as u64, head_size as u64)
+        && fits3(&v_cache.it, q.it.device, room as u64, kv_heads as u64, head_size as u64)
+        && fits3(&out.it, q.it.device, n as u64, heads as u64, head_size as u64)
+        && n <= room && start_pos <= room - n;
+    if !fits {
+        return Err(Refused::Place("muse_attn_swa"));
+    }
+    let flag: u32 = if is_swa { 1 } else { 0 };
+    started(shim::shim_muse_attn_swa(&q.it, &k_cache.it, &v_cache.it, &out.it, n, start_pos, heads, kv_heads, head_size, window, flag, room))
+}
+
+pub fn gate_sigmoid(out: &Buffer, gate: &Buffer, count: u64) -> Result<(), Refused> {
+    let fits = fits1(&out.it, out.it.device, count) && fits1(&gate.it, out.it.device, count);
+    if !fits {
+        return Err(Refused::Place("muse_gate_sigmoid"));
+    }
+    started(shim::shim_muse_gate_sigmoid(&out.it, &gate.it, count))
+}
+
+pub fn silu_mul(gate: &Buffer, up: &Buffer, count: u64) -> Result<(), Refused> {
+    let fits = fits1(&gate.it, gate.it.device, count) && fits1(&up.it, gate.it.device, count);
+    if !fits {
+        return Err(Refused::Place("muse_silu_mul"));
+    }
+    started(shim::shim_muse_silu_mul(&gate.it, &up.it, count))
+}
+
+pub fn softcap(logits: &Buffer, count: u64, scale: f32, cap: f32) -> Result<(), Refused> {
+    let fits = fits1(&logits.it, logits.it.device, count);
+    if !fits {
+        return Err(Refused::Place("muse_softcap"));
+    }
+    started(shim::shim_muse_softcap(&logits.it, count, scale, cap))
+}

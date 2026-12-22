@@ -5,8 +5,44 @@
 
 use sampling::{Sampler, Settings, probabilities};
 
+fn self_test() {
+    let scores = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0, 4.0, 1.0, 4.0, 4.0, 1.0];
+    // Disallow tokens 0..10 (low bits 0..10 = 0), allow 10..16 (bits 10..16 = 1).
+    let allow = [0xFC00u64];
+    // Token 10 has score 5.0, penalized by 2.0 -> 2.5. Token 11 has score 4.0 (unpenalized), so 11 must win!
+    // Old buggy code indexed `left[10]` (which was token 10 + 10 = 20, out of bounds!) and failed to penalize token 10.
+    let settings = Settings {
+        repetition_penalty: 2.0,
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.0,
+    };
+    let mut sampler = Sampler::new(settings, 42);
+    sampler.reserve(scores.len(), 64);
+    let picked = sampler.pick_with_mask(&scores, &[10], Some(&allow)).unwrap();
+    assert_eq!(picked, 11, "allow_bits + repetition_penalty should penalize token 10, making 11 win (got {picked})");
+
+    // Also test top_k=0, top_p=0.5, repetition_penalty=2.0 with allow_bits and temp=1.0
+    let settings2 = Settings {
+        repetition_penalty: 2.0,
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 0.5,
+        min_p: 0.0,
+    };
+    sampler.reset(settings2, 7);
+    let picked2 = sampler.pick_with_mask(&scores, &[10, 13, 14], Some(&allow)).unwrap();
+    assert_eq!(picked2, 11, "top_p=0.5 with allow_bits + repetition_penalty should pick 11 (got {picked2})");
+    println!("self_test ok");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--self-test") {
+        self_test();
+        return;
+    }
     let bytes = std::fs::read(&args[1]).unwrap();
     let scores: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
     let before: Vec<u32> = args[2].split_whitespace().map(|word| word.parse().unwrap()).collect();

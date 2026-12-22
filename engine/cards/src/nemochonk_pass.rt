@@ -19,7 +19,8 @@ use gpu::{Buffer, Experts, Matrix};
 use memory::Budget;
 use nemochonk::{Config, Files, LoadError, Model, Pool, Second, Trace};
 use planner::{Plan, needs};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 struct Own<'a>(&'a Config, &'a Pool);
 
@@ -275,6 +276,10 @@ fn run(
     let config = fixed.config;
     let (hidden, wide, used) = (config.hidden, config.hidden * config.streams, config.experts_used);
     let device = s.x.device();
+    if s.pending_move {
+        gpu::Half { device, half: 0 }.ready()?;
+        s.pending_move = false;
+    }
     let watches = trace.watches();
     put_floats(&mut s.streams, &room.streams, &mut room.bytes)?;
     counts.tick(device, "1 cross over")?;
@@ -333,6 +338,10 @@ fn run(
                 let pool = Own(config, pool);
                 if let Some(own) = &experts.experts {
                     if n >= FROM {
+                        if s.pending_move {
+                            gpu::Half { device, half: 0 }.ready()?;
+                            s.pending_move = false;
+                        }
                         experts.sort(&room.chosen, used, &mut room.sorted);
                         counts.streamed += room.sorted.streamed();
                         s.group.run(&room.sorted, own, experts.guests.as_ref(), &pool, &s.shares, &s.small, &s.inner, &s.sum, n, used, config.latent, false, &mut room.bytes)?;
@@ -359,7 +368,9 @@ fn run(
                 if watches { trace.see(0, number, "ffn/out", &get(&s.y, n * hidden)?); }
                 output.add(config, &s.streams, &s.y, n)?;
                 counts.tick(device, "7 shared expert")?;
-                experts.move_in(moves(n, last), &pool, counts, &mut room.bytes)?;
+                if experts.move_in(moves(n, last), &pool, counts, &mut room.bytes)? {
+                    s.pending_move = true;
+                }
                 counts.tick(device, "9 moving experts")?;
             }
         }
@@ -445,26 +456,125 @@ impl Engine for NemoChonk {
             }
         }
         let mut scratch = Vec::new();
+        let mut guests_by_card = Vec::new();
         for &device in &devices {
-            scratch.push(Scratch::new(&config, device, batch, context)?);
+            let own = Scratch::new(&config, device, batch, context)?;
+            guests_by_card.push(own.group.guests.clone());
+            scratch.push(own);
         }
-        let mut blocks = Vec::new();
-        for (number, place) in places.iter().enumerate() {
-            let card = devices.iter().position(|&device| device == place.device).unwrap();
-            blocks.push(NemoChonk::block(&config, &files, number, place, card, &scratch[card])?);
+        let config_arc = Arc::new(config.clone());
+        let places_arc = Arc::new(places.clone());
+        let devices_arc = Arc::new(devices.clone());
+        let guests_by_card = Arc::new(guests_by_card);
+        let next = Arc::new(AtomicUsize::new(0));
+        let results: Arc<Mutex<Vec<Option<Result<(Block, bool), CardError>>>>> =
+            Arc::new(Mutex::new((0..config.blocks).map(|_| None).collect()));
+        let workers = 4usize.min(config.blocks.max(1));
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (config_arc, files, places_arc, devices_arc, guests_by_card, next, results) = (
+                config_arc.clone(),
+                files.clone(),
+                places_arc.clone(),
+                devices_arc.clone(),
+                guests_by_card.clone(),
+                next.clone(),
+                results.clone(),
+            );
+            handles.push(std::thread::spawn(move || loop {
+                let number = next.fetch_add(1, Ordering::Relaxed);
+                if number >= config_arc.blocks {
+                    break;
+                }
+                let load_one = || -> Result<(Block, bool), CardError> {
+                    let place = &places_arc[number];
+                    let card = devices_arc.iter().position(|&device| device == place.device).unwrap();
+                    let loader = Loader::new(&files, place.device, &format!("blk.{number}."))?;
+                    let name = |part: &str| format!("blk.{number}.{part}");
+                    let mut ok = true;
+                    let work = match config_arc.second[number] {
+                        Second::Nothing => Work::Nothing,
+                        Second::Dense => Work::Dense {
+                            input: Reader::read(&config_arc, &loader, &name("hc_ffn_read.weight"), &name("ffn_norm.weight"))?,
+                            output: Writer::read(&config_arc, &loader, &name("hc_ffn"))?,
+                            layer: Dense::read(&config_arc, &loader, config_arc.dense_size, "", &name)?,
+                        },
+                        Second::Experts => {
+                            let pool = Pool::read(true, &config_arc, files.clone(), number)?;
+                            let experts = if place.slots == 0 {
+                                None
+                            } else {
+                                let experts = slots(&config_arc, place.device, place.slots, &*pool.expert(&config_arc, 0)?)?;
+                                for slot in 0..place.slots {
+                                    let own = pool.expert(&config_arc, slot)?;
+                                    if !experts.fill(slot as u32, None, own.up.bytes(), own.down.bytes())? {
+                                        return Err(CardError::Place("a slot"));
+                                    }
+                                }
+                                Some(experts)
+                            };
+                            let mut cached = Cached::new(place.device, config_arc.experts, place.slots, experts, &guests_by_card[card])?;
+                            ok = cached.pin_memory(&Own(&config_arc, &pool))?;
+                            Work::Experts {
+                                before: Reader::read(&config_arc, &loader, &name("hc_moe_read.weight"), &name("ffn_pre_exp_norm.weight"))?,
+                                input: Reader::read(&config_arc, &loader, &name("hc_ffn_read.weight"), &name("ffn_norm.weight"))?,
+                                output: Writer::read(&config_arc, &loader, &name("hc_ffn"))?,
+                                routing: Routing::read(&config_arc, &loader, &name)?,
+                                experts: cached,
+                                pool,
+                            }
+                        }
+                    };
+                    let block = Block {
+                        card,
+                        input: Reader::read(&config_arc, &loader, &name("hc_attn_read.weight"), &name("attn_norm.weight"))?,
+                        memory: if config_arc.is_recurrent[number] {
+                            Memory::Recurrent(Recurrent::read(&config_arc, &loader, &name)?)
+                        } else {
+                            Memory::Attention(Attention::read(&config_arc, &loader, &name)?)
+                        },
+                        output: Writer::read(&config_arc, &loader, &name("hc_attn"))?,
+                        work,
+                    };
+                    Ok((block, ok))
+                };
+                let res = load_one();
+                results.lock().unwrap()[number] = Some(res);
+            }));
         }
-        // Memory that the cards read while kernels run.
+        for handle in handles {
+            let _ = handle.join();
+        }
+        let mut blocks = Vec::with_capacity(config.blocks);
         let mut pinned = true;
-        for block in &mut blocks {
-            if let Work::Experts { experts, pool, .. } = &mut block.work {
-                pinned &= experts.pin(&Own(&config, pool))?;
-            }
+        for slot in results.lock().unwrap().iter_mut() {
+            let (block, ok) = slot.take().ok_or(CardError::Place("load thread"))??;
+            pinned &= ok;
+            blocks.push(block);
         }
         let overlaps = std::env::var("RATTLE_OVERLAP").map_or(true, |text| text != "0");
         if overlaps && cut(blocks.iter().map(|block| block.card)).is_some() {
             for block in &mut blocks {
                 if let Work::Experts { experts, .. } = &mut block.work {
                     experts.do_all();
+                }
+            }
+        } else {
+            let mut speeds: Vec<Option<f64>> = vec![None; devices.len()];
+            for block in &mut blocks {
+                let card = block.card;
+                if let Work::Experts { experts, pool, .. } = &mut block.work {
+                    if experts.has_guests_pinned() {
+                        let speed = match speeds[card] {
+                            Some(speed) => speed,
+                            None => {
+                                let speed = experts.measure_speed(&Own(&config, pool))?;
+                                speeds[card] = Some(speed);
+                                speed
+                            }
+                        };
+                        experts.set_least(speed);
+                    }
                 }
             }
         }
@@ -539,6 +649,12 @@ impl Engine for NemoChonk {
 
     #[unconfined]
     fn check_slots(&mut self) -> Result<(usize, usize, usize), CardError> {
+        for s in &mut self.scratch {
+            if s.pending_move {
+                gpu::Half { device: s.x.device(), half: 0 }.ready()?;
+                s.pending_move = false;
+            }
+        }
         let mut sums = (0, 0, 0);
         for block in &self.blocks {
             if let Work::Experts { experts, pool, .. } = &block.work {

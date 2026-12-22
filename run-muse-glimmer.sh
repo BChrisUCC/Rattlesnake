@@ -1,0 +1,13 @@
+#!/bin/bash
+# Serves Muse-Glimmer-1.5-30B on http://127.0.0.1:8080/v1, for Unsloth and other programs that speak OpenAI's or Anthropic's API.
+# PORT=8081 ./run-muse-glimmer.sh uses another port, CONTEXT=32768 ./run-muse-glimmer.sh allows longer chats,
+# CACHE=4 ./run-muse-glimmer.sh sets RAM for earlier chats (GiB), BATCH=512 changes prefill batch size,
+# and DRAFT=ngram enables suffix-lookup speculative decoding.
+NAME="Muse-Glimmer-1.5-30B"
+MODEL=${MUSE_GLIMMER:-/mnt/Stuff/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf}
+CONTEXT_DEFAULT=32768
+CACHE_DEFAULT=2
+BATCH_DEFAULT=512
+DRAFT_DEFAULT=none
+DRAFT_K_DEFAULT=4
+. "$(dirname "$(readlink -f "$0")")/tools/serve.sh"

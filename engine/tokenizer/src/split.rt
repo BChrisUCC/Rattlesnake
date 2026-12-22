@@ -12,6 +12,7 @@ use crate::classes::RANGES;
 pub enum Pattern {
     Qwen4,
     Tekken,
+    Inkling2,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -219,6 +220,7 @@ pub fn end_of_piece(bytes: &[u8], from: usize, pattern: Pattern, numbers_end: &m
     match pattern {
         Pattern::Qwen4 => end_of_qwen4_piece(bytes, from),
         Pattern::Tekken => end_of_tekken_piece(bytes, from, numbers_end),
+        Pattern::Inkling2 => end_of_inkling2_piece(bytes, from),
     }
 }
 
@@ -376,6 +378,69 @@ fn end_of_tekken_piece(bytes: &[u8], from: usize, numbers_end: &mut usize) -> us
     }
     if first.class == Class::Other || (first.code == 0x20 && second.class == Class::Other) {
         return end_of_symbols(bytes, first.next, Pattern::Tekken);
+    }
+    end_of_space(bytes, from, first.next)
+}
+
+/// Extends a word end past an optional English contraction (`'s`, `'t`, `'re`, `'ve`, `'m`, `'ll`, `'d`).
+fn with_short(bytes: &[u8], end: usize) -> usize
+    requires { end ≤ length bytes.now }
+    ensures { (end ≤ result) × (result ≤ length bytes.now) }
+{
+    let next = char_at(bytes, end);
+    if next.code == 0x27 {
+        let after = end_of_short(bytes, next.next);
+        if after > end {
+            return after;
+        }
+    }
+    end
+}
+
+/// Up to three consecutive digits (`\p{N}{1,3}`), left to right.
+fn end_of_three_digits(bytes: &[u8], from: usize, second: usize) -> usize
+    requires { (from < second) × (second ≤ length bytes.now) }
+    ensures { (from < result) × (result ≤ length bytes.now) }
+{
+    let next = char_at(bytes, second);
+    if next.class != Class::Number {
+        return second;
+    }
+    let last = char_at(bytes, next.next);
+    if last.class == Class::Number { last.next } else { next.next }
+}
+
+/// GPT-4o / `inkling2` pre-tokenizer pattern.
+fn end_of_inkling2_piece(bytes: &[u8], from: usize) -> usize
+    requires { from < length bytes.now }
+    ensures { (from < result) × (result ≤ length bytes.now) }
+{
+    let first = char_at(bytes, from);
+    match first.class {
+        Class::Number => return end_of_three_digits(bytes, from, first.next),
+        Class::Upper | Class::Lower | Class::Letter => {
+            let end = end_of_cased_word(bytes, from);
+            let word_end = if end > from { end } else { end_of_capitals(bytes, first.next) };
+            return with_short(bytes, word_end);
+        }
+        _ => {}
+    }
+    let second = char_at(bytes, first.next);
+    if !is_newline(first) {
+        let end = end_of_cased_word(bytes, first.next);
+        if end > first.next {
+            return with_short(bytes, end);
+        }
+        if first.class == Class::Mark {
+            return first.next;
+        }
+        if second.class == Class::Upper {
+            let word_end = end_of_capitals(bytes, second.next);
+            return with_short(bytes, word_end);
+        }
+    }
+    if first.class == Class::Other || (first.code == 0x20 && second.class == Class::Other) {
+        return end_of_symbols(bytes, first.next, Pattern::Inkling2);
     }
     end_of_space(bytes, from, first.next)
 }

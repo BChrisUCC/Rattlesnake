@@ -1,0 +1,168 @@
+#![dialect(Rust)]
+//! Reads Muse Glimmer 1.5 blocks and weights from GGUF files.
+
+use crate::attention::Attention;
+use crate::config::Config;
+use compute::{Matrix, Workers, factors};
+use gguf::Gguf;
+use math::{Held, Rope, multiply_by, silu};
+use memory::Budget;
+use shards::{Files, LoadError};
+use std::sync::Arc;
+
+pub struct Ffn {
+    pub gate: Arc<Matrix>,
+    pub up: Arc<Matrix>,
+    pub down: Arc<Matrix>,
+}
+
+impl Ffn {
+    #[unconfined]
+    pub fn run(&self, config: &Config, workers: &mut Workers, x: &[f32]) -> Held<f32> {
+        let inputs = factors(x, config.hidden);
+        let mut g = workers.multiply(&self.gate, &inputs);
+        let u = workers.multiply(&self.up, &inputs);
+        silu(&mut g);
+        multiply_by(&mut g, &u);
+        workers.apply(&self.down, &g)
+    }
+}
+
+pub struct Block {
+    pub attn_norm: Vec<f32>,
+    pub attention: Attention,
+    pub post_attention_norm: Vec<f32>,
+    pub ffn_norm: Vec<f32>,
+    pub ffn: Ffn,
+    pub post_ffw_norm: Vec<f32>,
+}
+
+pub struct Model {
+    pub config: Arc<Config>,
+    pub files: Arc<Files>,
+    pub rope: Rope,
+    blocks: Vec<Option<Arc<Block>>>,
+    loaded: bool,
+    output_norm: Option<Arc<Vec<f32>>>,
+    vocabulary: usize,
+}
+
+impl Model {
+    /// Reads headers only. Before `load`, `read` streams one block at a time.
+    #[unconfined]
+    pub fn open(paths: &[String]) -> Result<Model, LoadError> {
+        let files = Arc::new(Files::open(paths)?);
+        let config = Config::read(files.header()).ok_or(LoadError::WrongModel)?;
+        let vocabulary = files.rows_of("output.weight")?;
+        let rope = Rope::new(config.rope_base as f64, config.head_size);
+        let blocks = (0..config.blocks).map(|_| None).collect();
+        Ok(Model { config: Arc::new(config), files, rope, blocks, loaded: false, output_norm: None, vocabulary })
+    }
+
+    pub fn vocabulary(&self) -> usize {
+        self.vocabulary
+    }
+
+    pub fn header(&self) -> &Gguf {
+        self.files.header()
+    }
+
+    /// Loads a single block without mutating `Model` (safe for parallel loading).
+    #[unconfined]
+    pub fn load_block(config: &Config, files: &Files, number: usize) -> Result<Arc<Block>, LoadError> {
+        let b = format!("blk.{number}.");
+        let q_width = config.heads * config.head_size;
+        let kv_width = config.kv_heads * config.head_size;
+        let attn_norm = files.numbers(&format!("{b}attn_norm.weight"), config.hidden, 1)?;
+        let post_attention_norm = files.numbers(&format!("{b}post_attention_norm.weight"), config.hidden, 1)?;
+        let ffn_norm = files.numbers(&format!("{b}ffn_norm.weight"), config.hidden, 1)?;
+        let post_ffw_norm = files.numbers(&format!("{b}post_ffw_norm.weight"), config.hidden, 1)?;
+        let attention = Attention {
+            queries: files.matrix(&format!("{b}attn_q.weight"), config.hidden, q_width)?,
+            keys: files.matrix(&format!("{b}attn_k.weight"), config.hidden, kv_width)?,
+            values: files.matrix(&format!("{b}attn_v.weight"), config.hidden, kv_width)?,
+            gate: files.matrix(&format!("{b}attn_gate.weight"), config.hidden, q_width)?,
+            output: files.matrix(&format!("{b}attn_output.weight"), q_width, config.hidden)?,
+            query_norm: files.numbers(&format!("{b}attn_q_norm.weight"), config.head_size, 1)?,
+            key_norm: files.numbers(&format!("{b}attn_k_norm.weight"), config.head_size, 1)?,
+        };
+        let ffn = Ffn {
+            gate: files.matrix(&format!("{b}ffn_gate.weight"), config.hidden, config.ffn_size)?,
+            up: files.matrix(&format!("{b}ffn_up.weight"), config.hidden, config.ffn_size)?,
+            down: files.matrix(&format!("{b}ffn_down.weight"), config.ffn_size, config.hidden)?,
+        };
+        Ok(Arc::new(Block { attn_norm, attention, post_attention_norm, ffn_norm, ffn, post_ffw_norm }))
+    }
+
+    /// Reads all 52 blocks into RAM in parallel after reserving their bytes from `budget`.
+    #[unconfined]
+    pub fn load(&mut self, budget: &mut Budget) -> Result<(), LoadError> {
+        self.files.reserve(self.config.blocks, budget)?;
+        self.loaded = true;
+        let count = self.config.blocks;
+        let workers = 4usize.min(count.max(1));
+        let config = &self.config;
+        let files = &self.files;
+        let mut results: Vec<Result<Arc<Block>, LoadError>> = Vec::with_capacity(count);
+        let chunks: Vec<Vec<Result<(usize, Arc<Block>), LoadError>>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for w in 0..workers {
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::new();
+                    let mut idx = w;
+                    while idx < count {
+                        local.push(Model::load_block(config, files, idx).map(|b| (idx, b)));
+                        idx += workers;
+                    }
+                    local
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut slots: Vec<Option<Arc<Block>>> = (0..count).map(|_| None).collect();
+        for chunk in chunks {
+            for item in chunk {
+                match item {
+                    Ok((idx, blk)) => slots[idx] = Some(blk),
+                    Err(e) => {
+                        self.loaded = false;
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        let _ = &mut results;
+        self.blocks = slots;
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn block(&mut self, number: usize) -> Result<Arc<Block>, LoadError> {
+        if let Some(block) = &self.blocks[number] {
+            return Ok(block.clone());
+        }
+        if !self.loaded {
+            for slot in &mut self.blocks {
+                *slot = None;
+            }
+        }
+        let block = Model::load_block(&self.config, &self.files, number)?;
+        self.blocks[number] = Some(block.clone());
+        Ok(block)
+    }
+
+    #[unconfined]
+    pub fn final_norm(&mut self) -> Result<Arc<Vec<f32>>, LoadError> {
+        if let Some(norm) = &self.output_norm {
+            return Ok(norm.clone());
+        }
+        let norm = Arc::new(self.files.numbers("output_norm.weight", self.config.hidden, 1)?);
+        self.output_norm = Some(norm.clone());
+        Ok(norm)
+    }
+
+    #[unconfined]
+    pub fn output(&self) -> Result<Arc<Matrix>, LoadError> {
+        self.files.matrix("output.weight", self.config.hidden, self.vocabulary)
+    }
+}

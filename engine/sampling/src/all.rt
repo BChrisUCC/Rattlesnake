@@ -27,7 +27,8 @@ pub fn probabilities(settings: &Settings, scores: &[f32], before: &[u32]) -> Vec
 #[derive(Default)]
 struct Room {
     left: Vec<(u32, f32)>,
-    seen: Vec<u32>,
+    seen_bits: Vec<u64>,
+    seen_touched: Vec<usize>,
     kept: Vec<(u32, f64)>,
 }
 
@@ -38,50 +39,97 @@ fn is_allowed(bits: &[u64], token: usize) -> bool {
     }
 }
 
+fn clear_seen(seen_bits: &mut [u64], seen_touched: &mut Vec<usize>) {
+    for &w in seen_touched.iter() {
+        seen_bits[w] = 0;
+    }
+    seen_touched.clear();
+}
+
 /// Puts what `probabilities` gives into `room.kept`, optionally restricting candidates to `allow_bits`.
 fn choose(settings: &Settings, scores: &[f32], before: &[u32], allow_bits: Option<&[u64]>, room: &mut Room) {
-    let Room { left, seen, kept } = room;
+    let Room { left, seen_bits, seen_touched, kept } = room;
     left.clear();
-    seen.clear();
     kept.clear();
-    for (token, &score) in scores.iter().enumerate() {
-        let allowed = match allow_bits {
-            Some(bits) => is_allowed(bits, token),
-            None => true,
-        };
-        if allowed {
-            left.push((token as u32, if score.is_nan() { f32::NEG_INFINITY } else { score }));
+    let apply_penalty = settings.repetition_penalty.is_finite()
+        && settings.repetition_penalty > 0.0
+        && settings.repetition_penalty != 1.0
+        && !before.is_empty();
+    if apply_penalty {
+        let words = (scores.len() + 63) >> 6;
+        if seen_bits.len() < words {
+            seen_bits.resize(words, 0);
         }
-    }
-        if settings.repetition_penalty.is_finite() && settings.repetition_penalty > 0.0 && settings.repetition_penalty != 1.0 {
-            seen.extend_from_slice(before);
-            seen.sort_unstable();
-            seen.dedup();
-            for &mut token in seen.iter_mut() {
-                if let Some((_, score)) = left.get_mut(token as usize) {
-                    *score = if *score < 0.0 { *score * settings.repetition_penalty } else { *score / settings.repetition_penalty };
+        seen_touched.clear();
+        for &token in before {
+            let idx = token as usize;
+            if idx < scores.len() {
+                let w = idx >> 6;
+                let mask = 1u64 << (idx & 63);
+                if (seen_bits[w] & mask) == 0 {
+                    if seen_bits[w] == 0 {
+                        seen_touched.push(w);
+                    }
+                    seen_bits[w] |= mask;
                 }
             }
         }
-    let mut best = (0, f32::NEG_INFINITY);
-    for &(token, score) in left.iter() {
+    }
+
+    let mut best = (0u32, f32::NEG_INFINITY);
+    let need_left = settings.top_k > 0;
+    for (token, &raw) in scores.iter().enumerate() {
+        if let Some(bits) = allow_bits {
+            if !is_allowed(bits, token) {
+                continue;
+            }
+        }
+        let mut score = if raw.is_nan() { f32::NEG_INFINITY } else { raw };
+        if apply_penalty {
+            let w = token >> 6;
+            if ((seen_bits[w] >> (token & 63)) & 1) != 0 {
+                score = if score < 0.0 {
+                    score * settings.repetition_penalty
+                } else {
+                    score / settings.repetition_penalty
+                };
+            }
+        }
         if score > best.1 {
-            best = (token, score);
+            best = (token as u32, score);
+        }
+        if need_left && score != f32::NEG_INFINITY {
+            left.push((token as u32, score));
         }
     }
+
     if best.1 == f32::NEG_INFINITY {
+        if apply_penalty {
+            clear_seen(seen_bits, seen_touched);
+        }
         return;
     }
     let temp = if settings.temperature.is_nan() { 0.0 } else { settings.temperature };
     if temp <= 0.0 {
+        if apply_penalty {
+            clear_seen(seen_bits, seen_touched);
+        }
         kept.push((best.0, 1.0));
         return;
     }
     if best.1 == f32::INFINITY {
-        for &(token, score) in left.iter() {
-            if score == f32::INFINITY {
-                kept.push((token, 1.0));
+        for (token, &raw) in scores.iter().enumerate() {
+            if let Some(bits) = allow_bits {
+                if !is_allowed(bits, token) {
+                    continue;
+                }
             }
+            if raw == f32::INFINITY {
+                kept.push((token as u32, 1.0));
+            }
+        }
+        if apply_penalty {
+            clear_seen(seen_bits, seen_touched);
         }
         let share = 1.0 / kept.len() as f64;
         for (_, value) in kept.iter_mut() {
@@ -90,32 +138,112 @@ fn choose(settings: &Settings, scores: &[f32], before: &[u32], allow_bits: Optio
         return;
     }
 
-    if settings.top_k > 0 && settings.top_k < left.len() {
-        // Tokens with the same score as the last one stay too.
-        let (_, last, _) = left.select_nth_unstable_by(settings.top_k - 1, |a, b| b.1.total_cmp(&a.1));
-        let least = last.1;
-        left.retain(|&(_, score)| score >= least);
-    }
-    for &(token, score) in left.iter() {
-        if score != f32::NEG_INFINITY {
-            kept.push((token, ((score as f64 - best.1 as f64) / temp as f64).exp()));
-        }
-    }
     let min_p = if settings.min_p.is_nan() { 0.0 } else { settings.min_p.clamp(0.0, 1.0) };
     let top_p = if settings.top_p.is_nan() { 1.0 } else { settings.top_p.clamp(0.0, 1.0) };
-    if min_p > 0.0 && top_p >= 1.0 {
-        // The best token's value is 1 here.
-        kept.retain(|&(_, value)| value >= min_p as f64);
-    }
-    if settings.top_k > 0 || top_p < 1.0 {
+
+    if settings.top_k > 0 {
+        if apply_penalty {
+            clear_seen(seen_bits, seen_touched);
+        }
+        if settings.top_k < left.len() {
+            // Tokens with the same score as the last one stay too.
+            let (_, last, _) = left.select_nth_unstable_by(settings.top_k - 1, |a, b| b.1.total_cmp(&a.1));
+            let least = last.1;
+            left.retain(|&(_, score)| score >= least);
+        }
+        for &(token, score) in left.iter() {
+            kept.push((token, ((score as f64 - best.1 as f64) / temp as f64).exp()));
+        }
+        if min_p > 0.0 && top_p >= 1.0 {
+            kept.retain(|&(_, value)| value >= min_p as f64);
+        }
         kept.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    }
-    if top_p < 1.0 {
-        let total: f64 = kept.iter().map(|&(_, value)| value).sum();
+        if top_p < 1.0 {
+            let total: f64 = kept.iter().map(|&(_, value)| value).sum();
+            let mut sum = 0.0;
+            let mut count = 0;
+            for &(_, value) in kept.iter() {
+                if count > 0 && sum >= top_p as f64 * total {
+                    break;
+                }
+                sum += value;
+                count += 1;
+            }
+            kept.truncate(count);
+            if min_p > 0.0 {
+                kept.retain(|&(_, value)| value >= min_p as f64);
+            }
+        }
+    } else if top_p < 1.0 {
+        let mut total = 0.0f64;
+        let inv_temp = 1.0 / temp as f64;
+        let best_f64 = best.1 as f64;
+        for (token, &raw) in scores.iter().enumerate() {
+            if let Some(bits) = allow_bits {
+                if !is_allowed(bits, token) {
+                    continue;
+                }
+            }
+            let mut score = if raw.is_nan() { f32::NEG_INFINITY } else { raw };
+            if apply_penalty {
+                let w = token >> 6;
+                if ((seen_bits[w] >> (token & 63)) & 1) != 0 {
+                    score = if score < 0.0 {
+                        score * settings.repetition_penalty
+                    } else {
+                        score / settings.repetition_penalty
+                    };
+                }
+            }
+            if score != f32::NEG_INFINITY {
+                let diff = (score as f64 - best_f64) * inv_temp;
+                if diff >= -40.0 {
+                    let v = diff.exp();
+                    total += v;
+                    if diff >= -16.0 {
+                        kept.push((token as u32, v));
+                    }
+                }
+            }
+        }
+        kept.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let kept_sum: f64 = kept.iter().map(|&(_, v)| v).sum();
+        if kept_sum < top_p as f64 * total {
+            kept.clear();
+            total = 0.0;
+            for (token, &raw) in scores.iter().enumerate() {
+                if let Some(bits) = allow_bits {
+                    if !is_allowed(bits, token) {
+                        continue;
+                    }
+                }
+                let mut score = if raw.is_nan() { f32::NEG_INFINITY } else { raw };
+                if apply_penalty {
+                    let w = token >> 6;
+                    if ((seen_bits[w] >> (token & 63)) & 1) != 0 {
+                        score = if score < 0.0 {
+                            score * settings.repetition_penalty
+                        } else {
+                            score / settings.repetition_penalty
+                        };
+                    }
+                }
+                if score != f32::NEG_INFINITY {
+                    let v = ((score as f64 - best_f64) * inv_temp).exp();
+                    total += v;
+                    kept.push((token as u32, v));
+                }
+            }
+            kept.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        }
+        if apply_penalty {
+            clear_seen(seen_bits, seen_touched);
+        }
         let mut sum = 0.0;
         let mut count = 0;
+        let cutoff = top_p as f64 * total;
         for &(_, value) in kept.iter() {
-            if count > 0 && sum >= top_p as f64 * total {
+            if count > 0 && sum >= cutoff {
                 break;
             }
             sum += value;
@@ -125,7 +253,38 @@ fn choose(settings: &Settings, scores: &[f32], before: &[u32], allow_bits: Optio
         if min_p > 0.0 {
             kept.retain(|&(_, value)| value >= min_p as f64);
         }
+    } else {
+        let inv_temp = 1.0 / temp as f64;
+        let best_f64 = best.1 as f64;
+        for (token, &raw) in scores.iter().enumerate() {
+            if let Some(bits) = allow_bits {
+                if !is_allowed(bits, token) {
+                    continue;
+                }
+            }
+            let mut score = if raw.is_nan() { f32::NEG_INFINITY } else { raw };
+            if apply_penalty {
+                let w = token >> 6;
+                if ((seen_bits[w] >> (token & 63)) & 1) != 0 {
+                    score = if score < 0.0 {
+                        score * settings.repetition_penalty
+                    } else {
+                        score / settings.repetition_penalty
+                    };
+                }
+            }
+            if score != f32::NEG_INFINITY {
+                let v = ((score as f64 - best_f64) * inv_temp).exp();
+                if min_p <= 0.0 || v >= min_p as f64 {
+                    kept.push((token as u32, v));
+                }
+            }
+        }
+        if apply_penalty {
+            clear_seen(seen_bits, seen_touched);
+        }
     }
+
     let total: f64 = kept.iter().map(|&(_, value)| value).sum();
     for (_, value) in kept.iter_mut() {
         *value /= total;
@@ -145,10 +304,14 @@ impl Sampler {
     }
 
     /// Makes room for this many scores and tokens of a text, so that `pick` needs no new memory.
-    pub fn reserve(&mut self, scores: usize, tokens: usize) {
+    pub fn reserve(&mut self, scores: usize, _tokens: usize) {
         self.room.left.reserve(scores);
         self.room.kept.reserve(scores);
-        self.room.seen.reserve(tokens);
+        let words = (scores + 63) >> 6;
+        if self.room.seen_bits.len() < words {
+            self.room.seen_bits.resize(words, 0);
+        }
+        self.room.seen_touched.reserve(words);
     }
 
     /// Reconfigures this sampler for a new request without freeing its reserved buffers.

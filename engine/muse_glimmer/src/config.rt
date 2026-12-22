@@ -1,0 +1,78 @@
+#![dialect(Rust)]
+//! Muse Glimmer 1.5 configuration parsed from GGUF metadata.
+
+use gguf::Gguf;
+
+/// Post-attention and post-FFN RMSNorm epsilon (distinct from `layer_norm_rms_epsilon = 1e-5`).
+pub const POST_NORM_EPS: f32 = 1e-8;
+
+#[derive(Clone)]
+pub struct Config {
+    pub blocks: usize,
+    pub hidden: usize,
+    pub ffn_size: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_size: usize,
+    pub epsilon: f32,
+    pub post_epsilon: f32,
+    pub rope_base: f32,
+    pub sliding_window: usize,
+    pub is_swa: Vec<bool>,
+    pub logit_scale: f32,
+    pub softcap: f32,
+}
+
+fn size(file: &Gguf, key: &str) -> Option<usize> {
+    let value = file.number(format!("muse-glimmer.{key}").as_bytes())?;
+    if value == 0 || value > 1 << 32 { None } else { Some(value as usize) }
+}
+
+fn bool_list(file: &Gguf, key: &str, blocks: usize) -> Option<Vec<bool>> {
+    let pair = file.find(format!("muse-glimmer.{key}").as_bytes())?;
+    if !pair.is_array || pair.kind != 7 {
+        return None;
+    }
+    let flags: Vec<bool> = file.bytes(pair.value).iter().map(|&b| b != 0).collect();
+    if flags.len() == blocks { Some(flags) } else { None }
+}
+
+impl Config {
+    /// Hint for `Workers::reserve` (`[uses, width, inner]`).
+    pub fn work(&self) -> [usize; 3] {
+        [1, self.hidden, self.ffn_size]
+    }
+
+    pub fn read(file: &Gguf) -> Option<Config> {
+        match file.text(b"general.architecture") {
+            Some(span) if file.bytes(span) == b"muse-glimmer" => {}
+            _ => return None,
+        }
+        let blocks = size(file, "block_count")?;
+        let heads = size(file, "attention.head_count")?;
+        let kv_heads = size(file, "attention.head_count_kv")?;
+        let head_size = size(file, "attention.key_length")?;
+        let value_size = size(file, "attention.value_length")?;
+        if heads % kv_heads != 0 || value_size != head_size || head_size % 2 != 0 {
+            return None;
+        }
+        let is_swa = bool_list(file, "attention.sliding_window_pattern", blocks)?;
+        let sliding_window = size(file, "attention.sliding_window")?;
+        let config = Config {
+            blocks,
+            hidden: size(file, "embedding_length")?,
+            ffn_size: size(file, "feed_forward_length")?,
+            heads,
+            kv_heads,
+            head_size,
+            epsilon: file.float(b"muse-glimmer.attention.layer_norm_rms_epsilon")?,
+            post_epsilon: POST_NORM_EPS,
+            rope_base: file.float(b"muse-glimmer.rope.freq_base")?,
+            sliding_window,
+            is_swa,
+            logit_scale: file.float(b"muse-glimmer.logit_scale").unwrap_or(1.0),
+            softcap: file.float(b"muse-glimmer.final_logit_softcapping").unwrap_or(0.0),
+        };
+        Some(config)
+    }
+}

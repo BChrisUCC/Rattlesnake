@@ -1,0 +1,36 @@
+#![dialect(Rust)]
+//! Sandwich RMSNorm, unweighted embedding RMSNorm, and logit scaling + softcapping.
+
+use math::{Held, add_scaled, copy, rms_norm, rms_norm_unweighted, scale, softcap};
+
+/// Applies unweighted RMSNorm to each token embedding row immediately after `token_embd` lookup.
+pub fn norm_embeddings(x: &mut [f32], hidden: usize, epsilon: f32) {
+    rms_norm_unweighted(x, hidden, epsilon);
+}
+
+/// Copies `residual` and applies pre-sublayer RMSNorm (`eps = 1e-5`) to each token row.
+pub fn apply_pre_norm(residual: &[f32], weights: &[f32], hidden: usize, epsilon: f32) -> Held<f32> {
+    let mut out = copy(residual);
+    for row in out.chunks_exact_mut(hidden) {
+        rms_norm(row, weights, hidden, epsilon);
+    }
+    out
+}
+
+/// Applies post-sublayer RMSNorm (`eps = 1e-8`) in place to `sublayer_out` and adds it to `residual`.
+pub fn apply_post_norm_residual(residual: &mut [f32], sublayer_out: &mut [f32], weights: &[f32], hidden: usize, post_epsilon: f32) {
+    for row in sublayer_out.chunks_exact_mut(hidden) {
+        rms_norm(row, weights, hidden, post_epsilon);
+    }
+    add_scaled(residual, sublayer_out, 1.0);
+}
+
+/// Applies `logit_scale` followed by `softcap * tanh(logits / softcap)` in place.
+pub fn finish_logits(logits: &mut [f32], logit_scale: f32, cap: f32) {
+    if logit_scale != 1.0 {
+        scale(logits, logit_scale);
+    }
+    if cap > 0.0 {
+        softcap(logits, cap);
+    }
+}

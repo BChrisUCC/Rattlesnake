@@ -1,12 +1,13 @@
 # What is proved, tested and trusted
 
-**Status: v1.0 + post-v1.0 (2026-12-20).** Update the first table whenever trust boundaries change. "Proved" means that `tools/build.sh //engine/...`
+**Status: v1.0 + post-v1.0 (2026-12-21).** Update the first table whenever trust boundaries change (`python3 tools/check_docs.py` checks that every crate under `engine/` is listed). "Proved" means that `tools/build.sh //engine/...`
 checks it. Every proved crate is also free of overflow, bad indices and other memory errors in our own code.
 
 | Part | Proved | Only tested |
 |---|---|---|
 | `engine/gguf`, the parser | It ends without a panic for any bytes. Every name and value lies in the header. Each tensor has the size that its shape and format give, starts where the last one ended after padding, and ends inside the file | That names and values are read as the format says, and that a wrong offset in the file is refused (`tools/check_gguf.py`) |
 | `engine/files` | No overflow or bad index, no panic | That it reads the right bytes |
+| `engine/shards` | Memory safety only, in the Rust dialect; tensor metadata, file bounds, and host allocations go through proved `engine/gguf`, `engine/files`, and `engine/memory` | That multi-shard models load with exact shapes and reject damaged files (`tools/check_bad_models.py`, model gates) |
 | `engine/kernels`, CPU unpacking and products | Every index is in bounds, for rows of any size | All numbers (`tools/check_kernels.py`) |
 | `engine/memory` | The budget never goes over its limit, and counts exactly. A buffer has the length asked for. Rattle's own `arena` proves that live blocks don't overlap | That an arena refuses when full |
 | `engine/cpu` | No overflow or bad index | That it finds the right cores |
@@ -14,14 +15,14 @@ checks it. Every proved crate is also free of overflow, bad indices and other me
 | `engine/tokenizer` | For any text: no bad index or overflow, each character and each piece ends after it starts and inside the text, and so does each control token that is found | That the tokens are the right ones (`tools/check_tokenizer.py`) |
 | `engine/math`, `engine/chat`, `engine/sampling`, `engine/qwen4` | Memory safety only. They are in Rattle's Rust dialect, where a bad index, a wrong length or an overflow stops the program | All numbers and tokens (`tools/check_math.py`, `check_chat.py`, `check_sampling.py`, `check_qwen4.py`, `check_generation.sh`) |
 | `engine/compute`, `engine/planner`, `engine/cache` | Memory safety only, in the Rust dialect. The planner counts every byte through the proved `engine/memory` budget | The dispatcher's numbers (`tests/compute`), the plans (`tools/check_plan.py`), the cache's choices (`tests/cache`) |
-| `engine/gpu`, memory on the cards | For each copy (`shim_write`, `shim_read`, `shim_write_ahead`) and on-card D2D snapshot copy (`shim_copy`), the device, offset and length fit in the buffer(s) before CUDA is called | That bytes come back the same from both cards (`tests/gpu`), plus `tools/check_ffi.py` (51/51 1:1 signature match between Rattle and CUDA shim) |
+| `engine/gpu`, memory on the cards | For each copy (`shim_write`, `shim_read`, `shim_write_ahead`) and on-card D2D snapshot copy (`shim_copy`), the device, offset and length fit in the buffer(s) before CUDA is called | That bytes come back the same from both cards (`tests/gpu`), plus `tools/check_ffi.py` (59/59 1:1 signature match between Rattle and CUDA shim, including 8 Muse Glimmer kernels) |
 | `engine/gpu`, kernels | Before each launch, that every buffer is as large as the kernel's contract says | The kernels themselves: bit-exact unpacking and products against numpy on both cards (`tools/check_kernels.py`), and the experts' kernels (including `MXFP4` INT8 Tensor Core grouped kernels on `sm_86`) against FP64 sums (`tools/check_experts.py`) |
 | `engine/cards` | Memory safety only, in the Rust dialect | The whole pass against the CPU pass (`tests/cards:compare`), and texts against the official code's (`tools/check_written.py`) |
 | `engine/reuse`, what is kept of earlier texts | Memory safety only, in the Rust dialect. The limit is checked with the proved `engine/memory` budget | That the scores are those of the whole text, and that the limit holds: random chats with a stand-in (`tests/reuse`), both models (`tests/cards:back`), and the server |
 | `engine/json` | For any bytes: no bad index or overflow, and each value ends after it starts and inside the text (including `parse_prefix`) | That the values are the right ones (37,290 valid and 22,070 other texts against Python, `tools/check_web.py`), and that the nesting limit of 64 holds |
-| `engine/grammar` | For any schema or byte stream: no bad index, overflow, or bad bit shift; bounded depth (32), node count (4096), stack (64), cursor count (64), and branch count (32); `set_bit` preserves mask length | JSON and Qwen4-XML compilation and matching, 10,000 negative fuzz inputs + 101 positive random walks (`tests/grammar:check`), 3 planted bugs refused |
+| `engine/grammar` | For any schema or byte stream: no bad index, overflow, or bad bit shift; bounded depth (32), node count (4096), stack (64), cursor count (64), and branch count (32); `set_bit` preserves mask length | JSON, Qwen4-XML, and ATEM-XML compilation and matching, 10,000 negative fuzz inputs + 101 positive random walks (`tests/grammar:check`), 3 planted bugs refused, plus live Muse Glimmer ATEM `strict: true` check |
 | `engine/http` | For any bytes: no bad index or overflow, and lines end inside the request | That heads are read as HTTP says: 33 requests by hand, 146 cut ones, 20,000 random ones (`tools/check_web.py`) |
-| `engine/nemochonk`, `engine/host`, `engine/serve` | Memory safety only, in the Rust dialect | `tools/check_qwen4.py` on both models, `tools/check_server.py` (44/44 on both models), `tools/check_tools.py` (22/22 on both models), `tests/serve:tools` (unit + 20,000 fuzz inputs) |
+| `engine/nemochonk`, `engine/muse_glimmer`, `engine/host`, `engine/serve` | Memory safety only, in the Rust dialect | `tools/check_qwen4.py` on Qwen4/NemoChonk, `tests/muse_glimmer:test_muse_glimmer_cpu` (CPU primitives, real-GGUF smoke, and dual-GPU parity `<= 1.43e-6`), `tools/check_server.py` (44/44 on Qwen4/NemoChonk), `tools/check_tools.py` (22/22), `tools/check_muse_glimmer_server.py` (6/6), `tests/serve:tools` (unit + 20,000 fuzz inputs) |
 | CUDA kernels, scheduling | Not planned | `tools/check_kernels.py`, and the whole pass |
 
 `tools/check_planted.sh` plants bugs in copies of these crates, and each is refused by a proof or the type checker. `tests/rattle_smoke` and `tests/antt_smoke` do the same for Rattle and AnTT themselves.
@@ -56,7 +57,7 @@ trust.
 - **Experts' memory that the cards read on their own** (`shim_pin`, `shim_write_ahead`, the `shim_half_...` calls): the contracts cover the
   sizes only. `Pinned` keeps a shared handle to the bytes, so nothing can change or free them while they are pinned, and its drop waits
   for the copies. That a half of the guest slots is written only after the kernels that read it, and read only after its copies,
-  depends on the order of the calls in `engine/cards/src/grouped.rt`. It is tested through the models' gates, not proved.
+  depends on the order of the calls in `engine/cards/src/grouped.rt` and on deferred `Scratch.pending_move` synchronization in `engine/cards/src/cached.rt`. It is tested through the models' gates and slot read-backs (`tests/cards:check`, 8,164 slots verified with 0 wrong bytes), not proved.
 - **`keep_to` and `lock_memory`** (the shim's `sched_setaffinity` and `mlockall`) only change where threads run and whether
   memory can be swapped out. If Linux refuses the lock, the program warns and goes on.
 - **The caches in 16 and 8 bits** (`shim_store`, `shim_attend`): the buffers' sizes are checked before the call. The shim

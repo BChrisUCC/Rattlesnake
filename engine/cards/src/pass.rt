@@ -13,17 +13,18 @@ use compute::{Expert, Workers};
 use gpu::layers::{AT_ONCE, Kept};
 use gpu::{Buffer, Experts, Matrix, layers};
 use memory::Budget;
-use planner::Plan;
-use qwen4::{Block as Own, Config, LoadError, Model, Trace, expect, look_up_into};
-use std::sync::Arc;
+use planner::{Plan, needs};
+use qwen4::{Config, LoadError, Model, Pool as QwenPool, Trace, expect, look_up_into};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// A block's experts in this computer's memory.
-struct Pool<'a>(&'a Config, Arc<Own>);
+struct Pool<'a>(&'a Config, &'a QwenPool);
 
 impl Source for Pool<'_> {
     #[unconfined]
     fn expert(&self, number: usize) -> Result<Arc<Expert>, LoadError> {
-        self.1.experts.expert(self.0, number)
+        self.1.expert(self.0, number)
     }
 }
 
@@ -43,6 +44,7 @@ struct Block {
     shared_gate: Matrix,
     shared: Experts,
     experts: Cached,
+    pool: Arc<QwenPool>,
 }
 
 pub struct Cards {
@@ -88,11 +90,24 @@ impl CardSequence {
     }
 }
 
+/// Empty slots for Qwen4 experts.
+fn slots(config: &Config, device: i32, count: usize, like: &Expert) -> Result<Experts, CardError> {
+    let gate_len = like.gate.as_ref().map(|g| g.bytes().len()).ok_or(CardError::Place("experts"))?;
+    let (up_len, down_len) = (like.up.bytes().len(), like.down.bytes().len());
+    let buffer = Arc::new(Buffer::new(device, (count * (gate_len + up_len + down_len)) as u64)?);
+    let (hidden, inner) = (config.hidden as u64, config.expert_size as u64);
+    let gate_q = like.gate.as_ref().unwrap().quant();
+    let gates = Matrix::new(buffer.clone(), 0, gate_q, hidden, inner).ok_or(CardError::Place("experts"))?;
+    let ups = Matrix::new(buffer.clone(), (count * gate_len) as u64, like.up.quant(), hidden, inner).ok_or(CardError::Place("experts"))?;
+    let downs = Matrix::new(buffer, (count * (gate_len + up_len)) as u64, like.down.quant(), inner, hidden).ok_or(CardError::Place("experts"))?;
+    Ok(Experts::new(Some(gates), ups, downs, count as u32))
+}
+
 impl Cards {
-    /// `places` has one for each block. The model gives the experts that have no slot, so it has to stay loaded for speed.
+    /// `places` has one for each block.
     #[unconfined]
     pub fn load(model: &mut Model, places: &[Place], batch: usize, context: usize, kept: [Kept; 2]) -> Result<Cards, CardError> {
-        let config = Config::clone(&model.config);
+        let config = Arc::new(Config::clone(&model.config));
         assert!(places.len() == config.blocks && context % config.group == 0);
         let mut devices: Vec<i32> = Vec::new();
         for place in places {
@@ -101,43 +116,110 @@ impl Cards {
             }
         }
         let mut scratch = Vec::new();
+        let mut guests_by_card = Vec::new();
         for &device in &devices {
-            scratch.push(Scratch::new(&config, device, batch, context, places[config.table_block].device == device)?);
+            let own = Scratch::new(&config, device, batch, context, places[config.table_block].device == device)?;
+            guests_by_card.push(own.group.guests.clone());
+            scratch.push(own);
         }
-        let mut blocks = Vec::new();
-        for (number, place) in places.iter().enumerate() {
-            let loader = Loader::new(&model.files, place.device, &format!("blk.{number}."))?;
-            let name = |part: &str| format!("blk.{number}.{part}");
-            let mixer = |part: &str| [name(&format!("{part}_norm.weight")), name(&format!("{part}_down_inject.weight")), name(&format!("{part}_up.weight"))];
-            assert!(place.slots <= config.experts);
-            let first: Vec<usize> = (0..place.slots).collect();
-            let names = |end: &str| [name(&format!("ffn_gate_{end}.weight")), name(&format!("ffn_up_{end}.weight")), name(&format!("ffn_down_{end}.weight"))];
-            blocks.push(Block {
-                card: devices.iter().position(|&device| device == place.device).unwrap(),
-                table: if number == config.table_block { Some(Table::read(&config, &loader, &name)?) } else { None },
-                before_memory: Mixer::read(&config, &loader, mixer("hc_attn"), config.streams)?,
-                memory: if config.is_recurrent[number] {
-                    Memory::Recurrent(Recurrent::read(&config, &loader, &name)?)
-                } else {
-                    Memory::Attention(Attention::read(&config, &loader, &name)?)
-                },
-                before_experts: Mixer::read(&config, &loader, mixer("hc_ffn"), config.streams)?,
-                router: loader.matrix(&name("ffn_gate_inp.weight"), config.hidden, config.experts)?,
-                shared_gate: loader.matrix(&name("ffn_gate_inp_shexp.weight"), config.hidden, 1)?,
-                shared: loader.experts(&config, names("shexp"), 1, &[0])?,
-                experts: Cached::new(place.device, config.experts, place.slots,
-                    if first.is_empty() { None } else { Some(loader.experts(&config, names("exps"), config.experts, &first)?) }, &scratch[devices.iter().position(|&device| device == place.device).unwrap()].group.guests)?,
-            });
+        let files = model.files.clone();
+        let guests_by_card = Arc::new(guests_by_card);
+        let places_arc = Arc::new(places.to_vec());
+        let devices_arc = Arc::new(devices.clone());
+        let next = Arc::new(AtomicUsize::new(0));
+        let results: Arc<Mutex<Vec<Option<Result<(Block, bool), CardError>>>>> =
+            Arc::new(Mutex::new((0..config.blocks).map(|_| None).collect()));
+        let workers = 4usize.min(config.blocks.max(1));
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (config, files, guests_by_card, places_arc, devices_arc, next, results) = (
+                config.clone(),
+                files.clone(),
+                guests_by_card.clone(),
+                places_arc.clone(),
+                devices_arc.clone(),
+                next.clone(),
+                results.clone(),
+            );
+            handles.push(std::thread::spawn(move || loop {
+                let number = next.fetch_add(1, Ordering::Relaxed);
+                if number >= config.blocks {
+                    break;
+                }
+                let load_one = || -> Result<(Block, bool), CardError> {
+                    let place = &places_arc[number];
+                    let card = devices_arc.iter().position(|&device| device == place.device).unwrap();
+                    let loader = Loader::new(&files, place.device, &format!("blk.{number}."))?;
+                    let name = |part: &str| format!("blk.{number}.{part}");
+                    let mixer = |part: &str| [name(&format!("{part}_norm.weight")), name(&format!("{part}_down_inject.weight")), name(&format!("{part}_up.weight"))];
+                    assert!(place.slots <= config.experts);
+                    let pool = Arc::new(QwenPool::read(true, &config, files.clone(), number)?);
+                    let gpu_experts = if place.slots == 0 {
+                        None
+                    } else {
+                        let own = pool.expert(&config, 0)?;
+                        let built = slots(&config, place.device, place.slots, &own)?;
+                        for slot in 0..place.slots {
+                            let own = pool.expert(&config, slot)?;
+                            if !built.fill(slot as u32, own.gate.as_ref().map(|g| g.bytes()), own.up.bytes(), own.down.bytes())? {
+                                return Err(CardError::Place("a slot"));
+                            }
+                        }
+                        Some(built)
+                    };
+                    let mut cached = Cached::new(place.device, config.experts, place.slots, gpu_experts, &guests_by_card[card])?;
+                    let ok = cached.pin_memory(&Pool(&config, &pool))?;
+                    let block = Block {
+                        card,
+                        table: if number == config.table_block { Some(Table::read(&config, &loader, &name)?) } else { None },
+                        before_memory: Mixer::read(&config, &loader, mixer("hc_attn"), config.streams)?,
+                        memory: if config.is_recurrent[number] {
+                            Memory::Recurrent(Recurrent::read(&config, &loader, &name)?)
+                        } else {
+                            Memory::Attention(Attention::read(&config, &loader, &name)?)
+                        },
+                        before_experts: Mixer::read(&config, &loader, mixer("hc_ffn"), config.streams)?,
+                        router: loader.matrix(&name("ffn_gate_inp.weight"), config.hidden, config.experts)?,
+                        shared_gate: loader.matrix(&name("ffn_gate_inp_shexp.weight"), config.hidden, 1)?,
+                        shared: loader.experts(&config, [name("ffn_gate_shexp.weight"), name("ffn_up_shexp.weight"), name("ffn_down_shexp.weight")], 1, &[0])?,
+                        experts: cached,
+                        pool,
+                    };
+                    Ok((block, ok))
+                };
+                let res = load_one();
+                results.lock().unwrap()[number] = Some(res);
+            }));
         }
-        // Memory that the cards read while kernels run.
+        for handle in handles {
+            let _ = handle.join();
+        }
+        let mut blocks = Vec::with_capacity(config.blocks);
         let mut pinned = true;
-        for (number, block) in blocks.iter_mut().enumerate() {
-            pinned &= block.experts.pin(&Pool(&config, model.block(number)?))?;
+        for slot in results.lock().unwrap().iter_mut() {
+            let (block, ok) = slot.take().ok_or(CardError::Place("load thread"))??;
+            pinned &= ok;
+            blocks.push(block);
         }
         let overlaps = std::env::var("RATTLE_OVERLAP").map_or(true, |text| text != "0");
         if overlaps && cut(blocks.iter().map(|block| block.card)).is_some() {
             for block in &mut blocks {
                 block.experts.do_all();
+            }
+        } else {
+            let mut speeds: Vec<Option<f64>> = vec![None; devices.len()];
+            for block in &mut blocks {
+                if block.experts.has_guests_pinned() {
+                    let speed = match speeds[block.card] {
+                        Some(speed) => speed,
+                        None => {
+                            let speed = block.experts.measure_speed(&Pool(&config, &block.pool))?;
+                            speeds[block.card] = Some(speed);
+                            speed
+                        }
+                    };
+                    block.experts.set_least(speed);
+                }
             }
         }
         let device = places[config.blocks - 1].device;
@@ -153,24 +235,29 @@ impl Cards {
             output: loader.matrix("output.weight", config.hidden, model.vocabulary())?,
             scores: Buffer::floats(device, (AT_ONCE as usize * model.vocabulary()) as u64)?,
             vocabulary: model.vocabulary(),
-            config,
+            config: (*config).clone(),
             blocks,
             scratch,
             batch,
             context,
             rooms: [Room::new(sizes), Room::new(sizes)],
             made: Vec::with_capacity(model.vocabulary()),
-            overlaps: std::env::var("RATTLE_OVERLAP").map_or(true, |text| text != "0"),
+            overlaps,
             sizes,
             kept,
         })
     }
 
     #[unconfined]
-    pub fn check_slots(&self, model: &mut Model) -> Result<(usize, usize, usize), CardError> {
+    pub fn check_slots(&self, _model: &mut Model) -> Result<(usize, usize, usize), CardError> {
+        for s in &self.scratch {
+            if s.pending_move {
+                gpu::Half { device: s.x.device(), half: 0 }.ready()?;
+            }
+        }
         let mut sums = (0, 0, 0);
-        for (number, block) in self.blocks.iter().enumerate() {
-            let (all, wrong, lost) = block.experts.check(&Pool(&self.config, model.block(number)?))?;
+        for block in &self.blocks {
+            let (all, wrong, lost) = block.experts.check(&Pool(&self.config, &block.pool))?;
             sums = (sums.0 + all, sums.1 + wrong, sums.2 + lost);
         }
         Ok(sums)
@@ -215,7 +302,7 @@ impl Cards {
         let parts = tokens.chunks(self.batch).count();
         let wanted = |number: usize, part: &[u32]| if all { part.len() } else if number + 1 == parts { 1 } else { 0 };
         let mut done = 0;
-        let whole = self.counts.timer.is_none() && !trace.watches() && model.is_loaded() && self.blocks.iter().all(|block| block.experts.needs_no_help());
+        let whole = self.counts.timer.is_none() && !trace.watches() && self.blocks.iter().all(|block| block.experts.needs_no_help());
         if let (true, Some(cut)) = (whole && self.overlaps, cut(self.blocks.iter().map(|block| block.card))) {
             done = overlapping(tokens.len(), self.batch);
             if done > 0 {
@@ -249,7 +336,7 @@ impl Cards {
             let many = self.blocks[first..].iter().take_while(|block| block.card == card).count();
             set_turns(config, model, before, n, &mut self.scratch[card], room)?;
             run(&fixed, &mut self.blocks[first..first + many], first, &sequence.states[first..first + many], &sequence.recent, &mut self.scratch[card], room,
-                counts, &mut |number| model.block(number), Some(&mut *workers), trace, n, before, wanted > 0)?;
+                counts, Some(&mut *workers), trace, n, before, wanted > 0)?;
             first += many;
             if first < self.blocks.len() {
                 // Through the computer's memory, since the cards can't reach each other.
@@ -271,11 +358,7 @@ impl Cards {
     /// one works on the batch before. The blocks from `cut` on are on the second card. A thread drives each card.
     #[unconfined]
     fn overlap(&mut self, model: &mut Model, sequence: &mut CardSequence, parts: &[(&[u32], usize)], cut: usize) -> Result<(), CardError> {
-        let mut owns = Vec::new();
-        for number in 0..self.blocks.len() {
-            owns.push(model.block(number)?);
-        }
-        let (owns, model) = (&owns, &*model);
+        let model = &*model;
         let config = &self.config;
         let wide = config.hidden * config.streams;
         let fixed = Fixed { config, kept: self.kept, context: self.context };
@@ -300,7 +383,7 @@ impl Cards {
                     let n = tokens.len();
                     look_up(config, model, earlier, tokens, near_room)?;
                     set_turns(config, model, near_before, n, near_scratch, near_room)?;
-                    run(&fixed, near_blocks, 0, near_states, recent, near_scratch, near_room, &mut near_counts, &mut |number| Ok(owns[number].clone()), None,
+                    run(&fixed, near_blocks, 0, near_states, recent, near_scratch, near_room, &mut near_counts, None,
                         &mut Blind, n, near_before, wanted > 0)?;
                     get_floats(&near_scratch.streams, n * wide, &mut near_room.streams, &mut near_room.bytes)
                 },
@@ -312,7 +395,7 @@ impl Cards {
                     let n = tokens.len();
                     let far_before = near_before - n;
                     set_turns(config, model, far_before, n, far_scratch, far_room)?;
-                    run(&fixed, far_blocks, cut, far_states, recent, far_scratch, far_room, &mut far_counts, &mut |number| Ok(owns[number].clone()), None,
+                    run(&fixed, far_blocks, cut, far_states, recent, far_scratch, far_room, &mut far_counts, None,
                         &mut Blind, n, far_before, wanted > 0)?;
                     if wanted > 0 {
                         last.run(config, far_scratch, n)?;
@@ -392,12 +475,16 @@ fn set_turns(config: &Config, model: &Model, before: usize, n: usize, scratch: &
 #[unconfined]
 fn run(
     fixed: &Fixed, blocks: &mut [Block], first: usize, states: &[State], recent_inputs: &Buffer, s: &mut Scratch, room: &mut Room, counts: &mut Counts,
-    own: &mut impl FnMut(usize) -> Result<Arc<Own>, LoadError>, workers: Option<&mut Workers>, trace: &mut impl Trace, n: usize, before: usize, last: bool,
+    workers: Option<&mut Workers>, trace: &mut impl Trace, n: usize, before: usize, last: bool,
 ) -> Result<(), CardError> {
     let mut workers = workers;
     let config = fixed.config;
     let wide = config.hidden * config.streams;
     let device = s.x.device();
+    if s.pending_move {
+        gpu::Half { device, half: 0 }.ready()?;
+        s.pending_move = false;
+    }
     let watches = trace.watches();
     let (h, s4) = (config.hidden as u32, config.streams as u32);
     put_floats(&mut s.streams, &room.streams, &mut room.bytes)?;
@@ -443,7 +530,7 @@ fn run(
         layers::gate_share(&s.shared_scores, &s.shared_shares, n as u32)?;
         block.shared.run(&s.zeros, &s.shared_shares, &s.x, &s.inner, &s.y, n as u32, 1, false)?;
         counts.tick(device, "7 shared expert")?;
-        let pool = Pool(config, own(number)?);
+        let pool = Pool(config, &block.pool);
         let many = n >= FROM;
         // Fetch routing metadata on stream 0 BEFORE launching `experts.run`, because synchronous D2H
         // on stream 0 would otherwise wait for `experts.run` to finish and serialize GPU experts with CPU misses!
@@ -462,6 +549,10 @@ fn run(
         counts.tick(device, "8 choices sent back")?;
         if let Some(experts) = &block.experts.experts {
             if many {
+                if s.pending_move {
+                    gpu::Half { device, half: 0 }.ready()?;
+                    s.pending_move = false;
+                }
                 block.experts.sort(&room.chosen, used, &mut room.sorted);
                 counts.streamed += room.sorted.streamed();
                 s.group.run(&room.sorted, experts, block.experts.guests.as_ref(), &pool, &s.expert_shares, &s.x, &s.inner, &s.y, n, used, config.hidden, true, &mut room.bytes)?;
@@ -479,7 +570,9 @@ fn run(
             layers::add(&s.y, &s.normed, (n * config.hidden) as u32)?;
         }
         counts.tick(device, "9 experts on the CPU")?;
-        block.experts.move_in(moves(n, last), &pool, counts, &mut room.bytes)?;
+        if block.experts.move_in(moves(n, last), &pool, counts, &mut room.bytes)? {
+            s.pending_move = true;
+        }
         counts.tick(device, "9 moving experts")?;
         if watches { trace.see(0, number, "ffn/out", &get(&s.y, n * config.hidden)?); }
         layers::inject(&s.streams, &s.y, &s.shares, n as u32, s4, h)?;
@@ -549,7 +642,16 @@ impl Engine for Qwen4 {
     #[unconfined]
     fn open(paths: &[String], split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64) -> Result<(Qwen4, Option<Plan>), CardError> {
         let mut model = Model::open(paths)?;
-        model.load(&mut Budget::new(ram as usize))?;
+        let Some(needs) = needs(&model.files.headers(), context as u64) else { return Err(CardError::Place("a plan for this model")) };
+        let mut budget = Budget::new(ram as usize);
+        if !budget.reserve(needs.embedding as usize) {
+            return Err(CardError::Load(LoadError::TooLarge { block: 0, needs: needs.embedding, left: budget.left() as u64 }));
+        }
+        for (block, need) in needs.blocks.iter().enumerate() {
+            if !budget.reserve(need.experts as usize) {
+                return Err(CardError::Load(LoadError::TooLarge { block, needs: need.experts, left: budget.left() as u64 }));
+            }
+        }
         let config = &model.config;
         let (places, plan) = match split.by_hand(config.blocks, |_| true) {
             Some(places) => (places, None),

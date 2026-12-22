@@ -1,6 +1,6 @@
 # Exact build commands
 
-Everything below was run on 2026-12-18 unless it says otherwise. Updated 2026-12-20 for v1.0 and post-v1.0 checks.
+Everything below was run on 2026-12-18 unless it says otherwise. Updated 2026-12-21 for v1.0, post-v1.0, and documentation checks.
 
 ## Probes
 ```sh
@@ -41,7 +41,8 @@ echo hello | /mnt/Stuff/Engine/ref/bin/bazel run --distdir=/mnt/Stuff/Engine/ref
 tools/build.sh //engine/... //tests/...          # proves the crates and builds the test programs, exit 0 is the verdict
 tools/dev.sh //engine/kernels:kernels            # a quick proof trial of one crate, with no verdict
 tools/check_planted.sh                           # 19 planted bugs have to be refused (incl. 3 in engine/grammar). With a crate's name, only that crate's
-python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 51 Rattle/CUDA FFI calls
+python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 59 Rattle/CUDA FFI calls
+python3 tools/check_docs.py                      # crate-table completeness, PROGRESS.md chronology, and cross-file markdown sync
 bazel-bin/tests/grammar/check                    # engine/grammar unit + negative/positive fuzz suite
 bazel-bin/tests/serve/tools                      # tool-call parser + json::parse_prefix unit + 20,000 fuzz inputs
 PY=ref/.venv/bin/python
@@ -148,6 +149,20 @@ Each form of the KV cache, first the card's code alone and then a whole model (`
 ```sh
 tools/build.sh //tests/gpu:kv //tests/cards:check && tools/capped.sh 4G bazel-bin/tests/gpu/kv
 KV=f16 tools/capped.sh 40G ref/.venv/bin/python tools/check_qwen4.py bazel-bin/tests/cards/check MODEL_FOLDER tests/golden/qwen4 tests/golden/work_kv --final
+```
+
+## Muse Glimmer 1.5 (30B)
+```sh
+MODEL=/mnt/Stuff/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf
+# CPU primitives + dual-GPU (sm_86 & sm_60) kernel parity + real-GGUF 52-layer smoke:
+tools/build.sh //tests/muse_glimmer:test_muse_glimmer_cpu
+tools/capped.sh 4G bazel-bin/tests/muse_glimmer/test_muse_glimmer_cpu --gpu-parity
+tools/capped.sh 8G bazel-bin/tests/muse_glimmer/test_muse_glimmer_cpu --smoke "$MODEL"
+# Tokenizer gate (inkling2 / GPT-4o pre-tokenizer, 46,922 texts):
+tools/capped.sh 6G ref/.venv/bin/python tools/check_tokenizer.py bazel-bin/tests/tokenizer/tokens "$MODEL" inkling2
+# CLI & live HTTP/SSE server + ATEM strict tool-calling gate:
+tools/capped.sh 36G bazel-bin/app/rattlenode -m "$MODEL" --raw --temp 0 -n 6 -p "The capital of Italy is"
+tools/capped.sh 36G python3 tools/check_muse_glimmer_server.py bazel-bin/app/rattlenode "$MODEL" --backend cpu --ctx-size 512 --batch-size 64 --threads 16 --cache-gib 1
 ```
 
 ## AnTT proof check

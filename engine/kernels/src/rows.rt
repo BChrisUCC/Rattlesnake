@@ -244,3 +244,155 @@ pub fn multiply(quant: Quant, bytes: &[u8], x: &Factor) -> Option<f32> {
         Quant::Iq4Xs => multiply_iq4_xs(bytes, x),
     }
 }
+
+fn multiply4_q8_0(bytes: &[u8], x0: &[f32], x1: &[f32], x2: &[f32], x3: &[f32]) -> Option<[f32; 4]> {
+    let n = x0.len();
+    if x1.len() != n || x2.len() != n || x3.len() != n || n % 32 != 0 || bytes.len() % 34 != 0 || bytes.len() / 34 != n / 32 {
+        return None;
+    }
+    let count = n / 32;
+    let zero = f32x8::splat(0.0);
+    let mut sums = [zero, zero, zero, zero];
+    let mut i = 0;
+    while i < count {
+        let Some(block) = bytes[i * 34..i * 34 + 34].first_chunk::<34>() else { return None };
+        let Some(a0) = x0[i * 32..i * 32 + 32].first_chunk::<32>() else { return None };
+        let Some(a1) = x1[i * 32..i * 32 + 32].first_chunk::<32>() else { return None };
+        let Some(a2) = x2[i * 32..i * 32 + 32].first_chunk::<32>() else { return None };
+        let Some(a3) = x3[i * 32..i * 32 + 32].first_chunk::<32>() else { return None };
+        sums = products::q8_0_x4(block, a0, a1, a2, a3, sums);
+        i += 1;
+    }
+    Some([sums[0].reduce_sum(), sums[1].reduce_sum(), sums[2].reduce_sum(), sums[3].reduce_sum()])
+}
+
+fn multiply4_q6_k(bytes: &[u8], x0: &[f32], x1: &[f32], x2: &[f32], x3: &[f32]) -> Option<[f32; 4]> {
+    let n = x0.len();
+    if x1.len() != n || x2.len() != n || x3.len() != n || n % 256 != 0 || bytes.len() % 210 != 0 || bytes.len() / 210 != n / 256 {
+        return None;
+    }
+    let count = n / 256;
+    let zero = f32x8::splat(0.0);
+    let mut sums = [zero, zero, zero, zero];
+    let mut i = 0;
+    while i < count {
+        let Some(block) = bytes[i * 210..i * 210 + 210].first_chunk::<210>() else { return None };
+        let Some(a0) = x0[i * 256..i * 256 + 256].first_chunk::<256>() else { return None };
+        let Some(a1) = x1[i * 256..i * 256 + 256].first_chunk::<256>() else { return None };
+        let Some(a2) = x2[i * 256..i * 256 + 256].first_chunk::<256>() else { return None };
+        let Some(a3) = x3[i * 256..i * 256 + 256].first_chunk::<256>() else { return None };
+        sums = products::q6_k_x4(block, a0, a1, a2, a3, sums);
+        i += 1;
+    }
+    Some([sums[0].reduce_sum(), sums[1].reduce_sum(), sums[2].reduce_sum(), sums[3].reduce_sum()])
+}
+
+/// A row's product with 4 vectors at once (unpacks Q8_0 / Q6_K blocks once per 4 inputs).
+pub fn multiply4(quant: Quant, bytes: &[u8], x0: &Factor, x1: &Factor, x2: &Factor, x3: &Factor) -> Option<[f32; 4]> {
+    match quant {
+        Quant::Q8_0 => multiply4_q8_0(bytes, x0.numbers.as_slice(), x1.numbers.as_slice(), x2.numbers.as_slice(), x3.numbers.as_slice()),
+        Quant::Q6K => multiply4_q6_k(bytes, x0.numbers.as_slice(), x1.numbers.as_slice(), x2.numbers.as_slice(), x3.numbers.as_slice()),
+        _ => Some([
+            multiply(quant, bytes, x0)?,
+            multiply(quant, bytes, x1)?,
+            multiply(quant, bytes, x2)?,
+            multiply(quant, bytes, x3)?,
+        ]),
+    }
+}
+
+fn multiply8_q8_0(
+    bytes: &[u8],
+    x0: &[f32], x1: &[f32], x2: &[f32], x3: &[f32],
+    x4: &[f32], x5: &[f32], x6: &[f32], x7: &[f32],
+) -> Option<[f32; 8]> {
+    let n = x0.len();
+    if x1.len() != n || x2.len() != n || x3.len() != n
+        || x4.len() != n || x5.len() != n || x6.len() != n || x7.len() != n
+        || n % 32 != 0 || bytes.len() % 34 != 0 || bytes.len() / 34 != n / 32
+    {
+        return None;
+    }
+    let count = n / 32;
+    let zero = f32x8::splat(0.0);
+    let mut sums = [zero, zero, zero, zero, zero, zero, zero, zero];
+    let mut i = 0;
+    while i < count {
+        let Some(block) = bytes[i * 34..i * 34 + 34].first_chunk::<34>() else { return None };
+        let Some(a0) = x0[i * 32..i * 32 + 32].first_chunk::<32>() else { return None };
+        let Some(a1) = x1[i * 32..i * 32 + 32].first_chunk::<32>() else { return None };
+        let Some(a2) = x2[i * 32..i * 32 + 32].first_chunk::<32>() else { return None };
+        let Some(a3) = x3[i * 32..i * 32 + 32].first_chunk::<32>() else { return None };
+        let Some(a4) = x4[i * 32..i * 32 + 32].first_chunk::<32>() else { return None };
+        let Some(a5) = x5[i * 32..i * 32 + 32].first_chunk::<32>() else { return None };
+        let Some(a6) = x6[i * 32..i * 32 + 32].first_chunk::<32>() else { return None };
+        let Some(a7) = x7[i * 32..i * 32 + 32].first_chunk::<32>() else { return None };
+        sums = products::q8_0_x8(block, a0, a1, a2, a3, a4, a5, a6, a7, sums);
+        i += 1;
+    }
+    Some([
+        sums[0].reduce_sum(), sums[1].reduce_sum(), sums[2].reduce_sum(), sums[3].reduce_sum(),
+        sums[4].reduce_sum(), sums[5].reduce_sum(), sums[6].reduce_sum(), sums[7].reduce_sum(),
+    ])
+}
+
+fn multiply8_q6_k(
+    bytes: &[u8],
+    x0: &[f32], x1: &[f32], x2: &[f32], x3: &[f32],
+    x4: &[f32], x5: &[f32], x6: &[f32], x7: &[f32],
+) -> Option<[f32; 8]> {
+    let n = x0.len();
+    if x1.len() != n || x2.len() != n || x3.len() != n
+        || x4.len() != n || x5.len() != n || x6.len() != n || x7.len() != n
+        || n % 256 != 0 || bytes.len() % 210 != 0 || bytes.len() / 210 != n / 256
+    {
+        return None;
+    }
+    let count = n / 256;
+    let zero = f32x8::splat(0.0);
+    let mut sums = [zero, zero, zero, zero, zero, zero, zero, zero];
+    let mut i = 0;
+    while i < count {
+        let Some(block) = bytes[i * 210..i * 210 + 210].first_chunk::<210>() else { return None };
+        let Some(a0) = x0[i * 256..i * 256 + 256].first_chunk::<256>() else { return None };
+        let Some(a1) = x1[i * 256..i * 256 + 256].first_chunk::<256>() else { return None };
+        let Some(a2) = x2[i * 256..i * 256 + 256].first_chunk::<256>() else { return None };
+        let Some(a3) = x3[i * 256..i * 256 + 256].first_chunk::<256>() else { return None };
+        let Some(a4) = x4[i * 256..i * 256 + 256].first_chunk::<256>() else { return None };
+        let Some(a5) = x5[i * 256..i * 256 + 256].first_chunk::<256>() else { return None };
+        let Some(a6) = x6[i * 256..i * 256 + 256].first_chunk::<256>() else { return None };
+        let Some(a7) = x7[i * 256..i * 256 + 256].first_chunk::<256>() else { return None };
+        sums = products::q6_k_x8(block, a0, a1, a2, a3, a4, a5, a6, a7, sums);
+        i += 1;
+    }
+    Some([
+        sums[0].reduce_sum(), sums[1].reduce_sum(), sums[2].reduce_sum(), sums[3].reduce_sum(),
+        sums[4].reduce_sum(), sums[5].reduce_sum(), sums[6].reduce_sum(), sums[7].reduce_sum(),
+    ])
+}
+
+/// A row's product with 8 vectors at once (unpacks Q8_0 / Q6_K blocks once per 8 inputs).
+pub fn multiply8(
+    quant: Quant,
+    bytes: &[u8],
+    x0: &Factor, x1: &Factor, x2: &Factor, x3: &Factor,
+    x4: &Factor, x5: &Factor, x6: &Factor, x7: &Factor,
+) -> Option<[f32; 8]> {
+    match quant {
+        Quant::Q8_0 => multiply8_q8_0(
+            bytes,
+            x0.numbers.as_slice(), x1.numbers.as_slice(), x2.numbers.as_slice(), x3.numbers.as_slice(),
+            x4.numbers.as_slice(), x5.numbers.as_slice(), x6.numbers.as_slice(), x7.numbers.as_slice(),
+        ),
+        Quant::Q6K => multiply8_q6_k(
+            bytes,
+            x0.numbers.as_slice(), x1.numbers.as_slice(), x2.numbers.as_slice(), x3.numbers.as_slice(),
+            x4.numbers.as_slice(), x5.numbers.as_slice(), x6.numbers.as_slice(), x7.numbers.as_slice(),
+        ),
+        _ => {
+            let a = multiply4(quant, bytes, x0, x1, x2, x3)?;
+            let b = multiply4(quant, bytes, x4, x5, x6, x7)?;
+            Some([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+        }
+    }
+}

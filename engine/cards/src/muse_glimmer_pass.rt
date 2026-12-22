@@ -1,0 +1,825 @@
+#![dialect(Rust)]
+//! Dual-GPU + CPU hybrid forward pass for Muse Glimmer 1.5 (30B).
+//!
+//! Places as many contiguous blocks as fit on GPU 0 (RTX 3060 Ti), then GPU 1 (Tesla P100),
+//! and runs the remaining blocks + output head on CPU in RAM (strict zero-swap budget).
+
+use crate::arrange::SPARE;
+use crate::block::{CardError, put};
+use crate::engine::{Counts, Engine, Place, Split};
+use crate::room::{Room, Sizes, get_floats, put_floats};
+use compute::{Matrix as CpuMatrix, Workers, factors};
+use gguf::Quant;
+use gpu::layers::Kept;
+use gpu::{Buffer, Matrix as GpuMatrix, muse_glimmer as kernels};
+use math::{Rope, rms_norm};
+use memory::Budget;
+use muse_glimmer::{
+    AttentionState, Block as CpuBlock, Config, Model as CpuModel, POST_NORM_EPS,
+    apply_post_norm_residual, apply_pre_norm, finish_logits, norm_embeddings,
+};
+use planner::Plan;
+use shards::{Files, Trace};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Packs Q8_0 rows into split format (all int8 weights first, then all fp16 scales) for GPU Tensor Cores.
+/// Parallelizes across 4 threads for matrices >= 16 MiB.
+#[unconfined]
+fn split_q8_0(bytes: &[u8], blocks: usize) -> Option<Vec<u8>> {
+    let row = blocks * 34;
+    if row == 0 || bytes.len() % row != 0 {
+        return None;
+    }
+    let rows = bytes.len() / row;
+    let mut out = vec![0u8; bytes.len()];
+    let split_chunk = |src_chunk: &[u8], dst_chunk: &mut [u8]| {
+        for (src, dst) in src_chunk.chunks_exact(row).zip(dst_chunk.chunks_exact_mut(row)) {
+            let (nums, scales) = dst.split_at_mut(blocks * 32);
+            for (i, blk) in src.chunks_exact(34).enumerate() {
+                scales[2 * i..2 * i + 2].copy_from_slice(&blk[0..2]);
+                nums[32 * i..32 * i + 32].copy_from_slice(&blk[2..34]);
+            }
+        }
+    };
+    if bytes.len() >= (16 << 20) && rows >= 8 {
+        let workers = 2usize;
+        let rows_per = rows.div_ceil(workers);
+        let chunk_bytes = rows_per * row;
+        std::thread::scope(|s| {
+            for (src_c, dst_c) in bytes.chunks(chunk_bytes).zip(out.chunks_mut(chunk_bytes)) {
+                s.spawn(move || split_chunk(src_c, dst_c));
+            }
+        });
+    } else {
+        split_chunk(bytes, &mut out);
+    }
+    Some(out)
+}
+
+struct StagedMatrix {
+    quant: Quant,
+    is_split: bool,
+    cols: u64,
+    rows: u64,
+    bytes: Vec<u8>,
+}
+
+struct StagedGpuBlock {
+    number: usize,
+    norms: Vec<f32>,
+    matrices: [StagedMatrix; 8],
+}
+
+#[unconfined]
+fn stage_gpu_block(config: &Config, files: &Files, number: usize) -> Result<StagedGpuBlock, CardError> {
+    let b = format!("blk.{number}.");
+    let q_width = config.heads * config.head_size;
+    let kv_width = config.kv_heads * config.head_size;
+
+    let mut norms = Vec::with_capacity(config.hidden * 4 + config.head_size * 2);
+    norms.extend_from_slice(&files.numbers(&format!("{b}attn_norm.weight"), config.hidden, 1)?);
+    norms.extend_from_slice(&files.numbers(&format!("{b}post_attention_norm.weight"), config.hidden, 1)?);
+    norms.extend_from_slice(&files.numbers(&format!("{b}ffn_norm.weight"), config.hidden, 1)?);
+    norms.extend_from_slice(&files.numbers(&format!("{b}post_ffw_norm.weight"), config.hidden, 1)?);
+    norms.extend_from_slice(&files.numbers(&format!("{b}attn_q_norm.weight"), config.head_size, 1)?);
+    norms.extend_from_slice(&files.numbers(&format!("{b}attn_k_norm.weight"), config.head_size, 1)?);
+
+    let load_m = |name: &str, cols: usize, rows: usize| -> Result<StagedMatrix, CardError> {
+        let (quant, mut bytes) = files.packed(name, cols, rows, 1)?;
+        let is_split = if quant == Quant::Q8_0 {
+            if let Some(s) = split_q8_0(&bytes, cols / 32) {
+                bytes = s;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        Ok(StagedMatrix { quant, is_split, cols: cols as u64, rows: rows as u64, bytes })
+    };
+
+    let matrices = [
+        load_m(&format!("{b}attn_q.weight"), config.hidden, q_width)?,
+        load_m(&format!("{b}attn_k.weight"), config.hidden, kv_width)?,
+        load_m(&format!("{b}attn_v.weight"), config.hidden, kv_width)?,
+        load_m(&format!("{b}attn_gate.weight"), config.hidden, q_width)?,
+        load_m(&format!("{b}attn_output.weight"), q_width, config.hidden)?,
+        load_m(&format!("{b}ffn_gate.weight"), config.hidden, config.ffn_size)?,
+        load_m(&format!("{b}ffn_up.weight"), config.hidden, config.ffn_size)?,
+        load_m(&format!("{b}ffn_down.weight"), config.ffn_size, config.hidden)?,
+    ];
+    Ok(StagedGpuBlock { number, norms, matrices })
+}
+
+struct GpuBlock {
+    device: i32,
+    /// All 6 norm vectors packed in one GPU buffer:
+    /// `[attn_norm(H), post_attn(H), ffn_norm(H), post_ffw(H), q_norm(D), k_norm(D)]`.
+    norms: Buffer,
+    off_attn_norm: u32,
+    off_post_attn: u32,
+    off_ffn_norm: u32,
+    off_post_ffw: u32,
+    off_q_norm: u32,
+    off_k_norm: u32,
+    attn_q: GpuMatrix,
+    attn_k: GpuMatrix,
+    attn_v: GpuMatrix,
+    attn_gate: GpuMatrix,
+    attn_output: GpuMatrix,
+    ffn_gate: GpuMatrix,
+    ffn_up: GpuMatrix,
+    ffn_down: GpuMatrix,
+}
+
+impl GpuBlock {
+    #[unconfined]
+    fn upload(config: &Config, device: i32, staged: StagedGpuBlock) -> Result<GpuBlock, CardError> {
+        let mut norms = Buffer::floats(device, staged.norms.len() as u64)?;
+        put(&mut norms, &staged.norms)?;
+        let step = 256u64;
+        let total: u64 = staged.matrices.iter().map(|m| (m.bytes.len() as u64).next_multiple_of(step)).sum();
+        let room = Arc::new(Buffer::new(device, total)?);
+        let mut at = 0u64;
+        let mut built = Vec::with_capacity(8);
+        for m in staged.matrices {
+            if !room.write(at, &m.bytes)? {
+                return Err(CardError::Place("muse_glimmer upload"));
+            }
+            let mat = GpuMatrix::new(room.clone(), at, m.quant, m.cols, m.rows);
+            let mat = (if m.is_split { mat.and_then(|x| x.is_split()) } else { mat }).ok_or(CardError::Place("muse_glimmer matrix"))?;
+            built.push(mat);
+            at += (m.bytes.len() as u64).next_multiple_of(step);
+        }
+        let mut it = built.into_iter();
+        let h = config.hidden as u32;
+        let d = config.head_size as u32;
+        Ok(GpuBlock {
+            device,
+            norms,
+            off_attn_norm: 0,
+            off_post_attn: h,
+            off_ffn_norm: 2 * h,
+            off_post_ffw: 3 * h,
+            off_q_norm: 4 * h,
+            off_k_norm: 4 * h + d,
+            attn_q: it.next().unwrap(),
+            attn_k: it.next().unwrap(),
+            attn_v: it.next().unwrap(),
+            attn_gate: it.next().unwrap(),
+            attn_output: it.next().unwrap(),
+            ffn_gate: it.next().unwrap(),
+            ffn_up: it.next().unwrap(),
+            ffn_down: it.next().unwrap(),
+        })
+    }
+}
+
+enum PlacedBlock {
+    Gpu(GpuBlock),
+    Cpu(Arc<CpuBlock>),
+}
+
+struct GpuScratch {
+    device: i32,
+    hidden: Buffer,
+    normed: Buffer,
+    sub: Buffer,
+    k: Buffer,
+    v: Buffer,
+    attn_out: Buffer,
+    /// Shared across attention (`q`) and FFN (`ffn_gate`), since lifetimes never overlap (`ffn_size >= q_width`).
+    ffn_gate: Buffer,
+    /// Shared across attention (`gate`) and FFN (`ffn_up`), since lifetimes never overlap (`ffn_size >= q_width`).
+    ffn_up: Buffer,
+}
+
+impl GpuScratch {
+    #[unconfined]
+    fn new(device: i32, config: &Config, batch: usize) -> Result<GpuScratch, CardError> {
+        let q_width = config.heads * config.head_size;
+        let kv_width = config.kv_heads * config.head_size;
+        let shared = config.ffn_size.max(q_width);
+        Ok(GpuScratch {
+            device,
+            hidden: Buffer::floats(device, (batch * config.hidden) as u64)?,
+            normed: Buffer::floats(device, (batch * config.hidden) as u64)?,
+            sub: Buffer::floats(device, (batch * config.hidden) as u64)?,
+            k: Buffer::floats(device, (batch * kv_width) as u64)?,
+            v: Buffer::floats(device, (batch * kv_width) as u64)?,
+            attn_out: Buffer::floats(device, (batch * q_width) as u64)?,
+            ffn_gate: Buffer::floats(device, (batch * shared) as u64)?,
+            ffn_up: Buffer::floats(device, (batch * shared) as u64)?,
+        })
+    }
+
+    fn bytes(config: &Config, batch: usize) -> u64 {
+        let q_width = config.heads * config.head_size;
+        let kv_width = config.kv_heads * config.head_size;
+        let shared = config.ffn_size.max(q_width);
+        let floats = batch * (config.hidden * 3 + q_width + kv_width * 2 + shared * 2);
+        (floats as u64) * 4 + (16 << 20)
+    }
+}
+
+struct GpuKv {
+    k: Buffer,
+    v: Buffer,
+}
+
+enum BlockState {
+    Gpu(GpuKv),
+    Cpu(AttentionState),
+}
+
+pub struct MuseGlimmerSequence {
+    tokens: usize,
+    states: Vec<BlockState>,
+}
+
+pub struct MuseGlimmerCopy {
+    tokens: usize,
+    kv_bytes: Vec<(Vec<u8>, Vec<u8>)>,
+    cpu_states: Vec<Option<AttentionState>>,
+}
+
+pub struct MuseGlimmer {
+    config: Arc<Config>,
+    files: Arc<Files>,
+    rope: Rope,
+    places: Vec<Place>,
+    blocks: Vec<PlacedBlock>,
+    scratches: Vec<GpuScratch>,
+    output_norm: Arc<Vec<f32>>,
+    output: Arc<CpuMatrix>,
+    counts: Counts,
+    batch: usize,
+    context: usize,
+    vocabulary: usize,
+    room: Room,
+    crossing: usize,
+}
+
+#[unconfined]
+fn block_weight_bytes(files: &Files, number: usize) -> u64 {
+    let prefix = format!("blk.{number}.");
+    let mut total = 0u64;
+    for header in files.headers() {
+        for tensor in header.tensors() {
+            if let Some(name) = header.bytes_if_in(tensor.name) {
+                if name.starts_with(prefix.as_bytes()) {
+                    total = total.saturating_add(tensor.size);
+                }
+            }
+        }
+    }
+    total
+}
+
+impl MuseGlimmer {
+    #[unconfined]
+    fn scratch_for(&mut self, device: i32) -> &mut GpuScratch {
+        self.scratches.iter_mut().find(|s| s.device == device).expect("scratch for device")
+    }
+}
+
+impl Engine for MuseGlimmer {
+    type Sequence = MuseGlimmerSequence;
+    type Mark = usize;
+    type Snap = usize;
+    type Copy = MuseGlimmerCopy;
+
+    #[unconfined]
+    fn open(
+        paths: &[String], split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64,
+    ) -> Result<(MuseGlimmer, Option<Plan>), CardError> {
+        if kept != [Kept::F32; 2] {
+            return Err(CardError::Place("Muse Glimmer currently requires F32 KV cache"));
+        }
+        let mut cpu_model = CpuModel::open(paths)?;
+        let config = cpu_model.config.clone();
+        let files = cpu_model.files.clone();
+        let vocabulary = cpu_model.vocabulary();
+        // Cap per-GPU scratch batch to 128 to maximize GPU block residency (~38 MiB/card scratch).
+        let batch = batch.max(1).min(context.max(1)).min(128);
+        let kv_width = config.kv_heads * config.head_size;
+        let kv_per_block = (context as u64) * (kv_width as u64) * 2 * 4;
+        let scratch_bytes = GpuScratch::bytes(&config, batch);
+        let spare = (SPARE / 2).min(48 << 20);
+
+        let cards = gpu::cards()?;
+        let devices: Vec<i32> = match split {
+            Split::Planned { only: Some(dev) } => vec![dev],
+            _ => cards.iter().map(|c| c.device).collect(),
+        };
+        let mut free_vram: Vec<(i32, u64)> = Vec::new();
+        for &dev in &devices {
+            if let Some(card) = cards.iter().find(|c| c.device == dev) {
+                let usable = card.free.saturating_sub(spare + scratch_bytes);
+                free_vram.push((dev, usable));
+            }
+        }
+
+        // Greedy contiguous hybrid placement: GPU 0 -> GPU 1 -> CPU RAM (-1).
+        let mut places: Vec<Place> = Vec::with_capacity(config.blocks);
+        let mut card_idx = 0usize;
+        let mut used_on_card = 0u64;
+        let hand_first = match split {
+            Split::ByHand { first, .. } => Some(first),
+            _ => None,
+        };
+        let mut cpu_ram_needed = 0u64;
+
+        for number in 0..config.blocks {
+            // Packed single matrix buffer + single norm buffer (~2 MiB CUDA rounding total per block).
+            let need = block_weight_bytes(&files, number) + kv_per_block + (2 << 20);
+            if let Some(first) = hand_first {
+                if number == first && card_idx == 0 && free_vram.len() > 1 {
+                    card_idx = 1;
+                    used_on_card = 0;
+                }
+            }
+            let mut assigned = -1i32;
+            while card_idx < free_vram.len() {
+                let (dev, cap) = free_vram[card_idx];
+                if used_on_card + need <= cap {
+                    used_on_card += need;
+                    assigned = dev;
+                    break;
+                }
+                card_idx += 1;
+                used_on_card = 0;
+            }
+            if assigned < 0 {
+                cpu_ram_needed += block_weight_bytes(&files, number) + kv_per_block;
+            }
+            places.push(Place { device: assigned, slots: 0 });
+        }
+
+        let output_norm = cpu_model.final_norm()?;
+        let output = cpu_model.output()?;
+        cpu_ram_needed += output.bytes().len() as u64;
+
+        let mut budget = Budget::new(ram as usize);
+        if !budget.reserve(cpu_ram_needed as usize) {
+            return Err(CardError::Place("not enough RAM for CPU overflow blocks and output weights"));
+        }
+
+        // Allocate one GpuScratch per active GPU device.
+        let mut active_devs: Vec<i32> = Vec::new();
+        for p in &places {
+            if p.device >= 0 && !active_devs.contains(&p.device) {
+                active_devs.push(p.device);
+            }
+        }
+        let mut scratches = Vec::with_capacity(active_devs.len());
+        for &dev in &active_devs {
+            scratches.push(GpuScratch::new(dev, &config, batch)?);
+        }
+
+        // Load GPU 0 blocks, GPU 1 blocks, CPU blocks, and output head concurrently in parallel.
+        let prof = std::env::var_os("RATTLE_PROFILE").is_some();
+        let t_load = Instant::now();
+        let mut crossing = 0usize;
+        let mut prev_dev: Option<i32> = None;
+        for place in &places {
+            if let Some(prev) = prev_dev {
+                if prev != place.device {
+                    crossing += config.hidden * 4;
+                }
+            }
+            prev_dev = Some(place.device);
+        }
+
+        let gpu0_ids: Vec<usize> = places.iter().enumerate().filter(|(_, p)| p.device == 0).map(|(i, _)| i).collect();
+        let gpu1_ids: Vec<usize> = places.iter().enumerate().filter(|(_, p)| p.device == 1).map(|(i, _)| i).collect();
+        let other_gpu_ids: Vec<(usize, i32)> = places.iter().enumerate().filter(|(_, p)| p.device >= 2).map(|(i, p)| (i, p.device)).collect();
+        let cpu_ids: Vec<usize> = places.iter().enumerate().filter(|(_, p)| p.device < 0).map(|(i, _)| i).collect();
+        let (gpu0_n, gpu1_n, cpu_n) = (gpu0_ids.len(), gpu1_ids.len(), cpu_ids.len());
+
+        let load_gpu_pipelined = |dev: i32, ids: Vec<usize>| -> Result<(Vec<(usize, PlacedBlock)>, f64, f64, f64), CardError> {
+            let t = Instant::now();
+            if ids.is_empty() {
+                return Ok((Vec::new(), 0.0, 0.0, 0.0));
+            }
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(StagedGpuBlock, f64), CardError>>(2);
+            let cfg_ref = &config;
+            let files_ref = &files;
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let ids_ref = &ids;
+            let producers = ids.len().min(3);
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(producers);
+                for _ in 0..producers {
+                    let tx_c = tx.clone();
+                    let next_ref = &next_idx;
+                    handles.push(s.spawn(move || {
+                        let mut st_tot = 0.0f64;
+                        loop {
+                            let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= ids_ref.len() {
+                                break;
+                            }
+                            let num = ids_ref[i];
+                            let ts = Instant::now();
+                            let res = stage_gpu_block(cfg_ref, files_ref, num);
+                            let dt = ts.elapsed().as_secs_f64();
+                            st_tot += dt;
+                            let is_err = res.is_err();
+                            if tx_c.send(res.map(|b| (b, dt))).is_err() || is_err {
+                                break;
+                            }
+                        }
+                        st_tot
+                    }));
+                }
+                drop(tx);
+                let mut out = Vec::new();
+                let mut up_tot = 0.0f64;
+                while let Ok(staged) = rx.recv() {
+                    let (staged, _) = staged?;
+                    let num = staged.number;
+                    let tu = Instant::now();
+                    out.push((num, PlacedBlock::Gpu(GpuBlock::upload(cfg_ref, dev, staged)?)));
+                    up_tot += tu.elapsed().as_secs_f64();
+                }
+                let mut st_max = 0.0f64;
+                for h in handles {
+                    st_max = st_max.max(h.join().unwrap());
+                }
+                Ok((out, t.elapsed().as_secs_f64(), st_max, up_tot))
+            })
+        };
+
+        let (r_gpu0, r_gpu1, r_other, r_cpu) = std::thread::scope(|s| {
+            let cfg_ref = &config;
+            let files_ref = &files;
+            let h0 = s.spawn(|| load_gpu_pipelined(0, gpu0_ids));
+            let h1 = s.spawn(|| load_gpu_pipelined(1, gpu1_ids));
+            let ho = s.spawn(move || -> Result<Vec<(usize, PlacedBlock)>, CardError> {
+                let mut out = Vec::with_capacity(other_gpu_ids.len());
+                for (num, dev) in other_gpu_ids {
+                    let staged = stage_gpu_block(cfg_ref, files_ref, num)?;
+                    out.push((num, PlacedBlock::Gpu(GpuBlock::upload(cfg_ref, dev, staged)?)));
+                }
+                Ok(out)
+            });
+            let hc = s.spawn(move || -> Result<(Vec<(usize, PlacedBlock)>, f64), CardError> {
+                let t = Instant::now();
+                let mut out = Vec::with_capacity(cpu_ids.len());
+                for num in cpu_ids {
+                    out.push((num, PlacedBlock::Cpu(CpuModel::load_block(cfg_ref, files_ref, num)?)));
+                }
+                Ok((out, t.elapsed().as_secs_f64()))
+            });
+            (h0.join().unwrap(), h1.join().unwrap(), ho.join().unwrap(), hc.join().unwrap())
+        });
+        let (v0, t_gpu0, st0, up0) = r_gpu0?;
+        let (v1, t_gpu1, st1, up1) = r_gpu1?;
+        let vo = r_other?;
+        let (vc, t_cpu) = r_cpu?;
+
+        let mut slots: Vec<Option<PlacedBlock>> = (0..config.blocks).map(|_| None).collect();
+        for (i, b) in v0.into_iter().chain(v1).chain(vo).chain(vc) {
+            slots[i] = Some(b);
+        }
+        let blocks: Vec<PlacedBlock> = slots.into_iter().map(|b| b.unwrap()).collect();
+        if prof {
+            eprintln!(
+                "[profile open] blocks: gpu0={gpu0_n} ({t_gpu0:.2}s st={st0:.2}s up={up0:.2}s) gpu1={gpu1_n} ({t_gpu1:.2}s st={st1:.2}s up={up1:.2}s) cpu={cpu_n} ({t_cpu:.2}s) wall={:.2}s",
+                t_load.elapsed().as_secs_f64()
+            );
+        }
+
+        let sizes = Sizes {
+            batch,
+            wide: config.hidden,
+            experts: 1,
+            used: 1,
+            width: config.hidden,
+            inner: config.ffn_size,
+            vocabulary,
+        };
+        let rope = Rope::new(config.rope_base as f64, config.head_size);
+        Ok((
+            MuseGlimmer {
+                config,
+                files,
+                rope,
+                places,
+                blocks,
+                scratches,
+                output_norm,
+                output,
+                counts: Counts::default(),
+                batch,
+                context,
+                vocabulary,
+                room: Room::new(sizes),
+                crossing,
+            },
+            None,
+        ))
+    }
+
+    fn places(&self) -> &[Place] { &self.places }
+    fn context(&self) -> usize { self.context }
+    fn crossing(&self) -> usize { self.crossing }
+    fn vocabulary(&self) -> usize { self.vocabulary }
+    fn counts(&mut self) -> &mut Counts { &mut self.counts }
+    fn scores(&self) -> &[f32] { &self.room.scores }
+
+    fn reserve(&self, workers: &mut Workers) {
+        workers.reserve(self.batch, self.batch, self.batch, self.config.hidden, self.config.ffn_size);
+    }
+
+    #[unconfined]
+    fn sequence(&self) -> Result<MuseGlimmerSequence, CardError> {
+        let kv_width = self.config.kv_heads * self.config.head_size;
+        let kv_floats = (self.context * kv_width) as u64;
+        let mut states = Vec::with_capacity(self.config.blocks);
+        for place in &self.places {
+            if place.device >= 0 {
+                let k = Buffer::floats(place.device, kv_floats)?;
+                let v = Buffer::floats(place.device, kv_floats)?;
+                states.push(BlockState::Gpu(GpuKv { k, v }));
+            } else {
+                states.push(BlockState::Cpu(AttentionState::new(&self.config, self.context)));
+            }
+        }
+        Ok(MuseGlimmerSequence { tokens: 0, states })
+    }
+
+    #[unconfined]
+    fn mark(&self, sequence: &MuseGlimmerSequence) -> Result<usize, CardError> {
+        Ok(sequence.tokens)
+    }
+
+    #[unconfined]
+    fn go_back(&self, sequence: &mut MuseGlimmerSequence, mark: &usize) -> Result<(), CardError> {
+        let target = *mark;
+        if target > sequence.tokens {
+            return Err(CardError::TooLong);
+        }
+        sequence.tokens = target;
+        for state in &mut sequence.states {
+            if let BlockState::Cpu(cpu_st) = state {
+                if target <= cpu_st.tokens {
+                    cpu_st.truncate(target);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn snap_save(&self, sequence: &MuseGlimmerSequence, snap: &mut Option<usize>) -> Result<(), CardError> {
+        *snap = Some(sequence.tokens);
+        Ok(())
+    }
+
+    #[unconfined]
+    fn snap_restore(&self, sequence: &mut MuseGlimmerSequence, snap: &usize) -> Result<(), CardError> {
+        self.go_back(sequence, snap)
+    }
+
+    #[unconfined]
+    fn copy(&self, sequence: &MuseGlimmerSequence, tokens: usize) -> Result<MuseGlimmerCopy, CardError> {
+        if tokens > sequence.tokens {
+            return Err(CardError::TooLong);
+        }
+        let kv_width = self.config.kv_heads * self.config.head_size;
+        let byte_len = tokens * kv_width * 4;
+        let mut kv_bytes = Vec::with_capacity(self.config.blocks);
+        let mut cpu_states = Vec::with_capacity(self.config.blocks);
+        for state in &sequence.states {
+            match state {
+                BlockState::Gpu(kv) => {
+                    let mut kb = vec![0u8; byte_len];
+                    let mut vb = vec![0u8; byte_len];
+                    if byte_len > 0 {
+                        kv.k.read(0, &mut kb)?;
+                        kv.v.read(0, &mut vb)?;
+                    }
+                    kv_bytes.push((kb, vb));
+                    cpu_states.push(None);
+                }
+                BlockState::Cpu(st) => {
+                    kv_bytes.push((Vec::new(), Vec::new()));
+                    cpu_states.push(Some(st.copy(tokens)));
+                }
+            }
+        }
+        Ok(MuseGlimmerCopy { tokens, kv_bytes, cpu_states })
+    }
+
+    #[unconfined]
+    fn put_back(&self, sequence: &mut MuseGlimmerSequence, copy: &MuseGlimmerCopy) -> Result<(), CardError> {
+        sequence.tokens = copy.tokens;
+        for (idx, state) in sequence.states.iter_mut().enumerate() {
+            match state {
+                BlockState::Gpu(kv) => {
+                    let (kb, vb) = &copy.kv_bytes[idx];
+                    if !kb.is_empty() {
+                        kv.k.write(0, kb)?;
+                        kv.v.write(0, vb)?;
+                    }
+                }
+                BlockState::Cpu(st) => {
+                    if let Some(saved) = &copy.cpu_states[idx] {
+                        st.put_back(saved);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn mark_bytes(&self, _: &MuseGlimmerSequence) -> usize { 0 }
+
+    fn copy_bytes(&self, _: &MuseGlimmerSequence, tokens: usize) -> usize {
+        self.config.blocks * tokens * self.config.kv_heads * self.config.head_size * 2 * 4
+    }
+
+    #[unconfined]
+    fn read(
+        &mut self, workers: &mut Workers, sequence: &mut MuseGlimmerSequence, tokens: &[u32], all: bool, trace: &mut impl Trace,
+    ) -> Result<(), CardError> {
+        if sequence.tokens + tokens.len() > self.context {
+            return Err(CardError::TooLong);
+        }
+        let hidden = self.config.hidden;
+        let q_width = self.config.heads * self.config.head_size;
+        let kv_width = self.config.kv_heads * self.config.head_size;
+        self.room.scores.clear();
+
+        let prof = std::env::var_os("RATTLE_PROFILE").is_some();
+        let total_chunks = tokens.chunks(self.batch).len();
+        for (chunk_idx, part) in tokens.chunks(self.batch).enumerate() {
+            let t_chunk = Instant::now();
+            let (mut ms_gpu0, mut ms_gpu1, mut ms_gpu0_sync, mut ms_gpu1_sync, mut ms_cpu_attn, mut ms_cpu_ffn, mut ms_cpu_norm) =
+                (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            let n = part.len();
+            let start_pos = sequence.tokens;
+
+            // 1. Embed on CPU + unweighted RMSNorm (M0 finding M1).
+            self.room.rows.clear();
+            self.room.rows.extend(part.iter().map(|&t| t as u64));
+            self.room.found.clear();
+            self.files.add_rows("token_embd.weight", hidden, &self.room.rows, &mut self.room.bytes, &mut self.room.found)?;
+            norm_embeddings(&mut self.room.found, hidden, self.config.epsilon);
+
+            // 2. Run 52 blocks across GPU 0 -> GPU 1 -> CPU RAM.
+            let mut on_device: i32 = -1;
+            for number in 0..self.config.blocks {
+                let is_swa = self.config.is_swa[number];
+                match (&self.blocks[number], &mut sequence.states[number]) {
+                    (PlacedBlock::Gpu(gb), BlockState::Gpu(kv)) => {
+                        let dev = gb.device;
+                        if on_device != dev {
+                            let tx = Instant::now();
+                            let prev_dev_sync = on_device;
+                            if on_device >= 0 {
+                                let prev_s = self.scratches.iter().find(|s| s.device == on_device).unwrap();
+                                get_floats(&prev_s.hidden, n * hidden, &mut self.room.found, &mut self.room.bytes)?;
+                            }
+                            let cur_s = self.scratches.iter_mut().find(|s| s.device == dev).unwrap();
+                            put_floats(&mut cur_s.hidden, &self.room.found, &mut self.room.bytes)?;
+                            on_device = dev;
+                            if prof {
+                                let dt = tx.elapsed().as_secs_f64() * 1e3;
+                                if prev_dev_sync == 0 { ms_gpu0_sync += dt; } else if prev_dev_sync == 1 { ms_gpu1_sync += dt; }
+                            }
+                        }
+                        let tb = Instant::now();
+                        let s = self.scratches.iter_mut().find(|s| s.device == dev).unwrap();
+                        kernels::rms_norm_weighted(&s.hidden, &gb.norms, gb.off_attn_norm, &s.normed, n as u32, hidden as u32, self.config.epsilon)?;
+                        gb.attn_q.multiply(&s.normed, 0, &mut s.ffn_gate, 0, n as u64)?;
+                        gb.attn_k.multiply(&s.normed, 0, &mut s.k, 0, n as u64)?;
+                        gb.attn_v.multiply(&s.normed, 0, &mut s.v, 0, n as u64)?;
+                        gb.attn_gate.multiply(&s.normed, 0, &mut s.ffn_up, 0, n as u64)?;
+
+                        kernels::qk_norm_rope(
+                            &s.ffn_gate, &gb.norms, gb.off_q_norm, n as u32, self.config.heads as u32, self.config.head_size as u32,
+                            start_pos as u32, self.config.epsilon, self.config.rope_base, is_swa,
+                        )?;
+                        kernels::qk_norm_rope(
+                            &s.k, &gb.norms, gb.off_k_norm, n as u32, self.config.kv_heads as u32, self.config.head_size as u32,
+                            start_pos as u32, self.config.epsilon, self.config.rope_base, is_swa,
+                        )?;
+                        kernels::kv_write(&s.k, &kv.k, n as u32, start_pos as u32, kv_width as u32, self.context as u32)?;
+                        kernels::kv_write(&s.v, &kv.v, n as u32, start_pos as u32, kv_width as u32, self.context as u32)?;
+                        kernels::attn_swa(
+                            &s.ffn_gate, &kv.k, &kv.v, &s.attn_out, n as u32, start_pos as u32,
+                            self.config.heads as u32, self.config.kv_heads as u32, self.config.head_size as u32,
+                            self.config.sliding_window as u32, is_swa, self.context as u32,
+                        )?;
+                        kernels::gate_sigmoid(&s.attn_out, &s.ffn_up, (n * q_width) as u64)?;
+                        gb.attn_output.multiply(&s.attn_out, 0, &mut s.sub, 0, n as u64)?;
+                        kernels::post_norm_add(&s.hidden, &s.sub, &gb.norms, gb.off_post_attn, n as u32, hidden as u32, POST_NORM_EPS)?;
+
+                        kernels::rms_norm_weighted(&s.hidden, &gb.norms, gb.off_ffn_norm, &s.normed, n as u32, hidden as u32, self.config.epsilon)?;
+                        gb.ffn_gate.multiply(&s.normed, 0, &mut s.ffn_gate, 0, n as u64)?;
+                        gb.ffn_up.multiply(&s.normed, 0, &mut s.ffn_up, 0, n as u64)?;
+                        kernels::silu_mul(&s.ffn_gate, &s.ffn_up, (n * self.config.ffn_size) as u64)?;
+                        gb.ffn_down.multiply(&s.ffn_gate, 0, &mut s.sub, 0, n as u64)?;
+                        kernels::post_norm_add(&s.hidden, &s.sub, &gb.norms, gb.off_post_ffw, n as u32, hidden as u32, POST_NORM_EPS)?;
+
+                        if prof {
+                            let dt = tb.elapsed().as_secs_f64() * 1e3;
+                            if dev == 0 { ms_gpu0 += dt; } else { ms_gpu1 += dt; }
+                        }
+                        if trace.watches() {
+                            get_floats(&s.hidden, n * hidden, &mut self.room.found, &mut self.room.bytes)?;
+                            trace.see(0, number, "hidden", &self.room.found);
+                        }
+                    }
+                    (PlacedBlock::Cpu(cb), BlockState::Cpu(st)) => {
+                        if on_device >= 0 {
+                            let tx = Instant::now();
+                            let prev_dev_sync = on_device;
+                            let prev_s = self.scratches.iter().find(|s| s.device == on_device).unwrap();
+                            get_floats(&prev_s.hidden, n * hidden, &mut self.room.found, &mut self.room.bytes)?;
+                            on_device = -1;
+                            if prof {
+                                let dt = tx.elapsed().as_secs_f64() * 1e3;
+                                if prev_dev_sync == 0 { ms_gpu0_sync += dt; } else if prev_dev_sync == 1 { ms_gpu1_sync += dt; }
+                            }
+                        }
+                        let t0 = Instant::now();
+                        let x = apply_pre_norm(&self.room.found, &cb.attn_norm, hidden, self.config.epsilon);
+                        let t1 = Instant::now();
+                        let mut y = cb.attention.run(&self.config, workers, st, is_swa, &self.rope, &x);
+                        let t2 = Instant::now();
+                        apply_post_norm_residual(&mut self.room.found, &mut y, &cb.post_attention_norm, hidden, POST_NORM_EPS);
+                        let ffn_in = apply_pre_norm(&self.room.found, &cb.ffn_norm, hidden, self.config.epsilon);
+                        let t3 = Instant::now();
+                        let mut ffn_out = cb.ffn.run(&self.config, workers, &ffn_in);
+                        let t4 = Instant::now();
+                        apply_post_norm_residual(&mut self.room.found, &mut ffn_out, &cb.post_ffw_norm, hidden, POST_NORM_EPS);
+                        let t5 = Instant::now();
+                        if prof {
+                            ms_cpu_norm += ((t1 - t0) + (t3 - t2) + (t5 - t4)).as_secs_f64() * 1e3;
+                            ms_cpu_attn += (t2 - t1).as_secs_f64() * 1e3;
+                            ms_cpu_ffn += (t4 - t3).as_secs_f64() * 1e3;
+                        }
+                        if trace.watches() {
+                            trace.see(0, number, "hidden", &self.room.found);
+                        }
+                    }
+                    _ => panic!("mismatched block placement and state"),
+                }
+            }
+
+            if on_device >= 0 {
+                let tx = Instant::now();
+                let prev_dev_sync = on_device;
+                let prev_s = self.scratches.iter().find(|s| s.device == on_device).unwrap();
+                get_floats(&prev_s.hidden, n * hidden, &mut self.room.found, &mut self.room.bytes)?;
+                if prof {
+                    let dt = tx.elapsed().as_secs_f64() * 1e3;
+                    if prev_dev_sync == 0 { ms_gpu0_sync += dt; } else if prev_dev_sync == 1 { ms_gpu1_sync += dt; }
+                }
+            }
+
+            // 3. Final RMSNorm + output head + logit scale + softcap.
+            let t_out = Instant::now();
+            for row in self.room.found.chunks_exact_mut(hidden) {
+                rms_norm(row, &self.output_norm, hidden, self.config.epsilon);
+            }
+            if trace.watches() {
+                trace.see(0, self.config.blocks, "final", &self.room.found);
+            }
+            sequence.tokens += n;
+            let is_last_chunk = chunk_idx + 1 == total_chunks;
+            if all {
+                let mut logits = workers.multiply(&self.output, &factors(&self.room.found, hidden));
+                finish_logits(&mut logits, self.config.logit_scale, self.config.softcap);
+                self.room.scores.extend_from_slice(&logits);
+            } else if is_last_chunk && !self.room.found.is_empty() {
+                let last = &self.room.found[self.room.found.len() - hidden..];
+                let mut logits = workers.multiply(&self.output, &factors(last, hidden));
+                finish_logits(&mut logits, self.config.logit_scale, self.config.softcap);
+                self.room.scores.extend_from_slice(&logits);
+            }
+            if prof && (n > 1 || start_pos < 53) {
+                let ms_cpu = ms_cpu_attn + ms_cpu_ffn + ms_cpu_norm;
+                eprintln!(
+                    "[profile read n={n} pos={start_pos}] total={:.1}ms | gpu0={:.1}ms(L={ms_gpu0:.1}) gpu1={:.1}ms(L={ms_gpu1:.1}) | cpu={ms_cpu:.1}ms(attn={ms_cpu_attn:.1} ffn={ms_cpu_ffn:.1} norm={ms_cpu_norm:.1}) | out={:.1}ms",
+                    t_chunk.elapsed().as_secs_f64() * 1e3,
+                    ms_gpu0 + ms_gpu0_sync,
+                    ms_gpu1 + ms_gpu1_sync,
+                    t_out.elapsed().as_secs_f64() * 1e3
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn check_slots(&mut self) -> Result<(usize, usize, usize), CardError> {
+        Ok((0, 0, 0))
+    }
+}

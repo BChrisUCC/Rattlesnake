@@ -18,6 +18,7 @@ pub const MAX_BRANCHES: usize = 32;
 pub enum Target {
     Json,
     Qwen4Xml,
+    AtemXml,
 }
 
 /// Errors returned when a JSON Schema cannot be compiled safely within the caps.
@@ -38,6 +39,7 @@ pub enum Node {
     Alt { a: usize, b: usize },
     JsonString { next: usize },
     XmlString { next: usize },
+    AtemString { next: usize },
     JsonNumber { is_int: bool, next: usize },
     OptWs { next: usize },
     ArrTail { elem: usize, close: usize },
@@ -91,6 +93,7 @@ fn is_hex(b: u8) -> bool {
 }
 
 const XML_CLOSE_TAG: [u8; 12] = *b"</parameter>";
+const ATEM_CLOSE_TAG: [u8; 17] = *b"</atem:parameter>";
 
 fn push_node(nodes: &mut Vec<Node>, node: Node) -> Result<usize, CompileError> {
     if nodes.len() >= MAX_NODES {
@@ -419,6 +422,74 @@ fn compile_qwen4_xml(root: &Value, schema: &Value, nodes: &mut Vec<Node>) -> Res
     Ok(cur)
 }
 
+/// Compiles a Muse Glimmer ATEM XML parameter body:
+/// `<atem:parameter name="KEY">VAL</atem:parameter>\n ... </atem:invoke>\n</atem:function_calls>`
+fn compile_atem_xml(root: &Value, schema: &Value, nodes: &mut Vec<Node>) -> Result<usize, CompileError> {
+    if get_field(schema, b"$ref").is_some() {
+        return Err(CompileError::Unsupported);
+    }
+    if let Some(ty) = get_field(schema, b"type") {
+        if !is_string_eq(ty, b"object") {
+            return Err(CompileError::Unsupported);
+        }
+    }
+    let accept = push_node(nodes, Node::Accept)?;
+    let close_fn = push_node(nodes, Node::Lit { bytes: b"</atem:invoke>\n</atem:function_calls>".to_vec(), next: accept })?;
+    let props = match get_field(schema, b"properties") {
+        Some(Value::Object(items)) => items,
+        None => return Ok(close_fn),
+        _ => return Err(CompileError::InvalidSchema),
+    };
+    let mut cur = close_fn;
+    let mut idx = props.len();
+    while idx > 0 {
+        idx -= 1;
+        let Some((key, prop_schema)) = props.get(idx) else { break };
+        let req = is_required(schema, key);
+        let after_val = push_node(nodes, Node::Lit { bytes: b"</atem:parameter>\n".to_vec(), next: cur })?;
+        let val_node = if let Some(enum_items) = get_field(prop_schema, b"enum").and_then(|v| v.list()) {
+            if enum_items.is_empty() {
+                return Err(CompileError::InvalidSchema);
+            }
+            if enum_items.len() > MAX_BRANCHES {
+                return Err(CompileError::TooManyBranches);
+            }
+            let mut ec = push_node(nodes, Node::Lit { bytes: value_xml_bytes(&enum_items[0]), next: after_val })?;
+            let mut ei: usize = 1;
+            while ei < enum_items.len() {
+                if let Some(item) = enum_items.get(ei) {
+                    let alt = push_node(nodes, Node::Lit { bytes: value_xml_bytes(item), next: after_val })?;
+                    ec = push_node(nodes, Node::Alt { a: alt, b: ec })?;
+                }
+                ei += 1;
+            }
+            ec
+        } else if let Some(const_val) = get_field(prop_schema, b"const") {
+            push_node(nodes, Node::Lit { bytes: value_xml_bytes(const_val), next: after_val })?
+        } else {
+            let val_is_string = match get_field(prop_schema, b"type").and_then(|v| v.text()) {
+                Some(t) => *t == *b"string",
+                None => false,
+            };
+            if val_is_string {
+                push_node(nodes, Node::AtemString { next: after_val })?
+            } else {
+                compile_json(root, prop_schema, after_val, 1, nodes)?
+            }
+        };
+        let mut open_tag = b"<atem:parameter name=\"".to_vec();
+        open_tag.extend_from_slice(key);
+        open_tag.extend_from_slice(b"\">");
+        let prop_node = push_node(nodes, Node::Lit { bytes: open_tag, next: val_node })?;
+        if req {
+            cur = prop_node;
+        } else {
+            cur = push_node(nodes, Node::Alt { a: prop_node, b: cur })?;
+        }
+    }
+    Ok(cur)
+}
+
 impl Grammar {
     /// Compiles a JSON Schema into a bounded grammar for either JSON or Qwen4 XML arguments.
     pub fn compile(schema: &Value, target: Target) -> Result<Grammar, CompileError> {
@@ -430,6 +501,7 @@ impl Grammar {
                 compile_json(schema, schema, ws_end, 0, &mut nodes)?
             }
             Target::Qwen4Xml => compile_qwen4_xml(schema, schema, &mut nodes)?,
+            Target::AtemXml => compile_atem_xml(schema, schema, &mut nodes)?,
         };
         Ok(Grammar { nodes, start, target })
     }
@@ -478,6 +550,11 @@ impl Grammar {
                     Self::push_cursor(cursors, Cursor { node: *next, sub: 0, stack: cur.stack });
                 }
                 Node::XmlString { next } => {
+                    if cur.sub == 0 {
+                        Self::push_cursor(cursors, Cursor { node: *next, sub: 0, stack: cur.stack });
+                    }
+                }
+                Node::AtemString { next } => {
                     if cur.sub == 0 {
                         Self::push_cursor(cursors, Cursor { node: *next, sub: 0, stack: cur.stack });
                     }
@@ -590,6 +667,25 @@ impl Grammar {
                                 let nxt = matched + 1;
                                 // Reject completing literal "</parameter>" inside a string value.
                                 if nxt < XML_CLOSE_TAG.len() {
+                                    Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: nxt as u32, stack: cur.stack.clone() });
+                                }
+                            } else {
+                                let restart = if b == b'<' { 1u32 } else { 0u32 };
+                                Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: restart, stack: cur.stack.clone() });
+                            }
+                        } else {
+                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 0, stack: cur.stack.clone() });
+                        }
+                    }
+                }
+                Node::AtemString { .. } => {
+                    if b != 0 {
+                        let matched = cur.sub as usize;
+                        if let Some(&want) = ATEM_CLOSE_TAG.get(matched) {
+                            if b == want {
+                                let nxt = matched + 1;
+                                // Reject completing literal "</atem:parameter>" inside a string value.
+                                if nxt < ATEM_CLOSE_TAG.len() {
                                     Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: nxt as u32, stack: cur.stack.clone() });
                                 }
                             } else {

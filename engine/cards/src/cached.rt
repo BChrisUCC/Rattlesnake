@@ -59,7 +59,7 @@ impl Cached {
     /// Lets the cards read the experts that may pass through the guest slots on their own. Without this it works too, but slower.
     /// Says whether all could be pinned.
     #[unconfined]
-    pub fn pin(&mut self, source: &impl Source) -> Result<bool, CardError> {
+    pub fn pin_memory(&mut self, source: &impl Source) -> Result<bool, CardError> {
         if self.guests.is_none() {
             return Ok(true);
         }
@@ -73,8 +73,31 @@ impl Cached {
                 }
             }
         }
-        let speed = self.copy_speed(source)?;
+        Ok(true)
+    }
+
+    pub fn has_guests_pinned(&self) -> bool {
+        self.guests.is_some() && !self.pinned.is_empty()
+    }
+
+    #[unconfined]
+    pub fn measure_speed(&self, source: &impl Source) -> Result<f64, CardError> {
+        self.copy_speed(source)
+    }
+
+    pub fn set_least(&mut self, speed: f64) {
         self.least = if speed >= FAST { 1 } else { FEW };
+    }
+
+    #[unconfined]
+    pub fn pin(&mut self, source: &impl Source) -> Result<bool, CardError> {
+        if !self.pin_memory(source)? {
+            return Ok(false);
+        }
+        if self.guests.is_some() {
+            let speed = self.copy_speed(source)?;
+            self.set_least(speed);
+        }
         Ok(true)
     }
 
@@ -179,8 +202,9 @@ impl Cached {
     }
 
     /// Moves up to `most` experts in, where others are used less. They go the fast way that the guests take, after all kernels so far.
+    /// Returns `true` if an async H2D copy was enqueued on `Half { device, half: 0 }` and `ready()` must be awaited before reusing that device's experts or `half: 0`.
     #[unconfined]
-    pub fn move_in(&mut self, most: usize, source: &impl Source, counts: &mut Counts, bytes: &mut Vec<u8>) -> Result<(), CardError> {
+    pub fn move_in(&mut self, most: usize, source: &impl Source, counts: &mut Counts, bytes: &mut Vec<u8>) -> Result<bool, CardError> {
         let mut changes = 0;
         let ahead = Half { device: self.map.device(), half: 0 };
         let fast = !self.pinned.is_empty();
@@ -205,12 +229,11 @@ impl Cached {
         if changes > 0 {
             if fast {
                 ahead.written()?;
-                ahead.ready()?;
             }
             self.put_map(bytes)?;
             counts.copies += changes;
         }
-        Ok(())
+        Ok(changes > 0 && fast)
     }
 
     /// For tests: reads all slots and the map back. Gives how many slots there are, how many hold other bytes than their

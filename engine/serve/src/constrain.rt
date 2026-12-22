@@ -116,6 +116,13 @@ impl Constraint {
                 prefix.push(speaker.tool_close);
                 speaker.tokenizer.encode("{", false, &mut prefix);
             }
+            Family::MuseGlimmer => {
+                prefix.clear();
+                speaker.tokenizer.encode(" to=user", false, &mut prefix);
+                prefix.push(speaker.closes);
+                let text = format!("<atem:function_calls>\n<atem:invoke name=\"{name}\">\n");
+                speaker.tokenizer.encode(&text, false, &mut prefix);
+            }
         }
         Constraint {
             speaker: Some(speaker.clone()),
@@ -151,6 +158,18 @@ impl Constraint {
             Family::NemoChonk => {
                 for name in tool_names {
                     targets.push(name.as_bytes().to_vec());
+                }
+            }
+            Family::MuseGlimmer => {
+                prefix.clear();
+                speaker.tokenizer.encode(" to=user", false, &mut prefix);
+                prefix.push(speaker.closes);
+                speaker.tokenizer.encode("<atem:function_calls>\n<atem:invoke name=\"", false, &mut prefix);
+                for name in tool_names {
+                    let mut t = Vec::with_capacity(name.len() + 2);
+                    t.extend_from_slice(name.as_bytes());
+                    t.extend_from_slice(b"\">");
+                    targets.push(t);
                 }
             }
         }
@@ -244,7 +263,7 @@ impl Constraint {
                     let rem = &tgt[cur.len()..];
                     if tb.len() <= rem.len() {
                         rem[..tb.len()] == tb[..]
-                    } else if self.family == Family::Qwen4 {
+                    } else if self.family == Family::Qwen4 || self.family == Family::MuseGlimmer {
                         tb[..rem.len()] == rem[..] && tb[rem.len()..].iter().all(|c| *c == b'\n' || *c == b' ' || *c == b'\r')
                     } else {
                         false
@@ -352,6 +371,15 @@ impl Constraint {
                 if self.family == Family::Qwen4 {
                     let found = self.targets.iter().find(|tgt| self.name_buf.len() >= tgt.len() && self.name_buf[..tgt.len()] == tgt[..])
                         .and_then(|tgt| String::from_utf8(tgt[..tgt.len().saturating_sub(1)].to_vec()).ok());
+                    if let Some(name) = found {
+                        self.name_buf.clear();
+                        self.matched_name = Some(name.clone());
+                        self.stage = self.activate_grammar(&name, false);
+                        return;
+                    }
+                } else if self.family == Family::MuseGlimmer {
+                    let found = self.targets.iter().find(|tgt| self.name_buf.len() >= tgt.len() && self.name_buf[..tgt.len()] == tgt[..])
+                        .and_then(|tgt| String::from_utf8(tgt[..tgt.len().saturating_sub(2)].to_vec()).ok());
                     if let Some(name) = found {
                         self.name_buf.clear();
                         self.matched_name = Some(name.clone());

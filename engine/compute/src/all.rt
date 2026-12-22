@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use gguf::Quant;
-use kernels::{Factor, decode, multiply};
+use kernels::{Factor, decode, multiply, multiply4, multiply8};
 use math::{Held, clamped_square, silu, zeros};
 use pool::{Pool, Work};
 use std::sync::{Arc, Mutex, RwLock};
@@ -58,6 +58,18 @@ impl Matrix {
 
     fn times(&self, row: usize, x: &Factor) -> f32 {
         multiply(self.quant, self.row(row), x).expect("a row and a vector have different lengths")
+    }
+
+    fn times4(&self, row: usize, x0: &Factor, x1: &Factor, x2: &Factor, x3: &Factor) -> [f32; 4] {
+        multiply4(self.quant, self.row(row), x0, x1, x2, x3).expect("a row and a vector have different lengths")
+    }
+
+    fn times8(
+        &self, row: usize,
+        x0: &Factor, x1: &Factor, x2: &Factor, x3: &Factor,
+        x4: &Factor, x5: &Factor, x6: &Factor, x7: &Factor,
+    ) -> [f32; 8] {
+        multiply8(self.quant, self.row(row), x0, x1, x2, x3, x4, x5, x6, x7).expect("a row and a vector have different lengths")
     }
 
     /// Unpacks one row.
@@ -193,8 +205,25 @@ impl Work for Job {
                 let mut result = results[task].lock().unwrap();
                 result.clear();
                 for row in task * product.at_once..((task + 1) * product.at_once).min(matrix.rows) {
-                    for x in &inputs[..product.count] {
-                        result.push(matrix.times(row, x));
+                    let slice = &inputs[..product.count];
+                    let mut i = 0;
+                    while i + 8 <= slice.len() {
+                        let vals = matrix.times8(
+                            row,
+                            &slice[i], &slice[i + 1], &slice[i + 2], &slice[i + 3],
+                            &slice[i + 4], &slice[i + 5], &slice[i + 6], &slice[i + 7],
+                        );
+                        result.extend_from_slice(&vals);
+                        i += 8;
+                    }
+                    while i + 4 <= slice.len() {
+                        let vals = matrix.times4(row, &slice[i], &slice[i + 1], &slice[i + 2], &slice[i + 3]);
+                        result.extend_from_slice(&vals);
+                        i += 4;
+                    }
+                    while i < slice.len() {
+                        result.push(matrix.times(row, &slice[i]));
+                        i += 1;
                     }
                 }
             }

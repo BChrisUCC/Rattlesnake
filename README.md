@@ -2,10 +2,11 @@
 
 A from-scratch LLM inference engine in Rattle and CUDA for consumer GPUs plus CPU. It runs Qwen4-35B-A3B and NemoChonk (mixture-of-experts GGUF models) with fast prefill, prompt caching and an OpenAI-compatible server for Unsloth.
 
-The program itself is called `rattlenode`. It has a command line and a server, for two models on one computer:
+The program itself is called `rattlenode`. It has a command line and a server, for three models on one computer:
 
 - **Qwen4-35B-A3B** (`UD-Q4_K_M`, two files)
 - **NemoChonk-Nano-95B-A7B-Preview** (`UD-Q4_K_XL`, two files)
+- **Muse-Glimmer-1.5-30B** (`UD-Q6_K_XL`, single file, 24.44 GiB)
 
 Other models are refused. The engine is made for one machine: an RTX 3060 Ti (8 GB), a Tesla P100 (12 GB), an Intel CPU with
 AVX2 and 64 GB of RAM. It keeps the experts that are used most on the cards, and computes the others on the CPU.
@@ -33,16 +34,17 @@ the keys and values of earlier tokens: `f32`, `f16` or `q8_0`. **`f32` (the defa
 FP32-reference parity.** `f16` and `q8_0` are available opt-in (they keep prompt perplexity within 1%, though rounding flips
 MoE routing choices vs FP32 KV, so a startup warning is printed). The CPU backend doesn't have them.
 
-`--draft ngram --draft-k 4` turns on suffix-lookup speculative decoding (default `none`). On Qwen4 it reaches ~91 tok/s on
-verbatim code/text repetition with exact output parity and zero regression on free text; it uses ~62 MiB extra VRAM lazily.
+`--draft ngram --draft-k 4` turns on adaptive suffix-lookup speculative decoding (default `none`). On Qwen4 it reaches ~91–98 tok/s on
+verbatim code/text repetition with exact output parity and automatic cooldown backoff on free text; it uses ~62 MiB extra VRAM lazily.
 The default `--batch-size` is `1024`.
 
-The first run has to read the model from the disk, 20 to 50 GB (~21–23 s from NVMe). The program takes as much RAM as is free, less 4 GB.
+The first run has to read the model from the disk, 20 to 50 GB (~9–18 s from NVMe with parallel single-pass loading: ~8.7–9.7 s for Qwen4, ~14.1–18.4 s for NemoChonk). The program takes as much RAM as is free, less 4 GB.
 
 ## Serve a model, for Unsloth and others
 ```sh
 ./run-qwen4.sh
 ./run-nemochonk.sh
+./run-muse-glimmer.sh
 ```
 Run one at a time, since each takes both cards. It is ready once it prints `listening`. Ctrl+C stops it.
 
@@ -50,7 +52,7 @@ Run one at a time, since each takes both cards. It is ready once it prints `list
 |---|---|
 | Address (base URL) | `http://127.0.0.1:8080/v1` |
 | API key | none, leave it empty |
-| Model names | `Qwen4-35B-A3B`, `NemoChonk-Nano-95B-A7B-Preview`. The server answers to any name |
+| Model names | `Qwen4-35B-A3B`, `NemoChonk-Nano-95B-A7B-Preview`, `Muse-Glimmer-1.5-30B`. The server answers to any name |
 
 In Unsloth Studio: Settings, Connections, Add Provider, llama.cpp. Enter the address above, and pick the model from the list. With the type
 llama.cpp, the switch for thinking works for Qwen4 (NemoChonk always thinks). With Custom, it isn't sent unless you set it up there.
@@ -96,5 +98,5 @@ NemoChonk can't stop thinking.
 See `docs/BENCHMARKS.md`. `tools/bench.sh` measures it again.
 
 ## Files
-`engine/` has the parts, `app/` the program, `tests/` and `tools/` the checks, `PROGRESS.md` the results of each milestone.
+`engine/` has the parts, `app/` the program, `tests/` and `tools/` the checks, `PROGRESS.md` the results of each milestone, and `AGENTS.md` the AI workflow and documentation rules.
 `PROJECT.md` says what is done and what is left.

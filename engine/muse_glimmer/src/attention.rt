@@ -1,0 +1,166 @@
+#![dialect(Rust)]
+//! Gated GQA 16:1 attention with per-head QK RMSNorm, SWA-only RoPE (NORM), and causal / sliding-window masking.
+
+use crate::config::Config;
+use compute::{Matrix, Workers, factors, product};
+use math::{Held, Rope, add_scaled, multiply_by, rms_norm, room, sigmoid, softmax, zeros};
+use std::sync::Arc;
+
+pub struct Attention {
+    pub queries: Arc<Matrix>,
+    pub keys: Arc<Matrix>,
+    pub values: Arc<Matrix>,
+    pub gate: Arc<Matrix>,
+    pub output: Arc<Matrix>,
+    pub query_norm: Vec<f32>,
+    pub key_norm: Vec<f32>,
+}
+
+#[derive(Clone)]
+pub struct AttentionState {
+    pub tokens: usize,
+    pub keys: Vec<f32>,
+    pub values: Vec<f32>,
+    kv_width: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct AttentionMark {
+    pub tokens: usize,
+}
+
+impl AttentionState {
+    pub fn new(config: &Config, context: usize) -> AttentionState {
+        let kv_width = config.kv_heads * config.head_size;
+        AttentionState {
+            tokens: 0,
+            keys: Vec::with_capacity(context * kv_width),
+            values: Vec::with_capacity(context * kv_width),
+            kv_width,
+        }
+    }
+
+    pub fn mark(&self) -> AttentionMark {
+        AttentionMark { tokens: self.tokens }
+    }
+
+    pub fn go_back(&mut self, mark: &AttentionMark) {
+        self.truncate(mark.tokens);
+    }
+
+    pub fn truncate(&mut self, tokens: usize) {
+        assert!(tokens <= self.tokens);
+        self.tokens = tokens;
+        self.keys.truncate(self.tokens * self.kv_width);
+        self.values.truncate(self.tokens * self.kv_width);
+    }
+
+    pub fn copy(&self, tokens: usize) -> AttentionState {
+        assert!(tokens <= self.tokens);
+        let len = tokens * self.kv_width;
+        AttentionState {
+            tokens,
+            keys: self.keys[..len].to_vec(),
+            values: self.values[..len].to_vec(),
+            kv_width: self.kv_width,
+        }
+    }
+
+    pub fn put_back(&mut self, copy: &AttentionState) {
+        self.tokens = copy.tokens;
+        self.keys.clear();
+        self.keys.extend_from_slice(&copy.keys);
+        self.values.clear();
+        self.values.extend_from_slice(&copy.values);
+    }
+
+    pub fn copy_bytes(&self, tokens: usize) -> usize {
+        tokens * self.kv_width * 2 * 4
+    }
+}
+
+impl Attention {
+    /// Runs gated attention on pre-attention normed input `x` (`count * config.hidden`).
+    #[unconfined]
+    pub fn run(
+        &self,
+        config: &Config,
+        workers: &mut Workers,
+        state: &mut AttentionState,
+        is_swa: bool,
+        rope: &Rope,
+        x: &[f32],
+    ) -> Held<f32> {
+        let count = x.len() / config.hidden;
+        let q_width = config.heads * config.head_size;
+        let kv_width = config.kv_heads * config.head_size;
+        let head_size = config.head_size;
+        let gqa = config.heads / config.kv_heads;
+        let start_pos = state.tokens;
+
+        let inputs = factors(x, config.hidden);
+        let mut qs = workers.multiply(&self.queries, &inputs);
+        let mut ks = workers.multiply(&self.keys, &inputs);
+        let vs = workers.multiply(&self.values, &inputs);
+        let mut gate = workers.multiply(&self.gate, &inputs);
+
+        // Per-head QK RMSNorm (eps = 1e-5; weights already absorb qk_scale_factor).
+        for head in qs.chunks_exact_mut(head_size) {
+            rms_norm(head, &self.query_norm, head_size, config.epsilon);
+        }
+        for head in ks.chunks_exact_mut(head_size) {
+            rms_norm(head, &self.key_norm, head_size, config.epsilon);
+        }
+
+        // RoPE (LLAMA_ROPE_TYPE_NORM) on SWA layers only; global layers are NoPE.
+        if is_swa {
+            for t in 0..count {
+                let turn = rope.turn(start_pos + t);
+                let q_row = &mut qs[t * q_width..(t + 1) * q_width];
+                for head in q_row.chunks_exact_mut(head_size) {
+                    Rope::apply_norm(head, &turn);
+                }
+                let k_row = &mut ks[t * kv_width..(t + 1) * kv_width];
+                for head in k_row.chunks_exact_mut(head_size) {
+                    Rope::apply_norm(head, &turn);
+                }
+            }
+        }
+
+        state.keys.extend_from_slice(&ks);
+        state.values.extend_from_slice(&vs);
+        state.tokens += count;
+
+        // GQA 16:1 SDPA with causal mask (+ sliding window 2048 on SWA layers).
+        let scale = 1.0 / (head_size as f32).sqrt();
+        let mut out = zeros(count * q_width);
+        let mut scores = room::<f32>(state.tokens);
+        for t in 0..count {
+            let end = start_pos + t + 1;
+            let lo = if is_swa { end.saturating_sub(config.sliding_window) } else { 0 };
+            let span = end - lo;
+            scores.resize(span, 0.0);
+            let q_tok = &qs[t * q_width..(t + 1) * q_width];
+            let o_tok = &mut out[t * q_width..(t + 1) * q_width];
+            for h in 0..config.heads {
+                let kv_h = h / gqa;
+                let q_vec = &q_tok[h * head_size..(h + 1) * head_size];
+                for j in 0..span {
+                    let k_off = (lo + j) * kv_width + kv_h * head_size;
+                    scores[j] = product(q_vec, &state.keys[k_off..k_off + head_size]) * scale;
+                }
+                softmax(&mut scores[..span]);
+                let o_vec = &mut o_tok[h * head_size..(h + 1) * head_size];
+                for j in 0..span {
+                    let v_off = (lo + j) * kv_width + kv_h * head_size;
+                    add_scaled(o_vec, &state.values[v_off..v_off + head_size], scores[j]);
+                }
+            }
+        }
+
+        // Gated output: (sdpa_out * sigmoid(attn_gate(attn_inp))) @ attn_output.weight.
+        sigmoid(&mut gate);
+        multiply_by(&mut out, &gate);
+        workers.apply(&self.output, &out)
+    }
+}

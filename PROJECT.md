@@ -1,12 +1,12 @@
 # The Rattlesnake project
 
-An overview, as of 2026-12-20. `PROGRESS.md` has the measurements and decisions behind it, `PROMPT.md` the full specification, and `README.md` how to use the program.
+An overview, as of 2026-12-21. `PROGRESS.md` has the measurements and decisions behind it, `PROMPT.md` the full specification, `AGENTS.md` the AI workflow and documentation sync rules, and `README.md` how to use the program.
 
 ## What we are working towards
 Rattlesnake is one program, `rattlenode`, that runs large language models on this computer, without llama.cpp or another engine in it:
 
 - It is written in Anthropic's language Rattle. What reads untrusted data or checks sizes is proved with AnTT, and the rest is tested against reference code.
-- It reads GGUF files and runs two models from Unsloth: **Qwen4-35B-A3B** (`UD-Q4_K_M`, 33 GiB) and **NemoChonk-Nano-95B-A7B-Preview** (`UD-Q4_K_XL`, 50 GiB).
+- It reads GGUF files and runs three models from Unsloth: **Qwen4-35B-A3B** (`UD-Q4_K_M`, 33 GiB), **NemoChonk-Nano-95B-A7B-Preview** (`UD-Q4_K_XL`, 50 GiB), and **Muse-Glimmer-1.5-30B** (`UD-Q6_K_XL`, 24.4 GiB).
 - It spreads a model over the RTX 3060 Ti (8 GB), the Tesla P100 (12 GB) and RAM, and never uses swap.
 - It has a command line, and a server on this computer that speaks OpenAI's and Anthropic's API.
 - Its answers have to agree with the official code within fixed limits, the gates in `PROMPT.md`.
@@ -16,11 +16,11 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 
 | Both cards (NVMe, `batch=1024`) | Qwen4 | NemoChonk |
 |---|---|---|
-| Cold load time | 20.7 s | 23.2 s |
+| Cold load time (parallel single-pass) | **8.7–9.7 s** (was 20.7 s) | **14.1–18.4 s** (was 23.2 s) |
 | Reading a prompt of 2,200 tokens | 511.0 tokens/s | 342.1 tokens/s |
 | Reading a prompt of 8,000 tokens | 615.5 tokens/s | 370.7 tokens/s |
 | Writing (64 tokens, `--draft none`) | 53–55 tokens/s | 36–38 tokens/s |
-| Writing (verbatim code repeat, `--draft ngram --draft-k 4`) | 91.1 tokens/s (+56%) | 37.8 tokens/s |
+| Writing (verbatim code repeat, `--draft ngram --draft-k 4`) | 91–98 tokens/s (adaptive) | 37.8 tokens/s |
 | First word of the next answer in a long chat | 0.7 s (10,000 tokens) | 0.8 s (7,300 tokens) |
 | Same most likely token as the official math (at least 99%) | 99.27% (99.73% w/ 10k sample) | 100% (99.98% w/ 10k sample) |
 | Perplexity on 10,000 tokens (within 1%) | +0.035% | +0.006% |
@@ -37,6 +37,8 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 | Milestones 5a, 5b | Qwen4 and NemoChonk from prompt to answer. All gates pass (with the owner-approved tie rule), including 10,000-token perplexity on both models and NemoChonk CPU 24/24 greedy |
 | Milestone 6 (`v1.0`) | Program, server, hardening checks, benchmarks, and KV decision: `f32` is the v1-certified default; `f16`/`q8_0` are kept opt-in with a startup warning (all pass `<1%` perplexity, though rounding flips MoE routing choices vs FP32 KV) |
 | Post-`v1.0` (2026-12-20) | Hardening & RAII guards (`tools/check_ffi.py` 51/51), zero-alloc fix in Qwen4 table lookup, NVMe model move (SHA-256 verified, 4.2×–4.4× faster loads), `MXFP4` INT8 Tensor Core grouped MoE kernels (2.5× faster on card 0), default `--batch-size 1024`, opt-in `--draft ngram` speculative decode with lazy on-card `Snap` rollback, and full 6-phase tool calling (schema-aware parser hardening, `json::parse_prefix`, parallel call limits, Anthropic `is_error`, incremental SSE streaming, forced `tool_choice`, AnTT-proved `engine/grammar` for `strict: true`, and CLI `--tools`) |
+| Review improvements & optimizations (2026-12-21) | Parallel single-pass model loading (Qwen4 20.7 s → 8.7–9.7 s, ~2.5 GiB RAM saved; NemoChonk 23.2 s → 14.1–18.4 s); exact fast sampling with zero-alloc bitset repetition penalty (fixes `allow_bits` bug; 132/132 exact matches); async `move_in` deferred `ready()` on `pending_move`; adaptive `--draft-k` with cooldown; expanded `/metrics` (`ram_hwm_bytes`, `draft_attempted_total`, `draft_accepted_total`); and workspace AI rules/doc checker (`AGENTS.md`, `.agents/skills/update-docs`, `tools/check_docs.py`) |
+| Muse Glimmer 1.5 (30B) integration & tuning (2026-12-21) | Full M0–M6 support for `Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf` (24.44 GiB, 52 layers, gated GQA 16:1, 3:1 SWA/NoPE, dual sandwich norms, logit softcap 20.0): `engine/muse_glimmer` CPU graph (exact 5-decimal match to FP32 PyTorch ref), 8 CUDA 12.9 kernels (`sm_60`/`sm_86` parity `<= 1.43e-6`, `check_ffi.py` 59/59), hybrid Dual-GPU+CPU `cards::MuseGlimmer` (`gpu0=17, gpu1=27, cpu=8`, SWAR `Q6_K` decode, 8-way CPU prefill, 3-producer pipelined load: **5.1 s** load, **24.9–28.0 tok/s** prefill, **4.9–5.0 tok/s** decode, 0 swap), proved `inkling2` tokenizer (46,922 texts, 0 diffs), chat template + proved `Target::AtemXml` grammar, CLI & live HTTP/SSE server (`check_muse_glimmer_server.py` 6/6), and `./run-muse-glimmer.sh` |
 
 ## Still to do
 **Optional next, not decided**
@@ -48,12 +50,12 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 
 **Version 2, by `PROMPT.md`:** DeepSeek-V4.1-Flash with its Engram file and experts read from the SSD, and NemoChonk-Flash-422B.
 
-**Not planned for v1:** images, LoRA, forced JSON, forced `tool_choice`, MCP, a chat cache on disk, several answers at once, Vulkan, formats other than GGUF.
+**Not planned for v1:** images, LoRA, general free-form `response_format` JSON mode, MCP, a chat cache on disk, several answers at once, Vulkan, formats other than GGUF.
 
 ## What is in this folder
 | Path | |
 |---|---|
-| `run-qwen4.sh`, `run-nemochonk.sh` | Start the server with one model |
+| `run-qwen4.sh`, `run-nemochonk.sh`, `run-muse-glimmer.sh` | Start the server with one model |
 | `app/` | The program `rattlenode`: command line and start of the server |
 | `engine/` | The parts of the engine, see below |
 | `tests/` | Test programs. `tests/golden/` has the prompts and the results of the official code |
@@ -61,6 +63,7 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 | `bench/` | The first speed test of Rattle's CPU code |
 | `docs/` | `BUILD.md` how to build and run each check, `BENCHMARKS.md` speeds, `MISMATCH.md` where the models differ from the specification, `FORMATS.md` weight formats, `FEASIBILITY.md` first estimates, `HOST_PROBE.md` the computer, `RATTLE_CHEATSHEET.md` the language, `SPEEDUPS.md` ideas, `inventory/` the tensors of both files |
 | `PROMPT.md`, `PROGRESS.md` | The specification, and the log of results and decisions |
+| `AGENTS.md`, `CLAUDE.md`, `.agents/` | AI agent rules, subagent workflow, and `.md` sync skill (`tools/check_docs.py` verifies consistency) |
 | `TRUST.md`, `SECURITY.md` | What is proved, tested or only trusted, and the rules for the network |
 | `ref/`, `logs/` | Tools for the tests and their output, not in git |
 | `*.bak-*` | Earlier versions of the specification and the log |
@@ -72,9 +75,9 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 | Memory, processor, threads | `memory`, `cpu`, `pool` |
 | Calculate on the CPU | `kernels`, `math`, `compute` |
 | Calculate on the cards | `gpu` (CUDA code in `gpu/shim`), `cards` |
-| The models on the CPU | `qwen4`, `nemochonk`, `host` |
+| The models on the CPU | `qwen4`, `nemochonk`, `muse_glimmer`, `host` |
 | Decide what goes where | `planner`, `cache` |
 | Text to tokens and back, choosing the next one | `tokenizer`, `chat`, `sampling` |
-| Server and remembered chats | `http`, `json`, `serve`, `reuse` |
+| Server, tool schemas, and remembered chats | `http`, `json`, `grammar`, `serve`, `reuse` |
 
 The model files are outside of this folder, in `/mnt/Models/hub` (NVMe; old `/mnt/Stuff/Models/hub` paths symlink to them), and Rattle is in `/mnt/Stuff/rattle`.

@@ -47,6 +47,10 @@ pub struct Output<'a> {
     tool_state: ToolState,
     tool_name: String,
     tool_buf: String,
+    /// Muse Glimmer channel header buffer between `<|start|>` and `<|message|>`.
+    muse_header: Option<String>,
+    /// True while inside `<atem:function_calls>...</atem:function_calls>` on Muse Glimmer.
+    muse_atem_in: bool,
     /// Bytes that don't make a whole character yet.
     bytes: Vec<u8>,
     /// Text that may be the start of a stop.
@@ -80,6 +84,8 @@ impl<'a> Output<'a> {
             tool_state: ToolState::None,
             tool_name: String::new(),
             tool_buf: String::new(),
+            muse_header: if speaker.family == Family::MuseGlimmer && splits { Some(String::new()) } else { None },
+            muse_atem_in: false,
             bytes: Vec::new(),
             held: String::new(),
             trims: false,
@@ -94,7 +100,31 @@ impl<'a> Output<'a> {
         if self.stopped.is_some() || self.tool_limit_reached {
             return out;
         }
-        if self.splits && (token == self.speaker.opens || token == self.speaker.closes) {
+        if self.speaker.family == Family::MuseGlimmer && self.splits {
+            if token == self.speaker.opens {
+                self.flush_muse_atem(&mut out);
+                self.flush(&mut out);
+                self.thinking = false;
+                self.muse_header = Some(String::new());
+                return out;
+            }
+            if token == self.speaker.tool_open {
+                self.flush_muse_atem(&mut out);
+                self.flush(&mut out);
+                self.thinking = false;
+                self.muse_header = Some(String::new());
+                return out;
+            }
+            if token == self.speaker.closes {
+                if let Some(hdr) = self.muse_header.take() {
+                    self.thinking = hdr.contains("to=self");
+                    self.trims = true;
+                    self.trim_newlines = 1;
+                    return out;
+                }
+            }
+        }
+        if self.speaker.family != Family::MuseGlimmer && self.splits && (token == self.speaker.opens || token == self.speaker.closes) {
             if !matches!(self.tool_state, ToolState::None) {
                 self.finish_tool(&mut out);
             }
@@ -104,7 +134,7 @@ impl<'a> Output<'a> {
             self.trim_newlines = 2;
             return out;
         }
-        if self.tools && !self.thinking {
+        if self.speaker.family != Family::MuseGlimmer && self.tools && !self.thinking {
             if token == self.speaker.tool_open {
                 if !matches!(self.tool_state, ToolState::None) {
                     self.finish_tool(&mut out);
@@ -119,6 +149,7 @@ impl<'a> Output<'a> {
                 self.tool_state = match self.speaker.family {
                     Family::Qwen4 => ToolState::QwenHeader,
                     Family::NemoChonk => ToolState::NemoName,
+                    Family::MuseGlimmer => ToolState::None,
                 };
                 return out;
             }
@@ -138,6 +169,7 @@ impl<'a> Output<'a> {
                         }
                         return out;
                     }
+                    Family::MuseGlimmer => return out,
                 }
             }
         }
@@ -146,6 +178,16 @@ impl<'a> Output<'a> {
         }
         self.bytes.extend_from_slice(self.speaker.tokenizer.bytes(token));
         let text = self.characters(false);
+        if let Some(hdr) = &mut self.muse_header {
+            hdr.push_str(&text);
+            return out;
+        }
+        if self.speaker.family == Family::MuseGlimmer && self.tools && !self.thinking {
+            if !text.is_empty() {
+                self.feed_muse_atem(text, false, &mut out);
+            }
+            return out;
+        }
         if !matches!(self.tool_state, ToolState::None) {
             if !text.is_empty() {
                 self.feed_tool_text(text, &mut out);
@@ -160,12 +202,116 @@ impl<'a> Output<'a> {
     pub fn finish(&mut self) -> Vec<Piece> {
         let mut out = Vec::new();
         if self.stopped.is_none() {
+            if self.speaker.family == Family::MuseGlimmer && self.tools && !self.thinking {
+                self.flush_muse_atem(&mut out);
+            }
             if !matches!(self.tool_state, ToolState::None) {
                 self.finish_tool(&mut out);
             }
             self.flush(&mut out);
         }
         out
+    }
+
+    fn flush_muse_atem(&mut self, out: &mut Vec<Piece>) {
+        let rest = self.characters(true);
+        self.feed_muse_atem(rest, true, out);
+    }
+
+    fn feed_muse_atem(&mut self, text: String, eof: bool, out: &mut Vec<Piece>) {
+        self.tool_buf.push_str(&text);
+        let open_tag = "<atem:function_calls>";
+        let close_tag = "</atem:function_calls>";
+        loop {
+            if !self.muse_atem_in {
+                if let Some(pos) = self.tool_buf.find(open_tag) {
+                    let before = String::from(&self.tool_buf[..pos]);
+                    self.tool_buf.drain(..pos + open_tag.len());
+                    if !before.is_empty() {
+                        self.add(before, out);
+                    }
+                    self.flush(out);
+                    self.muse_atem_in = true;
+                    continue;
+                }
+                if eof {
+                    let rem = std::mem::take(&mut self.tool_buf);
+                    if !rem.is_empty() {
+                        self.add(rem, out);
+                    }
+                    return;
+                }
+                let keep = Self::partial_tag_len(&self.tool_buf, open_tag);
+                let emit = self.tool_buf.len().saturating_sub(keep);
+                if emit > 0 && self.tool_buf.is_char_boundary(emit) {
+                    let ready = String::from(&self.tool_buf[..emit]);
+                    self.tool_buf.drain(..emit);
+                    self.add(ready, out);
+                }
+                return;
+            }
+            // Inside `<atem:function_calls>...</atem:function_calls>`.
+            if let Some(inv_start) = self.tool_buf.find("<atem:invoke ") {
+                if let Some(rel_end) = self.tool_buf[inv_start..].find("</atem:invoke>") {
+                    let inv_end = inv_start + rel_end + "</atem:invoke>".len();
+                    let block = String::from(&self.tool_buf[inv_start..inv_end]);
+                    self.tool_buf.drain(..inv_end);
+                    self.emit_atem_invoke(&block, out);
+                    if self.tool_limit_reached {
+                        self.tool_buf.clear();
+                        self.muse_atem_in = false;
+                        return;
+                    }
+                    continue;
+                }
+            }
+            if let Some(cpos) = self.tool_buf.find(close_tag) {
+                self.tool_buf.drain(..cpos + close_tag.len());
+                self.muse_atem_in = false;
+                continue;
+            }
+            if eof {
+                self.tool_buf.clear();
+                self.muse_atem_in = false;
+            }
+            return;
+        }
+    }
+
+    fn emit_atem_invoke(&mut self, block: &str, out: &mut Vec<Piece>) {
+        let Some(name_start) = block.find("name=\"") else { return };
+        let after_name = &block[name_start + 6..];
+        let Some(name_end) = after_name.find('"') else { return };
+        let name = String::from(after_name[..name_end].trim());
+        if name.is_empty() {
+            return;
+        }
+        let Some(gt) = after_name[name_end..].find('>') else { return };
+        let body = &after_name[name_end + gt + 1..];
+        let body = body.strip_suffix("</atem:invoke>").unwrap_or(body);
+        let (index, id) = self.next_call_id();
+        out.push(Piece::ToolStart { index, id, name: name.clone() });
+        let mut args = String::from("{");
+        let mut param_count = 0usize;
+        let mut rest = body;
+        while let Some(pstart) = rest.find("<atem:parameter ") {
+            let p_after = &rest[pstart + 16..];
+            let Some(kstart) = p_after.find("name=\"") else { break };
+            let k_after = &p_after[kstart + 6..];
+            let Some(kend) = k_after.find('"') else { break };
+            let key = k_after[..kend].trim();
+            let Some(pgt) = k_after[kend..].find('>') else { break };
+            let val_after = &k_after[kend + pgt + 1..];
+            let Some(pend) = val_after.find("</atem:parameter>") else { break };
+            let raw_val = strip_one_newline_pair(&val_after[..pend]);
+            let kind = self.param_kind(&name, key);
+            args.push_str(&format_typed_param(param_count, key, raw_val, kind));
+            param_count += 1;
+            rest = &val_after[pend + "</atem:parameter>".len()..];
+        }
+        args.push('}');
+        out.push(Piece::ToolArgsDelta { index, delta: args });
+        self.mark_tool_end(index, out);
     }
 
     fn next_call_id(&mut self) -> (usize, String) {

@@ -160,3 +160,163 @@ pub fn q8_0(block: &[u8; 34], x: &[f32; 32], sum: f32x8) -> f32x8 {
 pub fn mxfp4(block: &[u8; 17], x: &[f32; 32], sum: f32x8) -> f32x8 {
     crate::blocks::mxfp4_scale(block[0]).mul_add(looked_up(block, 1, mxfp4_table(), x, 0), sum)
 }
+
+/// 4-vector batched Q8_0 dot product: unpacks each block once and multiplies with 4 inputs.
+pub fn q8_0_x4(
+    block: &[u8; 34],
+    x0: &[f32; 32], x1: &[f32; 32], x2: &[f32; 32], x3: &[f32; 32],
+    sums: [f32x8; 4],
+) -> [f32x8; 4] {
+    let n0 = small(u8x8::from_slice(&block[2..10]).cast_signed().cast::<i32>());
+    let n1 = small(u8x8::from_slice(&block[10..18]).cast_signed().cast::<i32>());
+    let n2 = small(u8x8::from_slice(&block[18..26]).cast_signed().cast::<i32>());
+    let n3 = small(u8x8::from_slice(&block[26..34]).cast_signed().cast::<i32>());
+    let scale = half_at(block, 0);
+    let d0 = n2.mul_add(at(x0, 16), n0 * at(x0, 0)) + n3.mul_add(at(x0, 24), n1 * at(x0, 8));
+    let d1 = n2.mul_add(at(x1, 16), n0 * at(x1, 0)) + n3.mul_add(at(x1, 24), n1 * at(x1, 8));
+    let d2 = n2.mul_add(at(x2, 16), n0 * at(x2, 0)) + n3.mul_add(at(x2, 24), n1 * at(x2, 8));
+    let d3 = n2.mul_add(at(x3, 16), n0 * at(x3, 0)) + n3.mul_add(at(x3, 24), n1 * at(x3, 8));
+    [
+        scale.mul_add(d0, sums[0]),
+        scale.mul_add(d1, sums[1]),
+        scale.mul_add(d2, sums[2]),
+        scale.mul_add(d3, sums[3]),
+    ]
+}
+
+/// 4-vector batched Q6_K dot product: unpacks each 256-weight block once and multiplies with 4 inputs.
+pub fn q6_k_x4(
+    block: &[u8; 210],
+    x0: &[f32; 256], x1: &[f32; 256], x2: &[f32; 256], x3: &[f32; 256],
+    sums: [f32x8; 4],
+) -> [f32x8; 4] {
+    let scale = half_at(block, 208);
+    let three = u32x8::splat(3);
+    let four = u32x8::splat(4);
+    let offset = i32x8::splat(32);
+    let (mut s0, mut s1, mut s2, mut s3) = (sums[0], sums[1], sums[2], sums[3]);
+    let mut part = 0;
+    while part < 2 {
+        let mut run = 0;
+        while run < 4 {
+            let shift = u32x8::splat(run as u32 * 2);
+            let mut i = 0;
+            while i < 2 {
+                let zero = f32x8::splat(0.0);
+                let (mut o0, mut o1, mut o2, mut o3) = (zero, zero, zero, zero);
+                let mut j = 0;
+                while j < 2 {
+                    let bytes = eight(block, part * 64 + (run % 2) * 32 + i * 16 + j * 8);
+                    let tops = eight(block, 128 + part * 32 + i * 16 + j * 8);
+                    let bottom = if run < 2 { low(bytes) } else { high(bytes) };
+                    let q = small((bottom | (((tops >> shift) & three) << four).cast_signed()) - offset);
+                    let off = part * 128 + run * 32 + i * 16 + j * 8;
+                    o0 = q.mul_add(at(x0, off), o0);
+                    o1 = q.mul_add(at(x1, off), o1);
+                    o2 = q.mul_add(at(x2, off), o2);
+                    o3 = q.mul_add(at(x3, off), o3);
+                    j += 1;
+                }
+                let sc = times(scale, signed(block[192 + part * 8 + run * 2 + i]));
+                s0 = sc.mul_add(o0, s0);
+                s1 = sc.mul_add(o1, s1);
+                s2 = sc.mul_add(o2, s2);
+                s3 = sc.mul_add(o3, s3);
+                i += 1;
+            }
+            run += 1;
+        }
+        part += 1;
+    }
+    [s0, s1, s2, s3]
+}
+
+/// 8-vector batched Q8_0 dot product: unpacks each 32-weight block once for 8 inputs.
+pub fn q8_0_x8(
+    block: &[u8; 34],
+    x0: &[f32; 32], x1: &[f32; 32], x2: &[f32; 32], x3: &[f32; 32],
+    x4: &[f32; 32], x5: &[f32; 32], x6: &[f32; 32], x7: &[f32; 32],
+    sums: [f32x8; 8],
+) -> [f32x8; 8] {
+    let n0 = small(u8x8::from_slice(&block[2..10]).cast_signed().cast::<i32>());
+    let n1 = small(u8x8::from_slice(&block[10..18]).cast_signed().cast::<i32>());
+    let n2 = small(u8x8::from_slice(&block[18..26]).cast_signed().cast::<i32>());
+    let n3 = small(u8x8::from_slice(&block[26..34]).cast_signed().cast::<i32>());
+    let scale = half_at(block, 0);
+    let d0 = n2.mul_add(at(x0, 16), n0 * at(x0, 0)) + n3.mul_add(at(x0, 24), n1 * at(x0, 8));
+    let d1 = n2.mul_add(at(x1, 16), n0 * at(x1, 0)) + n3.mul_add(at(x1, 24), n1 * at(x1, 8));
+    let d2 = n2.mul_add(at(x2, 16), n0 * at(x2, 0)) + n3.mul_add(at(x2, 24), n1 * at(x2, 8));
+    let d3 = n2.mul_add(at(x3, 16), n0 * at(x3, 0)) + n3.mul_add(at(x3, 24), n1 * at(x3, 8));
+    let d4 = n2.mul_add(at(x4, 16), n0 * at(x4, 0)) + n3.mul_add(at(x4, 24), n1 * at(x4, 8));
+    let d5 = n2.mul_add(at(x5, 16), n0 * at(x5, 0)) + n3.mul_add(at(x5, 24), n1 * at(x5, 8));
+    let d6 = n2.mul_add(at(x6, 16), n0 * at(x6, 0)) + n3.mul_add(at(x6, 24), n1 * at(x6, 8));
+    let d7 = n2.mul_add(at(x7, 16), n0 * at(x7, 0)) + n3.mul_add(at(x7, 24), n1 * at(x7, 8));
+    [
+        scale.mul_add(d0, sums[0]),
+        scale.mul_add(d1, sums[1]),
+        scale.mul_add(d2, sums[2]),
+        scale.mul_add(d3, sums[3]),
+        scale.mul_add(d4, sums[4]),
+        scale.mul_add(d5, sums[5]),
+        scale.mul_add(d6, sums[6]),
+        scale.mul_add(d7, sums[7]),
+    ]
+}
+
+/// 8-vector batched Q6_K dot product: unpacks each 256-weight block once for 8 inputs.
+pub fn q6_k_x8(
+    block: &[u8; 210],
+    x0: &[f32; 256], x1: &[f32; 256], x2: &[f32; 256], x3: &[f32; 256],
+    x4: &[f32; 256], x5: &[f32; 256], x6: &[f32; 256], x7: &[f32; 256],
+    sums: [f32x8; 8],
+) -> [f32x8; 8] {
+    let scale = half_at(block, 208);
+    let three = u32x8::splat(3);
+    let four = u32x8::splat(4);
+    let offset = i32x8::splat(32);
+    let (mut s0, mut s1, mut s2, mut s3) = (sums[0], sums[1], sums[2], sums[3]);
+    let (mut s4, mut s5, mut s6, mut s7) = (sums[4], sums[5], sums[6], sums[7]);
+    let mut part = 0;
+    while part < 2 {
+        let mut run = 0;
+        while run < 4 {
+            let shift = u32x8::splat(run as u32 * 2);
+            let mut i = 0;
+            while i < 2 {
+                let zero = f32x8::splat(0.0);
+                let (mut o0, mut o1, mut o2, mut o3) = (zero, zero, zero, zero);
+                let (mut o4, mut o5, mut o6, mut o7) = (zero, zero, zero, zero);
+                let mut j = 0;
+                while j < 2 {
+                    let bytes = eight(block, part * 64 + (run % 2) * 32 + i * 16 + j * 8);
+                    let tops = eight(block, 128 + part * 32 + i * 16 + j * 8);
+                    let bottom = if run < 2 { low(bytes) } else { high(bytes) };
+                    let q = small((bottom | (((tops >> shift) & three) << four).cast_signed()) - offset);
+                    let off = part * 128 + run * 32 + i * 16 + j * 8;
+                    o0 = q.mul_add(at(x0, off), o0);
+                    o1 = q.mul_add(at(x1, off), o1);
+                    o2 = q.mul_add(at(x2, off), o2);
+                    o3 = q.mul_add(at(x3, off), o3);
+                    o4 = q.mul_add(at(x4, off), o4);
+                    o5 = q.mul_add(at(x5, off), o5);
+                    o6 = q.mul_add(at(x6, off), o6);
+                    o7 = q.mul_add(at(x7, off), o7);
+                    j += 1;
+                }
+                let sc = times(scale, signed(block[192 + part * 8 + run * 2 + i]));
+                s0 = sc.mul_add(o0, s0);
+                s1 = sc.mul_add(o1, s1);
+                s2 = sc.mul_add(o2, s2);
+                s3 = sc.mul_add(o3, s3);
+                s4 = sc.mul_add(o4, s4);
+                s5 = sc.mul_add(o5, s5);
+                s6 = sc.mul_add(o6, s6);
+                s7 = sc.mul_add(o7, s7);
+                i += 1;
+            }
+            run += 1;
+        }
+        part += 1;
+    }
+    [s0, s1, s2, s3, s4, s5, s6, s7]
+}

@@ -1,15 +1,17 @@
-# Speedups (2026-12-19, updated 2026-12-20)
+# Speedups (2026-12-19, updated 2026-12-21)
 
 Ordered by value for the work. Sketches for unbuilt items are **not compiled or proved**. Paths under `llama.cpp/` and `Strata/` mean
 `/mnt/Stuff/llama.cpp` and `/mnt/Stuff/Strata-git/Strata`. Both are MIT licensed: keep their copyright notice if you port code.
 
-| # | Technique | Speeds up | Size of job | Status (2026-12-20) |
+| # | Technique | Speeds up | Size of job | Status (2026-12-21) |
 |---|---|---|---|---|
 | 1 | Keep the conversation between requests | Time to first token in chats | Small | **Done** (`71f7efa`, `engine/reuse` + `saved.rt`; TTFT 0.7–0.8 s on 7k–10k chats) |
 | 2 | Draft with Qwen4's own MTP layer | Writing | Large | **Open** (reuses `Snap` verify/rollback loop from #3) |
-| 3 | Draft by looking up earlier text | Writing that repeats its input | Small, after 2's verify loop | **Done** (`528de3c`, `--draft ngram --draft-k N`; Qwen4 58.4 → 91.1 tok/s on code repeats, 0 regression on free text) |
+| 3 | Draft by looking up earlier text | Writing that repeats its input | Small, after 2's verify loop | **Done** (`528de3c` + adaptive EWMA/cooldown; Qwen4 58.4 → 91–98 tok/s on code repeats, automatic backoff on free text) |
 | 4 | Integer Tensor Cores for the experts | Reading, on the 3060 Ti | Medium | **Partial** (`8853998`, `MXFP4` done: 2.5× on card 0, NemoChonk +34–36% prefill; `Q4_K`/`Q5_K` still open) |
 | 5 | Larger batches | Reading long prompts | A test run | **Partial** (`8853998`, default raised to `1024`: Qwen4 615.5 tok/s, NemoChonk 370.7 tok/s at 8k; `2048` untested) |
+| 6 | Parallel single-pass load, fast exact sampling, async `move_in` | Cold load, decode sampling, H2D overlap | Medium | **Done** (2026-12-21: Qwen4 load 20.7 → 8.7–9.7 s & -2.5 GiB RAM, NemoChonk 23.2 → 14.1–18.4 s; 132/132 exact sampling) |
+| 7 | Muse Glimmer hybrid tuning (SWAR `Q6_K`, 8-way CPU prefill, pipelined load) | Load, prefill, decode | Medium | **Done** (2026-12-21: load 11.1–11.6 → 5.1 s, prefill 14.0 → 24.9–28.0 tok/s, decode 3.9 → 4.9–5.0 tok/s; 0 swap) |
 
 ## 1. Keep the conversation between requests
 
@@ -135,3 +137,15 @@ texts longer than one batch, through `tools/capped.sh`, and run the gates again.
 
 - SSD-LLaMA, SSD streaming of huge MoE models: https://arxiv.org/abs/2609.18110 (no code link seen)
 - Expert Tiering, built on Strata, unified memory: https://github.com/dsc-chiba-u/uma-moe
+
+## 6. Review optimizations & measure-first checks (2026-12-21)
+
+- **Parallel single-pass model loading (`engine/qwen4`, `engine/cards`):** `qwen4::Pool` loads only routed experts across 4 threads without `Model::load`, and `copy_speed()` is skipped when dual-GPU `do_all()` applies (Qwen4 load 20.7 s → 8.8–9.7 s, ~2.5 GiB RAM saved; NemoChonk 23.2 s → 14.1–18.4 s).
+- **Exact fast vocab sampling (`engine/sampling`, `tests/sampling`):** Replaced per-token `before` sort+dedup with a zero-alloc `seen_bits`/`seen_touched` bitset, fixed the `allow_bits` + `repetition_penalty` indexing bug, and added a two-pass `top_k == 0 && top_p < 1.0` candidate filter (132/132 exact match in `tools/check_sampling.py`, `0` decode allocs).
+- **Async `move_in` overlap (`engine/cards`):** Deferred `Half { device, half: 0 }.ready()` out of `Cached::move_in` onto `Scratch.pending_move` so H2D expert copies overlap with subsequent blocks and cross-GPU transfers (`8164 slots read back, 0 wrong, 0 lost`).
+- **Adaptive `--draft-k` & `/metrics` (`engine/serve`):** Added zero-alloc EWMA acceptance tracking + cooldown in `answer()` (Qwen4 verbatim repeat 98.3 tok/s with 102/102 accepted; free text 45.4 tok/s with 4/8 accepted) and exposed `rattlenode_ram_hwm_bytes`, `rattlenode_draft_attempted_total`, and `rattlenode_draft_accepted_total`.
+- **Measure-first studies (no code change needed):**
+  - *Routing D2H syncs:* `choices sent back` is 0.18 ms/tok on Qwen4 and 0.32 ms/tok on NemoChonk (below 0.5 ms/tok).
+  - *Cache policy on `tests/golden/nemochonk/experts.npz` (65 slots):* Current `HALF_LIFE = 128.0` achieves 43.97% hit rate at 0.58 copies/block/tok, outperforming SLRU 80/20 (43.11% at 0.97 copies) and next-token co-activation prefetch (40.71% at 1.00 copies).
+  - *Hyper-connection fusion:* `nsys` Qwen4 decode profile shows `mix_sum` is <0.3 ms/tok total (19.55 ms/tok overall, 49.9 tok/s).
+  - *`KV=f32` vs `KV=f16` (Qwen4, 16K context):* `f32` 56.5 tok/s write (63.3 read), `f16` 49.2 tok/s write (79.6 read); `f16` remains a VRAM-capacity tradeoff at long context.

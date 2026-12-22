@@ -1,22 +1,22 @@
 # rattlenode — Progress Log
 
-Read this first in every session. Update it at the end of each milestone (and on any major decision, blocker, or measurement), then git-commit.
+Read the top summary sections of this file first in every session (alongside `AGENTS.md` and `PROJECT.md`). Update the top status sections in place, **append** new detailed entries strictly chronologically at the bottom under `## Detailed chronological log`, synchronize affected `.md` files (`python3 tools/check_docs.py`), and git-commit at checkpoints.
 
 ## Goal
 A standalone, GGUF-only local LLM inference engine written in Anthropic's Rattle (with AnTT proofs) for x86-64 Linux: one binary with a CLI and a localhost OpenAI/Anthropic-compatible HTTP/SSE server. Targets: Qwen4-35B-A3B first, then Mistral 5 NemoChonk-Nano-95B-A7B-Preview (both Unsloth GGUFs, both required in v1). Full spec: `PROMPT.md`. Overview of what exists and what is left: `PROJECT.md`.
 
 The project and its repository are called **Rattlesnake** (owner, 2026-12-20). The program is still `rattlenode`.
 
-## Decisions (2026-12-18)
+## Decisions (2026-12-18, updated 2026-12-21)
 - Backends: **CPU (pure Rattle) + CUDA 12.9 only. No Vulkan.** If only CUDA 13+ is installed, build `sm_86` only and run the P100's share on CPU.
 - v1 quant types = only those present in the user's two GGUF files (from the Milestone 0 inventory).
 - **Qwen4 first (owner, 2026-12-18: "Start with Qwen4 first in the prompt. The engine should be able to run the GGUFs of the listed models").** Qwen4 end to end is Milestone 5a, NemoChonk is 5b. Both are required v1 deliverables; a NemoChonk problem must not block Qwen4. Previous versions: `*.bak-nemofirst`.
 - GGUF metadata and official model card/reference code override the prompt's architecture specs; report mismatches before implementing.
 - Correctness: official reference code produces golden fixtures, run layer by layer because neither model fits in RAM at BF16/FP32, or a test-only GGUF runtime (never linked). The reference uses the same GGUF weights, dequantized (FP32 by default). Fallback gate if no official code exists: perplexity band + documented manual chat check. Numeric gates are in `PROMPT.md`.
-- AnTT proofs for GGUF parser, HTTP/JSON parser, allocator/budgeter, pre-FFI checks, tokenizer input handling; tests/fuzzing for kernels and the forward pass.
+- AnTT proofs for GGUF parser, HTTP/JSON parser, `strict: true` tool-schema grammar (`engine/grammar`, added 2026-12-20), allocator/budgeter, pre-FFI checks, tokenizer input handling; tests/fuzzing for kernels and the forward pass.
 - Tile-level dequant (registers/shared memory/L1 scratch) allowed; never materialize full matrices.
 - No GPU P2P assumed: cross-GPU traffic via pinned host RAM.
-- Agents: main work on Claude Opus; simple tasks (searches, boilerplate, running tests, log summaries) delegated to Sonnet subagents.
+- **Agents & documentation workflow (updated 2026-12-21):** primary agent owns architecture, `.rt`/`.antt` proofs, kernel math, and numerical debugging; fast/bounded subagents handle codebase/log research, `tools/capped.sh` test runs, and cross-file `.md` drift audits (`AGENTS.md`, `.agents/skills/update-docs/SKILL.md`, `tools/check_docs.py`).
 - **Models (2026-12-18): Unsloth GGUFs of NemoChonk-Nano-95B-A7B-Preview and Qwen4-35B-A3B**, from `/mnt/Stuff/Models/hub/` (owner: "Use Unsloth Qwen4 and NemoChonk"). Qwen4 replaces DeepSeek-V4.1 in v1; DeepSeek (with Engram sidecar and SSD expert streaming) and NemoChonk-Flash-422B are deferred to v2. Previous versions: `PROMPT.md.bak-deepseek`, `PROGRESS.md.bak-deepseek`.
 - SSD streaming is not a v1 requirement: bounded `pread64` overflow only if Milestone 3 shows a model exceeds the VRAM + RAM cap. Qwen4's lookup table may live in RAM or on disk.
 - Models are on `/mnt/Models/hub/` (NVMe, verified by SHA-256 on 2026-12-20). The 4 backing blobs under `/mnt/Stuff/Models/hub/blobs/` were replaced with symlinks to `/mnt/Models/hub/` (freed 83 GiB on `/mnt/Stuff`, now 124G free).
@@ -39,6 +39,12 @@ The project and its repository are called **Rattlesnake** (owner, 2026-12-20). T
 - Types: IQ4_NL 10.73 GiB (one n-gram per-layer embedding table, shard 2), Q5_K 9.12, Q4_K 6.75, Q8_0 2.24, IQ4_XS 2.12, Q6_K 1.64, F32 0.09, BF16 0.07, F16 <0.01
 - Use snapshot `400b9113…`; the older `baa46a43…` is missing shard 1.
 
+**Muse Glimmer 1.5 (30B)** (probed 2026-12-21, full inventory in `docs/inventory/muse_glimmer_unsloth.txt`, mismatch report in `docs/MISMATCH_MUSE_GLIMMER.md`), UD-Q6_K_XL, 24.4430 GiB file (24.4307 GiB tensor data), 731 tensors, arch `muse-glimmer`. Snapshot folder:
+`/mnt/Stuff/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/`
+- `Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf` (24.4430 GiB, 731 tensors: Q8_0 13.86 GiB, Q6_K 10.49 GiB, Q5_K 0.07 GiB, F32 0.01 GiB)
+- `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (1.7546 GiB, 81 tensors, arch `dflash` DFlash2 variant: Q4_K, BF16, F32; optional speculative draft)
+- `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` (3.5882 GiB, 810 tensors, arch `clip`; deferred to v2)
+
 These are a header read only, not the full Milestone 0 inventory or mismatch report.
 
 ## Environment facts
@@ -51,22 +57,48 @@ These are a header read only, not the full Milestone 0 inventory or mismatch rep
 ## Milestone status
 | Milestone | Status | Notes |
 |---|---|---|
-| 0 Ground truth & feasibility | **Done**, confirmed by the owner 2026-12-18 | See below |
+| 0 Ground truth & feasibility | **Done**, confirmed by the owner 2026-12-18 | Inventory, mismatch report, feasibility, Rattle bootstrap & cheat sheet |
 | 1 Core runtime & GGUF parser | **Done**, confirmed by the owner 2026-12-20 | Re-verified and confirmed after working-tree audit |
-| 2 Tokenizer & CPU forward (Qwen4) | Gates passed 2026-12-18 | See below |
-| 3 Memory planner & expert cache | Finished 2026-12-18 | Planner, cache, dispatcher and memory fit done, all connected to the cards |
-| 4 CUDA 12.9 backend | Done, without `__dp4a` | Tensor Core products are in and pass all gates. `__dp4a` was built, didn't pay or missed the limit, and was left out; see "The 3060 Ti's faster instructions" |
-| 5a Qwen4 end to end | Done (2026-12-19) | All model gates pass on the cards. The cosine gate skips what follows a proven tie between two experts, which the owner agreed to; see "The cosine gate and ties" |
-| 5b NemoChonk end to end | Done (2026-12-19) | All model gates pass on the cards, with the same rule for ties as 5a. On the CPU the gates that were run pass without it; greedy texts and 10,000 tokens were not run there |
-| 6 Server, hardening, benchmarks | **Done** (2026-12-20) | `f32` KV cache is the v1-certified default; `f16`/`q8_0` are kept opt-in with a startup warning (all pass <1% perplexity; MoE routing drifts vs FP32 KV) |
+| 2 Tokenizer & CPU forward (Qwen4) | **Done** (2026-12-18) | All tokenizer, chat, sampling, and Qwen4 CPU model gates passed |
+| 3 Memory planner & expert cache | **Done** (2026-12-18) | Planner, EWMA cache, CPU dispatcher, and zero-swap memory fit connected to cards |
+| 4 CUDA 12.9 backend | **Done**, without `__dp4a` (2026-12-19) | Tensor Core products in and pass all gates; `__dp4a` tried and left out |
+| 5a Qwen4 end to end | **Done** (2026-12-19) | All model gates pass on the cards (with owner-approved proven-tie rule) |
+| 5b NemoChonk end to end | **Done** (2026-12-19) | All model gates pass on the cards (same tie rule); CPU 24-prompt & 24/24 greedy pass |
+| 6 Server, hardening, benchmarks (`v1.0`) | **Done** (2026-12-20) | `f32` KV cache is the v1-certified default; `f16`/`q8_0` kept opt-in with startup warning |
 
-After the milestones, on the owner's requests (all 2026-12-19, details at the end of this file):
+Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` below):
 
-| Work | Status | Result |
-|---|---|---|
-| Faster prompt reading | Done | 2,200 tokens on both cards: Qwen4 160 to 401-428 tokens/s, NemoChonk 76 to 247-249 |
-| Run scripts for Unsloth | Done | `run-qwen4.sh`, `run-nemochonk.sh`. Tested with Unsloth's client code, not in its app |
-| Prompt caching | Done | Next question in a long chat starts after 0.7 s (Qwen4, 10,000 tokens) and 0.8 s (NemoChonk, 7,300), instead of about 20 and 25 s |
+| Date | Work | Status | Result |
+|---|---|---|---|
+| 2026-12-19 | Faster prompt reading | **Done** | 2,200 tok dual-GPU prefill (SATA): Qwen4 160 → 401–428 tok/s, NemoChonk 76 → 247–249 tok/s |
+| 2026-12-19 | Run scripts for Unsloth | **Done** | `run-qwen4.sh`, `run-nemochonk.sh`; verified with `tools/check_unsloth.py` |
+| 2026-12-19 | In-RAM prompt caching | **Done** | Next turn TTFT: 0.71 s (Qwen4, 10k tok) and 0.82 s (NemoChonk, 7.3k tok) vs ~20–25 s |
+| 2026-12-20 | NVMe model move | **Done** | SHA-256 verified copies on `/mnt/Models/hub` (SATA symlinks); cold load 86–103 s → 20.7–23.2 s |
+| 2026-12-20 | `MXFP4` Tensor Cores, `batch=1024` & `--draft ngram` | **Done** | Prefill 8k: Qwen4 615.5 tok/s, NemoChonk 370.7 tok/s; Qwen4 code repeat 58.4 → 91.1 tok/s |
+| 2026-12-20 | Full 6-phase tool calling + `engine/grammar` | **Done** | OpenAI & Anthropic SSE/non-SSE, forced `tool_choice`, AnTT-proved `strict: true`, `check_tools.py` 22/22 |
+| 2026-12-21 | Architecture review optimizations | **Done** | Parallel single-pass load (Qwen4 8.7–9.7 s, -2.5 GiB RAM; NemoChonk 14.1–18.4 s), fast exact sampling, async `move_in`, adaptive `--draft-k` (98.3 tok/s) |
+| 2026-12-21 | AI workflow & documentation sync | **Done** | Added `AGENTS.md`, `CLAUDE.md`, `.agents/skills/update-docs`, `tools/check_docs.py`; synchronized all `.md` files |
+| 2026-12-21 | Muse Glimmer 1.5 — M0 Ground truth & reference | **Done** | Inventory (`docs/inventory/muse_glimmer_unsloth.txt`), mismatch report (`docs/MISMATCH_MUSE_GLIMMER.md`), FP32 streaming reference (`tools/reference/muse_glimmer_ref.py`: top-1 `'ĠRome'` 17.64, matches `llama-completion`) |
+| 2026-12-21 | Muse Glimmer 1.5 — M1–M6 Full Integration | **Done** | `engine/muse_glimmer` (CPU) + `engine/gpu/shim/muse_glimmer.cu` (8 CUDA kernels, `sm_60`/`sm_86` parity `<= 1.43e-6`, `check_ffi.py` 59/59) + `cards::MuseGlimmer` hybrid GPU+CPU + `inkling2` tokenizer (46,922 texts, 0 diffs) + Muse Glimmer chat/ATEM grammar (`Target::AtemXml`) + CLI & live HTTP/SSE server (`check_muse_glimmer_server.py` 6/6, 0 swap) |
+| 2026-12-21 | Muse Glimmer 1.5 — Hybrid Performance Tuning | **Done** | Coalesced SWAR `multiply_q6k_decode` (`KROWS=2` `sm_86`, `KROWS=4/8` `sm_60`) + deferred-scale `multiply_q80split`, AnTT-proved 8-way CPU `q8_0_x8`/`q6_k_x8`, packed `GpuBlock` norms & `GpuScratch` aliasing (`gpu0=17, gpu1=27, cpu=8`), 3-producer pipelined GPU load: load **11.1–11.6 s → 5.1 s**, prefill **14.0 → 24.9 tok/s (28.0 tok/s @ 262 tok)**, decode **3.9 → 4.9–5.0 tok/s**, 0 swap |
+
+## Open issues / blockers (2026-12-21)
+Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
+- **KV cache in `f16` and `q8_0`:** kernel-exact (`tests/gpu:kv` 0 diffs) and all four keep prompt perplexity well below 1%, but even under the tie rule their `1e-3`–`1e-2` rounding flips downstream MoE routing choices vs an FP32-KV reference (and at 16K context on Qwen4, `f32` decode is faster: 56.5 vs 49.2 tok/s). Decision: `f32` is the v1-certified default; `f16`/`q8_0` remain opt-in with a startup warning.
+- **Qwen4's top token agrees at 99.27%, and the limit is 99%.** It was 100% with batches of 32. Any change to the rounding needs the gates again.
+- **NemoChonk CPU-only 10,000-token perplexity** was not run on the CPU backend (~18 min); CPU 24-prompt gates, CPU 24/24 greedy 32-token texts (0 allocs), and dual-GPU 10k perplexity (+0.00588% at `batch=1024`) all pass.
+- **Tool calls (Phases 1–6 complete and live-verified 2026-12-20; `allow_bits` + `repetition_penalty` sampling bug fixed 2026-12-21):** Full OpenAI & Anthropic tool calling is implemented across `engine/json`, `engine/grammar` (AnTT-proved), `engine/sampling`, `engine/serve`, and `app/src/main.rt`. All offline and live GPU gates pass on both **Qwen4-35B-A3B** and **NemoChonk-Nano-95B-A7B**: `tools/check_tools.py` **22/22** on both models, `tools/check_server.py` **44/44** on both models (0 swap delta), and CLI `--tools --tool-choice required` smoke tests pass.
+- The CPU reached 99 to 100 degrees within seconds under load on 2026-12-18, also after the fan repair. It wasn't measured again.
+- Rattle refuses `mmap`, `madvise`, `mlock` and `sched_setaffinity`, and has no AVX-VNNI or F16C. No verdict covers a program with both CUDA and an `asm fn`.
+  The accepted ways around this are in `docs/MISMATCH.md`, part A.
+- Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
+
+## Next step (2026-12-21)
+Muse Glimmer 1.5 (30B) **Milestones M0–M6** are complete and verified. Optional follow-ups:
+1. Re-run `Muse-Glimmer-1.5-30B` full-card hybrid (`--backend auto`) throughput benchmark once the other host process occupying GPU 0/1 VRAM is stopped (currently 630 MiB free on 3060 Ti, 715 MiB free on P100; all 8 CUDA kernels are already verified on both GPUs within `1.43e-6`).
+2. Optional `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`VARIANT_DFLASH2`) speculative drafting integration and other v1 follow-ups tracked in `PROJECT.md` and `docs/SPEEDUPS.md`.
+
+## Detailed chronological log
 
 ### Milestone 0 detail (2026-12-18)
 Done:
@@ -120,7 +152,7 @@ with 32 generated tokens each and five sample texts of 2,000 tokens (14,327 toke
 - Chat template: 0 of 3,000 random conversations differ from the official encoder. Sampling: 132 of 132 settings as in transformers.
 - The RMS gap of 0.20 to llama.cpp comes from its 8-bit rounding of activations, see `docs/MISMATCH.md`.
 
-### Milestone 3 (finished 2026-12-18)
+### Milestone 3 (2026-12-18)
 - Memory fit, measured by reading everything that belongs in RAM at 32K context: Qwen4 20.5 GB (limit 57.9), NemoChonk 48.8 GB
   (limit 57.5). Both equal the plan to the byte, with 0 bytes of the engine in swap. While NemoChonk was read, Linux
   moved 450 MB of other programs' memory to swap. So no overflow path from disk is needed.
@@ -129,98 +161,13 @@ with 32 generated tokens each and five sample texts of 2,000 tokens (14,327 toke
   a token. With 81% of the slots, 99.3%. An even spread would give 60% and 81%.
 - Dispatcher: 8 experts take 0.45 ms on 8 threads (55 billion weights/s).
 
-### Milestone 4, so far (2026-12-18)
+### Milestone 4, initial bring-up (2026-12-18)
 - A proved program can call C and CUDA. Its verdict lists each C function's contract as an axiom (`tests/ffi_smoke`, `engine/gpu`).
 - Matrix kernels for all ten formats: 83 of 83 checks on each card, bit-exact unpacking, worst product error 5.1e-8 (limit 1e-4).
 - The whole model on both cards against the CPU pass: 1.1e-5 relative error at worst after the last block, all expert choices equal (two texts).
 - 24 of 24 prompts give the same 32 tokens. First speed: 26.5 tokens/s writing and 45 reading, with 140 and 240 slots, not tuned.
 
-## Open issues / blockers (2026-12-20)
-Nothing blocks v1.0. Known notes:
-- **KV cache in `f16` and `q8_0`:** kernel-exact (`tests/gpu:kv` 0 diffs) and all four keep prompt perplexity well below 1%, but even under the tie rule their `1e-3`–`1e-2` rounding flips downstream MoE routing choices vs an FP32-KV reference. Decision: `f32` is the v1-certified default (both models are mostly recurrent, so `f32` KV is already small); `f16`/`q8_0` remain opt-in with a startup warning.
-- **Qwen4's top token agrees at 99.27%, and the limit is 99%.** It was 100% with batches of 32. Any change to the rounding needs the gates again.
-- **NemoChonk CPU-only 10,000-token perplexity** was not run on the CPU backend (~18 min); CPU 24-prompt gates, CPU 24/24 greedy 32-token texts (0 allocs), and dual-GPU 10k perplexity (+0.0126%) all pass.
-- **Tool calls (Phases 1–6 complete and live-verified 2026-12-20):** Full OpenAI & Anthropic tool calling is implemented across `engine/json`, `engine/grammar` (AnTT-proved), `engine/sampling`, `engine/serve`, and `app/src/main.rt` (`1a6afdc`, `1caa626`, `32a8790`, `0cb2766`, `15756f8`, `2d43c11`, plus live Qwen4 XML fixes). All offline and live GPU gates pass on both **Qwen4-35B-A3B** and **NemoChonk-Nano-95B-A7B**: `tools/check_tools.py` **22/22** on both models, `tools/check_server.py` **44/44** on both models (0 swap delta), and CLI `--tools --tool-choice required` smoke tests pass.
-- The CPU reached 99 to 100 degrees within seconds under load on 2026-12-18, also after the fan repair. It wasn't measured again.
-- Rattle refuses `mmap`, `madvise`, `mlock` and `sched_setaffinity`, and has no AVX-VNNI or F16C. No verdict covers a program with both CUDA and an `asm fn`.
-  The accepted ways around this are in `docs/MISMATCH.md`, part A.
-- Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
-
-## Next step (2026-12-20)
-All v1.0 milestones, post-v1.0 speedups, and all 6 phases of production tool calling are complete and live-verified on both models. Optional follow-ups:
-1. Run `tools/check_unsloth.py` against Unsloth Studio's Python environment (updated in Phase 1 to expect tool acceptance).
-2. Qwen4 native MTP drafting (block 40, `blk.40.nextn.*`, ~530 MiB VRAM) reusing the on-card `Snap` verify loop, `Q4_K`/`Q5_K` Tensor Core grouped MoE kernels, and v2 models (`PROMPT.md`: DeepSeek-V4.1-Flash, NemoChonk-Flash-422B).
-
-### Faster prefill (`MXFP4` Tensor Cores, `batch=1024`) & suffix speculative decode (2026-12-20)
-- **`MXFP4` INT8 Tensor Core grouped MoE kernels (`engine/gpu/shim/grouped.cu`, commit `8853998`):**
-  - `nsys` (`batch=1024`, 2,200 tok) showed NemoChonk card 0 (`grouped_outer<MXFP4>` 2,148 ms + `grouped_inner<MXFP4>` 1,123 ms) was 52.7% of its runtime.
-  - With `grouped_tensor_mxfp4_inner`/`outer` (`__byte_perm` E2M1→int8 lookup, `mma.sync.m16n8k32`): card 0 `outer` **2,148.3 → 848.3 ms (2.53×)**, `inner` **1,122.9 → 458.9 ms (2.45×)**, total card-0 kernels **6,208 → 4,238 ms (-31.7%)**.
-  - `tools/check_experts.py`: `failed: 0` (max MXFP4 Tensor Core relative error `1.08e-5`, limit `1e-4`).
-- **Default `--batch-size` raised to `1024` (`app/src/main.rt`, commit `8853998`):**
-  - Prefill on NVMe (`ctx=16384`, dual GPU, 0 swap):
-    - Qwen4: 2,200 tok **480.5 → 511.0 tok/s (+6.3%)**, 8,000 tok **522.7 → 615.5 tok/s (+17.8%)** (decode 54.6 → 54.3).
-    - NemoChonk: 2,200 tok **254.9 → 342.1 tok/s (+34.2% incl. MXFP4-TC)**, 8,000 tok **272.3 → 370.7 tok/s (+36.1% incl. MXFP4-TC)** (decode 33.9 → 36.0).
-  - Full gates at `batch=1024`:
-    - NemoChonk (`MXFP4-TC`): 24 prompts pass (`1.0000000`, 13 ties / 34.40% skipped, top-1 **100.0000%**, top-5 99.9335%, ppl +0.0063%); 10k ppl **4.064490** vs 4.064251 (**+0.00588%**); top-1 **99.9787%**; greedy **24/24**.
-    - Qwen4: 24 prompts pass (`1.0000000`, 14 ties / 44.63% skipped, top-1 **99.2695%**, top-5 98.8255%, ppl +0.0499%); 10k ppl **3.540286** vs 3.539051 (**+0.03491%**); top-1 **99.7348%**; greedy **24/24**.
-- **Verify-latency probe (`k=1, 2, 4, 8` tokens, cold dual GPU):**
-  - Qwen4: `k=1` 32.6 ms, `k=2` 42.6 ms (1.31×), `k=4` 65.4 ms (2.00×), `k=8` 106.2 ms (3.26×).
-  - NemoChonk: `k=1` 43.7 ms, `k=2` 71.7 ms (1.64×), `k=4` 171.7 ms (3.93×), `k=8` 238.8 ms (5.46×).
-- **Suffix/n-gram speculative decoding (`--draft ngram --draft-k N`, default `none`):**
-  - Added `shim_copy` (on-card D2D copy, 51/51 FFI parity), lazy `saved::Snap` (62 MiB VRAM total on Qwen4, 32 MiB on NemoChonk; 0 bytes when `--draft none`), `suffix_draft` + exact-distribution verify/rollback loop in `engine/serve/src/run.rt`.
-  - Qwen4 verbatim Python repeat (`--temp 0`): `--draft none` 58.4 tok/s → **`--draft ngram --draft-k 4` 91.1 tok/s (+56.0%**, 68/72 accepted, 20 passes, byte-exact match), `k=8` **90.7 tok/s** (76/80 accepted, 12 passes, exact match).
-  - Qwen4 free text (`--temp 0`): 52.3 → **52.6 tok/s** (zero regression, 8/25 accepted, exact match).
-  - NemoChonk verbatim Python repeat (`--temp 0`): 38.1 → 37.8 tok/s (111/127 accepted, exact match; CPU miss overhead on 4× unique experts cancels verify savings).
-  - Final regressions: `check_server.py` **44/44 pass** on Qwen4 (with `--draft ngram`) and NemoChonk; `check_tools.py` **9/9 pass** on both models; `0` bytes swap.
-
-### Server tool calling — Phases 1–6 (2026-12-20)
-- **Phase 1 (`1a6afdc`):** Proved `json::parse_prefix`, `ToolSpec`/`ParamKind` schema-aware Qwen4 typing (string params never coerced), embedded `</parameter>` resilience, NemoChonk trailing-text preservation, `app/src/main.rt` quoted `call.name`, updated `tools/check_unsloth.py`, added `tests/serve:tools`.
-- **Phase 2 (`1caa626`):** `parallel_tool_calls: false` & `disable_parallel_tool_use: true` single-call limit, Anthropic `tool_result.is_error`, strict tool-name validation (`[A-Za-z0-9_.-]{1,128}`, no duplicates), clean OpenAI SSE role chunk when tools are declared.
-- **Phase 3 (`32a8790`):** Incremental `Piece::ToolStart` / `ToolArgsDelta` / `ToolEnd` SSE streaming for both NemoChonk JSON and Qwen4 XML→JSON, with non-streaming reassembly sharing the same state machine.
-- **Phase 4 (`0cb2766`):** Forced `tool_choice` (`required`, `any`, named OpenAI/Anthropic), zero-alloc `Sampler::pick_with_mask`, `Speaker::first_byte` 256-bucket vocab index, `engine/serve/src/constrain.rt` (pauses `--draft ngram` only while forcing/masking).
-- **Phase 5 (`15756f8`):** New AnTT-proved pure-Rattle crate `engine/grammar` (JSON + Qwen4-XML PDA, depth/node/stack/cursor/branch caps, O(1) stack arrays, `$ref`/`$defs`, enums, `anyOf`/`oneOf`, XML `</parameter>` rejection) wired into `strict: true`.
-- **Phase 6:** CLI `--tools FILE` and `--tool-choice auto|none|required|<name>` (`serve::load_cli_tools`), expanded `tools/check_tools.py`, updated `tests/cards/src/write.rt`.
-- **Verified offline gates:** `tools/build.sh //engine/... //tests/... //app:rattlenode` exit 0; `tools/check_ffi.py` 51/51; `tools/check_planted.sh` **19/19 refused** (incl. 3 new `engine/grammar` checks); `tests/grammar:check` pass (`neg_fuzz_accepted=0`, `pos_gen_ok=101`); `tests/serve:tools` pass (`qwen4=118`, `nemochonk=602`); `check_sampling.py` 132/132 exact (max diff `5.5e-08`); `check_web.py` 59,360 JSON / 33+146+20,000 HTTP pass.
-- **Live GPU fixes caught by `check_tools.py` on Qwen4:** (1) `compile_qwen4_xml` now rejects root `$ref` and non-`object` root schemas; (2) Qwen4 XML `enum`/`const` strings are emitted unquoted (matching native XML format) and `param_kind_of` infers `ParamKind::String` for string enums/consts without explicit `type: "string"`.
-- **Verified live GPU gates (dual GPU, 0 bytes swap):**
-  - Qwen4-35B-A3B (`--draft ngram --draft-k 4`): `tools/check_tools.py` **22/22 pass** (5 OpenAI & 5 Anthropic SSE deltas w/ exact parity, forced `required`/`any`/named, `parallel_tool_calls: false`, `disable_parallel_tool_use: true`, `is_error`, `strict: true` at temp 0.7); `tools/check_server.py` **44/44 pass** (59.1 tok/s, 0.9998 fast-core ratio, 0 swap); CLI `--tools --tool-choice required` pass (`{"name":"get_weather","arguments":{"city":"Hello","units":"c"}}`).
-  - NemoChonk-Nano-95B-A7B: `tools/check_tools.py` **22/22 pass** (12 OpenAI & 6 Anthropic SSE deltas w/ exact parity, forced `required`/`any`/named, `parallel_tool_calls: false`, `disable_parallel_tool_use: true`, `is_error`, `strict: true` at temp 0.7); `tools/check_server.py` **44/44 pass** (41.1 tok/s, 0.9999 fast-core ratio, 0 swap); CLI `--tools --tool-choice required` emitted strict-valid first call `{"name":"get_weather","arguments":{ "city": "London", "units": "c" }}` (followed by a second unconstrained call since CLI defaults to `allow_parallel = true`).
-
-### Server tool calling — baseline (2026-12-20)
-Added OpenAI and Anthropic tool calling using the existing chat encoders (`engine/chat`) and `json::Value::write`. Changes in `engine/serve/src/{lib,speaker,output,api,server}.rt` and `app/src/main.rt`.
-- `tools/build.sh //engine/serve //app:rattlenode`: exit 0 (proved).
-- `tools/check_tools.py`: **9/9 pass** on both Qwen4 and NemoChonk (OpenAI non-stream + stream + turn 2, Anthropic non-stream + stream + turn 2, `tool_choice=none`, forced `tool_choice=required` refused, unnamed tool refused).
-- `tools/check_server.py`: **44/44 pass** on both Qwen4 (61.1 tok/s decode, 0 swap) and NemoChonk (42.2 tok/s decode, 0 swap).
-
-### NVMe move (2026-12-20)
-Both models (~83 GiB, resolved with `rsync -aL`) were copied to `/mnt/Models/hub/` and verified byte-for-byte via `sha256sum` against the HF blob hashes (`d37d1909…`, `419b9385…`, `acaa1922…`, `c874ab8b…`). All 7 scripts point to `/mnt/Models/hub/`. The 4 backing blobs under `/mnt/Stuff/Models/hub/blobs/` were replaced with symlinks to `/mnt/Models/hub/`, leaving all old snapshot paths working transparently. `/mnt/Models` has 79G free; `/mnt/Stuff` has 124G free (28.8G from temp `tests/golden/ws2_*`/`ws3_*` + 83G from SATA blobs).
-
-| 2,200 tok, batch 512, dual GPU | Qwen4 SATA | Qwen4 NVMe | NemoChonk SATA | NemoChonk NVMe |
-|---|---|---|---|---|
-| Load time | 86.3 s | **20.7 s** | 102.6 s | **23.2 s** |
-| Prefill | 438.0 tok/s | **464.3 tok/s** | 252.2 tok/s | **257.3 tok/s** |
-| Decode (64 tok) | 47.9 tok/s | **53.0 tok/s** | 36.5 tok/s | **38.1 tok/s** |
-| File reads | 27.2 MB/s (5.5 µs) | **44.3 MB/s (3.4 µs)** | 59.5 MB/s (54.8 µs) | **105.4 MB/s (31.0 µs)** |
-
-### v1.0 verification, kernel optimizations & KV decision (2026-12-20)
-
-- **Working tree verified & split into 3 commits:** `20e87d7` (hardening/RAII/FFI checker/stricter gates), `4a40c68` (CUDA/CPU kernel & scratch optimizations + zero-alloc fix in `engine/qwen4/src/table.rt`, replacing per-token `before.clone()` with a stack buffer), `61bec3b` (`docs/SPEEDUPS.md`).
-- **Build & proofs:** `tools/build.sh //engine/... //tests/... //app:rattlenode` exit 0; `tools/check_ffi.py` 50/50 match; `tools/check_planted.sh` 16/16 refused; `check_math.py`, `check_sampling.py`, `threads check`, `reuse/chats`, `check_web.py` (59,360 JSON / 33+146+20,000 HTTP), `check_gguf.py` (900,000 fuzzed headers), `tests/gpu/kv` (6/6), `check_experts.py --speed` (failed: 0), CPU and dual-GPU `check_kernels.py` (bit-exact, worst product error 1.5e-7 CPU / 5.1e-8 GPU) all pass.
-- **Rollback / prompt caching (`tests/cards:back`):** both models pass (13/13 top tokens equal in every case).
-- **Zero-alloc decode (`tests/cards:write`):** 0 requests for memory after the first 8 new tokens of each text for Qwen4 (cards, 24/24 greedy), NemoChonk (cards, 24/24 greedy), and NemoChonk (CPU, 24/24 greedy, 10.3 tok/s read, 5.2 tok/s write).
-- **Full model gates (dual GPU, batch 512, latest code):**
-  - Qwen4: 24 prompts pass (worst cosine 1.0000000, 12 proven ties in 1 text / 44.09% skipped, top-1 99.2695%, top-5 98.8311%, ppl +0.0521%); `check_ties.py` 7/7 pass; 10,000-token ppl **3.541421** vs 3.539051 (**+0.06697%**); all 14,327 positions top-1 99.5812%, top-5 99.1582%; greedy 24/24.
-  - NemoChonk: 24 prompts pass (worst cosine 1.0000000, 11 proven ties in 1 text / 38.46% skipped, top-1 100.0000%, top-5 99.9335%, ppl +0.0064%); 10,000-token ppl **4.064763** vs 4.064251 (**+0.01260%**); all 14,074 positions top-1 99.9574%, top-5 99.9062%; greedy 24/24.
-- **Server (`tools/check_server.py`):** 44/44 pass on both models (`swap_delta_bytes 0`, `fast_core_ratio` ≥ 0.999).
-- **2,200-token prefill (dual GPU, batch 512):** Qwen4 **438.0 tok/s** (was 401–428), NemoChonk **252.2 tok/s** (was 247–249), writing 36.5 tok/s; 0 bytes swap.
-- **KV cache re-evaluated under the tie rule (24 prompts, `tests/cards:check` with `keep`):**
-  - Qwen4 `f16`: 22 ties (69.89% skipped), final cosine 0.9967324, top-1 97.9770%, top-5 95.6167%, ppl +0.2524% (blocks 21–35 dip below 0.99).
-  - Qwen4 `q8_0`: 1 tie (42.15% skipped), final cosine 0.7042459, top-1 95.9258%, top-5 92.9868%, ppl +0.8201%.
-  - NemoChonk `f16`: 13 ties (49.60% skipped), final cosine 0.9998094, top-1 99.6673%, top-5 99.4676%, ppl +0.0459% (blocks 19–21 dip to 0.956–0.978).
-  - NemoChonk `q8_0`: 2 ties (1.55% skipped), final cosine 0.5429894, top-1 98.4574%, top-5 97.3563%, ppl +0.0163%.
-  - **Decision:** certify `f32` as the v1 default; keep `f16`/`q8_0` opt-in with a startup warning in `app/src/main.rt`.
-
-### Milestones 3 and 4, later on 2026-12-18
+### Milestones 3 and 4, later (2026-12-18)
 
 - The planner chooses the placement from the cards' real free memory (`engine/cards`, `arrange`): blocks 0 to 20 on the 3060 Ti with 165 to 166 of 256 experts each, 21 to 39 on the P100 with all 256. One crossing a token.
 - `tools/write.sh tests/golden/greedy/ids 32 plan 0 0 32 4096`: 24 of 24 texts equal the official code's, 108.9 tokens/s reading, 48.3 writing, 94.81% of uses had a slot where not all have one, own swap 0.
@@ -235,7 +182,7 @@ Both models (~83 GiB, resolved with `rsync -aL`) were copied to `/mnt/Models/hub
 - Not built: `half2` on the P100 (the plan allows FP32 there), a separate copy stream (copies take 0.8 ms a token and are ordered with the kernels).
 - `__dp4a` and Tensor Core products were put off until after Milestone 5a, on a recommendation that the owner didn't answer directly. They followed on 2026-12-19, see below.
 
-#### The 3060 Ti's faster instructions (2026-12-19)
+### The 3060 Ti's faster instructions (2026-12-19)
 
 - **Tensor Cores** (`engine/gpu/shim/tensor.cu`): products of split Q8_0 matrices with more than 4 vectors, so for reading. The plan says FP16/BF16. This uses the cores' 8-bit whole numbers instead, because the weights are such numbers: inputs become 24-bit whole numbers with a scale for each run of 32, and their three bytes are multiplied one after another. FP16 inputs would round about as much as the 16-bit KV cache, which fails the model gates; that was not tried here.
 - Products per second (billions), 2,048 columns, before and after: 12,288 rows 964 to 1,826 with 8 vectors and 1,047 to 3,812 with 32; 1,024 rows 671 to 2,376 with 32. With few rows or vectors they were slower, so `tensor_pays` leaves those to the old kernel.
@@ -362,7 +309,7 @@ Strata reads Qwen4 in Q8_0 on this machine at about 1,176 tokens/s, so there is 
 
 ### Serving both models to Unsloth (2026-12-19)
 `run-qwen4.sh` and `run-nemochonk.sh` start the server with room for 65,536 tokens (README, "Serve a model"). Unsloth's own client code passes
-all checks of `tools/check_unsloth.py` with both models, as the provider types llama.cpp and Custom. *(Historical note: on 2026-12-19 tools were not yet supported and `tools/check_unsloth.py` line 37 asserted refusal; tool calling landed on 2026-12-20, see "Server tool calling" above.)*
+all checks of `tools/check_unsloth.py` with both models, as the provider types llama.cpp and Custom. *(Historical note: on 2026-12-19 tools were not yet supported and `tools/check_unsloth.py` line 37 asserted refusal; tool calling landed on 2026-12-20, see "Server tool calling" below.)*
 Long prompts with a hidden word: Qwen4 45,628 tokens at 539/s, NemoChonk 33,029 tokens at 289/s, both found it. Ctrl+C in a terminal ends it at once and frees the cards.
 
 ### Earlier chats are remembered (2026-12-19)
@@ -397,3 +344,192 @@ Checks, on the final version:
 Found on the way: since "Faster prompt reading", each new token asked for memory about 27 times for Qwen4 and 49 times for NemoChonk, and started two threads for nothing,
 so the 0 under Milestone 6 was no longer true. Both are fixed: it is 0 again for both models, in the pass and in the program's loop with sampling (24 texts each).
 The test also counted its own list, which is fixed too.
+
+### v1.0 verification, kernel optimizations & KV decision (2026-12-20)
+
+- **Working tree verified & split into 3 commits:** `20e87d7` (hardening/RAII/FFI checker/stricter gates), `4a40c68` (CUDA/CPU kernel & scratch optimizations + zero-alloc fix in `engine/qwen4/src/table.rt`, replacing per-token `before.clone()` with a stack buffer), `61bec3b` (`docs/SPEEDUPS.md`).
+- **Build & proofs:** `tools/build.sh //engine/... //tests/... //app:rattlenode` exit 0; `tools/check_ffi.py` 50/50 match; `tools/check_planted.sh` 16/16 refused; `check_math.py`, `check_sampling.py`, `threads check`, `reuse/chats`, `check_web.py` (59,360 JSON / 33+146+20,000 HTTP), `check_gguf.py` (900,000 fuzzed headers), `tests/gpu/kv` (6/6), `check_experts.py --speed` (failed: 0), CPU and dual-GPU `check_kernels.py` (bit-exact, worst product error 1.5e-7 CPU / 5.1e-8 GPU) all pass.
+- **Rollback / prompt caching (`tests/cards:back`):** both models pass (13/13 top tokens equal in every case).
+- **Zero-alloc decode (`tests/cards:write`):** 0 requests for memory after the first 8 new tokens of each text for Qwen4 (cards, 24/24 greedy), NemoChonk (cards, 24/24 greedy), and NemoChonk (CPU, 24/24 greedy, 10.3 tok/s read, 5.2 tok/s write).
+- **Full model gates (dual GPU, batch 512, latest code):**
+  - Qwen4: 24 prompts pass (worst cosine 1.0000000, 12 proven ties in 1 text / 44.09% skipped, top-1 99.2695%, top-5 98.8311%, ppl +0.0521%); `check_ties.py` 7/7 pass; 10,000-token ppl **3.541421** vs 3.539051 (**+0.06697%**); all 14,327 positions top-1 99.5812%, top-5 99.1582%; greedy 24/24.
+  - NemoChonk: 24 prompts pass (worst cosine 1.0000000, 11 proven ties in 1 text / 38.46% skipped, top-1 100.0000%, top-5 99.9335%, ppl +0.0064%); 10,000-token ppl **4.064763** vs 4.064251 (**+0.01260%**); all 14,074 positions top-1 99.9574%, top-5 99.9062%; greedy 24/24.
+- **Server (`tools/check_server.py`):** 44/44 pass on both models (`swap_delta_bytes 0`, `fast_core_ratio` ≥ 0.999).
+- **2,200-token prefill (dual GPU, batch 512):** Qwen4 **438.0 tok/s** (was 401–428), NemoChonk **252.2 tok/s** (was 247–249), writing 36.5 tok/s; 0 bytes swap.
+- **KV cache re-evaluated under the tie rule (24 prompts, `tests/cards:check` with `keep`):**
+  - Qwen4 `f16`: 22 ties (69.89% skipped), final cosine 0.9967324, top-1 97.9770%, top-5 95.6167%, ppl +0.2524% (blocks 21–35 dip below 0.99).
+  - Qwen4 `q8_0`: 1 tie (42.15% skipped), final cosine 0.7042459, top-1 95.9258%, top-5 92.9868%, ppl +0.8201%.
+  - NemoChonk `f16`: 13 ties (49.60% skipped), final cosine 0.9998094, top-1 99.6673%, top-5 99.4676%, ppl +0.0459% (blocks 19–21 dip to 0.956–0.978).
+  - NemoChonk `q8_0`: 2 ties (1.55% skipped), final cosine 0.5429894, top-1 98.4574%, top-5 97.3563%, ppl +0.0163%.
+  - **Decision:** certify `f32` as the v1 default; keep `f16`/`q8_0` opt-in with a startup warning in `app/src/main.rt`.
+
+### NVMe move (2026-12-20)
+Both models (~83 GiB, resolved with `rsync -aL`) were copied to `/mnt/Models/hub/` and verified byte-for-byte via `sha256sum` against the HF blob hashes (`d37d1909…`, `419b9385…`, `acaa1922…`, `c874ab8b…`). All 7 scripts point to `/mnt/Models/hub/`. The 4 backing blobs under `/mnt/Stuff/Models/hub/blobs/` were replaced with symlinks to `/mnt/Models/hub/`, leaving all old snapshot paths working transparently. `/mnt/Models` has 79G free; `/mnt/Stuff` has 124G free (28.8G from temp `tests/golden/ws2_*`/`ws3_*` + 83G from SATA blobs).
+
+| 2,200 tok, batch 512, dual GPU | Qwen4 SATA | Qwen4 NVMe | NemoChonk SATA | NemoChonk NVMe |
+|---|---|---|---|---|
+| Load time | 86.3 s | **20.7 s** | 102.6 s | **23.2 s** |
+| Prefill | 438.0 tok/s | **464.3 tok/s** | 252.2 tok/s | **257.3 tok/s** |
+| Decode (64 tok) | 47.9 tok/s | **53.0 tok/s** | 36.5 tok/s | **38.1 tok/s** |
+| File reads | 27.2 MB/s (5.5 µs) | **44.3 MB/s (3.4 µs)** | 59.5 MB/s (54.8 µs) | **105.4 MB/s (31.0 µs)** |
+
+### Server tool calling — baseline (2026-12-20)
+Added OpenAI and Anthropic tool calling using the existing chat encoders (`engine/chat`) and `json::Value::write`. Changes in `engine/serve/src/{lib,speaker,output,api,server}.rt` and `app/src/main.rt`.
+- `tools/build.sh //engine/serve //app:rattlenode`: exit 0 (proved).
+- `tools/check_tools.py`: **9/9 pass** on both Qwen4 and NemoChonk (OpenAI non-stream + stream + turn 2, Anthropic non-stream + stream + turn 2, `tool_choice=none`, forced `tool_choice=required` refused, unnamed tool refused).
+- `tools/check_server.py`: **44/44 pass** on both Qwen4 (61.1 tok/s decode, 0 swap) and NemoChonk (42.2 tok/s decode, 0 swap).
+
+### Faster prefill (`MXFP4` Tensor Cores, `batch=1024`) & suffix speculative decode (2026-12-20)
+- **`MXFP4` INT8 Tensor Core grouped MoE kernels (`engine/gpu/shim/grouped.cu`, commit `8853998`):**
+  - `nsys` (`batch=1024`, 2,200 tok) showed NemoChonk card 0 (`grouped_outer<MXFP4>` 2,148 ms + `grouped_inner<MXFP4>` 1,123 ms) was 52.7% of its runtime.
+  - With `grouped_tensor_mxfp4_inner`/`outer` (`__byte_perm` E2M1→int8 lookup, `mma.sync.m16n8k32`): card 0 `outer` **2,148.3 → 848.3 ms (2.53×)**, `inner` **1,122.9 → 458.9 ms (2.45×)**, total card-0 kernels **6,208 → 4,238 ms (-31.7%)**.
+  - `tools/check_experts.py`: `failed: 0` (max MXFP4 Tensor Core relative error `1.08e-5`, limit `1e-4`).
+- **Default `--batch-size` raised to `1024` (`app/src/main.rt`, commit `8853998`):**
+  - Prefill on NVMe (`ctx=16384`, dual GPU, 0 swap):
+    - Qwen4: 2,200 tok **480.5 → 511.0 tok/s (+6.3%)**, 8,000 tok **522.7 → 615.5 tok/s (+17.8%)** (decode 54.6 → 54.3).
+    - NemoChonk: 2,200 tok **254.9 → 342.1 tok/s (+34.2% incl. MXFP4-TC)**, 8,000 tok **272.3 → 370.7 tok/s (+36.1% incl. MXFP4-TC)** (decode 33.9 → 36.0).
+  - Full gates at `batch=1024`:
+    - NemoChonk (`MXFP4-TC`): 24 prompts pass (`1.0000000`, 13 ties / 34.40% skipped, top-1 **100.0000%**, top-5 99.9335%, ppl +0.0063%); 10k ppl **4.064490** vs 4.064251 (**+0.00588%**); top-1 **99.9787%**; greedy **24/24**.
+    - Qwen4: 24 prompts pass (`1.0000000`, 14 ties / 44.63% skipped, top-1 **99.2695%**, top-5 98.8255%, ppl +0.0499%); 10k ppl **3.540286** vs 3.539051 (**+0.03491%**); top-1 **99.7348%**; greedy **24/24**.
+- **Verify-latency probe (`k=1, 2, 4, 8` tokens, cold dual GPU):**
+  - Qwen4: `k=1` 32.6 ms, `k=2` 42.6 ms (1.31×), `k=4` 65.4 ms (2.00×), `k=8` 106.2 ms (3.26×).
+  - NemoChonk: `k=1` 43.7 ms, `k=2` 71.7 ms (1.64×), `k=4` 171.7 ms (3.93×), `k=8` 238.8 ms (5.46×).
+- **Suffix/n-gram speculative decoding (`--draft ngram --draft-k N`, default `none`):**
+  - Added `shim_copy` (on-card D2D copy, 51/51 FFI parity), lazy `saved::Snap` (62 MiB VRAM total on Qwen4, 32 MiB on NemoChonk; 0 bytes when `--draft none`), `suffix_draft` + exact-distribution verify/rollback loop in `engine/serve/src/run.rt`.
+  - Qwen4 verbatim Python repeat (`--temp 0`): `--draft none` 58.4 tok/s → **`--draft ngram --draft-k 4` 91.1 tok/s (+56.0%**, 68/72 accepted, 20 passes, byte-exact match), `k=8` **90.7 tok/s** (76/80 accepted, 12 passes, exact match).
+  - Qwen4 free text (`--temp 0`): 52.3 → **52.6 tok/s** (zero regression, 8/25 accepted, exact match).
+  - NemoChonk verbatim Python repeat (`--temp 0`): 38.1 → 37.8 tok/s (111/127 accepted, exact match; CPU miss overhead on 4× unique experts cancels verify savings).
+  - Final regressions: `check_server.py` **44/44 pass** on Qwen4 (with `--draft ngram`) and NemoChonk; `check_tools.py` **9/9 pass** on both models; `0` bytes swap.
+
+### Server tool calling — Phases 1–6 (2026-12-20)
+- **Phase 1 (`1a6afdc`):** Proved `json::parse_prefix`, `ToolSpec`/`ParamKind` schema-aware Qwen4 typing (string params never coerced), embedded `</parameter>` resilience, NemoChonk trailing-text preservation, `app/src/main.rt` quoted `call.name`, updated `tools/check_unsloth.py`, added `tests/serve:tools`.
+- **Phase 2 (`1caa626`):** `parallel_tool_calls: false` & `disable_parallel_tool_use: true` single-call limit, Anthropic `tool_result.is_error`, strict tool-name validation (`[A-Za-z0-9_.-]{1,128}`, no duplicates), clean OpenAI SSE role chunk when tools are declared.
+- **Phase 3 (`32a8790`):** Incremental `Piece::ToolStart` / `ToolArgsDelta` / `ToolEnd` SSE streaming for both NemoChonk JSON and Qwen4 XML→JSON, with non-streaming reassembly sharing the same state machine.
+- **Phase 4 (`0cb2766`):** Forced `tool_choice` (`required`, `any`, named OpenAI/Anthropic), zero-alloc `Sampler::pick_with_mask`, `Speaker::first_byte` 256-bucket vocab index, `engine/serve/src/constrain.rt` (pauses `--draft ngram` only while forcing/masking).
+- **Phase 5 (`15756f8`):** New AnTT-proved pure-Rattle crate `engine/grammar` (JSON + Qwen4-XML PDA, depth/node/stack/cursor/branch caps, O(1) stack arrays, `$ref`/`$defs`, enums, `anyOf`/`oneOf`, XML `</parameter>` rejection) wired into `strict: true`.
+- **Phase 6 (`2d43c11`):** CLI `--tools FILE` and `--tool-choice auto|none|required|<name>` (`serve::load_cli_tools`), expanded `tools/check_tools.py`, updated `tests/cards/src/write.rt`.
+- **Verified offline gates:** `tools/build.sh //engine/... //tests/... //app:rattlenode` exit 0; `tools/check_ffi.py` 51/51; `tools/check_planted.sh` **19/19 refused** (incl. 3 new `engine/grammar` checks); `tests/grammar:check` pass (`neg_fuzz_accepted=0`, `pos_gen_ok=101`); `tests/serve:tools` pass (`qwen4=118`, `nemochonk=602`); `check_sampling.py` 132/132 exact (max diff `5.5e-08`); `check_web.py` 59,360 JSON / 33+146+20,000 HTTP pass.
+- **Live GPU fixes caught by `check_tools.py` on Qwen4 (`5419423`):** (1) `compile_qwen4_xml` now rejects root `$ref` and non-`object` root schemas; (2) Qwen4 XML `enum`/`const` strings are emitted unquoted (matching native XML format) and `param_kind_of` infers `ParamKind::String` for string enums/consts without explicit `type: "string"`.
+- **Verified live GPU gates (dual GPU, 0 bytes swap):**
+  - Qwen4-35B-A3B (`--draft ngram --draft-k 4`): `tools/check_tools.py` **22/22 pass** (5 OpenAI & 5 Anthropic SSE deltas w/ exact parity, forced `required`/`any`/named, `parallel_tool_calls: false`, `disable_parallel_tool_use: true`, `is_error`, `strict: true` at temp 0.7); `tools/check_server.py` **44/44 pass** (59.1 tok/s, 0.9998 fast-core ratio, 0 swap); CLI `--tools --tool-choice required` pass (`{"name":"get_weather","arguments":{"city":"Hello","units":"c"}}`).
+  - NemoChonk-Nano-95B-A7B: `tools/check_tools.py` **22/22 pass** (12 OpenAI & 6 Anthropic SSE deltas w/ exact parity, forced `required`/`any`/named, `parallel_tool_calls: false`, `disable_parallel_tool_use: true`, `is_error`, `strict: true` at temp 0.7); `tools/check_server.py` **44/44 pass** (41.1 tok/s, 0.9999 fast-core ratio, 0 swap); CLI `--tools --tool-choice required` emitted strict-valid first call `{"name":"get_weather","arguments":{ "city": "London", "units": "c" }}` (followed by a second unconstrained call since CLI defaults to `allow_parallel = true`).
+
+### Architecture Review & Engine Optimizations (2026-12-21)
+Following a comprehensive performance review of rattlenode, verified and implemented high-impact speed-ups while maintaining 100% AnTT proof conformance and mathematical parity gates:
+
+1. **Parallel Single-Pass Model Loading (`engine/qwen4`, `engine/cards`):**
+   - Added `qwen4::Pool` mirroring `nemochonk::Pool` to read and stage only routed MoE experts, eliminating redundant dense-weight loading and duplicate disk passes.
+   - Refactored `Qwen4::open` and `NemoChonk::open` to load blocks concurrently across 4 threads via `std::thread::join` and `AtomicUsize`.
+   - Replaced per-block `copy_speed()` calibration with a single device check, skipping entirely when dual-GPU `do_all()` applies.
+   - **Measurements:**
+     - Qwen4 load time: **20.7 s → 8.7–9.7 s (2.1×–2.4× faster)**; host RAM footprint reduced from 22.4 GiB to **19.8 GiB (~2.5 GiB saved)**.
+     - NemoChonk load time: **23.2 s → 14.1–18.4 s (1.3×–1.6× faster)**.
+
+2. **Exact Fast Vocab Sampling & Repetition Penalty (`engine/sampling`, `tests/sampling`):**
+   - Fixed latent bug in `choose()` where `allow_bits` masked candidate arrays caused `repetition_penalty` to index incorrect tokens during constrained generation / tool calling.
+   - Replaced per-token history sort/dedup with zero-alloc `seen_bits` bitset and `seen_touched` tracking for O(T) cleanup.
+   - Implemented exact two-pass thresholding for `top_k == 0 && top_p < 1.0` (`s - best >= -16*T`), completely avoiding full 262K sorts on narrow distributions while maintaining zero probability error.
+   - **Verification:** `tests/sampling` self-test passed; `tools/check_sampling.py` passed 132/132 settings (largest diff 5.5e-8, chi-squared 2.9); `tests/cards:write` confirmed 0 decode heap allocations.
+
+3. **Async Expert Moves Overlap (`engine/cards`):**
+   - Removed synchronous `ahead.ready()` from `Cached::move_in`, deferring synchronization via `Scratch.pending_move` to overlap H2D copies with subsequent layers and PCIe transfers.
+   - **Verification:** `tests/cards:check` read back 8,164 slots with 0 wrong bytes, 0 lost slots, and 0 misplaced map entries.
+
+4. **Adaptive Speculative Drafting & Extended Metrics (`engine/serve`):**
+   - Added zero-alloc EWMA acceptance tracking with cooldown back-off to `--draft ngram`.
+   - Qwen4 verbatim repeat: **98.3 tok/s** (102/102 accepted, 26 passes).
+   - Qwen4 free text: **45.4 tok/s** (4/8 accepted, 59 passes), gracefully backing off to single passes without wasted latency.
+   - Added `rattlenode_ram_hwm_bytes` (`VmHWM`), `rattlenode_draft_attempted_total`, and `rattlenode_draft_accepted_total` to `/metrics`.
+
+5. **Measure-First Investigations (No Code Changes Needed):**
+   - *Routing D2H Latency:* `choices sent back` measured 0.18 ms/tok on Qwen4 and 0.32 ms/tok on NemoChonk (below the 0.5 ms/tok threshold for coalesced D2H).
+   - *MoE Cache Policies on `tests/golden/nemochonk/experts.npz`:* Replayed 28 blocks × 3,306 tokens (65 slots). Existing `HALF_LIFE = 128.0` EWMA achieved **43.97% hit rate at 0.58 copies/block/tok**, outperforming SLRU 80/20 (43.11% at 0.97 copies) and next-token co-activation prefetch (40.71% at 1.00 copies).
+   - *Hyper-connection Kernel Fusion:* `nsys` profile of Qwen4 decode showed `mix_sum` kernel overhead is <0.3 ms/tok out of 19.55 ms/tok decode (49.9 tok/s), well below the 0.8 ms/tok threshold.
+   - *KV Cache Precision:* At 16K context on Qwen4, `f32` write speed was 56.5 tok/s vs 49.2 tok/s on `f16` (read speed 63.3 vs 79.6 tok/s), confirming `f32` as the superior default.
+
+6. **All Verification Gates Passed:**
+   - Proved build: `tools/build.sh //engine/... //tests/... //app:rattlenode` (exit 0)
+   - CUDA FFI consistency: `tools/check_ffi.py` (51/51 matching)
+   - Proof negative gates: `tools/check_planted.sh` (19/19 refused)
+   - HTTP server & tool calling: `tools/check_server.py` and `tools/check_tools.py` (all checks pass, 0 failed requests, 0 swap delta).
+
+### AI Workflow & Documentation Hygiene (2026-12-21)
+Reviewed `PROMPT.md` (plus historical `PROMPT.md.bak-*` / `PROGRESS.md.bak-*` snapshots) and all repository markdown files to strengthen how AI agents maintain progress logs and documentation:
+- Added auto-discovered workspace rules in `AGENTS.md` (and `CLAUDE.md` → `@AGENTS.md`) plus on-demand workflow skill `.agents/skills/update-docs/SKILL.md`, defining model-agnostic primary/subagent responsibilities, a mandatory cross-file `.md` update matrix, and strict append-at-bottom chronological rules for `PROGRESS.md`.
+- Updated `PROMPT.md` (`<agent_usage>`, `<verification_policy>`, `<performance_and_serving_requirements>`, `<cross_session_continuity>`, `<phased_milestones>`, `<interaction_protocol>`) to replace vendor-locked/Milestone-0 instructions with the current post-v1.0 workflow and full feature set.
+- Reorganized `PROGRESS.md` so live summary tables sit at the top and all detailed entries appear in strict chronological order under `## Detailed chronological log`.
+- Synchronized `PROJECT.md`, `README.md`, `TRUST.md`, `docs/BENCHMARKS.md`, `docs/SPEEDUPS.md`, and `docs/BUILD.md`, and added `tools/check_docs.py` to enforce crate-table completeness, chronological ordering, and cross-file consistency automatically.
+
+### Muse Glimmer 1.5 — Milestone M0: Ground Truth & Reference Setup (2026-12-21)
+Probed the Unsloth Muse Glimmer 1.5 (30B) GGUF snapshot (`/mnt/Stuff/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/`) and cross-checked against local `llama.cpp` (`0e66caddc`, `src/models/muse-glimmer.cpp`, `dflash.cpp`, `llama-vocab.cpp`, `llama-model.cpp`):
+- **Tensor inventory:** generated `docs/inventory/muse_glimmer_unsloth.txt` via `python3 tools/probe/gguf_inventory.py` (731 tensors, 41 KV keys, 26,245,435,936 B = 24.4430 GiB; Q8_0 13.86 GiB / Q6_K 10.49 GiB / Q5_K 0.07 GiB / F32 0.01 GiB; Blocks 0–14 = 6.16 GiB, Blocks 15–38 = 9.83 GiB, Blocks 39–51 = 6.08 GiB, `token_embd` = 1.33 GiB, `output` = 1.03 GiB). Also probed `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (1.7546 GiB, 81 tensors, `VARIANT_DFLASH2`) and `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` (3.5882 GiB, 810 tensors, deferred).
+- **Mismatch report:** wrote `docs/MISMATCH_MUSE_GLIMMER.md` identifying critical architectural requirements not stated in the build prompt:
+  1. Unweighted RMSNorm (`eps = 1e-5`) immediately after `token_embd` lookup before block 0.
+  2. Post-attention and post-FFN RMSNorms use `post_norm_eps = 1e-8` (not `1e-5`).
+  3. RoPE uses `LLAMA_ROPE_TYPE_NORM` (adjacent pairs) on SWA layers only (`il % 4 != 3`, 39 layers); global layers (`il % 4 == 3`, 13 layers) are NoPE.
+  4. All GGUF norm weights already have `+1` / `qk_scale_factor` folded (`attn_q_norm = 3.87`, `attn_k_norm = 1.0`).
+  5. Attention gate projects the pre-attention normed hidden state `attn_inp`.
+  6. Unsloth Dynamic quant types vary per block across `attn_gate`, `attn_q/k/v`, `attn_output`, `ffn_gate/up/down`.
+  7. `tokenizer.ggml.pre = inkling2` maps to `LLAMA_VOCAB_PRE_TYPE_GPT4O` with `ignore_merges = true` and `clean_spaces = false`.
+- **Streaming FP32 reference harness:** wrote `tools/reference/muse_glimmer_ref.py` and verified under `tools/capped.sh 32G`:
+  - Smoke prompt `"The capital of Italy is"` (`[200000, 954, 7963, 323, 26049, 373]`): all 52 layers finite in 86.9 s, top-1 `'ĠRome'` (`id=30827`, logit `17.64167`, next `'Ġ________'` at `14.86277`).
+  - Independent `llama-completion` CPU cross-check (`CUDA_VISIBLE_DEVICES="" -ngl 0 -t 8 -c 256 -n 4 --temp 0`, capped `32G`): `"The capital of Italy is Rome. The capital"` (exact top-1 match).
+
+### Muse Glimmer 1.5 (30B) Full Integration — M1 through M6 (2026-12-21)
+Completed full standalone integration of **Muse Glimmer 1.5 (30B)** (`Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf`, 24.4430 GiB, 731 tensors) across CPU, Dual-GPU+CPU hybrid CUDA 12.9, tokenizer, chat template, AnTT-proved ATEM grammar, CLI, and OpenAI/Anthropic HTTP/SSE server:
+
+1. **M1 — Architecture Primitives & CPU Graph (`engine/math`, `engine/muse_glimmer`, `tests/muse_glimmer`):**
+   - Added `rms_norm_unweighted`, `softcap`, and `Rope::apply_norm` (adjacent pairs `(2i, 2i+1)`) to `engine/math`.
+   - Implemented `engine/muse_glimmer/` (`config.rt`, `sandwich.rt`, `attention.rt`, `model.rt`, `forward.rt`): 52-block sequential graph with unweighted embedding RMSNorm (`eps = 1e-5`), per-head QK RMSNorm (`eps = 1e-5`), SWA-only RoPE (`3:1` pattern, `window = 2048`, `base = 500,000.0`; global layers NoPE), gated attention (`sdpa_out * sigmoid(attn_gate(attn_inp))`), dual sandwich norms (`1e-5` pre, `1e-8` post), SwiGLU FFN, and final `logit_scale = 0.1961161345243454` + `softcap = 20.0`.
+   - `tools/capped.sh 8G bazel-bin/tests/muse_glimmer/test_muse_glimmer_cpu --smoke "$MODEL"`:
+     - CPU primitives vs FP64 (limit `<= 1e-5`): `emb_norm=7.45e-8`, `qk_norm=7.44e-7`, `post_norm=1.81e-7`, `rope=2.51e-7`, `gate=2.55e-7`, `softcap=2.07e-6`.
+     - Full 52-layer 24.44 GiB GGUF CPU forward: **`top1 id=30827 logit=17.64167`** — exact 5-decimal match to M0 FP32 PyTorch reference!
+
+2. **M2 — `inkling2` Tokenizer, Chat Template & AnTT-Proved ATEM Grammar (`engine/tokenizer`, `engine/chat`, `engine/grammar`):**
+   - Added `Pattern::Inkling2` (GPT-4o regex + `ignore_merges = true` exact-piece short-circuit) to proved `engine/tokenizer`.
+   - `tools/capped.sh 6G ref/.venv/bin/python tools/check_tokenizer.py bazel-bin/tests/tokenizer/tokens "$MODEL" inkling2`: **46,922 texts (20,036 unique), 1,679,690 tokens, 0 differ from reference** (exit 0).
+   - Added `chat::encode_muse_glimmer` (`engine/chat/src/muse_glimmer.rt`) handling `<|begin_of_text|>`, `Reasoning strength: {8|256|512}.`, `<|start|>`/`<|message|>`/`<|eom|>`/`<|eot|>`, `to=self`/`to=user`/`to={tool}`, and ATEM tool blocks.
+   - Added AnTT-proved `Target::AtemXml` (`compile_atem_xml`, `Node::AtemString`) to `engine/grammar` (proved build exit 0).
+
+3. **M3 — CUDA 12.9 Kernels & Hybrid Dual-GPU + CPU Engine (`engine/gpu`, `engine/cards`, `engine/host`):**
+   - Added 8 CUDA 12.9 kernels in `engine/gpu/shim/muse_glimmer.cu` (`sm_60` & `sm_86`, `-fmad=false`) with AnTT-proved FFI bounds wrappers in `engine/gpu/src/muse_glimmer.rt`: `tools/check_ffi.py` **59/59 1:1 match** (exit 0).
+   - Implemented `cards::MuseGlimmer` (`engine/cards/src/muse_glimmer_pass.rt`) with contiguous greedy hybrid placement (`GPU 0 -> GPU 1 -> CPU RAM`, zero-swap) and `host::HostMuseGlimmer` (`engine/host/src/lib.rt`).
+   - `tools/capped.sh 4G bazel-bin/tests/muse_glimmer/test_muse_glimmer_cpu --gpu-parity` (both cards verified):
+     - `dev=0 (sm_86)` RTX 3060 Ti: `norm=4.77e-7 post=9.54e-7 qk_rope=1.43e-6 attn_swa=8.34e-7 gate=1.19e-7 silu=9.54e-7 softcap=1.19e-7` (all `<= 1.43e-6`, gate `<= 1e-4`).
+     - `dev=1 (sm_60)` Tesla P100: `norm=4.77e-7 post=9.54e-7 qk_rope=1.43e-6 attn_swa=8.34e-7 gate=1.19e-7 silu=9.54e-7 softcap=1.19e-7`.
+
+4. **M4 & M5 — CLI, Server, Thinking/ATEM Output, Benchmarks (`engine/serve`, `app/src/main.rt`, `run-muse-glimmer.sh`, `tools/check_muse_glimmer_server.py`):**
+   - Wired `Family::MuseGlimmer` into `engine/serve/src/{speaker.rt, output.rt, constrain.rt, api.rt}` and `app/src/main.rt`, including `to=self` reasoning vs `to=user` content splitting, streaming ATEM XML `<atem:function_calls>` tool-call parsing, and AnTT-proved `Target::AtemXml` strict schema masking.
+   - Proved full binary build: `tools/build.sh //engine/... //app:rattlenode` (exit 0).
+   - CLI verification (`tools/capped.sh 36G`, 0 bytes swap):
+     - Raw completion (`--backend cpu` and `--backend auto` hybrid): loaded in **6.3–7.2 s**, `"The capital of Italy is"` → `" Rome. The capital of France"` (exact match to `llama-completion`; 2.2 tok/s prefill, 1.4 tok/s decode on CPU; RAM 23.7–23.9 GiB, 0 bytes swap).
+     - Chat split (`--think low --temp 0`): `to=self` reasoning on stderr, clean `"4"` on stdout, stops cleanly on `<|eot|>`.
+   - Live server verification (`tools/capped.sh 36G python3 tools/check_muse_glimmer_server.py bazel-bin/app/rattlenode "$MODEL" --backend cpu --ctx-size 512 --batch-size 64 --threads 16 --cache-gib 1`): **6/6 PASS** (exit 0, 0 bytes swap): `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (non-stream + SSE stream with 0.00 s prefix-cache hit), `POST /v1/messages` (`thinking` + `text` blocks), and `POST /v1/chat/completions` with forced `tool_choice` + `strict: true` ATEM XML grammar masking.
+   - Added `./run-muse-glimmer.sh` server launcher script.
+
+5. **M6 — Documentation Sync & Final Hygiene:**
+   - Updated `PROGRESS.md`, `PROJECT.md`, `TRUST.md`, `README.md`, `docs/BENCHMARKS.md`, and `docs/BUILD.md`; verified with `python3 tools/check_docs.py` and `python3 tools/check_ffi.py`.
+
+### Muse Glimmer 1.5 (30B) Dual-GPU + CPU Hybrid Profiling & Optimization (2026-12-21)
+Profiled Muse Glimmer 1.5 (`Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf`, 24.44 GiB, both GPUs free) with `RATTLE_PROFILE=1` and `nsys` (`--trace=cuda --cuda-event-trace=false`), identified the three dominant bottlenecks, and implemented verified speedups across GPU matvec, CPU prefill, and model loading:
+
+1. **Root causes found (baseline: `gpu0=16, gpu1=26, cpu=10`, load `11.1–11.6 s`, prefill `14.0 tok/s`, decode `3.9 tok/s`):**
+   - **GPU 1 (`sm_60`, Tesla P100) `Q6_K` decode:** generic `multiply<Q6K, 1, false>` hit only **150.6 GB/s** (`723.8 us` for `109.0 MB` `ffn_gate`) vs **448 GB/s** pure HBM2 bandwidth, because the `26.6 KB` activation vector `x` thrashes P100's **24 KB** L1/Tex cache while unaligned `word()` loads stall the LSU.
+   - **CPU prefill (8–10 overflow blocks):** unpacking each `Q8_0`/`Q6_K` weight block per 4 tokens accounted for **~68–73%** of prefill wall time (`1,262.7 ms` on `n=36` after packing to `gpu0=17, gpu1=27, cpu=8`).
+   - **Model loading (`6.3–6.7 s` on GPU 1):** `stage_gpu_block` (`st1=6.03 s` single-producer) stalled ahead of GPU 1's PCIe 3.0 x4 DMA floor (`up1=3.83 s` for `12.04 GB`).
+
+2. **Optimizations implemented & proved:**
+   - **VRAM packing & `GpuScratch` aliasing (`engine/cards/src/muse_glimmer_pass.rt`, `engine/gpu/shim/muse_glimmer.cu`, `engine/gpu/src/muse_glimmer.rt`):** packed all 6 norms per `GpuBlock` into one buffer with `w_off: u32`, aliased `q`/`gate` into `ffn_gate`/`ffn_up`, capped `gpu_batch=128` → tight fit **`gpu0=17` (7,560 / 7,821 MiB), `gpu1=27` (12,044 / 12,185 MiB), `cpu=8`**.
+   - **Arch-tuned coalesced `Q6_K` & deferred-scale `Q8_0` split kernels (`engine/gpu/shim/products.cu`):**
+     - `multiply_q6k_decode`: 16 threads per super-block (2 super-blocks/warp), SWAR 4-byte extraction with folded `-32` bias, `__ldg` `float4` `x` loads, `KROWS` rows/warp (`KROWS=2` on `sm_86` → **541–554 GB/s**, `196.7–201.6 us`; `KROWS=8` for `rows >= 6000` / `KROWS=4` for `rows < 6000` on `sm_60` → **272 GB/s**, `401.2 us`, **1.80× faster** than generic `723.8 us`).
+     - `multiply_q80split`: deferred block scaling (`551–562 GB/s` on `sm_86`, `337–343 GB/s` on `sm_60`).
+     - Measured `RATTLE_TILES=0` vs default on `n=36`: kept default `tile_multiply` ON (`gpu0` 180 vs 285 ms, `gpu1` 375 vs 943 ms).
+   - **AnTT-proved 8-way CPU prefill (`engine/kernels/src/products.rt`, `rows.rt`, `lib.rt`, `engine/compute/src/all.rt`):** added `q8_0_x8`, `q6_k_x8`, and `multiply8`, wired into `Job::Rows`. Cut `n=36` CPU prefill from `1,262.7 ms` → **`861.2–890.4 ms` (-31%)**.
+   - **3-producer pipelined GPU loading (`engine/cards/src/muse_glimmer_pass.rt`):** 3 producer threads per GPU calling `stage_gpu_block` with 2-thread `split_q8_0` for matrices ≥ 16 MiB into `sync_channel(2)`, overlapping `st1=3.43 s` behind `up1=4.30 s` PCIe 3.0 x4 DMA.
+   - **Note on CPU decode & thread count:** measured `--threads 16` vs `--threads 8 --cores fast` on decode; 16 fast threads beat 8 (`224 ms` vs `254 ms`, `cpu=102 ms` / `97%` of 39.3 GB/s DDR RAM bandwidth, `out=33 ms`).
+
+3. **Verified results (`tools/capped.sh 36G`, `ctx=4096`, `batch=512`, `--threads 16`, `--temp 0`, 0 bytes swap):**
+   - **Load:** `11.1–11.6 s` → **`5.1 s` (-55%, 2.2× faster)** (note: file still lives on SATA `/mnt/Stuff`; moving to NVMe `/mnt/Models` would reduce cold-cache reads further).
+   - **Prefill (`n=36`):** `14.0 tok/s` → **`24.9 tok/s` (`1.45 s` TTFT, +78%)**; **262-token prompt:** **`28.0 tok/s` (`9.35 s` TTFT)**.
+   - **Decode (`n=1`, `-n 32`):** `3.9 tok/s` (`256 ms/tok`) → **`4.9–5.0 tok/s` (`193–200 ms/tok`, +28%)** (`gpu0=16.4 ms`, `gpu1=46.5 ms`, `cpu=97–105 ms`, `out=32–35 ms`); exact greedy output match.
+   - **Correctness & proofs:** `tools/build.sh //engine/kernels //engine/compute //engine/gpu //engine/cards //app:rattlenode //tests/muse_glimmer:test_muse_glimmer_cpu //tests/gpu:rows //tests/kernels:rows` (exit 0), `python3 tools/check_ffi.py` **59/59**, `test_muse_glimmer_cpu --gpu-parity` (`<= 1.43e-6` both GPUs), `tools/check_kernels.py` **all 10 formats bit-exact** (`1.2e-8`–`1.6e-8` on `Q8_0`/`Q6_K`, both `DEVICE=0` `sm_86`, `DEVICE=1` `sm_60`, and CPU).

@@ -1,4 +1,4 @@
-# Benchmarks (2026-12-19, updated 2026-12-20)
+# Benchmarks (2026-12-19, updated 2026-12-21)
 
 `tools/bench.sh` made this table. Each run reads 4 texts (Qwen4: 85, 172, 216 and 600 tokens; NemoChonk: 81, 86, 101 and
 600) and writes 128 tokens after each, always the likeliest. Context 4096, batch 512, 8 CPU threads, the planner's own
@@ -46,3 +46,45 @@ Models copied to NVMe (`/mnt/Models/hub`). Dual GPU, `ctx=16384`, 0 bytes swap:
   - Qwen4 verbatim Python repeat: **58.4 → 91.1 tok/s (+56.0%)**, 68/72 accepted, exact match.
   - Qwen4 free text: **52.3 → 52.6 tok/s** (no regression), 8/25 accepted, exact match.
   - NemoChonk verbatim Python repeat: **38.1 → 37.8 tok/s**, 111/127 accepted, exact match.
+
+## 2026-12-21 update (Parallel model loading, exact fast sampling, adaptive draft-k, async moves)
+
+1. **Parallel Single-Pass Loading (`engine/qwen4`, `engine/cards`):**
+   - Loads routed experts concurrently across 4 threads with `qwen4::Pool` and `nemochonk::Pool`, avoiding duplicate full-model passes and redundant `copy_speed()` runs.
+   - **Qwen4 load:** 20.7 s → **8.7–9.7 s (2.1×–2.4× faster)**, saving ~2.5 GiB host RAM.
+   - **NemoChonk load:** 23.2 s → **14.1–18.4 s (1.3×–1.6× faster)**.
+
+2. **Exact Fast Vocab Sampling & Repetition Penalty (`engine/sampling`):**
+   - Replaced per-token `before` sort+dedup with pre-reserved `seen_bits` bitset (O(T) word zeroing via `seen_touched`).
+   - Fixed bug where `allow_bits` masked candidate vector caused `repetition_penalty` to index incorrect token IDs.
+   - Added two-pass `top_k == 0 && top_p < 1.0` candidate thresholding (`s - best >= -16*T`), completely avoiding full 262k sorts on narrow distributions while maintaining 100% mathematical parity.
+   - Passes `tools/check_sampling.py` on 132 settings (max diff 5.5e-8, chi-squared 2.9) with 0 decode heap allocations.
+
+3. **Adaptive `--draft-k` (`engine/serve`):**
+   - Adaptive acceptance tracking with EWMA and cooldown back-off.
+   - Qwen4 verbatim repeat: **98.3 tok/s** (102/102 accepted, 26 passes).
+   - Qwen4 free text: **45.4 tok/s** (4/8 accepted, 59 passes), backing off cleanly without wasting verify cycles.
+
+4. **Async Expert Moves Overlap (`engine/cards`):**
+   - Removed synchronous `ahead.ready()` from `Cached::move_in`, deferring synchronization via `pending_move` to overlap with subsequent layers and PCIe crossings.
+   - Verified 8,164 slots read back with 0 wrong bytes and 0 lost slots.
+
+5. **Measure-First Investigations:**
+   - *Routing D2H:* `choices sent back` is 0.18 ms/tok on Qwen4 and 0.32 ms/tok on NemoChonk (below 0.5 ms/tok).
+   - *Cache policy on `tests/golden/nemochonk/experts.npz`:* Current `HALF_LIFE = 128.0` yields 43.97% hit rate at 0.58 copies/block/tok, beating SLRU 80/20 (43.11% at 0.97 copies) and next-token co-activation prefetch (40.71% at 1.00 copies).
+   - *Hyper-connection fusion:* Total `mix_sum` kernel time is <0.3 ms/tok out of 19.55 ms/tok.
+   - *KV Cache (16K context, Qwen4):* `f32` write 56.5 tok/s (read 63.3); `f16` write 49.2 tok/s (read 79.6).
+
+## Muse Glimmer 1.5 (30B, `UD-Q6_K_XL`, 24.44 GiB) — 2026-12-21
+
+Measured with `tools/capped.sh 36G` (`MemorySwapMax=0`, 16 P-core threads `--cores all-fast`):
+
+| Mode | Load | Prefill | Decode | Prefix-cache hit TTFT | Peak RAM / VRAM | Swap |
+|---|---|---|---|---|---|---|
+| CPU (`--backend cpu`, dense 30B Q6_K_XL) | **6.3–7.2 s** | 2.1–2.2 tok/s | 1.3–1.4 tok/s | **0.00 s** (57 cached tok) | 23.7–23.8 GiB RAM | **0 B** |
+| Hybrid baseline (`gpu0=16, gpu1=26, cpu=10`) | 11.1–11.6 s | 14.0 tok/s (n=47) | 3.9 tok/s | — | 7,180 / 11,650 MiB | **0 B** |
+| **Hybrid tuned (`gpu0=17, gpu1=27, cpu=8`)** | **5.1 s** | **24.9 tok/s** (n=36) / **28.0 tok/s** (n=262) | **4.9–5.0 tok/s** | — | 5,442 MiB RAM; 7,560 / 12,044 MiB | **0 B** |
+
+- All 8 Muse Glimmer CUDA kernels (`engine/gpu/shim/muse_glimmer.cu`) pass CPU vs GPU parity on both RTX 3060 Ti (`sm_86`) and Tesla P100 (`sm_60`) within `1.43e-6`. Arch-tuned `multiply_q6k_decode` (`KROWS=2` on `sm_86`, `KROWS=4/8` on `sm_60` to avoid 24 KB L1/Tex thrashing) + deferred-scale `multiply_q80split` pass `tools/check_kernels.py` bit-exact (`1.2e-8`–`1.6e-8` max product error on both cards and CPU).
+- Per-stage steady timing (`RATTLE_PROFILE=1`, `n=1` decode ~199 ms): `gpu0=16.4 ms`, `gpu1=46.5 ms`, `cpu=97–105 ms` (95% of 39.3 GB/s DDR RAM BW), `output=32–35 ms`.
+- Model file currently resides on SATA `/mnt/Stuff` (567 MB/s); moving to NVMe `/mnt/Models` would reduce cold-cache reads further.

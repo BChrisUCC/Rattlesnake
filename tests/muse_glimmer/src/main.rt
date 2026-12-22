@@ -1,0 +1,306 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! M1 unit tests for Muse Glimmer 1.5 CPU primitives + optional real-GGUF smoke check.
+
+use compute::{Workers, factors};
+use gpu::{Buffer, muse_glimmer as gpu_mg};
+use math::{Rope, multiply_by, rms_norm, sigmoid};
+use muse_glimmer::{Model, POST_NORM_EPS, Sequence, apply_post_norm_residual, apply_pre_norm, finish_logits, norm_embeddings};
+use shards::Trace;
+
+struct Quiet;
+impl Trace for Quiet {
+    fn watches(&self) -> bool { false }
+    fn see(&mut self, _: usize, _: usize, _: &str, _: &[f32]) {}
+    fn chose(&mut self, _: usize, _: usize, _: &[u16]) {}
+}
+
+fn max_abs_err(a: &[f32], b: &[f64]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let mut best = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        best = best.max((x as f64 - y).abs());
+    }
+    best
+}
+
+#[unconfined]
+fn test_primitives() {
+    // 1. Unweighted embedding RMSNorm (eps = 1e-5) vs FP64 reference.
+    let mut emb = vec![1.5f32, -2.25, 0.75, 3.0, -0.5, 1.25, -3.5, 2.0, 0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8];
+    let mean_sq: f64 = emb.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / emb.len() as f64;
+    let inv = 1.0 / (mean_sq + 1e-5f64).sqrt();
+    let ref_emb: Vec<f64> = emb.iter().map(|&v| v as f64 * inv).collect();
+    norm_embeddings(&mut emb, 16, 1e-5);
+    let err = max_abs_err(&emb, &ref_emb);
+    assert!(err <= 1e-5, "norm_embeddings err {err}");
+
+    // 2. Per-head QK RMSNorm (head_dim = 128, weight = 3.87, eps = 1e-5) vs FP64.
+    let mut q: Vec<f32> = (0..128).map(|i| ((i as f32) * 0.13 - 8.0).sin() * 2.5).collect();
+    let w_q = vec![3.87f32; 128];
+    let q_msq: f64 = q.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / 128.0;
+    let q_inv = 1.0 / (q_msq + 1e-5f64).sqrt();
+    let ref_q: Vec<f64> = q.iter().map(|&v| v as f64 * q_inv * 3.87f64).collect();
+    rms_norm(&mut q, &w_q, 128, 1e-5);
+    let err_qk = max_abs_err(&q, &ref_q);
+    assert!(err_qk <= 1e-5, "qk rms_norm err {err_qk}");
+
+    // 3. Sandwich pre-norm (1e-5) and post-norm (1e-8) + residual vs FP64.
+    let mut res: Vec<f32> = (0..16).map(|i| i as f32 * 0.25 - 2.0).collect();
+    let w_pre: Vec<f32> = (0..16).map(|i| 0.5 + (i as f32) * 0.1).collect();
+    let pre = apply_pre_norm(&res, &w_pre, 16, 1e-5);
+    let mut sub: Vec<f32> = pre.iter().map(|&v| v * 0.5).collect();
+    let w_post: Vec<f32> = (0..16).map(|i| 0.8 + (i as f32) * 0.05).collect();
+    let sub_msq: f64 = sub.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / 16.0;
+    let sub_inv = 1.0 / (sub_msq + POST_NORM_EPS as f64).sqrt();
+    let ref_res: Vec<f64> = res.iter().enumerate().map(|(i, &r)| r as f64 + sub[i] as f64 * sub_inv * w_post[i] as f64).collect();
+    apply_post_norm_residual(&mut res, &mut sub, &w_post, 16, POST_NORM_EPS);
+    let err_post = max_abs_err(&res, &ref_res);
+    assert!(err_post <= 1e-5, "post_norm residual err {err_post}");
+
+    // 4. RoPE NORM (adjacent pairs (2i, 2i+1), freq_base = 500000.0) vs FP64.
+    let rope = Rope::new(500_000.0, 128);
+    let turn = rope.turn(17);
+    let mut vec_r: Vec<f32> = (0..128).map(|i| (i as f32 - 64.0) * 0.05).collect();
+    let mut ref_r: Vec<f64> = vec_r.iter().map(|&v| v as f64).collect();
+    for i in 0..64 {
+        let freq = 1.0 / 500_000.0f64.powf((2 * i) as f64 / 128.0);
+        let ang = 17.0 * freq;
+        let (c, s) = (ang.cos(), ang.sin());
+        let (a, b) = (ref_r[2 * i], ref_r[2 * i + 1]);
+        ref_r[2 * i] = a * c - b * s;
+        ref_r[2 * i + 1] = a * s + b * c;
+    }
+    Rope::apply_norm(&mut vec_r, &turn);
+    let err_rope = max_abs_err(&vec_r, &ref_r);
+    assert!(err_rope <= 1e-5, "rope_norm err {err_rope}");
+
+    // 5. Gated attention elementwise sigmoid + multiply vs FP64.
+    let mut ctx: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) * 0.1).collect();
+    let mut gate: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) * 0.25).collect();
+    let ref_gated: Vec<f64> = ctx.iter().zip(gate.iter()).map(|(&c, &g)| {
+        let sig = 1.0 / (1.0 + (-(g as f64)).exp());
+        c as f64 * sig
+    }).collect();
+    sigmoid(&mut gate);
+    multiply_by(&mut ctx, &gate);
+    let err_gate = max_abs_err(&ctx, &ref_gated);
+    assert!(err_gate <= 1e-5, "gated attention err {err_gate}");
+
+    // 6. Logit scale (0.1961161345243454) + softcap (20.0 * tanh(x / 20.0)) vs FP64.
+    let scale = 0.1961161345243454f32;
+    let cap = 20.0f32;
+    let mut logits: Vec<f32> = (-40..40).map(|i| i as f32 * 5.0).collect();
+    let ref_logits: Vec<f64> = logits.iter().map(|&v| {
+        let s = (v as f64) * (scale as f64);
+        20.0 * (s / 20.0).tanh()
+    }).collect();
+    finish_logits(&mut logits, scale, cap);
+    let err_cap = max_abs_err(&logits, &ref_logits);
+    assert!(err_cap <= 1e-5, "softcap err {err_cap}");
+
+    println!(
+        "M1 CPU primitives PASS: emb_norm={err:.2e} qk_norm={err_qk:.2e} post_norm={err_post:.2e} rope={err_rope:.2e} gate={err_gate:.2e} softcap={err_cap:.2e}"
+    );
+}
+
+#[unconfined]
+fn floats_to_bytes(v: &[f32]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(v.len() * 4);
+    for &x in v {
+        b.extend_from_slice(&x.to_le_bytes());
+    }
+    b
+}
+
+#[unconfined]
+fn read_floats(buf: &Buffer, count: usize) -> Vec<f32> {
+    let mut b = vec![0u8; count * 4];
+    assert!(buf.read(0, &mut b).expect("gpu read"));
+    b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+}
+
+#[unconfined]
+fn max_abs_f32(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b.iter()).map(|(&x, &y)| (x - y).abs()).fold(0.0f32, f32::max)
+}
+
+#[unconfined]
+fn test_gpu_parity() {
+    let cards = gpu::cards().expect("gpu::cards");
+    assert!(!cards.is_empty(), "no CUDA GPUs found");
+    for card in &cards {
+        let dev = card.device;
+        let n = 4usize;
+        let dim = 128usize;
+
+        // 1. rms_norm_weighted
+        let x: Vec<f32> = (0..n * dim).map(|i| ((i as f32) * 0.17 - 10.0).sin() * 2.0).collect();
+        let w: Vec<f32> = (0..dim).map(|i| 0.5 + (i as f32) * 0.02).collect();
+        let cpu_norm = apply_pre_norm(&x, &w, dim, 1e-5);
+        let mut bx = Buffer::floats(dev, (n * dim) as u64).unwrap();
+        let mut bw = Buffer::floats(dev, dim as u64).unwrap();
+        let mut bout = Buffer::floats(dev, (n * dim) as u64).unwrap();
+        bx.write(0, &floats_to_bytes(&x)).unwrap();
+        bw.write(0, &floats_to_bytes(&w)).unwrap();
+        gpu_mg::rms_norm_weighted(&bx, &bw, 0, &mut bout, n as u32, dim as u32, 1e-5).unwrap();
+        let gpu_norm = read_floats(&bout, n * dim);
+        let err_norm = max_abs_f32(&cpu_norm, &gpu_norm);
+        assert!(err_norm <= 1e-5, "dev {dev} rms_norm_weighted err {err_norm}");
+
+        // 2. post_norm_add
+        let mut cpu_res = x.clone();
+        let mut cpu_sub: Vec<f32> = x.iter().map(|&v| v * 0.3).collect();
+        let sub_orig = cpu_sub.clone();
+        apply_post_norm_residual(&mut cpu_res, &mut cpu_sub, &w, dim, POST_NORM_EPS);
+        let mut bres = Buffer::floats(dev, (n * dim) as u64).unwrap();
+        let mut bsub = Buffer::floats(dev, (n * dim) as u64).unwrap();
+        bres.write(0, &floats_to_bytes(&x)).unwrap();
+        bsub.write(0, &floats_to_bytes(&sub_orig)).unwrap();
+        gpu_mg::post_norm_add(&mut bres, &bsub, &bw, 0, n as u32, dim as u32, POST_NORM_EPS).unwrap();
+        let gpu_res = read_floats(&bres, n * dim);
+        let err_post = max_abs_f32(&cpu_res, &gpu_res);
+        assert!(err_post <= 1e-5, "dev {dev} post_norm_add err {err_post}");
+
+        // 3. qk_norm_rope (SWA RoPE enabled, start_pos = 7)
+        let heads = 4usize;
+        let head_dim = 128usize;
+        let mut cpu_q: Vec<f32> = (0..n * heads * head_dim).map(|i| ((i as f32) * 0.11).cos() * 1.5).collect();
+        let q_orig = cpu_q.clone();
+        let wq = vec![3.87f32; head_dim];
+        let rope = Rope::new(500_000.0, head_dim);
+        for row in cpu_q.chunks_exact_mut(head_dim) {
+            rms_norm(row, &wq, head_dim, 1e-5);
+        }
+        for t in 0..n {
+            let turn = rope.turn(7 + t);
+            let row = &mut cpu_q[t * heads * head_dim..(t + 1) * heads * head_dim];
+            for h in row.chunks_exact_mut(head_dim) {
+                Rope::apply_norm(h, &turn);
+            }
+        }
+        let mut bq = Buffer::floats(dev, (n * heads * head_dim) as u64).unwrap();
+        let mut bwq = Buffer::floats(dev, head_dim as u64).unwrap();
+        bq.write(0, &floats_to_bytes(&q_orig)).unwrap();
+        bwq.write(0, &floats_to_bytes(&wq)).unwrap();
+        gpu_mg::qk_norm_rope(&mut bq, &bwq, 0, n as u32, heads as u32, head_dim as u32, 7, 1e-5, 500_000.0, true).unwrap();
+        let gpu_q = read_floats(&bq, n * heads * head_dim);
+        let err_qk = max_abs_f32(&cpu_q, &gpu_q);
+        assert!(err_qk <= 1e-4, "dev {dev} qk_norm_rope err {err_qk}");
+
+        // 4. kv_write + attn_swa (GQA 2:1, window=2)
+        let kv_heads = 2usize;
+        let k_data: Vec<f32> = (0..n * kv_heads * head_dim).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let v_data: Vec<f32> = (0..n * kv_heads * head_dim).map(|i| ((i as f32) * 0.09).cos()).collect();
+        let mut bk = Buffer::floats(dev, (n * kv_heads * head_dim) as u64).unwrap();
+        let mut bv = Buffer::floats(dev, (n * kv_heads * head_dim) as u64).unwrap();
+        let mut bkc = Buffer::floats(dev, (16 * kv_heads * head_dim) as u64).unwrap();
+        let mut bvc = Buffer::floats(dev, (16 * kv_heads * head_dim) as u64).unwrap();
+        let mut bao = Buffer::floats(dev, (n * heads * head_dim) as u64).unwrap();
+        bk.write(0, &floats_to_bytes(&k_data)).unwrap();
+        bv.write(0, &floats_to_bytes(&v_data)).unwrap();
+        gpu_mg::kv_write(&bk, &mut bkc, n as u32, 0, (kv_heads * head_dim) as u32, 16).unwrap();
+        gpu_mg::kv_write(&bv, &mut bvc, n as u32, 0, (kv_heads * head_dim) as u32, 16).unwrap();
+        gpu_mg::attn_swa(&bq, &bkc, &bvc, &mut bao, n as u32, 0, heads as u32, kv_heads as u32, head_dim as u32, 2, true, 16).unwrap();
+        let gpu_ao = read_floats(&bao, n * heads * head_dim);
+        // CPU reference SDPA
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let mut cpu_ao = vec![0.0f32; n * heads * head_dim];
+        for t in 0..n {
+            let end = t + 1;
+            let lo = end.saturating_sub(2);
+            let span = end - lo;
+            for h in 0..heads {
+                let kv_h = h / (heads / kv_heads);
+                let qv = &cpu_q[(t * heads + h) * head_dim..(t * heads + h + 1) * head_dim];
+                let mut sc = vec![0.0f32; span];
+                for j in 0..span {
+                    let kv_off = ((lo + j) * kv_heads + kv_h) * head_dim;
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim { dot += qv[d] * k_data[kv_off + d]; }
+                    sc[j] = dot * scale;
+                }
+                math::softmax(&mut sc);
+                let ov = &mut cpu_ao[(t * heads + h) * head_dim..(t * heads + h + 1) * head_dim];
+                for j in 0..span {
+                    let kv_off = ((lo + j) * kv_heads + kv_h) * head_dim;
+                    for d in 0..head_dim { ov[d] += sc[j] * v_data[kv_off + d]; }
+                }
+            }
+        }
+        let err_attn = max_abs_f32(&cpu_ao, &gpu_ao);
+        assert!(err_attn <= 1e-4, "dev {dev} attn_swa err {err_attn}");
+
+        // 5. gate_sigmoid + silu_mul + softcap
+        let g_data: Vec<f32> = (0..n * dim).map(|i| (i as f32 - 256.0) * 0.02).collect();
+        let mut cpu_g = x.clone();
+        let mut sig_g = g_data.clone();
+        sigmoid(&mut sig_g);
+        multiply_by(&mut cpu_g, &sig_g);
+        let mut bgo = Buffer::floats(dev, (n * dim) as u64).unwrap();
+        let mut bgg = Buffer::floats(dev, (n * dim) as u64).unwrap();
+        bgo.write(0, &floats_to_bytes(&x)).unwrap();
+        bgg.write(0, &floats_to_bytes(&g_data)).unwrap();
+        gpu_mg::gate_sigmoid(&mut bgo, &bgg, (n * dim) as u64).unwrap();
+        let err_gate = max_abs_f32(&cpu_g, &read_floats(&bgo, n * dim));
+        assert!(err_gate <= 1e-5, "dev {dev} gate_sigmoid err {err_gate}");
+
+        let cpu_silu: Vec<f32> = g_data.iter().zip(x.iter()).map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u).collect();
+        let mut bsg = Buffer::floats(dev, (n * dim) as u64).unwrap();
+        let mut bsu = Buffer::floats(dev, (n * dim) as u64).unwrap();
+        bsg.write(0, &floats_to_bytes(&g_data)).unwrap();
+        bsu.write(0, &floats_to_bytes(&x)).unwrap();
+        gpu_mg::silu_mul(&mut bsg, &bsu, (n * dim) as u64).unwrap();
+        let err_silu = max_abs_f32(&cpu_silu, &read_floats(&bsg, n * dim));
+        assert!(err_silu <= 1e-5, "dev {dev} silu_mul err {err_silu}");
+
+        let mut cpu_sc = g_data.clone();
+        finish_logits(&mut cpu_sc, 0.1961161345243454, 20.0);
+        let mut bsc = Buffer::floats(dev, (n * dim) as u64).unwrap();
+        bsc.write(0, &floats_to_bytes(&g_data)).unwrap();
+        gpu_mg::softcap(&mut bsc, (n * dim) as u64, 0.1961161345243454, 20.0).unwrap();
+        let err_sc = max_abs_f32(&cpu_sc, &read_floats(&bsc, n * dim));
+        assert!(err_sc <= 1e-5, "dev {dev} softcap err {err_sc}");
+
+        println!(
+            "M3 GPU dev={dev} (sm_{}) parity PASS: norm={err_norm:.2e} post={err_post:.2e} qk_rope={err_qk:.2e} attn_swa={err_attn:.2e} gate={err_gate:.2e} silu={err_silu:.2e} softcap={err_sc:.2e}",
+            card.capability
+        );
+    }
+}
+
+#[unconfined]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    test_primitives();
+    if args.iter().any(|a| a == "--gpu-parity") {
+        test_gpu_parity();
+    }
+    if args.len() >= 3 && args[1] == "--smoke" {
+        let path = args[2].clone();
+        let ids: Vec<u32> = if args.len() >= 4 {
+            args[3].split(',').filter(|s| !s.is_empty()).map(|s| s.parse::<u32>().unwrap()).collect()
+        } else {
+            vec![200000, 954, 7963, 323, 26049, 373]
+        };
+        let mut model = Model::open(&[path]).expect("open Muse Glimmer GGUF");
+        let mut workers = Workers::new(8);
+        let mut seq = [Sequence::new(&model.config, 256)];
+        let out = model.read(&mut workers, &mut seq, &[ids], true, &mut Quiet).expect("forward pass");
+        let hidden = model.config.hidden;
+        let last = &out[0][out[0].len() - hidden..];
+        let output = model.output().expect("load output.weight");
+        let mut logits = workers.multiply(&output, &factors(last, hidden));
+        model.finish_scores(&mut logits);
+        let mut best_id = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_val {
+                best_val = v;
+                best_id = i;
+            }
+        }
+        println!("M1 CPU real-GGUF smoke: top1 id={best_id} logit={best_val:.5}");
+    }
+}

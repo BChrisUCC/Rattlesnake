@@ -60,6 +60,39 @@ pub fn rms_norm(x: &mut [f32], weights: &[f32], group: usize, epsilon: f32) {
     }
 }
 
+/// Divides each run of `group` numbers by the root of its mean square, without learned weights.
+pub fn rms_norm_unweighted(x: &mut [f32], group: usize, epsilon: f32) {
+    assert!(group > 0 && x.len() % group == 0);
+    for run in x.chunks_exact_mut(group) {
+        let by = 1.0 / (sum_of_squares(run) / group as f32 + epsilon).sqrt();
+        scale(run, by);
+    }
+}
+
+/// `cap * tanh(x / cap)` for all values (sign-preserving).
+pub fn softcap(x: &mut [f32], cap: f32) {
+    if cap <= 0.0 {
+        return;
+    }
+    let inv = f32x8::splat(1.0 / cap);
+    let cap_v = f32x8::splat(cap);
+    let one = f32x8::splat(1.0);
+    let zero = f32x8::splat(0.0);
+    change(x, |v| {
+        let y = v * inv;
+        let ay = y.abs();
+        let z = ay * ay;
+        let series = z.mul_add(f32x8::splat(62.0 / 2835.0), f32x8::splat(-17.0 / 315.0));
+        let series = series.mul_add(z, f32x8::splat(2.0 / 15.0)).mul_add(z, f32x8::splat(-1.0 / 3.0));
+        let small = (series * z).mul_add(ay, ay);
+        let fade = (ay * f32x8::splat(-2.0)).exp();
+        let large = (one - fade) / (one + fade);
+        let mag = ay.simd_lt(f32x8::splat(0.25)).select(small, large);
+        let signed = y.simd_lt(zero).select(-mag, mag);
+        signed * cap_v
+    });
+}
+
 pub fn l2_normalize(x: &mut [f32], epsilon: f32) {
     let by = 1.0 / (sum_of_squares(x) + epsilon).sqrt();
     scale(x, by);
@@ -222,7 +255,7 @@ impl Rope {
         }
     }
 
-    /// Turns the first numbers of `x`, and leaves those past the angles alone.
+    /// Turns the first numbers of `x`, and leaves those past the angles alone (NeoX split-half pairing).
     pub fn apply(x: &mut [f32], turn: &[f32]) {
         let pairs = turn.len() / 2;
         let (cosines, sines) = turn.split_at(pairs);
@@ -232,6 +265,18 @@ impl Rope {
             let (a, b) = (first[i], second[i]);
             first[i] = a * cosines[i] - b * sines[i];
             second[i] = b * cosines[i] + a * sines[i];
+        }
+    }
+
+    /// Turns adjacent pairs `(2i, 2i + 1)` of `x` (LLAMA_ROPE_TYPE_NORM).
+    pub fn apply_norm(x: &mut [f32], turn: &[f32]) {
+        let pairs = turn.len() / 2;
+        let (cosines, sines) = turn.split_at(pairs);
+        for i in 0..pairs {
+            let a = x[2 * i];
+            let b = x[2 * i + 1];
+            x[2 * i] = a * cosines[i] - b * sines[i];
+            x[2 * i + 1] = a * sines[i] + b * cosines[i];
         }
     }
 }
