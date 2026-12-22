@@ -85,7 +85,8 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 ## Open issues / blockers (2026-12-21)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - **KV cache in `f16` and `q8_0`:** kernel-exact (`tests/gpu:kv` 0 diffs) and all four keep prompt perplexity well below 1%, but even under the tie rule their `1e-3`–`1e-2` rounding flips downstream MoE routing choices vs an FP32-KV reference (and at 16K context on Qwen4, `f32` decode is faster: 56.5 vs 49.2 tok/s). Decision: `f32` is the v1-certified default; `f16`/`q8_0` remain opt-in with a startup warning.
-- **Qwen4's top token agrees at 99.27%, and the limit is 99%.** It was 100% with batches of 32. Any change to the rounding needs the gates again.
+- **Qwen4's top token agrees at 99.47% (rerun 2026-12-21, batch 1024), and the limit is 99%.** It was 99.27% on 2026-12-20 and 100% with batches of 32. Any change to the rounding needs the gates again.
+- **Muse Glimmer has not passed the `PROMPT.md` model gates.** The full model was compared with the reference on one 6-token prompt only, and its server check ran with `--backend cpu`. The gates ask for at least 20 prompts.
 - **NemoChonk CPU-only 10,000-token perplexity** was not run on the CPU backend (~18 min); CPU 24-prompt gates, CPU 24/24 greedy 32-token texts (0 allocs), and dual-GPU 10k perplexity (+0.00588% at `batch=1024`) all pass.
 - **Tool calls (Phases 1–6 complete and live-verified 2026-12-20; `allow_bits` + `repetition_penalty` sampling bug fixed 2026-12-21):** Full OpenAI & Anthropic tool calling is implemented across `engine/json`, `engine/grammar` (AnTT-proved), `engine/sampling`, `engine/serve`, and `app/src/main.rt`. All offline and live GPU gates pass on both **Qwen4-35B-A3B** and **NemoChonk-Nano-95B-A7B**: `tools/check_tools.py` **22/22** on both models, `tools/check_server.py` **44/44** on both models (0 swap delta), and CLI `--tools --tool-choice required` smoke tests pass.
 - The CPU reached 99 to 100 degrees within seconds under load on 2026-12-18, also after the fan repair. It wasn't measured again.
@@ -94,9 +95,9 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-21)
-Muse Glimmer 1.5 (30B) **Milestones M0–M6** are complete and verified. Optional follow-ups:
-1. Re-run `Muse-Glimmer-1.5-30B` full-card hybrid (`--backend auto`) throughput benchmark once the other host process occupying GPU 0/1 VRAM is stopped (currently 630 MiB free on 3060 Ti, 715 MiB free on P100; all 8 CUDA kernels are already verified on both GPUs within `1.43e-6`).
-2. Optional `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`VARIANT_DFLASH2`) speculative drafting integration and other v1 follow-ups tracked in `PROJECT.md` and `docs/SPEEDUPS.md`.
+The Qwen4 and NemoChonk gates pass on commit `bf6693a` (local branch `muse-glimmer-checkpoint`, not pushed). Open, for the owner to decide:
+1. Whether Muse Glimmer 1.5 becomes an official target with the same gates (at least 20 prompts, one longer than its 2,048-token window, on the cards).
+2. Which model gets faster first, Muse Glimmer or Qwen4 (`PROJECT.md`, `docs/SPEEDUPS.md`).
 
 ## Detailed chronological log
 
@@ -533,3 +534,22 @@ Profiled Muse Glimmer 1.5 (`Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf`, 24.44 GiB, bo
    - **Prefill (`n=36`):** `14.0 tok/s` → **`24.9 tok/s` (`1.45 s` TTFT, +78%)**; **262-token prompt:** **`28.0 tok/s` (`9.35 s` TTFT)**.
    - **Decode (`n=1`, `-n 32`):** `3.9 tok/s` (`256 ms/tok`) → **`4.9–5.0 tok/s` (`193–200 ms/tok`, +28%)** (`gpu0=16.4 ms`, `gpu1=46.5 ms`, `cpu=97–105 ms`, `out=32–35 ms`); exact greedy output match.
    - **Correctness & proofs:** `tools/build.sh //engine/kernels //engine/compute //engine/gpu //engine/cards //app:rattlenode //tests/muse_glimmer:test_muse_glimmer_cpu //tests/gpu:rows //tests/kernels:rows` (exit 0), `python3 tools/check_ffi.py` **59/59**, `test_muse_glimmer_cpu --gpu-parity` (`<= 1.43e-6` both GPUs), `tools/check_kernels.py` **all 10 formats bit-exact** (`1.2e-8`–`1.6e-8` on `Q8_0`/`Q6_K`, both `DEVICE=0` `sm_86`, `DEVICE=1` `sm_60`, and CPU).
+
+### Qwen4 and NemoChonk gates rerun after the December 21 changes (2026-12-21)
+Commit `bf6693a`, all targets rebuilt with `tools/build.sh //engine/... //app/... //tests/...` (exit 0). Both cards, planner's split, `BATCH=1024`, `f32` KV, saved reference outputs of December 18 and 19. Script and outputs: `logs/gates-1221/` (not in git).
+
+| | Limit | Qwen4 | NemoChonk |
+|---|---|---|---|
+| 24 golden prompts (`check_qwen4.py ... keep`) | | pass | pass |
+| Worst cosine, after the tie rule | 0.99 | 1.0000000 | 1.0000000 |
+| Proven ties, states skipped | | 12, 44.63% | 8, 33.89% |
+| Top token | 99% | 3,540 of 3,559 (99.4661%) | 3,306 of 3,306 (100%) |
+| Top-5 overlap | 90% | 99.0784% | 99.9153% |
+| Perplexity, 10,000 tokens | 1% | 3.540198 vs 3.539051 (+0.03241%) | 4.064580 vs 4.064251 (+0.00809%) |
+| Same first 32 tokens | 90% | 24 of 24 | 24 of 24 |
+| `check_server.py`, `check_tools.py` | | pass, pass | pass, pass |
+
+- 0 bytes in swap, and 0 requests for memory after the first 8 new tokens, for both models. `check_ties.py` on Qwen4 passes.
+- `check_ffi.py` 59/59, `check_planted.sh` all refused, `check_sampling.py`, `check_math.py`, `check_experts.py` (failed: 0) and `check_kernels.py` on the CPU and both cards pass.
+- **The P100 needs `CLOSE=1` in `check_kernels.py`.** Without it, one vector alone and several at once differ in all ten formats: nine from the kernels for many vectors (gone with `RATTLE_TILES=0`), and Q6_K also from the new `multiply_q6k_decode`. All are within the 1e-6 of the products' sizes that `CLOSE` allows.
+- **`check_qwen4.py --final` on the 29 texts with the 10,000-token sample prints FAILED, as its cosine line looks for no ties.** Below 0.99 are 25 of Qwen4's 14,327 tokens (23 from the proven tie at token 1021 of the long prompt on; 2 in the `GUIDE.md` sample, the same two as in the CPU run of December 18) and 1 of NemoChonk's 14,074 (token 908 of the `man-db` sample). No tie was looked for at those 3 sample tokens, so their cause isn't proven. Over all positions the top token agrees at 99.7906% and 99.9858%.

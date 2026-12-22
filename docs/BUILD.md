@@ -97,7 +97,7 @@ tools/gpu_profile.sh 21 150 250
 ```
 
 The kernels alone, on card 0 or 1 (`DEVICE`). `SPLIT` stores Q8_0 as the engine does. `CLOSE` allows that several vectors at once
-round differently (by 1e-6 of the products' sizes), which the 3060 Ti's Tensor Cores need. `RATTLE_TENSOR=0` turns those off, in
+round differently (by 1e-6 of the products' sizes), which the 3060 Ti's Tensor Cores and the P100's kernels for many vectors and for Q6_K need. `RATTLE_TENSOR=0` turns those off, in
 the engine too. `RATTLE_TILES=0` turns the kernels for many vectors off, and `1` uses them for small matrices too, for tests.
 `RATTLE_OVERLAP=0` makes the two cards take turns. `SCORES=FILE` lets `tests/cards:write` save the scores, to compare two runs, and
 `BATCH` sets the batch of `tests/cards:check`:

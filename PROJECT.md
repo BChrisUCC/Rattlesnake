@@ -22,8 +22,8 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 | Writing (64 tokens, `--draft none`) | 53–55 tokens/s | 36–38 tokens/s |
 | Writing (verbatim code repeat, `--draft ngram --draft-k 4`) | 91–98 tokens/s (adaptive) | 37.8 tokens/s |
 | First word of the next answer in a long chat | 0.7 s (10,000 tokens) | 0.8 s (7,300 tokens) |
-| Same most likely token as the official math (at least 99%) | 99.27% (99.73% w/ 10k sample) | 100% (99.98% w/ 10k sample) |
-| Perplexity on 10,000 tokens (within 1%) | +0.035% | +0.006% |
+| Same most likely token as the official math (at least 99%) | 99.47% (99.79% w/ 10k sample) | 100% (99.99% w/ 10k sample) |
+| Perplexity on 10,000 tokens (within 1%) | +0.032% | +0.008% |
 | Same first 32 tokens (at least 90% of prompts) | 24 of 24 | 24 of 24 |
 
 ## Done
