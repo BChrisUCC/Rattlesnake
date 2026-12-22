@@ -33,4 +33,17 @@ p = np.exp(scores - 3); p /= p.sum(); draws = collections.Counter(map(int, run(s
 chi = sum((draws[i] - n * p[i]) ** 2 / (n * p[i]) for i in range(6)); print(f'{n} draws: chi-squared {chi:.1f} with 5 degrees of freedom (below 20.5 in 99.9% of fair runs)')
 again = run(scores, [], 1, 1, 0, 1, 0, 50, 7) == run(scores, [], 1, 1, 0, 1, 0, 50, 7); greedy = run(scores, [], 1, 0, 0, 1, 0) == ['5 1']
 print('the same seed repeats:', again, '| temperature 0 takes the best:', greedy)
-sys.exit(not (wrong == 0 and worst < 1e-6 and chi < 20.5 and again and greedy))
+# OpenAI's penalties and logit_bias, by its published formula, and the logarithms of the probabilities
+far = off = 0.0; same = True
+for size in (7, 1000, 248320):
+    for _ in range(20 if size < 2000 else 5):
+        scores = (rng.standard_normal(size) * 5).astype(np.float32); written = rng.integers(0, min(size, 40), 60); a, b = (float(np.float32(x)) for x in rng.uniform(-2, 2, 2))
+        bias = {int(t): float(np.float32(rng.uniform(-100, 100))) for t in rng.integers(0, size, 4)}; count = np.bincount(written, minlength=size); want = scores.astype(float) - count * b - (count > 0) * a
+        for t, v in bias.items(): want[t] += v
+        with tempfile.NamedTemporaryFile(dir='/dev/shm') as f, tempfile.NamedTemporaryFile(dir='/dev/shm') as g:
+            scores.tofile(f.name); subprocess.run([sys.argv[1], '--nudge', f.name, ' '.join(map(str, written)), str(a), str(b), ','.join(f'{t}:{v!r}' for t, v in bias.items()), g.name], check=True)
+            far = max(far, np.abs(np.fromfile(g.name, '<f4') - want).max()); token = int(rng.integers(size)); lines = subprocess.run([sys.argv[1], '--chance', f.name, str(token), '6'], capture_output=True, text=True, check=True).stdout.split('\n')[:-1]
+        true = torch.log_softmax(torch.tensor(scores, dtype=torch.float64), -1).numpy(); pairs = [(int(x), float(y)) for x, y in map(str.split, lines)]
+        off = max(off, max(abs(true[t] - v) for t, v in pairs)); same &= pairs[0][0] == token and [t for t, _ in pairs[1:]] == list(np.argsort(-true, kind='stable')[:6])
+print(f'penalties and logit_bias: largest difference {far:.1e} | logarithms of probabilities: {off:.1e}, the same likeliest tokens: {same}')
+sys.exit(not (far < 2e-4 and off < 1e-9 and same and wrong == 0 and worst < 1e-6 and chi < 20.5 and again and greedy))

@@ -6,7 +6,7 @@ use cards::{Engine, Kept, MuseGlimmer, NemoChonk, Qwen4, Split};
 use chat::{Effort, Message, Role};
 use compute::Workers;
 use host::{HostMuseGlimmer, HostNemoChonk, HostQwen4};
-use sampling::Settings;
+use sampling::{Nudges, Settings};
 use serve::{Constraint, Draft, End, Event, Family, Job, Numbers, Output, Piece, Speaker, events, listen, work_with_draft};
 use shards::Files;
 use std::io::Write;
@@ -27,6 +27,8 @@ rattlenode -m MODEL.gguf --serve [options]       serves on this computer
       --think LEVEL       off, low, medium, high or max (default high). Only Qwen4 can turn it off
       --temp, --top-k, --top-p, --min-p, --repeat-penalty, --seed
                           how tokens are drawn. The model file gives the defaults. --temp 0 takes the best token
+      --presence-penalty, --frequency-penalty X
+                          from -2 to 2: makes tokens that were already written less likely, once or for each time (default 0)
       --backend B         auto, cuda or cpu (default auto: the cards, if there are any)
       --gpu N             only this card
       --ctx-size N        the most tokens in a text, a multiple of 128 (default 8192)
@@ -60,6 +62,8 @@ struct Options {
     top_p: Option<f32>,
     min_p: Option<f32>,
     penalty: Option<f32>,
+    presence: f32,
+    frequency: f32,
     seed: Option<u64>,
     backend: String,
     gpu: Option<i32>,
@@ -92,7 +96,7 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 fn options() -> Options {
     let mut out = Options {
         model: String::new(), prompt: None, system: None, raw: false, most: 1024, effort: Effort::High, temperature: None, top_k: None, top_p: None,
-        min_p: None, penalty: None, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, threads: 8, pins: None, draft: String::from("none"), draft_k: 4, tools_file: None, tool_choice: String::from("auto"), kept: [Kept::F32; 2],
+        min_p: None, penalty: None, presence: 0.0, frequency: 0.0, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, threads: 8, pins: None, draft: String::from("none"), draft_k: 4, tools_file: None, tool_choice: String::from("auto"), kept: [Kept::F32; 2],
         serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None,
     };
     let mut args = std::env::args().skip(1);
@@ -140,6 +144,11 @@ fn options() -> Options {
                 let v: f32 = parsed(&name, value);
                 if !v.is_finite() || v < 0.1 || v > 10.0 { stop("--repeat-penalty must be between 0.1 and 10"); }
                 out.penalty = Some(v);
+            }
+            "--presence-penalty" | "--frequency-penalty" => {
+                let v: f32 = parsed(&name, value);
+                if !v.is_finite() || v < -2.0 || v > 2.0 { stop(&format!("{name} must be between -2 and 2")); }
+                if name == "--presence-penalty" { out.presence = v; } else { out.frequency = v; }
             }
             "--seed" => out.seed = Some(parsed(&name, value)),
             "--backend" => out.backend = value,
@@ -307,7 +316,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
                 stop(&format!("--bench prompt has {} tokens, context is {}", tokens.len(), options.context));
             }
             let (events, heard) = events(options.most);
-            let _ = jobs_tx.send(Job { tokens, settings, seed, most: options.most, ends: Vec::new(), reuses: false, constraint: Constraint::none(), events });
+            let _ = jobs_tx.send(Job { tokens, settings, seed, most: options.most, ends: Vec::new(), reuses: false, constraint: Constraint::none(), nudges: Nudges::default(), chances: None, events });
             heard_all.push(heard);
             sent += 1;
         }
@@ -365,7 +374,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
     let tool_names: Vec<String> = tool_specs.iter().map(|s| s.name.clone()).collect();
     let constraint = Constraint::build(&speaker, &tool_choice, &tool_names, strict_grammars, thinking);
     let (events, heard) = events(most);
-    let _ = jobs.send(Job { tokens, settings, seed, most, ends: speaker.ends.clone(), reuses: false, constraint, events });
+    let _ = jobs.send(Job { tokens, settings, seed, most, ends: speaker.ends.clone(), reuses: false, constraint, nudges: Nudges::new(options.presence, options.frequency, Vec::new()), chances: None, events });
     drop(jobs);
     let (splits, teller) = (!options.raw, speaker.clone());
     // The thoughts go to standard error, so that standard output has only the answer.
@@ -384,7 +393,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
         while let Some(event) = heard.next() {
             match event {
                 Event::Known(_) => {}
-                Event::Token(token) => show(output.push(token)),
+                Event::Token(token, _) => show(output.push(token)),
                 Event::End(end) => {
                     show(output.finish());
                     println!();

@@ -11,10 +11,14 @@ Step 1, done on 2026-12-22 and checked by `tools/check_features.py`:
 - Fields that change an answer and aren't supported are refused, and so are schema limits with `strict: true` that the grammar doesn't enforce (`minLength`, `pattern`, `minItems` and others). Values that change nothing are accepted.
 - Still ignored: `budget_tokens` (step 4), since Anthropic's clients always send it with thinking, `enable_thinking: false` for the two models that always think, and unknown fields.
 
+Step 2, done on 2026-12-22 and checked by `tools/check_sampling.py` and `tools/check_features.py`:
+- `presence_penalty` and `frequency_penalty` count what was written, thoughts included, and not the prompt. In the terminal: `--presence-penalty`, `--frequency-penalty`.
+- `logit_bias` with this model's own token numbers, from -100 to 100. These three come before the repetition penalty.
+- `logprobs` with up to 20 `top_logprobs`, in the chat and completion forms. They are the model's own, before any setting, and cover the text of the answer but not thoughts or tool calls. Refused in Anthropic's form, which has no such field.
+
 ## Missing
 | Step | Feature | Today | Needs the owner's yes |
 |---|---|---|---|
-| 2 | `presence_penalty`, `frequency_penalty`, `logit_bias`, `logprobs`, `top_logprobs` | Refused | No |
 | 3 | `response_format` with `json_object` and `json_schema`, and the common schema limits | Refused | Yes |
 | 4 | Counting tokens, `n`, lists of prompts, prompts as tokens, continued answers, a limit on thinking, OpenAI's Responses form, an optional API key | Missing | No |
 | 5 | A chat in the terminal, prompts from a file or a pipe, stop texts there | One prompt for each start | No |

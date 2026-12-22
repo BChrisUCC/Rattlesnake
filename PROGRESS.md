@@ -100,7 +100,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-22)
-All three models pass the model gates. `main` was pushed to GitHub at `74bbf17`. The owner decided against draft models and asked for a plan for the basic features of an inference engine: `docs/FEATURES.md`. Step 1 there is done, and step 2 (penalties, `logit_bias`, `logprobs`) is next. Open, for the owner to decide:
+All three models pass the model gates. `main` was pushed to GitHub at `74bbf17`. The owner decided against draft models and asked for a plan for the basic features of an inference engine: `docs/FEATURES.md`. Steps 1 and 2 there are done, and step 4 (more forms of the server) is next. Open, for the owner to decide:
 1. Steps 3, 6, 7 and 8 of that plan, which `PROMPT.md` leaves out today.
 2. A license, and whether to copy Muse Glimmer's 24 GB file to the NVMe drive.
 
@@ -671,3 +671,9 @@ The runs of 2026-12-22 wrote more slowly than those of 2026-12-20 (Qwen4 43 to 4
 - **Streams** open at once, and send `: still at work` after every 5 silent seconds. A failure while the prompt is read now comes as an event in the stream and not as status 500.
 - **Refused and not ignored:** 25 fields that change an answer (values that change nothing are accepted), `output_config.format`, and 22 limits in schemas with `strict: true`. A tool with such a limit was accepted before and is refused now.
 - **Checks:** new `tools/check_features.py` 37 of 37 on Qwen4, NemoChonk and Muse Glimmer (`ITEMS=200`), `--ctx-size 32768`. On Qwen4 `check_server.py` 44 of 44, also with `--draft ngram`, and `check_tools.py` 22 of 22. `tests/reuse:chats` now stops texts too. No calculation changed, so the model gates weren't run again.
+
+### Basic features, step 2: penalties, bias and token probabilities (2026-12-22)
+- **New fields:** `presence_penalty`, `frequency_penalty` (they count what was written, not the prompt), `logit_bias`, `logprobs` and `top_logprobs` up to 20 (chat and completions, whole or streamed), and `--presence-penalty`, `--frequency-penalty` in the terminal. In `engine/sampling`: `Nudges` changes the scores before the settings that were there already, `chance` gives the model's own probabilities. Without these fields the scores are drawn from as before.
+- **Against references** (`tools/check_sampling.py`): penalties and bias differ from OpenAI's published formula by at most 7.8e-06, logarithms of probabilities from PyTorch's by 3.2e-14, with the same likeliest tokens. The 132 older settings still agree with transformers.
+- **On the server** (`tools/check_features.py --ctx-size 32768`): 48 of 48 on Qwen4 (also with `--draft ngram`), NemoChonk and Muse Glimmer. On Qwen4 `check_server.py` 44 of 44 and `check_tools.py` 22 of 22. A stream gives the same probabilities as a whole answer up to 2e-06.
+- **Found in the check itself:** token 100 gives no text on NemoChonk, so the check of `logit_bias` uses token 5000.

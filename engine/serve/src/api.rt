@@ -6,7 +6,7 @@ use crate::speaker::{Family, Speaker};
 use chat::{Call, Effort, Message, Role};
 use grammar::{Grammar, Target as GrammarTarget};
 use json::Value;
-use sampling::Settings;
+use sampling::{Nudges, Settings};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Form {
@@ -54,6 +54,9 @@ pub struct Ask {
     pub thinking: bool,
     pub settings: Settings,
     pub seed: Option<u64>,
+    pub nudges: Nudges,
+    /// Whether each token of the answer comes with its probability, and with how many of the likeliest ones.
+    pub chances: Option<usize>,
     pub most: usize,
     pub stops: Vec<String>,
     pub streams: bool,
@@ -528,10 +531,10 @@ fn strict_grammar(name: &str, schema: &Value, target: GrammarTarget) -> Result<G
 /// A field that changes an answer and isn't supported. Values that change nothing are fine, since some clients always send them.
 fn unsupported(body: &Value) -> Option<&'static str> {
     // The number, if there is one, is the value that changes nothing.
-    const FIELDS: [(&str, Option<f64>); 25] = [
-        ("functions", None), ("logprobs", None), ("logit_bias", None), ("suffix", None), ("grammar", None), ("json_schema", None), ("echo", None),
+    const FIELDS: [(&str, Option<f64>); 22] = [
+        ("functions", None), ("suffix", None), ("grammar", None), ("json_schema", None), ("echo", None),
         ("guided_json", None), ("guided_regex", None), ("guided_choice", None), ("guided_grammar", None), ("structured_outputs", None),
-        ("output_format", None), ("lora", None), ("ignore_eos", None), ("best_of", Some(1.0)), ("top_logprobs", Some(0.0)), ("n_probs", Some(0.0)),
+        ("output_format", None), ("lora", None), ("ignore_eos", None), ("best_of", Some(1.0)), ("n_probs", Some(0.0)),
         ("min_tokens", Some(0.0)), ("typical_p", Some(1.0)), ("mirostat", Some(0.0)), ("dry_multiplier", Some(0.0)), ("xtc_probability", Some(0.0)),
         ("dynatemp_range", Some(0.0)), ("top_a", Some(0.0)),
     ];
@@ -551,6 +554,49 @@ fn unsupported(body: &Value) -> Option<&'static str> {
     if field(body, "output_config").and_then(|own| field(own, "format")).is_some() { Some("output_config.format") } else { None }
 }
 
+/// `logit_bias`: token numbers as the names, and what is added to their scores.
+fn bias(body: &Value, tokens: usize) -> Result<Vec<(u32, f32)>, String> {
+    let Some(value) = field(body, "logit_bias") else { return Ok(Vec::new()) };
+    let Value::Object(pairs) = value else { return Err(String::from("`logit_bias` has to be an object")) };
+    let mut out: Vec<(u32, f32)> = Vec::with_capacity(pairs.len());
+    for (name, _) in pairs {
+        let name = std::str::from_utf8(name).unwrap_or("");
+        let token = name.parse::<u32>().ok().filter(|&token| (token as usize) < tokens);
+        let Some(token) = token else { return Err(format!("`logit_bias` has `{name}`, which is no token of this model")) };
+        let Some(more) = float(value, name, -100.0, 100.0).map_err(|_| String::from("`logit_bias` has to have numbers from -100 to 100"))? else { continue };
+        if out.iter().any(|&(other, _)| other == token) { return Err(format!("`logit_bias` has the token {token} twice")); }
+        out.push((token, more));
+    }
+    Ok(out)
+}
+
+/// In the chat form `logprobs` is a switch and `top_logprobs` the count, and in the older form `logprobs` is the count.
+fn chances(form: Form, body: &Value) -> Result<Option<usize>, String> {
+    const MOST: u64 = 20;
+    let few = |name: &str| match whole(body, name)? {
+        Some(count) if count > MOST => Err(format!("`{name}` can be {MOST} at most")),
+        count => Ok(count.map(|count| count as usize)),
+    };
+    match form {
+        Form::Completion => {
+            if few("top_logprobs")?.unwrap_or(0) > 0 { return Err(String::from("`top_logprobs` isn't supported here, use `logprobs` with a number")); }
+            if let Some(Value::Bool(false)) = field(body, "logprobs") { return Ok(None); }
+            few("logprobs")
+        }
+        Form::Chat => {
+            let (wanted, top) = (truth(body, "logprobs")?, few("top_logprobs")?.unwrap_or(0));
+            if top > 0 && !wanted { return Err(String::from("`top_logprobs` needs `logprobs: true`")); }
+            Ok(if wanted { Some(top) } else { None })
+        }
+        Form::Messages => {
+            for name in ["logprobs", "top_logprobs"] {
+                if !matches!(field(body, name), None | Some(Value::Bool(false))) { return Err(format!("`{name}` isn't supported here")); }
+            }
+            Ok(None)
+        }
+    }
+}
+
 /// Understands the body of a request, or says what is wrong with it.
 pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, String> {
     if std::str::from_utf8(body).is_err() {
@@ -565,13 +611,11 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
     if let Some(name) = unsupported(body) {
         return Err(format!("`{name}` isn't supported"));
     }
-    for name in ["frequency_penalty", "presence_penalty"] {
-        if let Some(v) = float(body, name, -2.0, 2.0)? {
-            if v != 0.0 {
-                return Err(format!("`{name}` isn't supported"));
-            }
-        }
-    }
+    let nudges = Nudges::new(
+        float(body, "presence_penalty", -2.0, 2.0)?.unwrap_or(0.0), float(body, "frequency_penalty", -2.0, 2.0)?.unwrap_or(0.0),
+        bias(body, speaker.tokenizer.len())?,
+    );
+    let chances = chances(form, body)?;
     if let Some(format) = field(body, "response_format") {
         if !matches!(format, Value::Object(_)) {
             return Err(String::from("`response_format` has to be an object"));
@@ -648,6 +692,8 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
             Some(Value::Number(n)) if n.as_slice() == b"-1" => None,
             _ => whole(body, "seed")?,
         },
+        nudges,
+        chances,
         most,
         reuses: field(body, "cache_prompt").is_none() || truth(body, "cache_prompt")?,
         tool_specs,

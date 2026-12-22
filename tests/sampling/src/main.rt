@@ -3,7 +3,7 @@
 //! Chooses tokens, for tools/check_sampling.py to check.
 //! `choose SCORES BEFORE PENALTY TEMPERATURE TOP_K TOP_P MIN_P [DRAWS SEED]`
 
-use sampling::{Sampler, Settings, probabilities};
+use sampling::{Nudges, Sampler, Settings, chance, probabilities};
 
 fn self_test() {
     let scores = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0, 4.0, 1.0, 4.0, 4.0, 1.0];
@@ -41,6 +41,25 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("--self-test") {
         self_test();
+        return;
+    }
+    let floats = |path: &str| -> Vec<f32> { std::fs::read(path).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect() };
+    // --nudge SCORES WRITTEN PRESENCE FREQUENCY TOKEN:MORE,.. OUT: writes the changed scores.
+    if args.get(1).map(|s| s.as_str()) == Some("--nudge") {
+        let bias = args[6].split_terminator(',').map(|pair| { let (token, more) = pair.split_once(':').unwrap(); (token.parse().unwrap(), more.parse().unwrap()) }).collect();
+        let (scores, mut nudges) = (floats(&args[2]), Nudges::new(args[4].parse().unwrap(), args[5].parse().unwrap(), bias));
+        nudges.reserve(scores.len(), 10);
+        for word in args[3].split_whitespace() { nudges.wrote(word.parse().unwrap()); }
+        let out: Vec<u8> = nudges.apply(&scores).iter().flat_map(|score| score.to_le_bytes()).collect();
+        std::fs::write(&args[7], &out).unwrap();
+        return;
+    }
+    // --chance SCORES TOKEN MOST
+    if args.get(1).map(|s| s.as_str()) == Some("--chance") {
+        let token = args[3].parse().unwrap();
+        let found = chance(&floats(&args[2]), token, args[4].parse().unwrap()).unwrap();
+        println!("{token} {}", found.own);
+        for (token, value) in found.top { println!("{token} {value}"); }
         return;
     }
     let bytes = std::fs::read(&args[1]).unwrap();

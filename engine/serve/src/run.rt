@@ -6,7 +6,7 @@ use crate::line::{Events, Listener};
 use cards::{CardError, Engine};
 use compute::Workers;
 use reuse::{Memory, Reader};
-use sampling::{Sampler, Settings};
+use sampling::{Chance, Nudges, Sampler, Settings, chance};
 use shards::Trace;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -24,6 +24,10 @@ pub struct Job {
     pub reuses: bool,
     /// Optional forced `tool_choice` / grammar decoding constraint.
     pub constraint: Constraint,
+    /// What changes the scores before a token is drawn.
+    pub nudges: Nudges,
+    /// Whether each token comes with its probability, and with how many of the likeliest ones.
+    pub chances: Option<usize>,
     pub events: Events,
 }
 
@@ -44,7 +48,8 @@ pub enum End {
 pub enum Event {
     /// The prompt is read. So many of its tokens were known already.
     Known(usize),
-    Token(u32),
+    /// A token, and how likely it was if the job asked for that.
+    Token(u32, Option<Box<Chance>>),
     End(End),
     Failed(String),
 }
@@ -239,19 +244,19 @@ pub fn work_with_draft<E: Engine>(
 }
 
 fn pick_constrained(
-    sampler: &mut Sampler, scores: &[f32], text: &[u32], constraint: &mut Constraint, allow_mask: &mut [u64],
-) -> Option<u32> {
-    if let Some(forced) = constraint.next_forced() {
-        constraint.observe(forced);
-        return Some(forced);
-    }
-    let tok = if constraint.fill_mask(allow_mask) {
-        sampler.pick_with_mask(scores, text, Some(allow_mask))
-    } else {
-        sampler.pick(scores, text)
-    }?;
-    constraint.observe(tok);
-    Some(tok)
+    sampler: &mut Sampler, scores: &[f32], text: &[u32], job: &mut Job, allow_mask: &mut [u64],
+) -> Option<(u32, Option<Box<Chance>>)> {
+    let Job { constraint, nudges, chances, .. } = job;
+    let token = match constraint.next_forced() {
+        Some(forced) => forced,
+        None => {
+            let nudged = if nudges.acts() { nudges.apply(scores) } else { scores };
+            if constraint.fill_mask(allow_mask) { sampler.pick_with_mask(nudged, text, Some(allow_mask)) } else { sampler.pick(nudged, text) }?
+        }
+    };
+    constraint.observe(token);
+    nudges.wrote(token);
+    Some((token, chances.and_then(|most| chance(scores, token, most)).map(Box::new)))
 }
 
 #[unconfined]
@@ -298,17 +303,18 @@ fn answer<'a, E: Engine>(
     let mut text = Vec::with_capacity(job.tokens.len() + most);
     text.extend_from_slice(&job.tokens);
     sampler.reserve(vocab, job.tokens.len() + most);
+    job.nudges.reserve(vocab, most);
     let mut written = 0usize;
     let mut pending: Option<u32> = None;
     if most > 0 {
         let scores = match &known { Some(scores) => &scores[..], _ => present.engine.scores() };
-        let Some(token) = pick_constrained(sampler, scores, &text, &mut job.constraint, allow_mask) else { return Err(String::from("no score is a number")) };
+        let Some((token, likely)) = pick_constrained(sampler, scores, &text, job, allow_mask) else { return Err(String::from("no score is a number")) };
         if job.ends.contains(&token) {
             end = End::Finished;
         } else {
             text.push(token);
             written = 1;
-            if job.events.send(Event::Token(token)) {
+            if job.events.send(Event::Token(token, likely)) {
                 pending = Some(token);
             }
         }
@@ -333,14 +339,14 @@ fn answer<'a, E: Engine>(
         if draft_buf.is_empty() {
             memory.go_on(present, t0).map_err(|error| format!("{error:?}"))?;
             passes += 1;
-            let Some(token) = pick_constrained(sampler, present.engine.scores(), &text, &mut job.constraint, allow_mask) else { return Err(String::from("no score is a number")) };
+            let Some((token, likely)) = pick_constrained(sampler, present.engine.scores(), &text, job, allow_mask) else { return Err(String::from("no score is a number")) };
             if job.ends.contains(&token) {
                 end = End::Finished;
                 break;
             }
             text.push(token);
             written += 1;
-            if !job.events.send(Event::Token(token)) {
+            if !job.events.send(Event::Token(token, likely)) {
                 break;
             }
             pending = Some(token);
@@ -362,7 +368,7 @@ fn answer<'a, E: Engine>(
         let mut stopped = false;
         for i in 0..m {
             let scores = &present.engine.scores()[i * vocab..(i + 1) * vocab];
-            let Some(u) = pick_constrained(sampler, scores, &text, &mut job.constraint, allow_mask) else {
+            let Some((u, likely)) = pick_constrained(sampler, scores, &text, job, allow_mask) else {
                 memory.reset_after_error(present);
                 return Err(String::from("no score is a number"));
             };
@@ -378,7 +384,7 @@ fn answer<'a, E: Engine>(
             }
             text.push(u);
             written += 1;
-            let live = job.events.send(Event::Token(u));
+            let live = job.events.send(Event::Token(u, likely));
             if !live || u != draft_buf[i] {
                 let s = snap.as_ref().unwrap();
                 present.engine.snap_restore(&mut present.sequence, s).map_err(|error| format!("{error:?}"))?;
@@ -410,14 +416,14 @@ fn answer<'a, E: Engine>(
         if matched_all && !stopped {
             memory.record(verify_buf);
             let scores = &present.engine.scores()[m * vocab..(m + 1) * vocab];
-            let Some(u) = pick_constrained(sampler, scores, &text, &mut job.constraint, allow_mask) else { return Err(String::from("no score is a number")) };
+            let Some((u, likely)) = pick_constrained(sampler, scores, &text, job, allow_mask) else { return Err(String::from("no score is a number")) };
             if job.ends.contains(&u) {
                 end = End::Finished;
                 break;
             }
             text.push(u);
             written += 1;
-            if !job.events.send(Event::Token(u)) {
+            if !job.events.send(Event::Token(u, likely)) {
                 break;
             }
             pending = Some(u);

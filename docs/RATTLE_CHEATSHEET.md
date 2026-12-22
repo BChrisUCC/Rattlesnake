@@ -39,7 +39,7 @@ folder (`rattle/tests/outside`). D
 - `#![dialect(Rust)]` or a `.rs` file gives panicking arithmetic and an unconfined default.
 - Missing: `static mut`, `union`, `repr(packed)`, `asm!`, `core::arch`, `include_bytes!`, procedural macros, build
   scripts, a package manager, and in the standard library `mmap` and `io_uring`.
-- `thread_local!`, or a static like `AtomicUsize::new(0)`, needs `const_eval = True` in the rule.
+- `thread_local!`, or a static like `AtomicUsize::new(0)`, needs `const_eval = True` in the rule. So does a constant of type `Duration`: keep a number and convert it where it is used (C).
 
 ## Contracts (`rattle/docs/GUIDE.md`, `skills/rattle/SKILL.md`) D
 ```rattle

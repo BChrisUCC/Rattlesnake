@@ -7,7 +7,9 @@ use crate::output::{Output, Piece, ToolCall};
 use crate::line::{Next, events};
 use crate::run::{End, Event, Job, Numbers};
 use crate::speaker::Speaker;
+use sampling::Chance;
 use http::{Head, Read as Request, bytes_of, is_local, is_word, read};
+use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -264,6 +266,65 @@ fn has_left(stream: &mut TcpStream) -> bool {
     }
 }
 
+/// The probabilities of the answer's tokens. They come with the text that the tokens became, which can be later than the tokens.
+struct Chances<'a> {
+    speaker: &'a Speaker,
+    form: Form,
+    /// Where each token starts in the text.
+    waiting: VecDeque<(usize, u32, Box<Chance>)>,
+    /// Bytes of the text: of the tokens that came, and of what was given out.
+    came: usize,
+    given: usize,
+    ready: Vec<(usize, u32, Box<Chance>)>,
+}
+
+impl Chances<'_> {
+    fn add(&mut self, token: u32, chance: Box<Chance>) {
+        self.waiting.push_back((self.came, token, chance));
+        self.came += self.speaker.tokenizer.bytes(token).len();
+    }
+
+    /// After more text was given out, its tokens are ready.
+    fn give(&mut self, text: &str) {
+        self.given += text.len();
+        while self.waiting.front().is_some_and(|first| first.0 < self.given) {
+            self.ready.extend(self.waiting.pop_front());
+        }
+    }
+
+    /// Those that are ready, as JSON.
+    fn take(&mut self) -> String {
+        let ready = std::mem::take(&mut self.ready);
+        let word = |token: u32| quoted(&String::from_utf8_lossy(self.speaker.tokenizer.bytes(token)));
+        // JSON has no infinity. This is OpenAI's number for it.
+        let number = |chance: f64| format!("{:.6}", chance.max(-9999.0));
+        if self.form == Form::Completion {
+            let list = |items: Vec<String>| items.join(",");
+            return format!("{{\"tokens\":[{}],\"token_logprobs\":[{}],\"top_logprobs\":[{}],\"text_offset\":[{}]}}",
+                list(ready.iter().map(|(_, token, _)| word(*token)).collect()), list(ready.iter().map(|(_, _, chance)| number(chance.own)).collect()),
+                list(ready.iter().map(|(_, _, chance)| {
+                    // Two tokens can look the same if their bytes are no whole characters. A name can only be there once.
+                    let mut seen: Vec<String> = Vec::new();
+                    let mut out: Vec<String> = Vec::new();
+                    for &(token, value) in &chance.top {
+                        let word = word(token);
+                        if !seen.contains(&word) { out.push(format!("{word}:{}", number(value))); seen.push(word); }
+                    }
+                    format!("{{{}}}", out.join(","))
+                }).collect()), list(ready.iter().map(|(at, _, _)| at.to_string()).collect()));
+        }
+        let entry = |token: u32, chance: f64| {
+            let bytes: Vec<String> = self.speaker.tokenizer.bytes(token).iter().map(|byte| byte.to_string()).collect();
+            format!("\"token\":{},\"logprob\":{},\"bytes\":[{}]", word(token), number(chance), bytes.join(","))
+        };
+        let all: Vec<String> = ready.iter().map(|(_, token, chance)| {
+            let top: Vec<String> = chance.top.iter().map(|&(token, value)| format!("{{{}}}", entry(token, value))).collect();
+            format!("{{{},\"top_logprobs\":[{}]}}", entry(*token, chance.own), top.join(","))
+        }).collect();
+        format!("{{\"content\":[{}],\"refusal\":null}}", all.join(","))
+    }
+}
+
 /// The parts of an answer, in the form that was asked for.
 struct Teller<'a> {
     form: Form,
@@ -325,7 +386,7 @@ impl Teller<'_> {
     }
 
     #[unconfined]
-    fn piece(&mut self, piece: &Piece) -> std::io::Result<()> {
+    fn piece(&mut self, piece: &Piece, chances: Option<String>) -> std::io::Result<()> {
         match piece {
             Piece::ToolStart { index, id, name } => {
                 let id = quoted(id);
@@ -377,11 +438,11 @@ impl Teller<'_> {
                 match self.form {
                     Form::Chat => {
                         let name = if thinks { "reasoning_content" } else { "content" };
-                        let data = self.chunk(&format!("{{\"index\":0,\"delta\":{{\"{name}\":{text}}},\"finish_reason\":null}}"), "");
+                        let data = self.chunk(&format!("{{\"index\":0,\"delta\":{{\"{name}\":{text}}},{}\"finish_reason\":null}}", chances.map_or(String::new(), |own| format!("\"logprobs\":{own},"))), "");
                         self.send("", &data)
                     }
                     Form::Completion => {
-                        let data = self.chunk(&format!("{{\"index\":0,\"text\":{text},\"logprobs\":null,\"finish_reason\":null}}"), "");
+                        let data = self.chunk(&format!("{{\"index\":0,\"text\":{text},\"logprobs\":{},\"finish_reason\":null}}", chances.unwrap_or_else(|| String::from("null"))), "");
                         self.send("", &data)
                     }
                     Form::Messages => {
@@ -454,7 +515,7 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
     let constraint = Constraint::build(&shared.speaker, &ask.tool_choice, &tool_names, ask.strict_grammars, ask.thinking);
     let (events, heard) = events(ask.most);
     let job = Job {
-        tokens: ask.tokens, settings: ask.settings, seed: ask.seed.unwrap_or(now.as_nanos() as u64), most: ask.most, ends: shared.speaker.ends.clone(), reuses: ask.reuses, constraint, events,
+        tokens: ask.tokens, settings: ask.settings, seed: ask.seed.unwrap_or(now.as_nanos() as u64), most: ask.most, ends: shared.speaker.ends.clone(), reuses: ask.reuses, constraint, nudges: ask.nudges, chances: ask.chances, events,
     };
     if jobs.send(job).is_err() {
         return respond(teller.stream, 500, "application/json", &failure(ask.form, "the engine has stopped", true));
@@ -464,6 +525,7 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
     if ask.streams {
         teller.head()?;
     }
+    let mut chances = ask.chances.map(|_| Chances { speaker: &shared.speaker, form: ask.form, waiting: VecDeque::new(), came: 0, given: 0, ready: Vec::new() });
     let (mut looked, mut spoke) = (Instant::now(), Instant::now());
     loop {
         let next = heard.next_within(Duration::from_millis(LOOKS));
@@ -485,6 +547,7 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
                 continue;
             }
         };
+        let is_end = matches!(event, Event::End(_));
         let new = match event {
             Event::Known(known) => {
                 teller.known = known;
@@ -494,8 +557,11 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
                 }
                 continue;
             }
-            Event::Token(token) => {
+            Event::Token(token, chance) => {
                 written += 1;
+                if let (Some(chances), Some(chance)) = (&mut chances, chance) {
+                    if output.says(token) { chances.add(token, chance); }
+                }
                 output.push(token)
             }
             Event::End(how) => {
@@ -512,14 +578,20 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
         }
         if ask.streams {
             for piece in &new {
-                teller.piece(piece)?;
+                let own = match (&mut chances, piece) { (Some(chances), Piece::Text(text)) => { chances.give(text); Some(chances.take()) } _ => None };
+                teller.piece(piece, own)?;
                 spoke = Instant::now();
             }
         } else {
+            if let Some(chances) = &mut chances {
+                for piece in &new {
+                    if let Piece::Text(text) = piece { chances.give(text); }
+                }
+            }
             pieces.extend(new);
         }
         // Once nobody listens, or a stop / single-tool limit hit, the model stops too.
-        if output.stopped.is_some() || output.tool_limit_reached || matches!(event, Event::End(_)) {
+        if output.stopped.is_some() || output.tool_limit_reached || is_end {
             break;
         }
     }
@@ -557,6 +629,7 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
             Piece::ToolEnd { .. } => {}
         }
     }
+    let chances = chances.map_or(String::from("null"), |mut chances| chances.take());
     let (id, name, created) = (&teller.id, &teller.name, teller.created);
     let body = match ask.form {
         Form::Chat => {
@@ -574,9 +647,9 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
                     .collect();
                 format!(",\"tool_calls\":[{}]", items.join(","))
             };
-            format!("{{\"id\":\"{id}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":{name},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_json}{reasoning}{calls_json}}},\"logprobs\":null,\"finish_reason\":\"{reason}\"}}],\"usage\":{}}}", usage(read, teller.known, written))
+            format!("{{\"id\":\"{id}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":{name},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_json}{reasoning}{calls_json}}},\"logprobs\":{chances},\"finish_reason\":\"{reason}\"}}],\"usage\":{}}}", usage(read, teller.known, written))
         }
-        Form::Completion => format!("{{\"id\":\"{id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":{name},\"choices\":[{{\"index\":0,\"text\":{},\"logprobs\":null,\"finish_reason\":\"{reason}\"}}],\"usage\":{}}}", quoted(&text), usage(read, teller.known, written)),
+        Form::Completion => format!("{{\"id\":\"{id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":{name},\"choices\":[{{\"index\":0,\"text\":{},\"logprobs\":{chances},\"finish_reason\":\"{reason}\"}}],\"usage\":{}}}", quoted(&text), usage(read, teller.known, written)),
         Form::Messages => {
             let mut blocks = Vec::new();
             if !thoughts.is_empty() {
