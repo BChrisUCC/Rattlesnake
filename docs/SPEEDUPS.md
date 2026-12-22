@@ -6,14 +6,14 @@ Ordered by value for the work. Sketches for unbuilt items are **not compiled or 
 | # | Technique | Speeds up | Size of job | Status (2026-12-21) |
 |---|---|---|---|---|
 | 1 | Keep the conversation between requests | Time to first token in chats | Small | **Done** (`71f7efa`, `engine/reuse` + `saved.rt`; TTFT 0.7–0.8 s on 7k–10k chats) |
-| 2 | Draft with Qwen4's own MTP layer | Writing | Large | **Open** (reuses `Snap` verify/rollback loop from #3) |
+| 2 | Draft with Qwen4's own MTP layer | Writing | Large | **Dropped** (the owner decided against draft models, 2026-12-22) |
 | 3 | Draft by looking up earlier text | Writing that repeats its input | Small, after 2's verify loop | **Done** (`528de3c` + adaptive EWMA/cooldown; Qwen4 58.4 → 91–98 tok/s on code repeats, automatic backoff on free text) |
 | 4 | Integer Tensor Cores for the experts | Reading, on the 3060 Ti | Medium | **Partial** (`8853998`, `MXFP4` done: 2.5× on card 0, NemoChonk +34–36% prefill; `Q4_K`/`Q5_K` still open) |
 | 5 | Larger batches | Reading long prompts | A test run | **Done** (`8853998`, default raised to `1024`: Qwen4 615.5 tok/s, NemoChonk 370.7 tok/s at 8k). `2048` tried 2026-12-22: NemoChonk 435 → 507 tok/s at 8k, now its default; Qwen4 loses 7 to 9% at 2,000 to 3,000 tokens, since the cards then take turns, so it stays at `1024` |
 | 6 | Parallel single-pass load, fast exact sampling, async `move_in` | Cold load, decode sampling, H2D overlap | Medium | **Done** (2026-12-21: Qwen4 load 20.7 → 8.7–9.7 s & -2.5 GiB RAM, NemoChonk 23.2 → 14.1–18.4 s; 132/132 exact sampling) |
 | 7 | Muse Glimmer hybrid tuning (SWAR `Q6_K`, 8-way CPU prefill, pipelined load) | Load, prefill, decode | Medium | **Done** (2026-12-21: load 11.1–11.6 → 5.1 s, prefill 14.0 → 24.9–28.0 tok/s, decode 3.9 → 4.9–5.0 tok/s; 0 swap) |
 | 8 | Muse Glimmer: small sliding KV memory for the 39 windowed blocks | Writing and reading with long contexts | Medium | **Done** (2026-12-22: at `--ctx-size 32768` 9 blocks left on the CPU, 3.6 → 4.4 tok/s) |
-| 9 | Muse Glimmer: draft with the `dflash` model beside it | Writing | Large | **Open**, needs the owner's decision, since draft models are out of scope in `PROMPT.md`. Measured 2026-12-22, see "Drafting for Muse Glimmer" |
+| 9 | Muse Glimmer: draft with the `dflash` model beside it | Writing | Large | **Dropped** (the owner decided against draft models, 2026-12-22). Measured before that, see "Drafting for Muse Glimmer" |
 | 10 | Muse Glimmer: the card does the processor's blocks while a prompt is read | Reading prompts | Medium | **Done** (2026-12-22: 513 tokens at 24.2 → 74.4 tok/s with `--ctx-size 32768`) |
 | 11 | Muse Glimmer: both cards work at the same time on different parts of a prompt | Reading long prompts | Medium | **Done** (2026-12-22: 3,000 tokens at 50.8 → 89.4 tok/s, the same bits) |
 | 12 | Short messages: no tiles for exactly 16 vectors, and Muse Glimmer's guests from 9 tokens instead of 16 | Short prompts, new turns of a chat | Small | **Done** (2026-12-22: Muse Glimmer reads 15 tokens in 751 instead of 1,153 ms, 16 in 764 ms) |

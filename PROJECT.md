@@ -47,9 +47,10 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 
 ## Still to do
 **Optional next, not decided**
-- A license for the public repository, and drafting with Muse Glimmer's `dflash` model (`docs/SPEEDUPS.md`, row 9).
+- The basic features that other engines have and this one lacks: list and order in `docs/FEATURES.md`.
+- A license for the public repository.
 - Run updated `tools/check_unsloth.py` against Unsloth Studio's Python environment (all live `check_tools.py` 22/22 and `check_server.py` 44/44 gates pass on both models as of 2026-12-20).
-- Qwen4 native MTP drafting (block 40, `blk.40.nextn.*`, ~530 MiB VRAM), reusing the on-card `Snap` verify/rollback loop.
+- Draft models (`dflash`, Qwen4's MTP layer) won't be built (owner, 2026-12-22).
 - Q4_K / Q5_K INT8 Tensor Core grouped MoE kernels on the 3060 Ti (see `docs/SPEEDUPS.md` #4) and `--batch-size 2048` evaluation (#5).
 - NemoChonk CPU-only 10,000-token perplexity (~18 min; CPU 24-prompt gates, CPU 24/24 greedy, and dual-GPU 10k perplexity all pass).
 - Thermal / run-to-run variance investigation (CPU reached 99–100 °C under load on 2026-12-18).
@@ -67,7 +68,7 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 | `tests/` | Test programs. `tests/golden/` has the prompts and the results of the official code |
 | `tools/` | Scripts to build, check and measure. `tools/reference/` runs the official math for comparison, `tools/probe/` measured the computer |
 | `bench/` | The first speed test of Rattle's CPU code |
-| `docs/` | `BUILD.md` how to build and run each check, `BENCHMARKS.md` speeds, `MISMATCH.md` where the models differ from the specification, `FORMATS.md` weight formats, `FEASIBILITY.md` first estimates, `HOST_PROBE.md` the computer, `RATTLE_CHEATSHEET.md` the language, `SPEEDUPS.md` ideas, `inventory/` the tensors of both files |
+| `docs/` | `BUILD.md` how to build and run each check, `BENCHMARKS.md` speeds, `MISMATCH.md` where the models differ from the specification, `FORMATS.md` weight formats, `FEASIBILITY.md` first estimates, `HOST_PROBE.md` the computer, `RATTLE_CHEATSHEET.md` the language, `SPEEDUPS.md` ideas, `FEATURES.md` basic features that exist or are missing, `inventory/` the tensors of both files |
 | `PROMPT.md`, `PROGRESS.md` | The specification, and the log of results and decisions |
 | `AGENTS.md`, `CLAUDE.md`, `.agents/` | AI agent rules, subagent workflow, and `.md` sync skill (`tools/check_docs.py` verifies consistency) |
 | `TRUST.md`, `SECURITY.md` | What is proved, tested or only trusted, and the rules for the network |

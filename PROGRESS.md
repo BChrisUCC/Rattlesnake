@@ -100,9 +100,9 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-22)
-All three models pass the model gates. The work is on the local branch `muse-glimmer-checkpoint`, not pushed. Open, for the owner to decide:
-1. Whether to build drafting with Muse Glimmer's `dflash` model (`docs/SPEEDUPS.md`, row 9). Draft models are out of scope in `PROMPT.md` so far. Its guesses are measured, and the estimate is about 5 tok/s instead of 4.4 on ordinary text.
-2. Whether to copy Muse Glimmer's 24 GB file to the NVMe drive.
+All three models pass the model gates. `main` was pushed to GitHub at `74bbf17`. The owner decided against draft models and asked for a plan for the basic features of an inference engine: `docs/FEATURES.md`. Step 1 there is next. Open, for the owner to decide:
+1. Steps 3, 6, 7 and 8 of that plan, which `PROMPT.md` leaves out today.
+2. A license, and whether to copy Muse Glimmer's 24 GB file to the NVMe drive.
 
 ## Detailed chronological log
 
@@ -660,3 +660,8 @@ The runs of 2026-12-22 wrote more slowly than those of 2026-12-20 (Qwen4 43 to 4
 - `multiply_q6k_rows` and `multiply_q80split_rows` (`engine/gpu/shim/products.cu`) compute 2 or 4 rows in a warp. The order of the sums in each row is the same, so the bits are too. They are used for 2 to 16 vectors and more than 1,024 rows.
 - Tried with vectors x rows of 2x2, 4x2, 4x4, 4x8, 8x2 and 8x4. The best: 8x4 on both cards from 5 vectors on; for fewer 4x2 on the 3060 Ti and 4x4 on the P100. Times are in `docs/BENCHMARKS.md`.
 - **Checks:** the scores have the same bits as before in Muse Glimmer (2, 4, 8 and 15 tokens) and in Qwen4 (15 tokens and 7 written). `check_kernels.py` 93 ok on each card, none failed. The model gates weren't run again, since the results are the same bits. NemoChonk itself wasn't run.
+
+### Pushed to GitHub, no draft models, and a plan for the basic features (2026-12-22)
+- With the owner's yes, `muse-glimmer-checkpoint` was merged into `main` (fast-forward) and pushed: `c1a822a..74bbf17`, 34 commits. A search of the new lines for keys, passwords and private names found nothing.
+- The owner decided against draft models. That drops rows 2 and 9 of `docs/SPEEDUPS.md`. `--draft ngram` stays, since it uses no second model.
+- `docs/FEATURES.md` compares the engine with llama.cpp's server, vLLM and OpenAI's API. Found by reading the code, not by running it: a client that leaves is only noticed in streams once the answer has begun, a stream sends nothing while the prompt is read, and `strict: true` ignores schema limits such as `minLength`.
