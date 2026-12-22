@@ -76,43 +76,63 @@ __global__ void muse_kv_write(const float *src, float *dst, int start_pos, int k
 
 // GQA causal SDPA with optional sliding window (F32 KV cache, online softmax).
 // Grid: (heads, n), Block: 128 (or head_size).
+// The largest of the block's values. `share` is as for `block_sum`.
+__device__ __forceinline__ float block_max(float value, float *share) {
+    for (int by = 1; by < 32; by *= 2) value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, by));
+    if (threadIdx.x % 32 == 0) share[threadIdx.x / 32] = value;
+    __syncthreads();
+    float most = share[0];
+    for (int warp = 1; warp < (int)blockDim.x / 32; warp++) most = fmaxf(most, share[warp]);
+    __syncthreads();
+    return most;
+}
+
+// One block for each head of each token, with a thread for each number of a head. The tokens it sees come in runs of RUN. For the scores
+// each warp takes other tokens, and for the results each thread adds up its own number, so that no thread waits within a run.
+static constexpr int RUN = 2048;
+
 __global__ void muse_attn_swa(const float *q, const float *k_cache, const float *v_cache, float *out,
                               int start_pos, int heads, int kv_heads, int head_size, int window, int is_swa) {
-    __shared__ float share[16];
-    int head = blockIdx.x;
-    int tok = blockIdx.y;
-    int tid = threadIdx.x;
-    int gqa = heads / kv_heads;
-    int kv_head = head / gqa;
-    int kv_width = kv_heads * head_size;
-    int end = start_pos + tok + 1;
-    int lo = (is_swa && end > window) ? (end - window) : 0;
-    float scale = 1.0f / sqrtf((float)head_size);
+    __shared__ float share[16], scores[RUN];
+    const int head = blockIdx.x, tok = blockIdx.y, tid = threadIdx.x, lane = tid % 32, warp = tid / 32, warps = head_size / 32;
+    const int kv_width = kv_heads * head_size, end = start_pos + tok + 1;
+    const int lo = (is_swa && end > window) ? (end - window) : 0;
+    const float scale = 1.0f / sqrtf((float)head_size);
+    const float *own_q = q + ((size_t)tok * heads + head) * head_size;
+    const float *keys = k_cache + head / (heads / kv_heads) * head_size, *values = v_cache + head / (heads / kv_heads) * head_size;
+    float qv[8];
+    for (int part = 0; part < warps; part++) qv[part] = own_q[32 * part + lane];
 
-    const float *q_vec = q + ((size_t)tok * heads + head) * head_size;
-    float qv = tid < head_size ? q_vec[tid] : 0.0f;
-
-    float m = -1e30f;
-    float l = 0.0f;
-    float acc = 0.0f;
-
-    for (int j = lo; j < end; j++) {
-        const float *k_vec = k_cache + (size_t)j * kv_width + kv_head * head_size;
-        const float *v_vec = v_cache + (size_t)j * kv_width + kv_head * head_size;
-        float dot = (tid < head_size ? qv * k_vec[tid] : 0.0f);
-        float score = block_sum(dot, share) * scale;
-        float new_m = fmaxf(m, score);
-        float alpha = expf(m - new_m);
-        float beta = expf(score - new_m);
-        l = l * alpha + beta;
-        float vv = tid < head_size ? v_vec[tid] : 0.0f;
-        acc = acc * alpha + beta * vv;
-        m = new_m;
+    float most = -1e30f, all = 0.0f, acc = 0.0f;
+    for (int first = lo; first < end; first += RUN) {
+        const int count = min(RUN, end - first);
+        float top = -1e30f;
+        for (int i = warp; i < count; i += warps) {
+            const float *key = keys + (size_t)(first + i) * kv_width + lane;
+            float dot = 0.0f;
+            for (int part = 0; part < warps; part++) dot = fmaf(qv[part], key[32 * part], dot);
+            for (int by = 1; by < 32; by *= 2) dot += __shfl_xor_sync(0xffffffffu, dot, by);
+            dot *= scale;
+            if (lane == 0) scores[i] = dot;
+            top = fmaxf(top, dot);
+        }
+        // `block_max` waits for all threads, so the scores are there.
+        const float next = fmaxf(most, block_max(top, share)), fade = expf(most - next);
+        float sum = 0.0f;
+        for (int i = tid; i < count; i += head_size) {
+            scores[i] = expf(scores[i] - next);
+            sum += scores[i];
+        }
+        all = fmaf(all, fade, block_sum(sum, share));
+        __syncthreads();
+        float part = 0.0f;
+        const float *value = values + (size_t)first * kv_width + tid;
+        for (int i = 0; i < count; i++) part = fmaf(scores[i], value[(size_t)i * kv_width], part);
+        acc = fmaf(acc, fade, part);
+        most = next;
+        __syncthreads();
     }
-    if (tid < head_size) {
-        float *o_vec = out + ((size_t)tok * heads + head) * head_size;
-        o_vec[tid] = acc / l;
-    }
+    out[((size_t)tok * heads + head) * head_size + tid] = acc / all;
 }
 
 // Fused attention output gate: out[i] *= sigmoid(gate[i])

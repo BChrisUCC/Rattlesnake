@@ -2,7 +2,7 @@
 
 use gguf::Quant;
 use kernels::{Factor, decode, multiply, multiply4, multiply8};
-use math::{Held, clamped_square, silu, zeros};
+use math::{Held, add_scaled, clamped_square, silu, softmax, zeros};
 use pool::{Pool, Work};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -188,7 +188,55 @@ struct Product {
 /// The results of each task. The lists stay, so that later passes need no new memory.
 type Results = RwLock<Vec<Mutex<Vec<f32>>>>;
 
+/// Attention of some tokens to the ones before, with one task for each head of each token.
+#[derive(Clone, Copy, Default)]
+pub struct Heads {
+    pub heads: usize,
+    /// Several heads in a row share the keys and values of one of these.
+    pub kv_heads: usize,
+    pub size: usize,
+    /// How many tokens lie before the first one that asks.
+    pub before: usize,
+    /// How many tokens each one sees, itself included.
+    pub window: usize,
+}
+
+#[derive(Default)]
+struct Asked {
+    shape: Heads,
+    queries: Vec<f32>,
+    keys: Vec<f32>,
+    values: Vec<f32>,
+}
+
+impl Asked {
+    /// The head's result, and after it the shares, which nobody reads.
+    fn compute(&self, task: usize, result: &mut Vec<f32>) {
+        let Heads { heads, kv_heads, size, before, window } = self.shape;
+        let (token, head) = (task / heads, task % heads);
+        let end = before + token + 1;
+        let first = end.saturating_sub(window);
+        let (row, own) = (kv_heads * size, head / (heads / kv_heads) * size);
+        let query = &self.queries[task * size..(task + 1) * size];
+        let by = 1.0 / (size as f32).sqrt();
+        result.clear();
+        // In large steps, so that few new tokens need new memory.
+        result.reserve((size + end - first).next_power_of_two());
+        result.resize(size + end - first, 0.0);
+        let (out, shares) = result.split_at_mut(size);
+        for (share, at) in shares.iter_mut().zip(first..end) {
+            *share = product(query, &self.keys[at * row + own..at * row + own + size]) * by;
+        }
+        softmax(shares);
+        for (&share, at) in shares.iter().zip(first..end) {
+            add_scaled(out, &self.values[at * row + own..at * row + own + size], share);
+        }
+    }
+}
+
 enum Job {
+    /// The heads of some tokens.
+    Heads { asked: RwLock<Asked>, results: Results },
     /// Some rows of a matrix with every input.
     Rows { product: RwLock<Product>, results: Results },
     /// Some rows of experts.
@@ -227,6 +275,9 @@ impl Work for Job {
                     }
                 }
             }
+            Job::Heads { asked, results } => {
+                asked.read().unwrap().compute(task, &mut results.read().unwrap()[task].lock().unwrap());
+            }
             Job::Experts { kept, results } => {
                 kept.read().unwrap().compute(task, &mut results.read().unwrap()[task].lock().unwrap());
             }
@@ -239,6 +290,7 @@ pub struct Workers {
     threads: usize,
     rows: Arc<Job>,
     experts: Arc<Job>,
+    heads: Arc<Job>,
     /// The inner values of the experts' uses, one use after another.
     inner: Vec<f32>,
 }
@@ -309,8 +361,34 @@ impl Workers {
             threads: threads.max(1),
             rows: Arc::new(Job::Rows { product: RwLock::new(Product::default()), results: RwLock::new(Vec::new()) }),
             experts: Arc::new(Job::Experts { kept: RwLock::new(Kept::default()), results: RwLock::new(Vec::new()) }),
+            heads: Arc::new(Job::Heads { asked: RwLock::new(Asked::default()), results: RwLock::new(Vec::new()) }),
             inner: Vec::new(),
         }
+    }
+
+    /// Attention without the output matrix. `queries` has all heads of one token after another, `keys` and `values` all tokens so far.
+    pub fn attend(&mut self, shape: Heads, queries: &[f32], keys: &mut Vec<f32>, values: &mut Vec<f32>) -> Held<f32> {
+        let mut out = zeros(queries.len());
+        let Job::Heads { asked, results } = &*self.heads else { return out };
+        let tasks = queries.len() / shape.size;
+        widen(results, tasks);
+        {
+            let mut asked = asked.write().unwrap();
+            asked.shape = shape;
+            asked.queries.clear();
+            asked.queries.extend_from_slice(queries);
+            // The threads need them as their own. They come back below.
+            std::mem::swap(&mut asked.keys, keys);
+            std::mem::swap(&mut asked.values, values);
+        }
+        self.pool.run(&self.heads, tasks);
+        let mut asked = asked.write().unwrap();
+        std::mem::swap(&mut asked.keys, keys);
+        std::mem::swap(&mut asked.values, values);
+        for (out, result) in out.chunks_exact_mut(shape.size).zip(results.read().unwrap().iter()) {
+            out.copy_from_slice(&result.lock().unwrap()[..shape.size]);
+        }
+        out
     }
 
     /// The matrix times each input. The results lie one after another.

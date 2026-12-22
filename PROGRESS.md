@@ -84,6 +84,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-21 | Muse Glimmer 1.5 — Model gates (Milestone 7) | **Done** | 24 prompts, 5,271 tokens: worst cosine 0.9999961, top token 100%, perplexity +0.0001%; first 32 tokens 24 of 24; 10,000-token perplexity equal to 6 digits; chat format fixed, 0 of 3,000 conversations differ from the GGUF's template |
 | 2026-12-22 | Muse Glimmer 1.5 — Sliding KV memory | **Done** | The 39 windowed blocks keep 2,816 tokens on the cards instead of the whole context: at `--ctx-size 32768` 3.6 → 4.4 tok/s; 24 prompts, a 4,000-token text, going back in a text, and the server and tool checks pass |
 | 2026-12-22 | Muse Glimmer 1.5 — Reading prompts on the cards | **Done** | While many tokens are read, card 0 also does the processor's 9 blocks, and both cards work at once: 3,000 tokens at 18.2 → 91.3 tok/s. All model gates and the server and tool checks pass again |
+| 2026-12-22 | Muse Glimmer 1.5 — Long chats | **Done** | Attention on all threads and a new attention kernel: after 3,000 tokens writing 2.8 → 3.9 tok/s, reading them 91.3 → 124.5 tok/s. The accuracy checks pass again |
 
 ## Open issues / blockers (2026-12-22)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -609,3 +610,12 @@ Of the 5.0 s for the first 128 tokens of a prompt, the 9 blocks on the processor
 - **Both cards at once gives the same bits as taking turns**: scores after 3,000 tokens and after 3 more, compared with `cmp`.
 - **Gates:** 24 prompts, top token 5,271 of 5,271, worst cosine 0.9999961, perplexity +0.0001%. A text of 4,000 tokens: 4,000 of 4,000. 29 texts: 16,039 of 16,039, worst cosine at the end 0.9989309. Same first 32 tokens 24 of 24. 10,000 tokens: perplexity 3.897745 vs 3.897745 (the sample has `PROMPT.md` in it, which has changed). The gates watch each block or were run before the second change, so they cover the guests, and the comparison of bits covers the second change.
 - **Server, context 32,768, 16 threads, both changes:** `check_muse_glimmer_server.py` 6 of 6, `check_tools.py` 22 of 22 (15 minutes), `check_server.py` 44 of 44 (12 minutes, 0 bytes in swap). `tests/cards:back` passes: 0 scores have other bits after going back.
+
+### Muse Glimmer no longer slows down so much in long chats (2026-12-22)
+Writing fell from 4.3 tok/s after 97 tokens to 2.8 tok/s after 3,000. Two causes, both fixed:
+- **The processor's attention ran on one thread.** `Workers::attend` (`engine/compute`) gives each head of each token to a thread. The scores after 3,000 tokens and 23 more have the same bits as before.
+- **The cards' attention kernel** (`muse_attn_swa`, `engine/gpu/shim/muse_glimmer.cu`) let a whole block of threads wait twice for each earlier token. Now each warp takes other tokens, in runs of up to 2,048, and nobody waits within a run. For one new token after 3,000: card 0 from 47 to 27 ms, card 1 from 120 to 57 ms. The FFI is unchanged. The scores differ from the old kernel's by at most 4.8e-5.
+
+**Speed at `--ctx-size 32768`, 16 threads, after 3,000 tokens:** writing 2.8 → 3.9 tok/s, reading them 91.3 → 124.5 tok/s (18.2 tok/s this morning).
+
+**Checks, both cards:** `--gpu-parity` 8.34e-7 for the kernel on both cards. A text of 4,000 tokens: top token 4,000 of 4,000. 29 texts: 16,039 of 16,039, worst cosine at the end 0.9989220. Same first 32 tokens 24 of 24. 10,000 tokens: perplexity 3.897746 vs 3.897745. 24 prompts: 5,271 of 5,271, perplexity +0.0001%. `tests/cards:back` passes. `check_muse_glimmer_server.py` 6 of 6.

@@ -17,6 +17,7 @@ Ordered by value for the work. Sketches for unbuilt items are **not compiled or 
 | 10 | Muse Glimmer: the card does the processor's blocks while a prompt is read | Reading prompts | Medium | **Done** (2026-12-22: 513 tokens at 24.2 → 74.4 tok/s with `--ctx-size 32768`) |
 | 11 | Muse Glimmer: both cards work at the same time on different parts of a prompt | Reading long prompts | Medium | **Done** (2026-12-22: 3,000 tokens at 50.8 → 89.4 tok/s, the same bits) |
 | 12 | Card kernels for 9 to 31 tokens | Short prompts, new turns of a chat | Small | **Open**. For Muse Glimmer, 16 tokens take the cards three times as long as 8. It changes the rounding, so all three models need the gates again |
+| 13 | Muse Glimmer: attention that doesn't slow down long chats | Writing and reading after thousands of tokens | Small | **Done** (2026-12-22: after 3,000 tokens writing 2.8 → 3.9 tok/s, reading them 91.3 → 124.5 tok/s) |
 
 ## 1. Keep the conversation between requests
 

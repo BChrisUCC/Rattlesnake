@@ -104,6 +104,14 @@ With `--ctx-size 4096` the split stays 17 / 27 / 8 and the speed 4.6 tok/s.
 | The first 128 of them | 5,011 ms, 3,822 ms of it on the processor | 1,375 ms |
 | RAM of the program | about 5.9 GiB | about 11.8 GiB |
 
+**After 3,000 tokens (2026-12-22, same settings):**
+
+| | Before | Attention on all threads | New attention kernel too |
+|---|---|---|---|
+| Reading them | 91.3 tok/s | 91.3 tok/s | **124.5 tok/s** |
+| Writing | 2.8 tok/s | 3.0 tok/s | **3.9 tok/s** |
+| One new token: card 0 / card 1 / processor / output | not measured | 47 / 120 / 128 / 38 ms | 27 / 57 / 129 / 39 ms |
+
 From 16 tokens on, card 0 fetches these blocks from RAM one after another. With fewer tokens, so also when writing, nothing changes. `RATTLE_GUESTS=0` turns it off.
 
 Time for the blocks of 1 / 4 / 8 / 16 / 32 tokens before the change: 185 / 345 / 503 / 1,282 / 1,530 ms. **16 tokens take the cards three times as long as 8** (855 against 288 ms), since another kernel takes over there.

@@ -2,8 +2,8 @@
 //! Gated GQA 16:1 attention with per-head QK RMSNorm, SWA-only RoPE (NORM), and causal / sliding-window masking.
 
 use crate::config::Config;
-use compute::{Matrix, Workers, factors, product};
-use math::{Held, Rope, add_scaled, multiply_by, rms_norm, room, sigmoid, softmax, zeros};
+use compute::{Heads, Matrix, Workers, factors};
+use math::{Held, Rope, multiply_by, rms_norm, sigmoid};
 use std::sync::Arc;
 
 pub struct Attention {
@@ -103,7 +103,6 @@ impl Attention {
         let q_width = config.heads * config.head_size;
         let kv_width = config.kv_heads * config.head_size;
         let head_size = config.head_size;
-        let gqa = config.heads / config.kv_heads;
         let start_pos = state.tokens;
 
         let inputs = factors(x, config.hidden);
@@ -140,31 +139,14 @@ impl Attention {
         state.tokens += count;
 
         // GQA 16:1 SDPA with causal mask (+ sliding window 2048 on SWA layers).
-        let scale = 1.0 / (head_size as f32).sqrt();
-        let mut out = zeros(count * q_width);
-        let mut scores = room::<f32>(state.tokens);
-        for t in 0..count {
-            let end = start_pos + t + 1;
-            let lo = if is_swa { end.saturating_sub(config.sliding_window) } else { 0 };
-            let span = end - lo;
-            scores.resize(span, 0.0);
-            let q_tok = &qs[t * q_width..(t + 1) * q_width];
-            let o_tok = &mut out[t * q_width..(t + 1) * q_width];
-            for h in 0..config.heads {
-                let kv_h = h / gqa;
-                let q_vec = &q_tok[h * head_size..(h + 1) * head_size];
-                for j in 0..span {
-                    let k_off = (lo + j) * kv_width + kv_h * head_size;
-                    scores[j] = product(q_vec, &state.keys[k_off..k_off + head_size]) * scale;
-                }
-                softmax(&mut scores[..span]);
-                let o_vec = &mut o_tok[h * head_size..(h + 1) * head_size];
-                for j in 0..span {
-                    let v_off = (lo + j) * kv_width + kv_h * head_size;
-                    add_scaled(o_vec, &state.values[v_off..v_off + head_size], scores[j]);
-                }
-            }
-        }
+        let shape = Heads {
+            heads: config.heads,
+            kv_heads: config.kv_heads,
+            size: head_size,
+            before: start_pos,
+            window: if is_swa { config.sliding_window } else { usize::MAX },
+        };
+        let mut out = workers.attend(shape, &qs, &mut state.keys, &mut state.values);
 
         // Gated output: (sdpa_out * sigmoid(attn_gate(attn_inp))) @ attn_output.weight.
         sigmoid(&mut gate);
