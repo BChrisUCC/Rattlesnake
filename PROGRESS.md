@@ -100,7 +100,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-22)
-All three models pass the model gates. `main` was pushed to GitHub at `74bbf17`. The owner decided against draft models and asked for a plan for the basic features of an inference engine: `docs/FEATURES.md`. Steps 1 and 2 there are done, and step 4 (more forms of the server) is next. Open, for the owner to decide:
+All three models pass the model gates. `main` was pushed to GitHub at `74bbf17`. The owner decided against draft models and asked for a plan for the basic features of an inference engine: `docs/FEATURES.md`. Steps 1, 2, 4 and 5 there are done, which is all that needs no decision. Open, for the owner to decide:
 1. Steps 3, 6, 7 and 8 of that plan, which `PROMPT.md` leaves out today.
 2. A license, and whether to copy Muse Glimmer's 24 GB file to the NVMe drive.
 
@@ -677,3 +677,14 @@ The runs of 2026-12-22 wrote more slowly than those of 2026-12-20 (Qwen4 43 to 4
 - **Against references** (`tools/check_sampling.py`): penalties and bias differ from OpenAI's published formula by at most 7.8e-06, logarithms of probabilities from PyTorch's by 3.2e-14, with the same likeliest tokens. The 132 older settings still agree with transformers.
 - **On the server** (`tools/check_features.py --ctx-size 32768`): 48 of 48 on Qwen4 (also with `--draft ngram`), NemoChonk and Muse Glimmer. On Qwen4 `check_server.py` 44 of 44 and `check_tools.py` 22 of 22. A stream gives the same probabilities as a whole answer up to 2e-06.
 - **Found in the check itself:** token 100 gives no text on NemoChonk, so the check of `logit_bias` uses token 5000.
+
+### Basic features, step 4: more forms of the server (2026-12-22)
+- **New:** `/v1/messages/count_tokens`, `/v1/responses/input_tokens`, `/tokenize`, `/detokenize`; prompts as token numbers and lists of prompts; `n` (32 answers a request at most, one after another, seeds counted up); answers that are continued; a limit on thoughts (`Limit` in `engine/serve/src/constrain.rt` forces the closing mark); OpenAI's Responses form (`engine/serve/src/responses.rt`); `--api-key-file`. `engine/http` reads two more headers, and its proofs still pass in the build.
+- **`thinking.budget_tokens` counts now.** It was ignored before, so clients in Anthropic's form get shorter thoughts if they ask for that.
+- **NemoChonk thinks before it goes on with an answer.** Forbidding its mark for that was tried and taken back: it then repeated itself after the answer.
+- **Checks** (`tools/check_features.py --ctx-size 32768`): 88 of 88 on Qwen4, NemoChonk and Muse Glimmer. On Qwen4 `check_server.py` 44 of 44 and `check_tools.py` 22 of 22. `check_web.py`: 0 differences. The Responses form was compared with OpenAI's documentation and not with its client library, which isn't installed here.
+- **`tools/fuzz_server.py`** closed its sending side after each request, which counts as leaving since step 1, so it hardly reached the model. Corrected, with the new forms: 400 damaged requests in 40 s, and the server still answers.
+
+### Basic features, step 5: the terminal (2026-12-22)
+- **New:** `--chat`, `-f`, prompts from a pipe, `--stop`, `--think-most`. In a terminal the thoughts are pale, and escape characters of the model are shown and not obeyed.
+- **Checks:** new `tools/check_terminal.py`, 10 of 10 on all three models.

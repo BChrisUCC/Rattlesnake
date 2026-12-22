@@ -24,8 +24,13 @@ The program is `bazel-bin/app/rattlenode`. The build fails if a proof does.
 ## Use
 ```sh
 rattlenode -m MODEL-00001-of-00002.gguf -p "Name three rivers in Germany."
+rattlenode -m MODEL-00001-of-00002.gguf -p "What does this do?" -f program.py
+rattlenode -m MODEL-00001-of-00002.gguf --chat
 rattlenode -m MODEL-00001-of-00002.gguf --serve
 ```
+Without `-p` and `-f`, the message comes from a pipe. In a `--chat`, each line is a message (one that ends with `\` goes on in the next line), `/new` begins
+another conversation, and `/quit` or Ctrl-D ends it. `--stop TEXT` ends an answer before that text, and `--think-most N` ends the thoughts after N tokens.
+
 The answer goes to standard output, the model's thoughts and the speeds to standard error. `--help` lists all options. The
 important ones are `--backend auto|cuda|cpu`, `--gpu N` for one card only, `--ctx-size`, `--ram-gib` and `--think`.
 
@@ -78,23 +83,30 @@ in between. Nothing has to be switched on. It stays in RAM only: nothing goes to
 - `"cache_prompt": false` in a request reads its whole prompt again.
 
 ## Server
-It listens on `http://127.0.0.1:8080`, only for programs on this computer, and has no password.
+It listens on `http://127.0.0.1:8080`, only for programs on this computer. With `--api-key-file F`, clients also have to send one of the keys in that file (one a line), as
+`Authorization: Bearer KEY` or `X-Api-Key: KEY`. Only `/health` stays open.
 
 | Path | |
 |---|---|
 | `POST /v1/chat/completions` | OpenAI's form, also as a stream. Thoughts are in `reasoning_content`; full tool calling (`auto`, `none`, `required`, named, `parallel_tool_calls`, `strict: true`, incremental SSE) |
-| `POST /v1/completions` | Continues a text, without the chat format |
+| `POST /v1/responses` | OpenAI's newer form, also as a stream, with items for thoughts, texts and calls of functions. Nothing is stored, so `input` needs the whole conversation. `/v1/responses/input_tokens` counts |
+| `POST /v1/completions` | Continues a text, without the chat format. `prompt` can also be a list of token numbers, or a list of prompts |
 | `POST /v1/messages` | Anthropic's form, also as a stream, with blocks for thoughts, text, `tool_use`, and `tool_result` (`is_error`, `auto`/`none`/`any`/named, `disable_parallel_tool_use`, `strict: true`, incremental SSE) |
+| `POST /v1/messages/count_tokens` | How many tokens a message has, in Anthropic's form |
+| `POST /tokenize`, `/detokenize` | llama.cpp's: `{"content": "text"}` gives `{"tokens": [..]}`, and back |
 | `GET /v1/models`, `/health`, `/metrics` | `/metrics` is in Prometheus' form |
 
 It understands `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `seed`, `max_tokens`, `stop` (or
 `stop_sequences`), `reasoning_effort`, and Anthropic's `thinking` switch. From llama.cpp it also knows `repeat_penalty` and
 `chat_template_kwargs` with `enable_thinking`. Without them, the model file's defaults count.
-One answer is written at a time, and others wait. If a client leaves, the model stops for it: within about a batch while its prompt is read, and at once while it waits or its answer is written.
+`n` gives several answers to a prompt, one after another, each with the next seed. A request can have 32 answers at most, all prompts together.
+If the last message is an answer, the model goes on with it, and only the new text comes back. NemoChonk may think first.
+Thoughts end after `thinking.budget_tokens` tokens in Anthropic's form, or `thinking_token_budget` in OpenAI's.
+One answer is written at a time, and others wait. If a client leaves, the model stops for it: within about a batch while its prompt is read, and at once while it waits or its answer is written. A client that closes only its sending side counts as gone.
 A stream opens at once, and sends a comment (`: still at work`) after every 5 silent seconds while a long prompt is read.
 `logprobs` gives how likely the model found each token of the answer's text, before the settings above changed that, and `top_logprobs` up to 20 of the likeliest ones (chat and completions, whole or streamed). Thoughts and tool calls come without.
-What isn't supported is refused with status 400 and not ignored: images, `n` above 1, `response_format`, llama.cpp's `grammar`, and
-limits such as `minLength` or `pattern` in a tool with `strict: true`. Two things are only ignored, since clients always send them: `budget_tokens`, and unknown fields. `docs/FEATURES.md` lists what is missing.
+What isn't supported is refused with status 400 and not ignored: images, `response_format`, llama.cpp's `grammar`, and
+limits such as `minLength` or `pattern` in a tool with `strict: true`. Unknown fields are ignored. `docs/FEATURES.md` lists what is missing.
 In CLI mode, `--tools FILE --tool-choice auto|none|required|<name>` enables tool calling and emits structured JSON on stdout.
 NemoChonk and Muse Glimmer can't stop thinking. A request to turn it off is refused with status 400, except for `enable_thinking`, which they ignore.
 

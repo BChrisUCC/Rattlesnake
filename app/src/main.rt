@@ -7,20 +7,24 @@ use chat::{Effort, Message, Role};
 use compute::Workers;
 use host::{HostMuseGlimmer, HostNemoChonk, HostQwen4};
 use sampling::{Nudges, Settings};
-use serve::{Constraint, Draft, End, Event, Family, Job, Numbers, Output, Piece, Speaker, events, listen, work_with_draft};
+use serve::{Constraint, Draft, End, Event, Family, Job, Numbers, Output, Piece, Speaker, ToolSpec, events, listen, work_with_draft};
 use shards::Files;
-use std::io::Write;
+use std::io::{IsTerminal, Read, Write};
 use std::net::TcpListener;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const HELP: &str = "\
 rattlenode -m MODEL.gguf -p PROMPT [options]     answers one prompt
+rattlenode -m MODEL.gguf --chat [options]        talks with you in the terminal
 rattlenode -m MODEL.gguf --serve [options]       serves on this computer
 
   -m, --model FILE        the first file of the model. The others are found by their numbers
   -p, --prompt TEXT       the user's message
+  -f, --file FILE         the message, or what follows after that of -p, from a file. Without -p and -f, it comes from a pipe
+      --chat              a conversation: a message for each line, or for several that end with \\ but the last. /new begins
+                          another one, and /quit or Ctrl-D ends it. -p gives the first message
       --system TEXT       a system message before it
       --raw               continues the prompt as plain text, without the chat format
   -n, --predict N         the most tokens to write (default 1024)
@@ -29,6 +33,8 @@ rattlenode -m MODEL.gguf --serve [options]       serves on this computer
                           how tokens are drawn. The model file gives the defaults. --temp 0 takes the best token
       --presence-penalty, --frequency-penalty X
                           from -2 to 2: makes tokens that were already written less likely, once or for each time (default 0)
+      --stop TEXT         ends the answer before this text. Can be given several times
+      --think-most N      ends the thoughts after N tokens
       --backend B         auto, cuda or cpu (default auto: the cards, if there are any)
       --gpu N             only this card
       --ctx-size N        the most tokens in a text, a multiple of 128 (default 8192)
@@ -47,14 +53,19 @@ rattlenode -m MODEL.gguf --serve [options]       serves on this computer
       --serve             starts the server
       --host ADDRESS      127.0.0.1, ::1 or localhost. Others are refused
       --port N            (default 8080)
+      --api-key-file F    clients of the server have to send one of the keys in this file, which has one a line
       --bench FILE        reads each line of token numbers and writes N tokens, and prints the speeds
 ";
 
+#[derive(Clone)]
 struct Options {
     model: String,
     prompt: Option<String>,
     system: Option<String>,
     raw: bool,
+    chats: bool,
+    stops: Vec<String>,
+    think_most: Option<usize>,
     most: usize,
     effort: Effort,
     temperature: Option<f32>,
@@ -76,6 +87,7 @@ struct Options {
     draft: String,
     draft_k: usize,
     tools_file: Option<String>,
+    keys: Vec<String>,
     tool_choice: String,
     kept: [Kept; 2],
     serves: bool,
@@ -95,10 +107,11 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 
 fn options() -> Options {
     let mut out = Options {
-        model: String::new(), prompt: None, system: None, raw: false, most: 1024, effort: Effort::High, temperature: None, top_k: None, top_p: None,
-        min_p: None, penalty: None, presence: 0.0, frequency: 0.0, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, threads: 8, pins: None, draft: String::from("none"), draft_k: 4, tools_file: None, tool_choice: String::from("auto"), kept: [Kept::F32; 2],
+        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, most: 1024, effort: Effort::High, temperature: None, top_k: None, top_p: None,
+        min_p: None, penalty: None, presence: 0.0, frequency: 0.0, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, threads: 8, pins: None, draft: String::from("none"), draft_k: 4, tools_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
         serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None,
     };
+    let mut file: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(name) = args.next() {
         match name.as_str() {
@@ -107,6 +120,7 @@ fn options() -> Options {
                 std::process::exit(0)
             }
             "--raw" => { out.raw = true; continue; }
+            "--chat" => { out.chats = true; continue; }
             "--serve" => { out.serves = true; continue; }
             _ => {}
         }
@@ -114,6 +128,9 @@ fn options() -> Options {
         match name.as_str() {
             "-m" | "--model" => out.model = value,
             "-p" | "--prompt" => out.prompt = Some(value),
+            "-f" | "--file" => file = Some(value),
+            "--stop" => out.stops.push(value),
+            "--think-most" => out.think_most = Some(parsed(&name, value)),
             "--system" => out.system = Some(value),
             "-n" | "--predict" => out.most = parsed(&name, value),
             "--think" => out.effort = match value.as_str() {
@@ -168,13 +185,25 @@ fn options() -> Options {
             "--tools" => out.tools_file = Some(value),
             "--tool-choice" => out.tool_choice = value,
             "--host" => out.host = value,
+            "--api-key-file" => out.keys = keys_of(&value),
             "--port" => out.port = parsed(&name, value),
             "--bench" => out.bench = Some(value),
             _ => stop(&format!("{name} isn't known. See --help")),
         }
     }
     if out.model.is_empty() { stop("which model? See --help"); }
-    if !out.serves && out.prompt.is_none() && out.bench.is_none() { stop("give a prompt with -p, or --serve. See --help"); }
+    if let Some(path) = file {
+        let Ok(text) = std::fs::read_to_string(&path) else { stop(&format!("{path} can't be read as text")) };
+        out.prompt = Some(match out.prompt.take() { Some(first) => format!("{first}\n\n{text}"), None => text });
+    }
+    if out.chats && (out.raw || out.serves || out.bench.is_some() || out.tools_file.is_some()) { stop("--chat doesn't go with --raw, --serve, --bench or --tools"); }
+    if out.raw && out.think_most.is_some() { stop("--think-most doesn't go with --raw"); }
+    if !out.serves && !out.chats && out.prompt.is_none() && out.bench.is_none() {
+        if std::io::stdin().is_terminal() { stop("give a prompt with -p or -f or through a pipe, or --chat, or --serve. See --help"); }
+        let mut text = String::new();
+        if std::io::stdin().read_to_string(&mut text).is_err() { stop("what came through the pipe isn't text"); }
+        out.prompt = Some(text);
+    }
     if !["auto", "cuda", "cpu"].contains(&out.backend.as_str()) { stop("--backend is auto, cuda or cpu"); }
     if out.context == 0 || out.context % 128 != 0 || out.context > 1 << 20 { stop("--ctx-size has to be a multiple of 128, up to 1048576"); }
     if out.batch == 0 || out.batch > 2048 { stop("--batch-size goes from 1 to 2048"); }
@@ -183,6 +212,14 @@ fn options() -> Options {
     if out.draft_k == 0 || out.draft_k > 8 { stop("--draft-k goes from 1 to 8"); }
     if !["127.0.0.1", "::1", "localhost"].contains(&out.host.as_str()) { stop("--host can only be this computer: 127.0.0.1, ::1 or localhost"); }
     out
+}
+
+/// The keys in a file, one a line. An empty file is a mistake, since it would let everybody in.
+fn keys_of(path: &str) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else { stop(&format!("{path} can't be read")) };
+    let keys: Vec<String> = text.lines().map(|line| line.trim()).filter(|line| !line.is_empty()).map(String::from).collect();
+    if keys.is_empty() { stop(&format!("{path} has no key")); }
+    keys
 }
 
 /// All files of a model whose first one this is.
@@ -249,7 +286,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
     }
     if !gpu::lock_memory() { eprintln!("Linux doesn't let the memory be locked, so it could go to swap"); }
     let ram = options.ram.unwrap_or_else(|| cpu::available_memory().unwrap_or(0).saturating_sub(4 << 30));
-    let cache = if options.serves { options.cache } else { 0 };
+    let cache = if options.serves || options.chats { options.cache } else { 0 };
     let ram = ram.saturating_sub(cache);
     if options.kept != [Kept::F32; 2] && options.backend != "cpu" {
         eprintln!("warning: only f32 KV cache is certified for full FP32-reference parity; f16/q8_0 pass the 1% perplexity gate but drift on MoE routing");
@@ -282,9 +319,9 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
     if let Some(listener) = listener {
         let port = listener.local_addr().map(|addr| addr.port()).unwrap_or(options.port);
         eprintln!("listening on http://{}:{port}", options.host);
-        let (speaker, shown) = (speaker.clone(), numbers.clone());
+        let (speaker, shown, keys) = (speaker.clone(), numbers.clone(), options.keys.clone());
         // Spawn HTTP listener BEFORE core-pinning so network/JSON/tokenizer threads don't preempt compute workers on P-cores.
-        std::thread::spawn(move || listen(listener, port, speaker, jobs, shown));
+        std::thread::spawn(move || listen(listener, port, speaker, jobs, shown, keys));
         keep_to_cores(options);
         let mut workers = Workers::new(options.threads);
         let draft = if options.draft == "ngram" { Draft::Ngram { most: options.draft_k } } else { Draft::None };
@@ -348,6 +385,14 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
         return;
     }
 
+    let draft = if options.draft == "ngram" { Draft::Ngram { most: options.draft_k } } else { Draft::None };
+    if options.chats {
+        let talker = Talker { speaker: speaker.clone(), jobs, settings, seed, options: options.clone() };
+        let printer = std::thread::spawn(move || converse(&talker));
+        if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, options.cache as usize, draft) { stop(&format!("no room for a text: {error:?}")); }
+        let _ = printer.join();
+        return;
+    }
     let prompt = options.prompt.clone().unwrap_or_default();
     let (tool_strs, tool_specs, tool_choice, strict_grammars) = if let Some(path) = &options.tools_file {
         if options.raw {
@@ -362,48 +407,160 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
         (Vec::new(), Vec::new(), serve::ToolChoice::None, Vec::new())
     };
     let tokens = if options.raw { speaker.plain(&prompt) } else {
-        let message = |role: Role, text: &str| Message { role, content: vec![String::from(text)], reasoning: String::new(), calls: Vec::new(), call_id: None };
         let mut messages = Vec::new();
         if let Some(system) = &options.system { messages.push(message(Role::System, system)); }
         messages.push(message(Role::User, &prompt));
-        match speaker.conversation(&messages, &tool_strs, options.effort) { Some(tokens) => tokens, None => stop("this model always thinks. Use --think low, medium, high or max") }
+        match speaker.conversation(&messages, &tool_strs, options.effort) { Some(tokens) => tokens, None => stop(ALWAYS_THINKS) }
     };
     if tokens.is_empty() || tokens.len() >= options.context { stop(&format!("the prompt has {} tokens, and the context {}", tokens.len(), options.context)); }
-    let most = options.most.min(options.context - tokens.len());
     let thinking = !options.raw && speaker.starts_thinking(&tokens);
     let tool_names: Vec<String> = tool_specs.iter().map(|s| s.name.clone()).collect();
     let constraint = Constraint::build(&speaker, &tool_choice, &tool_names, strict_grammars, thinking);
-    let (events, heard) = events(most);
-    let _ = jobs.send(Job { tokens, settings, seed, most, ends: speaker.ends.clone(), reuses: false, constraint, nudges: Nudges::new(options.presence, options.frequency, Vec::new()), chances: None, events });
-    drop(jobs);
-    let (splits, teller) = (!options.raw, speaker.clone());
-    // The thoughts go to standard error, so that standard output has only the answer.
-    let printer = std::thread::spawn(move || {
-        let mut output = Output::new(&teller, Vec::new(), thinking, splits, tool_specs, true, "cli");
-        let show = |pieces: Vec<Piece>| for piece in pieces {
-            match piece {
-                Piece::Thought(text) => eprint!("{text}"),
-                Piece::Text(text) => print!("{text}"),
-                Piece::ToolStart { name, .. } => print!("{{\"name\":{},\"arguments\":", serve::quoted(&name)),
-                Piece::ToolArgsDelta { delta, .. } => print!("{delta}"),
-                Piece::ToolEnd { .. } => println!("}}"),
-            }
-            let _ = std::io::stdout().flush();
-        };
-        while let Some(event) = heard.next() {
-            match event {
-                Event::Known(_) => {}
-                Event::Token(token, _) => show(output.push(token)),
-                Event::End(end) => {
-                    show(output.finish());
-                    println!();
-                    if end == End::Full { eprintln!("(stopped after the most tokens, see -n)"); }
-                }
-                Event::Failed(_) => std::process::exit(1),
-            }
-        }
-    });
-    let draft = if options.draft == "ngram" { Draft::Ngram { most: options.draft_k } } else { Draft::None };
+    let talker = Talker { speaker: speaker.clone(), jobs, settings, seed, options: options.clone() };
+    let printer = std::thread::spawn(move || if talker.answer(tokens, constraint, tool_specs, seed).is_err() { std::process::exit(1) });
     if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, 0, draft) { stop(&format!("no room for a text: {error:?}")); }
     let _ = printer.join();
+}
+
+const ALWAYS_THINKS: &str = "this model always thinks. Use --think low, medium, high or max";
+
+fn message(role: Role, text: &str) -> Message {
+    Message { role, content: vec![String::from(text)], reasoning: String::new(), calls: Vec::new(), call_id: None }
+}
+
+/// Asks the model, and shows its answers in the terminal.
+struct Talker {
+    speaker: Arc<Speaker>,
+    jobs: Sender<Job>,
+    settings: Settings,
+    seed: u64,
+    options: Options,
+}
+
+impl Talker {
+    /// Has the model answer. Gives its thoughts and its text, or what went wrong.
+    #[unconfined]
+    fn answer(&self, tokens: Vec<u32>, mut constraint: Constraint, tools: Vec<ToolSpec>, seed: u64) -> Result<(String, String), String> {
+        let options = &self.options;
+        let most = options.most.min(options.context - tokens.len());
+        let thinking = !options.raw && self.speaker.starts_thinking(&tokens);
+        if let Some(most) = options.think_most { constraint.limit_thoughts(&self.speaker, most, thinking, false); }
+        let (events, heard) = events(most);
+        let nudges = Nudges::new(options.presence, options.frequency, Vec::new());
+        let _ = self.jobs.send(Job { tokens, settings: self.settings, seed, most, ends: self.speaker.ends.clone(), reuses: options.chats, constraint, nudges, chances: None, events });
+        let mut output = Output::new(&self.speaker, options.stops.clone(), thinking, !options.raw, tools, true, "cli");
+        let (mut thoughts, mut text) = (String::new(), String::new());
+        // The thoughts go to standard error, so that standard output has only the answer. In a terminal they are pale.
+        let (is_shown, is_pale) = (std::io::stdout().is_terminal(), std::io::stderr().is_terminal());
+        let mut in_thoughts = false;
+        // A model shall not steer the terminal.
+        let safe = |text: &str, is_terminal: bool| if is_terminal { text.replace('\u{1b}', "\u{241b}") } else { String::from(text) };
+        loop {
+            let (pieces, end) = match heard.next() {
+                None => return Err(String::from("the engine has stopped")),
+                Some(Event::Known(_)) => continue,
+                Some(Event::Token(token, _)) => (output.push(token), None),
+                Some(Event::End(end)) => (output.finish(), Some(end)),
+                Some(Event::Failed(message)) => return Err(message),
+            };
+            for piece in pieces {
+                let is_thought = matches!(piece, Piece::Thought(_));
+                if is_thought != in_thoughts {
+                    in_thoughts = is_thought;
+                    if is_pale { eprint!("{}", if is_thought { "\u{1b}[2m" } else { "\u{1b}[0m\n\n" }); }
+                }
+                match piece {
+                    Piece::Thought(part) => {
+                        eprint!("{}", safe(&part, is_pale));
+                        thoughts.push_str(&part);
+                    }
+                    Piece::Text(part) => {
+                        print!("{}", safe(&part, is_shown));
+                        text.push_str(&part);
+                    }
+                    Piece::ToolStart { name, .. } => print!("{{\"name\":{},\"arguments\":", serve::quoted(&name)),
+                    Piece::ToolArgsDelta { delta, .. } => print!("{delta}"),
+                    Piece::ToolEnd { .. } => println!("}}"),
+                }
+                let _ = std::io::stdout().flush();
+            }
+            if end.is_some() || output.stopped.is_some() {
+                if in_thoughts && is_pale { eprint!("\u{1b}[0m"); }
+                println!();
+                if end == Some(End::Full) { eprintln!("(stopped after the most tokens, see -n)"); }
+                return Ok((thoughts, text));
+            }
+        }
+    }
+}
+
+/// The next message of a conversation, or nothing at the end of the input. A line that ends with a backslash goes on in the next.
+#[unconfined]
+fn next_message(shows: bool) -> Option<String> {
+    let mut all = String::new();
+    loop {
+        if shows { eprint!("{}", if all.is_empty() { "\n> " } else { ". " }); }
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) => return if all.is_empty() { None } else { Some(all) },
+            Ok(_) => {}
+            Err(_) => {
+                eprintln!("(that wasn't text)");
+                continue;
+            }
+        }
+        let line = line.trim_end_matches(|letter| letter == '\n' || letter == '\r');
+        match line.strip_suffix('\\') {
+            Some(start) => {
+                all.push_str(start);
+                all.push('\n');
+            }
+            None => {
+                all.push_str(line);
+                return Some(all);
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn converse(talker: &Talker) {
+    let options = &talker.options;
+    let system: Vec<Message> = options.system.iter().map(|text| message(Role::System, text)).collect();
+    let shows = std::io::stdin().is_terminal();
+    let mut messages = system.clone();
+    let mut first = options.prompt.clone();
+    let mut asked = 0;
+    loop {
+        let Some(text) = first.take().or_else(|| next_message(shows)) else { break };
+        match text.trim() {
+            "" => continue,
+            "/quit" | "/exit" => break,
+            "/new" => {
+                messages = system.clone();
+                eprintln!("(a new conversation)");
+                continue;
+            }
+            _ => {}
+        }
+        messages.push(message(Role::User, &text));
+        let Some(tokens) = talker.speaker.conversation(&messages, &[], options.effort) else { stop(ALWAYS_THINKS) };
+        if tokens.len() >= options.context {
+            eprintln!("(no room: the conversation has {} tokens, and the context {}. Without the last message it goes on, and /new begins another)", tokens.len(), options.context);
+            messages.pop();
+            continue;
+        }
+        asked += 1;
+        match talker.answer(tokens, Constraint::none(), Vec::new(), talker.seed.wrapping_add(asked)) {
+            Ok((thoughts, text)) => {
+                let mut own = message(Role::Assistant, &text);
+                own.reasoning = thoughts;
+                messages.push(own);
+            }
+            Err(error) => {
+                eprintln!("(that failed: {error})");
+                messages.pop();
+            }
+        }
+    }
 }

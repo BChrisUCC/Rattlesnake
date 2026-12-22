@@ -2,14 +2,15 @@
 
 **Status: v1.0 + post-v1.0 (2026-12-22).** `tools/check_server.py` checks the rules for the network on the running server,
 `tools/check_tools.py` checks OpenAI/Anthropic tool-calling validation and refusals,
-`tools/check_features.py` checks that a client that leaves doesn't keep the model busy, and that unsupported fields are refused,
+`tools/check_features.py` checks the API key, that a client that leaves doesn't keep the model busy, and that unsupported fields are refused,
 `tools/fuzz_server.py` sends it damaged requests, and `tools/check_bad_models.py` gives the program damaged model files.
 
 - **Research preview.** Rattle and AnTT are unaudited, and may have soundness holes. Don't expose this engine to a
   network or to untrusted users on the strength of its proofs. See `TRUST.md`.
 - **Network:** the server only binds to this computer, and refuses any other address. It refuses a `Host` or `Origin` that
   isn't local (against DNS rebinding and web pages), heads over 16 KiB, bodies over 16 MiB, JSON nested deeper than 64,
-  and more than 32 connections. It never fetches a URL. There is no authentication in v1, so any local user can connect.
+  and more than 32 connections. It never fetches a URL. Without `--api-key-file` any local user can connect. With it, each path but
+  `/health` needs one of the keys, which are compared in a time that doesn't tell where they differ. The connection is not encrypted.
 - **Model files are untrusted input.** The parser refuses truncated, overlapping, out-of-range or oversized headers
   before it allocates, and names any unsupported quant type. Parsers get proofs and fuzzing.
 - **Chat input and tool payloads are untrusted text.** They must never turn into control tokens. Qwen4's official encoder and
@@ -20,6 +21,7 @@
   nodes 4096, stack 64, cursors 64, branches 32; local `#/$defs/`/`#/definitions/` refs only, no remote `$ref`).
   A schema with a limit that the grammar can't hold the model to, such as `maxLength`, is refused.
   The server does not execute tools locally — it only parses and returns structured tool-call requests to the client.
+  The exception is on purpose: `/v1/completions` takes a prompt of token numbers, which can be control tokens.
 - **Foreign code:** CUDA and the C shim can break every guarantee. All lengths, alignments and budgets are checked in
   Rattle before a call.
 - **Unproved builds** (`--unproved`, `proved = False`) don't check bounds or overflow at all. Use them for speed tests

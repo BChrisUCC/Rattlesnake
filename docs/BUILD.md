@@ -130,6 +130,10 @@ tools/capped.sh 28G python3 tools/check_server.py bazel-bin/app/rattlenode MODEL
 tools/capped.sh 28G python3 tools/check_tools.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf
 # Clients that leave, open streams, and refusals (about a minute; ITEMS=200 for Muse Glimmer, which reads more slowly):
 tools/capped.sh 57G python3 tools/check_features.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf --ctx-size 32768
+# The program without the server: conversations, files, pipes (under a minute on Qwen4):
+tools/capped.sh 57G python3 tools/check_terminal.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf
+# Damaged requests, here 400 of them:
+tools/capped.sh 57G python3 tools/fuzz_server.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf 400
 # Suffix-lookup speculative decoding (Qwen4 reaches ~91 tok/s on verbatim repeats):
 tools/capped.sh 28G python3 tools/check_server.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf --draft ngram --draft-k 4
 ```

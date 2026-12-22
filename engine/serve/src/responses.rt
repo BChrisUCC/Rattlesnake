@@ -1,0 +1,308 @@
+#![dialect(Rust)]
+//! OpenAI's Responses form: its requests are turned into the chat form, and its answers are a list of items (thoughts, texts, calls).
+
+use crate::api::{field, quoted, string, write_json};
+use crate::output::Piece;
+use json::Value;
+
+fn text(word: &str) -> Value { Value::Text(word.as_bytes().to_vec()) }
+
+fn pair(name: &str, value: Value) -> (Vec<u8>, Value) { (name.as_bytes().to_vec(), value) }
+
+/// The model's turn so far. In this form, its thoughts, text and calls are items of their own.
+#[derive(Default)]
+struct Turn {
+    thoughts: String,
+    content: Option<String>,
+    calls: Vec<Value>,
+}
+
+impl Turn {
+    fn end(&mut self, out: &mut Vec<Value>) {
+        let own = std::mem::take(self);
+        if own.content.is_none() && own.calls.is_empty() { return; }
+        let mut message = vec![pair("role", text("assistant")), pair("content", text(&own.content.unwrap_or_default()))];
+        if !own.thoughts.is_empty() { message.push(pair("reasoning_content", text(&own.thoughts))); }
+        if !own.calls.is_empty() { message.push(pair("tool_calls", Value::List(own.calls))); }
+        out.push(Value::Object(message));
+    }
+}
+
+/// The text of an item, which is a string or a list of parts.
+fn parts(value: Option<&Value>, kinds: &[&str]) -> Result<Vec<String>, String> {
+    match value {
+        Some(Value::Text(_)) => Ok(vec![string(value.unwrap()).ok_or("a text isn't UTF-8")?]),
+        Some(Value::List(items)) => items.iter().map(|item| {
+            let kind = field(item, "type").and_then(string).ok_or("a part of `content` has no `type`")?;
+            if !kinds.contains(&kind.as_str()) { return Err(format!("parts of the type `{kind}` aren't supported here, only text")); }
+            field(item, "text").and_then(string).ok_or_else(|| String::from("a text part has no `text`"))
+        }).collect(),
+        None => Ok(Vec::new()),
+        _ => Err(String::from("`content` has to be a string or a list of parts")),
+    }
+}
+
+const TEXTS: [&str; 3] = ["input_text", "output_text", "text"];
+
+fn messages(body: &Value) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    if let Some(own) = field(body, "instructions") {
+        let own = string(own).ok_or("`instructions` has to be a string")?;
+        out.push(Value::Object(vec![pair("role", text("system")), pair("content", text(&own))]));
+    }
+    let items = match field(body, "input") {
+        Some(Value::Text(own)) => {
+            out.push(Value::Object(vec![pair("role", text("user")), pair("content", Value::Text(own.clone()))]));
+            return Ok(out);
+        }
+        Some(Value::List(items)) => items,
+        _ => return Err(String::from("`input` has to be a string or a list of items")),
+    };
+    let mut turn = Turn::default();
+    for item in items {
+        let word = |name: &str| field(item, name).and_then(string);
+        match word("type").as_deref() {
+            None | Some("message") => {
+                let role = word("role").ok_or("a message has no `role`")?;
+                let own = parts(field(item, "content"), &TEXTS)?;
+                if role == "assistant" {
+                    if turn.content.is_some() || !turn.calls.is_empty() { turn.end(&mut out); }
+                    turn.content = Some(own.concat());
+                } else {
+                    turn.end(&mut out);
+                    let list = own.iter().map(|part| Value::Object(vec![pair("type", text("text")), pair("text", text(part))])).collect();
+                    out.push(Value::Object(vec![pair("role", text(&role)), pair("content", Value::List(list))]));
+                }
+            }
+            Some("reasoning") => {
+                if turn.content.is_some() || !turn.calls.is_empty() { turn.end(&mut out); }
+                // Thoughts of another server are encrypted, so this model can't read them.
+                turn.thoughts.push_str(&parts(field(item, "content"), &["reasoning_text"])?.concat());
+            }
+            Some("function_call") => {
+                let id = word("call_id").ok_or("a `function_call` has no `call_id`")?;
+                let name = word("name").ok_or("a `function_call` has no `name`")?;
+                let function = Value::Object(vec![pair("name", text(&name)), pair("arguments", text(&word("arguments").unwrap_or_default()))]);
+                turn.calls.push(Value::Object(vec![pair("id", text(&id)), pair("type", text("function")), pair("function", function)]));
+            }
+            Some("function_call_output") => {
+                turn.end(&mut out);
+                let id = word("call_id").ok_or("a `function_call_output` has no `call_id`")?;
+                let own = parts(field(item, "output"), &TEXTS)?.concat();
+                out.push(Value::Object(vec![pair("role", text("tool")), pair("tool_call_id", text(&id)), pair("content", text(&own))]));
+            }
+            Some(kind) => return Err(format!("items of the type `{kind}` aren't supported")),
+        }
+    }
+    turn.end(&mut out);
+    Ok(out)
+}
+
+/// The request in the chat form.
+pub fn as_chat(body: &Value) -> Result<Value, String> {
+    for name in ["previous_response_id", "conversation", "prompt", "max_tool_calls", "top_logprobs", "context_management"] {
+        if !matches!(field(body, name), None | Some(Value::Bool(false))) {
+            return Err(format!("`{name}` isn't supported{}", if name == "previous_response_id" { ". Answers aren't stored here, so send the whole conversation in `input`" } else { "" }));
+        }
+    }
+    if matches!(field(body, "background"), Some(Value::Bool(true))) { return Err(String::from("`background` isn't supported")); }
+    if let Some(own) = field(body, "text") {
+        let word = |value: Option<&Value>| value.and_then(string);
+        if field(own, "format").is_some() && word(field(own, "format").and_then(|format| field(format, "type"))).as_deref() != Some("text") {
+            return Err(String::from("`text.format` can only be text"));
+        }
+        if !matches!(word(field(own, "verbosity")).as_deref(), None | Some("medium")) { return Err(String::from("`text.verbosity` isn't supported")); }
+    }
+    let mut out = vec![pair("messages", Value::List(messages(body)?))];
+    let Value::Object(fields) = body else { return Err(String::from("the body has to be an object")) };
+    for (name, value) in fields {
+        match name.as_slice() {
+            b"input" | b"instructions" | b"text" | b"messages" | b"background" | b"prompt" => {}
+            b"max_output_tokens" => out.push(pair("max_completion_tokens", value.clone())),
+            b"reasoning" => {
+                if let Some(effort) = field(value, "effort") { out.push(pair("reasoning_effort", effort.clone())); }
+            }
+            b"tools" => {
+                let Some(items) = value.list() else { return Err(String::from("`tools` has to be a list")) };
+                let mut tools = Vec::with_capacity(items.len());
+                for item in items {
+                    let kind = field(item, "type").and_then(string).unwrap_or_default();
+                    if kind != "function" { return Err(format!("tools of the type `{kind}` aren't supported, only `function`")); }
+                    let Value::Object(own) = item else { return Err(String::from("each tool has to be an object")) };
+                    let own = own.iter().filter(|(name, _)| name.as_slice() != b"type").cloned().collect();
+                    tools.push(Value::Object(vec![pair("type", text("function")), pair("function", Value::Object(own))]));
+                }
+                out.push(pair("tools", Value::List(tools)));
+            }
+            b"tool_choice" => {
+                let is_named = field(value, "type").and_then(string).as_deref() == Some("function");
+                let value = match field(value, "name") {
+                    Some(name) if is_named => Value::Object(vec![pair("type", text("function")), pair("function", Value::Object(vec![pair("name", name.clone())]))]),
+                    _ => value.clone(),
+                };
+                out.push(pair("tool_choice", value));
+            }
+            _ => out.push((name.clone(), value.clone())),
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+/// What an answer repeats of its request, as JSON fields.
+pub fn repeated(body: &Value) -> String {
+    let mut out = String::from("\"previous_response_id\":null,\"store\":false,\"background\":false");
+    for (name, other) in [
+        ("instructions", "null"), ("max_output_tokens", "null"), ("parallel_tool_calls", "true"), ("reasoning", "{\"effort\":null,\"summary\":null}"), ("temperature", "null"),
+        ("text", "{\"format\":{\"type\":\"text\"}}"), ("tool_choice", "\"auto\""), ("tools", "[]"), ("top_p", "null"), ("truncation", "\"disabled\""), ("user", "null"), ("metadata", "{}"),
+    ] {
+        out.push_str(&format!(",\"{name}\":{}", field(body, name).map_or(String::from(other), |value| write_json(value))));
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Thought,
+    Text,
+    Call,
+}
+
+/// An item that is being written.
+struct Item {
+    kind: Kind,
+    id: String,
+    /// For a call, in JSON.
+    call: String,
+    name: String,
+    text: String,
+}
+
+impl Item {
+    fn part(&self) -> String {
+        let text = quoted(&self.text);
+        if self.kind == Kind::Thought { format!("{{\"type\":\"reasoning_text\",\"text\":{text}}}") } else { format!("{{\"type\":\"output_text\",\"text\":{text},\"annotations\":[],\"logprobs\":[]}}") }
+    }
+
+    fn shown(&self, status: &str) -> String {
+        let id = &self.id;
+        let parts = if status == "in_progress" { String::new() } else { self.part() };
+        match self.kind {
+            Kind::Thought => format!("{{\"id\":\"{id}\",\"type\":\"reasoning\",\"status\":\"{status}\",\"summary\":[],\"content\":[{parts}]}}"),
+            Kind::Text => format!("{{\"id\":\"{id}\",\"type\":\"message\",\"status\":\"{status}\",\"role\":\"assistant\",\"content\":[{parts}]}}"),
+            Kind::Call => format!("{{\"id\":\"{id}\",\"type\":\"function_call\",\"status\":\"{status}\",\"call_id\":{},\"name\":{},\"arguments\":{}}}", self.call, self.name, quoted(&self.text)),
+        }
+    }
+}
+
+/// An answer in this form, while it is written. Each step gives the events of a stream: the name and the data.
+pub struct Story {
+    /// The fields that stay the same: the id, the time, the model, and what is repeated of the request.
+    same: String,
+    id: String,
+    done: Vec<String>,
+    open: Option<Item>,
+    events: usize,
+}
+
+type Events = Vec<(&'static str, String)>;
+
+impl Story {
+    pub fn new(id: &str, created: u64, model: &str, repeated: &str) -> Story {
+        let same = format!("\"id\":\"{id}\",\"object\":\"response\",\"created_at\":{created},\"model\":{model},{repeated}");
+        Story { same, id: String::from(id), done: Vec::new(), open: None, events: 0 }
+    }
+
+    /// The whole answer. `usage` and `error` are JSON.
+    pub fn whole(&self, status: &str, usage: &str, error: &str) -> String {
+        let why = if status == "incomplete" { "{\"reason\":\"max_output_tokens\"}" } else { "null" };
+        format!("{{{},\"status\":\"{status}\",\"error\":{error},\"incomplete_details\":{why},\"output\":[{}],\"usage\":{usage}}}", self.same, self.done.join(","))
+    }
+
+    fn tell(&mut self, out: &mut Events, name: &'static str, fields: &str) {
+        out.push((name, format!("{{\"type\":\"{name}\",\"sequence_number\":{},{fields}}}", self.events)));
+        self.events += 1;
+    }
+
+    pub fn start(&mut self) -> Events {
+        let mut out = Vec::new();
+        let whole = self.whole("in_progress", "null", "null");
+        self.tell(&mut out, "response.created", &format!("\"response\":{whole}"));
+        self.tell(&mut out, "response.in_progress", &format!("\"response\":{whole}"));
+        out
+    }
+
+    fn begin(&mut self, kind: Kind, call: &str, name: &str, out: &mut Events) {
+        self.close("completed", out);
+        let at = self.done.len();
+        let word = match kind { Kind::Thought => "rs", Kind::Text => "msg", Kind::Call => "fc" };
+        let item = Item { kind, id: format!("{word}_{}_{at}", self.id), call: quoted(call), name: quoted(name), text: String::new() };
+        self.tell(out, "response.output_item.added", &format!("\"output_index\":{at},\"item\":{}", item.shown("in_progress")));
+        if kind != Kind::Call {
+            self.tell(out, "response.content_part.added", &format!("\"item_id\":\"{}\",\"output_index\":{at},\"content_index\":0,\"part\":{}", item.id, item.part()));
+        }
+        self.open = Some(item);
+    }
+
+    fn close(&mut self, status: &str, out: &mut Events) {
+        let Some(mut item) = self.open.take() else { return };
+        let at = self.done.len();
+        let place = format!("\"item_id\":\"{}\",\"output_index\":{at}", item.id);
+        if item.kind == Kind::Call {
+            if item.text.is_empty() { item.text.push_str("{}"); }
+            self.tell(out, "response.function_call_arguments.done", &format!("{place},\"name\":{},\"arguments\":{}", item.name, quoted(&item.text)));
+        } else {
+            let (name, more) = if item.kind == Kind::Thought { ("response.reasoning_text.done", "") } else { ("response.output_text.done", ",\"logprobs\":[]") };
+            self.tell(out, name, &format!("{place},\"content_index\":0,\"text\":{}{more}", quoted(&item.text)));
+            self.tell(out, "response.content_part.done", &format!("{place},\"content_index\":0,\"part\":{}", item.part()));
+        }
+        let shown = item.shown(status);
+        self.tell(out, "response.output_item.done", &format!("\"output_index\":{at},\"item\":{shown}"));
+        self.done.push(shown);
+    }
+
+    pub fn piece(&mut self, piece: &Piece) -> Events {
+        let mut out = Vec::new();
+        let (kind, delta) = match piece {
+            Piece::ToolStart { id, name, .. } => {
+                self.begin(Kind::Call, id, name, &mut out);
+                return out;
+            }
+            Piece::ToolEnd { .. } => {
+                self.close("completed", &mut out);
+                return out;
+            }
+            Piece::ToolArgsDelta { delta, .. } => (Kind::Call, delta),
+            Piece::Thought(text) => (Kind::Thought, text),
+            Piece::Text(text) => (Kind::Text, text),
+        };
+        if self.open.as_ref().map(|item| item.kind) != Some(kind) {
+            if kind == Kind::Call { return out; }
+            self.begin(kind, "", "", &mut out);
+        }
+        let Some(item) = &mut self.open else { return out };
+        item.text.push_str(delta);
+        let place = format!("\"item_id\":\"{}\",\"output_index\":{},\"delta\":{}", item.id, self.done.len(), quoted(delta));
+        match kind {
+            Kind::Call => self.tell(&mut out, "response.function_call_arguments.delta", &place),
+            Kind::Thought => self.tell(&mut out, "response.reasoning_text.delta", &format!("{place},\"content_index\":0")),
+            Kind::Text => self.tell(&mut out, "response.output_text.delta", &format!("{place},\"content_index\":0,\"logprobs\":[]")),
+        }
+        out
+    }
+
+    /// The end of the last item.
+    pub fn end(&mut self, is_whole: bool) -> Events {
+        let mut out = Vec::new();
+        self.close(if is_whole { "completed" } else { "incomplete" }, &mut out);
+        out
+    }
+
+    /// The last event: `completed`, `incomplete` or `failed`.
+    pub fn finish(&mut self, status: &str, usage: &str, error: &str) -> Events {
+        let mut out = Vec::new();
+        let whole = self.whole(status, usage, error);
+        let name = match status { "completed" => "response.completed", "incomplete" => "response.incomplete", _ => "response.failed" };
+        self.tell(&mut out, name, &format!("\"response\":{whole}"));
+        out
+    }
+}

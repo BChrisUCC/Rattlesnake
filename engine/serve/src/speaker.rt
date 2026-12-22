@@ -80,12 +80,31 @@ impl Speaker {
 
     /// The conversation's tokens, up to where the model's answer starts. `None` if the model can't be asked like that.
     pub fn conversation(&self, messages: &[Message], tools: &[String], effort: Effort) -> Option<Vec<u32>> {
+        self.encode(messages, tools, effort, true)
+    }
+
+    fn encode(&self, messages: &[Message], tools: &[String], effort: Effort, generate: bool) -> Option<Vec<u32>> {
         match self.family {
-            Family::Qwen4 => Some(chat::encode(&self.tokenizer, messages, tools, effort, true, false)),
+            Family::Qwen4 => Some(chat::encode(&self.tokenizer, messages, tools, effort, generate, false)),
             Family::NemoChonk => chat::encode_nemochonk(&self.tokenizer, messages, tools, effort, None),
             Family::MuseGlimmer if effort == Effort::Off => None,
-            Family::MuseGlimmer => Some(chat::encode_muse_glimmer(&self.tokenizer, messages, tools, effort, true)),
+            Family::MuseGlimmer => Some(chat::encode_muse_glimmer(&self.tokenizer, messages, tools, effort, generate)),
         }
+    }
+
+    /// The conversation's tokens up to the end of its last message, an answer that the model shall go on with.
+    pub fn continued(&self, messages: &[Message], tools: &[String], effort: Effort) -> Option<Vec<u32>> {
+        let mut messages = messages.to_vec();
+        let last = messages.last_mut()?;
+        // The templates take the space off the end, which matters here. It is put back below.
+        let text = last.content.concat();
+        let rest = text.trim_end();
+        last.content = vec![String::from(rest)];
+        let mut tokens = self.encode(&messages, tools, effort, false)?;
+        let end = tokens.iter().rposition(|token| self.ends.contains(token))?;
+        tokens.truncate(end);
+        self.tokenizer.encode(&text[rest.len()..], false, &mut tokens);
+        Some(tokens)
     }
 
     /// Whether the conversation's tokens end inside the model's thoughts.

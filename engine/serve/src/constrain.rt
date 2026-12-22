@@ -23,6 +23,73 @@ enum Stage {
     GrammarArgs { idx: usize, cursors: Vec<Cursor> },
 }
 
+/// Ends the model's thoughts after so many tokens.
+struct Limit {
+    speaker: Arc<Speaker>,
+    left: usize,
+    thinking: bool,
+    /// Muse Glimmer's words between `<|start|>` and `<|message|>`, which say to whom it speaks.
+    header: Option<String>,
+    /// How often thoughts were ended, and how much of the marks for that is written.
+    ended: usize,
+    at: usize,
+    close: Vec<u32>,
+    /// For a model that begins to think again and again: this also begins the answer.
+    answer: Vec<u32>,
+}
+
+impl Limit {
+    fn new(speaker: &Arc<Speaker>, most: usize, thinking: bool, continues: bool) -> Limit {
+        let is_muse = speaker.family == Family::MuseGlimmer;
+        let close = vec![if is_muse { speaker.tool_open } else { speaker.closes }];
+        let mut answer = close.clone();
+        if is_muse {
+            answer.push(speaker.opens);
+            speaker.tokenizer.encode("assistant to=user", false, &mut answer);
+            answer.push(speaker.closes);
+        }
+        let header = if is_muse && !continues { Some(String::new()) } else { None };
+        Limit { speaker: speaker.clone(), left: most, thinking, header, ended: 0, at: 0, close, answer }
+    }
+
+    fn marks(&self) -> &[u32] { if self.ended >= 2 { &self.answer } else { &self.close } }
+
+    fn forced(&self) -> Option<u32> {
+        if self.at > 0 || self.thinking && self.left == 0 { self.marks().get(self.at).copied() } else { None }
+    }
+
+    fn observe(&mut self, token: u32) {
+        if self.forced() == Some(token) {
+            self.at += 1;
+            if self.at >= self.marks().len() {
+                self.at = 0;
+                self.ended += 1;
+                self.thinking = false;
+            }
+            return;
+        }
+        let speaker = &self.speaker;
+        if speaker.family == Family::MuseGlimmer {
+            if token == speaker.opens {
+                self.header = Some(String::new());
+                self.thinking = false;
+            } else if token == speaker.closes {
+                self.thinking = self.header.take().is_some_and(|header| header.contains("to=self"));
+            } else if token == speaker.tool_open {
+                self.thinking = false;
+            } else if let Some(header) = &mut self.header {
+                header.push_str(&String::from_utf8_lossy(speaker.tokenizer.bytes(token)));
+            } else if self.thinking {
+                self.left -= 1;
+            }
+        } else if token == speaker.opens || token == speaker.closes {
+            self.thinking = token == speaker.opens;
+        } else if self.thinking {
+            self.left -= 1;
+        }
+    }
+}
+
 /// Token-level constraint attached to a `Job`.
 pub struct Constraint {
     speaker: Option<Arc<Speaker>>,
@@ -45,6 +112,7 @@ pub struct Constraint {
     family: Family,
     /// Completed forced tool name, if matched.
     pub matched_name: Option<String>,
+    limit: Option<Limit>,
 }
 
 impl Constraint {
@@ -63,7 +131,13 @@ impl Constraint {
             ends: Vec::new(),
             family: Family::Qwen4,
             matched_name: None,
+            limit: None,
         }
+    }
+
+    /// Ends thoughts after `most` tokens. `thinking` says whether the prompt ends inside them, and `continues` whether it ends inside an answer.
+    pub fn limit_thoughts(&mut self, speaker: &Arc<Speaker>, most: usize, thinking: bool, continues: bool) {
+        self.limit = Some(Limit::new(speaker, most, thinking, continues));
     }
 
     pub fn build(
@@ -89,6 +163,7 @@ impl Constraint {
                         ends: speaker.ends.clone(),
                         family: speaker.family,
                         matched_name: None,
+                        limit: None,
                     }
                 }
             }
@@ -139,6 +214,7 @@ impl Constraint {
             ends: speaker.ends.clone(),
             family: speaker.family,
             matched_name: Some(String::from(name)),
+            limit: None,
         }
     }
 
@@ -188,6 +264,7 @@ impl Constraint {
             ends: speaker.ends.clone(),
             family: speaker.family,
             matched_name: None,
+            limit: None,
         }
     }
 
@@ -198,6 +275,9 @@ impl Constraint {
 
     /// Returns the next forced token if in `ForcePrefix` and ready to emit.
     pub fn next_forced(&self) -> Option<u32> {
+        if let Some(token) = self.limit.as_ref().and_then(|limit| limit.forced()) {
+            return Some(token);
+        }
         if self.wait_think_close {
             return None;
         }
@@ -325,6 +405,9 @@ impl Constraint {
 
     /// Advances the constraint state after `token` has been chosen/emitted.
     pub fn observe(&mut self, token: u32) {
+        if let Some(limit) = &mut self.limit {
+            limit.observe(token);
+        }
         if matches!(self.stage, Stage::Inactive) {
             return;
         }

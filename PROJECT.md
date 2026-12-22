@@ -47,7 +47,7 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 
 ## Still to do
 **Optional next, not decided**
-- The basic features that other engines have and this one lacks: list and order in `docs/FEATURES.md`.
+- The basic features that other engines have and this one lacks. Done on 2026-12-22: steps 1, 2, 4 and 5 (clear refusals, penalties, probabilities, more server forms, a chat in the terminal). The rest needs the owner's yes: list and order in `docs/FEATURES.md`.
 - A license for the public repository.
 - Run updated `tools/check_unsloth.py` against Unsloth Studio's Python environment (all live `check_tools.py` 22/22 and `check_server.py` 44/44 gates pass on both models as of 2026-12-20).
 - Draft models (`dflash`, Qwen4's MTP layer) won't be built (owner, 2026-12-22).

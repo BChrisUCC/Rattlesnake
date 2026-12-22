@@ -7,12 +7,15 @@ use chat::{Call, Effort, Message, Role};
 use grammar::{Grammar, Target as GrammarTarget};
 use json::Value;
 use sampling::{Nudges, Settings};
+use crate::responses::{as_chat, repeated};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Form {
     Chat,
     Completion,
     Messages,
+    /// OpenAI's newer one. Its requests are read as the chat form's, after `as_chat`.
+    Responses,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,7 +52,16 @@ impl ToolSpec {
 /// A request that was understood.
 pub struct Ask {
     pub form: Form,
-    pub tokens: Vec<u32>,
+    /// For the Responses form: the fields of the request that its answer repeats, in JSON.
+    pub repeats: String,
+    /// The prompts, each with the most tokens that may be written. Only the older form can have several.
+    pub prompts: Vec<(Vec<u32>, usize)>,
+    /// How many answers each prompt gets.
+    pub copies: usize,
+    /// Whether the text ends inside an answer that the model shall go on with.
+    pub continues: bool,
+    /// The most tokens of thoughts.
+    pub thoughts: Option<usize>,
     /// Whether the text ends inside the model's thoughts.
     pub thinking: bool,
     pub settings: Settings,
@@ -57,7 +69,6 @@ pub struct Ask {
     pub nudges: Nudges,
     /// Whether each token of the answer comes with its probability, and with how many of the likeliest ones.
     pub chances: Option<usize>,
-    pub most: usize,
     pub stops: Vec<String>,
     pub streams: bool,
     /// Whether a stream ends with the counts of tokens.
@@ -74,12 +85,12 @@ pub struct Ask {
     pub strict_grammars: Vec<(String, Grammar)>,
 }
 
-fn string(value: &Value) -> Option<String> {
+pub fn string(value: &Value) -> Option<String> {
     String::from_utf8(value.text()?.to_vec()).ok()
 }
 
 /// A field, or nothing if it is missing or null.
-fn field<'a>(body: &'a Value, name: &str) -> Option<&'a Value> {
+pub fn field<'a>(body: &'a Value, name: &str) -> Option<&'a Value> {
     match body.get(name.as_bytes()) { Some(Value::Null) | None => None, found => found }
 }
 
@@ -121,7 +132,7 @@ fn strings(body: &Value, name: &str) -> Result<Vec<String>, String> {
 }
 
 /// With a space after each comma and colon, as the models saw their tools and arguments in training.
-fn write_json(value: &Value) -> String {
+pub fn write_json(value: &Value) -> String {
     chat::dumped(value)
 }
 
@@ -437,7 +448,9 @@ fn conversation(body: &Value) -> Result<Vec<Message>, String> {
     }
     match all.last() {
         Some(last) if last.role == Role::User || last.role == Role::Tool => Ok(all),
-        _ => Err(String::from("the last message has to be the user's or a tool result")),
+        // Thoughts and calls can't be gone on with, and neither can nothing.
+        Some(last) if last.role == Role::Assistant && last.calls.is_empty() && last.content.iter().any(|part| !part.trim().is_empty()) => Ok(all),
+        _ => Err(String::from("the last message has to be the user's, a tool result, or an answer with text to continue")),
     }
 }
 
@@ -583,7 +596,7 @@ fn chances(form: Form, body: &Value) -> Result<Option<usize>, String> {
             if let Some(Value::Bool(false)) = field(body, "logprobs") { return Ok(None); }
             few("logprobs")
         }
-        Form::Chat => {
+        Form::Chat | Form::Responses => {
             let (wanted, top) = (truth(body, "logprobs")?, few("top_logprobs")?.unwrap_or(0));
             if top > 0 && !wanted { return Err(String::from("`top_logprobs` needs `logprobs: true`")); }
             Ok(if wanted { Some(top) } else { None })
@@ -597,16 +610,148 @@ fn chances(form: Form, body: &Value) -> Result<Option<usize>, String> {
     }
 }
 
-/// Understands the body of a request, or says what is wrong with it.
-pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, String> {
+/// The most tokens of thoughts: Anthropic's `thinking.budget_tokens`, or the names of vLLM and llama.cpp. -1 is no limit.
+fn thoughts(form: Form, body: &Value) -> Result<Option<usize>, String> {
+    let mut found = None;
+    for name in ["thinking_token_budget", "thinking_budget_tokens"] {
+        if field(body, name).is_none() || matches!(field(body, name), Some(Value::Number(digits)) if digits.as_slice() == b"-1") { continue; }
+        if form == Form::Completion { return Err(format!("`{name}` isn't supported here")); }
+        found = whole(body, name)?;
+    }
+    if form == Form::Messages {
+        if let Some(own) = field(body, "thinking") { found = whole(own, "budget_tokens")?.or(found); }
+    }
+    Ok(found.map(|most| most as usize))
+}
+
+/// Token numbers, which all have to be of this model.
+fn numbers(items: &[Value], tokens: usize) -> Result<Vec<u32>, String> {
+    items.iter().map(|item| {
+        let number = item.number().and_then(|digits| std::str::from_utf8(digits).ok()).and_then(|digits| digits.parse::<u32>().ok());
+        number.filter(|&token| (token as usize) < tokens).ok_or_else(|| String::from("`tokens` has to be a list of this model's token numbers"))
+    }).collect()
+}
+
+const MOST_ANSWERS: usize = 32;
+
+struct Prompt {
+    texts: Vec<Vec<u32>>,
+    thinking: bool,
+    continues: bool,
+    tool_specs: Vec<ToolSpec>,
+    allow_parallel: bool,
+    tool_choice: ToolChoice,
+    strict_grammars: Vec<(String, Grammar)>,
+}
+
+/// The tokens that the model reads for a request, and what it says about tools.
+fn prompt(form: Form, body: &Value, speaker: &Speaker) -> Result<Prompt, String> {
+    if form == Form::Completion {
+        let one = |value: &Value| match value {
+            Value::Text(_) => string(value).map(|text| speaker.plain(&text)),
+            Value::List(items) => numbers(items, speaker.tokenizer.len()).ok(),
+            _ => None,
+        };
+        let texts = match field(body, "prompt") {
+            Some(Value::List(items)) if matches!(items.first(), Some(Value::Text(_) | Value::List(_))) => items.iter().map(one).collect(),
+            Some(value) => one(value).map(|text| vec![text]),
+            None => None,
+        };
+        let Some(texts) = texts else { return Err(String::from("`prompt` has to be a string, a list of this model's token numbers, or a list of those")) };
+        Ok(Prompt { texts, thinking: false, continues: false, tool_specs: Vec::new(), allow_parallel: true, tool_choice: ToolChoice::None, strict_grammars: Vec::new() })
+    } else {
+        let (tool_choice, disable_parallel_choice) = parse_tool_choice(body)?;
+        let parallel_field = match field(body, "parallel_tool_calls") {
+            None => true,
+            Some(Value::Bool(b)) => *b,
+            _ => return Err(String::from("`parallel_tool_calls` has to be true or false")),
+        };
+        let allow_parallel = parallel_field && !disable_parallel_choice;
+        let allow_tools = !matches!(tool_choice, ToolChoice::None);
+        let (tools, tool_specs, strict_grammars) = if allow_tools { parse_tool_definitions(form, body, speaker.family)? } else { (Vec::new(), Vec::new(), Vec::new()) };
+        match &tool_choice {
+            ToolChoice::Required if tool_specs.is_empty() => {
+                return Err(String::from("`tool_choice: \"required\"` requires at least one tool in `tools`"));
+            }
+            ToolChoice::Named(name) if !tool_specs.iter().any(|s| &s.name == name) => {
+                return Err(format!("`tool_choice` names `{name}`, which isn't in `tools`"));
+            }
+            _ => {}
+        }
+        let messages = conversation(body)?;
+        let effort = effort(form, body, speaker.family)?;
+        // As in Anthropic's form and llama.cpp: an answer at the end is continued.
+        let continues = messages.last().is_some_and(|last| last.role == Role::Assistant);
+        if continues && matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_)) {
+            return Err(String::from("`tool_choice` can't force a call in an answer that is continued"));
+        }
+        let tokens = if continues { speaker.continued(&messages, &tools, effort) } else { speaker.conversation(&messages, &tools, effort) };
+        let tokens = tokens.ok_or("the model can't be asked like that")?;
+        let thinking = !continues && speaker.starts_thinking(&tokens);
+        Ok(Prompt { texts: vec![tokens], thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars })
+    }
+}
+
+fn object(body: &[u8]) -> Result<Value, String> {
     if std::str::from_utf8(body).is_err() {
         return Err(String::from("the body isn't UTF-8"));
     }
     let Some(body) = json::parse(body) else { return Err(String::from("the body isn't JSON")) };
-    let body = &body;
     if !matches!(body, Value::Object(_)) {
         return Err(String::from("the body has to be an object"));
     }
+    Ok(body)
+}
+
+/// What is answered at once, without the model.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Aside {
+    /// Anthropic's `/v1/messages/count_tokens`.
+    Count,
+    /// OpenAI's `/v1/responses/input_tokens`.
+    CountInput,
+    /// llama.cpp's `/tokenize` and `/detokenize`.
+    Split,
+    Join,
+}
+
+/// The answer's body.
+pub fn aside(kind: Aside, body: &[u8], speaker: &Speaker) -> Result<String, String> {
+    let body = &object(body)?;
+    match kind {
+        Aside::Count => Ok(format!("{{\"input_tokens\":{}}}", prompt(Form::Messages, body, speaker)?.texts[0].len())),
+        Aside::CountInput => {
+            let count = prompt(Form::Responses, &as_chat(body)?, speaker)?.texts[0].len();
+            Ok(format!("{{\"object\":\"response.input_tokens\",\"input_tokens\":{count}}}"))
+        }
+        Aside::Split => {
+            let Some(text) = field(body, "content").and_then(string) else { return Err(String::from("`content` has to be a string")) };
+            for name in ["add_special", "with_pieces"] {
+                if truth(body, name)? { return Err(format!("`{name}` isn't supported")); }
+            }
+            let mut tokens = Vec::new();
+            speaker.tokenizer.encode(&text, field(body, "parse_special").is_none() || truth(body, "parse_special")?, &mut tokens);
+            let list: Vec<String> = tokens.iter().map(|token| token.to_string()).collect();
+            Ok(format!("{{\"tokens\":[{}]}}", list.join(",")))
+        }
+        Aside::Join => {
+            let Some(Value::List(items)) = field(body, "tokens") else { return Err(String::from("`tokens` has to be a list")) };
+            let mut bytes = Vec::new();
+            for token in numbers(items, speaker.tokenizer.len())? { bytes.extend_from_slice(speaker.tokenizer.bytes(token)); }
+            Ok(format!("{{\"content\":{}}}", quoted(&String::from_utf8_lossy(&bytes))))
+        }
+    }
+}
+
+/// Understands the body of a request, or says what is wrong with it.
+pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, String> {
+    let mut body = object(body)?;
+    let mut repeats = String::new();
+    if form == Form::Responses {
+        repeats = repeated(&body);
+        body = as_chat(&body)?;
+    }
+    let body = &body;
     // Better refused than silently left out.
     if let Some(name) = unsupported(body) {
         return Err(format!("`{name}` isn't supported"));
@@ -629,53 +774,41 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
             }
         }
     }
-    if whole(body, "n")?.unwrap_or(1) != 1 {
-        return Err(String::from("`n` can only be 1"));
+    let copies = whole(body, "n")?.unwrap_or(1);
+    if matches!(form, Form::Messages | Form::Responses) && copies != 1 {
+        return Err(String::from("`n` isn't supported here"));
     }
-    let (tokens, thinking, tool_specs, allow_parallel, tool_choice, strict_grammars) = if form == Form::Completion {
-        let Some(prompt) = field(body, "prompt").and_then(string) else { return Err(String::from("`prompt` has to be a string")) };
-        (speaker.plain(&prompt), false, Vec::new(), true, ToolChoice::None, Vec::new())
-    } else {
-        let (tool_choice, disable_parallel_choice) = parse_tool_choice(body)?;
-        let parallel_field = match field(body, "parallel_tool_calls") {
-            None => true,
-            Some(Value::Bool(b)) => *b,
-            _ => return Err(String::from("`parallel_tool_calls` has to be true or false")),
-        };
-        let allow_parallel = parallel_field && !disable_parallel_choice;
-        let allow_tools = !matches!(tool_choice, ToolChoice::None);
-        let (tools, tool_specs, strict_grammars) = if allow_tools { parse_tool_definitions(form, body, speaker.family)? } else { (Vec::new(), Vec::new(), Vec::new()) };
-        match &tool_choice {
-            ToolChoice::Required if tool_specs.is_empty() => {
-                return Err(String::from("`tool_choice: \"required\"` requires at least one tool in `tools`"));
-            }
-            ToolChoice::Named(name) if !tool_specs.iter().any(|s| &s.name == name) => {
-                return Err(format!("`tool_choice` names `{name}`, which isn't in `tools`"));
-            }
-            _ => {}
+    let Prompt { texts, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars } = prompt(form, body, speaker)?;
+    if copies == 0 || copies > MOST_ANSWERS as u64 || texts.len() * copies as usize > MOST_ANSWERS {
+        return Err(format!("`n` has to be at least 1, and a request can have {MOST_ANSWERS} answers at most"));
+    }
+    for tokens in &texts {
+        if tokens.is_empty() {
+            return Err(String::from("the prompt is empty"));
         }
-        let messages = conversation(body)?;
-        let tokens = speaker.conversation(&messages, &tools, effort(form, body, speaker.family)?).ok_or("the model can't be asked like that")?;
-        let thinking = speaker.starts_thinking(&tokens);
-        (tokens, thinking, tool_specs, allow_parallel, tool_choice, strict_grammars)
-    };
-    if tokens.is_empty() {
-        return Err(String::from("the prompt is empty"));
+        if tokens.len() >= speaker.context {
+            return Err(format!("the prompt has {} tokens, and the context only has room for {}", tokens.len(), speaker.context));
+        }
     }
-    if tokens.len() >= speaker.context {
-        return Err(format!("the prompt has {} tokens, and the context only has room for {}", tokens.len(), speaker.context));
-    }
+    let thoughts = thoughts(form, body)?;
     let most = match whole(body, "max_completion_tokens")? { Some(most) => Some(most), None => whole(body, "max_tokens")? };
     if most == Some(0) || form == Form::Messages && most.is_none() {
         return Err(String::from("`max_tokens` has to be at least 1"));
     }
-    let room = speaker.context - tokens.len();
     // OpenAI's older form has this default.
-    let most = most.unwrap_or(if form == Form::Completion { 16 } else { room as u64 }).min(room as u64) as usize;
+    let most = most.unwrap_or(if form == Form::Completion { 16 } else { u64::MAX });
+    let prompts = texts.into_iter().map(|tokens| {
+        let room = speaker.context - tokens.len();
+        (tokens, most.min(room as u64) as usize)
+    }).collect();
     let own = &speaker.settings;
     Ok(Ask {
         form,
-        tokens,
+        repeats,
+        prompts,
+        copies: copies as usize,
+        continues,
+        thoughts,
         thinking,
         settings: Settings {
             temperature: float(body, "temperature", 0.0, 2.0)?.unwrap_or(own.temperature),
@@ -694,7 +827,6 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
         },
         nudges,
         chances,
-        most,
         reuses: field(body, "cache_prompt").is_none() || truth(body, "cache_prompt")?,
         tool_specs,
         allow_parallel,
