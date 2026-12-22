@@ -4,8 +4,8 @@
 #![targets("x86_64-linux")]
 
 use std::hint::spin_loop;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering, fence};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 
 pub trait Work {
@@ -17,27 +17,32 @@ pub trait Work {
 /// before the CPU's experts, so that the helpers stay awake while a model writes. They sleep between answers.
 const LOOKS: usize = 40000;
 
+/// The job of a round. Only the caller writes it, while no helper is in a round, so the helpers never wait for each other here.
 #[derive(Drop)]
-struct State<W: Drop> {
-    round: usize,
+struct Round<W: Drop> {
+    number: usize,
     job: Option<Arc<W>>,
     tasks: usize,
     stop: bool,
-    /// Whether a helper may be asleep, so that a new round has to wake it.
-    asleep: bool,
 }
 
 #[derive(Drop)]
 struct Shared<W: Drop> {
-    state: Mutex<State<W>>,
-    start: Condvar,
-    done: Condvar,
-    /// The same as in the state, to look at without the lock.
+    now: RwLock<Round<W>>,
+    /// The number of the round, to look at without the lock.
     round: AtomicUsize,
     /// The next task that nobody has taken.
     next: AtomicUsize,
     /// How many helpers haven't finished this round.
     busy: AtomicUsize,
+    /// How many helpers sleep or are about to, so that a new round has to wake them.
+    sleepers: AtomicUsize,
+    /// 1 if the caller sleeps or is about to, so that the last helper has to wake it.
+    waits: AtomicUsize,
+    /// Only for those who sleep and those who wake them.
+    bed: Mutex<()>,
+    start: Condvar,
+    done: Condvar,
 }
 
 /// The thread that calls `run` works too, so there is one helper less than there are threads.
@@ -49,11 +54,25 @@ pub struct Pool<W: Drop> {
 impl<W: Drop> Drop for Pool<W> {
     #[partial]
     fn drop(&mut self) {
-        let mut state = self.shared.state.lock();
-        state.stop = true;
-        self.shared.round.store(state.round.wrapping_add(1), Ordering::Release);
-        drop(state);
-        self.shared.start.notify_all();
+        let mut now = self.shared.now.write();
+        now.stop = true;
+        now.number = now.number.wrapping_add(1);
+        let number = now.number;
+        drop(now);
+        announce(&*self.shared, number);
+    }
+}
+
+/// Starts a round. A helper counts itself as a sleeper before it looks at the round for the last time, and here the round comes before the
+/// look at the sleepers. With a fence between the two on both sides, one of them sees the other.
+#[partial]
+fn announce<W: Drop>(shared: &Shared<W>, number: usize) {
+    shared.round.store(number, Ordering::Release);
+    fence(Ordering::SeqCst);
+    if shared.sleepers.load(Ordering::Acquire) != 0 {
+        // With the lock, a helper is either asleep already or still has to look at the round.
+        drop(shared.bed.lock());
+        shared.start.notify_all();
     }
 }
 
@@ -76,9 +95,12 @@ impl<'a, W: Drop> Drop for Finish<'a, W> {
     #[partial]
     fn drop(&mut self) {
         if self.shared.busy.fetch_sub(1, Ordering::AcqRel) == 1 {
-            // With the lock, the caller is either asleep already or still has to look at `busy`.
-            drop(self.shared.state.lock());
-            self.shared.done.notify_one();
+            fence(Ordering::SeqCst);
+            if self.shared.waits.load(Ordering::Acquire) != 0 {
+                // With the lock, the caller is either asleep already or still has to look at `busy`.
+                drop(self.shared.bed.lock());
+                self.shared.done.notify_one();
+            }
         }
     }
 }
@@ -92,18 +114,24 @@ fn help<W: Work + Drop + Send + Sync + 'static>(shared: Arc<Shared<W>>) {
             spin_loop();
             looks += 1;
         }
-        let mut state = shared.state.lock();
-        'sleep: while state.round == seen && !state.stop {
-            state.asleep = true;
-            state = shared.start.wait(state);
+        if shared.round.load(Ordering::Acquire) == seen {
+            let mut bed = shared.bed.lock();
+            shared.sleepers.fetch_add(1, Ordering::AcqRel);
+            fence(Ordering::SeqCst);
+            'sleep: while shared.round.load(Ordering::Acquire) == seen {
+                bed = shared.start.wait(bed);
+            }
+            shared.sleepers.fetch_sub(1, Ordering::AcqRel);
+            drop(bed);
         }
-        if state.stop {
+        let now = shared.now.read();
+        if now.stop {
             return;
         }
-        seen = state.round;
-        let tasks = state.tasks;
-        let job = state.job.clone();
-        drop(state);
+        seen = now.number;
+        let tasks = now.tasks;
+        let job = now.job.clone();
+        drop(now);
         let _finish = Finish { shared: &*shared };
         if let Some(job) = job {
             take_tasks(&*job, &shared.next, tasks);
@@ -115,12 +143,15 @@ impl<W: Work + Drop + Send + Sync + 'static> Pool<W> {
     #[partial]
     pub fn new(threads: usize) -> Pool<W> {
         let shared = Arc::new(Shared {
-            state: Mutex::new(State { round: 0, job: None, tasks: 0, stop: false, asleep: false }),
-            start: Condvar::new(),
-            done: Condvar::new(),
+            now: RwLock::new(Round { number: 0, job: None, tasks: 0, stop: false }),
             round: AtomicUsize::new(0),
             next: AtomicUsize::new(0),
             busy: AtomicUsize::new(0),
+            sleepers: AtomicUsize::new(0),
+            waits: AtomicUsize::new(0),
+            bed: Mutex::new(()),
+            start: Condvar::new(),
+            done: Condvar::new(),
         });
         let helpers = threads.saturating_sub(1);
         for _ in 0..helpers {
@@ -144,17 +175,13 @@ impl<W: Work + Drop + Send + Sync + 'static> Pool<W> {
         let shared = &*self.shared;
         shared.next.store(0, Ordering::Relaxed);
         shared.busy.store(self.helpers, Ordering::Relaxed);
-        let mut state = shared.state.lock();
-        state.job = Some(job.clone());
-        state.tasks = tasks;
-        state.round = state.round.wrapping_add(1);
-        shared.round.store(state.round, Ordering::Release);
-        let asleep = state.asleep;
-        state.asleep = false;
-        drop(state);
-        if asleep {
-            shared.start.notify_all();
-        }
+        let mut now = shared.now.write();
+        now.job = Some(job.clone());
+        now.tasks = tasks;
+        now.number = now.number.wrapping_add(1);
+        let number = now.number;
+        drop(now);
+        announce(shared, number);
 
         take_tasks(&**job, &shared.next, tasks);
 
@@ -163,11 +190,16 @@ impl<W: Work + Drop + Send + Sync + 'static> Pool<W> {
             spin_loop();
             looks += 1;
         }
-        let mut state = shared.state.lock();
-        'sleep: while shared.busy.load(Ordering::Acquire) != 0 {
-            state = shared.done.wait(state);
+        if shared.busy.load(Ordering::Acquire) != 0 {
+            let mut bed = shared.bed.lock();
+            shared.waits.store(1, Ordering::Release);
+            fence(Ordering::SeqCst);
+            'sleep: while shared.busy.load(Ordering::Acquire) != 0 {
+                bed = shared.done.wait(bed);
+            }
+            shared.waits.store(0, Ordering::Release);
         }
-        state.job = None;
+        shared.now.write().job = None;
     }
 
     /// Lets the helpers return. They finish on their own.
