@@ -11,7 +11,7 @@ use crate::room::{Room, Sizes, get_floats, put_floats};
 use compute::{Matrix as CpuMatrix, Workers, factors};
 use gguf::Quant;
 use gpu::layers::Kept;
-use gpu::{Buffer, Matrix as GpuMatrix, muse_glimmer as kernels};
+use gpu::{Buffer, Half, Matrix as GpuMatrix, Pinned, muse_glimmer as kernels};
 use math::{Rope, rms_norm};
 use memory::Budget;
 use muse_glimmer::{
@@ -115,6 +115,8 @@ fn stage_gpu_block(config: &Config, files: &Files, number: usize) -> Result<Stag
 
 struct GpuBlock {
     device: i32,
+    /// Where the matrices lie.
+    room: Arc<Buffer>,
     /// All 6 norm vectors packed in one GPU buffer:
     /// `[attn_norm(H), post_attn(H), ffn_norm(H), post_ffw(H), q_norm(D), k_norm(D)]`.
     norms: Buffer,
@@ -153,11 +155,17 @@ impl GpuBlock {
             built.push(mat);
             at += (m.bytes.len() as u64).next_multiple_of(step);
         }
+        Ok(GpuBlock::made(config, device, norms, room, built))
+    }
+
+    #[unconfined]
+    fn made(config: &Config, device: i32, norms: Buffer, room: Arc<Buffer>, built: Vec<GpuMatrix>) -> GpuBlock {
         let mut it = built.into_iter();
         let h = config.hidden as u32;
         let d = config.head_size as u32;
-        Ok(GpuBlock {
+        GpuBlock {
             device,
+            room,
             norms,
             off_attn_norm: 0,
             off_post_attn: h,
@@ -173,7 +181,221 @@ impl GpuBlock {
             ffn_gate: it.next().unwrap(),
             ffn_up: it.next().unwrap(),
             ffn_down: it.next().unwrap(),
-        })
+        }
+    }
+
+    /// Starts the whole block for `n` tokens in `s.hidden`. `kv_at` is the place of the first one in `keys` and `values`.
+    #[unconfined]
+    fn run(
+        &self, config: &Config, s: &mut GpuScratch, keys: &Buffer, values: &Buffer, n: usize, start_pos: usize, kv_at: u32, kv_room: u32, is_swa: bool,
+    ) -> Result<(), CardError> {
+        let gb = self;
+        let (hidden, q_width, kv_width) = (config.hidden, config.heads * config.head_size, config.kv_heads * config.head_size);
+        kernels::rms_norm_weighted(&s.hidden, &gb.norms, gb.off_attn_norm, &s.normed, n as u32, hidden as u32, config.epsilon)?;
+        gb.attn_q.multiply(&s.normed, 0, &mut s.ffn_gate, 0, n as u64)?;
+        gb.attn_k.multiply(&s.normed, 0, &mut s.k, 0, n as u64)?;
+        gb.attn_v.multiply(&s.normed, 0, &mut s.v, 0, n as u64)?;
+        gb.attn_gate.multiply(&s.normed, 0, &mut s.ffn_up, 0, n as u64)?;
+
+        kernels::qk_norm_rope(
+            &s.ffn_gate, &gb.norms, gb.off_q_norm, n as u32, config.heads as u32, config.head_size as u32,
+            start_pos as u32, config.epsilon, config.rope_base, is_swa,
+        )?;
+        kernels::qk_norm_rope(
+            &s.k, &gb.norms, gb.off_k_norm, n as u32, config.kv_heads as u32, config.head_size as u32,
+            start_pos as u32, config.epsilon, config.rope_base, is_swa,
+        )?;
+        kernels::kv_write(&s.k, keys, n as u32, kv_at, kv_width as u32, kv_room)?;
+        kernels::kv_write(&s.v, values, n as u32, kv_at, kv_width as u32, kv_room)?;
+        kernels::attn_swa(
+            &s.ffn_gate, keys, values, &s.attn_out, n as u32, kv_at,
+            config.heads as u32, config.kv_heads as u32, config.head_size as u32,
+            config.sliding_window as u32, is_swa, kv_room,
+        )?;
+        kernels::gate_sigmoid(&s.attn_out, &s.ffn_up, (n * q_width) as u64)?;
+        gb.attn_output.multiply(&s.attn_out, 0, &mut s.sub, 0, n as u64)?;
+        kernels::post_norm_add(&s.hidden, &s.sub, &gb.norms, gb.off_post_attn, n as u32, hidden as u32, POST_NORM_EPS)?;
+
+        kernels::rms_norm_weighted(&s.hidden, &gb.norms, gb.off_ffn_norm, &s.normed, n as u32, hidden as u32, config.epsilon)?;
+        gb.ffn_gate.multiply(&s.normed, 0, &mut s.ffn_gate, 0, n as u64)?;
+        gb.ffn_up.multiply(&s.normed, 0, &mut s.ffn_up, 0, n as u64)?;
+        kernels::silu_mul(&s.ffn_gate, &s.ffn_up, (n * config.ffn_size) as u64)?;
+        gb.ffn_down.multiply(&s.ffn_gate, 0, &mut s.sub, 0, n as u64)?;
+        kernels::post_norm_add(&s.hidden, &s.sub, &gb.norms, gb.off_post_ffw, n as u32, hidden as u32, POST_NORM_EPS)?;
+        Ok(())
+    }
+}
+
+/// Fewest tokens for which the guests pay off, with a fast and with a slow way to the card.
+const GUESTS_FROM: usize = 16;
+const GUESTS_FROM_SLOW: usize = 64;
+/// Blocks on the card that lend their memory: two for the guests' weights, one for their keys and one for their values.
+const LENT: usize = 4;
+
+/// A block's matrices in the computer's memory, which the card may read on its own.
+struct PinnedBlock {
+    bytes: Arc<Vec<u8>>,
+    _pinned: Pinned,
+    /// Quant, split, columns, rows, start and length of each matrix.
+    parts: Vec<(Quant, bool, u64, u64, usize, usize)>,
+    norms: Vec<f32>,
+}
+
+impl PinnedBlock {
+    #[unconfined]
+    fn load(config: &Config, files: &Files, number: usize) -> Result<PinnedBlock, CardError> {
+        let staged = stage_gpu_block(config, files, number)?;
+        let total: usize = staged.matrices.iter().map(|m| m.bytes.len().next_multiple_of(256)).sum();
+        let mut bytes = Vec::with_capacity(total);
+        let mut parts = Vec::with_capacity(8);
+        for m in &staged.matrices {
+            parts.push((m.quant, m.is_split, m.cols, m.rows, bytes.len(), m.bytes.len()));
+            bytes.extend_from_slice(&m.bytes);
+            bytes.resize(bytes.len().next_multiple_of(256), 0);
+        }
+        let bytes = Arc::new(bytes);
+        let pinned = Pinned::new(bytes.clone())?;
+        Ok(PinnedBlock { bytes, _pinned: pinned, parts, norms: staged.norms })
+    }
+}
+
+struct Guest {
+    number: usize,
+    block: GpuBlock,
+    weights: PinnedBlock,
+    /// Where each matrix goes: into the half's own room, or else to the end of the keys' or values' room, and the place there.
+    places: Vec<(bool, u64)>,
+}
+
+/// The computer's blocks as guests of a card. While many tokens are read, a card is much faster than the processor even
+/// though it has to fetch the weights each time. They go where some of the card's own blocks lie, which come back afterwards.
+/// The keys and values stay in the computer's memory, and the card only borrows them.
+struct Guests {
+    device: i32,
+    from: usize,
+    /// The numbers of the blocks that lend their memory. They are the card's last ones.
+    lent: Vec<usize>,
+    rooms: Vec<Arc<Buffer>>,
+    own: Vec<PinnedBlock>,
+    guests: Vec<Guest>,
+    /// Whether the lent memory may hold something else than its own blocks.
+    away: bool,
+}
+
+impl Guests {
+    /// `None` if they don't fit.
+    #[unconfined]
+    fn new(
+        config: &Config, blocks: &[PlacedBlock], device: i32, own: Vec<(usize, PinnedBlock)>, loaded: Vec<(usize, PinnedBlock)>, context: usize,
+    ) -> Result<Option<Guests>, CardError> {
+        let mut lent = Vec::with_capacity(LENT);
+        let mut rooms: Vec<Arc<Buffer>> = Vec::with_capacity(LENT);
+        let mut weights = Vec::with_capacity(LENT);
+        for (number, block) in own {
+            let PlacedBlock::Gpu(on_card) = &blocks[number] else { return Ok(None) };
+            if on_card.device != device || on_card.room.len() != block.bytes.len() as u64 {
+                return Ok(None);
+            }
+            lent.push(number);
+            rooms.push(on_card.room.clone());
+            weights.push(block);
+        }
+        if rooms.len() != LENT {
+            return Ok(None);
+        }
+        let kv_bytes = (context * config.kv_heads * config.head_size * 4) as u64;
+        let mut guests = Vec::with_capacity(loaded.len());
+        for (i, (number, block)) in loaded.into_iter().enumerate() {
+            let (first, second) = (&rooms[i % 2], &rooms[2 + i % 2]);
+            let (mut at, mut end) = (0u64, second.len() / 256 * 256);
+            let mut places = Vec::with_capacity(8);
+            let mut built = Vec::with_capacity(8);
+            for &(quant, is_split, cols, rows, _, len) in &block.parts {
+                let len = (len as u64).next_multiple_of(256);
+                let (room, place) = if at + len <= first.len() {
+                    at += len;
+                    places.push((true, at - len));
+                    (first, at - len)
+                } else if len + kv_bytes <= end {
+                    end -= len;
+                    places.push((false, end));
+                    (second, end)
+                } else {
+                    return Ok(None);
+                };
+                let matrix = GpuMatrix::new(room.clone(), place, quant, cols, rows);
+                let Some(matrix) = (if is_split { matrix.and_then(|x| x.is_split()) } else { matrix }) else { return Ok(None) };
+                built.push(matrix);
+            }
+            if kv_bytes > end {
+                return Ok(None);
+            }
+            let mut norms = Buffer::floats(device, block.norms.len() as u64)?;
+            put(&mut norms, &block.norms)?;
+            let on_card = GpuBlock::made(config, device, norms, first.clone(), built);
+            guests.push(Guest { number, block: on_card, weights: block, places });
+        }
+        let mut made = Guests { device, from: GUESTS_FROM, lent, rooms, own: weights, guests, away: true };
+        // Writes the lent blocks once more, to see how fast the way to the card is.
+        let began = Instant::now();
+        made.bring_back()?;
+        gpu::wait(device)?;
+        let bytes: usize = made.own.iter().map(|block| block.bytes.len()).sum();
+        if (bytes as f64) < 8e9 * began.elapsed().as_secs_f64() {
+            made.from = GUESTS_FROM_SLOW;
+        }
+        Ok(Some(made))
+    }
+
+    fn half(&self, half: usize) -> Half { Half { device: self.device, half: half as u32 } }
+
+    /// The lent blocks were just used, or the guest before in this half was: starts to fetch guest `i`.
+    #[unconfined]
+    fn fetch(&self, i: usize) -> Result<(), CardError> {
+        let Some(guest) = self.guests.get(i) else { return Ok(()) };
+        let half = self.half(i % 2);
+        half.begin()?;
+        for (&(in_first, at), &(.., start, len)) in guest.places.iter().zip(&guest.weights.parts) {
+            let room = if in_first { &self.rooms[i % 2] } else { &self.rooms[2 + i % 2] };
+            if !room.write_ahead(at, &guest.weights.bytes[start..start + len])? {
+                return Err(CardError::Place("a guest's weights"));
+            }
+        }
+        half.written()?;
+        Ok(())
+    }
+
+    /// Before the first kernel of a lent block.
+    fn await_own(&self) -> Result<(), CardError> {
+        self.half(0).ready()?;
+        self.half(1).ready()?;
+        Ok(())
+    }
+
+    /// After the last kernel of the lent blocks: they make room for the first guests.
+    #[unconfined]
+    fn invite(&mut self) -> Result<(), CardError> {
+        self.away = true;
+        self.half(0).used()?;
+        self.half(1).used()?;
+        self.fetch(0)?;
+        self.fetch(1)
+    }
+
+    /// Starts to write the lent blocks back, while the card does other work.
+    #[unconfined]
+    fn bring_back(&mut self) -> Result<(), CardError> {
+        self.half(0).begin()?;
+        self.half(1).begin()?;
+        for (room, block) in self.rooms.iter().zip(&self.own) {
+            if !room.write_ahead(0, &block.bytes)? {
+                return Err(CardError::Place("a lent block's weights"));
+            }
+        }
+        self.half(0).written()?;
+        self.half(1).written()?;
+        self.away = false;
+        Ok(())
     }
 }
 
@@ -285,6 +507,9 @@ pub struct MuseGlimmer {
     vocabulary: usize,
     room: Room,
     crossing: usize,
+    guests: Option<Guests>,
+    /// Hidden states of the next batch on their way between the cards.
+    next: Vec<f32>,
 }
 
 #[unconfined]
@@ -363,6 +588,199 @@ impl MuseGlimmer {
             }
         }
     }
+
+    /// Where the hidden states of a batch are when a run of blocks starts and ends: on a card, or for -1 in `room.found`.
+    /// Runs `blocks` for the `n` tokens from `start_pos` on. With `visit`, the processor's blocks are guests on a card, and the
+    /// first of them come as soon as the blocks that lend their memory have run.
+    #[unconfined]
+    fn run_blocks(
+        &mut self, workers: &mut Workers, sequence: &mut MuseGlimmerSequence, blocks: std::ops::Range<usize>, n: usize, start_pos: usize,
+        visit: bool, on_device: &mut i32, times: &mut Times, trace: &mut impl Trace,
+    ) -> Result<(), CardError> {
+        let prof = times.on;
+        let hidden = self.config.hidden;
+        let kv_width = self.config.kv_heads * self.config.head_size;
+        for number in blocks {
+            let is_swa = self.config.is_swa[number];
+            match (&self.blocks[number], &mut sequence.states[number]) {
+                (PlacedBlock::Gpu(gb), BlockState::Gpu(kv)) => {
+                    let dev = gb.device;
+                    if *on_device != dev {
+                        let tx = Instant::now();
+                        let prev_dev_sync = *on_device;
+                        if *on_device >= 0 {
+                            let prev_s = self.scratches.iter().find(|s| s.device == *on_device).unwrap();
+                            get_floats(&prev_s.hidden, n * hidden, &mut self.room.found, &mut self.room.bytes)?;
+                        }
+                        let cur_s = self.scratches.iter_mut().find(|s| s.device == dev).unwrap();
+                        put_floats(&mut cur_s.hidden, &self.room.found, &mut self.room.bytes)?;
+                        *on_device = dev;
+                        if prof {
+                            let dt = tx.elapsed().as_secs_f64() * 1e3;
+                            if prev_dev_sync == 0 { times.gpu0_sync += dt; } else if prev_dev_sync == 1 { times.gpu1_sync += dt; }
+                        }
+                    }
+                    let tb = Instant::now();
+                    if let Some(guests) = &self.guests {
+                        if number == guests.lent[0] {
+                            guests.await_own()?;
+                        }
+                    }
+                    let s = self.scratches.iter_mut().find(|s| s.device == dev).unwrap();
+                    let kv_room = kv_room(&self.config, number, self.context) as u32;
+                    let kv_at = (if is_swa { start_pos - sequence.base } else { start_pos }) as u32;
+                    gb.run(&self.config, s, &kv.k, &kv.v, n, start_pos, kv_at, kv_room, is_swa)?;
+                    if let Some(guests) = &mut self.guests {
+                        if visit && number == guests.lent[LENT - 1] {
+                            guests.invite()?;
+                        }
+                    }
+
+                    if prof {
+                        let dt = tb.elapsed().as_secs_f64() * 1e3;
+                        if dev == 0 { times.gpu0 += dt; } else { times.gpu1 += dt; }
+                    }
+                    if trace.watches() {
+                        get_floats(&s.hidden, n * hidden, &mut self.room.found, &mut self.room.bytes)?;
+                        trace.see(0, number, "hidden", &self.room.found);
+                    }
+                }
+                (PlacedBlock::Cpu(_), BlockState::Cpu(st)) if visit => {
+                    let tb = Instant::now();
+                    let guests = self.guests.as_mut().unwrap();
+                    let i = guests.guests.iter().position(|guest| guest.number == number).unwrap();
+                    if *on_device != guests.device {
+                        if *on_device >= 0 {
+                            let prev_s = self.scratches.iter().find(|s| s.device == *on_device).unwrap();
+                            get_floats(&prev_s.hidden, n * hidden, &mut self.room.found, &mut self.room.bytes)?;
+                        }
+                        let s = self.scratches.iter_mut().find(|s| s.device == guests.device).unwrap();
+                        put_floats(&mut s.hidden, &self.room.found, &mut self.room.bytes)?;
+                        *on_device = guests.device;
+                    }
+                    let s = self.scratches.iter_mut().find(|s| s.device == guests.device).unwrap();
+                    let base = if is_swa { start_pos.saturating_sub(self.config.sliding_window) } else { 0 };
+                    if i == 0 && !guests.away {
+                        guests.invite()?;
+                    }
+                    let (keys, values) = (&guests.rooms[2], &guests.rooms[3]);
+                    put_from(keys, &st.keys[base * kv_width..], &mut self.room.bytes)?;
+                    put_from(values, &st.values[base * kv_width..], &mut self.room.bytes)?;
+                    let half = guests.half(i % 2);
+                    half.ready()?;
+                    let (kv_at, kv_room) = ((start_pos - base) as u32, (start_pos - base + n) as u32);
+                    guests.guests[i].block.run(&self.config, s, keys, values, n, start_pos, kv_at, kv_room, is_swa)?;
+                    half.used()?;
+                    guests.fetch(i + 2)?;
+                    get_floats(&s.k, n * kv_width, &mut self.room.x, &mut self.room.bytes)?;
+                    get_floats(&s.v, n * kv_width, &mut self.room.out, &mut self.room.bytes)?;
+                    st.extend(&self.room.x, &self.room.out);
+                    if i + 1 == guests.guests.len() {
+                        guests.bring_back()?;
+                    }
+                    times.guests += tb.elapsed().as_secs_f64() * 1e3;
+                    if trace.watches() {
+                        get_floats(&s.hidden, n * hidden, &mut self.room.found, &mut self.room.bytes)?;
+                        trace.see(0, number, "hidden", &self.room.found);
+                    }
+                }
+                (PlacedBlock::Cpu(cb), BlockState::Cpu(st)) => {
+                    if *on_device >= 0 {
+                        let tx = Instant::now();
+                        let prev_dev_sync = *on_device;
+                        let prev_s = self.scratches.iter().find(|s| s.device == *on_device).unwrap();
+                        get_floats(&prev_s.hidden, n * hidden, &mut self.room.found, &mut self.room.bytes)?;
+                        *on_device = -1;
+                        if prof {
+                            let dt = tx.elapsed().as_secs_f64() * 1e3;
+                            if prev_dev_sync == 0 { times.gpu0_sync += dt; } else if prev_dev_sync == 1 { times.gpu1_sync += dt; }
+                        }
+                    }
+                    let t0 = Instant::now();
+                    let x = apply_pre_norm(&self.room.found, &cb.attn_norm, hidden, self.config.epsilon);
+                    let t1 = Instant::now();
+                    let mut y = cb.attention.run(&self.config, workers, st, is_swa, &self.rope, &x);
+                    let t2 = Instant::now();
+                    apply_post_norm_residual(&mut self.room.found, &mut y, &cb.post_attention_norm, hidden, POST_NORM_EPS);
+                    let ffn_in = apply_pre_norm(&self.room.found, &cb.ffn_norm, hidden, self.config.epsilon);
+                    let t3 = Instant::now();
+                    let mut ffn_out = cb.ffn.run(&self.config, workers, &ffn_in);
+                    let t4 = Instant::now();
+                    apply_post_norm_residual(&mut self.room.found, &mut ffn_out, &cb.post_ffw_norm, hidden, POST_NORM_EPS);
+                    let t5 = Instant::now();
+                    if prof {
+                        times.cpu_norm += ((t1 - t0) + (t3 - t2) + (t5 - t4)).as_secs_f64() * 1e3;
+                        times.cpu_attn += (t2 - t1).as_secs_f64() * 1e3;
+                        times.cpu_ffn += (t4 - t3).as_secs_f64() * 1e3;
+                    }
+                    if trace.watches() {
+                        trace.see(0, number, "hidden", &self.room.found);
+                    }
+                }
+                _ => panic!("mismatched block placement and state"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Brings the hidden states back from a card to `room.found`.
+    #[unconfined]
+    fn fetch_hidden(&mut self, n: usize, on_device: &mut i32, times: &mut Times) -> Result<(), CardError> {
+        if *on_device >= 0 {
+            let began = Instant::now();
+            let s = self.scratches.iter().find(|s| s.device == *on_device).unwrap();
+            get_floats(&s.hidden, n * self.config.hidden, &mut self.room.found, &mut self.room.bytes)?;
+            let took = began.elapsed().as_secs_f64() * 1e3;
+            if *on_device == 0 { times.gpu0_sync += took; } else { times.gpu1_sync += took; }
+            *on_device = -1;
+        }
+        Ok(())
+    }
+
+    /// The tokens' embeddings, with an unweighted RMSNorm (M0 finding M1).
+    #[unconfined]
+    fn embed(&mut self, part: &[u32]) -> Result<(), CardError> {
+        let hidden = self.config.hidden;
+        self.room.rows.clear();
+        self.room.rows.extend(part.iter().map(|&t| t as u64));
+        self.room.found.clear();
+        self.files.add_rows("token_embd.weight", hidden, &self.room.rows, &mut self.room.bytes, &mut self.room.found)?;
+        norm_embeddings(&mut self.room.found, hidden, self.config.epsilon);
+        Ok(())
+    }
+
+    /// If the guests' card has the first blocks, another card the next ones, and all others are guests: where each part ends.
+    /// Then both cards can work at once, the first one a batch ahead.
+    fn two_parts(&self) -> Option<(usize, usize)> {
+        let guests = self.guests.as_ref()?;
+        let first = self.places.iter().take_while(|place| place.device == guests.device).count();
+        let other = self.places.get(first)?.device;
+        let second = first + self.places[first..].iter().take_while(|place| place.device == other).count();
+        let at_once = std::env::var("RATTLE_OVERLAP").map_or(true, |value| value != "0");
+        (at_once && other >= 0 && first > 0 && second + guests.guests.len() == self.config.blocks).then_some((first, second))
+    }
+}
+
+/// Milliseconds for `RATTLE_PROFILE`.
+#[derive(Default)]
+struct Times {
+    on: bool,
+    gpu0: f64,
+    gpu1: f64,
+    gpu0_sync: f64,
+    gpu1_sync: f64,
+    cpu_attn: f64,
+    cpu_ffn: f64,
+    cpu_norm: f64,
+    guests: f64,
+}
+
+/// Floats to the start of a buffer, as they lie in memory.
+#[unconfined]
+fn put_from(buffer: &Buffer, values: &[f32], bytes: &mut Vec<u8>) -> Result<(), CardError> {
+    bytes.clear();
+    bytes.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+    if buffer.write(0, bytes)? { Ok(()) } else { Err(CardError::Place("a guest's keys and values")) }
 }
 
 impl Engine for MuseGlimmer {
@@ -445,6 +863,22 @@ impl Engine for MuseGlimmer {
         let mut budget = Budget::new(ram as usize);
         if !budget.reserve(cpu_ram_needed as usize) {
             return Err(CardError::Place("not enough RAM for CPU overflow blocks and output weights"));
+        }
+
+        // The first card's last blocks lend their memory to the computer's blocks. All of them are then in RAM a second time.
+        let (mut lent, mut visiting): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+        let host = places.iter().map(|p| p.device).find(|&device| device >= 0);
+        if let Some(host) = host {
+            let own: Vec<usize> = (0..config.blocks).filter(|&number| places[number].device == host).collect();
+            let computers: Vec<usize> = (0..config.blocks).filter(|&number| places[number].device < 0).collect();
+            let wanted = std::env::var("RATTLE_GUESTS").map_or(true, |value| value != "0");
+            if wanted && own.len() >= LENT && !computers.is_empty() {
+                let last = own[own.len() - LENT..].to_vec();
+                let bytes: u64 = last.iter().chain(&computers).map(|&number| block_weight_bytes(&files, number) + 4096).sum();
+                if budget.reserve(bytes as usize) {
+                    (lent, visiting) = (last, computers);
+                }
+            }
         }
 
         // Allocate one GpuScratch per active GPU device.
@@ -533,7 +967,7 @@ impl Engine for MuseGlimmer {
             })
         };
 
-        let (r_gpu0, r_gpu1, r_other, r_cpu) = std::thread::scope(|s| {
+        let (r_gpu0, r_gpu1, r_other, r_cpu, r_pinned) = std::thread::scope(|s| {
             let cfg_ref = &config;
             let files_ref = &files;
             let h0 = s.spawn(|| load_gpu_pipelined(0, gpu0_ids));
@@ -554,7 +988,21 @@ impl Engine for MuseGlimmer {
                 }
                 Ok((out, t.elapsed().as_secs_f64()))
             });
-            (h0.join().unwrap(), h1.join().unwrap(), ho.join().unwrap(), hc.join().unwrap())
+            // Two threads for the blocks that a card fetches from RAM. Without them the processor does its blocks itself.
+            let (all, next) = (lent.iter().chain(&visiting).copied().collect::<Vec<usize>>(), std::sync::atomic::AtomicUsize::new(0));
+            let pinned = std::thread::scope(|inner| {
+                let one = || {
+                    let mut out: Vec<(usize, PinnedBlock)> = Vec::new();
+                    while let Some(&number) = all.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        out.push((number, PinnedBlock::load(cfg_ref, files_ref, number)?));
+                    }
+                    Ok::<_, CardError>(out)
+                };
+                let other = inner.spawn(one);
+                let mine = one();
+                (mine, other.join().unwrap())
+            });
+            (h0.join().unwrap(), h1.join().unwrap(), ho.join().unwrap(), hc.join().unwrap(), pinned)
         });
         let (v0, t_gpu0, st0, up0) = r_gpu0?;
         let (v1, t_gpu1, st1, up1) = r_gpu1?;
@@ -566,6 +1014,18 @@ impl Engine for MuseGlimmer {
             slots[i] = Some(b);
         }
         let blocks: Vec<PlacedBlock> = slots.into_iter().map(|b| b.unwrap()).collect();
+        let guests = match (host, r_pinned) {
+            (Some(host), (Ok(mut pinned), Ok(others))) if !lent.is_empty() => {
+                pinned.extend(others);
+                pinned.sort_by_key(|(number, _)| *number);
+                let (own, loaded) = pinned.into_iter().partition(|(number, _)| lent.contains(number));
+                Guests::new(&config, &blocks, host, own, loaded, context)?
+            }
+            _ => None,
+        };
+        if prof {
+            eprintln!("[profile open] guests: {:?}", guests.as_ref().map(|it| (it.guests.len(), it.from)));
+        }
         if prof {
             eprintln!(
                 "[profile open] blocks: gpu0={gpu0_n} ({t_gpu0:.2}s st={st0:.2}s up={up0:.2}s) gpu1={gpu1_n} ({t_gpu1:.2}s st={st1:.2}s up={up1:.2}s) cpu={cpu_n} ({t_cpu:.2}s) wall={:.2}s",
@@ -599,6 +1059,8 @@ impl Engine for MuseGlimmer {
                 vocabulary,
                 room: Room::new(sizes),
                 crossing,
+                guests,
+                next: Vec::new(),
             },
             None,
         ))
@@ -740,144 +1202,62 @@ impl Engine for MuseGlimmer {
             return Err(CardError::TooLong);
         }
         let hidden = self.config.hidden;
-        let q_width = self.config.heads * self.config.head_size;
-        let kv_width = self.config.kv_heads * self.config.head_size;
         self.room.scores.clear();
 
         let prof = std::env::var_os("RATTLE_PROFILE").is_some();
-        let total_chunks = tokens.chunks(self.batch).len();
-        for (chunk_idx, part) in tokens.chunks(self.batch).enumerate() {
+        let parts: Vec<&[u32]> = tokens.chunks(self.batch).collect();
+        let total_chunks = parts.len();
+        let room = kv_room_windowed(&self.config, self.context);
+        let ends = self.two_parts();
+        let mut ahead = false;
+        for (chunk_idx, &part) in parts.iter().enumerate() {
             let t_chunk = Instant::now();
-            let (mut ms_gpu0, mut ms_gpu1, mut ms_gpu0_sync, mut ms_gpu1_sync, mut ms_cpu_attn, mut ms_cpu_ffn, mut ms_cpu_norm) =
-                (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            let mut times = Times { on: prof, ..Times::default() };
             let n = part.len();
             let start_pos = sequence.tokens;
-            let held = start_pos - sequence.base;
-            if held + n > kv_room_windowed(&self.config, self.context) {
-                self.move_windows(sequence)?;
+            if let Some(guests) = &mut self.guests {
+                if guests.away {
+                    guests.bring_back()?;
+                }
             }
+            let from = self.guests.as_ref().map_or(usize::MAX, |guests| guests.from);
 
-            // 1. Embed on CPU + unweighted RMSNorm (M0 finding M1).
-            self.room.rows.clear();
-            self.room.rows.extend(part.iter().map(|&t| t as u64));
-            self.room.found.clear();
-            self.files.add_rows("token_embd.weight", hidden, &self.room.rows, &mut self.room.bytes, &mut self.room.found)?;
-            norm_embeddings(&mut self.room.found, hidden, self.config.epsilon);
-
-            // 2. Run 52 blocks across GPU 0 -> GPU 1 -> CPU RAM.
+            // 1. The blocks in order, card 0, card 1 and the processor. With many tokens the processor's are guests on a card.
             let mut on_device: i32 = -1;
-            for number in 0..self.config.blocks {
-                let is_swa = self.config.is_swa[number];
-                match (&self.blocks[number], &mut sequence.states[number]) {
-                    (PlacedBlock::Gpu(gb), BlockState::Gpu(kv)) => {
-                        let dev = gb.device;
-                        if on_device != dev {
-                            let tx = Instant::now();
-                            let prev_dev_sync = on_device;
-                            if on_device >= 0 {
-                                let prev_s = self.scratches.iter().find(|s| s.device == on_device).unwrap();
-                                get_floats(&prev_s.hidden, n * hidden, &mut self.room.found, &mut self.room.bytes)?;
-                            }
-                            let cur_s = self.scratches.iter_mut().find(|s| s.device == dev).unwrap();
-                            put_floats(&mut cur_s.hidden, &self.room.found, &mut self.room.bytes)?;
-                            on_device = dev;
-                            if prof {
-                                let dt = tx.elapsed().as_secs_f64() * 1e3;
-                                if prev_dev_sync == 0 { ms_gpu0_sync += dt; } else if prev_dev_sync == 1 { ms_gpu1_sync += dt; }
-                            }
-                        }
-                        let tb = Instant::now();
-                        let s = self.scratches.iter_mut().find(|s| s.device == dev).unwrap();
-                        let kv_room = kv_room(&self.config, number, self.context) as u32;
-                        let kv_at = (if is_swa { start_pos - sequence.base } else { start_pos }) as u32;
-                        kernels::rms_norm_weighted(&s.hidden, &gb.norms, gb.off_attn_norm, &s.normed, n as u32, hidden as u32, self.config.epsilon)?;
-                        gb.attn_q.multiply(&s.normed, 0, &mut s.ffn_gate, 0, n as u64)?;
-                        gb.attn_k.multiply(&s.normed, 0, &mut s.k, 0, n as u64)?;
-                        gb.attn_v.multiply(&s.normed, 0, &mut s.v, 0, n as u64)?;
-                        gb.attn_gate.multiply(&s.normed, 0, &mut s.ffn_up, 0, n as u64)?;
-
-                        kernels::qk_norm_rope(
-                            &s.ffn_gate, &gb.norms, gb.off_q_norm, n as u32, self.config.heads as u32, self.config.head_size as u32,
-                            start_pos as u32, self.config.epsilon, self.config.rope_base, is_swa,
-                        )?;
-                        kernels::qk_norm_rope(
-                            &s.k, &gb.norms, gb.off_k_norm, n as u32, self.config.kv_heads as u32, self.config.head_size as u32,
-                            start_pos as u32, self.config.epsilon, self.config.rope_base, is_swa,
-                        )?;
-                        kernels::kv_write(&s.k, &kv.k, n as u32, kv_at, kv_width as u32, kv_room)?;
-                        kernels::kv_write(&s.v, &kv.v, n as u32, kv_at, kv_width as u32, kv_room)?;
-                        kernels::attn_swa(
-                            &s.ffn_gate, &kv.k, &kv.v, &s.attn_out, n as u32, kv_at,
-                            self.config.heads as u32, self.config.kv_heads as u32, self.config.head_size as u32,
-                            self.config.sliding_window as u32, is_swa, kv_room,
-                        )?;
-                        kernels::gate_sigmoid(&s.attn_out, &s.ffn_up, (n * q_width) as u64)?;
-                        gb.attn_output.multiply(&s.attn_out, 0, &mut s.sub, 0, n as u64)?;
-                        kernels::post_norm_add(&s.hidden, &s.sub, &gb.norms, gb.off_post_attn, n as u32, hidden as u32, POST_NORM_EPS)?;
-
-                        kernels::rms_norm_weighted(&s.hidden, &gb.norms, gb.off_ffn_norm, &s.normed, n as u32, hidden as u32, self.config.epsilon)?;
-                        gb.ffn_gate.multiply(&s.normed, 0, &mut s.ffn_gate, 0, n as u64)?;
-                        gb.ffn_up.multiply(&s.normed, 0, &mut s.ffn_up, 0, n as u64)?;
-                        kernels::silu_mul(&s.ffn_gate, &s.ffn_up, (n * self.config.ffn_size) as u64)?;
-                        gb.ffn_down.multiply(&s.ffn_gate, 0, &mut s.sub, 0, n as u64)?;
-                        kernels::post_norm_add(&s.hidden, &s.sub, &gb.norms, gb.off_post_ffw, n as u32, hidden as u32, POST_NORM_EPS)?;
-
-                        if prof {
-                            let dt = tb.elapsed().as_secs_f64() * 1e3;
-                            if dev == 0 { ms_gpu0 += dt; } else { ms_gpu1 += dt; }
-                        }
-                        if trace.watches() {
-                            get_floats(&s.hidden, n * hidden, &mut self.room.found, &mut self.room.bytes)?;
-                            trace.see(0, number, "hidden", &self.room.found);
-                        }
-                    }
-                    (PlacedBlock::Cpu(cb), BlockState::Cpu(st)) => {
-                        if on_device >= 0 {
-                            let tx = Instant::now();
-                            let prev_dev_sync = on_device;
-                            let prev_s = self.scratches.iter().find(|s| s.device == on_device).unwrap();
-                            get_floats(&prev_s.hidden, n * hidden, &mut self.room.found, &mut self.room.bytes)?;
-                            on_device = -1;
-                            if prof {
-                                let dt = tx.elapsed().as_secs_f64() * 1e3;
-                                if prev_dev_sync == 0 { ms_gpu0_sync += dt; } else if prev_dev_sync == 1 { ms_gpu1_sync += dt; }
-                            }
-                        }
-                        let t0 = Instant::now();
-                        let x = apply_pre_norm(&self.room.found, &cb.attn_norm, hidden, self.config.epsilon);
-                        let t1 = Instant::now();
-                        let mut y = cb.attention.run(&self.config, workers, st, is_swa, &self.rope, &x);
-                        let t2 = Instant::now();
-                        apply_post_norm_residual(&mut self.room.found, &mut y, &cb.post_attention_norm, hidden, POST_NORM_EPS);
-                        let ffn_in = apply_pre_norm(&self.room.found, &cb.ffn_norm, hidden, self.config.epsilon);
-                        let t3 = Instant::now();
-                        let mut ffn_out = cb.ffn.run(&self.config, workers, &ffn_in);
-                        let t4 = Instant::now();
-                        apply_post_norm_residual(&mut self.room.found, &mut ffn_out, &cb.post_ffw_norm, hidden, POST_NORM_EPS);
-                        let t5 = Instant::now();
-                        if prof {
-                            ms_cpu_norm += ((t1 - t0) + (t3 - t2) + (t5 - t4)).as_secs_f64() * 1e3;
-                            ms_cpu_attn += (t2 - t1).as_secs_f64() * 1e3;
-                            ms_cpu_ffn += (t4 - t3).as_secs_f64() * 1e3;
-                        }
-                        if trace.watches() {
-                            trace.see(0, number, "hidden", &self.room.found);
-                        }
-                    }
-                    _ => panic!("mismatched block placement and state"),
+            let mut done = 0usize;
+            if ahead {
+                // The batch before let the cards begin with this one.
+                (on_device, done) = (self.places[ends.unwrap().0].device, ends.unwrap().1);
+                ahead = false;
+            } else {
+                if start_pos - sequence.base + n > room {
+                    self.move_windows(sequence)?;
+                }
+                self.embed(part)?;
+            }
+            // 2. While card 1 works on this batch, card 0 begins with the next one, unless the windows have to move before it.
+            if let (Some((first, second)), Some(next)) = (ends, parts.get(chunk_idx + 1)) {
+                let after = start_pos + n;
+                if n >= from && next.len() >= from && !trace.watches() && after - sequence.base + next.len() <= room {
+                    self.run_blocks(workers, sequence, done..second, n, start_pos, false, &mut on_device, &mut times, trace)?;
+                    done = second;
+                    let other = on_device;
+                    self.embed(next)?;
+                    let mut next_on = -1i32;
+                    self.run_blocks(workers, sequence, 0..first, next.len(), after, true, &mut next_on, &mut times, trace)?;
+                    self.fetch_hidden(next.len(), &mut next_on, &mut times)?;
+                    self.next.clear();
+                    self.next.extend_from_slice(&self.room.found);
+                    self.fetch_hidden(n, &mut on_device, &mut times)?;
+                    let s = self.scratches.iter_mut().find(|s| s.device == other).unwrap();
+                    put_floats(&mut s.hidden, &self.next, &mut self.room.bytes)?;
+                    let mut next_on = other;
+                    self.run_blocks(workers, sequence, first..second, next.len(), after, true, &mut next_on, &mut times, trace)?;
+                    ahead = true;
                 }
             }
-
-            if on_device >= 0 {
-                let tx = Instant::now();
-                let prev_dev_sync = on_device;
-                let prev_s = self.scratches.iter().find(|s| s.device == on_device).unwrap();
-                get_floats(&prev_s.hidden, n * hidden, &mut self.room.found, &mut self.room.bytes)?;
-                if prof {
-                    let dt = tx.elapsed().as_secs_f64() * 1e3;
-                    if prev_dev_sync == 0 { ms_gpu0_sync += dt; } else if prev_dev_sync == 1 { ms_gpu1_sync += dt; }
-                }
-            }
+            self.run_blocks(workers, sequence, done..self.config.blocks, n, start_pos, n >= from, &mut on_device, &mut times, trace)?;
+            self.fetch_hidden(n, &mut on_device, &mut times)?;
 
             // 3. Final RMSNorm + output head + logit scale + softcap.
             let t_out = Instant::now();
@@ -900,12 +1280,16 @@ impl Engine for MuseGlimmer {
                 self.room.scores.extend_from_slice(&logits);
             }
             if prof && (n > 1 || start_pos < 53) {
-                let ms_cpu = ms_cpu_attn + ms_cpu_ffn + ms_cpu_norm;
+                let ms_cpu = times.cpu_attn + times.cpu_ffn + times.cpu_norm;
                 eprintln!(
-                    "[profile read n={n} pos={start_pos}] total={:.1}ms | gpu0={:.1}ms(L={ms_gpu0:.1}) gpu1={:.1}ms(L={ms_gpu1:.1}) | cpu={ms_cpu:.1}ms(attn={ms_cpu_attn:.1} ffn={ms_cpu_ffn:.1} norm={ms_cpu_norm:.1}) | out={:.1}ms",
+                    "[profile read n={n} pos={start_pos}] total={:.1}ms | gpu0={:.1}ms gpu1={:.1}ms | cpu={ms_cpu:.1}ms(attn={:.1} ffn={:.1} norm={:.1}) guests={:.1}ms | out={:.1}ms",
                     t_chunk.elapsed().as_secs_f64() * 1e3,
-                    ms_gpu0 + ms_gpu0_sync,
-                    ms_gpu1 + ms_gpu1_sync,
+                    times.gpu0 + times.gpu0_sync,
+                    times.gpu1 + times.gpu1_sync,
+                    times.cpu_attn,
+                    times.cpu_ffn,
+                    times.cpu_norm,
+                    times.guests,
                     t_out.elapsed().as_secs_f64() * 1e3
                 );
             }

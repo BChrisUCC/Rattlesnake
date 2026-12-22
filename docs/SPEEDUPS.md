@@ -13,7 +13,10 @@ Ordered by value for the work. Sketches for unbuilt items are **not compiled or 
 | 6 | Parallel single-pass load, fast exact sampling, async `move_in` | Cold load, decode sampling, H2D overlap | Medium | **Done** (2026-12-21: Qwen4 load 20.7 → 8.7–9.7 s & -2.5 GiB RAM, NemoChonk 23.2 → 14.1–18.4 s; 132/132 exact sampling) |
 | 7 | Muse Glimmer hybrid tuning (SWAR `Q6_K`, 8-way CPU prefill, pipelined load) | Load, prefill, decode | Medium | **Done** (2026-12-21: load 11.1–11.6 → 5.1 s, prefill 14.0 → 24.9–28.0 tok/s, decode 3.9 → 4.9–5.0 tok/s; 0 swap) |
 | 8 | Muse Glimmer: small sliding KV memory for the 39 windowed blocks | Writing and reading with long contexts | Medium | **Done** (2026-12-22: at `--ctx-size 32768` 9 blocks left on the CPU, 3.6 → 4.4 tok/s) |
-| 9 | Muse Glimmer: draft with the `dflash` model beside it | Writing | Large | **Open**, needs the owner's decision, since draft models are out of scope in `PROMPT.md` |
+| 9 | Muse Glimmer: draft with the `dflash` model beside it | Writing | Large | **Open**, needs the owner's decision, since draft models are out of scope in `PROMPT.md`. Measured 2026-12-22, see "Drafting for Muse Glimmer" |
+| 10 | Muse Glimmer: the card does the processor's blocks while a prompt is read | Reading prompts | Medium | **Done** (2026-12-22: 513 tokens at 24.2 → 74.4 tok/s with `--ctx-size 32768`) |
+| 11 | Muse Glimmer: both cards work at the same time on different parts of a prompt | Reading long prompts | Medium | **Done** (2026-12-22: 3,000 tokens at 50.8 → 89.4 tok/s, the same bits) |
+| 12 | Card kernels for 9 to 31 tokens | Short prompts, new turns of a chat | Small | **Open**. For Muse Glimmer, 16 tokens take the cards three times as long as 8. It changes the rounding, so all three models need the gates again |
 
 ## 1. Keep the conversation between requests
 
@@ -151,3 +154,18 @@ texts longer than one batch, through `tools/capped.sh`, and run the gates again.
   - *Cache policy on `tests/golden/nemochonk/experts.npz` (65 slots):* Current `HALF_LIFE = 128.0` achieves 43.97% hit rate at 0.58 copies/block/tok, outperforming SLRU 80/20 (43.11% at 0.97 copies) and next-token co-activation prefetch (40.71% at 1.00 copies).
   - *Hyper-connection fusion:* `nsys` Qwen4 decode profile shows `mix_sum` is <0.3 ms/tok total (19.55 ms/tok overall, 49.9 tok/s).
   - *`KV=f32` vs `KV=f16` (Qwen4, 16K context):* `f32` 56.5 tok/s write (63.3 read), `f16` 49.2 tok/s write (79.6 read); `f16` remains a VRAM-capacity tradeoff at long context.
+
+## Drafting for Muse Glimmer
+Measured on 2026-12-22 with llama.cpp `0e66caddc` (`--spec-type draft-dflash --spec-draft-n-max 15`), 160 tokens for each question. The draft and the output head ran on the processor, so llama.cpp's own speeds there say nothing about ours.
+
+| Question | Temperature | Tokens for each check by the big model |
+|---|---|---|
+| Code | 0 / 1 | 4.08 / 3.79 |
+| Explanation | 0 / 1 | 3.29 / 2.94 |
+| Story | 0 / 1 | 3.22 / 3.24 |
+| Arithmetic | 0 | 6.91 |
+| JSON list | 0 | 3.88 |
+| German | 0 | 3.46 |
+
+Our engine takes 185 ms for the blocks of 1 token, 345 ms for 4 and 503 ms for 8 (17 / 26 / 9 blocks), and the output head comes on top.
+**Estimate, not a measurement:** with 3 drafted tokens about 5 tok/s instead of 4.4 on ordinary text, and 6 to 7 on arithmetic. It takes off what the draft (1.75 GiB) displaces from the cards. Faster card kernels for 2 to 8 tokens would raise it.

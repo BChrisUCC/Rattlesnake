@@ -58,6 +58,8 @@ trust.
   sizes only. `Pinned` keeps a shared handle to the bytes, so nothing can change or free them while they are pinned, and its drop waits
   for the copies. That a half of the guest slots is written only after the kernels that read it, and read only after its copies,
   depends on the order of the calls in `engine/cards/src/grouped.rt` and on deferred `Scratch.pending_move` synchronization in `engine/cards/src/cached.rt`. It is tested through the models' gates and slot read-backs (`tests/cards:check`, 8,164 slots verified with 0 wrong bytes), not proved.
+- Muse Glimmer's guests overwrite the memory of card 0's last 4 blocks while kernels run. That no kernel reads them too early or too late depends on the order of the calls in
+  `Guests` (`engine/cards/src/muse_glimmer_pass.rt`). It is tested through the model's gates and `tests/cards:back`, not proved.
 - **`keep_to` and `lock_memory`** (the shim's `sched_setaffinity` and `mlockall`) only change where threads run and whether
   memory can be swapped out. If Linux refuses the lock, the program warns and goes on.
 - **The caches in 16 and 8 bits** (`shim_store`, `shim_attend`): the buffers' sizes are checked before the call. The shim

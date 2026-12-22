@@ -83,6 +83,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-21 | Muse Glimmer 1.5 — Hybrid Performance Tuning | **Done** | Coalesced SWAR `multiply_q6k_decode` (`KROWS=2` `sm_86`, `KROWS=4/8` `sm_60`) + deferred-scale `multiply_q80split`, AnTT-proved 8-way CPU `q8_0_x8`/`q6_k_x8`, packed `GpuBlock` norms & `GpuScratch` aliasing (`gpu0=17, gpu1=27, cpu=8`), 3-producer pipelined GPU load: load **11.1–11.6 s → 5.1 s**, prefill **14.0 → 24.9 tok/s (28.0 tok/s @ 262 tok)**, decode **3.9 → 4.9–5.0 tok/s**, 0 swap |
 | 2026-12-21 | Muse Glimmer 1.5 — Model gates (Milestone 7) | **Done** | 24 prompts, 5,271 tokens: worst cosine 0.9999961, top token 100%, perplexity +0.0001%; first 32 tokens 24 of 24; 10,000-token perplexity equal to 6 digits; chat format fixed, 0 of 3,000 conversations differ from the GGUF's template |
 | 2026-12-22 | Muse Glimmer 1.5 — Sliding KV memory | **Done** | The 39 windowed blocks keep 2,816 tokens on the cards instead of the whole context: at `--ctx-size 32768` 3.6 → 4.4 tok/s; 24 prompts, a 4,000-token text, going back in a text, and the server and tool checks pass |
+| 2026-12-22 | Muse Glimmer 1.5 — Reading prompts on the cards | **Done** | While many tokens are read, card 0 also does the processor's 9 blocks, and both cards work at once: 3,000 tokens at 18.2 → 91.3 tok/s. All model gates and the server and tool checks pass again |
 
 ## Open issues / blockers (2026-12-22)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -98,7 +99,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 
 ## Next step (2026-12-22)
 All three models pass the model gates. The work is on the local branch `muse-glimmer-checkpoint`, not pushed. Open, for the owner to decide:
-1. Whether to build drafting with Muse Glimmer's `dflash` model (`docs/SPEEDUPS.md`, row 9). Draft models are out of scope in `PROMPT.md` so far, and the gain isn't measured.
+1. Whether to build drafting with Muse Glimmer's `dflash` model (`docs/SPEEDUPS.md`, row 9). Draft models are out of scope in `PROMPT.md` so far. Its guesses are measured, and the estimate is about 5 tok/s instead of 4.4 on ordinary text.
 2. Whether to copy Muse Glimmer's 24 GB file to the NVMe drive.
 
 ## Detailed chronological log
@@ -591,3 +592,20 @@ The model has no experts, so no tie was looked for and no state was skipped. 0 b
 - **Gates, both cards:** 24 prompts, top token 5,271 of 5,271, worst cosine 0.9999961, perplexity +0.0001%. A text of 4,000 tokens, over which the memory moves: top token 4,000 of 4,000, worst cosine 0.9999996, perplexity +0.0000%. The first-32-tokens and 10,000-token gates were not run again.
 - **Going back (`tests/cards:back`, now also for one-file models, 4,400 and 900 tokens, context 8,192):** back to the start, to a mark and from a copy, 0 scores have other bits. A mark within a batch differs by at most 1.717e-5, with the same top tokens. The test first ran out of card memory, as it held two texts at once; it now frees the first.
 - **Server, context 32,768, 16 threads:** `check_tools.py` 22 of 22 (19 minutes), `check_server.py` 44 of 44 in one run (12 minutes), `check_muse_glimmer_server.py` 6 of 6. 0 bytes in swap in the last one.
+
+### The cards do all of Muse Glimmer's blocks while a prompt is read (2026-12-22)
+Of the 5.0 s for the first 128 tokens of a prompt, the 9 blocks on the processor took 3.8 s (`--ctx-size 32768`). Two changes in `engine/cards/src/muse_glimmer_pass.rt`, no kernel or FFI change:
+
+1. **Guests:** from 16 tokens on, card 0 (PCIe 4.0 x16) fetches the processor's blocks from pinned RAM one after another. They go where its own last 4 blocks lie, which come back afterwards. Keys and values stay in RAM, and the card borrows them. On a card with a slow link (under 8 GB/s, measured at the start) it begins at 64 tokens. These 13 blocks are then in RAM a second time, about 6 GiB more. If the RAM isn't there, all stays as before.
+2. **Both cards at once:** card 0 begins with the next 128 tokens while card 1 still works on the ones before. Every few batches they wait for each other, when the windows move.
+
+| | Before | After |
+|---|---|---|
+| Guests: 513 tokens | 24.2 tok/s | 74.4 tok/s |
+| Both cards at once: 3,000 tokens (other work ran on the processor) | 50.8 tok/s | 89.4 tok/s |
+| Both changes: 3,000 tokens | 18.2 tok/s | 91.3 tok/s |
+
+- Writing doesn't change, since single tokens still go through the processor: 4.3 tok/s after 97 tokens. After 3,000 tokens it is 2.8 tok/s with and without the change, as the processor's attention runs on one thread.
+- **Both cards at once gives the same bits as taking turns**: scores after 3,000 tokens and after 3 more, compared with `cmp`.
+- **Gates:** 24 prompts, top token 5,271 of 5,271, worst cosine 0.9999961, perplexity +0.0001%. A text of 4,000 tokens: 4,000 of 4,000. 29 texts: 16,039 of 16,039, worst cosine at the end 0.9989309. Same first 32 tokens 24 of 24. 10,000 tokens: perplexity 3.897745 vs 3.897745 (the sample has `PROMPT.md` in it, which has changed). The gates watch each block or were run before the second change, so they cover the guests, and the comparison of bits covers the second change.
+- **Server, context 32,768, 16 threads, both changes:** `check_muse_glimmer_server.py` 6 of 6, `check_tools.py` 22 of 22 (15 minutes), `check_server.py` 44 of 44 (12 minutes, 0 bytes in swap). `tests/cards:back` passes: 0 scores have other bits after going back.
