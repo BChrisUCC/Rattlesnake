@@ -1,5 +1,5 @@
 // The mixture of experts. Experts lie in slots, and a map says which slot an expert has, if any.
-#include "formats.h"
+#include "pairs.h"
 #include "parts.h"
 #define NOWHERE 0xffffffffu
 
@@ -139,9 +139,123 @@ __global__ void outer(const uint8_t *downs, const uint32_t *slots, const float *
     }
 }
 
+// Half a warp has ROWS rows. See pairs.h.
+template <typename Format, bool GATED, int ROWS>
+__global__ void inner_pairs(const uint8_t *__restrict__ gates, const uint8_t *__restrict__ ups, const uint32_t *__restrict__ slots, const float *__restrict__ x, float *__restrict__ out, int blocks, int rows, int used, int room) {
+    typedef Pairs<Format> P;
+    uint32_t slot = slots[blockIdx.y];
+    int first = (blockIdx.x * (blockDim.x / 16) + threadIdx.x / 16) * ROWS, v = run_of<P::PAIR>(threadIdx.x % 16);
+    int columns = blocks * Format::len;
+    bool mine = slot < (uint32_t)room && first < rows;
+    size_t size = (size_t)blocks * Format::size, at = ((size_t)slot * rows + first) * size;
+    const float4 *in = (const float4 *)(x + (size_t)(blockIdx.y / used) * columns) + 2 * v;
+    float gate[ROWS][2] = {}, up[ROWS][2] = {};
+    if (mine) for (int start = 0; start < columns / 8; start += 32) {
+        float4 a = in[2 * start], b = in[2 * start + 1], c = in[2 * start + 2 * P::PAIR], d = in[2 * start + 2 * P::PAIR + 1];
+        #pragma unroll
+        for (int k = 0; k < ROWS; k++) {
+            if (first + k >= rows) continue;
+            float low[8], high[8];
+            if (GATED) {
+                P::unpack(gates + at + k * size, start, v, low, high);
+                gate[k][0] = eight(low, a, b, gate[k][0]);
+                gate[k][1] = eight(high, c, d, gate[k][1]);
+            }
+            P::unpack(ups + at + k * size, start, v, low, high);
+            up[k][0] = eight(low, a, b, up[k][0]);
+            up[k][1] = eight(high, c, d, up[k][1]);
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < ROWS; k++) {
+        float one = GATED ? pair_sum<P::PAIR>(gate[k][0], gate[k][1]) : 0, two = pair_sum<P::PAIR>(up[k][0], up[k][1]);
+        if (mine && threadIdx.x % 16 == 0 && first + k < rows) out[(size_t)blockIdx.y * rows + first + k] = GATED ? one / (1.0f + expf(-one)) * two : clamp_squared(two);
+    }
+}
+
+// Each warp has an expert, and half of it ROWS numbers of the result.
+template <typename Format, int ROWS>
+__global__ void outer_pairs(const uint8_t *__restrict__ downs, const uint32_t *__restrict__ slots, const float *__restrict__ shares, const float *__restrict__ x, float *__restrict__ out, int blocks, int rows, int used, int room, int adds) {
+    typedef Pairs<Format> P;
+    __shared__ float share[8][2 * ROWS];
+    int columns = blocks * Format::len, warp = threadIdx.x / 32, warps = blockDim.x / 32, half = threadIdx.x / 16 % 2, first = (blockIdx.x * 2 + half) * ROWS;
+    int v = run_of<P::PAIR>(threadIdx.x % 16);
+    size_t size = (size_t)blocks * Format::size;
+    float sum[ROWS] = {};
+    for (int u = warp; u < used; u += warps) {
+        size_t at = (size_t)blockIdx.y * used + u;
+        uint32_t slot = slots[at];
+        if (slot >= (uint32_t)room) continue;
+        const uint8_t *row = downs + ((size_t)slot * rows + first) * size;
+        const float4 *in = (const float4 *)(x + at * columns) + 2 * v;
+        float own[ROWS][2] = {};
+        if (first < rows) for (int start = 0; start < columns / 8; start += 32) {
+            float4 a = in[2 * start], b = in[2 * start + 1], c = in[2 * start + 2 * P::PAIR], d = in[2 * start + 2 * P::PAIR + 1];
+            #pragma unroll
+            for (int k = 0; k < ROWS; k++) {
+                if (first + k >= rows) continue;
+                float low[8], high[8];
+                P::unpack(row + k * size, start, v, low, high);
+                own[k][0] = eight(low, a, b, own[k][0]);
+                own[k][1] = eight(high, c, d, own[k][1]);
+            }
+        }
+        float by = shares[at];
+        #pragma unroll
+        for (int k = 0; k < ROWS; k++) sum[k] = fmaf(pair_sum<P::PAIR>(own[k][0], own[k][1]), by, sum[k]);
+    }
+    #pragma unroll
+    for (int k = 0; k < ROWS; k++) if (threadIdx.x % 16 == 0) share[warp][half * ROWS + k] = sum[k];
+    __syncthreads();
+    int k = threadIdx.x;
+    first = blockIdx.x * 2 * ROWS;
+    if (k < 2 * ROWS && first + k < rows) {
+        float all = share[0][k];
+        for (int w = 1; w < warps; w++) all += share[w][k];
+        size_t at = (size_t)blockIdx.y * rows + first + k;
+        out[at] = adds ? out[at] + all : all;
+    }
+}
+
 __global__ void gate_share(const float *scores, float *shares, int n) {
     int i = blockIdx.x * 32 + threadIdx.x;
     if (i < n) shares[i] = 1.0f / (1.0f + expf(-scores[i]));
+}
+
+// Whether `Pairs` can read a matrix: its runs come in fours of 8 times 8, and its bytes start where 16 can be loaded at once.
+template <typename Format> bool can_pair(const uint8_t *at, const Packed *it) {
+    return Pairs<Format>::PAIR && it->blocks * it->block_len % 256 == 0 && (uintptr_t)at % 16 == 0;
+}
+
+// Both ways give the same bits.
+template <typename Format, bool GATED>
+void start_inner(const Allocation *weights, const Packed *gates, const Packed *ups, uint32_t room, const Allocation *slots, const Allocation *x,
+                 const Allocation *out, uint32_t n, uint32_t used) {
+    const uint8_t *gate = place<uint8_t>(weights, gates->at), *up = place<uint8_t>(weights, ups->at);
+    if constexpr (Pairs<Format>::PAIR != 0) {
+        constexpr int ROWS = Rows<Format>::INNER, IN_ALL = 8 * ROWS;
+        if (can_pair<Format>(gate, gates) && can_pair<Format>(up, ups)) {
+            inner_pairs<Format, GATED, ROWS><<<dim3((ups->rows + IN_ALL - 1) / IN_ALL, n * used), 128>>>(gate, up, U(slots), F(x), F(out), ups->blocks, ups->rows, used, room);
+            return;
+        }
+    }
+    dim3 grid((ups->rows + 7) / 8, n * used);
+    if constexpr (GATED) inner<Format><<<grid, 256>>>(gate, up, U(slots), F(x), F(out), ups->blocks, ups->rows, used, room);
+    else inner_square<Format><<<grid, 256>>>(up, U(slots), F(x), F(out), ups->blocks, ups->rows, used, room);
+}
+
+template <typename Format>
+void start_outer(const Allocation *weights, const Packed *downs, uint32_t room, const Allocation *slots, const Allocation *shares, const Allocation *x,
+                 const Allocation *out, uint32_t n, uint32_t used, uint32_t adds) {
+    const uint8_t *down = place<uint8_t>(weights, downs->at);
+    if constexpr (Pairs<Format>::PAIR != 0) {
+        constexpr int ROWS = Rows<Format>::OUTER;
+        if (used > 1 && can_pair<Format>(down, downs)) {
+            outer_pairs<Format, ROWS><<<dim3((downs->rows + 2 * ROWS - 1) / (2 * ROWS), n), 256>>>(down, U(slots), F(shares), F(x), F(out), downs->blocks, downs->rows, used, room, adds);
+            return;
+        }
+    }
+    outer<Format><<<dim3(downs->rows, n), used == 1 ? 32 : 256>>>(down, U(slots), F(shares), F(x), F(out), downs->blocks, downs->rows, used, room, adds);
 }
 
 extern "C" {
@@ -166,9 +280,7 @@ uint32_t shim_inner(const Allocation *weights, const Packed *gates, const Packed
                     const Allocation *x, const Allocation *out, uint32_t n, uint32_t used) {
     if (gates->format != ups->format) return cudaErrorInvalidValue;
     START(weights)
-#define RUN(Format)                                                                                            \
-    (inner<Format><<<dim3((gates->rows + 7) / 8, n * used), 256>>>(place<uint8_t>(weights, gates->at), place<uint8_t>(weights, ups->at), U(slots), \
-         F(x), F(out), gates->blocks, gates->rows, used, room), cudaGetLastError())
+#define RUN(Format) (start_inner<Format, true>(weights, gates, ups, room, slots, x, out, n, used), cudaGetLastError())
     FOR_FORMAT(gates->format, gates->block_len, gates->block_size, RUN)
 #undef RUN
 }
@@ -176,9 +288,7 @@ uint32_t shim_inner(const Allocation *weights, const Packed *gates, const Packed
 uint32_t shim_inner_square(const Allocation *weights, const Packed *ups, uint32_t room, const Allocation *slots, const Allocation *x,
                            const Allocation *out, uint32_t n, uint32_t used) {
     START(weights)
-#define RUN(Format)                                                                                            \
-    (inner_square<Format><<<dim3((ups->rows + 7) / 8, n * used), 256>>>(place<uint8_t>(weights, ups->at), U(slots), F(x), F(out), ups->blocks, \
-         ups->rows, used, room), cudaGetLastError())
+#define RUN(Format) (start_inner<Format, false>(weights, ups, ups, room, slots, x, out, n, used), cudaGetLastError())
     FOR_FORMAT(ups->format, ups->block_len, ups->block_size, RUN)
 #undef RUN
 }
@@ -186,9 +296,7 @@ uint32_t shim_inner_square(const Allocation *weights, const Packed *ups, uint32_
 uint32_t shim_outer(const Allocation *weights, const Packed *downs, uint32_t room, const Allocation *slots, const Allocation *shares,
                     const Allocation *x, const Allocation *out, uint32_t n, uint32_t used, uint32_t adds) {
     START(weights)
-#define RUN(Format)                                                                                            \
-    (outer<Format><<<dim3(downs->rows, n), used == 1 ? 32 : 256>>>(place<uint8_t>(weights, downs->at), U(slots), F(shares), \
-         F(x), F(out), downs->blocks, downs->rows, used, room, adds), cudaGetLastError())
+#define RUN(Format) (start_outer<Format>(weights, downs, room, slots, shares, x, out, n, used, adds), cudaGetLastError())
     FOR_FORMAT(downs->format, downs->block_len, downs->block_size, RUN)
 #undef RUN
 }
