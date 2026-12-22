@@ -64,6 +64,20 @@ __global__ void inject(float *streams_of, const float *results, const float *sha
     for (int i = blockIdx.z * blockDim.x + threadIdx.x; i < hidden; i += gridDim.z * blockDim.x) to[i] = fmaf(results[(size_t)blockIdx.y * hidden + i], share, to[i]);
 }
 
+// `inject` and then `norm` of the streams in one kernel, for one token, with the same bits: a block has as many threads as for `norm`.
+__global__ void inject_norm(float *streams_of, const float *results, const float *shares, const float *weights, float *out, int size, float epsilon) {
+    __shared__ float share[16];
+    size_t at = (size_t)blockIdx.x * size;
+    float part = shares[blockIdx.x], sum = 0;
+    for (int i = threadIdx.x; i < size; i += blockDim.x) {
+        float v = fmaf(results[i], part, streams_of[at + i]);
+        streams_of[at + i] = v;
+        sum = fmaf(v, v, sum);
+    }
+    float by = 1.0f / sqrtf(block_sum(sum, share) / size + epsilon);
+    for (int i = threadIdx.x; i < size; i += blockDim.x) out[at + i] = streams_of[at + i] * by * weights[at + i];
+}
+
 // Each thread has one channel. `recent` holds the inputs of the (kernel - 1) * step tokens before, the oldest first.
 __global__ void convolve(const float *x, int stride, float *recent, const float *weights, float *out, int n, int wide, int kernel, int step) {
     int c = blockIdx.x * blockDim.x + threadIdx.x, before = (kernel - 1) * step;
@@ -501,6 +515,13 @@ uint32_t shim_mix_sum(const Allocation *gates, const Allocation *normed, const A
 uint32_t shim_inject(const Allocation *to, const Allocation *results, const Allocation *shares, uint32_t n, uint32_t streams, uint32_t hidden) {
     START(to)
     inject<<<dim3(streams, n, 8), 256>>>(F(to), F(results), F(shares), streams, hidden);
+    return cudaGetLastError();
+}
+
+uint32_t shim_inject_norm(const Allocation *to, const Allocation *results, const Allocation *shares, const Allocation *weights,
+                          const Allocation *out, uint32_t streams, uint32_t hidden, float epsilon) {
+    START(to)
+    inject_norm<<<streams, 512>>>(F(to), F(results), F(shares), F(weights), F(out), hidden, epsilon);
     return cudaGetLastError();
 }
 

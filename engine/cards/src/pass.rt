@@ -321,14 +321,15 @@ impl Cards {
         let (n, before) = (tokens.len(), sequence.tokens);
         look_up(config, model, &mut sequence.before, tokens, room)?;
         counts.tick(0, "0 read the token's rows from disk")?;
-        let fixed = Fixed { config, kept: self.kept, context: self.context };
+        let fixed = Fixed { config, last: &self.last, kept: self.kept, context: self.context };
         let mut first = 0;
         let mut card = 0;
+        let mut is_normed = false;
         while first < self.blocks.len() {
             card = self.blocks[first].card;
             let many = self.blocks[first..].iter().take_while(|block| block.card == card).count();
             set_turns(config, model, before, n, &mut self.scratch[card], room)?;
-            run(&fixed, &mut self.blocks[first..first + many], first, &sequence.states[first..first + many], &sequence.recent, &mut self.scratch[card], room,
+            is_normed = run(&fixed, &mut self.blocks[first..first + many], first, &sequence.states[first..first + many], &sequence.recent, &mut self.scratch[card], room,
                 counts, Some(&mut *workers), trace, n, before, wanted > 0)?;
             first += many;
             if first < self.blocks.len() {
@@ -341,7 +342,7 @@ impl Cards {
             return Ok(());
         }
         let s = &mut self.scratch[card];
-        self.last.run(config, s, n)?;
+        self.last.run(config, s, n, is_normed)?;
         if trace.watches() { trace.see(0, config.blocks, "final", &get(&s.x, n * config.hidden)?); }
         add_scores(&self.output, &s.x, n, wanted, config.hidden, self.vocabulary, &mut self.scores, &mut self.made, &mut room.bytes)?;
         counts.tick(0, "a output")
@@ -354,7 +355,7 @@ impl Cards {
         let model = &*model;
         let config = &self.config;
         let wide = config.hidden * config.streams;
-        let fixed = Fixed { config, kept: self.kept, context: self.context };
+        let fixed = Fixed { config, last: &self.last, kept: self.kept, context: self.context };
         let (near, far) = (self.blocks[0].card, self.blocks[cut].card);
         let (near_blocks, far_blocks) = self.blocks.split_at_mut(cut);
         let (near_states, far_states) = sequence.states.split_at(cut);
@@ -389,10 +390,10 @@ impl Cards {
                     let n = tokens.len();
                     let far_before = near_before - n;
                     set_turns(config, model, far_before, n, far_scratch, far_room)?;
-                    run(&fixed, far_blocks, cut, far_states, recent, far_scratch, far_room, &mut far_counts, None,
+                    let is_normed = run(&fixed, far_blocks, cut, far_states, recent, far_scratch, far_room, &mut far_counts, None,
                         &mut Blind, n, far_before, wanted > 0)?;
                     if wanted > 0 {
-                        last.run(config, far_scratch, n)?;
+                        last.run(config, far_scratch, n, is_normed)?;
                         add_scores(output, &far_scratch.x, n, wanted, config.hidden, vocabulary, scores, made, &mut far_room.bytes)?;
                     }
                     Ok(())
@@ -417,6 +418,7 @@ impl Cards {
 /// What all blocks share.
 struct Fixed<'a> {
     config: &'a Config,
+    last: &'a Mixer,
     kept: [Kept; 2],
     context: usize,
 }
@@ -465,12 +467,12 @@ fn set_turns(config: &Config, model: &Model, before: usize, n: usize, scratch: &
 }
 
 /// Runs blocks that are on one card and follow each other, from `room.streams` to the card's streams. `first` is the first one's number.
-/// Without `workers`, the card has to do all of the work.
+/// Without `workers`, the card has to do all of the work. The result says whether the last mixer's norm is done too.
 #[unconfined]
 fn run(
     fixed: &Fixed, blocks: &mut [Block], first: usize, states: &[State], recent_inputs: &Buffer, s: &mut Scratch, room: &mut Room, counts: &mut Counts,
     workers: Option<&mut Workers>, trace: &mut impl Trace, n: usize, before: usize, last: bool,
-) -> Result<(), CardError> {
+) -> Result<bool, CardError> {
     let mut workers = workers;
     let config = fixed.config;
     let wide = config.hidden * config.streams;
@@ -483,7 +485,9 @@ fn run(
     let (h, s4) = (config.hidden as u32, config.streams as u32);
     put_floats(&mut s.streams, &room.streams, &mut room.bytes)?;
     counts.tick(device, "1 cross over")?;
-    for (at, block) in blocks.iter_mut().enumerate() {
+    let mut is_normed = false;
+    for at in 0..blocks.len() {
+        let Some((block, later)) = blocks[at..].split_first_mut() else { break };
         let number = first + at;
         if let Some(table) = &block.table {
             put_floats(&mut s.found, &room.found, &mut room.bytes)?;
@@ -492,7 +496,7 @@ fn run(
             layers::add(&s.streams, &s.gated, (n * wide) as u32)?;
         }
         counts.tick(device, "2 table")?;
-        block.before_memory.run(config, s, n)?;
+        block.before_memory.run(config, s, n, is_normed)?;
         counts.tick(device, "3 mixers")?;
         if watches {
             trace.see(0, number, "hc_attn/out", &get(&s.x, n * config.hidden)?);
@@ -507,8 +511,8 @@ fn run(
         }
         counts.tick(device, if config.is_recurrent[number] { "4 recurrent" } else { "5 attention" })?;
         if watches { trace.see(0, number, "mixer/out", &get(&s.y, n * config.hidden)?); }
-        layers::inject(&s.streams, &s.y, &s.shares, n as u32, s4, h)?;
-        block.before_experts.run(config, s, n)?;
+        if n == 1 { block.before_experts.inject(config, s)?; } else { layers::inject(&s.streams, &s.y, &s.shares, n as u32, s4, h)?; }
+        block.before_experts.run(config, s, n, n == 1)?;
         counts.tick(device, "3 mixers")?;
         if watches {
             trace.see(0, number, "hc_ffn/out", &get(&s.x, n * config.hidden)?);
@@ -581,10 +585,23 @@ fn run(
         }
         counts.tick(device, "9 moving experts")?;
         if watches { trace.see(0, number, "ffn/out", &get(&s.y, n * config.hidden)?); }
-        layers::inject(&s.streams, &s.y, &s.shares, n as u32, s4, h)?;
+        // A table changes the streams again before the next mixer, so that one can't start here.
+        let next = match later.first() {
+            Some(next) if next.table.is_none() => Some(&next.before_memory),
+            None if last && number + 1 == config.blocks => Some(fixed.last),
+            _ => None,
+        };
+        is_normed = false;
+        match next {
+            Some(next) if n == 1 => {
+                next.inject(config, s)?;
+                is_normed = true;
+            }
+            _ => layers::inject(&s.streams, &s.y, &s.shares, n as u32, s4, h)?,
+        }
         if watches { trace.see(0, number, "hidden", &get(&s.streams, n * wide)?); }
     }
-    Ok(())
+    Ok(is_normed)
 }
 
 /// The model together with its place on the cards.

@@ -54,6 +54,21 @@ mod shim {
                 × ((n * hidden) * 4 ≤ results.now.len)
                 × ((n * streams) * 4 ≤ shares.now.len)
             };
+        /// `shim_inject` and then `shim_norm` of the streams, for one token.
+        pub safe fn shim_inject_norm(
+            to: &Allocation, results: &Allocation, shares: &Allocation, weights: &Allocation, out: &Allocation, streams: u32, hidden: u32, epsilon: f32,
+        ) -> u32
+            requires {
+                (results.now.device ≡ to.now.device)
+                × (shares.now.device ≡ to.now.device)
+                × (weights.now.device ≡ to.now.device)
+                × (out.now.device ≡ to.now.device)
+                × ((streams * hidden) * 4 ≤ to.now.len)
+                × (hidden * 4 ≤ results.now.len)
+                × (streams * 4 ≤ shares.now.len)
+                × ((streams * hidden) * 4 ≤ weights.now.len)
+                × ((streams * hidden) * 4 ≤ out.now.len)
+            };
         pub safe fn shim_convolve(
             x: &Allocation, stride: u32, recent: &Allocation, weights: &Allocation, out: &Allocation, n: u32, wide: u32, kernel: u32, step: u32,
         ) -> u32
@@ -298,6 +313,21 @@ pub fn inject(
         return Err(Refused::Place("inject"));
     }
     started(shim::shim_inject(&to.it, &results.it, &shares.it, n, streams, hidden))
+}
+
+/// `inject` and then `norm` of the streams, for one token, with the same bits.
+pub fn inject_norm(
+    to: &Buffer, results: &Buffer, shares: &Buffer, weights: &Buffer, out: &Buffer, streams: u32, hidden: u32, epsilon: f32,
+) -> Result<(), Refused> {
+    let fits = fits2(&to.it, to.it.device, streams as u64, hidden as u64)
+        && fits1(&results.it, to.it.device, hidden as u64)
+        && fits1(&shares.it, to.it.device, streams as u64)
+        && fits2(&weights.it, to.it.device, streams as u64, hidden as u64)
+        && fits2(&out.it, to.it.device, streams as u64, hidden as u64);
+    if !fits {
+        return Err(Refused::Place("inject_norm"));
+    }
+    started(shim::shim_inject_norm(&to.it, &results.it, &shares.it, &weights.it, &out.it, streams, hidden, epsilon))
 }
 
 /// Convolves each channel over the tokens, `step` tokens apart.

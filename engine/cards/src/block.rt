@@ -166,10 +166,19 @@ impl Mixer {
         })
     }
 
-    /// From the streams to `x` and `shares`.
-    pub fn run(&self, config: &Config, s: &mut Scratch, n: usize) -> Result<(), CardError> {
+    /// Adds one token's `y` to the streams, and starts this mixer with the norm of what they are then, in one kernel.
+    pub fn inject(&self, config: &Config, s: &Scratch) -> Result<(), CardError> {
+        let (streams, hidden) = (config.streams as u32, config.hidden as u32);
+        layers::inject_norm(&s.streams, &s.y, &s.shares, &self.norm, &s.normed, streams, hidden, config.epsilon)?;
+        Ok(())
+    }
+
+    /// From the streams to `x` and `shares`. With `is_normed`, `inject` has already done the first step.
+    pub fn run(&self, config: &Config, s: &mut Scratch, n: usize, is_normed: bool) -> Result<(), CardError> {
         let (tokens, streams, hidden, rank) = (n as u32, config.streams as u32, config.hidden as u32, config.low_rank as u32);
-        layers::norm(&s.streams, &self.norm, &s.normed, tokens, streams, hidden, config.epsilon)?;
+        if !is_normed {
+            layers::norm(&s.streams, &self.norm, &s.normed, tokens, streams, hidden, config.epsilon)?;
+        }
         // The last mixer makes no shares, but its low rank's scale is still the number of streams.
         let is_last = self.streams == 0;
         if n == 1 && self.down.can_mix_down() {
