@@ -429,6 +429,23 @@ impl Matrix {
         Matrix { buffer: buffer.clone(), it }
     }
 
+    /// This matrix and then the rows of `next`, if those lie right behind it in the same buffer and format. `None` if there are more
+    /// than 1024 rows together, since then the kernels could add up a row's products in another order than for each alone.
+    pub fn joined(&self, next: &Matrix) -> Option<Matrix> {
+        let (it, other) = (&self.it, &next.it);
+        let same = Arc::ptr_eq(&self.buffer, &next.buffer)
+            && it.format == other.format
+            && it.blocks == other.blocks
+            && it.block_len == other.block_len
+            && it.block_size == other.block_size;
+        let rows = it.rows.checked_add(other.rows)?;
+        if !same || rows > 1024 || it.at.checked_add(one_size(it)?)? != other.at {
+            return None;
+        }
+        let it = Packed { at: it.at, blocks: it.blocks, block_len: it.block_len, block_size: it.block_size, rows, format: it.format };
+        Some(Matrix { buffer: self.buffer.clone(), it })
+    }
+
     /// For a matrix of Q8_0 whose bytes went through `split`.
     pub fn is_split(self) -> Option<Matrix> {
         let mut own = self;
