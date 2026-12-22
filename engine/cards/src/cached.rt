@@ -18,6 +18,20 @@ const NOWHERE: u32 = u32::MAX;
 const FEW: u32 = 12;
 /// From this many bytes a second on, copying an expert to the card takes about as long as a single use on the CPU.
 const FAST: f64 = 10e9;
+/// Of so many experts that a single token misses, the card fetches this many while the CPU computes the others. A copy takes about as long
+/// as two experts on the CPU, so one of 2 to 6 is best (measured 2026-12-22: larger shares made NemoChonk slower, and one of 2 helps Qwen4).
+fn fetched_of(missing: usize) -> usize {
+    (missing + 3) / 5
+}
+
+/// The slots of a token's experts after some were fetched, among the block's own slots and among the guest slots.
+#[derive(Default)]
+pub struct Fetched {
+    pub own: Vec<u32>,
+    /// Empty if none is there.
+    pub guests: Vec<u32>,
+}
+
 /// A use counts half after this many tokens. Best or close to it for 60 to 240 slots in tools/cache_hits.py.
 const HALF_LIFE: f64 = 128.0;
 
@@ -39,8 +53,12 @@ pub struct Cached {
     pinned: Vec<Pinned>,
     /// From how many uses on a missing expert passes through the guest slots. The CPU takes those with fewer.
     least: u32,
+    /// The same for the batch that is read now, as `divide` set it.
+    now: u32,
     /// The uses of each expert, as `count_uses` found them.
     uses: Vec<u32>,
+    /// Whether the card fetches some of the experts that a single token misses.
+    fetches: bool,
 }
 
 impl Cached {
@@ -48,7 +66,7 @@ impl Cached {
     pub fn new(device: i32, count: usize, slots: usize, experts: Option<Experts>, guests: &Arc<Buffer>) -> Result<Cached, CardError> {
         let guests = match &experts { Some(experts) if slots < count => experts.like(guests, 2 * count as u32), _ => None };
         let cache = Cache::new(count, slots, HALF_LIFE);
-        let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count, guests, pinned: Vec::new(), least: 1, uses: vec![0; count] };
+        let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count, guests, pinned: Vec::new(), least: 1, now: 1, uses: vec![0; count], fetches: false };
         own.put_map(&mut Vec::new())?;
         if slots == count {
             own.cache = None;
@@ -97,8 +115,14 @@ impl Cached {
         if self.guests.is_some() {
             let speed = self.copy_speed(source)?;
             self.set_least(speed);
+            self.set_fetches(speed);
         }
         Ok(true)
+    }
+
+    /// Fetching pays only over a fast link.
+    pub fn set_fetches(&mut self, speed: f64) {
+        self.fetches = speed >= FAST && !self.pinned.is_empty();
     }
 
     fn put_map(&mut self, bytes: &mut Vec<u8>) -> Result<(), CardError> {
@@ -109,7 +133,7 @@ impl Cached {
     /// Sorts the uses of the experts that have a slot.
     pub fn sort(&self, chosen: &[u16], used: usize, sorted: &mut Sorted) {
         let guests = self.guests.as_ref().map_or(0, |guests| guests.room() as usize);
-        sorted.sort(chosen, used, self.count, guests, self.least, |expert| match &self.cache {
+        sorted.sort(chosen, used, self.count, guests, self.now, |expert| match &self.cache {
             Some(cache) => cache.slot(expert).map(|slot| slot as u32),
             None => Some(expert as u32),
         });
@@ -154,9 +178,41 @@ impl Cached {
         }
     }
 
+    /// Divides a batch's missing experts between the card and the CPU, so that both need about the same time. The CPU gets those with the
+    /// fewest uses: copying an expert to the card takes as long as 5/3 uses on the CPU (measured 2026-12-22: 19 and
+    /// 32.6 GB/s when both read the RAM). Without `helped`, the card does them all. It has to come before `needs_help`, `missing` and `sort`.
+    pub fn divide(&mut self, chosen: &[u16], helped: bool) {
+        self.now = self.least;
+        let (true, true, Some(cache)) = (helped, self.fetches, &self.cache) else { return };
+        self.uses.fill(0);
+        for &expert in chosen {
+            self.uses[expert as usize] += 1;
+        }
+        // How many missing experts have 1, 2, ... uses.
+        let mut with = [0u32; 32];
+        let mut card = 0;
+        for expert in 0..self.count {
+            let uses = self.uses[expert];
+            if uses > 0 && cache.slot(expert).is_none() {
+                card += 1;
+                if uses < 32 { with[uses as usize] += 1; }
+            }
+        }
+        let (mut cpu, mut best) = (0, card * 5);
+        for uses in 1..32u32 {
+            cpu += with[uses as usize] * uses;
+            card -= with[uses as usize];
+            let longest = (cpu * 3).max(card * 5);
+            if longest < best {
+                best = longest;
+                self.now = uses + 1;
+            }
+        }
+    }
+
     /// Whether the CPU computes an expert without a slot that has so many uses. `many` says whether the guest slots are in use.
     fn is_for_cpu(&self, uses: u32, many: bool) -> bool {
-        !many || self.guests.is_none() || uses < self.least
+        !many || self.guests.is_none() || uses < self.now
     }
 
     /// Whether the CPU has to compute one of the experts that were chosen.
@@ -199,6 +255,62 @@ impl Cached {
             }
         }
         uses.sort_unstable_by_key(|&(expert, token, _)| (expert, token));
+    }
+
+    /// Starts to copy some of a single token's missing experts to the card, and takes them out of `uses`, which `missing` made. The most
+    /// used ones get slots of their own if others are used less, and the others go to guest slots. False if the CPU keeps them all.
+    /// Before the kernels that use `fetched`, `Half { half: 0, .. }.ready()` has to be called.
+    #[unconfined]
+    pub fn fetch(
+        &mut self, chosen: &[u16], source: &impl Source, uses: &mut Vec<(usize, usize, f32)>, fetched: &mut Fetched, counts: &mut Counts,
+        bytes: &mut Vec<u8>,
+    ) -> Result<bool, CardError> {
+        fetched.guests.clear();
+        let mut guests = 0;
+        let many = fetched_of(uses.len());
+        let (true, Some(cache), Some(experts)) = (self.fetches && many > 0, &mut self.cache, &self.experts) else { return Ok(false) };
+        let room = self.guests.as_ref().map_or(0, |guests| guests.room() / 2);
+        let ahead = Half { device: self.map.device(), half: 0 };
+        ahead.begin()?;
+        let mut changes = 0;
+        for _ in 0..many {
+            let mut best = 0;
+            for at in 1..uses.len() {
+                if cache.score(uses[at].0) > cache.score(uses[best].0) { best = at; }
+            }
+            let expert = uses[best].0;
+            let change = cache.change_for(expert, 1.0, chosen);
+            if change.is_none() && guests == room { break; }
+            let own = source.expert(expert)?;
+            let gate = own.gate.as_ref().map(|gate| gate.bytes());
+            let put = match (change, &self.guests) {
+                (Some(change), _) => {
+                    cache.start(change);
+                    let put = experts.fill_ahead(change.slot as u32, gate, own.up.bytes(), own.down.bytes())?;
+                    if put { cache.finish(change); }
+                    changes += 1;
+                    put
+                }
+                (None, Some(slots)) => {
+                    if fetched.guests.is_empty() { fetched.guests.resize(chosen.len(), NOWHERE); }
+                    for (slot, &other) in fetched.guests.iter_mut().zip(chosen) {
+                        if other as usize == expert { *slot = guests; }
+                    }
+                    guests += 1;
+                    slots.fill_ahead(guests - 1, gate, own.up.bytes(), own.down.bytes())?
+                }
+                (None, None) => false,
+            };
+            if !put { return Err(CardError::Place("a slot")); }
+            // In the order of their numbers, as before.
+            uses.remove(best);
+        }
+        ahead.written()?;
+        fetched.own.clear();
+        fetched.own.extend(chosen.iter().map(|&expert| cache.slot(expert as usize).map_or(NOWHERE, |slot| slot as u32)));
+        if changes > 0 { self.put_map(bytes)?; }
+        counts.copies += changes;
+        Ok(true)
     }
 
     /// Moves up to `most` experts in, where others are used less. They go the fast way that the guests take, after all kernels so far.

@@ -9,7 +9,7 @@ use crate::grouped::{FROM, moves};
 use crate::engine::{Counts, Engine, Place, Split, crossings, cut, overlapping};
 use crate::pass::Blind;
 use crate::nemochonk_block::{Attention, Dense, Reader, Recurrent, Routing, State, Writer};
-use crate::room::{Room, Sizes, add_scores, get_floats, get_numbers, put_floats};
+use crate::room::{Room, Sizes, add_scores, get_floats, get_numbers, put_floats, send};
 use crate::nemochonk_scratch::Scratch;
 use crate::saved::{self, Copy, Mark, Rows, Snap};
 use compute::{Expert, Workers};
@@ -291,8 +291,8 @@ fn run(
 
         // Fetch routing metadata right after `routing.choose` (before the mixer) because synchronous D2H
         // on stream 0 would otherwise wait for the mixer to finish before CPU misses can even be discovered.
-        let mut misses = false;
-        if let Work::Experts { before, routing, experts, .. } = &mut block.work {
+        let (mut misses, mut fetched) = (false, false);
+        if let Work::Experts { before, routing, experts, pool, .. } = &mut block.work {
             before.mix(config, &s.streams, &s.early, n)?;
             if watches { trace.see(0, number, "routed", &get(&s.early, n * hidden)?); }
             routing.choose(config, s, &experts.map, n)?;
@@ -301,11 +301,13 @@ fn run(
                 get_numbers(&s.experts, n * used, &mut room.chosen, &mut room.bytes)?;
                 trace.chose(0, number, &room.chosen);
                 let gaps = experts.note(&room.chosen, used, counts);
+                if n >= FROM { experts.divide(&room.chosen, workers.is_some()); }
                 if gaps && experts.needs_help(&room.chosen, n >= FROM) {
                     get_floats(&s.shares, n * used, &mut room.shares, &mut room.bytes)?;
                     get_floats(&s.small, n * config.latent, &mut room.x, &mut room.bytes)?;
                     experts.missing(&room.chosen, &room.shares, used, n >= FROM, &mut room.uses);
                     misses = true;
+                    fetched = n == 1 && experts.fetch(&room.chosen, &Own(config, pool), &mut room.uses, &mut room.fetched, counts, &mut room.bytes)?;
                 }
             }
             counts.tick(device, "3 choices sent back")?;
@@ -347,11 +349,21 @@ fn run(
                         counts.streamed += room.sorted.streamed();
                         s.group.run(&room.sorted, own, experts.guests.as_ref(), &pool, &s.shares, &s.small, &s.inner, &s.sum, n, used, config.latent, false, &mut room.bytes)?;
                     } else {
+                        if fetched {
+                            gpu::Half { device, half: 0 }.ready()?;
+                            s.pending_move = false;
+                            send(&mut s.slots, room.fetched.own.iter().copied(), &mut room.bytes)?;
+                        }
                         own.run(&s.slots, &s.shares, &s.small, &s.inner, &s.sum, n as u32, used as u32, false)?;
+                        if let (true, Some(guests)) = (fetched && !room.fetched.guests.is_empty(), &experts.guests) {
+                            send(&mut s.slots, room.fetched.guests.iter().copied(), &mut room.bytes)?;
+                            guests.run(&s.slots, &s.shares, &s.small, &s.inner, &s.sum, n as u32, used as u32, true)?;
+                            gpu::Half { device, half: 0 }.used()?;
+                        }
                     }
                 }
                 counts.tick(device, "8 experts")?;
-                if misses {
+                if misses && !room.uses.is_empty() {
                     let Some(workers) = &mut workers else { return Err(CardError::Place("the CPU's share")) };
                     room.out.clear();
                     room.out.resize(room.x.len(), 0.0);
@@ -369,7 +381,7 @@ fn run(
                 if watches { trace.see(0, number, "ffn/out", &get(&s.y, n * hidden)?); }
                 output.add(config, &s.streams, &s.y, n)?;
                 counts.tick(device, "7 shared expert")?;
-                if experts.move_in(moves(n, last), &pool, counts, &mut room.bytes)? {
+                if !fetched && experts.move_in(moves(n, last), &pool, counts, &mut room.bytes)? {
                     s.pending_move = true;
                 }
                 counts.tick(device, "9 moving experts")?;
@@ -553,31 +565,21 @@ impl Engine for NemoChonk {
             pinned &= ok;
             blocks.push(block);
         }
-        let overlaps = std::env::var("RATTLE_OVERLAP").map_or(true, |text| text != "0");
-        if overlaps && cut(blocks.iter().map(|block| block.card)).is_some() {
-            for block in &mut blocks {
-                if let Work::Experts { experts, .. } = &mut block.work {
-                    experts.do_all();
-                }
+        let overlaps = std::env::var("RATTLE_OVERLAP").map_or(true, |text| text != "0") && cut(blocks.iter().map(|block| block.card)).is_some();
+        let mut speeds: Vec<Option<f64>> = vec![None; devices.len()];
+        for block in &mut blocks {
+            let card = block.card;
+            let Work::Experts { experts, pool, .. } = &mut block.work else { continue };
+            if experts.has_guests_pinned() {
+                let speed = match speeds[card] {
+                    Some(speed) => speed,
+                    None => experts.measure_speed(&Own(&config, pool))?,
+                };
+                speeds[card] = Some(speed);
+                experts.set_least(speed);
+                experts.set_fetches(speed);
             }
-        } else {
-            let mut speeds: Vec<Option<f64>> = vec![None; devices.len()];
-            for block in &mut blocks {
-                let card = block.card;
-                if let Work::Experts { experts, pool, .. } = &mut block.work {
-                    if experts.has_guests_pinned() {
-                        let speed = match speeds[card] {
-                            Some(speed) => speed,
-                            None => {
-                                let speed = experts.measure_speed(&Own(&config, pool))?;
-                                speeds[card] = Some(speed);
-                                speed
-                            }
-                        };
-                        experts.set_least(speed);
-                    }
-                }
-            }
+            if overlaps { experts.do_all(); }
         }
         let device = places[config.blocks - 1].device;
         let loader = Loader::new(&files, device, "output")?;
