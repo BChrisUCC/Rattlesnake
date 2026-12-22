@@ -284,10 +284,10 @@ uint32_t shim_delta_product(const Allocation *queries, const Allocation *keys, c
                             uint32_t value_size, uint32_t updates, float least, float epsilon) {
     REFUSE_IF(size % LANES || size > 256 || !value_size || size % value_size || !updates)
     START(queries)
-    if (size == 128 && value_size == 64 && n >= 8) {
+    if (size == 128 && value_size == 64) {
         delta_product_reg<128, 64><<<heads, 128>>>(F(queries), F(keys), F(values), F(gates), F(fades), F(corrects), F(memory), F(speed), F(bias), F(weights),
                                                    F(out), n, heads, updates, least, epsilon);
-    } else if (size == 128 && value_size == 128 && n >= 8) {
+    } else if (size == 128 && value_size == 128) {
         delta_product_reg<128, 128><<<heads, 128>>>(F(queries), F(keys), F(values), F(gates), F(fades), F(corrects), F(memory), F(speed), F(bias), F(weights),
                                                     F(out), n, heads, updates, least, epsilon);
     } else {

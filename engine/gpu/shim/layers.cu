@@ -472,7 +472,7 @@ uint32_t shim_delta(const Allocation *qkv, const Allocation *projected, const Al
     REFUSE_IF(!key_heads)
     START(qkv)
     uint32_t wide = (2 * key_heads + value_heads) * size;
-    if (size == 128 && n >= 8) {
+    if (size == 128) {
         delta_reg<128><<<value_heads, 128>>>(F(qkv), F(projected) + wide, wide + value_heads * size, F(rates), F(memory), F(fade), F(bias),
                                              F(weights), F(out), n, key_heads, value_heads, epsilon);
     } else {
