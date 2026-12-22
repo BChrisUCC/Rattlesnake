@@ -81,34 +81,47 @@ pub fn q5_k(block: &[u8; 176], x: &[f32; 256], totals: &[f32; 8], sum: f32x8) ->
     sum
 }
 
+#[inline(always)]
+fn sixteen(bytes: &[u8], start: usize) -> u8x16
+    requires { start + 16 ≤ length bytes.now }
+{
+    u8x16::from_slice(&bytes[start..start + 16])
+}
+
+/// Adds the product of sixteen 6-bit weights, which are 32 too large, with one scale to `sum`.
+#[inline(always)]
+fn add_sixes(sum: f32x8, weights: u8x16, x: &[f32], from: usize, scale: f32x8, by: u8) -> f32x8
+    requires { from + 16 ≤ length x.now }
+{
+    let q = weights.cast_signed() - i8x16::splat(32);
+    let own = small(q.extract::<0, 8>().cast::<i32>()) * at(x, from);
+    let own = small(q.extract::<8, 8>().cast::<i32>()).mul_add(at(x, from + 8), own);
+    times(scale, signed(by)).mul_add(own, sum)
+}
+
+/// The weights are put together as bytes, which takes fewer steps than as 32-bit numbers. Tables turn the two
+/// top bits of each weight into 0, 16, 32 or 48, since most shifts of bytes go one byte at a time.
 pub fn q6_k(block: &[u8; 210], x: &[f32; 256], sum: f32x8) -> f32x8 {
     let scale = half_at(block, 208);
-    let three = u32x8::splat(3);
-    let four = u32x8::splat(4);
-    let offset = i32x8::splat(32);
+    let first = u8x16::from_array([0, 16, 32, 48, 0, 16, 32, 48, 0, 16, 32, 48, 0, 16, 32, 48]);
+    let second = u8x16::from_array([0, 0, 0, 0, 16, 16, 16, 16, 32, 32, 32, 32, 48, 48, 48, 48]);
     let mut sum = sum;
     let mut part = 0;
     while part < 2 {
-        let mut run = 0;
-        while run < 4 {
-            let shift = u32x8::splat(run as u32 * 2);
-            let mut i = 0;
-            while i < 2 {
-                let mut own = f32x8::splat(0.0);
-                let mut j = 0;
-                while j < 2 {
-                    let bytes = eight(block, part * 64 + (run % 2) * 32 + i * 16 + j * 8);
-                    let tops = eight(block, 128 + part * 32 + i * 16 + j * 8);
-                    let bottom = if run < 2 { low(bytes) } else { high(bytes) };
-                    let q = (bottom | (((tops >> shift) & three) << four).cast_signed()) - offset;
-                    own = small(q).mul_add(at(x, part * 128 + run * 32 + i * 16 + j * 8), own);
-                    j += 1;
-                }
-                sum = times(scale, signed(block[192 + part * 8 + run * 2 + i])).mul_add(own, sum);
-                i += 1;
-            }
-            run += 1;
-        }
+        let (a0, a1) = (sixteen(block, part * 64), sixteen(block, part * 64 + 16));
+        let (b0, b1) = (sixteen(block, part * 64 + 32), sixteen(block, part * 64 + 48));
+        let (t0, t1) = (sixteen(block, 128 + part * 32), sixteen(block, 144 + part * 32));
+        let (l0, l1) = (t0 & u8x16::splat(15), t1 & u8x16::splat(15));
+        let (h0, h1) = (t0 >> u8x16::splat(4), t1 >> u8x16::splat(4));
+        let (from, by) = (part * 128, 192 + part * 8);
+        sum = add_sixes(sum, (a0 & u8x16::splat(15)) | first.swizzle_dyn(l0), x, from, scale, block[by]);
+        sum = add_sixes(sum, (a1 & u8x16::splat(15)) | first.swizzle_dyn(l1), x, from + 16, scale, block[by + 1]);
+        sum = add_sixes(sum, (b0 & u8x16::splat(15)) | second.swizzle_dyn(l0), x, from + 32, scale, block[by + 2]);
+        sum = add_sixes(sum, (b1 & u8x16::splat(15)) | second.swizzle_dyn(l1), x, from + 48, scale, block[by + 3]);
+        sum = add_sixes(sum, (a0 >> u8x16::splat(4)) | first.swizzle_dyn(h0), x, from + 64, scale, block[by + 4]);
+        sum = add_sixes(sum, (a1 >> u8x16::splat(4)) | first.swizzle_dyn(h1), x, from + 80, scale, block[by + 5]);
+        sum = add_sixes(sum, (b0 >> u8x16::splat(4)) | second.swizzle_dyn(h0), x, from + 96, scale, block[by + 6]);
+        sum = add_sixes(sum, (b1 >> u8x16::splat(4)) | second.swizzle_dyn(h1), x, from + 112, scale, block[by + 7]);
         part += 1;
     }
     sum

@@ -635,3 +635,10 @@ Writing fell from 4.3 tok/s after 97 tokens to 2.8 tok/s after 3,000. Two causes
 - `match` (`engine/gpu/shim/layers.cu`) read each key again for every head that shares it. Now it reads it once: 557 → 460 ms on the P100 for 4,097 tokens of Qwen4, two runs each 640.6 and 647.0 → 652.0 and 655.2 tok/s. Same bits: Qwen4 with `f32` (4,097 tokens), `f16` and `q8_0` keys (2,000 tokens), NemoChonk with `f32` (2,000 tokens).
 - **Two halves for prompts of 700 to 2,000 tokens don't pay**, since each batch copies the experts again. Tokens/s, two halves against one batch: Qwen4 414 / 443 (700), 480 / 491 (1,000), 554 / 529 (1,500), 599 / 536 (2,000); NemoChonk 255 / 300, 296 / 344, 353 / 382, 391 / 414.
 - What is left of the P100's time in Qwen4 is spread over many kernels, the largest being `grouped_inner<Q45K>` with 24%.
+
+### Muse Glimmer's output matrix on the processor (2026-12-22)
+- `q6_k` (`engine/kernels/src/products.rt`) puts 16 weights together as bytes with table lookups instead of 32-bit numbers. One core, data in RAM: 6.3–6.4 → 9.4–9.6 billion weights/s, the same bits.
+- `rattlenode`, `--ctx-size 32768`, 16 threads, 80 tokens written, two runs each, medians: output 35.9 and 37.0 → 31.6 and 31.7 ms, a whole token 215.9 and 213.3 → 208.8 and 209.1 ms (4.6 → 4.7 tok/s).
+- **The processor's 9 blocks are at the RAM's limit:** 4,364 MiB in 115 ms are 40 GB/s, and a plain read loop reaches 36 to 42 GB/s on this computer. Only fewer bytes on the processor, or a draft, make writing much faster.
+- **No other division of the blocks helps much:** the best order would leave 4,246 MiB there (-3%). Keys and values in 16 bits would leave 3,873 MiB (`docs/SPEEDUPS.md`, row 18).
+- **Checks:** `check_kernels.py` on the CPU 83 ok, 0 failed. Same bits in the scores of Muse Glimmer (97 tokens read, 47 written) and Qwen4 (301 read, 199 written). `check_muse_glimmer_server.py` 6 of 6.

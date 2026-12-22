@@ -99,6 +99,9 @@ induction over lists with its recursive call given to `omega`. The checker is
 - **Measured here (C, `bench/simd_speed`, one P core, data in L1, unproved O3 build):** `i32x8.cast::<f32>()` 1.1 billion
   numbers/s. Adding 0x4b400000 to the integer's bits, transmuting and subtracting 12582912.0 gives the same bits for
   |x| < 2^22, at 38 billion/s. FP32 dot 43 billion weights/s, a Q4_K-shaped 4-bit dot 25 billion weights/s. Never use the cast in a hot loop.
+- **Shifts of byte vectors (`u8x16`) can go one byte at a time** (2026-12-22): always when the size isn't a literal, and `<< 4` or `<< 2`
+  before a mask did too, which made a 6-bit product 2 to 2.5 times slower. `>> u8x16::splat(4)` is fast, and `swizzle_dyn` with a table
+  does the rest. C
 - There is no safe cast between a float vector and its bits. Use `convert.rt` in `engine/kernels`, which wraps
   `core::operations::transmute` and is proved by hand in `proofs/Casts.antt`. C
 - A horizontal `reduce_sum` at the end can make the optimizer split whole loops into lanes, which halved the speed of a
