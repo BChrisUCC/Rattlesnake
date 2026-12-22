@@ -3,10 +3,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use compute::Matrix;
-use files::{expect_at, open_gguf, read_exact_at};
+use files::{expect_at, expect_in_order, open_gguf, read_exact_at};
 use gguf::{Gguf, Quant, Tensor, check_shards};
 use memory::Budget;
 use std::fs::File;
+use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -33,7 +34,13 @@ pub fn rows_read() -> [u64; 3] {
     [READS.load(Ordering::Relaxed), BYTES.load(Ordering::Relaxed), NANOSECONDS.load(Ordering::Relaxed)]
 }
 
+/// Weights are read in parts of this size. Each is cleared just before, so it is still in the processor's cache when Linux writes to it.
+const PART: usize = 1 << 20;
+/// From this size on, a tensor is read through an opening of its own.
+const LARGE: usize = 8 << 20;
+
 pub struct Files {
+    paths: Vec<String>,
     files: Vec<File>,
     headers: Vec<Gguf>,
 }
@@ -55,7 +62,7 @@ impl Files {
         if headers.is_empty() || check_shards(&headers).is_err() {
             return Err(LoadError::BadShards);
         }
-        Ok(Files { files, headers })
+        Ok(Files { paths: paths.to_vec(), files, headers })
     }
 
     /// The first file's header, which has the tokenizer.
@@ -105,40 +112,75 @@ impl Files {
     }
 
     fn find(&self, name: &str) -> Result<(&File, Tensor), LoadError> {
-        for (file, header) in self.files.iter().zip(&self.headers) {
+        let (number, tensor) = self.place(name)?;
+        Ok((&self.files[number], tensor))
+    }
+
+    /// The number of the file that has this tensor.
+    fn place(&self, name: &str) -> Result<(usize, Tensor), LoadError> {
+        for (number, header) in self.headers.iter().enumerate() {
             if let Some(tensor) = header.tensor(name.as_bytes()) {
-                return Ok((file, tensor));
+                return Ok((number, tensor));
             }
         }
         Err(LoadError::Missing(String::from(name)))
     }
 
+    /// Opens a file once more. Linux keeps one place for reading ahead with each opening, and threads that share it disturb each
+    /// other. None if another file has this name by now.
+    #[unconfined]
+    fn open_again(&self, number: usize) -> Option<File> {
+        let Ok(file) = File::open(self.paths[number].as_str()) else { return None };
+        let Ok(now) = file.metadata() else { return None };
+        let Ok(first) = self.files[number].metadata() else { return None };
+        if now.dev() != first.dev() || now.ino() != first.ino() {
+            return None;
+        }
+        expect_in_order(&file);
+        Some(file)
+    }
+
+    /// Reads bytes of a file into new memory. `vec![0; size]` would take pages of 4 KiB for them, since the heap asks for no huge
+    /// pages for new zeros. With huge pages there are up to 512 times fewer page faults and pages to pin.
+    #[unconfined]
+    fn bytes(&self, number: usize, start: u64, size: usize) -> Option<Vec<u8>> {
+        let own = if size >= LARGE { self.open_again(number) } else { None };
+        let file = match &own { Some(file) => file, None => &self.files[number] };
+        let mut bytes: Vec<u8> = Vec::with_capacity(size);
+        while bytes.len() < size {
+            let done = bytes.len();
+            bytes.resize(done + PART.min(size - done), 0);
+            if read_exact_at(file, &mut bytes[done..], start + done as u64).is_err() {
+                return None;
+            }
+        }
+        Some(bytes)
+    }
+
     /// Reads a part of a tensor of this shape: the matrix with this number, of those that lie one after another.
     #[unconfined]
     pub fn part(&self, name: &str, columns: usize, rows: usize, count: usize, number: usize) -> Result<Matrix, LoadError> {
-        let (file, tensor) = self.find(name)?;
+        let (file, tensor) = self.place(name)?;
         if tensor.shape != [columns as u64, rows as u64, count as u64, 1] || number >= count {
             return Err(LoadError::WrongShape(String::from(name)));
         }
         let size = tensor.size as usize / count;
-        let mut bytes = vec![0u8; size];
-        match read_exact_at(file, &mut bytes, tensor.start + (number * size) as u64) {
-            Ok(()) => Ok(Matrix::new(tensor.quant, columns, rows, bytes)),
-            Err(_) => Err(LoadError::CantRead(String::from(name))),
+        match self.bytes(file, tensor.start + (number * size) as u64, size) {
+            Some(bytes) => Ok(Matrix::new(tensor.quant, columns, rows, bytes)),
+            None => Err(LoadError::CantRead(String::from(name))),
         }
     }
 
     /// The bytes of a tensor of this shape, still packed.
     #[unconfined]
     pub fn packed(&self, name: &str, columns: usize, rows: usize, count: usize) -> Result<(Quant, Vec<u8>), LoadError> {
-        let (file, tensor) = self.find(name)?;
+        let (file, tensor) = self.place(name)?;
         if tensor.shape != [columns as u64, rows as u64, count as u64, 1] {
             return Err(LoadError::WrongShape(String::from(name)));
         }
-        let mut bytes = vec![0u8; tensor.size as usize];
-        match read_exact_at(file, &mut bytes, tensor.start) {
-            Ok(()) => Ok((tensor.quant, bytes)),
-            Err(_) => Err(LoadError::CantRead(String::from(name))),
+        match self.bytes(file, tensor.start, tensor.size as usize) {
+            Some(bytes) => Ok((tensor.quant, bytes)),
+            None => Err(LoadError::CantRead(String::from(name))),
         }
     }
 

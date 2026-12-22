@@ -5,7 +5,7 @@ use crate::arrange::arrange;
 use crate::block::{Attention, CardError, Loader, Mixer, Recurrent, State, Table, get};
 use crate::cached::{Cached, Source};
 use crate::grouped::{FROM, moves};
-use crate::engine::{Counts, Engine, Place, Split, crossings, cut, overlapping};
+use crate::engine::{Counts, Engine, LOADERS, Place, Split, crossings, cut, load_order, overlapping};
 use crate::room::{Room, Sizes, add_scores, get_floats, get_numbers, put_floats, send};
 use crate::saved::{self, Copy, Mark, Rows, Snap};
 use crate::scratch::Scratch;
@@ -126,26 +126,25 @@ impl Cards {
         let guests_by_card = Arc::new(guests_by_card);
         let places_arc = Arc::new(places.to_vec());
         let devices_arc = Arc::new(devices.clone());
+        let order = Arc::new(load_order(places));
         let next = Arc::new(AtomicUsize::new(0));
         let results: Arc<Mutex<Vec<Option<Result<(Block, bool), CardError>>>>> =
             Arc::new(Mutex::new((0..config.blocks).map(|_| None).collect()));
-        let workers = 4usize.min(config.blocks.max(1));
+        let workers = LOADERS.min(config.blocks.max(1));
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
-            let (config, files, guests_by_card, places_arc, devices_arc, next, results) = (
+            let (config, files, guests_by_card, places_arc, devices_arc, order, next, results) = (
                 config.clone(),
                 files.clone(),
                 guests_by_card.clone(),
                 places_arc.clone(),
                 devices_arc.clone(),
+                order.clone(),
                 next.clone(),
                 results.clone(),
             );
             handles.push(std::thread::spawn(move || loop {
-                let number = next.fetch_add(1, Ordering::Relaxed);
-                if number >= config.blocks {
-                    break;
-                }
+                let Some(&number) = order.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
                 let load_one = || -> Result<(Block, bool), CardError> {
                     let place = &places_arc[number];
                     let card = devices_arc.iter().position(|&device| device == place.device).unwrap();
