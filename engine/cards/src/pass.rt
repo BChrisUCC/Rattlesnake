@@ -42,6 +42,8 @@ struct Block {
     before_experts: Mixer,
     router: Matrix,
     shared_gate: Matrix,
+    /// The router and the shared gate as one matrix, if they lie so.
+    gates: Option<Matrix>,
     shared: Experts,
     experts: Cached,
     pool: Arc<QwenPool>,
@@ -168,7 +170,7 @@ impl Cards {
                     };
                     let mut cached = Cached::new(place.device, config.experts, place.slots, gpu_experts, &guests_by_card[card])?;
                     let ok = cached.pin_memory(&Pool(&config, &pool))?;
-                    let block = Block {
+                    let mut block = Block {
                         card,
                         table: if number == config.table_block { Some(Table::read(&config, &loader, &name)?) } else { None },
                         before_memory: Mixer::read(&config, &loader, mixer("hc_attn"), config.streams)?,
@@ -180,10 +182,12 @@ impl Cards {
                         before_experts: Mixer::read(&config, &loader, mixer("hc_ffn"), config.streams)?,
                         router: loader.matrix(&name("ffn_gate_inp.weight"), config.hidden, config.experts)?,
                         shared_gate: loader.matrix(&name("ffn_gate_inp_shexp.weight"), config.hidden, 1)?,
+                        gates: None,
                         shared: loader.experts(&config, [name("ffn_gate_shexp.weight"), name("ffn_up_shexp.weight"), name("ffn_down_shexp.weight")], 1, &[0])?,
                         experts: cached,
                         pool,
                     };
+                    block.gates = block.router.joined(&block.shared_gate);
                     Ok((block, ok))
                 };
                 let res = load_one();
@@ -520,12 +524,18 @@ fn run(
         }
 
         let used = config.experts_used;
-        block.router.multiply(&s.x, 0, &mut s.router, 0, n as u64)?;
+        // For one token, the shared gate is the router's last row, with the same bits.
+        let gates = if n == 1 { block.gates.as_ref() } else { None };
+        gates.unwrap_or(&block.router).multiply(&s.x, 0, &mut s.router, 0, n as u64)?;
         if watches { trace.see(0, number, "router", &get(&s.router, n * config.experts)?); }
-        layers::route(&s.router, &block.experts.map, &s.experts, &s.slots, &s.expert_shares, n as u32, config.experts as u32, used as u32)?;
+        if gates.is_some() {
+            layers::route_gate(&s.router, &block.experts.map, &s.experts, &s.slots, &s.expert_shares, &s.shared_shares, config.experts as u32, used as u32)?;
+        } else {
+            layers::route(&s.router, &block.experts.map, &s.experts, &s.slots, &s.expert_shares, n as u32, config.experts as u32, used as u32)?;
+            block.shared_gate.multiply(&s.x, 0, &mut s.shared_scores, 0, n as u64)?;
+            layers::gate_share(&s.shared_scores, &s.shared_shares, n as u32)?;
+        }
         counts.tick(device, "6 router")?;
-        block.shared_gate.multiply(&s.x, 0, &mut s.shared_scores, 0, n as u64)?;
-        layers::gate_share(&s.shared_scores, &s.shared_shares, n as u32)?;
         block.shared.run(&s.zeros, &s.shared_shares, &s.x, &s.inner, &s.y, n as u32, 1, false)?;
         counts.tick(device, "7 shared expert")?;
         let pool = Pool(config, &block.pool);

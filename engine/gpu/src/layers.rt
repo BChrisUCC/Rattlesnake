@@ -214,6 +214,23 @@ mod shim {
                 × ((n * used) * 4 ≤ slots.now.len)
                 × ((n * used) * 4 ≤ shares.now.len)
             };
+        /// `shim_route` and `shim_gate_share` for one token. The score after those of the experts is the shared one's.
+        pub safe fn shim_route_gate(
+            scores: &Allocation, map: &Allocation, chosen: &Allocation, slots: &Allocation, shares: &Allocation, gate: &Allocation, experts: u32, used: u32,
+        ) -> u32
+            requires {
+                (map.now.device ≡ scores.now.device)
+                × (chosen.now.device ≡ scores.now.device)
+                × (slots.now.device ≡ scores.now.device)
+                × (shares.now.device ≡ scores.now.device)
+                × (gate.now.device ≡ scores.now.device)
+                × ((experts + 1) * 4 ≤ scores.now.len)
+                × (experts * 4 ≤ map.now.len)
+                × (used * 4 ≤ chosen.now.len)
+                × (used * 4 ≤ slots.now.len)
+                × (used * 4 ≤ shares.now.len)
+                × (1 * 4 ≤ gate.now.len)
+            };
         pub safe fn shim_gate_share(
             scores: &Allocation, shares: &Allocation, n: u32,
         ) -> u32
@@ -521,6 +538,22 @@ pub fn route(
         return Err(Refused::Place("route"));
     }
     started(shim::shim_route(&scores.it, &map.it, &chosen.it, &slots.it, &shares.it, n, experts, used))
+}
+
+/// `route` and `gate_share` in one kernel, for one token. The shared expert's score comes after those of the others.
+pub fn route_gate(
+    scores: &Buffer, map: &Buffer, chosen: &Buffer, slots: &Buffer, shares: &Buffer, gate: &Buffer, experts: u32, used: u32,
+) -> Result<(), Refused> {
+    let fits = fits1(&scores.it, scores.it.device, experts as u64+1)
+        && fits1(&map.it, scores.it.device, experts as u64)
+        && fits1(&chosen.it, scores.it.device, used as u64)
+        && fits1(&slots.it, scores.it.device, used as u64)
+        && fits1(&shares.it, scores.it.device, used as u64)
+        && fits1(&gate.it, scores.it.device, 1);
+    if !fits {
+        return Err(Refused::Place("route_gate"));
+    }
+    started(shim::shim_route_gate(&scores.it, &map.it, &chosen.it, &slots.it, &shares.it, &gate.it, experts, used))
 }
 
 /// The shared expert's share.

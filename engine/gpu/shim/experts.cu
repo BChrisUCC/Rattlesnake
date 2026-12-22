@@ -4,7 +4,7 @@
 #define NOWHERE 0xffffffffu
 
 // The best `used` experts of each token, the best first, and the lower number if two are equal. Their shares add up to 1.
-__global__ void route(const float *scores, const uint32_t *map, uint32_t *chosen, uint32_t *slots, float *shares, int experts, int used) {
+__global__ void route(const float *scores, const uint32_t *map, uint32_t *chosen, uint32_t *slots, float *shares, int experts, int used, float *gate) {
     __shared__ float share[8], cached[512];
     __shared__ uint64_t top[8];
     int tid = threadIdx.x, warp = tid / 32;
@@ -60,6 +60,8 @@ __global__ void route(const float *scores, const uint32_t *map, uint32_t *chosen
             slots[(size_t)blockIdx.x * used + u] = map[expert];
         }
     }
+    // For one token, the shared expert's score may come after those of the others. This is `gate_share`.
+    if (gate && tid == 0) *gate = 1.0f / (1.0f + expf(-own[experts]));
     if (tid < used) shares[(size_t)blockIdx.x * used + tid] = total > 0.0f ? first / total : 1.0f / (float)used;
 }
 
@@ -264,7 +266,16 @@ uint32_t shim_route(const Allocation *scores, const Allocation *map, const Alloc
                     uint32_t n, uint32_t experts, uint32_t used) {
     if (used > 256 || used > experts) return cudaErrorInvalidValue;
     START(scores)
-    route<<<n, 256>>>(F(scores), U(map), U(chosen), U(slots), F(shares), experts, used);
+    route<<<n, 256>>>(F(scores), U(map), U(chosen), U(slots), F(shares), experts, used, nullptr);
+    return cudaGetLastError();
+}
+
+// For one token whose scores end with the shared expert's. `gate` gets its share.
+uint32_t shim_route_gate(const Allocation *scores, const Allocation *map, const Allocation *chosen, const Allocation *slots, const Allocation *shares,
+                         const Allocation *gate, uint32_t experts, uint32_t used) {
+    if (used > 256 || used > experts) return cudaErrorInvalidValue;
+    START(scores)
+    route<<<1, 256>>>(F(scores), U(map), U(chosen), U(slots), F(shares), experts, used, F(gate));
     return cudaGetLastError();
 }
 
