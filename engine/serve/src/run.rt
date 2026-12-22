@@ -285,6 +285,7 @@ fn answer<'a, E: Engine>(
     let known = found.scores;
     let first = start.elapsed().as_secs_f64();
     let begun = Instant::now();
+    let (read_uses, read_misses) = (present.engine.counts().uses, present.engine.counts().misses);
     sampler.reset(job.settings, job.seed);
     let mut passes = 0;
     let mut draft_attempted = 0u64;
@@ -445,6 +446,7 @@ fn answer<'a, E: Engine>(
     }
     let writing = begun.elapsed().as_secs_f64();
     let _ = job.events.send(Event::End(end));
+    let (wrote_uses, wrote_misses) = (present.engine.counts().uses - read_uses, present.engine.counts().misses - read_misses);
     let (uses, misses) = (present.engine.counts().uses - uses, present.engine.counts().misses - misses);
     let mut numbers = numbers.lock().unwrap();
     let read = job.tokens.len() - found.reused;
@@ -459,7 +461,8 @@ fn answer<'a, E: Engine>(
     // Without new tokens there is no speed.
     if read > 0 { numbers.read_speed = read as f64 / first; }
     numbers.write_speed = if written > 1 { (written - 1) as f64 / writing } else if passes > 0 { passes as f64 / writing } else { 0.0 };
-    let hits = if uses > 0 { format!(", {:.1}% of the experts on the cards", 100.0 - 100.0 * misses as f64 / uses as f64) } else { String::new() };
+    let share = |misses: usize, uses: usize| 100.0 - 100.0 * misses as f64 / uses.max(1) as f64;
+    let hits = if uses > 0 { format!(", {:.1}% of the experts on the cards ({:.1}% while writing)", share(misses, uses), share(wrote_misses, wrote_uses)) } else { String::new() };
     let spec = if draft_attempted > 0 { format!(", draft {draft_accepted}/{draft_attempted} accepted ({passes} passes)") } else { String::new() };
     let mut active_devices: Vec<i32> = present.engine.places().iter().map(|place| place.device).collect();
     active_devices.sort_unstable();
