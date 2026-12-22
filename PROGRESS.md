@@ -654,3 +654,9 @@ The runs of 2026-12-22 wrote more slowly than those of 2026-12-20 (Qwen4 43 to 4
 - One start for six answers (Qwen4, the same text six times, 128 written, context 16,384): **47.9, then 54.1, 56.2, 56.0, 57.1, 57.1 tok/s**, and 43.8, then 54.5 to 56.8 in a second start. The first answer is slow. Its 7,276 rows from the table file take 16 to 21 microseconds each instead of 0.6, together 0.11 to 0.15 s, part of it while reading. The rest of the difference isn't explained; the experts on the cards still have to settle then.
 - So compare writing speeds only from the second answer on. The old program wasn't built again for this. NemoChonk was only measured with one answer for each start.
 - The processor reached 91 degrees in these runs (99 to 100 on 2026-12-18).
+
+### Faster card kernels for 2 to 16 tokens (2026-12-22)
+- In a read of 4 tokens, 95% of the kernels' time went to `multiply_q6k` and `multiply_q80split`. Each warp loaded the vectors again for every row.
+- `multiply_q6k_rows` and `multiply_q80split_rows` (`engine/gpu/shim/products.cu`) compute 2 or 4 rows in a warp. The order of the sums in each row is the same, so the bits are too. They are used for 2 to 16 vectors and more than 1,024 rows.
+- Tried with vectors x rows of 2x2, 4x2, 4x4, 4x8, 8x2 and 8x4. The best: 8x4 on both cards from 5 vectors on; for fewer 4x2 on the 3060 Ti and 4x4 on the P100. Times are in `docs/BENCHMARKS.md`.
+- **Checks:** the scores have the same bits as before in Muse Glimmer (2, 4, 8 and 15 tokens) and in Qwen4 (15 tokens and 7 written). `check_kernels.py` 93 ok on each card, none failed. The model gates weren't run again, since the results are the same bits. NemoChonk itself wasn't run.

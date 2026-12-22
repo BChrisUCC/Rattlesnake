@@ -23,6 +23,7 @@ Ordered by value for the work. Sketches for unbuilt items are **not compiled or 
 | 16 | Split a prompt of 700 to 2,000 tokens in two so that both cards work at once | Reading short prompts | Small | **Dropped** (measured 2026-12-22: slower than each model's best batch in every case but Qwen4 at 1,500 and 2,000 tokens, where `1024` already splits) |
 | 17 | `Q6_K` weights unpacked as bytes on the processor | Muse Glimmer's output matrix | Small | **Done** (2026-12-22, the same bits: 6.4 → 9.5 billion weights/s on one core, output 36 → 32 ms, a token 215 → 209 ms) |
 | 18 | Muse Glimmer: 16-bit keys and values, so that one more block fits on the cards | Writing | Medium | **Dropped** (built and measured 2026-12-22: no block more fits at `--ctx-size 32768`, and a token takes 228 ms with either format. The P100 has only 77 MiB free with `f32`, the change frees about 200, and the next block needs 524) |
+| 19 | `Q6_K` and `Q8_0` products of 2 to 16 vectors: a warp computes 2 or 4 rows at once and loads the vectors once for them | Short messages, and checking drafted tokens | Small | **Done** (2026-12-22, the same bits: Muse Glimmer's blocks on the P100, 4 tokens 123 → 74 ms, 15 tokens 394 → 201 ms). Open: 17 to 32 vectors, where it would replace the tiles and change the rounding |
 
 ## 1. Keep the conversation between requests
 
@@ -174,4 +175,4 @@ Measured on 2026-12-22 with llama.cpp `0e66caddc` (`--spec-type draft-dflash --s
 | German | 0 | 3.46 |
 
 Our engine takes 185 ms for the blocks of 1 token, 345 ms for 4 and 503 ms for 8 (17 / 26 / 9 blocks), and the output head comes on top.
-**Estimate, not a measurement:** with 3 drafted tokens about 5 tok/s instead of 4.4 on ordinary text, and 6 to 7 on arithmetic. It takes off what the draft (1.75 GiB) displaces from the cards. Faster card kernels for 2 to 8 tokens would raise it.
+**Estimate, not a measurement:** with 3 drafted tokens about 5 tok/s instead of 4.4 on ordinary text, and 6 to 7 on arithmetic. It takes off what the draft (1.75 GiB) displaces from the cards. Since then row 19 takes about 60 ms off a pass of 4 tokens. By calculation that makes about 5.9 tok/s on ordinary text, before what the draft displaces.

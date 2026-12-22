@@ -134,6 +134,15 @@ From 9 tokens on (16 before 2026-12-22's last change), card 0 fetches these bloc
 
 Time for the blocks of 1 / 4 / 8 / 16 / 32 tokens before the change: 185 / 345 / 503 / 1,282 / 1,530 ms. **16 tokens take the cards three times as long as 8** (855 against 288 ms), since another kernel takes over there.
 
+**Blocks of few tokens on each card (2026-12-22, `RATTLE_GUESTS=0`, 17 / 26 blocks, the same bits):**
+
+| Tokens | Card 0 before | Card 0 now | Card 1 before | Card 1 now |
+|---|---|---|---|---|
+| 2 | 29.7 ms | 26.6 ms | 77.8 ms | **58.9 ms** |
+| 4 | 47.7 ms | 37.8 ms | 122.8 ms | **73.5 ms** |
+| 8 | 74.9 ms | 60.2 ms | 213.2 ms | **110.9 ms** |
+| 15 | 137.3 ms | 111.0 ms | 393.8 ms | **200.7 ms** |
+
 - All 8 Muse Glimmer CUDA kernels (`engine/gpu/shim/muse_glimmer.cu`) pass CPU vs GPU parity on both RTX 3060 Ti (`sm_86`) and Tesla P100 (`sm_60`) within `1.43e-6`. Arch-tuned `multiply_q6k_decode` (`KROWS=2` on `sm_86`, `KROWS=4/8` on `sm_60` to avoid 24 KB L1/Tex thrashing) + deferred-scale `multiply_q80split` pass `tools/check_kernels.py` bit-exact (`1.2e-8`–`1.6e-8` max product error on both cards and CPU).
 - Per-stage steady timing (`RATTLE_PROFILE=1`, `n=1` decode ~199 ms): `gpu0=16.4 ms`, `gpu1=46.5 ms`, `cpu=97–105 ms` (95% of 39.3 GB/s DDR RAM BW), `output=32–35 ms`.
 - Model file currently resides on SATA `/mnt/Stuff` (567 MB/s); moving to NVMe `/mnt/Models` would reduce cold-cache reads further.
