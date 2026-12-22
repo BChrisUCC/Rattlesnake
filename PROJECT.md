@@ -47,7 +47,7 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 
 ## Still to do
 **Optional next, not decided**
-- The basic features that other engines have and this one lacks. Done on 2026-12-22: steps 1, 2, 4 and 5 (clear refusals, penalties, probabilities, more server forms, a chat in the terminal). The rest needs the owner's yes: list and order in `docs/FEATURES.md`.
+- `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 78 are here, 8 partly, and 214 are missing and could be built, in 11 groups with a proposed order. What `PROMPT.md` leaves out needs the owner's yes.
 - A license for the public repository.
 - Run updated `tools/check_unsloth.py` against Unsloth Studio's Python environment (all live `check_tools.py` 22/22 and `check_server.py` 44/44 gates pass on both models as of 2026-12-20).
 - Draft models (`dflash`, Qwen4's MTP layer) won't be built (owner, 2026-12-22).
@@ -68,7 +68,7 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 | `tests/` | Test programs. `tests/golden/` has the prompts and the results of the official code |
 | `tools/` | Scripts to build, check and measure. `tools/reference/` runs the official math for comparison, `tools/probe/` measured the computer |
 | `bench/` | The first speed test of Rattle's CPU code |
-| `docs/` | `BUILD.md` how to build and run each check, `BENCHMARKS.md` speeds, `MISMATCH.md` where the models differ from the specification, `FORMATS.md` weight formats, `FEASIBILITY.md` first estimates, `HOST_PROBE.md` the computer, `RATTLE_CHEATSHEET.md` the language, `SPEEDUPS.md` ideas, `FEATURES.md` basic features that exist or are missing, `inventory/` the tensors of both files |
+| `docs/` | `BUILD.md` how to build and run each check, `BENCHMARKS.md` speeds, `MISMATCH.md` where the models differ from the specification, `FORMATS.md` weight formats, `FEASIBILITY.md` first estimates, `HOST_PROBE.md` the computer, `RATTLE_CHEATSHEET.md` the language, `SPEEDUPS.md` ideas, `FEATURES.md` every feature of inference engines, and which are here, `inventory/` the tensors of both files |
 | `PROMPT.md`, `PROGRESS.md` | The specification, and the log of results and decisions |
 | `AGENTS.md`, `CLAUDE.md`, `.agents/` | AI agent rules, subagent workflow, and `.md` sync skill (`tools/check_docs.py` verifies consistency) |
 | `TRUST.md`, `SECURITY.md` | What is proved, tested or only trusted, and the rules for the network |

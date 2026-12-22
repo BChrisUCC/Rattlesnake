@@ -43,6 +43,7 @@ tools/dev.sh //engine/kernels:kernels            # a quick proof trial of one cr
 tools/check_planted.sh                           # 19 planted bugs have to be refused (incl. 3 in engine/grammar). With a crate's name, only that crate's
 python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 59 Rattle/CUDA FFI calls
 python3 tools/check_docs.py                      # crate-table completeness, PROGRESS.md chronology, and cross-file markdown sync
+python3 tools/features_page.py OUT.html          # a page to search and filter from the tables of docs/FEATURES.md
 bazel-bin/tests/grammar/check                    # engine/grammar unit + negative/positive fuzz suite
 bazel-bin/tests/serve/tools                      # tool-call parser + json::parse_prefix unit + 20,000 fuzz inputs
 PY=ref/.venv/bin/python

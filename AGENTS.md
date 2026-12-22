@@ -29,7 +29,7 @@ Every user-visible, architectural, proof, or performance change **must** update 
 | `SECURITY.md` | Network, parser, and sandboxing rules | HTTP/JSON/GGUF/grammar limits, tool validation, or network bindings change |
 | `docs/BENCHMARKS.md` | Reproducible speed & memory tables | Load, prefill, decode, speculative-draft, cache-hit, or KV-precision benchmarks are measured |
 | `docs/SPEEDUPS.md` | Optimization backlog & completed designs | A speedup item is measured, partially/fully implemented, or newly proposed |
-| `docs/FEATURES.md` | Basic features: works, missing, left out | A feature is added, refused or dropped |
+| `docs/FEATURES.md` | Every feature of inference engines, which are here, and the order of work | A feature is added, refused or dropped |
 | `docs/BUILD.md` | Exact build, proof, and gate commands | A new test target, checker script (`tools/check_*.py`), or build flag is added |
 | `docs/RATTLE_CHEATSHEET.md` | Verified Rattle & AnTT syntax notes | New Rattle/AnTT patterns or workarounds are compiled (upgrade `D` entries to `C`) |
 

@@ -100,8 +100,8 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-22)
-All three models pass the model gates. `main` was pushed to GitHub at `74bbf17`. The owner decided against draft models and asked for a plan for the basic features of an inference engine: `docs/FEATURES.md`. Steps 1, 2, 4 and 5 there are done, which is all that needs no decision. Open, for the owner to decide:
-1. Steps 3, 6, 7 and 8 of that plan, which `PROMPT.md` leaves out today.
+All three models pass the model gates. `main` was pushed to GitHub at `74bbf17`; later commits are only local. The owner asked for a list of every feature of all inference engines, to work from: `docs/FEATURES.md`, with a proposed order in 11 groups. Open, for the owner to decide:
+1. Whether to add the first groups to `PROMPT.md`, which leaves them out today, and build them: fixed answer shapes (JSON), small request settings, chats on disk.
 2. A license, and whether to copy Muse Glimmer's 24 GB file to the NVMe drive.
 
 ## Detailed chronological log
@@ -688,3 +688,9 @@ The runs of 2026-12-22 wrote more slowly than those of 2026-12-20 (Qwen4 43 to 4
 ### Basic features, step 5: the terminal (2026-12-22)
 - **New:** `--chat`, `-f`, prompts from a pipe, `--stop`, `--think-most`. In a terminal the thoughts are pale, and escape characters of the model are shown and not obeyed.
 - **Checks:** new `tools/check_terminal.py`, 10 of 10 on all three models.
+
+### A list of every feature of inference engines (2026-12-22)
+- **Asked for by the owner**, to work from: `docs/FEATURES.md` now has 322 features from the descriptions of 36 engines, with the engines that have each one, the state here, and a group of work. 78 work here, 8 partly, 214 are missing, 5 were dropped by the owner (models that guess ahead), and 17 don't fit (other hardware, several computers).
+- **How:** read from the engines' READMEs and documentation, not tried. Read only in part: LM Studio (names of its pages), SGLang's sampling settings and Strata's long `DETAILS.md`. The state here was looked up in the code; no test was run and no engine code changed.
+- The plan of five steps from before is done but for steps 3, 6, 7 and 8, which are groups 1, 5, 3 and 7 now.
+- **New:** `tools/features_page.py` makes a page to search and filter from the tables.
