@@ -48,8 +48,9 @@ try:
     count = dict(prompt='One, two, three, four, five, six,', temperature=0, max_tokens=24); penalty = [json.loads(ask('/v1/completions', {**count, **more})[1])['choices'][0]['text'] for more in ({}, {'repetition_penalty': 1.8}, {'repeat_penalty': 1.8})]; check('both names of the repeat penalty', penalty[1] == penalty[2] != penalty[0], penalty)
     # What is known of earlier texts: the same prompt, a next turn, another chat in between, and an edited turn.
     story = [{'role': 'user', 'content': ' '.join(f'Item {i} costs {i * 37 % 101} coins.' for i in range(120)) + ' What does item 7 cost? Answer briefly.'}]
+    brief = {**small, 'reasoning_effort': 'low', 'max_tokens': 1200} if 'Muse' in name else small   # it lists every item in its thoughts otherwise
     def talk(messages, **more):
-        a = json.loads(ask('/v1/chat/completions', dict(messages=messages, **small, **more))[1]); return a['choices'][0]['message'], a['usage']['prompt_tokens'], a['usage']['prompt_tokens_details']['cached_tokens']
+        a = json.loads(ask('/v1/chat/completions', dict(messages=messages, **brief, **more))[1]); return a['choices'][0]['message'], a['usage']['prompt_tokens'], a['usage']['prompt_tokens_details']['cached_tokens']
     fresh, size, known = talk(story, cache_prompt=False); check('a prompt read without the memory', known == 0 and '57' in fresh['content'], (known, fresh))
     first, size, known = talk(story); check(f'the same prompt is known: {known} of {size} tokens', known == size and first == fresh, (known, size, first, fresh))
     turn = story + [{'role': 'assistant', 'content': first['content']}, {'role': 'user', 'content': 'And item 8?'}]
@@ -57,7 +58,7 @@ try:
     other = talk([{'role': 'user', 'content': 'Give this chat a title: ' + story[0]['content']}])
     again, longer, known = talk(turn); check(f'another chat in between: {known} of {longer} tokens known', known == longer and '94' in again['content'], (known, longer, again))
     edited, longer, known = talk(turn[:2] + [{'role': 'user', 'content': 'And item 9?'}]); check(f'an edited turn: {known} of {longer} tokens known', size - 8 <= known < longer and '30' in edited['content'], (known, size, edited))
-    s, t = ask('/v1/messages', dict(messages=story, **small)); u = json.loads(t)['usage']; check('counts in the other form', u['cache_read_input_tokens'] == size and u['input_tokens'] == 0, u)
+    s, t = ask('/v1/messages', dict(messages=story, **brief)); u = json.loads(t)['usage']; check('counts in the other form', u['cache_read_input_tokens'] == size and u['input_tokens'] == 0, u)
     text = ask('/v1/completions', dict(prompt='😀😀😀😀😀😀', temperature=0, max_tokens=20, stream=True))[1]; check('characters stay whole in a stream', '\ufffd' not in text, text)
     for what, body, status in [('no JSON', b'{', 400), ('no messages', {}, 400), ('deep JSON', b'[' * 100000, 400), ('not UTF-8', b'{"messages":"\xff"}', 400), ('image', dict(messages=[{'role': 'user', 'content': [{'type': 'image_url'}]}]), 400), ('tools', dict(messages=question, tools=[{}]), 400),
                                ('temperature', dict(messages=question, temperature=9), 400), ('too long', dict(messages=[{'role': 'user', 'content': 'a b ' * 20000}]), 400), ('n', dict(messages=question, n=2), 400), ('wrong template values', dict(messages=question, chat_template_kwargs=[1]), 400), ('a switch that is no truth', dict(messages=question, chat_template_kwargs={'enable_thinking': 'no'}), 400)]:

@@ -27,7 +27,7 @@ def put_id(x): put(int(x is not None)); x is None or put(x)
 dump = lambda x: json.dumps(x, ensure_ascii=False)
 for _ in range(count):
     tools = [{'type': 'function', 'function': {'name': text(2), 'description': text(), 'parameters': {'type': 'object', 'properties': {text(1): {'type': 'string'}}}}} for _ in range(r.choice([0, 0, 1, 3]))]
-    messages, ids = [], []
+    messages, ids, used = [], [], set()
     for _ in range(r.randint(0, 8)):
         role = r.choice(['system', 'user', 'user', 'assistant', 'assistant', 'tool', 'tool']); m = {'role': role}
         m['content'] = r.choice([text(), text(), None, [{'type': 'text', 'text': text(3)} for _ in range(r.randint(0, 4))]])
@@ -39,7 +39,11 @@ for _ in range(count):
                     c = {'function': {'name': text(2), 'arguments': r.choice([dump, lambda x: x])({text(1): value() for _ in range(r.randint(0, 3))})}}
                     if r.random() < .9: c['id'] = f'call_{r.randint(0, 5)}'
                     m['tool_calls'].append(c)
-                ids = [c['id'] for c in m['tool_calls'] if 'id' in c]
+                # An id belongs to one call. If two calls share one, the template writes the result twice, and ours once on purpose.
+                ids = []
+                for c in m['tool_calls']:
+                    if c.get('id') in used: del c['id']
+                    elif 'id' in c: ids.append(c['id']); used.add(c['id'])
         if role == 'tool' and r.random() < .9: m['tool_call_id'] = r.choice(ids) if ids and r.random() < .9 else 'call_9'
         messages.append(m)
     effort, schema = r.choice(['max', 'high', 'low']), {'type': 'object', 'title': text(2)} if r.random() < .2 else None
