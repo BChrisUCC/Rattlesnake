@@ -565,11 +565,12 @@ uint32_t shim_append(const Allocation *x, const Allocation *cache, uint32_t n, u
     return cudaGetLastError();
 }
 
-uint32_t shim_group_keys(const Allocation *x, const Allocation *weights, const Allocation *turns, const Allocation *groups,
+// `x` starts at the float `x_first`.
+uint32_t shim_group_keys(const Allocation *x, uint64_t x_first, const Allocation *weights, const Allocation *turns, const Allocation *groups,
                          const Allocation *sums, uint32_t n, uint32_t before, uint32_t size, uint32_t pairs, uint32_t group, uint32_t rooms, float epsilon) {
     REFUSE_IF(size % LANES || size > 1024 || !group || !rooms)
     START(x)
-    group_keys<<<1, size>>>(F(x), F(weights), F(turns), F(groups), F(sums), n, before, size, pairs, group, epsilon);
+    group_keys<<<1, size>>>(F(x) + x_first, F(weights), F(turns), F(groups), F(sums), n, before, size, pairs, group, epsilon);
     return cudaGetLastError();
 }
 
@@ -629,15 +630,16 @@ uint32_t shim_attend(const Allocation *queries, const Allocation *keys, const Al
     return cudaGetLastError();
 }
 
-uint32_t shim_store(const Allocation *x, const Allocation *cache, uint32_t n, uint32_t heads, uint32_t size, uint32_t before, uint32_t capacity,
+// `x` starts at the float `x_first`.
+uint32_t shim_store(const Allocation *x, uint64_t x_first, const Allocation *cache, uint32_t n, uint32_t heads, uint32_t size, uint32_t before, uint32_t capacity,
                     uint32_t kind, uint32_t words) {
     REFUSE_IF(size % 128 || size > 8192 || kind > KV_Q8 || words != kv_words(kind, size))
     START(x)
     dim3 grid(heads, n);
     uint32_t threads = size < 256 ? size : 256;
-    if (kind == KV_F32) store_coalesced<KV_F32><<<grid, threads>>>(F(x), U(cache), heads, size, before, capacity);
-    else if (kind == KV_F16) store_coalesced<KV_F16><<<grid, threads>>>(F(x), U(cache), heads, size, before, capacity);
-    else store<KV_Q8><<<grid, size / 32>>>(F(x), U(cache), heads, size, before, capacity);
+    if (kind == KV_F32) store_coalesced<KV_F32><<<grid, threads>>>(F(x) + x_first, U(cache), heads, size, before, capacity);
+    else if (kind == KV_F16) store_coalesced<KV_F16><<<grid, threads>>>(F(x) + x_first, U(cache), heads, size, before, capacity);
+    else store<KV_Q8><<<grid, size / 32>>>(F(x) + x_first, U(cache), heads, size, before, capacity);
     return cudaGetLastError();
 }
 

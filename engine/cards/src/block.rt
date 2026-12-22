@@ -223,6 +223,9 @@ pub struct Attention {
     indexer_keys: Matrix,
     indexer_query_norm: Buffer,
     indexer_key_norm: Buffer,
+    /// `keys` and `values` as one matrix, and `indexer_queries` and `indexer_keys`, if they lie so.
+    keys_values: Option<Matrix>,
+    indexer_both: Option<Matrix>,
 }
 
 /// What a block remembers of a text.
@@ -313,7 +316,7 @@ impl Attention {
     #[unconfined]
     pub fn read(config: &Config, loader: &Loader, name: &impl Fn(&str) -> String) -> Result<Attention, CardError> {
         let (hidden, size) = (config.hidden, config.head_size);
-        Ok(Attention {
+        let mut own = Attention {
             queries: loader.matrix(&name("attn_q.weight"), hidden, 2 * config.heads * size)?,
             keys: loader.matrix(&name("attn_k.weight"), hidden, config.kv_heads * size)?,
             values: loader.matrix(&name("attn_v.weight"), hidden, config.kv_heads * size)?,
@@ -324,7 +327,12 @@ impl Attention {
             indexer_keys: loader.matrix(&name("indexer.k_proj.weight"), hidden, config.indexer_size)?,
             indexer_query_norm: loader.numbers(&name("indexer.q_norm.weight"), config.indexer_size, 1)?,
             indexer_key_norm: loader.numbers(&name("indexer.k_norm.weight"), config.indexer_size, 1)?,
-        })
+            keys_values: None,
+            indexer_both: None,
+        };
+        own.keys_values = own.keys.joined(&own.values);
+        own.indexer_both = own.indexer_queries.joined(&own.indexer_keys);
+        Ok(own)
     }
 
     /// From `x` to `y`, after `before` tokens.
@@ -335,17 +343,37 @@ impl Attention {
         let (small, small_heads, rooms) = (config.indexer_size as u32, config.indexer_heads as u32, (context / config.group) as u32);
         let (most, chunks) = most_and_chunks(config);
         self.queries.multiply(&s.x, 0, &mut s.queries, 0, many)?;
-        self.keys.multiply(&s.x, 0, &mut s.keys, 0, many)?;
-        self.values.multiply(&s.x, 0, &mut s.values, 0, many)?;
-        self.indexer_queries.multiply(&s.x, 0, &mut s.indexer_queries, 0, many)?;
-        self.indexer_keys.multiply(&s.x, 0, &mut s.indexer_keys, 0, many)?;
+        // For one token, two matrices that lie one after the other are one product, with the same bits. The second one's results
+        // come right after the first one's.
+        let (new_values, values_at) = match &self.keys_values {
+            Some(both) if n == 1 => {
+                both.multiply(&s.x, 0, &mut s.keys, 0, 1)?;
+                (&s.keys, kv as u64 * size as u64)
+            }
+            _ => {
+                self.keys.multiply(&s.x, 0, &mut s.keys, 0, many)?;
+                self.values.multiply(&s.x, 0, &mut s.values, 0, many)?;
+                (&s.values, 0)
+            }
+        };
+        let (new_indexer_keys, indexer_keys_at) = match &self.indexer_both {
+            Some(both) if n == 1 => {
+                both.multiply(&s.x, 0, &mut s.indexer_queries, 0, 1)?;
+                (&s.indexer_queries, small_heads as u64 * small as u64)
+            }
+            _ => {
+                self.indexer_queries.multiply(&s.x, 0, &mut s.indexer_queries, 0, many)?;
+                self.indexer_keys.multiply(&s.x, 0, &mut s.indexer_keys, 0, many)?;
+                (&s.indexer_keys, 0)
+            }
+        };
         layers::turn(&s.keys, &self.key_norm, &s.turns, tokens, kv, size, pairs, 0, config.epsilon)?;
         layers::turn(&s.queries, &self.query_norm, &s.turns, tokens, config.heads as u32, size, pairs, 1, config.epsilon)?;
         layers::turn(&s.indexer_queries, &self.indexer_query_norm, &s.turns, tokens, small_heads, small, pairs, 0, config.epsilon)?;
         layers::store(&s.keys, keys, kept[0], tokens, kv, size, at, capacity)?;
-        layers::store(&s.values, values, kept[1], tokens, kv, size, at, capacity)?;
+        layers::store_from(new_values, values_at, values, kept[1], tokens, kv, size, at, capacity)?;
         layers::group_keys(
-            &s.indexer_keys, &self.indexer_key_norm, &s.group_turns, groups, sums, tokens, at, small, pairs, group, rooms, config.epsilon,
+            new_indexer_keys, indexer_keys_at, &self.indexer_key_norm, &s.group_turns, groups, sums, tokens, at, small, pairs, group, rooms, config.epsilon,
         )?;
         layers::choose(&s.indexer_queries, groups, &s.scores, &s.chosen, tokens, at, small_heads, small, group, most as u32, rooms)?;
         layers::attend(

@@ -1,7 +1,7 @@
 //! Starts the kernels for the parts of the layers. Each function first checks that all that its kernel touches lies in the
 //! buffers, and a proof says that the kernel's contract follows. All numbers are counts, and `n` is how many tokens there are.
 
-use crate::{Allocation, Buffer, Refused, started};
+use crate::{Allocation, Buffer, Refused, ends_by, started};
 
 /// For how many tokens at a time attention needs room for its scores, weights and parts. More tokens take turns.
 pub const AT_ONCE: u32 = 32;
@@ -123,14 +123,14 @@ mod shim {
                 × (before + n ≤ capacity)
             };
         pub safe fn shim_group_keys(
-            x: &Allocation, weights: &Allocation, turns: &Allocation, groups: &Allocation, sums: &Allocation, n: u32, before: u32, size: u32, pairs: u32, group: u32, rooms: u32, epsilon: f32,
+            x: &Allocation, x_first: u64, weights: &Allocation, turns: &Allocation, groups: &Allocation, sums: &Allocation, n: u32, before: u32, size: u32, pairs: u32, group: u32, rooms: u32, epsilon: f32,
         ) -> u32
             requires {
                 (weights.now.device ≡ x.now.device)
                 × (turns.now.device ≡ x.now.device)
                 × (groups.now.device ≡ x.now.device)
                 × (sums.now.device ≡ x.now.device)
-                × ((n * size) * 4 ≤ x.now.len)
+                × ((x_first + n * size) * 4 ≤ x.now.len)
                 × (size * 4 ≤ weights.now.len)
                 × ((n * ((2 * pairs))) * 4 ≤ turns.now.len)
                 × ((rooms * size) * 4 ≤ groups.now.len)
@@ -152,11 +152,11 @@ mod shim {
                 × (before + n ≤ rooms * group)
             };
         pub safe fn shim_store(
-            x: &Allocation, cache: &Allocation, n: u32, heads: u32, size: u32, before: u32, capacity: u32, kind: u32, words: u32,
+            x: &Allocation, x_first: u64, cache: &Allocation, n: u32, heads: u32, size: u32, before: u32, capacity: u32, kind: u32, words: u32,
         ) -> u32
             requires {
                 (cache.now.device ≡ x.now.device)
-                × ((n * (heads * size)) * 4 ≤ x.now.len)
+                × ((x_first + n * (heads * size)) * 4 ≤ x.now.len)
                 × ((heads * (capacity * words)) * 4 ≤ cache.now.len)
                 × (before + n ≤ capacity)
             };
@@ -407,11 +407,11 @@ pub fn append(
     started(shim::shim_append(&x.it, &cache.it, n, heads, size, before, capacity))
 }
 
-/// The indexer's key for each group of tokens that became whole.
+/// The indexer's key for each group of tokens that became whole. `x` starts at the float `x_first`.
 pub fn group_keys(
-    x: &Buffer, weights: &Buffer, turns: &Buffer, groups: &Buffer, sums: &Buffer, n: u32, before: u32, size: u32, pairs: u32, group: u32, rooms: u32, epsilon: f32,
+    x: &Buffer, x_first: u64, weights: &Buffer, turns: &Buffer, groups: &Buffer, sums: &Buffer, n: u32, before: u32, size: u32, pairs: u32, group: u32, rooms: u32, epsilon: f32,
 ) -> Result<(), Refused> {
-    let fits = fits2(&x.it, x.it.device, n as u64, size as u64)
+    let fits = ends_by(x_first, n as u64, size as u64, 4, x.it.len)
         && fits1(&weights.it, x.it.device, size as u64)
         && fits2(&turns.it, x.it.device, n as u64, 2*pairs as u64)
         && fits2(&groups.it, x.it.device, rooms as u64, size as u64)
@@ -421,7 +421,7 @@ pub fn group_keys(
     if !fits {
         return Err(Refused::Place("group_keys"));
     }
-    started(shim::shim_group_keys(&x.it, &weights.it, &turns.it, &groups.it, &sums.it, n, before, size, pairs, group, rooms, epsilon))
+    started(shim::shim_group_keys(&x.it, x_first, &weights.it, &turns.it, &groups.it, &sums.it, n, before, size, pairs, group, rooms, epsilon))
 }
 
 /// The indexer's choice of groups. A token's list starts with how many there are.
@@ -469,14 +469,19 @@ impl Kept {
 
 /// Puts keys or values behind those that each head has.
 pub fn store(x: &Buffer, cache: &Buffer, kind: Kept, n: u32, heads: u32, size: u32, before: u32, capacity: u32) -> Result<(), Refused> {
+    store_from(x, 0, cache, kind, n, heads, size, before, capacity)
+}
+
+/// The same with an `x` that starts at the float `x_first`.
+pub fn store_from(x: &Buffer, x_first: u64, cache: &Buffer, kind: Kept, n: u32, heads: u32, size: u32, before: u32, capacity: u32) -> Result<(), Refused> {
     let words = kind.words(size);
-    let fits = fits3(&x.it, x.it.device, n as u64, heads as u64, size as u64)
+    let fits = ends_by(x_first, n as u64, heads as u64*size as u64, 4, x.it.len)
         && fits3(&cache.it, x.it.device, heads as u64, capacity as u64, words as u64)
         && before as u64+n as u64 <= capacity as u64;
     if !fits {
         return Err(Refused::Place("store"));
     }
-    started(shim::shim_store(&x.it, &cache.it, n, heads, size, before, capacity, kind.number(), words))
+    started(shim::shim_store(&x.it, x_first, &cache.it, n, heads, size, before, capacity, kind.number(), words))
 }
 
 /// Attention over the chosen tokens. With `gated` at 1, a gate follows each query.
