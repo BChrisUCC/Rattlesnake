@@ -22,7 +22,7 @@ Ordered by value for the work. Sketches for unbuilt items are **not compiled or 
 | 15 | Read each attention key once for the heads that share it (`match`) | Reading prompts of Qwen4 and NemoChonk | Small | **Done** (2026-12-22, the same bits: Qwen4 about +1.5% at 4,097 tokens) |
 | 16 | Split a prompt of 700 to 2,000 tokens in two so that both cards work at once | Reading short prompts | Small | **Dropped** (measured 2026-12-22: slower than each model's best batch in every case but Qwen4 at 1,500 and 2,000 tokens, where `1024` already splits) |
 | 17 | `Q6_K` weights unpacked as bytes on the processor | Muse Glimmer's output matrix | Small | **Done** (2026-12-22, the same bits: 6.4 → 9.5 billion weights/s on one core, output 36 → 32 ms, a token 215 → 209 ms) |
-| 18 | Muse Glimmer: 16-bit keys and values, so that one more block fits on the cards | Writing | Medium | **Open**. By calculation 3,873 instead of 4,364 MiB stay on the processor, about 13 ms of 209 a token. `f32` is the owner's certified default |
+| 18 | Muse Glimmer: 16-bit keys and values, so that one more block fits on the cards | Writing | Medium | **Dropped** (built and measured 2026-12-22: no block more fits at `--ctx-size 32768`, and a token takes 228 ms with either format. The P100 has only 77 MiB free with `f32`, the change frees about 200, and the next block needs 524) |
 
 ## 1. Keep the conversation between requests
 

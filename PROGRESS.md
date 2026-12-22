@@ -640,5 +640,5 @@ Writing fell from 4.3 tok/s after 97 tokens to 2.8 tok/s after 3,000. Two causes
 - `q6_k` (`engine/kernels/src/products.rt`) puts 16 weights together as bytes with table lookups instead of 32-bit numbers. One core, data in RAM: 6.3–6.4 → 9.4–9.6 billion weights/s, the same bits.
 - `rattlenode`, `--ctx-size 32768`, 16 threads, 80 tokens written, two runs each, medians: output 35.9 and 37.0 → 31.6 and 31.7 ms, a whole token 215.9 and 213.3 → 208.8 and 209.1 ms (4.6 → 4.7 tok/s).
 - **The processor's 9 blocks are at the RAM's limit:** 4,364 MiB in 115 ms are 40 GB/s, and a plain read loop reaches 36 to 42 GB/s on this computer. Only fewer bytes on the processor, or a draft, make writing much faster.
-- **No other division of the blocks helps much:** the best order would leave 4,246 MiB there (-3%). Keys and values in 16 bits would leave 3,873 MiB (`docs/SPEEDUPS.md`, row 18).
+- **No other division of the blocks helps much:** the best order would leave 4,246 MiB there (-3%). Keys and values in 16 bits were built and tried: no block more fits, and the speed is the same, so the change was taken back (`docs/SPEEDUPS.md`, row 18).
 - **Checks:** `check_kernels.py` on the CPU 83 ok, 0 failed. Same bits in the scores of Muse Glimmer (97 tokens read, 47 written) and Qwen4 (301 read, 199 written). `check_muse_glimmer_server.py` 6 of 6.
