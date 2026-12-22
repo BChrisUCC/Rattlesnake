@@ -4,19 +4,23 @@
 use crate::api::{Ask, Form, failure, quoted, understand};
 use crate::constrain::Constraint;
 use crate::output::{Output, Piece, ToolCall};
-use crate::line::events;
+use crate::line::{Next, events};
 use crate::run::{End, Event, Job, Numbers};
 use crate::speaker::Speaker;
 use http::{Head, Read as Request, bytes_of, is_local, is_word, read};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MOST_BODY: usize = 16 << 20;
 const MOST_CONNECTIONS: usize = 32;
+/// How often to look whether the client is still there, in milliseconds.
+const LOOKS: u64 = 500;
+/// A stream that has nothing to say for so many seconds sends a comment, so that nobody takes it for dead.
+const SILENCE: u64 = 5;
 
 struct Shared {
     speaker: Arc<Speaker>,
@@ -248,6 +252,18 @@ fn metrics(numbers: &Arc<Mutex<Numbers>>) -> String {
     out
 }
 
+/// Whether the client has closed the connection. After its request it has nothing more to send, so anything else that comes is ignored.
+#[unconfined]
+fn has_left(stream: &mut TcpStream) -> bool {
+    if stream.set_read_timeout(Some(Duration::from_millis(1))).is_err() {
+        return true;
+    }
+    match stream.read(&mut [0u8; 256]) {
+        Ok(count) => count == 0,
+        Err(error) => !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted),
+    }
+}
+
 /// The parts of an answer, in the form that was asked for.
 struct Teller<'a> {
     form: Form,
@@ -279,9 +295,14 @@ impl Teller<'_> {
         format!("{{\"id\":\"{}\",\"object\":\"{object}\",\"created\":{},\"model\":{},\"choices\":[{choices}]{usage}}}", self.id, self.created, self.name)
     }
 
+    /// The head of a stream. It goes out before the prompt is read, which can take long.
+    #[unconfined]
+    fn head(&mut self) -> std::io::Result<()> {
+        self.stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+    }
+
     #[unconfined]
     fn start(&mut self) -> std::io::Result<()> {
-        self.stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")?;
         match self.form {
             Form::Chat => {
                 let delta = if self.has_tools {
@@ -439,12 +460,38 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
         return respond(teller.stream, 500, "application/json", &failure(ask.form, "the engine has stopped", true));
     }
     let mut output = Output::new(&shared.speaker, ask.stops, ask.thinking, ask.form != Form::Completion, ask.tool_specs, ask.allow_parallel, &teller.id);
-    let (mut written, mut begun, mut pieces, mut end, mut saw_tool_call) = (0, false, Vec::new(), End::Full, false);
+    let (mut written, mut pieces, mut end, mut saw_tool_call) = (0, Vec::new(), End::Full, false);
+    if ask.streams {
+        teller.head()?;
+    }
+    let (mut looked, mut spoke) = (Instant::now(), Instant::now());
     loop {
-        let event = heard.next().unwrap_or(Event::Failed(String::from("the engine has stopped")));
+        let next = heard.next_within(Duration::from_millis(LOOKS));
+        if looked.elapsed() >= Duration::from_millis(LOOKS) {
+            // Leaving drops `heard`, which stops the model.
+            if has_left(teller.stream) {
+                return Ok(());
+            }
+            looked = Instant::now();
+        }
+        let event = match next {
+            Next::Event(event) => event,
+            Next::Over => Event::Failed(String::from("the engine has stopped")),
+            Next::Nothing => {
+                if ask.streams && spoke.elapsed() >= Duration::from_secs(SILENCE) {
+                    teller.stream.write_all(b": still at work\n\n")?;
+                    spoke = Instant::now();
+                }
+                continue;
+            }
+        };
         let new = match event {
             Event::Known(known) => {
                 teller.known = known;
+                if ask.streams {
+                    teller.start()?;
+                    spoke = Instant::now();
+                }
                 continue;
             }
             Event::Token(token) => {
@@ -457,19 +504,16 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
             }
             Event::Failed(message) => {
                 let text = failure(ask.form, &message, true);
-                return if begun { teller.send("error", &text) } else { respond(teller.stream, 500, "application/json", &text) };
+                return if ask.streams { teller.send("error", &text) } else { respond(teller.stream, 500, "application/json", &text) };
             }
         };
         if new.iter().any(|piece| matches!(piece, Piece::ToolStart { .. })) {
             saw_tool_call = true;
         }
         if ask.streams {
-            if !begun {
-                teller.start()?;
-                begun = true;
-            }
             for piece in &new {
                 teller.piece(piece)?;
+                spoke = Instant::now();
             }
         } else {
             pieces.extend(new);

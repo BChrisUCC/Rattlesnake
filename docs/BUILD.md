@@ -128,6 +128,8 @@ tools/build.sh //app:rattlenode
 tools/capped.sh 28G bazel-bin/app/rattlenode -m MODEL-00001-of-00002.gguf -p "Hello" -n 256
 tools/capped.sh 28G python3 tools/check_server.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf
 tools/capped.sh 28G python3 tools/check_tools.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf
+# Clients that leave, open streams, and refusals (about a minute; ITEMS=200 for Muse Glimmer, which reads more slowly):
+tools/capped.sh 57G python3 tools/check_features.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf --ctx-size 32768
 # Suffix-lookup speculative decoding (Qwen4 reaches ~91 tok/s on verbatim repeats):
 tools/capped.sh 28G python3 tools/check_server.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf --draft ngram --draft-k 4
 ```

@@ -235,8 +235,7 @@ fn parse_tool_definitions(form: Form, body: &Value, family: Family) -> Result<(V
             let strict = truth(item, "strict")?;
             let params = field(item, "input_schema").cloned().unwrap_or_else(|| Value::Object(Vec::new()));
             if strict {
-                let compiled = Grammar::compile(&params, target)
-                    .map_err(|err| format!("strict tool schema for `{name}` rejected: {err:?}"))?;
+                let compiled = strict_grammar(&name, &params, target)?;
                 grammars.push((name.clone(), compiled));
             }
             let mut fn_obj = Vec::new();
@@ -271,8 +270,7 @@ fn parse_tool_definitions(form: Form, body: &Value, family: Family) -> Result<(V
                 let Some(params) = field(function, "parameters") else {
                     return Err(format!("strict tool `{name}` requires a `parameters` schema"));
                 };
-                let compiled = Grammar::compile(params, target)
-                    .map_err(|err| format!("strict tool schema for `{name}` rejected: {err:?}"))?;
+                let compiled = strict_grammar(&name, params, target)?;
                 grammars.push((name.clone(), compiled));
             }
             specs.push(extract_tool_spec(name, strict, field(function, "parameters")));
@@ -487,6 +485,72 @@ fn effort(form: Form, body: &Value, family: Family) -> Result<Effort, String> {
     Ok(effort)
 }
 
+/// The first limit in a schema that `engine/grammar` doesn't hold the model to. Descriptions, defaults and formats are no limits here.
+fn unheld_limit(schema: &Value) -> Option<String> {
+    const LIMITS: [&str; 22] = [
+        "minLength", "maxLength", "pattern", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minItems", "maxItems",
+        "uniqueItems", "contains", "prefixItems", "minProperties", "maxProperties", "patternProperties", "propertyNames", "dependentRequired",
+        "dependentSchemas", "allOf", "not", "if",
+    ];
+    let Value::Object(fields) = schema else { return None };
+    for name in LIMITS {
+        match field(schema, name) {
+            None | Some(Value::Bool(false)) => {}
+            // At least 0 of something is no limit.
+            Some(Value::Number(digits)) if name != "minimum" && name.starts_with("min") && digits.as_slice() == b"0" => {}
+            Some(_) => return Some(String::from(name)),
+        }
+    }
+    for (name, value) in fields {
+        let found = match name.as_slice() {
+            b"properties" | b"$defs" | b"definitions" => match value {
+                Value::Object(own) => own.iter().find_map(|(_, own)| unheld_limit(own)),
+                _ => None,
+            },
+            b"anyOf" | b"oneOf" => value.list().and_then(|own| own.iter().find_map(unheld_limit)),
+            b"items" => unheld_limit(value),
+            _ => None,
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+fn strict_grammar(name: &str, schema: &Value, target: GrammarTarget) -> Result<Grammar, String> {
+    if let Some(limit) = unheld_limit(schema) {
+        return Err(format!("strict tool schema for `{name}` rejected: `{limit}` isn't supported with `strict: true`"));
+    }
+    Grammar::compile(schema, target).map_err(|err| format!("strict tool schema for `{name}` rejected: {err:?}"))
+}
+
+/// A field that changes an answer and isn't supported. Values that change nothing are fine, since some clients always send them.
+fn unsupported(body: &Value) -> Option<&'static str> {
+    // The number, if there is one, is the value that changes nothing.
+    const FIELDS: [(&str, Option<f64>); 25] = [
+        ("functions", None), ("logprobs", None), ("logit_bias", None), ("suffix", None), ("grammar", None), ("json_schema", None), ("echo", None),
+        ("guided_json", None), ("guided_regex", None), ("guided_choice", None), ("guided_grammar", None), ("structured_outputs", None),
+        ("output_format", None), ("lora", None), ("ignore_eos", None), ("best_of", Some(1.0)), ("top_logprobs", Some(0.0)), ("n_probs", Some(0.0)),
+        ("min_tokens", Some(0.0)), ("typical_p", Some(1.0)), ("mirostat", Some(0.0)), ("dry_multiplier", Some(0.0)), ("xtc_probability", Some(0.0)),
+        ("dynatemp_range", Some(0.0)), ("top_a", Some(0.0)),
+    ];
+    for (name, neutral) in FIELDS {
+        let is_neutral = match field(body, name) {
+            None | Some(Value::Bool(false)) => true,
+            Some(Value::List(items)) => items.is_empty(),
+            Some(Value::Object(items)) => items.is_empty() && name != "json_schema" && name != "guided_json",
+            Some(Value::Text(text)) => text.is_empty(),
+            Some(Value::Number(digits)) => neutral.is_some() && std::str::from_utf8(digits).ok().and_then(|digits| digits.parse::<f64>().ok()) == neutral,
+            _ => false,
+        };
+        if !is_neutral {
+            return Some(name);
+        }
+    }
+    if field(body, "output_config").and_then(|own| field(own, "format")).is_some() { Some("output_config.format") } else { None }
+}
+
 /// Understands the body of a request, or says what is wrong with it.
 pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, String> {
     if std::str::from_utf8(body).is_err() {
@@ -498,13 +562,8 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
         return Err(String::from("the body has to be an object"));
     }
     // Better refused than silently left out.
-    for name in ["functions", "logprobs", "logit_bias", "suffix"] {
-        match field(body, name) {
-            None | Some(Value::Null) | Some(Value::Bool(false)) => {}
-            Some(Value::List(items)) if items.is_empty() => {}
-            Some(Value::Object(items)) if name == "logit_bias" && items.is_empty() => {}
-            _ => return Err(format!("`{name}` isn't supported")),
-        }
+    if let Some(name) = unsupported(body) {
+        return Err(format!("`{name}` isn't supported"));
     }
     for name in ["frequency_penalty", "presence_penalty"] {
         if let Some(v) = float(body, name, -2.0, 2.0)? {

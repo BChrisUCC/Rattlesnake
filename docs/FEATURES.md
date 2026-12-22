@@ -1,17 +1,20 @@
 # Basic features
 
-What programs expect from an inference engine, and where Rattlesnake stands. As of 2026-12-22, from reading the code at `74bbf17` beside the documentation of llama.cpp's server, vLLM and OpenAI's API. The rule: a field works and has a check, or it is refused with a clear message. None is ignored silently.
+What programs expect from an inference engine, and where Rattlesnake stands. As of 2026-12-22, from reading the code beside the documentation of llama.cpp's server, vLLM and OpenAI's API. The rule: a field works and has a check, or it is refused with a clear message. None is ignored silently.
 
 ## Works
 Command line and server, OpenAI's chat and completion forms and Anthropic's messages (whole or streamed), thoughts, tool calls with schemas, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `seed`, stop texts, token counts in answers, `/health`, `/metrics`, `/v1/models`, remembered chats in RAM, drafting by text lookup (`--draft ngram`).
 
+Step 1, done on 2026-12-22 and checked by `tools/check_features.py`:
+- The model stops when a client leaves, also while it waits, while its prompt is read, and in an unstreamed answer. The chat's last mark stays good.
+- A stream opens at once, and sends a comment after every 5 silent seconds.
+- Fields that change an answer and aren't supported are refused, and so are schema limits with `strict: true` that the grammar doesn't enforce (`minLength`, `pattern`, `minItems` and others). Values that change nothing are accepted.
+- Still ignored: `budget_tokens` (step 4), since Anthropic's clients always send it with thinking, `enable_thinking: false` for the two models that always think, and unknown fields.
+
 ## Missing
 | Step | Feature | Today | Needs the owner's yes |
 |---|---|---|---|
-| 1 | Stop when the client leaves while it waits, while its prompt is read, or in an unstreamed answer | Runs to the end | No |
-| 1 | Open the stream at once, with a sign of life while a long prompt is read | Nothing is sent before the first token | No |
-| 1 | Schema limits (`minLength`, `pattern`, `minItems` and others), `grammar`, `json_schema`, `echo`, `best_of`, `budget_tokens` | Ignored | No |
-| 2 | `presence_penalty`, `frequency_penalty`, `logit_bias`, `logprobs`, `top_logprobs` | Refused (`top_logprobs` alone is ignored) | No |
+| 2 | `presence_penalty`, `frequency_penalty`, `logit_bias`, `logprobs`, `top_logprobs` | Refused | No |
 | 3 | `response_format` with `json_object` and `json_schema`, and the common schema limits | Refused | Yes |
 | 4 | Counting tokens, `n`, lists of prompts, prompts as tokens, continued answers, a limit on thinking, OpenAI's Responses form, an optional API key | Missing | No |
 | 5 | A chat in the terminal, prompts from a file or a pipe, stop texts there | One prompt for each start | No |

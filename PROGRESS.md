@@ -100,7 +100,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-22)
-All three models pass the model gates. `main` was pushed to GitHub at `74bbf17`. The owner decided against draft models and asked for a plan for the basic features of an inference engine: `docs/FEATURES.md`. Step 1 there is next. Open, for the owner to decide:
+All three models pass the model gates. `main` was pushed to GitHub at `74bbf17`. The owner decided against draft models and asked for a plan for the basic features of an inference engine: `docs/FEATURES.md`. Step 1 there is done, and step 2 (penalties, `logit_bias`, `logprobs`) is next. Open, for the owner to decide:
 1. Steps 3, 6, 7 and 8 of that plan, which `PROMPT.md` leaves out today.
 2. A license, and whether to copy Muse Glimmer's 24 GB file to the NVMe drive.
 
@@ -665,3 +665,9 @@ The runs of 2026-12-22 wrote more slowly than those of 2026-12-20 (Qwen4 43 to 4
 - With the owner's yes, `muse-glimmer-checkpoint` was merged into `main` (fast-forward) and pushed: `c1a822a..74bbf17`, 34 commits. A search of the new lines for keys, passwords and private names found nothing.
 - The owner decided against draft models. That drops rows 2 and 9 of `docs/SPEEDUPS.md`. `--draft ngram` stays, since it uses no second model.
 - `docs/FEATURES.md` compares the engine with llama.cpp's server, vLLM and OpenAI's API. Found by reading the code, not by running it: a client that leaves is only noticed in streams once the answer has begun, a stream sends nothing while the prompt is read, and `strict: true` ignores schema limits such as `minLength`.
+
+### Basic features, step 1: nothing goes wrong silently (2026-12-22)
+- **Clients that leave:** the server looks every 0.5 s whether the client is still there, and the cards ask before each batch (`Trace::stops`, `CardError::Stopped`). The text then goes back to its last mark (`Memory::retreat`) instead of to nothing. Free again in the middle of a long prompt after 0.7 to 1.0 s (Qwen4, NemoChonk, prompts of about 10,000 tokens) and 1.6 s (Muse Glimmer, about 2,700 tokens).
+- **Streams** open at once, and send `: still at work` after every 5 silent seconds. A failure while the prompt is read now comes as an event in the stream and not as status 500.
+- **Refused and not ignored:** 25 fields that change an answer (values that change nothing are accepted), `output_config.format`, and 22 limits in schemas with `strict: true`. A tool with such a limit was accepted before and is refused now.
+- **Checks:** new `tools/check_features.py` 37 of 37 on Qwen4, NemoChonk and Muse Glimmer (`ITEMS=200`), `--ctx-size 32768`. On Qwen4 `check_server.py` 44 of 44, also with `--draft ngram`, and `check_tools.py` 22 of 22. `tests/reuse:chats` now stops texts too. No calculation changed, so the model gates weren't run again.

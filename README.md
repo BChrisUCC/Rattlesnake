@@ -90,7 +90,10 @@ It listens on `http://127.0.0.1:8080`, only for programs on this computer, and h
 It understands `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `seed`, `max_tokens`, `stop` (or
 `stop_sequences`), `reasoning_effort`, and Anthropic's `thinking` switch. From llama.cpp it also knows `repeat_penalty` and
 `chat_template_kwargs` with `enable_thinking`. Without them, the model file's defaults count.
-One answer is written at a time, and others wait. Images, `n` above 1, and `logprobs` are refused with status 400.
+One answer is written at a time, and others wait. If a client leaves, the model stops for it: within about a batch while its prompt is read, and at once while it waits or its answer is written.
+A stream opens at once, and sends a comment (`: still at work`) after every 5 silent seconds while a long prompt is read.
+What isn't supported is refused with status 400 and not ignored: images, `n` above 1, `logprobs`, `response_format`, the penalties for presence and frequency, llama.cpp's `grammar`, and
+limits such as `minLength` or `pattern` in a tool with `strict: true`. Two things are only ignored, since clients always send them: `budget_tokens`, and unknown fields. `docs/FEATURES.md` lists what is missing.
 In CLI mode, `--tools FILE --tool-choice auto|none|required|<name>` enables tool calling and emits structured JSON on stdout.
 NemoChonk and Muse Glimmer can't stop thinking. A request to turn it off is refused with status 400, except for `enable_thinking`, which they ignore.
 

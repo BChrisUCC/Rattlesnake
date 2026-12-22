@@ -16,6 +16,8 @@ struct Model {
     read: usize,
     /// Fails at so many more calls, if above 0.
     fails: usize,
+    /// Whether that is because nobody waits any more.
+    stops: bool,
 }
 
 fn mix(state: u64, token: u32) -> u64 { (state ^ token as u64).wrapping_mul(0x9E3779B97F4A7C15).rotate_left(23).wrapping_add(1) }
@@ -40,7 +42,7 @@ impl Reader for Model {
             if self.fails > 0 {
                 self.fails -= 1;
                 // In the middle of a batch, so the state is of no use any more.
-                if self.fails == 0 && number > 0 { return Err("failed"); }
+                if self.fails == 0 && number > 0 { return Err(if self.stops { "stopped" } else { "failed" }); }
             }
             self.state = mix(self.state, token);
             self.rows[self.tokens] = self.state;
@@ -69,6 +71,7 @@ impl Reader for Model {
     fn mark_bytes(&self) -> usize { 5000 }
     fn copy_bytes(&self, tokens: usize) -> usize { tokens * 8 }
     fn batch(&self) -> usize { 512 }
+    fn was_stopped(&self, error: &&'static str) -> bool { *error == "stopped" }
 }
 
 struct Random(u64);
@@ -85,7 +88,7 @@ struct Run { model: Model, memory: Memory<Model>, limit: usize }
 
 impl Run {
     fn new(limit: usize) -> Run {
-        let model = Model { rows: vec![0; ROOM], tokens: 0, state: 7, scores: Vec::new(), read: 0, fails: 0 };
+        let model = Model { rows: vec![0; ROOM], tokens: 0, state: 7, scores: Vec::new(), read: 0, fails: 0, stops: false };
         let memory = Memory::new(&model, ROOM, limit).unwrap();
         Run { model, memory, limit }
     }
@@ -136,6 +139,14 @@ fn main() {
     let long = random.text(30000);
     assert!(run.ask(&[&long[..], &[9, 1]].concat(), &answer, true) == Some(0));
     assert!(run.ask(&[&long[..], &[8, 1]].concat(), &answer, true) == Some(24576));
+    // Stopped in the middle of a longer turn, the chat still goes on from its last mark. After a failure it starts from nothing.
+    for stops in [true, false] {
+        let mut run = Run::new(plenty);
+        assert!(run.ask(&first, &answer, true) == Some(0));
+        (run.model.fails, run.model.stops) = (300, stops);
+        assert!(run.ask(&[&first[..], &random.text(9000)].concat(), &[], true).is_none());
+        assert!(run.ask(&second, &answer, true) == Some(if stops { 1000 } else { 0 }));
+    }
     println!("ok     the usual ways to go on with a chat");
 
     // Without any room, only a text that simply goes on is found.
@@ -162,7 +173,7 @@ fn main() {
             prompt.truncate(ROOM - 1000);
             let many = random.below(60);
             let answer = random.text(many);
-            if round % 5 == 4 && random.below(10) == 0 { run.model.fails = 1 + random.below(700); }
+            if round % 5 == 4 && random.below(10) == 0 { (run.model.fails, run.model.stops) = (1 + random.below(700), random.below(2) == 0); }
             match run.ask(&prompt, &answer, random.below(20) > 0) {
                 Some(found) => { reused += found; all += prompt.len(); asked += 1; }
                 None => failed += 1,

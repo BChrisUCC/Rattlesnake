@@ -40,6 +40,8 @@ pub trait Reader {
     fn copy_bytes(&self, tokens: usize) -> usize;
     /// The most tokens that are read at once.
     fn batch(&self) -> usize;
+    /// Whether `read` only failed because nobody needed the result any more. The marks of the text are still good then.
+    fn was_stopped(&self, _: &Self::Error) -> bool { false }
 }
 
 struct Place<M> {
@@ -221,12 +223,24 @@ impl<R: Reader> Memory<R> {
         Ok(own)
     }
 
-    /// Reads a prompt, or what is new in it. After an error, the next prompt starts from nothing.
+    /// Back to the last mark of the present text, or to nothing without one.
+    #[unconfined]
+    fn retreat(&mut self, reader: &mut R) -> Result<(), R::Error> {
+        let Some(place) = self.places.last().cloned() else { return self.forget(reader) };
+        reader.go_back(&place.mark)?;
+        self.tokens.truncate(place.tokens);
+        Ok(())
+    }
+
+    /// Reads a prompt, or what is new in it. After an error, the next prompt starts from nothing, and from the last mark if the reading
+    /// was only stopped.
     #[unconfined]
     pub fn read(&mut self, reader: &mut R, prompt: &[u32], reuses: bool) -> Result<Found, R::Error> {
         let done = self.try_read(reader, prompt, reuses);
-        if done.is_err() {
-            let _ = self.forget(reader);
+        if let Err(error) = &done {
+            if !reader.was_stopped(error) || self.retreat(reader).is_err() {
+                let _ = self.forget(reader);
+            }
         }
         done
     }

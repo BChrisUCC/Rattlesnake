@@ -187,7 +187,7 @@ impl NemoChonk {
     /// Reads several batches, with the scores of the last so many tokens of each. While the first card works on a batch, the second
     /// one works on the batch before. The blocks from `cut` on are on the second card. A thread drives each card.
     #[unconfined]
-    fn overlap(&mut self, sequence: &mut NemoChonkSequence, parts: &[(&[u32], usize)], cut: usize) -> Result<(), CardError> {
+    fn overlap(&mut self, sequence: &mut NemoChonkSequence, parts: &[(&[u32], usize)], cut: usize, stops: &dyn Fn() -> bool) -> Result<(), CardError> {
         let config = &self.config;
         let files = &self.files;
         let wide = config.hidden * config.streams;
@@ -204,6 +204,7 @@ impl NemoChonk {
         let (mut near_counts, mut far_counts) = (Counts::default(), Counts::default());
         let mut before = sequence.tokens;
         for step in 0..parts.len() + 1 {
+            if stops() { return Err(CardError::Stopped); }
             let near_before = before;
             let (first, second) = std::thread::join(
                 || -> Result<(), CardError> {
@@ -638,10 +639,11 @@ impl Engine for NemoChonk {
             done = overlapping(tokens.len(), self.batch);
             if done > 0 {
                 let parts: Vec<(&[u32], usize)> = tokens.chunks(self.batch).take(done).enumerate().map(|(number, part)| (part, wanted(number, part))).collect();
-                self.overlap(sequence, &parts, cut)?;
+                self.overlap(sequence, &parts, cut, &|| trace.stops())?;
             }
         }
         for (number, part) in tokens.chunks(self.batch).enumerate().skip(done) {
+            if trace.stops() { return Err(CardError::Stopped); }
             self.batch(workers, sequence, part, wanted(number, part), trace)?;
         }
         Ok(())

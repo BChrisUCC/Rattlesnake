@@ -5,6 +5,7 @@
 use crate::run::Event;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 struct State {
     events: VecDeque<Event>,
@@ -21,6 +22,23 @@ struct Line {
 pub struct Events(Arc<Line>);
 pub struct Heard(Arc<Line>);
 
+/// Tells whether somebody still listens, without being able to send.
+pub struct Listener(Arc<Line>);
+
+impl Listener {
+    pub fn is_there(&self) -> bool {
+        self.0.state.lock().unwrap().hears
+    }
+}
+
+/// What came within some time.
+pub enum Next {
+    Event(Event),
+    Nothing,
+    /// No more can come.
+    Over,
+}
+
 /// The two ends for a job that writes at most this many tokens. There is room for all its events, so that nobody who
 /// listens slowly stops the model.
 pub fn events(most: usize) -> (Events, Heard) {
@@ -31,6 +49,10 @@ pub fn events(most: usize) -> (Events, Heard) {
 }
 
 impl Events {
+    pub fn listener(&self) -> Listener {
+        Listener(self.0.clone())
+    }
+
     /// Whether somebody still listens.
     pub fn has_listener(&self) -> bool {
         self.0.state.lock().unwrap().hears
@@ -66,6 +88,19 @@ impl Heard {
                 return None;
             }
             state = self.0.news.wait(state).unwrap();
+        }
+    }
+}
+
+impl Heard {
+    /// Waits for the next event, but not for longer than this.
+    pub fn next_within(&self, time: Duration) -> Next {
+        let state = self.0.state.lock().unwrap();
+        let (mut state, _) = self.0.news.wait_timeout_while(state, time, |state| state.events.is_empty() && state.speaks).unwrap();
+        match state.events.pop_front() {
+            Some(event) => Next::Event(event),
+            None if state.speaks => Next::Nothing,
+            None => Next::Over,
         }
     }
 }

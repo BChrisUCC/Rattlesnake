@@ -2,6 +2,7 @@
 
 **Status: v1.0 + post-v1.0 (2026-12-22).** `tools/check_server.py` checks the rules for the network on the running server,
 `tools/check_tools.py` checks OpenAI/Anthropic tool-calling validation and refusals,
+`tools/check_features.py` checks that a client that leaves doesn't keep the model busy, and that unsupported fields are refused,
 `tools/fuzz_server.py` sends it damaged requests, and `tools/check_bad_models.py` gives the program damaged model files.
 
 - **Research preview.** Rattle and AnTT are unaudited, and may have soundness holes. Don't expose this engine to a
@@ -17,6 +18,7 @@
   `engine/json` parser (nesting cap 64) and serialized as data text rather than control tokens.
   `strict: true` tool schemas are compiled through the AnTT-proven `engine/grammar` crate with hard caps (depth 32,
   nodes 4096, stack 64, cursors 64, branches 32; local `#/$defs/`/`#/definitions/` refs only, no remote `$ref`).
+  A schema with a limit that the grammar can't hold the model to, such as `maxLength`, is refused.
   The server does not execute tools locally — it only parses and returns structured tool-call requests to the client.
 - **Foreign code:** CUDA and the C shim can break every guarantee. All lengths, alignments and budgets are checked in
   Rattle before a call.

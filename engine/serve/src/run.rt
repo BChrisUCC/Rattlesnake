@@ -2,7 +2,7 @@
 //! The thread that runs the model. It takes one job after another.
 
 use crate::constrain::Constraint;
-use crate::line::Events;
+use crate::line::{Events, Listener};
 use cards::{CardError, Engine};
 use compute::Workers;
 use reuse::{Memory, Reader};
@@ -127,12 +127,24 @@ impl Trace for Nothing {
     fn chose(&mut self, _: usize, _: usize, _: &[u16]) {}
 }
 
+/// Sees nothing either, and stops the reading once nobody waits for it.
+struct Until<'a>(&'a Option<Listener>);
+
+impl Trace for Until<'_> {
+    fn watches(&self) -> bool { false }
+    fn stops(&self) -> bool { self.0.as_ref().is_some_and(|listener| !listener.is_there()) }
+    fn see(&mut self, _: usize, _: usize, _: &str, _: &[f32]) {}
+    fn chose(&mut self, _: usize, _: usize, _: &[u16]) {}
+}
+
 /// The model with the text that it has read.
 struct Present<'a, E: Engine> {
     engine: &'a mut E,
     workers: &'a mut Workers,
     sequence: E::Sequence,
     batch: usize,
+    /// Who waits for the prompt that is read now.
+    listener: Option<Listener>,
 }
 
 impl<E: Engine> Reader for Present<'_, E> {
@@ -140,7 +152,7 @@ impl<E: Engine> Reader for Present<'_, E> {
     type Copy = E::Copy;
     type Error = CardError;
     #[unconfined]
-    fn read(&mut self, tokens: &[u32]) -> Result<(), CardError> { self.engine.read(self.workers, &mut self.sequence, tokens, false, &mut Nothing) }
+    fn read(&mut self, tokens: &[u32]) -> Result<(), CardError> { self.engine.read(self.workers, &mut self.sequence, tokens, false, &mut Until(&self.listener)) }
     fn scores(&self) -> &[f32] { self.engine.scores() }
     #[unconfined]
     fn mark(&self) -> Result<E::Mark, CardError> { self.engine.mark(&self.sequence) }
@@ -153,6 +165,7 @@ impl<E: Engine> Reader for Present<'_, E> {
     fn mark_bytes(&self) -> usize { self.engine.mark_bytes(&self.sequence) }
     fn copy_bytes(&self, tokens: usize) -> usize { self.engine.copy_bytes(&self.sequence, tokens) }
     fn batch(&self) -> usize { self.batch }
+    fn was_stopped(&self, error: &CardError) -> bool { matches!(error, CardError::Stopped) }
 }
 
 /// Looks for the longest suffix match (3..=8 tokens) of `history` in the preceding window (up to 4096 tokens),
@@ -197,7 +210,7 @@ pub fn work_with_draft<E: Engine>(
 ) -> Result<(), CardError> {
     engine.reserve(workers);
     let (sequence, room) = (engine.sequence()?, engine.context());
-    let mut present = Present { engine, workers, sequence, batch };
+    let mut present = Present { engine, workers, sequence, batch, listener: None };
     let mut memory = Memory::new(&present, room, limit)?;
     let mut sampler = Sampler::new(Settings { repetition_penalty: 1.0, temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 }, 0);
     let vocab = present.engine.vocabulary();
@@ -252,7 +265,17 @@ fn answer<'a, E: Engine>(
     let (uses, misses) = (present.engine.counts().uses, present.engine.counts().misses);
     let before = shards::rows_read();
     let start = Instant::now();
-    let found = memory.read(present, &job.tokens, job.reuses).map_err(|error| format!("{error:?}"))?;
+    present.listener = Some(job.events.listener());
+    let found = memory.read(present, &job.tokens, job.reuses);
+    present.listener = None;
+    let found = match found {
+        Ok(found) => found,
+        Err(CardError::Stopped) => {
+            eprintln!("nobody waited any more for a prompt of {} tokens, stopped after {:.1} s", job.tokens.len(), start.elapsed().as_secs_f64());
+            return Ok(());
+        }
+        Err(error) => return Err(format!("{error:?}")),
+    };
     let _ = job.events.send(Event::Known(found.reused));
     let known = found.scores;
     let first = start.elapsed().as_secs_f64();
