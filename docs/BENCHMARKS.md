@@ -93,6 +93,16 @@ Writing didn't get slower: NemoChonk 30.7 tok/s with 1,024 and 31.8 with 2,048. 
 with 16 instead of 8 they write 24 instead of 31 to 34 tok/s (NemoChonk) and 31 to 34 instead of 43 to 48 (Qwen4).
 These are first answers after a start. From the second on, Qwen4 writes 54 to 57 tok/s (8 threads, context 16,384, the same text again).
 
+## 2026-12-22 update (Qwen4 and NemoChonk write faster)
+
+`tools/speed.sh` with the run scripts' settings (greedy, no drafts, `f32` KV, 0 bytes in swap): five texts of 300 tokens, 128 tokens
+written after each. Each row compares two builds right after each other. The means, and in brackets the slowest and fastest text.
+
+| Change | Rounds | Qwen4 before | after | NemoChonk before | after |
+|---|---|---|---|---|---|
+| Expert kernels, awake helper threads and recurrent memory, together | 1 | 56.0 (54.4 to 58.2) | 61.3 (59.4 to 62.7) | 35.4 (34.9 to 36.0) | 37.9 (36.7 to 38.6) |
+| The 3060 Ti fetches some of the missing experts | 2 | 60.0 (56.8 to 62.3) | 62.3 (60.6 to 63.0) | 37.1 (36.2 to 37.8) | 38.6 (36.4 to 39.4) |
+
 ## Muse Glimmer 1.5 (30B, `UD-Q6_K_XL`, 24.44 GiB) — 2026-12-21
 
 Measured with `tools/capped.sh 36G` (`MemorySwapMax=0`, 16 P-core threads `--cores all-fast`):

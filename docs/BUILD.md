@@ -10,6 +10,17 @@ python3 tools/probe/gguf_inventory.py --json /tmp/qwen4.json SHARD1 SHARD2
 python3 tools/probe/feasibility.py /tmp/qwen4.json qwen4
 ```
 
+### Speed (2026-12-22)
+```sh
+tools/speed.sh qwen4|nemochonk|muse LABEL                     # reads and writes with the run scripts' settings, BIN= for another build
+/usr/local/cuda-12.9/bin/nvcc -O3 -std=c++17 -fmad=false -Wno-deprecated-gpu-targets -ccbin /usr/bin/g++-14 \
+  -gencode arch=compute_60,code=sm_60 -gencode arch=compute_86,code=sm_86 -Iengine/gpu/shim \
+  -o /tmp/copyload tools/probe/copyload.cu                    # expertprobe, deltaprobe and vmmprobe too
+nsys profile -t cuda -s none -o FILE PROGRAM && nsys export --type sqlite FILE.nsys-rep && python3 tools/probe/card_time.py FILE.sqlite 1
+python3 tools/slots_hits.py qwen4|nemochonk FIRST_BLOCK END_BLOCK SLOTS,...              # expected hits by slots
+FEED=1 BATCH=1024 ... tools/check_qwen4.py bazel-bin/tests/cards/check ...               # the accuracy checks token by token, as while writing
+```
+
 ## Rattle
 Source: `https://github.com/anthropics/rattle` at `3237c1496`, cloned to `/mnt/Stuff/rattle`.
 There is no prebuilt compiler: the GitHub releases list was empty on 2026-12-18.
@@ -41,7 +52,7 @@ echo hello | /mnt/Stuff/Engine/ref/bin/bazel run --distdir=/mnt/Stuff/Engine/ref
 tools/build.sh //engine/... //tests/...          # proves the crates and builds the test programs, exit 0 is the verdict
 tools/dev.sh //engine/kernels:kernels            # a quick proof trial of one crate, with no verdict
 tools/check_planted.sh                           # 19 planted bugs have to be refused (incl. 3 in engine/grammar). With a crate's name, only that crate's
-python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 59 Rattle/CUDA FFI calls
+python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 63 Rattle/CUDA FFI calls
 python3 tools/check_docs.py                      # crate-table completeness, PROGRESS.md chronology, and cross-file markdown sync
 python3 tools/features_page.py OUT.html          # a page to search and filter from the tables of docs/FEATURES.md
 bazel-bin/tests/grammar/check                    # engine/grammar unit + negative/positive fuzz suite
