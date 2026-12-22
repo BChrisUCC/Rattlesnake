@@ -75,6 +75,23 @@ Models copied to NVMe (`/mnt/Models/hub`). Dual GPU, `ctx=16384`, 0 bytes swap:
    - *Hyper-connection fusion:* Total `mix_sum` kernel time is <0.3 ms/tok out of 19.55 ms/tok.
    - *KV Cache (16K context, Qwen4):* `f32` write 56.5 tok/s (read 63.3); `f16` write 49.2 tok/s (read 79.6).
 
+## 2026-12-22 update (Qwen4 and NemoChonk read faster)
+
+Both cards, planner's split, `--ctx-size 32768`, `f32` KV, one run each, 0 bytes in swap. Runs differ by up to about 7%.
+
+| Tokens read | Before, `batch=1024` | New kernels, `batch=1024` | New kernels, `batch=2048` |
+|---|---|---|---|
+| NemoChonk, 4,097 | 347.2 tok/s | 416.4 tok/s | not measured |
+| NemoChonk, 2,048 / 3,072 / 5,120 | not measured | 395.0 / 403.3 / 423.4 tok/s | **412.9 / 449.7 / 502.4 tok/s** |
+| NemoChonk, 8,193 | 360.7 tok/s | 434.5 tok/s | **506.4 tok/s** |
+| Qwen4, 4,097 | 596.1 tok/s | **645.8 tok/s** | not measured |
+| Qwen4, 2,048 / 3,072 / 5,120 | not measured | **573.1 / 629.1 / 648.4 tok/s** | 534.1 / 573.0 / 656.4 tok/s |
+| Qwen4, 8,193 | 631.5 tok/s | **666.9 tok/s** | 714.4 tok/s |
+
+The program itself with the scripts' settings (`--ctx-size 65536`, 8,193 tokens): NemoChonk 506.7 tok/s, Qwen4 713.8 tok/s with `batch=1024`.
+Writing didn't get slower: NemoChonk 30.7 tok/s with 1,024 and 31.8 with 2,048. More threads don't help these two models:
+with 16 instead of 8 they write 24 instead of 31 to 34 tok/s (NemoChonk) and 31 to 34 instead of 43 to 48 (Qwen4).
+
 ## Muse Glimmer 1.5 (30B, `UD-Q6_K_XL`, 24.44 GiB) — 2026-12-21
 
 Measured with `tools/capped.sh 36G` (`MemorySwapMax=0`, 16 P-core threads `--cores all-fast`):

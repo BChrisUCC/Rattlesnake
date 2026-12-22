@@ -85,6 +85,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-22 | Muse Glimmer 1.5 — Sliding KV memory | **Done** | The 39 windowed blocks keep 2,816 tokens on the cards instead of the whole context: at `--ctx-size 32768` 3.6 → 4.4 tok/s; 24 prompts, a 4,000-token text, going back in a text, and the server and tool checks pass |
 | 2026-12-22 | Muse Glimmer 1.5 — Reading prompts on the cards | **Done** | While many tokens are read, card 0 also does the processor's 9 blocks, and both cards work at once: 3,000 tokens at 18.2 → 91.3 tok/s. All model gates and the server and tool checks pass again |
 | 2026-12-22 | Muse Glimmer 1.5 — Long chats | **Done** | Attention on all threads and a new attention kernel: after 3,000 tokens writing 2.8 → 3.9 tok/s, reading them 91.3 → 124.5 tok/s. The accuracy, server and tool checks pass again |
+| 2026-12-22 | Qwen4 and NemoChonk read prompts faster | **Done** | 8,193 tokens: NemoChonk 361 → 507 tok/s, Qwen4 632 → 667–714 tok/s. The kernels give the same bits; NemoChonk now reads 2,048 tokens at once |
 
 ## Open issues / blockers (2026-12-22)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -619,3 +620,13 @@ Writing fell from 4.3 tok/s after 97 tokens to 2.8 tok/s after 3,000. Two causes
 **Speed at `--ctx-size 32768`, 16 threads, after 3,000 tokens:** writing 2.8 → 3.9 tok/s, reading them 91.3 → 124.5 tok/s (18.2 tok/s this morning).
 
 **Checks, both cards:** `--gpu-parity` 8.34e-7 for the kernel on both cards. A text of 4,000 tokens: top token 4,000 of 4,000. 29 texts: 16,039 of 16,039, worst cosine at the end 0.9989220. Same first 32 tokens 24 of 24. 10,000 tokens: perplexity 3.897746 vs 3.897745. 24 prompts: 5,271 of 5,271, perplexity +0.0001%. `tests/cards:back` passes. `check_muse_glimmer_server.py` 6 of 6. `check_tools.py` 22 of 22 (14 minutes) and `check_server.py` 44 of 44, 0 bytes in swap.
+
+### Qwen4 and NemoChonk read prompts faster (2026-12-22)
+`nsys` on 4,097 tokens showed what card 0 spent its time on in NemoChonk: 46% on `tensor_product`, the Q8_0 matrices. Three changes:
+- **Weights loaded a quarter as often** (`tensor_multiply`, `engine/gpu/shim/tensor.cu`): blocks that take 32 vectors at once were only used from 6,000 rows on. Now they are used whenever at least 47 of them have work. `tensor_product` went from 3,695 to 2,016 ms.
+- **The recurrent state really stays in registers** (`delta_reg`, `delta_product_reg`): their loops were unrolled 4 times, which leaves indexes that are only known while running, and registers can't be indexed so. Unrolled fully, NemoChonk's kernel went from 937 to 720 ms on card 0 and from 913 to 500 ms on card 1.
+- **`--batch-size` goes up to 2048, and `run-nemochonk.sh` uses it.** NemoChonk copies about 27 GB of experts to card 0 for each batch, whatever its size. Qwen4 stays at 1,024: at 2,048 its prompts of 2,048 and 3,072 tokens were 7 to 9% slower.
+
+**Speed, 8,193 tokens:** NemoChonk 360.7 → 506.4 tok/s, Qwen4 631.5 → 666.9 tok/s (713.8 in another run). Tables in `docs/BENCHMARKS.md`.
+
+**Checks** (`logs/gates-1222/`, not in git): with batch 1,024 both models' scores after 4,097 tokens and after 23 more have the same bits as before. `check_kernels.py` passes on the CPU and both cards (P100 with `CLOSE=1`), as do `check_ffi.py`, `check_planted.sh`, `check_experts.py`, `check_sampling.py` and `check_math.py`. All model gates, Qwen4 with batch 1,024 and NemoChonk with 2,048, give the numbers of 2026-12-21 to every printed digit, with the same FAILED line of `--final`, explained there. The gates' longest text has 2,600 tokens, so NemoChonk also read one of 4,000 with both batches: worst cosine between them 0.9999999, same top five everywhere, same perplexity. `check_server.py` and `check_tools.py` pass for both models, and `check_server.py` for NemoChonk also with 2,048.

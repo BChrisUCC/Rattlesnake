@@ -66,7 +66,7 @@ __global__ void delta_reg(const float *qkv, const float *gates, int gate_stride,
     int head = blockIdx.x, j = threadIdx.x;
     float *own = memory + (size_t)head * SIZE * SIZE;
     float col[SIZE];
-    #pragma unroll 4
+    #pragma unroll
     for (int i = 0; i < SIZE; i++) col[i] = own[i * SIZE + j];
     float change = 0, kept = 0;
     for (int t = -1; t < n; t++) {
@@ -89,11 +89,11 @@ __global__ void delta_reg(const float *qkv, const float *gates, int gate_stride,
             next_kept = expf(fade[head] * (fmaxf(y, 0.0f) + log1pf(expf(-fabsf(y)))));
         }
         if (t < 0) {
-            #pragma unroll 4
+            #pragma unroll
             for (int i = 0; i < SIZE; i++) next_change = fmaf(col[i] * next_kept, -next_key[i], next_change);
         } else {
             float read = 0;
-            #pragma unroll 4
+            #pragma unroll
             for (int i = 0; i < SIZE; i++) {
                 float m = fmaf(change, own_key[i], col[i] * kept);
                 col[i] = m;
@@ -106,7 +106,7 @@ __global__ void delta_reg(const float *qkv, const float *gates, int gate_stride,
         if (more) change = next_change * sigmoid(rates[(size_t)(t + 1) * 2 * value_heads + head]);
         kept = next_kept;
     }
-    #pragma unroll 4
+    #pragma unroll
     for (int i = 0; i < SIZE; i++) own[i * SIZE + j] = col[i];
 }
 

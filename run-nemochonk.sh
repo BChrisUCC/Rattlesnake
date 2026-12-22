@@ -7,7 +7,7 @@ NAME="NemoChonk-Nano-95B-A7B-Preview"
 MODEL=${NEMOCHONK:-/mnt/Models/hub/models--unsloth--NemoChonk-Nano-95B-A7B-Preview-GGUF/snapshots/25d0e9572ce7fec24a70273d1b1e745f5f052290/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf}
 CONTEXT_DEFAULT=65536
 CACHE_DEFAULT=2
-BATCH_DEFAULT=1024
+BATCH_DEFAULT=2048
 DRAFT_DEFAULT=none
 DRAFT_K_DEFAULT=4
 . "$(dirname "$(readlink -f "$0")")/tools/serve.sh"

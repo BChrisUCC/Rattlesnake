@@ -19,6 +19,7 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 | Cold load time (parallel single-pass) | **8.7–9.7 s** (was 20.7 s) | **14.1–18.4 s** (was 23.2 s) |
 | Reading a prompt of 2,200 tokens | 511.0 tokens/s | 342.1 tokens/s |
 | Reading a prompt of 8,000 tokens | 615.5 tokens/s | 370.7 tokens/s |
+| The same since 2026-12-22 (NemoChonk with `batch=2048`) | 667–714 tokens/s | 507 tokens/s |
 | Writing (64 tokens, `--draft none`) | 53–55 tokens/s | 36–38 tokens/s |
 | Writing (verbatim code repeat, `--draft ngram --draft-k 4`) | 91–98 tokens/s (adaptive) | 37.8 tokens/s |
 | First word of the next answer in a long chat | 0.7 s (10,000 tokens) | 0.8 s (7,300 tokens) |

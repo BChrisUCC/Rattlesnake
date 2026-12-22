@@ -109,8 +109,8 @@ bool has_tensor(int device) {
 }
 
 cudaError_t tensor_multiply(const uint8_t *weights, uint64_t blocks, uint64_t rows, const float *x, float *y, uint64_t count) {
-    // With many rows there is enough work for blocks that take 32 vectors at once.
-    bool many = rows >= 6000 && count > 16;
+    // Blocks that take 32 vectors at once load the weights a quarter as often. They need enough work to keep the card busy.
+    bool many = count > 16 && (rows + 127) / 128 * ((count + 31) / 32) >= 47;
     uint64_t across = many ? (count + 31) / 32 : (count + 7) / 8;
     if (many) tensor_product<8, 4><<<dim3((rows + 127) / 128, across), 256>>>(weights, blocks, rows, x, y, count);
     else tensor_product<8, 1><<<dim3((rows + 127) / 128, across), 256>>>(weights, blocks, rows, x, y, count);

@@ -56,7 +56,7 @@ __global__ void delta_product_reg(const float *queries, const float *keys, const
     int head = blockIdx.x, tid = threadIdx.x, j = tid % VALUE_SIZE, way = tid / VALUE_SIZE;
     float *own = memory + (size_t)head * SIZE * VALUE_SIZE;
     float col[VALUE_SIZE];
-    #pragma unroll 4
+    #pragma unroll
     for (int r = 0; r < VALUE_SIZE; r++) col[r] = own[(way + r * WAYS) * VALUE_SIZE + j];
     float root = 1.0f / sqrtf((float)SIZE);
     float change = 0, kept = 1;
@@ -86,7 +86,7 @@ __global__ void delta_product_reg(const float *queries, const float *keys, const
         }
         __syncthreads();
         float held = 0, read = 0;
-        #pragma unroll 4
+        #pragma unroll
         for (int r = 0; r < VALUE_SIZE; r++) {
             int i = way + r * WAYS;
             float m = col[r];
@@ -118,7 +118,7 @@ __global__ void delta_product_reg(const float *queries, const float *keys, const
         }
         kept = next_kept;
     }
-    #pragma unroll 4
+    #pragma unroll
     for (int r = 0; r < VALUE_SIZE; r++) own[(way + r * WAYS) * VALUE_SIZE + j] = col[r];
 }
 

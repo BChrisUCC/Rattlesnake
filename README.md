@@ -36,7 +36,7 @@ MoE routing choices vs FP32 KV, so a startup warning is printed). The CPU backen
 
 `--draft ngram --draft-k 4` turns on adaptive suffix-lookup speculative decoding (default `none`). On Qwen4 it reaches ~91–98 tok/s on
 verbatim code/text repetition with exact output parity and automatic cooldown backoff on free text; it uses ~62 MiB extra VRAM lazily.
-The default `--batch-size` is `1024`.
+The default `--batch-size` is `1024` and the most is `2048`, which `run-nemochonk.sh` uses.
 
 The first run has to read the model from the disk, 20 to 50 GB (~9–18 s from NVMe with parallel single-pass loading: ~8.7–9.7 s for Qwen4, ~14.1–18.4 s for NemoChonk). The program takes as much RAM as is free, less 4 GB.
 
@@ -60,7 +60,7 @@ OpenAI and Anthropic tool calling (`tools`, incremental streaming `tool_calls`/`
 same time, since it needs the same cards.
 
 A chat can have 65,536 tokens. `CONTEXT=131072 ./run-qwen4.sh` allows longer ones, `PORT=8081 ./run-qwen4.sh` uses another port,
-`BATCH=512` overrides the prefill batch size (default `1024`), and `DRAFT=ngram|none` / `DRAFT_K=N` configures suffix-lookup
+`BATCH=512` overrides the prefill batch size (default `1024`, and `2048` for NemoChonk), and `DRAFT=ngram|none` / `DRAFT_K=N` configures suffix-lookup
 speculative decoding (`run-qwen4.sh` enables `ngram`, `k=4`; `run-nemochonk.sh` keeps `none`). `THREADS=N` sets the threads on the processor (8, and 16 for Muse Glimmer). Other options of the
 program can follow the script's name. `tools/check_unsloth.py` tests a running server with Unsloth's own client code.
 

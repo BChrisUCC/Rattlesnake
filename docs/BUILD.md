@@ -122,7 +122,7 @@ THREADS=8 tools/check_generation_nemo.sh
 ```
 
 ## The program (Milestone 6 and post-v1.0)
-Default `--batch-size` is `1024`; models live on NVMe under `/mnt/Models/hub`.
+Default `--batch-size` is `1024` (`run-nemochonk.sh` uses `2048`, the most); models live on NVMe under `/mnt/Models/hub`.
 ```sh
 tools/build.sh //app:rattlenode
 tools/capped.sh 28G bazel-bin/app/rattlenode -m MODEL-00001-of-00002.gguf -p "Hello" -n 256

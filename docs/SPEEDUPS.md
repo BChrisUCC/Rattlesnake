@@ -9,7 +9,7 @@ Ordered by value for the work. Sketches for unbuilt items are **not compiled or 
 | 2 | Draft with Qwen4's own MTP layer | Writing | Large | **Open** (reuses `Snap` verify/rollback loop from #3) |
 | 3 | Draft by looking up earlier text | Writing that repeats its input | Small, after 2's verify loop | **Done** (`528de3c` + adaptive EWMA/cooldown; Qwen4 58.4 → 91–98 tok/s on code repeats, automatic backoff on free text) |
 | 4 | Integer Tensor Cores for the experts | Reading, on the 3060 Ti | Medium | **Partial** (`8853998`, `MXFP4` done: 2.5× on card 0, NemoChonk +34–36% prefill; `Q4_K`/`Q5_K` still open) |
-| 5 | Larger batches | Reading long prompts | A test run | **Partial** (`8853998`, default raised to `1024`: Qwen4 615.5 tok/s, NemoChonk 370.7 tok/s at 8k; `2048` untested) |
+| 5 | Larger batches | Reading long prompts | A test run | **Done** (`8853998`, default raised to `1024`: Qwen4 615.5 tok/s, NemoChonk 370.7 tok/s at 8k). `2048` tried 2026-12-22: NemoChonk 435 → 507 tok/s at 8k, now its default; Qwen4 loses 7 to 9% at 2,000 to 3,000 tokens, since the cards then take turns, so it stays at `1024` |
 | 6 | Parallel single-pass load, fast exact sampling, async `move_in` | Cold load, decode sampling, H2D overlap | Medium | **Done** (2026-12-21: Qwen4 load 20.7 → 8.7–9.7 s & -2.5 GiB RAM, NemoChonk 23.2 → 14.1–18.4 s; 132/132 exact sampling) |
 | 7 | Muse Glimmer hybrid tuning (SWAR `Q6_K`, 8-way CPU prefill, pipelined load) | Load, prefill, decode | Medium | **Done** (2026-12-21: load 11.1–11.6 → 5.1 s, prefill 14.0 → 24.9–28.0 tok/s, decode 3.9 → 4.9–5.0 tok/s; 0 swap) |
 | 8 | Muse Glimmer: small sliding KV memory for the 39 windowed blocks | Writing and reading with long contexts | Medium | **Done** (2026-12-22: at `--ctx-size 32768` 9 blocks left on the CPU, 3.6 → 4.4 tok/s) |
@@ -18,6 +18,7 @@ Ordered by value for the work. Sketches for unbuilt items are **not compiled or 
 | 11 | Muse Glimmer: both cards work at the same time on different parts of a prompt | Reading long prompts | Medium | **Done** (2026-12-22: 3,000 tokens at 50.8 → 89.4 tok/s, the same bits) |
 | 12 | Card kernels for 9 to 31 tokens | Short prompts, new turns of a chat | Small | **Open**. For Muse Glimmer, 16 tokens take the cards three times as long as 8. It changes the rounding, so all three models need the gates again |
 | 13 | Muse Glimmer: attention that doesn't slow down long chats | Writing and reading after thousands of tokens | Small | **Done** (2026-12-22: after 3,000 tokens writing 2.8 → 3.9 tok/s, reading them 91.3 → 124.5 tok/s) |
+| 14 | Load Q8_0 weights once for 32 vectors on the Tensor Cores, and keep the recurrent state in registers | Reading prompts of Qwen4 and NemoChonk | Small | **Done** (2026-12-22, the same bits: 4,097 tokens, NemoChonk 347 → 416 tok/s, Qwen4 596 → 646 tok/s) |
 
 ## 1. Keep the conversation between requests
 
