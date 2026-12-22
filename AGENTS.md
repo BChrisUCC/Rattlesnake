@@ -7,6 +7,12 @@ Rattlesnake (`rattlenode`) is a standalone, GGUF-only local LLM inference engine
 2. Before editing `.rt` or `.antt` files, read `docs/RATTLE_CHEATSHEET.md` and the Rattle/AnTT skills in `/mnt/Stuff/rattle/skills/rattle/SKILL.md` and `/mnt/Stuff/rattle/skills/antt/SKILL.md`. Never guess Rattle or AnTT syntax.
 3. Before updating documentation or finishing a task, follow the documentation matrix below (or load `.agents/skills/update-docs/SKILL.md`) and run `python3 tools/check_docs.py`.
 
+## Working rule: no wasted time, no mistakes (owner, 2026-12-22)
+- **Fewest tests:** run the smallest check that could prove the change wrong. Run the long accuracy gates once for a group of math changes, not after each one.
+- **Work side by side:** keep working while builds and tests run, and run independent steps at once. Only one program uses the cards at a time, so check that they are free.
+- **Read only what is needed:** search before opening long files, and send long output to a log file.
+- **No mistakes:** look facts up instead of guessing, and claim no result without its evidence. Where these rules conflict, correctness comes first.
+
 ## How AI agents and subagents are used in this project
 - **Primary agent responsibilities (never delegate):**
   - Architecture and placement decisions, `.rt` implementation, AnTT contracts/proofs (`specs/`, `proofs/`), SIMD and CUDA kernel math, numerical gate debugging, and final verification of raw command outputs.
