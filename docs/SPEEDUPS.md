@@ -19,6 +19,8 @@ Ordered by value for the work. Sketches for unbuilt items are **not compiled or 
 | 12 | Card kernels for 9 to 31 tokens | Short prompts, new turns of a chat | Small | **Open**. For Muse Glimmer, 16 tokens take the cards three times as long as 8. It changes the rounding, so all three models need the gates again |
 | 13 | Muse Glimmer: attention that doesn't slow down long chats | Writing and reading after thousands of tokens | Small | **Done** (2026-12-22: after 3,000 tokens writing 2.8 → 3.9 tok/s, reading them 91.3 → 124.5 tok/s) |
 | 14 | Load Q8_0 weights once for 32 vectors on the Tensor Cores, and keep the recurrent state in registers | Reading prompts of Qwen4 and NemoChonk | Small | **Done** (2026-12-22, the same bits: 4,097 tokens, NemoChonk 347 → 416 tok/s, Qwen4 596 → 646 tok/s) |
+| 15 | Read each attention key once for the heads that share it (`match`) | Reading prompts of Qwen4 and NemoChonk | Small | **Done** (2026-12-22, the same bits: Qwen4 about +1.5% at 4,097 tokens) |
+| 16 | Split a prompt of 700 to 2,000 tokens in two so that both cards work at once | Reading short prompts | Small | **Dropped** (measured 2026-12-22: slower than each model's best batch in every case but Qwen4 at 1,500 and 2,000 tokens, where `1024` already splits) |
 
 ## 1. Keep the conversation between requests
 

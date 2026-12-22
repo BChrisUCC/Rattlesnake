@@ -349,11 +349,13 @@ __global__ void match(const float *queries, const uint32_t *cache, const uint32_
         int at = chosen_at(list, j, before + token + 1, group);
         if (at < 0) return;
         const uint32_t *key = cache + ((size_t)kv * capacity + at) * kv_words(KIND, size);
+        // All heads that share a key use the same numbers of it, so the first ones are read once.
+        float4 own = kv_four<KIND>(key, size, lane);
         for (int h = kv * shared; h < (kv + 1) * shared; h++) {
             const float4 *query = (const float4 *)(queries + ((size_t)token * heads + h) * (1 + gated) * size);
             float sum = 0;
             for (int i = lane; i < size / 4; i += LANES) {
-                float4 a = kv_four<KIND>(key, size, i), b = query[i];
+                float4 a = i == lane ? own : kv_four<KIND>(key, size, i), b = query[i];
                 sum = fmaf(a.w, b.w, fmaf(a.z, b.z, fmaf(a.y, b.y, fmaf(a.x, b.x, sum))));
             }
             sum = warp_sum(sum);
