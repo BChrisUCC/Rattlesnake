@@ -642,3 +642,8 @@ Writing fell from 4.3 tok/s after 97 tokens to 2.8 tok/s after 3,000. Two causes
 - **The processor's 9 blocks are at the RAM's limit:** 4,364 MiB in 115 ms are 40 GB/s, and a plain read loop reaches 36 to 42 GB/s on this computer. Only fewer bytes on the processor, or a draft, make writing much faster.
 - **No other division of the blocks helps much:** the best order would leave 4,246 MiB there (-3%). Keys and values in 16 bits were built and tried: no block more fits, and the speed is the same, so the change was taken back (`docs/SPEEDUPS.md`, row 18).
 - **Checks:** `check_kernels.py` on the CPU 83 ok, 0 failed. Same bits in the scores of Muse Glimmer (97 tokens read, 47 written) and Qwen4 (301 read, 199 written). `check_muse_glimmer_server.py` 6 of 6.
+
+### Muse Glimmer reads short messages faster (2026-12-22)
+- **16 tokens:** the tile kernels took over at exactly 16 vectors and were slower there. They now start at 17. The blocks of 16 tokens: card 0 212 → 132 ms, card 1 640 → 412 ms. The rule holds for all three models.
+- **Guests from 9 tokens on a fast link** (`GUESTS_FROM`, 16 before): the card does the processor's 9 blocks for short messages too. Whole reads at `--ctx-size 32768`, 8 threads: 9 tokens 696 → 573 ms, 12 tokens 882 → 656 ms, 15 tokens 1,153 → 751 ms. With 5 to 8 tokens the gain (61 to 254 ms) is left out, since the card's own blocks come back afterwards, which can hold up the next token (not measured).
+- **Checks:** 24 prompts, 4 of them ending in a read of 13 or 14 tokens: 5,271 of 5,271, worst cosine 0.9999990, perplexity +0.0001%. `check_kernels.py` on both cards 93 ok, none failed. Qwen4's and NemoChonk's whole gates weren't run again: for them only products of exactly 16 vectors change.

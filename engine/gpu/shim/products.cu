@@ -225,9 +225,9 @@ uint32_t shim_multiply(const Allocation *weights, const Packed *it, const Alloca
     const uint8_t *w = place<uint8_t>(weights, it->at);
     const float *in = place<float>(x, 4 * x_first);
     float *out = place<float>(y, 4 * y_first);
-    // Tiles pay off with enough work for a launch. RATTLE_TILES=0 turns them off, and for tests 1 takes them for small products too.
+    // Tiles pay off with enough work for a launch, but not yet with 16 vectors: Muse Glimmer's blocks took 1.6 times as long as with 15. RATTLE_TILES=0 turns them off, and for tests 1 takes them for small products too.
     static const char *tiles = getenv("RATTLE_TILES");
-    if (count >= 16 && (it->rows * count >= 65536 || (tiles && *tiles == '1')) && fits_tiles(it) && !(it->format == 108 && tensor_pays(it->rows, count) && has_tensor(weights->device)) && !(tiles && *tiles == '0'))
+    if (count >= 16 && ((count > 16 && it->rows * count >= 65536) || (tiles && *tiles == '1')) && fits_tiles(it) && !(it->format == 108 && tensor_pays(it->rows, count) && has_tensor(weights->device)) && !(tiles && *tiles == '0'))
         return tile_multiply(w, it, in, out, count);
     if (it->format == 108 && it->block_len == 32 && it->block_size == 34 && it->blocks && tensor_pays(it->rows, count) && has_tensor(weights->device))
         return tensor_multiply(w, it->blocks, it->rows, in, out, count);
