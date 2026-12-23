@@ -16,6 +16,8 @@ tools/speed.sh qwen4|nemochonk|muse LABEL                     # reads and writes
 /usr/local/cuda-12.9/bin/nvcc -O3 -std=c++17 -fmad=false -Wno-deprecated-gpu-targets -ccbin /usr/bin/g++-14 \
   -gencode arch=compute_60,code=sm_60 -gencode arch=compute_86,code=sm_86 -Iengine/gpu/shim \
   -o /tmp/copyload tools/probe/copyload.cu                    # expertprobe, deltaprobe and vmmprobe too
+# The same command builds the kernel tests of 2026-12-22, which time new kernels beside the old ones and compare every bit. CARD is 0 or 1:
+#   rowprobe, attentionprobe, mixprobe [CARD]; smallprobe, copyprobe, lastprobe CARD; readerprobe CARD Q4_K|Q5_K|MXFP4 [EXPERTS_ON_THE_CARD]
 nsys profile -t cuda -s none -o FILE PROGRAM && nsys export --type sqlite FILE.nsys-rep && python3 tools/probe/card_time.py FILE.sqlite 1
 python3 tools/slots_hits.py qwen4|nemochonk FIRST_BLOCK END_BLOCK SLOTS,...              # expected hits by slots
 FEED=1 BATCH=1024 ... tools/check_qwen4.py bazel-bin/tests/cards/check ...               # the accuracy checks token by token, as while writing
@@ -52,7 +54,7 @@ echo hello | /mnt/Stuff/Engine/ref/bin/bazel run --distdir=/mnt/Stuff/Engine/ref
 tools/build.sh //engine/... //tests/...          # proves the crates and builds the test programs, exit 0 is the verdict
 tools/dev.sh //engine/kernels:kernels            # a quick proof trial of one crate, with no verdict
 tools/check_planted.sh                           # 19 planted bugs have to be refused (incl. 3 in engine/grammar). With a crate's name, only that crate's
-python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 63 Rattle/CUDA FFI calls
+python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 68 Rattle/CUDA FFI calls
 python3 tools/check_docs.py                      # crate-table completeness, PROGRESS.md chronology, and cross-file markdown sync
 python3 tools/features_page.py OUT.html          # a page to search and filter from the tables of docs/FEATURES.md
 bazel-bin/tests/grammar/check                    # engine/grammar unit + negative/positive fuzz suite
@@ -70,6 +72,7 @@ The speed run heats the CPU to 100 degrees within seconds, see `PROGRESS.md`.
 $PY tools/check_tokenizer.py bazel-bin/tests/tokenizer/tokens QWEN4_SHARD1 ref/qwen4-tokenizer.json
 $PY tools/check_chat.py bazel-bin/tests/chat/turns QWEN4_SHARD1 ref/qwen4-tokenizer.json ref/qwen4-encoding_qwen4.py
 $PY tools/check_sampling.py bazel-bin/tests/sampling/choose
+bazel-bin/tests/sampling/choose --self-test                   # the fast choice of the likeliest token against the plain one, 2,000 lists
 $PY tools/check_math.py bazel-bin/tests/math/maths
 $PY tools/reference/qwen4_prompts.py ref/qwen4-tokenizer.json ref/qwen4-encoding_qwen4.py PROMPT.md tests/golden/qwen4/prompts.json
 tools/reference/run_golden.sh QWEN4_FOLDER       # the official code's outputs for each layer, about 5 GB in tests/golden/qwen4

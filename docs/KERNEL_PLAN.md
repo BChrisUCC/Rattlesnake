@@ -1,7 +1,83 @@
 # Plan for faster card kernels (2026-12-22)
 
 What the cards' kernels take while a model writes one token, how fast they could be, and what to build, in order.
-"Measured" is from this computer today. "Estimate" is worked out from measurements. Results are added under each idea as they come.
+"Measured" is from this computer today. "Estimate" is worked out from measurements. **Section 0 has the results.** Sections 1 to 7 are the plan
+as it was written before the first kernel.
+
+## 0. Results (2026-12-22, measured)
+
+Branch `kernels-2026-12-23`, on top of `17a4850`. All kept kernels give the same bits as those they replace.
+
+| Writing, tok/s | Qwen4 before | after | NemoChonk before | after | Muse Glimmer before | after |
+|---|---|---|---|---|---|---|
+| After 300 tokens | 65.2 (63.1 to 66.4) | **77.2** (73.0 to 79.7) | 39.4 (38.2 to 39.9) | **45.0** (43.0 to 45.8) | 4.5 (4.4 to 4.5) | 4.6 (4.5 to 4.6) |
+| Expected by section 3 | | about 77 | | about 44.6 | | about 4.9 |
+| After 2,048, one run | 62.9 | **75.5** | 42.2 | **49.4** | not run | |
+| After 8,000, one run | 55.1 | **69.7** | 36.4 | **44.1** | not run | |
+
+Muse Glimmer stayed below the expectation, since most of that was idea 5, and the prototypes showed that its loads don't pay on the P100.
+
+### What became of each idea
+
+"Alone" is the prototype beside the old kernel on real shapes, 200 warm calls, median, start and synchronization included. Each prototype is in
+`tools/probe/`, compares every bit, and has a size that doesn't fill a tile where the kernel allows one.
+
+| # | Idea | Alone: 3060 Ti, P100 | Decision |
+|---|---|---|---|
+| 1 | A warp for each key, and `collect` loads 16 of its 64 values at a time (`match_one`, `collect_one`) | After 397 tokens `match` 80 to 88%, 86 to 93% less and `collect` 77%, 66 to 70% less. After 2,203 tokens 51 to 74%, 64 to 79% and 59 to 67%, 65 to 71% | **Kept** |
+| 2 | More rows for each warp or loads ahead, for one vector (`multiply_q80split_one`) | 3060 Ti: 19% less for 4,096 columns, 3 to 7% for the others, nothing for the scores. P100: 12% for the scores (378 to 428 GB/s), 13 to 40% for the others. The best size differs by card and row length | **Kept** |
+| 3 | `up` and `mix_sum` in one kernel (`mix_up`), all loads first | 18%, 21% less | **Kept**, although the rule asked for 25%: it is one kernel start less in each of 80 places |
+| 4 | Bytes to floats without conversions, for the experts | On its own nothing: 0 to 16% less for single cases, others slower | First **dropped**. With 4b it pays for two formats |
+| 4b | New: all loads of a step before all arithmetic, and `prmt` tables that unpack 4 weights at once (`readers.h`, `inner_first`, `outer_first`) | MXFP4 inner 15%, 17% and outer 55%, 25% less. Q4_K inner 2%, 12 to 14% less | **Kept** for MXFP4, and for Q4_K and Q5_K inner. Q6_K and IQ4_XS and the other outer products got up to 25% slower on the P100, so they keep the old kernels |
+| 5 | Q6_K with aligned loads, on the P100, for Muse Glimmer | Not built | **Dropped** by the stop rule: the kernel is 22.6 of 238 ms, so 8 to 15% less is under 1.5%. The same loads made the Q6_K experts slower on the P100 |
+| 6 | Shared expert beside the router's product | Not built as one start. Instead each kernel got faster: `outer_q80` 40%, 25% less, `inner_q80` 25% less on the P100 only | **Kept**, `inner` stays on the 3060 Ti (1 to 3%) |
+| 6b | New: choose the experts with one warp that keeps its codes in registers (`route_warp`) | 29%, 33% less | **Kept** for Qwen4. The same for NemoChonk's 512 experts was 4% faster to 8% slower: **dropped** |
+| 6c | New: floats of the router in loads of 16 bytes | 4%, 14 to 35% less in the prototype, but only 2 to 6% in the engine: the prototype's copy of the old kernel was slower than the engine's | **Dropped** after measuring it in the engine |
+| 7 | Loads ahead in the small kernels | `mix_down` 17%, 14% less, `inject_norm` 25%, 26%, NemoChonk's `read_streams` 38%, 40% | **Kept**. `read_streams_ahead` was first built for 4 streams and never ran, since NemoChonk has 3. A recording showed it. `delta_reg` **dropped** unbuilt: 2 MB in and out take 60 to 75% of its time at the cards' full rate |
+| 8 | Choose the token on the P100 | Not built. Instead the scores are copied in 8 parts while the rest is computed, and the CPU finds the best one 32 at a time: from the end of the output product to the next token 578 before, about 100 us now | **Kept** |
+| 9 | New: the experts' choices are copied while the shared expert runs | The card no longer waits for the copy | **Kept** |
+| 10 | New: other kinds of pinned memory for the copies to the 3060 Ti | All give 23 GB/s. In the engine it is 18 GB/s, since the CPU's experts read the same RAM | **Dropped** |
+
+**What was learned:** a card waits for a load that comes after arithmetic on the load before, so moving all loads of a step to its start
+often gave more than fewer instructions did. More rows or more loads ahead also take registers, so fewer warps fit: each kernel has a best size
+that has to be measured on each card.
+
+**Left out by the stop rule** (together about 2% for Qwen4 and NemoChonk, under 1.5% for Muse Glimmer): idea 5, `delta_product_reg`, `convolve`,
+BF16 products, and NemoChonk's expert choice. What NemoChonk waits for now are the experts on the CPU and the copies to the 3060 Ti, not kernels.
+
+### Kernel times in recordings, ms a token
+
+| | Qwen4, 3060 Ti | Qwen4, P100 | NemoChonk, 3060 Ti | NemoChonk, P100 |
+|---|---|---|---|---|
+| Q8_0 products | 2.12 → 1.66 | 3.64 → 2.87 | 6.04 → 5.66 | 5.60 → 4.59 |
+| Attention (match, collect) | 0.33 → 0.07 | 0.41 → 0.14 | 0.52 → 0.10 | 0.36 → 0.09 |
+| Experts inner | 0.71 → 0.69 | 0.77 → 0.71 | 1.15 → 0.86 | 0.48 → 0.40 |
+| Experts outer | 0.58 → 0.58 | 0.63 → 0.64 | 1.96 → 1.10 | 0.52 → 0.39 |
+| Shared expert | 0.34 → 0.26 | 0.36 → 0.27 | – | – |
+| `mix_down` | 0.35 → 0.31 | 0.34 → 0.32 | – | – |
+| `mix_sum`, now `mix_up`* | 0.12 → 0.34 | 0.12 → 0.37 | – | – |
+| `inject_norm` | 0.20 → 0.11 | 0.24 → 0.17 | – | – |
+| Choice of experts | 0.15 → 0.09 | 0.18 → 0.12 | 0.19 → 0.19 | 0.07 → 0.08 |
+| Router's product | 0.13 → 0.13 | 0.13 → 0.13 | 0.32 → 0.32 | 0.09 → 0.09 |
+| `read_streams` | – | – | 0.42 → 0.20 | 0.21 → 0.12 |
+| Recurrent memory (`delta`) | 0.18 → 0.18 | 0.20 → 0.23 | 0.25 → 0.25 | 0.14 → 0.15 |
+| Copies to the card | 0.60 → 0.60 | 0.01 → 0.01 | 5.79 → 5.58 | 0.01 → 0.01 |
+| Copies from the card | 0.05 → 0.08 | 0.30 → 0.30 | 0.07 → 0.08 | 0.32 → 0.32 |
+| The rest | 0.31 → 0.32 | 0.25 → 0.28 | 0.59 → 0.60 | 0.29 → 0.30 |
+| **All** | 6.17 → 5.41 | 7.59 → 6.56 | 17.29 → 14.94 | 8.09 → 6.54 |
+
+\* The matrix of the old `up` was a Q8_0 product, so it counts there on the left side. A whole token while recording: Qwen4 16.57 → 13.03 ms, NemoChonk 26.13 → 22.95 ms.
+The largest product, the scores on the P100, went from 379 to 418 GB/s in the recordings, of 436 possible.
+
+### Risks and limits of the new kernels
+
+- Each says in a comment what it uses and what would break it. The choice of size is by card (`has_tensor`), measured on these two cards only.
+- `readers.h` needs rows that start at multiples of 16 bytes (Q4_K, Q5_K) or 8 (MXFP4), and `outer_q80` a multiple of 4 blocks. The shim checks both
+  and takes the old kernel otherwise. MXFP4 scale bytes above 250 (weights near 2^123 and more) would give
+  wrong weights, where the old kernel was right. NemoChonk's are 61 to 125 (`tools/probe/mxfp4_scales.py`), and a file with such weights would be damaged.
+- Not measured alone: `multiply_q80split_one` for 12,288 columns and for 4,096 to 6,656 columns on the 3060 Ti.
+- The early copies (`shim_early_...`) depend on the order of the calls in `engine/cards/src/room.rt` and `pass.rt`: nothing may write to a buffer
+  that is still being copied. That is tested through whole-model runs and was read through by a second reviewer, not proved.
 
 ## 1. Baseline (measured)
 

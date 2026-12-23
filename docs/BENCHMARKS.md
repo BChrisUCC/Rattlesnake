@@ -129,6 +129,24 @@ written after each. Each row compares two builds right after each other. The mea
 | Expert kernels, awake helper threads and recurrent memory, together | 1 | 56.0 (54.4 to 58.2) | 61.3 (59.4 to 62.7) | 35.4 (34.9 to 36.0) | 37.9 (36.7 to 38.6) |
 | The 3060 Ti fetches some of the missing experts | 2 | 60.0 (56.8 to 62.3) | 62.3 (60.6 to 63.0) | 37.1 (36.2 to 37.8) | 38.6 (36.4 to 39.4) |
 
+## 2026-12-22 update (faster card kernels for one token)
+
+The program before (`17a4850`) against branch `kernels-2026-12-23` (NemoChonk after 300 tokens `13d864c`, the others `7de7797`, which differs only in
+NemoChonk's stream kernel, the router and three checks), warm loads in the order before, after, after, before.
+`tools/speed.sh` with the run scripts' settings, greedy, no drafts, `f32` KV, 0 bytes in swap. After 300 tokens: three texts a load, 128 tokens
+written after each (Muse Glimmer two texts, 24 tokens). After 2,048 and 8,000: one text and one load each, 96 tokens. The means, and in
+brackets the slowest and fastest text.
+
+| Writing, tok/s | Qwen4 before | after | NemoChonk before | after | Muse Glimmer before | after |
+|---|---|---|---|---|---|---|
+| After 300 tokens | 65.2 (63.1 to 66.4) | **77.2** (73.0 to 79.7) | 39.4 (38.2 to 39.9) | **45.0** (43.0 to 45.8) | 4.5 (4.4 to 4.5) | 4.6 (4.5 to 4.6) |
+| After 2,048, one run | 62.9 | **75.5** | 42.2 | **49.4** | not run | |
+| After 8,000, one run | 55.1 | **69.7** | 36.4 | **44.1** | not run | |
+
+The final build once more on Qwen4: 79.1 tok/s right after 61.4 with the program before. Reading speed didn't change beyond the noise.
+
+All scores of two texts of 300 tokens and 48 written ones (Muse Glimmer one text, 12 written) have the same bits before and after, for all three models.
+
 ## Muse Glimmer 1.5 (30B, `UD-Q6_K_XL`, 24.44 GiB) — 2026-12-21
 
 Measured with `tools/capped.sh 36G` (`MemorySwapMax=0`, 16 P-core threads `--cores all-fast`):

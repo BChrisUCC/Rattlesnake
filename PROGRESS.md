@@ -86,6 +86,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-22 | Muse Glimmer 1.5 — Reading prompts on the cards | **Done** | While many tokens are read, card 0 also does the processor's 9 blocks, and both cards work at once: 3,000 tokens at 18.2 → 91.3 tok/s. All model gates and the server and tool checks pass again |
 | 2026-12-22 | Muse Glimmer 1.5 — Long chats | **Done** | Attention on all threads and a new attention kernel: after 3,000 tokens writing 2.8 → 3.9 tok/s, reading them 91.3 → 124.5 tok/s. The accuracy, server and tool checks pass again |
 | 2026-12-22 | Qwen4 and NemoChonk read prompts faster | **Done** | 8,193 tokens: NemoChonk 361 → 507 tok/s, Qwen4 632 → 667–714 tok/s. The kernels give the same bits; NemoChonk now reads 2,048 tokens at once |
+| 2026-12-22 | Faster card kernels for one token | **Done**, on branch `kernels-2026-12-23` | The same bits on all three models. Writing after 300 tokens: Qwen4 65.2 → 77.2 tok/s, NemoChonk 39.4 → 45.0, Muse Glimmer 4.5 → 4.6. `docs/KERNEL_PLAN.md` |
 
 ## Open issues / blockers (2026-12-22)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -103,6 +104,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 All three models pass the model gates. `main` was pushed to GitHub at `74bbf17`; later commits are only local. The owner asked for a list of every feature of all inference engines, to work from: `docs/FEATURES.md`, with a proposed order in 11 groups. Open, for the owner to decide:
 1. Whether to add the first groups to `PROMPT.md`, which leaves them out today, and build them: fixed answer shapes (JSON), small request settings, chats on disk.
 2. A license, and whether to copy Muse Glimmer's 24 GB file to the NVMe drive.
+3. Merging `speed-2026-12-22` and, on top of it, `kernels-2026-12-23` into `main`. Neither is pushed.
 
 ## Detailed chronological log
 
@@ -710,3 +712,13 @@ The runs of 2026-12-22 wrote more slowly than those of 2026-12-20 (Qwen4 43 to 4
 - **A slowdown found at the end and fixed:** the new loader made Muse Glimmer's warm load 0.7 s slower. Huge pages now only hold what stays in RAM.
 - **Checks:** all targets build with their proofs, `tools/check_planted.sh` passes, `tools/check_ffi.py` 63 of 63. The joined kernels have no kernel test of their own, only equal scores in whole-model runs. The server and tool checks pass with Qwen4 on the final build; NemoChonk and Muse Glimmer were not run through them again.
 - **For the owner:** Muse Glimmer's file on the NVMe drive, the RAM's real speed (`sudo dmidecode -t 17`), the CPU's cooling, a mark at the end of the system prompt, merging the branch, and `logs/gates-fetch/work` (4.9 GB of check output on the full drive).
+
+### Faster card kernels for one token (2026-12-22)
+- **Branch `kernels-2026-12-23`**, worktree `Engine-kernels`, on top of `speed-2026-12-22` (`17a4850`). Plan, results of every idea and the time of each kernel before and after: `docs/KERNEL_PLAN.md`. Prototypes: `tools/probe/{rowprobe,attentionprobe,mixprobe,smallprobe,readerprobe,copyprobe,lastprobe}.cu`.
+- **Speed**, order before, after, after, before, nothing else running (`docs/BENCHMARKS.md`): after 300 tokens Qwen4 65.2 → 77.2 tok/s, NemoChonk 39.4 → 45.0, Muse Glimmer 4.5 → 4.6. After 8,000 tokens, one run each: Qwen4 55.1 → 69.7, NemoChonk 36.4 → 44.1.
+- **Kernels:** a token's work while recording fell from 16.57 to 13.03 ms with Qwen4 and from 26.13 to 22.95 ms with NemoChonk, which now mostly waits for the CPU's experts and the copies to the 3060 Ti.
+- **Accuracy:** the scores of all three models have the same bits as before (md5 of 3,973,120, 4,194,304 and 1,616,384 bytes of scores). The long accuracy checks weren't run again, since nothing that they measure changed.
+- **Checks:** `tools/check_kernels.py` with `SPLIT=1 CLOSE=1` 45 of 45 on each card, `tools/check_experts.py` 192 of 192, `tests/sampling/choose --self-test`, `tools/check_ffi.py` 68 of 68 (it now knows float slices), `tools/probe/mxfp4_scales.py` (61 to 125 of 255 in all 2.8 billion blocks, the new kernel is right up to 250). Not run again: the server and tool checks.
+- **What helped most:** all loads of a step before all arithmetic. A card waits for a load that comes after arithmetic on the one before. More rows or loads ahead also take registers, so the best size differs by card and has to be measured.
+- **Mistakes on the way:** `check_kernels.py` without `CLOSE=1` reports failures on the cards that are none (`docs/BUILD.md` has the right call). `__byte_perm` ignores the highest bit of its selectors, unlike PTX's `prmt`. A new header has to be added to `srcs` in `engine/gpu/BUILD.bazel`, or changes to it build nothing.
+- **Left:** what remains in the kernels is about 2% for Qwen4 and NemoChonk. The next larger gains are outside: the CPU's experts, the copies over PCIe, and choosing a token with a temperature, which still looks at one score at a time.

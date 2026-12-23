@@ -20,7 +20,7 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 | Reading a prompt of 2,200 tokens | 511.0 tokens/s | 342.1 tokens/s |
 | Reading a prompt of 8,000 tokens | 615.5 tokens/s | 370.7 tokens/s |
 | The same since 2026-12-22 (NemoChonk with `batch=2048`) | 667–714 tokens/s | 507 tokens/s |
-| Writing (128 tokens, `--draft none`, after 300 to 2,048 tokens, medians) | 64 tokens/s | 39–43 tokens/s |
+| Writing (`--draft none`, after 300 to 2,048 tokens) | 64 tokens/s, **76–77 tokens/s** on branch `kernels-2026-12-23` | 39–43 tokens/s, **45–49 tokens/s** on that branch |
 | Writing (verbatim code repeat, `--draft ngram --draft-k 4`) | 91–98 tokens/s (adaptive) | 37.8 tokens/s |
 | First word of the next answer in a long chat | 0.7 s (10,000 tokens) | 0.8 s (7,300 tokens) |
 | Same most likely token as the official math (at least 99%) | 99.47% (99.79% w/ 10k sample) | 100% (99.99% w/ 10k sample) |

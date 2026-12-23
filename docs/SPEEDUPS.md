@@ -33,6 +33,8 @@ Ordered by value for the work. Sketches for unbuilt items are **not compiled or 
 | 26 | The pool's threads start and end a job without one lock, and results are copied as a whole | Writing | Small | **Done** (2026-12-22, the same bits: a NemoChonk expert on the processor 121 → 111 us) |
 | 27 | 259 of the 1,149 kernel starts of a Qwen4 token joined with others | Writing with Qwen4 | Medium | **Done** (2026-12-22, the same bits, two rounds: 58.8 → 60.9 tok/s) |
 | 28 | Experts copied one block early, helpers that start before the card, experts in the memory for long prompts, 6 threads | Writing | Small to large | **Dropped** (2026-12-22, all measured: 38.5 instead of 39.2, 39.2 instead of 39.4, at most 39.7 instead of 39.4, 36.7 instead of 39.3 tok/s with NemoChonk) |
+| 29 | Faster card kernels for one token: loads that don't wait for each other, several rows for each load of the vector, a warp for each key and expert, joined kernels, scores copied while the rest is computed | Writing with Qwen4 and NemoChonk | Medium | **Done** (2026-12-22, the same bits: Qwen4 65.2 → 77.2 tok/s, NemoChonk 39.4 → 45.0, Muse Glimmer 4.5 → 4.6). Every idea and what became of it: `docs/KERNEL_PLAN.md` |
+| 30 | `Q6_K` products on the P100 with aligned loads, NemoChonk's expert choice in one warp, conversions without `I2F` alone, other pinned memory | Writing | Small | **Dropped** (2026-12-22, `docs/KERNEL_PLAN.md`: at most 1.5% for Muse Glimmer, no gain, no gain alone, no gain) |
 
 ## 1. Keep the conversation between requests
 
