@@ -23,6 +23,10 @@ use planner::{Plan, needs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// So many experts at most move to one card while the other works on a token, and so many of them to one block. 40 take about 5.6 ms.
+const BROUGHT: usize = 40;
+const AT_A_BLOCK: usize = 4;
+
 struct Own<'a>(&'a Config, &'a Pool);
 
 impl Source for Own<'_> {
@@ -163,6 +167,20 @@ impl NemoChonk {
         let s = &mut self.scratch[card];
         self.last.mix(config, &s.streams, &s.x, n)?;
         if trace.watches() { trace.see(0, config.blocks, "final", &get(&s.x, n * config.hidden)?); }
+        if n == 1 {
+            // This card has its work for the next milliseconds. The other one has nothing to do until the next token, and its link is free.
+            let mut left = BROUGHT;
+            let many = self.blocks.len();
+            for at in 0..many {
+                let block = &mut self.blocks[(sequence.tokens + at) % many];
+                let Work::Experts { experts, pool, .. } = &mut block.work else { continue };
+                if block.card == card || !experts.waits || left == 0 { continue; }
+                let before = counts.copies;
+                if experts.move_in(left.min(AT_A_BLOCK), &Own(config, pool), counts, &mut room.bytes)? { self.scratch[block.card].pending_move = true; }
+                left -= (counts.copies - before).min(left);
+            }
+        }
+        let s = &mut self.scratch[card];
         add_scores(&self.output, &s.x, n, wanted, config.hidden, self.vocabulary, &mut self.scores, &mut self.made, &mut room.bytes)?;
         counts.tick(s.x.device(), "a output")
     }
@@ -374,7 +392,7 @@ fn run(
                 if watches { trace.see(0, number, "ffn/out", &get(&s.y, n * hidden)?); }
                 output.add(config, &s.streams, &s.y, n)?;
                 counts.tick(device, "7 shared expert")?;
-                if !fetched && experts.move_in(moves(n, last), &pool, counts, &mut room.bytes)? {
+                if !fetched && !(n == 1 && experts.waits) && experts.move_in(moves(n, last), &pool, counts, &mut room.bytes)? {
                     s.pending_move = true;
                 }
                 counts.tick(device, "9 moving experts")?;
@@ -559,6 +577,7 @@ impl Engine for NemoChonk {
             pinned &= ok;
             blocks.push(block);
         }
+        let last = blocks.last().map_or(0, |block: &Block| block.card);
         let overlaps = std::env::var("RATTLE_OVERLAP").map_or(true, |text| text != "0") && cut(blocks.iter().map(|block| block.card)).is_some();
         let mut speeds: Vec<Option<f64>> = vec![None; devices.len()];
         for block in &mut blocks {
@@ -574,6 +593,8 @@ impl Engine for NemoChonk {
                 experts.set_fetches(speed);
             }
             if overlaps { experts.do_all(); }
+            // The last card has no time of its own between two tokens.
+            if overlaps && block.card != last && std::env::var("RATTLE_BRING").map_or(true, |text| text != "0") { experts.set_waits(); }
         }
         let device = places[config.blocks - 1].device;
         let loader = Loader::new(&files, device, "output")?;

@@ -36,6 +36,11 @@ pub struct Fetched {
 /// A use counts half after this many tokens. Best or close to it for 60 to 240 slots in tools/cache_hits.py.
 const HALF_LIFE: f64 = 128.0;
 
+/// For blocks that get experts while the other card works. Its link is free then, so more copies pay (replayed 2026-12-23 with recorded choices; tests/cache does it too).
+const LONG: f64 = 256.0;
+const RECENT: f64 = 16.0;
+const RECENT_MARGIN: f64 = 6.0;
+
 /// Where the bytes of a block's experts come from.
 pub trait Source {
     #[unconfined]
@@ -60,6 +65,10 @@ pub struct Cached {
     uses: Vec<u32>,
     /// Whether the card fetches some of the experts that a single token misses.
     fetches: bool,
+    /// How many uses more than another an expert needs for its slot.
+    margin: f64,
+    /// Whether experts move in while the other card works, and not between this block and the next.
+    pub waits: bool,
     /// Where the slots' memory comes from, if their number changes with the length of the text.
     pub stretch: Option<Stretch>,
 }
@@ -72,7 +81,7 @@ impl Cached {
         let whole = slots == count && stretch.is_none();
         let guests = match &experts { Some(experts) if !whole => experts.like(guests, 2 * count as u32), _ => None };
         let cache = Cache::new(count, slots, HALF_LIFE);
-        let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count, guests, pinned: Vec::new(), least: 1, now: 1, uses: vec![0; count], fetches: false, stretch };
+        let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count, guests, pinned: Vec::new(), least: 1, now: 1, uses: vec![0; count], fetches: false, margin: 1.0, waits: false, stretch };
         own.put_map(&mut Vec::new())?;
         if whole {
             own.cache = None;
@@ -129,6 +138,17 @@ impl Cached {
     /// Fetching pays only over a fast link.
     pub fn set_fetches(&mut self, speed: f64) {
         self.fetches = speed >= FAST && !self.pinned.is_empty();
+    }
+
+    /// Lets experts move in only while the other card works, and counts the last tokens' uses more. Only over a fast link.
+    pub fn set_waits(&mut self) {
+        let (true, Some(cache)) = (self.fetches, &mut self.cache) else { return };
+        let slots = cache.slots();
+        // The slots have the experts with the lowest numbers, as `Cache::new` says too.
+        *cache = Cache::new(self.count, slots, LONG);
+        cache.weigh_recent(RECENT);
+        self.margin = RECENT_MARGIN;
+        self.waits = true;
     }
 
     /// How many slots there are now.
@@ -294,7 +314,7 @@ impl Cached {
                 if cache.score(uses[at].0) > cache.score(uses[best].0) { best = at; }
             }
             let expert = uses[best].0;
-            let change = cache.change_for(expert, 1.0, chosen);
+            let change = cache.change_for(expert, self.margin, chosen);
             if change.is_none() && guests == room { break; }
             let own = source.expert(expert)?;
             let gate = own.gate.as_ref().map(|gate| gate.bytes());
@@ -337,7 +357,7 @@ impl Cached {
         let fast = !self.pinned.is_empty();
         if let (Some(cache), Some(experts)) = (&mut self.cache, &self.experts) {
             while changes < most {
-                let Some(change) = cache.best_change(1.0) else { break };
+                let Some(change) = cache.best_change(self.margin) else { break };
                 let own = source.expert(change.expert)?;
                 if changes == 0 && fast {
                     ahead.used()?;
