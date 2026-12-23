@@ -23,28 +23,44 @@ __global__ void mix_low(const float *both, float *low, float *shares, int rank, 
     if (shares && threadIdx.x < streams) shares[(size_t)blockIdx.x * streams + threadIdx.x] = 2.0f * sigmoid(own[rank + threadIdx.x] * by);
 }
 
-// `multiply_q80split<1, true>` and then `mix_low` in one kernel, with the same bits: any change there belongs here too. A block has one row.
-__global__ void mix_down(const uint8_t *weights, int blocks, const float *x, float *low, float *shares, int rank, int streams) {
-    __shared__ float share[8];
-    int warp = threadIdx.x / 32, lane = threadIdx.x & 31, row = blockIdx.x;
-    const uint8_t *own = weights + (size_t)row * blocks * 34;
-    const uint2 *nums = (const uint2 *)own;
-    const uint8_t *scales = own + blocks * 32;
-    float sum = 0;
+// `multiply_q80split<1, true>` and then `mix_low` in one kernel, with the same bits: any change there belongs here too. A block
+// has two rows, which share the loads of the vector, four times the bytes of a row's weights. `rows` is `rank`, or `rank` and `streams` with shares.
+__global__ void mix_down(const uint8_t *__restrict__ weights, int blocks, const float *__restrict__ x, float *__restrict__ low, float *__restrict__ shares, int rows, int rank, int streams) {
+    constexpr int ROWS = 2;
+    __shared__ float share[ROWS][8];
+    int warp = threadIdx.x / 32, lane = threadIdx.x & 31, first = blockIdx.x * ROWS;
+    size_t size = (size_t)blocks * 34;
+    const uint8_t *own = weights + first * size;
+    float sum[ROWS] = {};
     for (int g = threadIdx.x; g < blocks * 4; g += 256) {
-        float scale = half_at(scales + (g >> 2) * 2);
-        uint2 q = nums[g];
         float4 a = ((const float4 *)x)[2 * g], b = ((const float4 *)x)[2 * g + 1];
-        float d0 = fmaf((float)(int8_t)(q.x >> 24), a.w, fmaf((float)(int8_t)(q.x >> 16), a.z, fmaf((float)(int8_t)(q.x >> 8), a.y, (float)(int8_t)(q.x) * a.x)));
-        float d1 = fmaf((float)(int8_t)(q.y >> 24), b.w, fmaf((float)(int8_t)(q.y >> 16), b.z, fmaf((float)(int8_t)(q.y >> 8), b.y, (float)(int8_t)(q.y) * b.x)));
-        sum = fmaf(scale, d0 + d1, sum);
+        uint2 nums[ROWS];
+        float scales[ROWS];
+        // All loads first, so that no row waits for the one before.
+        #pragma unroll
+        for (int k = 0; k < ROWS; k++) if (first + k < rows) {
+            nums[k] = ((const uint2 *)(own + k * size))[g];
+            scales[k] = half_at(own + k * size + blocks * 32 + (g >> 2) * 2);
+        }
+        #pragma unroll
+        for (int k = 0; k < ROWS; k++) if (first + k < rows) {
+            uint2 q = nums[k];
+            float scale = scales[k], d0 = fmaf((float)(int8_t)(q.x >> 24), a.w, fmaf((float)(int8_t)(q.x >> 16), a.z, fmaf((float)(int8_t)(q.x >> 8), a.y, (float)(int8_t)(q.x) * a.x)));
+            float d1 = fmaf((float)(int8_t)(q.y >> 24), b.w, fmaf((float)(int8_t)(q.y >> 16), b.z, fmaf((float)(int8_t)(q.y >> 8), b.y, (float)(int8_t)(q.y) * b.x)));
+            sum[k] = fmaf(scale, d0 + d1, sum[k]);
+        }
     }
-    sum = warp_sum(sum);
-    if (lane == 0) share[warp] = sum;
+    #pragma unroll
+    for (int k = 0; k < ROWS; k++) {
+        sum[k] = warp_sum(sum[k]);
+        if (lane == 0) share[k][warp] = sum[k];
+    }
     __syncthreads();
-    if (threadIdx.x) return;
-    for (int w = 1; w < 8; w++) sum += share[w];
-    float v = sum * (1.0f / streams);
+    int k = threadIdx.x, row = first + k;
+    if (k >= ROWS || row >= rows) return;
+    float all = share[k][0];
+    for (int w = 1; w < 8; w++) all += share[k][w];
+    float v = all * (1.0f / streams);
     if (row < rank) low[row] = v * sigmoid(v);
     else shares[row - rank] = 2.0f * sigmoid(v);
 }
@@ -104,6 +120,30 @@ __global__ void inject_norm(float *streams_of, const float *results, const float
     }
     float by = 1.0f / sqrtf(block_sum(sum, share) / size + epsilon);
     for (int i = threadIdx.x; i < size; i += blockDim.x) out[at + i] = streams_of[at + i] * by * weights[at + i];
+}
+
+// The same for at most AHEAD numbers a thread, with all of a thread's loads at once, since they don't wait for each other.
+template <int AHEAD>
+__global__ void inject_norm_ahead(float *streams_of, const float *results, const float *shares, const float *weights, float *out, int size, float epsilon) {
+    __shared__ float share[16];
+    size_t at = (size_t)blockIdx.x * size;
+    float part = shares[blockIdx.x], sum = 0, v[AHEAD], r[AHEAD], w[AHEAD];
+    #pragma unroll
+    for (int u = 0; u < AHEAD; u++) {
+        int i = threadIdx.x + u * blockDim.x;
+        if (i < size) { v[u] = streams_of[at + i]; r[u] = results[i]; w[u] = weights[at + i]; }
+    }
+    #pragma unroll
+    for (int u = 0; u < AHEAD; u++) {
+        int i = threadIdx.x + u * blockDim.x;
+        if (i < size) { v[u] = fmaf(r[u], part, v[u]); streams_of[at + i] = v[u]; sum = fmaf(v[u], v[u], sum); }
+    }
+    float by = 1.0f / sqrtf(block_sum(sum, share) / size + epsilon);
+    #pragma unroll
+    for (int u = 0; u < AHEAD; u++) {
+        int i = threadIdx.x + u * blockDim.x;
+        if (i < size) out[at + i] = v[u] * by * w[u];
+    }
 }
 
 // Each thread has one channel. `recent` holds the inputs of the (kernel - 1) * step tokens before, the oldest first.
@@ -572,7 +612,7 @@ static uint32_t start_mix_down(const Allocation *weights, const Packed *it, cons
                                uint32_t rank, uint32_t streams) {
     REFUSE_IF(it->format != 108 || it->block_len != 32 || it->block_size != 34 || it->blocks < 64 || it->rows > 1024 || !it->rows || !streams)
     START(weights)
-    mix_down<<<it->rows, 256>>>(place<uint8_t>(weights, it->at), it->blocks, F(x), F(low), shares, rank, streams);
+    mix_down<<<(it->rows + 1) / 2, 256>>>(place<uint8_t>(weights, it->at), it->blocks, F(x), F(low), shares, it->rows, rank, streams);
     return cudaGetLastError();
 }
 
@@ -611,7 +651,8 @@ uint32_t shim_inject(const Allocation *to, const Allocation *results, const Allo
 uint32_t shim_inject_norm(const Allocation *to, const Allocation *results, const Allocation *shares, const Allocation *weights,
                           const Allocation *out, uint32_t streams, uint32_t hidden, float epsilon) {
     START(to)
-    inject_norm<<<streams, 512>>>(F(to), F(results), F(shares), F(weights), F(out), hidden, epsilon);
+    if (hidden <= 2048) inject_norm_ahead<4><<<streams, 512>>>(F(to), F(results), F(shares), F(weights), F(out), hidden, epsilon);
+    else inject_norm<<<streams, 512>>>(F(to), F(results), F(shares), F(weights), F(out), hidden, epsilon);
     return cudaGetLastError();
 }
 
