@@ -225,6 +225,24 @@ impl Files {
         Ok(numbers)
     }
 
+    /// Has a thread read a tensor once from front to back, so that Linux keeps its rows in the memory that it has free. Nothing waits for it.
+    /// The thread calls `first` before it reads, to choose its CPUs.
+    #[unconfined]
+    pub fn read_ahead(&self, name: &str, first: impl FnOnce() + Send + 'static) {
+        let Ok((number, tensor)) = self.place(name) else { return };
+        let Some(file) = self.open_again(number) else { return };
+        std::thread::spawn(move || {
+            first();
+            let mut bytes = vec![0u8; PART];
+            let mut done = 0;
+            while done < tensor.size {
+                let size = (tensor.size - done).min(PART as u64);
+                if read_exact_at(&file, &mut bytes[..size as usize], tensor.start + done).is_err() { break; }
+                done += size;
+            }
+        });
+    }
+
     /// Tells Linux that these rows are read soon. One after another from the disk they take much longer.
     #[unconfined]
     pub fn expect_rows(&self, name: &str, wanted: &[u64]) -> Result<(), LoadError> {

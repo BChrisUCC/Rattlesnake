@@ -9,6 +9,16 @@ pub struct Cache {
     score: Vec<f64>,
     weight: f64,
     growth: f64,
+    /// The same uses once more, but the old ones fade much sooner.
+    recent: Option<Recent>,
+}
+
+struct Recent {
+    score: Vec<f64>,
+    weight: f64,
+    growth: f64,
+    /// How much a use counts here, beside one among the others. With steady use, both then add the same.
+    share: f64,
 }
 
 /// A copy to make. The expert that is in the slot now loses it.
@@ -31,7 +41,17 @@ impl Cache {
             score: vec![0.0; experts],
             weight: 1.0,
             growth: 2.0f64.powf(1.0 / half_life),
+            recent: None,
         }
+    }
+
+    /// From now on, what was used in the last tokens counts as much as what is used most in the long run. After `half_life` tokens such a use
+    /// counts half. This finds more of the next experts, and makes more copies.
+    pub fn weigh_recent(&mut self, half_life: f64) {
+        assert!(half_life > 0.0);
+        let growth = 2.0f64.powf(1.0 / half_life);
+        let share = (1.0 - 1.0 / growth) / (1.0 - 1.0 / self.growth);
+        self.recent = Some(Recent { score: vec![0.0; self.score.len()], weight: 1.0, growth, share });
     }
 
     pub fn slot(&self, expert: usize) -> Option<usize> {
@@ -54,20 +74,33 @@ impl Cache {
             }
             self.weight = 1.0;
         }
+        if let Some(recent) = &mut self.recent {
+            recent.weight *= recent.growth;
+            for &expert in experts {
+                recent.score[expert as usize] += recent.weight;
+            }
+            if recent.weight > MOST {
+                for score in &mut recent.score {
+                    *score /= recent.weight;
+                }
+                recent.weight = 1.0;
+            }
+        }
     }
 
     /// The change that helps most, if an expert without a slot was used more than `margin` uses beyond one that has a slot.
     pub fn best_change(&self, margin: f64) -> Option<Change> {
-        let mut wanted: Option<usize> = None;
+        let mut wanted: Option<(usize, f64)> = None;
         for (expert, slot) in self.slot.iter().enumerate() {
-            if slot.is_none() && wanted.map_or(true, |best| self.score[expert] > self.score[best]) {
-                wanted = Some(expert);
+            if slot.is_none() {
+                let score = self.score(expert);
+                if wanted.map_or(true, |(_, most)| score > most) { wanted = Some((expert, score)); }
             }
         }
-        let wanted = wanted?;
+        let (wanted, _) = wanted?;
         let mut worst: Option<(usize, f64)> = None;
         for (slot, expert) in self.expert.iter().enumerate() {
-            let score = expert.map_or(-1.0, |expert| self.score[expert]);
+            let score = expert.map_or(-1.0, |expert| self.score(expert));
             if worst.map_or(true, |(_, least)| score < least) {
                 worst = Some((slot, score));
             }
@@ -81,7 +114,7 @@ impl Cache {
     pub fn change_for(&self, expert: usize, margin: f64, busy: &[u16]) -> Option<Change> {
         let mut worst: Option<(usize, f64)> = None;
         for (slot, own) in self.expert.iter().enumerate() {
-            let score = own.map_or(-1.0, |own| self.score[own]);
+            let score = own.map_or(-1.0, |own| self.score(own));
             if worst.map_or(true, |(_, least)| score < least) && own.map_or(true, |own| !busy.contains(&(own as u16))) {
                 worst = Some((slot, score));
             }
@@ -92,7 +125,7 @@ impl Cache {
 
     /// Whether an expert should get the slot of one with the score `least`, or an empty one, whose `least` is below 0.
     fn is_better(&self, expert: usize, least: f64, margin: f64) -> bool {
-        self.score[expert] > if least < 0.0 { 0.0 } else { least + margin * self.weight }
+        self.score(expert) > if least < 0.0 { 0.0 } else { least + margin * self.weight }
     }
 
     pub fn slots(&self) -> usize {
@@ -110,7 +143,10 @@ impl Cache {
 
     /// How much an expert was used lately, to compare it with others.
     pub fn score(&self, expert: usize) -> f64 {
-        self.score[expert]
+        match &self.recent {
+            Some(recent) => self.score[expert] + recent.score[expert] * (self.weight / recent.weight * recent.share),
+            None => self.score[expert],
+        }
     }
 
     /// Takes the slot from its expert, before the copy is written. Until `finish`, nobody has it.

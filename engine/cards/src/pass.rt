@@ -6,7 +6,7 @@ use crate::block::{Attention, CardError, Loader, Mixer, Recurrent, State, Table,
 use crate::cached::{Cached, Source};
 use crate::elastic::{self, Stretch};
 use crate::grouped::{FROM, moves};
-use crate::engine::{Counts, Engine, LOADERS, Place, Split, crossings, cut, load_order, overlapping};
+use crate::engine::{Counts, Engine, LOADERS, Place, Split, crossings, cut, load_order, overlapping, reserve_experts, stays};
 use crate::room::{Room, Sizes, add_scores, end_choices, get_floats, get_numbers, put_floats, rest_of_choices, send, start_choices};
 use crate::saved::{self, Copy, Mark, Rows, Snap};
 use crate::scratch::Scratch;
@@ -15,9 +15,12 @@ use gpu::layers::{AT_ONCE, Kept};
 use gpu::{Buffer, Experts, Matrix, layers};
 use memory::Budget;
 use planner::{Plan, needs};
-use qwen4::{Config, LoadError, Model, Pool as QwenPool, Trace, expect, look_up_into};
+use qwen4::{Config, LoadError, Model, Pool as QwenPool, TABLE, Trace, expect, look_up_into};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// The lookup table is only read into Linux's file cache if so much memory stays free for other programs.
+const SPARE_RAM: u64 = 4 << 30;
 
 /// A block's experts in this computer's memory.
 struct Pool<'a>(&'a Config, &'a QwenPool);
@@ -186,6 +189,7 @@ impl Cards {
                         }
                         (Some(built), stretch)
                     };
+                    if stays(place, config.experts, elastic) { pool.forget(); }
                     let mut cached = Cached::new(place.device, config.experts, place.slots, gpu_experts, stretch, &guests_by_card[card])?;
                     let ok = cached.pin_memory(&Pool(&config, &pool))?;
                     let mut block = Block {
@@ -723,11 +727,6 @@ impl Engine for Qwen4 {
         if !budget.reserve(needs.embedding as usize) {
             return Err(CardError::Load(LoadError::TooLarge { block: 0, needs: needs.embedding, left: budget.left() as u64 }));
         }
-        for (block, need) in needs.blocks.iter().enumerate() {
-            if !budget.reserve(need.experts as usize) {
-                return Err(CardError::Load(LoadError::TooLarge { block, needs: need.experts, left: budget.left() as u64 }));
-            }
-        }
         let config = &model.config;
         let mut elastic = None;
         let (places, plan) = match split.by_hand(config.blocks, |_| true) {
@@ -742,7 +741,17 @@ impl Engine for Qwen4 {
                 (places, Some(plan))
             }
         };
+        reserve_experts(&needs, &places, elastic, &mut budget)?;
         let cards = Cards::load(&mut model, &places, batch, context, kept, elastic)?;
+        // Rows from the drive take about 20 us each, and a token needs 16 of them (measured 2026-12-23).
+        let room = needs.table.saturating_add(SPARE_RAM);
+        if std::env::var("RATTLE_TABLE_AHEAD").map_or(true, |text| text != "0") && cpu::available_memory().map_or(false, |free| free >= room) {
+            // Not on the fast cores: the threads that compute experts have those.
+            model.files.read_ahead(TABLE, || {
+                let slow: Vec<u64> = cpu::detect().map_or(Vec::new(), |cpus| cpus.efficient.iter().map(|&cpu| cpu as u64).collect());
+                if !slow.is_empty() { gpu::keep_to(&slow); }
+            });
+        }
         Ok((Qwen4 { model, cards, places }, plan))
     }
 

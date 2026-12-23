@@ -5,8 +5,9 @@ use crate::grouped::FROM;
 use gpu::layers::Kept;
 use crate::block::CardError;
 use compute::Workers;
-use planner::Plan;
-use shards::Trace;
+use memory::Budget;
+use planner::{Needs, Plan};
+use shards::{LoadError, Trace};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -107,6 +108,22 @@ pub(crate) fn cut(cards: impl Iterator<Item = usize>) -> Option<usize> {
 
 /// How many blocks are read from the disk at the same time.
 pub(crate) const LOADERS: usize = 8;
+
+/// Whether all of a block's `count` experts stay on its card, so that the computer's memory needn't have them too. Where slots come and
+/// go, on the `elastic` card, they can't.
+pub(crate) fn stays(place: &Place, count: usize, elastic: Option<i32>) -> bool {
+    count > 0 && place.slots == count && elastic != Some(place.device)
+}
+
+/// Takes the bytes of the experts that the computer's memory holds from the budget, so that a model that doesn't fit is refused before it is read.
+pub(crate) fn reserve_experts(needs: &Needs, places: &[Place], elastic: Option<i32>, budget: &mut Budget) -> Result<(), CardError> {
+    for (block, (need, place)) in needs.blocks.iter().zip(places).enumerate() {
+        if !stays(place, need.count, elastic) && !budget.reserve(need.experts as usize) {
+            return Err(CardError::Load(LoadError::TooLarge { block, needs: need.experts, left: budget.left() as u64 }));
+        }
+    }
+    Ok(())
+}
 
 /// The order in which the blocks are loaded: each card's blocks are spread evenly over it. In their own order, those of the last card
 /// would all come at the end, and the disk would wait for the link to that card.

@@ -169,7 +169,8 @@ tools/capped.sh 28G bazel-bin/tests/cards/back MODEL-00001-of-00002.gguf MODEL-0
 tools/capped.sh 30G bazel-bin/tests/cards/back MUSE_GLIMMER.gguf IDS 128 8192   # texts of 4,400 and 900 tokens, so that its sliding memory moves
 ```
 
-Memory that long chats need holds experts before that (`engine/cards/src/elastic.rt`). `RATTLE_ELASTIC=0` turns it off, for comparison. It only
+Memory that long chats need holds experts before that (`engine/cards/src/elastic.rt`). `RATTLE_ELASTIC=0` turns it off, for comparison. `RATTLE_BRING=0` does
+that for the experts that NemoChonk gets while the P100 works, and `RATTLE_TABLE_AHEAD=0` for reading Qwen4's lookup table ahead. The first only
 works with the planner's split and a long context, so check it with one, with texts of different lengths (`logs/` isn't in git):
 ```sh
 tools/capped.sh 40G bazel-bin/tests/cards/back MODEL-00001-of-00002.gguf MODEL-00002-of-00002.gguf IDS 1024 65536   # two texts of 8,000 tokens

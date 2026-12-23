@@ -78,7 +78,7 @@ So the same byte costs about 1 unit in card 0's memory, 1.3 in card 1's, 15 in R
 
 - Compare old and new in the order old, new, new, old, with the same texts, at 300, 2,048 and 8,000 tokens. Report the median with the lowest and highest.
 - Compare only runs in the same state. Qwen4 is slower when its table rows come from the drive ("microseconds each" in `tools/speed.sh`'s output: about 20, not
-  under 1). That happens after another model has run, so run a model once before you count.
+  under 1). That happens after another model has run. The program reads the table ahead now, so wait about 10 s after a start before you count.
 - Also measure reading speed, time to the first token, loading and memory use. A gain in one that costs another isn't a gain by itself.
 - Test the edges: a text that grows past each limit, a short text after a long one, going back to a mark, and the full context.
 - Results: the same bits where the same processor does the same work. Where experts change places, the rounding changes, so use the accuracy gates instead.
@@ -87,11 +87,17 @@ So the same byte costs about 1 unit in card 0's memory, 1.3 in card 1's, 15 in R
 ## 6. Where it stands (2026-12-23)
 
 - **Qwen4:** 94 to 97% of the experts that a token uses are on the cards. More room can give at most about 2 tok/s more. Its time is now in the cards' kernels.
-- **NemoChonk:** 54 to 57%, and more after some prompts. With far more room it wrote 49.9 instead of 46.0 tok/s, and elastic memory gives a good part of that.
+- **NemoChonk:** 59 to 61% (54 to 57% before experts came during card 1's turn), and more after some prompts. With far more room it wrote 49.9 instead of 46.0 tok/s, and elastic memory gives a good part of that.
   The rest is the processor reading experts from RAM. Smaller experts or faster RAM would help, not more copying.
 - **Muse Glimmer:** wholly on the cards. Memory management has nothing to give there.
-- **Open:** a saved list of the busiest experts would only speed up the first answers after a start. Qwen4's lookup table is read from the drive, about 4% slower
-  whenever its rows aren't in the file cache. Keeping it in RAM was not built.
+- **Open:** a saved list of the busiest experts would only speed up the first answers after a start.
+- **Qwen4's lookup table:** after loading, a thread on the slow cores reads it once, so that Linux keeps it in free memory (`RATTLE_TABLE_AHEAD=0` turns it
+  off). A new text needs rows that no text before had: from the drive they cost about 14% of the writing speed, not the 4% that stood here before. That
+  number came from texts that had been read before.
+- **RAM:** experts that stay on a card have no second copy in RAM since then: 8 GiB less for Qwen4 and NemoChonk each.
+- **NemoChonk's copies:** the link to card 0 is free while card 1 works (6.5 of 22 ms a token). The experts for the next tokens are brought in then, up to 40,
+  chosen by the last 16 and 256 tokens (`RATTLE_BRING=0` turns it off). With that, a quarter more slots bring 2 to 3%, and
+  a third more 3.9%.
 - **Power mode:** performance instead of power-saver gives Qwen4 about 1%, the others nothing.
 
 ## 7. Already tried

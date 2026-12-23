@@ -1,8 +1,8 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 //! Replays which experts a model chose, and counts how many had a copy on the GPU.
-//! `hits CHOICES EXPERTS USED SLOTS HALF_LIFE MARGIN CHANGES`: CHOICES has 2 bytes for each expert, one token after another.
-//! CHANGES is how many copies a token may make. Prints hits, uses and copies made, for each tenth of the tokens.
+//! `hits CHOICES EXPERTS USED SLOTS HALF_LIFE MARGIN CHANGES [RECENT]`: CHOICES has 2 bytes for each expert, one token after another.
+//! CHANGES is how many copies a token may make, and RECENT the half-life of the score for the last tokens. Prints hits, uses and copies made, for each tenth of the tokens.
 
 use cache::Cache;
 
@@ -28,8 +28,34 @@ fn check_resize() {
     assert!(cache.slots() == 0 && (0..8).all(|expert| cache.slot(expert).is_none()) && cache.best_change(1.0).is_none());
 }
 
+/// Expert 0 was used a lot, and then only expert 1. It gets the slot sooner if the last tokens count more, and expert 0 comes back once it is
+/// used again.
+fn check_recent() {
+    let after = |recent: Option<f64>| {
+        let mut cache = Cache::new(2, 1, 256.0);
+        if let Some(half_life) = recent { cache.weigh_recent(half_life); }
+        // Expert 0 starts with the slot.
+        for _ in 0..100 { cache.used(&[0]); }
+        let mut turns = [0; 2];
+        for (turn, expert) in turns.iter_mut().zip([1u16, 0]) {
+            while cache.slot(expert as usize).is_none() {
+                cache.used(&[expert]);
+                *turn += 1;
+                if let Some(change) = cache.best_change(6.0) {
+                    cache.start(change);
+                    cache.finish(change);
+                }
+            }
+        }
+        turns
+    };
+    let (long, short) = (after(None), after(Some(16.0)));
+    assert!(short[0] > 1 && short[0] < long[0] && short[1] < long[1]);
+}
+
 fn main() {
     check_resize();
+    check_recent();
     let args: Vec<String> = std::env::args().collect();
     let bytes = std::fs::read(&args[1]).unwrap();
     let experts: usize = args[2].parse().unwrap();
@@ -38,6 +64,7 @@ fn main() {
     let margin: f64 = args[6].parse().unwrap();
     let changes: usize = args[7].parse().unwrap();
     let mut cache = Cache::new(experts, slots, args[5].parse().unwrap());
+    if let Some(recent) = args.get(8) { cache.weigh_recent(recent.parse().unwrap()); }
     let tokens: Vec<Vec<u16>> =
         bytes.chunks_exact(used * 2).map(|token| token.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()).collect();
     for part in tokens.chunks(tokens.len().div_ceil(10)) {
