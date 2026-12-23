@@ -270,5 +270,4 @@ int main(int argc, char **argv) {
     if (!*only || !strcmp(only, "IQ4_XS")) compare<IQ4XS, true>("IQ4_XS", 2048, 512, 8, 64);
     if (!*only || !strcmp(only, "Q5_K")) compare<Q45K<true>, true>("Q5_K", 2048, 512, 8, 64);
     if (!*only || !strcmp(only, "Q6_K")) compare<Q6K, true>("Q6_K", 2048, 512, 8, 64);
-    if (!*only || !strcmp(only, "MXFP4")) compare<MXFP4, false>("MXFP4", 768, 4096, 10, 64);
 }

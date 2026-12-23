@@ -9,7 +9,7 @@
 #define T(x) if (int e = (x)) { printf("line %d: %d\n", __LINE__, e); exit(1); }
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-// The kernel before 2026-12-23.
+// The engine's kernel before this one.
 __global__ void mix_down_before(const uint8_t *weights, int blocks, const float *x, float *low, float *shares, int rank, int streams) {
     __shared__ float share[8];
     int warp = threadIdx.x / 32, lane = threadIdx.x & 31, row = blockIdx.x;

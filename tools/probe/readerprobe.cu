@@ -1,4 +1,4 @@
-// Times single experts with the readers of readers.h, which load first, against the kernels before 2026-12-23, and compares the bits.
+// Times single experts with the readers of readers.h, which load first, against `inner_pairs` and `outer_pairs`, and compares the bits.
 // Every call takes other experts. nvcc with the flags in engine/gpu/BUILD.bazel, and -Iengine/gpu/shim.
 // Run: readerprobe CARD FORMAT [PRESENT]
 #include <algorithm>

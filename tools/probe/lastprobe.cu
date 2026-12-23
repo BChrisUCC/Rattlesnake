@@ -13,6 +13,14 @@ bool has_tensor(int device) { return device == 0; }
 #define T(x) if (int e = (x)) { printf("line %d: %d\n", __LINE__, e); exit(1); }
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
+// F32 with two loads of 16 bytes for eight of 4. In the engine it took only 2 to 6% less time, so it was left out.
+struct F32Fours {
+    static constexpr int len = 8, size = 32;
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int, int g, float *out) {
+        float4 a = ((const float4 *)row)[2 * g], b = ((const float4 *)row)[2 * g + 1];
+        out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w; out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
+    }
+};
 template <typename Format, int AT_ONCE, bool WIDE>
 __global__ void multiply_now(const uint8_t *weights, int blocks, int rows, const float *x, float *y, int count) {
     __shared__ float share[8];
@@ -68,7 +76,7 @@ int main(int argc, char **argv) {
     };
     // The router's product.
     for (int rows : {257, 512}) {
-        int columns = rows == 257 ? 2048 : 4096; size_t one = (size_t)rows * columns * 4;
+        int columns = rows == 257 ? 2048 : 3072; size_t one = (size_t)rows * columns * 4;
         auto at = [&](int s) { return (const uint8_t *)floats + s % (room / one) * one; };
         printf("%d x %d floats\n", rows, columns);
         time("floats now", true, {{out, 4 * (size_t)rows}}, [&](int s) { multiply_now<F32, 1, true><<<rows, 256>>>(at(s), columns / 8, rows, in, out, 1); });
@@ -110,9 +118,9 @@ int main(int argc, char **argv) {
         }
     }
     // What a sublayer of NemoChonk reads.
-    for (int hidden : {4096, 4000}) {
+    for (int hidden : {3072, 3000}) {
         std::vector<std::pair<void *, size_t>> r = {{out, 4 * (size_t)hidden}};
-        time("read_streams now", true, r, [&](int s) { read_streams<<<1, 512>>>(floats + s * 65536, by, floats + s * 65536 + 40000, out, 4, hidden, 1e-6f); });
-        time("read_streams, 8 ahead", false, r, [&](int s) { read_streams_ahead<8><<<1, 512>>>(floats + s * 65536, by, floats + s * 65536 + 40000, out, hidden, 1e-6f); });
+        time("read_streams now", true, r, [&](int s) { read_streams<<<1, 512>>>(floats + s * 65536, by, floats + s * 65536 + 40000, out, 3, hidden, 1e-6f); });
+        time("read_streams, 6 ahead", false, r, [&](int s) { read_streams_ahead<3, 6><<<1, 512>>>(floats + s * 65536, by, floats + s * 65536 + 40000, out, hidden, 1e-6f); });
     }
 }

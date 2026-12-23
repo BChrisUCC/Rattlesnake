@@ -1,6 +1,6 @@
 #pragma once
 // Reads the weights of single experts as pairs.h does, with the same bits, but with all loads before all arithmetic, since those then overlap,
-// and without conversions from integers. Only for the formats that got faster (tools/probe/readerprobe.cu, 2026-12-23): on the 3060 Ti
+// and without conversions from integers. Only for the formats that got faster (tools/probe/readerprobe.cu, 2026-12-22): on the 3060 Ti
 // (sm_86) Q4_K stays the same and NemoChonk's MXFP4 takes 15 to 55% less, and on the P100 (sm_60) they take 12 and 17 to 25% less.
 // The others got slower on the P100.
 #include "formats.h"

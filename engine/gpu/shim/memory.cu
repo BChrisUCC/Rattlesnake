@@ -303,6 +303,7 @@ static uint32_t early_end(int32_t device, uint32_t place, void *to, size_t len) 
     if (e->len[place] != len) return cudaErrorInvalidValue;
     if ((error = cudaEventSynchronize(e->read[place]))) return error;
     memcpy(to, e->in + place * PLACE, len);
+    e->len[place] = 0; // each copy is read once, so a second read is an error and not old bytes
     return 0;
 }
 uint32_t shim_early_end(int32_t device, uint32_t place, uint8_t *to, size_t len) { return early_end(device, place, to, len); }

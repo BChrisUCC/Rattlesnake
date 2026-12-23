@@ -358,7 +358,7 @@ __global__ void outer_first(const uint8_t *__restrict__ downs, const uint32_t *_
 
 // The shared expert in Q8_0, for one token, with the bits of `inner` and `outer`: a thread loads AHEAD parts before it computes, and takes
 // 8 bytes at a time. A row with a multiple of 4 blocks is a multiple of 8 bytes, so the bytes of all its parts are shifted alike. Any other
-// count of blocks would break that. Measured with tools/probe/lastprobe.cu (2026-12-23).
+// count of blocks would break that. Measured with tools/probe/lastprobe.cu (2026-12-22).
 struct Q80Run {
     Eight q; uint16_t scale;
     __device__ __forceinline__ void load(const uint8_t *row, int g) {

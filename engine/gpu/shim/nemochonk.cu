@@ -16,21 +16,21 @@ __global__ void read_streams(const float *streams_of, const float *shares, const
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) to[i] = to[i] * by * weights[i];
 }
 
-// The same for up to EACH numbers a thread and 4 streams, with the same bits: all loads at once, since they don't wait for each other, and the
+// The same for up to EACH numbers a thread, with the same bits: all loads at once, since they don't wait for each other, and the
 // sums stay in registers.
-template <int EACH>
+template <int STREAMS, int EACH>
 __global__ void read_streams_ahead(const float *__restrict__ streams_of, const float *__restrict__ shares, const float *__restrict__ weights, float *__restrict__ out, int hidden, float epsilon) {
     __shared__ float share[16];
-    const float *from = streams_of + (size_t)blockIdx.x * 4 * hidden;
-    float *to = out + (size_t)blockIdx.x * hidden, squares = 0, v[EACH][4], w[EACH], by[4], sums[EACH];
+    const float *from = streams_of + (size_t)blockIdx.x * STREAMS * hidden;
+    float *to = out + (size_t)blockIdx.x * hidden, squares = 0, v[EACH][STREAMS], w[EACH], by[STREAMS], sums[EACH];
     #pragma unroll
-    for (int s = 0; s < 4; s++) by[s] = shares[s];
+    for (int s = 0; s < STREAMS; s++) by[s] = shares[s];
     #pragma unroll
     for (int u = 0; u < EACH; u++) {
         int i = threadIdx.x + u * blockDim.x;
         if (i < hidden) {
             #pragma unroll
-            for (int s = 0; s < 4; s++) v[u][s] = from[s * hidden + i];
+            for (int s = 0; s < STREAMS; s++) v[u][s] = from[s * hidden + i];
             w[u] = weights[i];
         }
     }
@@ -38,7 +38,7 @@ __global__ void read_streams_ahead(const float *__restrict__ streams_of, const f
     for (int u = 0; u < EACH; u++) if (threadIdx.x + u * blockDim.x < hidden) {
         float sum = 0;
         #pragma unroll
-        for (int s = 0; s < 4; s++) sum = fmaf(v[u][s], by[s], sum);
+        for (int s = 0; s < STREAMS; s++) sum = fmaf(v[u][s], by[s], sum);
         sums[u] = sum;
         squares = fmaf(sum, sum, squares);
     }
@@ -288,7 +288,7 @@ extern "C" {
 uint32_t shim_read_streams(const Allocation *from, const Allocation *shares, const Allocation *weights, const Allocation *out, uint32_t n,
                            uint32_t streams, uint32_t hidden, float epsilon) {
     START(from)
-    if (streams == 4 && hidden <= 4096) read_streams_ahead<8><<<n, 512>>>(F(from), F(shares), F(weights), F(out), hidden, epsilon);
+    if (streams == 3 && hidden <= 6 * 512) read_streams_ahead<3, 6><<<n, 512>>>(F(from), F(shares), F(weights), F(out), hidden, epsilon);
     else read_streams<<<n, 512>>>(F(from), F(shares), F(weights), F(out), streams, hidden, epsilon);
     return cudaGetLastError();
 }
