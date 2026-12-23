@@ -87,9 +87,9 @@ nothing else running, 0 bytes in swap:
 
 | After | Reading before | after | Writing before | after |
 |---|---|---|---|---|
-| 300 tokens | 85 tok/s | **195** | 9.2 tok/s | **25.5** |
-| 2,048 | 81 | **231** | 7.6 | **24.8** |
-| 8,000 | 68 | **206** | 6.7 | **24.4** |
+| 300 tokens | 85 tok/s | **256** | 9.2 tok/s | **25.3** |
+| 2,048 | 81 | **343** | 7.6 | **24.7** |
+| 8,000 | 68 | **287** | 6.7 | **24.1** |
 
 | What | Alone: 3060 Ti, P100 | Decision |
 |---|---|---|
@@ -100,12 +100,23 @@ nothing else running, 0 bytes in swap:
 | `norm_ahead`: both norms load all their numbers at once | 50%, 62% less for one token | **Kept**, the same bits |
 | The output matrix on the last card instead of the processor | a token's last step 37.8 to 2.6 ms | **Kept** when it fits beside the blocks |
 | Both cards at once while reading, also without guests | a text of 3,300 tokens 159 to 223 tok/s | **Kept**, the same bits (`RATTLE_OVERLAP=0` turns it off) |
+| The 3060 Ti does 9 of the P100's blocks while 64 tokens or more are read, with their weights from RAM | reading 195 to 256, 231 to 343, 206 to 287 tok/s | **Kept**, other rounding (`RATTLE_GUESTS=0` turns it off) |
 
 Checked on the final kernels: the official code's top token at all 5,271 positions, the same scores for 3,300 tokens with the cards at once and in
-turns, and the same scores as before for Qwen4 and NemoChonk. **What is left:** a written token takes about 39 ms, and the large products run at 85 to 96% of
-the cards' memory speed. While reading, the 3060 Ti mostly waits for the P100
-(it was busy for 579 of 1,601 ms in a recording of two texts of 300 tokens, before the new attention). It could do some of the P100's blocks, as it
-did the processor's before, for about 290 MB of RAM a block. That isn't built.
+turns, and the same scores as before for Qwen4 and NemoChonk. The official code's written text: the same first 32 tokens
+for 24 of 24 prompts, and perplexity 4.049964 against 4.049957 for 10,000 tokens (the same with the borrowed blocks).
+
+**The borrowed blocks** (`Guests`, `Visit` in `engine/cards/src/muse_glimmer_pass.rt`). In a recording the 3060 Ti was busy for 36% of the reading time and
+else waited for the P100. A block costs the P100 about 21.6 ms for 128 tokens and the 3060 Ti 9.1, plus 11.7 ms to copy its weights beside the
+block before. The first version gave 294 tok/s for 2,400 tokens, since a card's copies in one direction run one after another, in the order of the calls:
+- The next guest's keys and values (3 MB) waited for the weights of the guest after it (272 MB), so a guest cost 21 ms. They now go first: 321 tok/s.
+- The next batch's hidden states (3.4 MB) waited for the four lent blocks on their way back (1.1 GB), 47 ms a batch. They now go first: 344 tok/s.
+
+With 9 blocks both cards are about equally busy.
+
+**What is left:** a written token takes about 39 ms, and the large products run at 85 to 96% of the cards' memory speed. More lent blocks would let guests
+arrive before they are needed, so that a guest costs 9.1 instead of 11.7 ms: an estimated 5% for reading, 1.2 GB more RAM, and less than 3% for a
+question of 2,000 tokens with an answer of 300. That isn't built.
 
 ## 1. Baseline (measured)
 

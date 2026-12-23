@@ -259,6 +259,9 @@ const GUESTS_FROM: usize = 9;
 const GUESTS_FROM_SLOW: usize = 64;
 /// Blocks on the card that lend their memory: two for the guests' weights, one for their keys and one for their values.
 const LENT: usize = 4;
+/// How many of the second card's blocks the first one does while at least `BORROW_FROM` tokens are read, if only the first has Tensor Cores.
+const BORROWED: usize = 9;
+const BORROW_FROM: usize = 64;
 
 /// A block's matrices in the computer's memory, which the card may read on its own.
 struct PinnedBlock {
@@ -298,8 +301,12 @@ struct Guest {
 /// The computer's blocks as guests of a card. While many tokens are read, a card is much faster than the processor even
 /// though it has to fetch the weights each time. They go where some of the card's own blocks lie, which come back afterwards.
 /// The keys and values stay in the computer's memory, and the card only borrows them.
+///
+/// If all blocks lie on two cards and only the first has Tensor Cores, the guests are the second card's first blocks (`borrowed`). Their keys and
+/// values then are in RAM for the time of one read (`Visit`).
 struct Guests {
     device: i32,
+    borrowed: bool,
     from: usize,
     /// The numbers of the blocks that lend their memory. They are the card's last ones.
     lent: Vec<usize>,
@@ -315,6 +322,7 @@ impl Guests {
     #[unconfined]
     fn new(
         config: &Config, blocks: &[PlacedBlock], device: i32, own: Vec<(usize, PinnedBlock)>, loaded: Vec<(usize, PinnedBlock)>, context: usize,
+        borrowed: bool,
     ) -> Result<Option<Guests>, CardError> {
         let mut lent = Vec::with_capacity(LENT);
         let mut rooms: Vec<Arc<Buffer>> = Vec::with_capacity(LENT);
@@ -363,13 +371,17 @@ impl Guests {
             let on_card = GpuBlock::made(config, device, norms, first.clone(), built);
             guests.push(Guest { number, block: on_card, weights: block, places });
         }
-        let mut made = Guests { device, from: GUESTS_FROM, lent, rooms, own: weights, guests, away: true };
+        let mut made = Guests { device, borrowed, from: if borrowed { BORROW_FROM } else { GUESTS_FROM }, lent, rooms, own: weights, guests, away: true };
         // Writes the lent blocks once more, to see how fast the way to the card is.
         let began = Instant::now();
         made.bring_back()?;
         gpu::wait(device)?;
         let bytes: usize = made.own.iter().map(|block| block.bytes.len()).sum();
         if (bytes as f64) < 8e9 * began.elapsed().as_secs_f64() {
+            if borrowed {
+                gpu::wait(device)?;
+                return Ok(None);
+            }
             made.from = GUESTS_FROM_SLOW;
         }
         Ok(Some(made))
@@ -410,9 +422,45 @@ impl Guests {
         self.fetch(1)
     }
 
+    /// After the kernels of the lent block `number`: starts to fetch the first guests, each as soon as the block whose room it gets has run.
+    #[unconfined]
+    fn lend(&mut self, number: usize) -> Result<(), CardError> {
+        let Some(at) = self.lent.iter().position(|&it| it == number) else { return Ok(()) };
+        // Weights that don't fit in the first two rooms go where the last two lent blocks lie, which then have to run first.
+        let early = self.guests.iter().take(2).all(|guest| guest.places.iter().all(|&(in_first, _)| in_first));
+        if early && at < 2 {
+            self.away = true;
+            self.half(at).used()?;
+            self.fetch(at)
+        } else if !early && at == LENT - 1 {
+            self.invite()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Writes the keys and values of borrowed block `i`, if there is one, to the card that runs it next, for the tokens before `start_pos`.
+    #[unconfined]
+    fn put_visit(&self, config: &Config, visits: &[Visit], i: usize, start_pos: usize) -> Result<(), CardError> {
+        let Some(visit) = visits.get(i) else { return Ok(()) };
+        let row = config.kv_heads * config.head_size * 4;
+        if start_pos < visit.first || visit.keys.len() != (start_pos - visit.first) * row {
+            return Err(CardError::Place("a borrowed block out of turn"));
+        }
+        let base = if config.is_swa[visit.number] { start_pos.saturating_sub(config.sliding_window) } else { 0 };
+        let from = base.checked_sub(visit.first).ok_or(CardError::Place("a borrowed block's window"))? * row;
+        if from < visit.keys.len() && (!self.rooms[2].write(0, &visit.keys[from..])? || !self.rooms[3].write(0, &visit.values[from..])?) {
+            return Err(CardError::Place("a borrowed block's keys and values"));
+        }
+        Ok(())
+    }
+
     /// Starts to write the lent blocks back, while the card does other work.
     #[unconfined]
     fn bring_back(&mut self) -> Result<(), CardError> {
+        // Also after an error in the middle of a guest, whose kernels are in no `used` yet.
+        self.half(0).used()?;
+        self.half(1).used()?;
         self.half(0).begin()?;
         self.half(1).begin()?;
         for (room, block) in self.rooms.iter().zip(&self.own) {
@@ -494,6 +542,14 @@ fn kv_room(config: &Config, number: usize, context: usize) -> usize {
     if config.is_swa[number] { kv_room_windowed(config, context) } else { context }
 }
 
+/// How many cards have blocks.
+fn active_cards(places: &[Place]) -> usize {
+    let mut devices: Vec<i32> = places.iter().map(|place| place.device).filter(|&device| device >= 0).collect();
+    devices.sort();
+    devices.dedup();
+    devices.len()
+}
+
 fn kv_room_windowed(config: &Config, context: usize) -> usize {
     context.min(config.sliding_window + BEYOND + AHEAD)
 }
@@ -512,6 +568,20 @@ pub struct MuseGlimmerSequence {
     /// The token at the start of the windowed blocks' memory on the cards.
     base: usize,
     states: Vec<BlockState>,
+    /// While tokens are read with borrowed blocks: their keys and values, in the order of the guests. What the second card has of them is old then.
+    visits: Vec<Visit>,
+}
+
+/// The keys and values of a borrowed block, as bytes in RAM.
+struct Visit {
+    number: usize,
+    /// The first token in `keys` and `values`.
+    first: usize,
+    /// The token at the start of the block's memory on its own card, and how many tokens were there, when the visit began.
+    base: usize,
+    had: usize,
+    keys: Vec<u8>,
+    values: Vec<u8>,
 }
 
 pub struct MuseGlimmerCopy {
@@ -577,7 +647,7 @@ impl MuseGlimmer {
         let mut out = Vec::with_capacity(sequence.states.len());
         for (number, state) in sequence.states.iter().enumerate() {
             match state {
-                BlockState::Gpu(kv) if self.config.is_swa[number] && len > 0 => {
+                BlockState::Gpu(kv) if self.config.is_swa[number] && len > 0 && !sequence.visits.iter().any(|visit| visit.number == number) => {
                     let (mut keys, mut values) = (vec![0u8; len], vec![0u8; len]);
                     if !kv.k.read(at as u64, &mut keys)? || !kv.v.read(at as u64, &mut values)? {
                         return Err(CardError::Place("a window lies outside of its memory"));
@@ -624,6 +694,97 @@ impl MuseGlimmer {
         }
     }
 
+    /// Copies the borrowed blocks' keys and values from their card to RAM.
+    #[unconfined]
+    fn begin_visits(&self, sequence: &mut MuseGlimmerSequence) -> Result<(), CardError> {
+        let row = self.config.kv_heads * self.config.head_size * 4;
+        let mut visits = Vec::new();
+        for guest in self.guests.iter().flat_map(|guests| &guests.guests) {
+            let BlockState::Gpu(kv) = &sequence.states[guest.number] else { return Err(CardError::Place("a borrowed block's state")) };
+            let base = if self.config.is_swa[guest.number] { sequence.base } else { 0 };
+            let len = (sequence.tokens - base) * row;
+            let (mut keys, mut values) = (vec![0u8; len], vec![0u8; len]);
+            if len > 0 && (!kv.k.read(0, &mut keys)? || !kv.v.read(0, &mut values)?) {
+                return Err(CardError::Place("a borrowed block's keys and values"));
+            }
+            visits.push(Visit { number: guest.number, first: base, base, had: sequence.tokens, keys, values });
+        }
+        sequence.visits = visits;
+        Ok(())
+    }
+
+    /// Writes what is new of the borrowed blocks' keys and values to their own card, up to `sequence.tokens`.
+    #[unconfined]
+    fn end_visits(&self, sequence: &mut MuseGlimmerSequence) -> Result<(), CardError> {
+        let row = self.config.kv_heads * self.config.head_size * 4;
+        for visit in std::mem::take(&mut sequence.visits) {
+            let BlockState::Gpu(kv) = &sequence.states[visit.number] else { return Err(CardError::Place("a borrowed block's state")) };
+            let base = if self.config.is_swa[visit.number] { sequence.base } else { 0 };
+            // If the window moved, nothing of what the card has is at the right place.
+            let from = if visit.base == base { visit.had } else { base };
+            if from >= sequence.tokens {
+                continue;
+            }
+            let start = from.checked_sub(visit.first).ok_or(CardError::Place("a borrowed block's window"))? * row;
+            let end = start + (sequence.tokens - from) * row;
+            let (Some(keys), Some(values)) = (visit.keys.get(start..end), visit.values.get(start..end)) else {
+                return Err(CardError::Place("a borrowed block's window"));
+            };
+            let at = ((from - base) * row) as u64;
+            if !kv.k.write(at, keys)? || !kv.v.write(at, values)? {
+                return Err(CardError::Place("a borrowed block's keys and values"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs guest `i`, a borrowed block, on the first card, for the `n` tokens from `start_pos` on. The hidden states are already there.
+    #[unconfined]
+    fn run_visit(
+        &mut self, visits: &mut Vec<Visit>, i: usize, n: usize, start_pos: usize, on_device: i32, times: &mut Times, trace: &mut impl Trace,
+    ) -> Result<(), CardError> {
+        let began = Instant::now();
+        let row = self.config.kv_heads * self.config.head_size * 4;
+        let (is_swa, window) = (self.config.is_swa[visits[i].number], self.config.sliding_window);
+        let Some(guests) = self.guests.as_mut() else { return Err(CardError::Place("no guests")) };
+        if on_device != guests.device || !guests.away {
+            return Err(CardError::Place("a borrowed block out of turn"));
+        }
+        let s = self.scratches.iter_mut().find(|s| s.device == guests.device).unwrap();
+        let base = if is_swa { start_pos.saturating_sub(window) } else { 0 };
+        let half = guests.half(i % 2);
+        half.ready()?;
+        let (kv_at, kv_room) = ((start_pos - base) as u32, (start_pos - base + n) as u32);
+        guests.guests[i].block.run(&self.config, s, &guests.rooms[2], &guests.rooms[3], n, start_pos, kv_at, kv_room, is_swa)?;
+        // The next guest's keys and values go to the same place, in order with the kernels, so this block is done with it. They go before the
+        // weights of the guest after it: the card copies one thing at a time, and the next guest would wait for all of those.
+        guests.put_visit(&self.config, visits, i + 1, start_pos)?;
+        half.used()?;
+        guests.fetch(i + 2)?;
+        let visit = &mut visits[i];
+        // The new rows. Reading them waits for the block.
+        let end = visit.keys.len();
+        visit.keys.resize(end + n * row, 0);
+        visit.values.resize(end + n * row, 0);
+        if !s.k.read(0, &mut visit.keys[end..])? || !s.v.read(0, &mut visit.values[end..])? {
+            return Err(CardError::Place("a borrowed block's new keys and values"));
+        }
+        // `end_visits` needs as many as the card's memory holds, and a batch may be ahead.
+        let most = kv_room_windowed(&self.config, self.context) + 2 * self.batch;
+        let held = visit.keys.len() / row;
+        if is_swa && held > 2 * most {
+            visit.keys.drain(..(held - most) * row);
+            visit.values.drain(..(held - most) * row);
+            visit.first += held - most;
+        }
+        times.guests += began.elapsed().as_secs_f64() * 1e3;
+        if trace.watches() {
+            get_floats(&s.hidden, n * self.config.hidden, &mut self.room.found, &mut self.room.bytes)?;
+            trace.see(0, visit.number, "hidden", &self.room.found);
+        }
+        Ok(())
+    }
+
     /// Where the hidden states of a batch are when a run of blocks starts and ends: on a card, or for -1 in `room.found`.
     /// Runs `blocks` for the `n` tokens from `start_pos` on. With `visit`, the processor's blocks are guests on a card, and the
     /// first of them come as soon as the blocks that lend their memory have run.
@@ -637,6 +798,12 @@ impl MuseGlimmer {
         let kv_width = self.config.kv_heads * self.config.head_size;
         for number in blocks {
             let is_swa = self.config.is_swa[number];
+            if visit {
+                if let Some(i) = sequence.visits.iter().position(|it| it.number == number) {
+                    self.run_visit(&mut sequence.visits, i, n, start_pos, *on_device, times, trace)?;
+                    continue;
+                }
+            }
             match (&self.blocks[number], &mut sequence.states[number]) {
                 (PlacedBlock::Gpu(gb), BlockState::Gpu(kv)) => {
                     let dev = gb.device;
@@ -650,14 +817,21 @@ impl MuseGlimmer {
                         let cur_s = self.scratches.iter_mut().find(|s| s.device == dev).unwrap();
                         put_floats(&mut cur_s.hidden, &self.room.found, &mut self.room.bytes)?;
                         *on_device = dev;
+                        // Not before: the card copies one thing at a time, and the hidden states would wait for all lent blocks.
+                        if let Some(guests) = self.guests.as_mut().filter(|guests| guests.borrowed && guests.away && guests.device == dev) {
+                            guests.bring_back()?;
+                        }
                         if prof {
                             let dt = tx.elapsed().as_secs_f64() * 1e3;
                             if prev_dev_sync == 0 { times.gpu0_sync += dt; } else if prev_dev_sync == 1 { times.gpu1_sync += dt; }
                         }
                     }
                     let tb = Instant::now();
-                    if let Some(guests) = &self.guests {
+                    if let Some(guests) = &mut self.guests {
                         if number == guests.lent[0] {
+                            if guests.away {
+                                guests.bring_back()?;
+                            }
                             guests.await_own()?;
                         }
                     }
@@ -666,8 +840,11 @@ impl MuseGlimmer {
                     let kv_at = (if is_swa { start_pos - sequence.base } else { start_pos }) as u32;
                     gb.run(&self.config, s, &kv.k, &kv.v, n, start_pos, kv_at, kv_room, is_swa)?;
                     if let Some(guests) = &mut self.guests {
-                        if visit && number == guests.lent[LENT - 1] {
-                            guests.invite()?;
+                        if visit {
+                            if number == guests.lent[LENT - 1] {
+                                guests.put_visit(&self.config, &sequence.visits, 0, start_pos)?;
+                            }
+                            guests.lend(number)?;
                         }
                     }
 
@@ -758,6 +935,15 @@ impl MuseGlimmer {
         Ok(())
     }
 
+    /// The first card gets its lent blocks back, if it has done borrowed ones, and nothing else has to go there soon.
+    #[unconfined]
+    fn return_borrowed(&mut self) -> Result<(), CardError> {
+        match self.guests.as_mut().filter(|guests| guests.borrowed && guests.away) {
+            Some(guests) => guests.bring_back(),
+            None => Ok(()),
+        }
+    }
+
     /// Brings the hidden states back from a card to `room.found`.
     #[unconfined]
     fn fetch_hidden(&mut self, n: usize, on_device: &mut i32, times: &mut Times) -> Result<(), CardError> {
@@ -785,17 +971,130 @@ impl MuseGlimmer {
     }
 
     /// If one card has the first blocks, another the next ones, and all others, if there are any, are the first card's guests: where each part
-    /// ends. Then both cards can work at once, the first one a batch ahead.
-    fn two_parts(&self) -> Option<(usize, usize)> {
-        let (host, visitors) = match &self.guests {
-            Some(guests) => (guests.device, guests.guests.len()),
-            None => (self.places.first()?.device, 0),
+    /// ends. Then both cards can work at once, the first one a batch ahead. With `borrowing`, the guests are the second card's and belong to the first part.
+    fn two_parts(&self, borrowing: bool) -> Option<(usize, usize)> {
+        let (host, visitors, more) = match &self.guests {
+            Some(guests) if !guests.borrowed => (guests.device, guests.guests.len(), 0),
+            Some(guests) if borrowing => (guests.device, 0, guests.guests.len()),
+            _ => (self.places.first()?.device, 0, 0),
         };
         let first = self.places.iter().take_while(|place| place.device == host).count();
         let other = self.places.get(first)?.device;
         let second = first + self.places[first..].iter().take_while(|place| place.device == other).count();
         let at_once = std::env::var("RATTLE_OVERLAP").map_or(true, |value| value != "0");
-        (at_once && host >= 0 && other >= 0 && first > 0 && second + visitors == self.config.blocks).then_some((first, second))
+        (at_once && host >= 0 && other >= 0 && first > 0 && second + visitors == self.config.blocks).then_some((first + more, second))
+    }
+
+    #[unconfined]
+    fn read_parts(
+        &mut self, workers: &mut Workers, sequence: &mut MuseGlimmerSequence, tokens: &[u32], all: bool, trace: &mut impl Trace, borrowing: bool,
+    ) -> Result<(), CardError> {
+        let hidden = self.config.hidden;
+        self.room.scores.clear();
+
+        let prof = std::env::var_os("RATTLE_PROFILE").is_some();
+        let parts: Vec<&[u32]> = tokens.chunks(self.batch).collect();
+        let total_chunks = parts.len();
+        let room = kv_room_windowed(&self.config, self.context);
+        let ends = self.two_parts(borrowing);
+        let mut ahead = false;
+        for (chunk_idx, &part) in parts.iter().enumerate() {
+            if trace.stops() { return Err(CardError::Stopped); }
+            let t_chunk = Instant::now();
+            let mut times = Times { on: prof, ..Times::default() };
+            let n = part.len();
+            let start_pos = sequence.tokens;
+            if let Some(guests) = &mut self.guests {
+                if guests.away && !guests.borrowed {
+                    guests.bring_back()?;
+                }
+            }
+            let from = self.guests.as_ref().filter(|guests| !guests.borrowed).map_or(usize::MAX, |guests| guests.from);
+            let least = if from == usize::MAX { 1 } else { from };
+
+            // 1. The blocks in order, card 0, card 1 and the processor. With many tokens the processor's are guests on a card.
+            let mut on_device: i32 = -1;
+            let mut done = 0usize;
+            if ahead {
+                // The batch before let the cards begin with this one.
+                (on_device, done) = (self.places[ends.unwrap().0].device, ends.unwrap().1);
+                ahead = false;
+            } else {
+                if start_pos - sequence.base + n > room {
+                    self.move_windows(sequence)?;
+                }
+                self.embed(part)?;
+            }
+            // 2. While card 1 works on this batch, card 0 begins with the next one, unless the windows have to move before it.
+            if let (Some((first, second)), Some(next)) = (ends, parts.get(chunk_idx + 1)) {
+                let after = start_pos + n;
+                if n >= least && next.len() >= least && !trace.watches() && after - sequence.base + next.len() <= room {
+                    self.run_blocks(workers, sequence, done..second, n, start_pos, borrowing, &mut on_device, &mut times, trace)?;
+                    done = second;
+                    let other = on_device;
+                    self.embed(next)?;
+                    let mut next_on = -1i32;
+                    let visit = borrowing || next.len() >= from;
+                    self.run_blocks(workers, sequence, 0..first, next.len(), after, visit, &mut next_on, &mut times, trace)?;
+                    self.fetch_hidden(next.len(), &mut next_on, &mut times)?;
+                    if chunk_idx + 2 == total_chunks {
+                        self.return_borrowed()?;
+                    }
+                    self.next.clear();
+                    self.next.extend_from_slice(&self.room.found);
+                    self.fetch_hidden(n, &mut on_device, &mut times)?;
+                    let s = self.scratches.iter_mut().find(|s| s.device == other).unwrap();
+                    put_floats(&mut s.hidden, &self.next, &mut self.room.bytes)?;
+                    let mut next_on = other;
+                    self.run_blocks(workers, sequence, first..second, next.len(), after, visit, &mut next_on, &mut times, trace)?;
+                    ahead = true;
+                }
+            }
+            self.run_blocks(workers, sequence, done..self.config.blocks, n, start_pos, borrowing || n >= from, &mut on_device, &mut times, trace)?;
+            if !ahead {
+                self.return_borrowed()?;
+            }
+            self.fetch_hidden(n, &mut on_device, &mut times)?;
+
+            // 3. Final RMSNorm + output head + logit scale + softcap.
+            let t_out = Instant::now();
+            for row in self.room.found.chunks_exact_mut(hidden) {
+                rms_norm(row, &self.output_norm, hidden, self.config.epsilon);
+            }
+            if trace.watches() {
+                trace.see(0, self.config.blocks, "final", &self.room.found);
+            }
+            sequence.tokens += n;
+            let is_last_chunk = chunk_idx + 1 == total_chunks;
+            let wanted = if all { n } else if is_last_chunk { 1 } else { 0 };
+            if wanted > 0 {
+                let last = &self.room.found[(n - wanted) * hidden..];
+                let made = self.room.scores.len();
+                if let Some(head) = &mut self.head {
+                    // Not in the card's `hidden`, where the next batch may already be.
+                    put_floats(&mut head.x, last, &mut self.room.bytes)?;
+                    add_scores(&head.output, &head.x, wanted, wanted, hidden, self.vocabulary, &mut head.scores, &mut self.room.scores, &mut self.room.bytes)?;
+                } else if let Some(output) = &self.output {
+                    self.room.scores.extend_from_slice(&workers.multiply(output, &factors(last, hidden)));
+                }
+                finish_logits(&mut self.room.scores[made..], self.config.logit_scale, self.config.softcap);
+            }
+            if prof && (n > 1 || start_pos < 53 || start_pos % 8 == 0) {
+                let ms_cpu = times.cpu_attn + times.cpu_ffn + times.cpu_norm;
+                eprintln!(
+                    "[profile read n={n} pos={start_pos}] total={:.1}ms | gpu0={:.1}ms gpu1={:.1}ms | cpu={ms_cpu:.1}ms(attn={:.1} ffn={:.1} norm={:.1}) guests={:.1}ms | out={:.1}ms",
+                    t_chunk.elapsed().as_secs_f64() * 1e3,
+                    times.gpu0 + times.gpu0_sync,
+                    times.gpu1 + times.gpu1_sync,
+                    times.cpu_attn,
+                    times.cpu_ffn,
+                    times.cpu_norm,
+                    times.guests,
+                    t_out.elapsed().as_secs_f64() * 1e3
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -908,16 +1207,28 @@ impl Engine for MuseGlimmer {
 
         // The first card's last blocks lend their memory to the computer's blocks. All of them are then in RAM a second time.
         let (mut lent, mut visiting): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+        let mut borrowed = false;
         let host = places.iter().map(|p| p.device).find(|&device| device >= 0);
         if let Some(host) = host {
             let own: Vec<usize> = (0..config.blocks).filter(|&number| places[number].device == host).collect();
             let computers: Vec<usize> = (0..config.blocks).filter(|&number| places[number].device < 0).collect();
             let wanted = std::env::var("RATTLE_GUESTS").map_or(true, |value| value != "0");
-            if wanted && own.len() >= LENT && !computers.is_empty() {
+            // Without any on the processor, the first card can do some of the second one's while many tokens are read, and leaves it at least one.
+            let tensor_cores = |device: i32| cards.iter().any(|card| card.device == device && card.capability >= 80);
+            borrowed = computers.is_empty();
+            let guests: Vec<usize> = if !borrowed {
+                computers
+            } else {
+                let others: Vec<usize> = (0..config.blocks).filter(|&number| places[number].device != host).collect();
+                let slower = others.first().is_some_and(|&number| !tensor_cores(places[number].device));
+                let many = std::env::var("RATTLE_GUESTS").ok().and_then(|value| value.parse().ok()).unwrap_or(BORROWED);
+                if active_cards(&places) == 2 && tensor_cores(host) && slower { others[..many.min(others.len() - 1)].to_vec() } else { Vec::new() }
+            };
+            if wanted && own.len() >= LENT && !guests.is_empty() {
                 let last = own[own.len() - LENT..].to_vec();
-                let bytes: u64 = last.iter().chain(&computers).map(|&number| block_weight_bytes(&files, number) + 4096).sum();
+                let bytes: u64 = last.iter().chain(&guests).map(|&number| block_weight_bytes(&files, number) + 4096).sum();
                 if budget.reserve(bytes as usize) {
-                    (lent, visiting) = (last, computers);
+                    (lent, visiting) = (last, guests);
                 }
             }
         }
@@ -1062,7 +1373,7 @@ impl Engine for MuseGlimmer {
                 pinned.extend(others);
                 pinned.sort_by_key(|(number, _)| *number);
                 let (own, loaded) = pinned.into_iter().partition(|(number, _)| lent.contains(number));
-                Guests::new(&config, &blocks, host, own, loaded, context)?
+                Guests::new(&config, &blocks, host, own, loaded, context, borrowed)?
             }
             _ => None,
         };
@@ -1135,7 +1446,7 @@ impl Engine for MuseGlimmer {
                 states.push(BlockState::Cpu(AttentionState::new(&self.config, self.context)));
             }
         }
-        Ok(MuseGlimmerSequence { tokens: 0, base: 0, states })
+        Ok(MuseGlimmerSequence { tokens: 0, base: 0, states, visits: Vec::new() })
     }
 
     #[unconfined]
@@ -1245,105 +1556,15 @@ impl Engine for MuseGlimmer {
         if sequence.tokens + tokens.len() > self.context {
             return Err(CardError::TooLong);
         }
-        let hidden = self.config.hidden;
-        self.room.scores.clear();
-
-        let prof = std::env::var_os("RATTLE_PROFILE").is_some();
-        let parts: Vec<&[u32]> = tokens.chunks(self.batch).collect();
-        let total_chunks = parts.len();
-        let room = kv_room_windowed(&self.config, self.context);
-        let ends = self.two_parts();
-        let mut ahead = false;
-        for (chunk_idx, &part) in parts.iter().enumerate() {
-            if trace.stops() { return Err(CardError::Stopped); }
-            let t_chunk = Instant::now();
-            let mut times = Times { on: prof, ..Times::default() };
-            let n = part.len();
-            let start_pos = sequence.tokens;
-            if let Some(guests) = &mut self.guests {
-                if guests.away {
-                    guests.bring_back()?;
-                }
-            }
-            let from = self.guests.as_ref().map_or(usize::MAX, |guests| guests.from);
-            let least = self.guests.as_ref().map_or(1, |guests| guests.from);
-
-            // 1. The blocks in order, card 0, card 1 and the processor. With many tokens the processor's are guests on a card.
-            let mut on_device: i32 = -1;
-            let mut done = 0usize;
-            if ahead {
-                // The batch before let the cards begin with this one.
-                (on_device, done) = (self.places[ends.unwrap().0].device, ends.unwrap().1);
-                ahead = false;
-            } else {
-                if start_pos - sequence.base + n > room {
-                    self.move_windows(sequence)?;
-                }
-                self.embed(part)?;
-            }
-            // 2. While card 1 works on this batch, card 0 begins with the next one, unless the windows have to move before it.
-            if let (Some((first, second)), Some(next)) = (ends, parts.get(chunk_idx + 1)) {
-                let after = start_pos + n;
-                if n >= least && next.len() >= least && !trace.watches() && after - sequence.base + next.len() <= room {
-                    self.run_blocks(workers, sequence, done..second, n, start_pos, false, &mut on_device, &mut times, trace)?;
-                    done = second;
-                    let other = on_device;
-                    self.embed(next)?;
-                    let mut next_on = -1i32;
-                    self.run_blocks(workers, sequence, 0..first, next.len(), after, true, &mut next_on, &mut times, trace)?;
-                    self.fetch_hidden(next.len(), &mut next_on, &mut times)?;
-                    self.next.clear();
-                    self.next.extend_from_slice(&self.room.found);
-                    self.fetch_hidden(n, &mut on_device, &mut times)?;
-                    let s = self.scratches.iter_mut().find(|s| s.device == other).unwrap();
-                    put_floats(&mut s.hidden, &self.next, &mut self.room.bytes)?;
-                    let mut next_on = other;
-                    self.run_blocks(workers, sequence, first..second, next.len(), after, true, &mut next_on, &mut times, trace)?;
-                    ahead = true;
-                }
-            }
-            self.run_blocks(workers, sequence, done..self.config.blocks, n, start_pos, n >= from, &mut on_device, &mut times, trace)?;
-            self.fetch_hidden(n, &mut on_device, &mut times)?;
-
-            // 3. Final RMSNorm + output head + logit scale + softcap.
-            let t_out = Instant::now();
-            for row in self.room.found.chunks_exact_mut(hidden) {
-                rms_norm(row, &self.output_norm, hidden, self.config.epsilon);
-            }
-            if trace.watches() {
-                trace.see(0, self.config.blocks, "final", &self.room.found);
-            }
-            sequence.tokens += n;
-            let is_last_chunk = chunk_idx + 1 == total_chunks;
-            let wanted = if all { n } else if is_last_chunk { 1 } else { 0 };
-            if wanted > 0 {
-                let last = &self.room.found[(n - wanted) * hidden..];
-                let made = self.room.scores.len();
-                if let Some(head) = &mut self.head {
-                    // Not in the card's `hidden`, where the next batch may already be.
-                    put_floats(&mut head.x, last, &mut self.room.bytes)?;
-                    add_scores(&head.output, &head.x, wanted, wanted, hidden, self.vocabulary, &mut head.scores, &mut self.room.scores, &mut self.room.bytes)?;
-                } else if let Some(output) = &self.output {
-                    self.room.scores.extend_from_slice(&workers.multiply(output, &factors(last, hidden)));
-                }
-                finish_logits(&mut self.room.scores[made..], self.config.logit_scale, self.config.softcap);
-            }
-            if prof && (n > 1 || start_pos < 53 || start_pos % 8 == 0) {
-                let ms_cpu = times.cpu_attn + times.cpu_ffn + times.cpu_norm;
-                eprintln!(
-                    "[profile read n={n} pos={start_pos}] total={:.1}ms | gpu0={:.1}ms gpu1={:.1}ms | cpu={ms_cpu:.1}ms(attn={:.1} ffn={:.1} norm={:.1}) guests={:.1}ms | out={:.1}ms",
-                    t_chunk.elapsed().as_secs_f64() * 1e3,
-                    times.gpu0 + times.gpu0_sync,
-                    times.gpu1 + times.gpu1_sync,
-                    times.cpu_attn,
-                    times.cpu_ffn,
-                    times.cpu_norm,
-                    times.guests,
-                    t_out.elapsed().as_secs_f64() * 1e3
-                );
-            }
+        let borrowing = self.guests.as_ref().is_some_and(|guests| guests.borrowed && tokens.len() >= guests.from);
+        if !borrowing {
+            return self.read_parts(workers, sequence, tokens, all, trace, false);
         }
-        Ok(())
+        self.begin_visits(sequence)?;
+        let read = self.read_parts(workers, sequence, tokens, all, trace, true);
+        // Also after a stop or an error: the text may go on from the tokens that were read.
+        let ended = self.end_visits(sequence);
+        read.and(ended)
     }
 
     #[unconfined]

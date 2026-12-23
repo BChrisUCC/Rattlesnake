@@ -155,11 +155,15 @@ written after each before and 128 after. After 2,048 and 8,000: one or two texts
 
 | After | Reading before | after | Writing before | after |
 |---|---|---|---|---|
-| 300 tokens | 85.0 tok/s | **195.5** | 9.2 tok/s | **25.5** |
-| 2,048 | 81 | **231.4** | 7.6 | **24.8** |
-| 8,000 | 68.3 | **205.7** | 6.7 | **24.4** |
+| 300 tokens | 85.0 tok/s | **256** | 9.2 tok/s | **25.3** |
+| 2,048 | 81 | **343** | 7.6 | **24.7** |
+| 8,000 | 68.3 | **287** | 6.7 | **24.1** |
 
-Loads in 2.9 s from the page cache. Memory: card 0 7,768 MiB, card 1 8,438 MiB after 8,000 tokens, the program's own RAM 0.4 to 1.0 GiB.
+"After" includes the 3060 Ti doing 9 of the P100's blocks while it reads 64 tokens or more (2026-12-23, `RATTLE_GUESTS=N` sets how many). Without them
+(`RATTLE_GUESTS=0`) reading gives 195.5, 231.4 and 205.7 tok/s. By length, with and without: 64 tokens 159 and 156, 96 158 and 138, 128 192 and 169,
+200 204 and 160. By number, 2,400 tokens: 0 blocks 229, 8 328, **9 344**, 10 335. It takes 13 blocks of about 290 MB in RAM, 3.8 GB.
+
+Loads in 3.4 s from the page cache, 2.9 s without borrowed blocks. Memory without them: card 0 7,768 MiB, card 1 8,438 MiB after 8,000 tokens, the program's own RAM 0.4 to 1.0 GiB.
 The `Q6_K_XL` file wrote 4.6 tok/s after 300 tokens on the same day and read about 114, since 9 of its blocks were on the processor.
 
 ## Muse Glimmer 1.5 (30B, `UD-Q6_K_XL`, 24.44 GiB) — 2026-12-21

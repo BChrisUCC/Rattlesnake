@@ -44,7 +44,7 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 | Muse Glimmer 1.5 with long contexts (2026-12-22) | The 39 blocks with a window keep only that window on the cards, so more blocks fit there: 3.6 → 4.4 tokens/s with a context of 32,768. The accuracy, server and tool checks pass |
 | Muse Glimmer 1.5 reads prompts faster (2026-12-22) | The cards also do the processor's blocks while a prompt is read, and work at the same time: 18 → 124 tokens/s for a 3,000-token prompt. Takes about 6 GiB more RAM |
 | Muse Glimmer 1.5 in long chats (2026-12-22) | Writing after 3,000 tokens: 2.8 → 3.9 tokens/s, with a faster attention on the cards and on all threads |
-| Muse Glimmer 1.5 with 4-bit weights (2026-12-22, branch `kernels-2026-12-23`) | The `UD-Q4_K_XL` file fits on the two cards. With new kernels it writes 25.5 tokens/s after 300 tokens and 24.4 after 8,000, and reads 195 to 231 tokens/s (`docs/BENCHMARKS.md`) |
+| Muse Glimmer 1.5 with 4-bit weights (2026-12-22, branch `kernels-2026-12-23`) | The `UD-Q4_K_XL` file fits on the two cards. With new kernels it writes 25.3 tokens/s after 300 tokens and 24.1 after 8,000, and reads 256 to 343 tokens/s (`docs/BENCHMARKS.md`) |
 
 ## Still to do
 **Optional next, not decided**

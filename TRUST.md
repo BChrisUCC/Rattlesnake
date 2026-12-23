@@ -59,7 +59,8 @@ trust.
   for the copies. That a half of the guest slots is written only after the kernels that read it, and read only after its copies,
   depends on the order of the calls in `engine/cards/src/grouped.rt` and on deferred `Scratch.pending_move` synchronization in `engine/cards/src/cached.rt`. It is tested through the models' gates and slot read-backs (`tests/cards:check`, 8,164 slots verified with 0 wrong bytes), not proved.
 - Muse Glimmer's guests overwrite the memory of card 0's last 4 blocks while kernels run. That no kernel reads them too early or too late depends on the order of the calls in
-  `Guests` (`engine/cards/src/muse_glimmer_pass.rt`). It is tested through the model's gates and `tests/cards:back`, not proved.
+  `Guests` (`engine/cards/src/muse_glimmer_pass.rt`). It is tested through the model's gates and `tests/cards:back`, not proved. The same holds when the guests
+  are card 1's blocks. Their keys and values are then in RAM for one read (`Visit`), and `end_visits` writes them to card 1, also after a stop or an error.
 - **Joined kernels for single tokens** (`shim_mix_down`, `shim_mix_down_last`, `shim_mix_up`, `shim_inject_norm`, `shim_route_gate`, and `shim_store` and
   `shim_group_keys` from a place inside a buffer): the contracts cover the devices and sizes. That they give the bits of the kernels that they
   replace follows from the same operations in the same order, and is neither proved nor covered by a kernel test yet.
