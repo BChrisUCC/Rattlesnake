@@ -141,11 +141,16 @@ impl Files {
     }
 
     /// Reads bytes of a file into new memory. `vec![0; size]` would take pages of 4 KiB for them, since the heap asks for no huge
-    /// pages for new zeros. With huge pages there are up to 512 times fewer page faults and pages to pin.
+    /// pages for new zeros. With huge pages there are up to 512 times fewer page faults and pages to pin. Bytes that don't `stay` only
+    /// pass through to a card, and small pages are better for them: Muse Glimmer's copies to the cards got 0.6 s slower with huge ones.
     #[unconfined]
-    fn bytes(&self, number: usize, start: u64, size: usize) -> Option<Vec<u8>> {
+    fn bytes(&self, number: usize, start: u64, size: usize, stay: bool) -> Option<Vec<u8>> {
         let own = if size >= LARGE { self.open_again(number) } else { None };
         let file = match &own { Some(file) => file, None => &self.files[number] };
+        if !stay {
+            let mut bytes = vec![0u8; size];
+            return if read_exact_at(file, &mut bytes, start).is_ok() { Some(bytes) } else { None };
+        }
         let mut bytes: Vec<u8> = Vec::with_capacity(size);
         while bytes.len() < size {
             let done = bytes.len();
@@ -165,20 +170,25 @@ impl Files {
             return Err(LoadError::WrongShape(String::from(name)));
         }
         let size = tensor.size as usize / count;
-        match self.bytes(file, tensor.start + (number * size) as u64, size) {
+        match self.bytes(file, tensor.start + (number * size) as u64, size, true) {
             Some(bytes) => Ok(Matrix::new(tensor.quant, columns, rows, bytes)),
             None => Err(LoadError::CantRead(String::from(name))),
         }
     }
 
-    /// The bytes of a tensor of this shape, still packed.
+    /// The bytes of a tensor of this shape, still packed, on their way to a card.
     #[unconfined]
     pub fn packed(&self, name: &str, columns: usize, rows: usize, count: usize) -> Result<(Quant, Vec<u8>), LoadError> {
+        self.whole(name, columns, rows, count, false)
+    }
+
+    #[unconfined]
+    fn whole(&self, name: &str, columns: usize, rows: usize, count: usize, stay: bool) -> Result<(Quant, Vec<u8>), LoadError> {
         let (file, tensor) = self.place(name)?;
         if tensor.shape != [columns as u64, rows as u64, count as u64, 1] {
             return Err(LoadError::WrongShape(String::from(name)));
         }
-        match self.bytes(file, tensor.start, tensor.size as usize) {
+        match self.bytes(file, tensor.start, tensor.size as usize, stay) {
             Some(bytes) => Ok((tensor.quant, bytes)),
             None => Err(LoadError::CantRead(String::from(name))),
         }
@@ -187,7 +197,7 @@ impl Files {
     /// All matrices of a tensor that has several of this shape.
     #[unconfined]
     pub fn several(&self, name: &str, columns: usize, rows: usize, count: usize) -> Result<Vec<Matrix>, LoadError> {
-        let (quant, bytes) = self.packed(name, columns, rows, count)?;
+        let (quant, bytes) = self.whole(name, columns, rows, count, true)?;
         Ok(Matrix::several(quant, columns, rows, count, bytes))
     }
 
