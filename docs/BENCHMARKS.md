@@ -93,6 +93,32 @@ Writing didn't get slower: NemoChonk 30.7 tok/s with 1,024 and 31.8 with 2,048. 
 with 16 instead of 8 they write 24 instead of 31 to 34 tok/s (NemoChonk) and 31 to 34 instead of 43 to 48 (Qwen4).
 These are first answers after a start. From the second on, Qwen4 writes 54 to 57 tok/s (8 threads, context 16,384, the same text again).
 
+## 2026-12-22, the whole day's speed work, before and after
+
+This morning's program (`d637c16`) against the final engine code (`9e431d2`), one cold load each in the order before, after, after, before.
+`tools/speed.sh` with the run scripts' settings, greedy, no drafts, `f32` KV, 128 tokens written (Muse Glimmer 32), 0 bytes in swap.
+Medians, and in brackets the lowest and highest run. "First prompt" is the one right after the start and is left out of the other rows.
+
+| | Qwen4 before | after | NemoChonk before | after | Muse Glimmer before | after |
+|---|---|---|---|---|---|---|
+| Runs per number: 300, 2,048, 8,000 tokens | 6, 4, 2 | | 6, 4, 2 | | 2, 2, none | |
+| Load, cold | 9.0 s (8.9 to 9.0) | **6.1** (5.9 to 6.2) | 13.1 (13.0 to 13.1) | **12.1** (12.0 to 12.1) | 44.4 (one run) | 44.4 (one run) |
+| Writing after 300 tokens, tok/s | 55.7 (48.5 to 58.7) | **63.9** (55.9 to 65.3) | 33.2 (31.0 to 35.7) | **39.4** (37.1 to 39.7) | 4.7 (4.5 to 4.8) | 4.7 (4.5 to 4.9) |
+| Writing after 2,048 | 55.9 (50.9 to 57.7) | **64.4** (62.9 to 65.4) | 36.9 (36.0 to 39.9) | **43.1** (42.1 to 43.2) | 4.3 (4.1 to 4.4) | 4.4 (4.4) |
+| Writing after 8,000 | 49.4 (48.6 to 50.2) | 54.1 (48.4 to 59.8) | 33.0 (31.5 to 34.4) | **38.4** (37.9 to 38.9) | not run | |
+| First token, 300 tokens | 0.92 s (0.89 to 0.96) | 0.88 (0.85 to 0.91) | 1.47 (1.47 to 1.53) | **1.20** (1.13 to 1.34) | 2.64 (2.62 to 2.66) | 2.67 (2.62 to 2.72) |
+| First token, 2,048 | 3.26 s (3.23 to 3.29) | 3.28 (3.22 to 3.34) | 4.78 (4.70 to 4.85) | **4.54** (4.44 to 4.63) | 14.86 (14.83 to 14.89) | 14.83 (14.82 to 14.84) |
+| First token, 8,000 | 10.8 s | 10.9 | 15.6 (15.5 to 15.8) | 15.6 (15.5 to 15.8) | not run | |
+| First token, first prompt of 300 | 0.99 s (0.98 to 1.00) | 1.19 (1.17 to 1.22), slower | 1.52 (1.51 to 1.54) | **1.31** (1.26 to 1.36) | counted above | |
+
+Muse Glimmer writes the same 48 tokens after a text of 6,000 characters with both programs.
+
+- **Qwen4's slower first prompt didn't come back:** in four more loads each, two cold and two warm, the first token took 0.93 to 1.02 s
+  after and 0.96 to 1.00 s before. The cause of the two slow ones wasn't found.
+- **Muse Glimmer's load from the page cache** was slower with `9e431d2`: 6.1 to 6.8 s against 5.5 to 5.8 s. Clearing huge pages for bytes that
+  only pass through to a card slowed the copies to the cards. With small pages for those it takes 5.6 s (one run, and 5.6 and 6.0 s in a trial build),
+  and the others keep their gain (four cold loads each: Qwen4 5.5 to 5.7 s, NemoChonk 10.9 to 12.5 s, writing 62.3 to 66.4 and 39.1 to 41.3 tok/s).
+
 ## 2026-12-22 update (Qwen4 and NemoChonk write faster)
 
 `tools/speed.sh` with the run scripts' settings (greedy, no drafts, `f32` KV, 0 bytes in swap): five texts of 300 tokens, 128 tokens

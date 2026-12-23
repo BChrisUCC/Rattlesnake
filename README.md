@@ -43,7 +43,7 @@ MoE routing choices vs FP32 KV, so a startup warning is printed). The CPU backen
 verbatim code/text repetition with exact output parity and automatic cooldown backoff on free text; it uses ~62 MiB extra VRAM lazily.
 The default `--batch-size` is `1024` and the most is `2048`, which `run-nemochonk.sh` uses.
 
-The first run has to read the model from the disk, 20 to 50 GB (~9–18 s from NVMe with parallel single-pass loading: ~8.7–9.7 s for Qwen4, ~14.1–18.4 s for NemoChonk). The program takes as much RAM as is free, less 4 GB.
+The first run has to read the model from the disk, 20 to 50 GB (about 6 s for Qwen4 and 12 s for NemoChonk from NVMe). The program takes as much RAM as is free, less 4 GB.
 
 ## Serve a model, for Unsloth and others
 ```sh
