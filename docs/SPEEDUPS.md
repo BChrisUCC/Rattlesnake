@@ -194,4 +194,4 @@ Our engine takes 185 ms for the blocks of 1 token, 345 ms for 4 and 503 ms for 8
 
 **With the `Q4_K` file (2026-12-23)** the numbers above are out of date: a pass takes 39 ms for 1 token, 47 for 2, 58 for 3, 87 for 5 and 161 for 9, and card 1 has about 4 GB
 free, so that the draft would displace nothing. **Estimate, not a measurement:** if 4 drafted tokens give 2.6 to 3 tokens for each check and the draft itself takes
-10 to 15 ms, ordinary text would go from 25 to about 26 to 31 tok/s, and arithmetic further. The draft model is a program part of its own.
+10 to 15 ms, ordinary text would go from 25 to about 26 to 31 tok/s, and arithmetic further. The draft model is a program part of its own. It stays dropped (item 9) unless the owner decides otherwise.
