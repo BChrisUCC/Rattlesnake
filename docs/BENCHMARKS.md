@@ -154,22 +154,23 @@ All scores of two texts of 300 tokens and 48 written ones (Muse Glimmer one text
 
 ## 2026-12-23 update (memory for long chats holds experts)
 
-Branch `memory-2026-12-23`, the same build with `RATTLE_ELASTIC=0` (before) and without, in the order before, after, after, before. `tools/speed.sh` with the
-run scripts' settings (context 65,536), greedy, no drafts, `f32` KV, 0 bytes in swap, nothing else on the cards, the computer in its power-saver mode.
-192 tokens written after each text: three of 300 tokens, one of 2,048 and one of 8,000 a load. The means, and in brackets the slowest and fastest text.
+Branch `memory-2026-12-23`, the same build with `RATTLE_ELASTIC=0` (before) and without. `tools/speed.sh` with the run scripts' settings (context 65,536), greedy,
+no drafts, `f32` KV, 0 bytes in swap, nothing else on the cards. 192 tokens written after each text: three of 300 tokens, one of 2,048 and one of 8,000 a load.
+Loads in power-saver and performance mode together, in turns before and after. Qwen4: two loads before and four after, only those with its table rows
+in the file cache. NemoChonk: three and three. The means, and in brackets the slowest and fastest text.
 
 | Writing, tok/s | Qwen4 before | after | NemoChonk before | after |
 |---|---|---|---|---|
-| After 300 tokens, 6 texts | 76.0 (71.3 to 78.4) | **81.7** (80.6 to 82.5) | 44.3 (43.3 to 45.1) | **47.3** (46.4 to 48.1) |
-| After 2,048, 2 texts | 75.8 (74.6, 76.9) | **79.0** (80.3, 77.7) | 52.8 (52.9, 52.7) | **54.2** (54.6, 53.8) |
-| After 8,000, 2 texts | 71.4 (66.4, 76.4) | **78.9** (79.4, 78.3) | 42.9 (42.8, 43.0) | 43.9 (45.7, 42.0) |
-| All, a load | 72.5, 77.4 | **80.6, 80.4** | 45.7, 45.2 | **48.3, 47.3** |
+| After 300 tokens | 77.7 (77.3 to 78.3) | **82.0** (80.6 to 82.8) | 44.4 (43.3 to 45.4) | **47.2** (46.4 to 48.1) |
+| After 2,048 | 77.4 (76.9 to 77.8) | **79.7** (77.7 to 80.4) | 52.9 (52.7 to 53.2) | **54.3** (53.8 to 54.6) |
+| After 8,000 | 76.4 (76.3 to 76.4) | **79.0** (78.3 to 79.4) | 43.1 (42.8 to 43.4) | 44.4 (42.0 to 45.7) |
+| All, each load | 77.4, 77.4 | **80.6, 80.4, 81.3, 81.3** | 45.7, 45.2, 45.9 | **48.3, 47.3, 47.9** |
 | Experts found on the cards after 300 tokens | 87 to 88% | 94 to 95% | 47 to 51% | 54 to 57% |
 | Slots on the 3060 Ti at the start | 2,240 | 3,103 | 762 | 1,054 |
 
-One slow load with Qwen4 (72.5) makes its gain look larger than it may be. After 8,000 tokens NemoChonk's gain is within the noise. Loading, reading
-and the first token didn't change beyond the noise.
-With 65,000 tokens in the text, where the keys and values need all of their memory, Qwen4 writes 71.8 and 70.7 tok/s before and 68.3 and 72.1 after.
+With the table rows from the drive, Qwen4 writes 74.3 and 74.0 before and 77.8 after (all texts, performance mode). Loading, reading and the first token didn't change
+beyond the noise.
+With 65,000 tokens in the text, where the keys and values need all of their memory, Qwen4 writes 71.8 and 70.7 tok/s before and 68.3 and 72.1 after, and NemoChonk 38.7 and 37.6 (one run each).
 
 ## Muse Glimmer 1.5 (30B, `UD-Q4_K_XL`, 14.61 GiB) — 2026-12-22 and 2026-12-23
 

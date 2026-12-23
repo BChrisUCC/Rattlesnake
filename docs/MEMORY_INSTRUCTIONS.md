@@ -28,6 +28,7 @@ So the same byte costs about 1 unit in card 0's memory, 1.3 in card 1's, 15 in R
 ## 2. Find the bottleneck first
 
 1. Check that nothing else uses the cards (`nvidia-smi`), that no swap is in use by the program, and note the power mode (`powerprofilesctl get`).
+   Changing it needs the owner's yes, and `powerprofilesctl launch` doesn't bring power-saver back by itself: set it again and look.
 2. Run the program as it is: `TOKENS=128 tools/speed.sh MODEL LABEL`. Leave the first answer out, since it starts with cold caches.
 3. **Bound the gain before you build.** Remove the suspected cost in the cheapest way and measure. For example, `--ctx-size 4096 --batch-size 512` shows
    what more room for experts is worth. If the bound is under 3%, stop and write it down.
@@ -76,6 +77,8 @@ So the same byte costs about 1 unit in card 0's memory, 1.3 in card 1's, 15 in R
 ## 5. Prove the gain
 
 - Compare old and new in the order old, new, new, old, with the same texts, at 300, 2,048 and 8,000 tokens. Report the median with the lowest and highest.
+- Compare only runs in the same state. Qwen4 is slower when its table rows come from the drive ("microseconds each" in `tools/speed.sh`'s output: about 20, not
+  under 1). That happens after another model has run, so run a model once before you count.
 - Also measure reading speed, time to the first token, loading and memory use. A gain in one that costs another isn't a gain by itself.
 - Test the edges: a text that grows past each limit, a short text after a long one, going back to a mark, and the full context.
 - Results: the same bits where the same processor does the same work. Where experts change places, the rounding changes, so use the accuracy gates instead.
@@ -87,7 +90,9 @@ So the same byte costs about 1 unit in card 0's memory, 1.3 in card 1's, 15 in R
 - **NemoChonk:** 54 to 57%, and more after some prompts. With far more room it wrote 49.9 instead of 46.0 tok/s, and elastic memory gives a good part of that.
   The rest is the processor reading experts from RAM. Smaller experts or faster RAM would help, not more copying.
 - **Muse Glimmer:** wholly on the cards. Memory management has nothing to give there.
-- **Open:** a saved list of the busiest experts would only speed up the first answers after a start. The processor's power mode was not tested.
+- **Open:** a saved list of the busiest experts would only speed up the first answers after a start. Qwen4's lookup table is read from the drive, about 4% slower
+  whenever its rows aren't in the file cache. Keeping it in RAM was not built.
+- **Power mode:** performance instead of power-saver gives Qwen4 about 1%, the others nothing.
 
 ## 7. Already tried
 

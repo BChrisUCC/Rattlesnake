@@ -20,7 +20,7 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 | Reading a prompt of 2,200 tokens | 511.0 tokens/s | 342.1 tokens/s |
 | Reading a prompt of 8,000 tokens | 615.5 tokens/s | 370.7 tokens/s |
 | The same since 2026-12-22 (NemoChonk with `batch=2048`) | 667–714 tokens/s | 507 tokens/s |
-| Writing (`--draft none`, after 300 to 2,048 tokens) | 64 tokens/s, 76–77 tokens/s on branch `kernels-2026-12-23`, **79–82 tokens/s** on branch `memory-2026-12-23` | 39–43 tokens/s, 45–49 tokens/s on the first branch, **47–54 tokens/s** on the second |
+| Writing (`--draft none`, after 300 to 2,048 tokens) | 64 tokens/s, 76–77 tokens/s on branch `kernels-2026-12-23`, **80–82 tokens/s** on branch `memory-2026-12-23` | 39–43 tokens/s, 45–49 tokens/s on the first branch, **47–54 tokens/s** on the second |
 | Writing (verbatim code repeat, `--draft ngram --draft-k 4`) | 91–98 tokens/s (adaptive) | 37.8 tokens/s |
 | First word of the next answer in a long chat | 0.7 s (10,000 tokens) | 0.8 s (7,300 tokens) |
 | Same most likely token as the official math (at least 99%) | 99.47% (99.79% w/ 10k sample) | 100% (99.99% w/ 10k sample) |
@@ -58,7 +58,7 @@ Muse Glimmer (`UD-Q4_K_XL`, `--ctx-size 32768`, `batch=512`, on branch `kernels-
 | Muse Glimmer 1.5 reads prompts faster (2026-12-22) | The cards also do the processor's blocks while a prompt is read, and work at the same time: 18 → 124 tokens/s for a 3,000-token prompt. Takes about 6 GiB more RAM |
 | Muse Glimmer 1.5 in long chats (2026-12-22) | Writing after 3,000 tokens: 2.8 → 3.9 tokens/s, with a faster attention on the cards and on all threads |
 | Muse Glimmer 1.5 with 4-bit weights (2026-12-22, branch `kernels-2026-12-23`) | The `UD-Q4_K_XL` file fits on the two cards. With new kernels it writes 25.3 tokens/s after 300 tokens and 24.1 after 8,000, and reads 256 to 343 tokens/s. With drafts from earlier text, on by default, it gives back changed code at 39.9 tokens/s (`docs/BENCHMARKS.md`) |
-| Memory for long chats holds experts until a chat needs it (2026-12-23, branch `memory-2026-12-23`) | The 3060 Ti has room for 3,103 instead of 2,240 of Qwen4's experts and 1,054 instead of 762 of NemoChonk's while a chat is short. Writing is 7% faster after 300 tokens on both. `docs/MEMORY_INSTRUCTIONS.md` has the rules for more work on memory |
+| Memory for long chats holds experts until a chat needs it (2026-12-23, branch `memory-2026-12-23`) | The 3060 Ti has room for 3,103 instead of 2,240 of Qwen4's experts and 1,054 instead of 762 of NemoChonk's while a chat is short. Writing is 5 to 6% faster after 300 tokens on both. `docs/MEMORY_INSTRUCTIONS.md` has the rules for more work on memory |
 
 ## Still to do
 **Optional next, not decided**
