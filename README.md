@@ -115,13 +115,13 @@ In CLI mode, `--tools FILE --tool-choice auto|none|required|<name>` enables tool
 NemoChonk and Muse Glimmer can't stop thinking. A request to turn it off is refused with status 400, except for `enable_thinking`, which they ignore.
 
 ## Speed
-Both cards, the run scripts' settings, without drafts. Tokens a second, on branch `kernels-2026-12-23`:
+Both cards, the run scripts' settings, without drafts. Tokens a second:
 
 | After a prompt of | Qwen4 | NemoChonk | Muse Glimmer |
 |---|---|---|---|
-| 300 tokens, writing | 77 | 45 | 25 |
-| 2,048 tokens, writing | 76 | 49 | 25 |
-| 8,000 tokens, writing | 70 | 44 | 24 |
+| 300 tokens, writing | 82 | 47 | 25 |
+| 2,048 tokens, writing | 80 | 54 | 25 |
+| 8,000 tokens, writing | 79 | 44 | 24 |
 | 8,000 tokens, reading | 667 to 714 | 507 | 287 |
 
 `docs/BENCHMARKS.md` has the details. `tools/speed.sh qwen4|nemochonk|muse LABEL` measures one model again, and `tools/bench.sh` Qwen4 and NemoChonk on each card and the CPU.
