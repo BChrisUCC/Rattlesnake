@@ -39,6 +39,8 @@ Ordered by value for the work. Sketches for unbuilt items are **not compiled or 
 | 32 | Muse Glimmer: the 3060 Ti also does some of the P100's blocks while a prompt is read | Reading | Medium | **Done** (2026-12-23: 9 blocks. After 300, 2,048 and 8,000 tokens 195 → 256, 231 → 343 and 206 → 287 tok/s, for 3.8 GB of RAM). `docs/KERNEL_PLAN.md`, section 0b. Open: more lent blocks, an estimated 5% for reading |
 | 33 | Muse Glimmer: `Q4_K` products of 2 to 8 vectors, and attention for 2 to 7 tokens | Checking drafted tokens, short messages | Medium | **Done** (2026-12-23: a pass of 2 tokens 110 → 47 ms, of 5 175 → 87, of 16 445 → 216). `docs/KERNEL_PLAN.md`, section 0b |
 | 34 | Muse Glimmer: after a wrong draft, forget the wrong tokens instead of reading the right ones again, and drafts from earlier text in its run script | Writing text that repeats something | Small | **Done** (2026-12-23: code given back with a change 25.1 → 39.9 tok/s, new code and an explanation as before, always the same text) |
+| 35 | Memory for the keys and values of long chats holds experts until a chat needs it (2 MiB pieces, CUDA virtual memory) | Writing with Qwen4 and NemoChonk | Large | **Done** (2026-12-23, branch `memory-2026-12-23`, two rounds after 300 tokens: Qwen4 76.0 → 81.7 tok/s, NemoChonk 44.3 → 47.3). `RATTLE_ELASTIC=0` turns it off |
+| 36 | Prefetching in the processor's read loops, 0 to 32 KB ahead, 4 to 16 threads | Experts on the processor | Small | **Dropped** (2026-12-23: 33 to 39 GB/s with and without) |
 
 ## 1. Keep the conversation between requests
 

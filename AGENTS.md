@@ -36,6 +36,7 @@ Every user-visible, architectural, proof, or performance change **must** update 
 | `docs/BENCHMARKS.md` | Reproducible speed & memory tables | Load, prefill, decode, speculative-draft, cache-hit, or KV-precision benchmarks are measured |
 | `docs/SPEEDUPS.md` | Optimization backlog & completed designs | A speedup item is measured, partially/fully implemented, or newly proposed |
 | `docs/KERNEL_PLAN.md`, `docs/PERFORMANCE_PLAN.md` | Where the time goes, what was tried, and why ideas were kept or dropped | A card kernel or a speed idea is tried |
+| `docs/MEMORY_INSTRUCTIONS.md` | Instructions for work on memory and transfers: measured speeds, rules, how to prove a gain | A path is measured again, or a memory idea is kept or dropped |
 | `docs/MISMATCH.md`, `docs/MISMATCH_MUSE_GLIMMER.md` | Where the models differ from the specification | A model file changes, or a difference is found |
 | `docs/FEATURES.md` | Every feature of inference engines, which are here, and the order of work | A feature is added, refused or dropped |
 | `docs/BUILD.md` | Exact build, proof, and gate commands | A new test target, checker script (`tools/check_*.py`), or build flag is added |

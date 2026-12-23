@@ -10,6 +10,7 @@ The program itself is called `rattlenode`. It has a command line and a server, f
 
 Other models are refused. The engine is made for one machine: an RTX 3060 Ti (8 GB), a Tesla P100 (12 GB), an Intel CPU with
 AVX2 and 64 GB of RAM. It keeps the experts that are used most on the cards, and computes the others on the CPU.
+A short chat leaves the cards more room for experts than a long one, so it is a little faster.
 Muse Glimmer has no experts, and its `UD-Q4_K_XL` file fits on the two cards as a whole.
 
 **It is a research project.** The readers for model files, JSON and HTTP and the checks before each kernel are proved. The

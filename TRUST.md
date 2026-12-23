@@ -15,7 +15,7 @@ checks it. Every proved crate is also free of overflow, bad indices and other me
 | `engine/tokenizer` | For any text: no bad index or overflow, each character and each piece ends after it starts and inside the text, and so does each control token that is found | That the tokens are the right ones (`tools/check_tokenizer.py`) |
 | `engine/math`, `engine/chat`, `engine/sampling`, `engine/qwen4` | Memory safety only. They are in Rattle's Rust dialect, where a bad index, a wrong length or an overflow stops the program | All numbers and tokens (`tools/check_math.py`, `check_chat.py`, `check_sampling.py`, `check_qwen4.py`, `check_generation.sh`) |
 | `engine/compute`, `engine/planner`, `engine/cache` | Memory safety only, in the Rust dialect. The planner counts every byte through the proved `engine/memory` budget | The dispatcher's numbers (`tests/compute`), the plans (`tools/check_plan.py`), the cache's choices (`tests/cache`) |
-| `engine/gpu`, memory on the cards | For each copy (`shim_write`, `shim_read`, `shim_write_ahead`) and on-card D2D snapshot copy (`shim_copy`), the device, offset and length fit in the buffer(s) before CUDA is called | That bytes come back the same from both cards (`tests/gpu`), plus `tools/check_ffi.py` (68/68 1:1 signature match between Rattle and CUDA shim, including 8 Muse Glimmer kernels) |
+| `engine/gpu`, memory on the cards | For each copy (`shim_write`, `shim_read`, `shim_write_ahead`) and on-card D2D snapshot copy (`shim_copy`), the device, offset and length fit in the buffer(s) before CUDA is called | That bytes come back the same from both cards (`tests/gpu`), plus `tools/check_ffi.py` (72/72 1:1 signature match between Rattle and CUDA shim, including 8 Muse Glimmer kernels) |
 | `engine/gpu`, kernels | Before each launch, that every buffer is as large as the kernel's contract says | The kernels themselves: bit-exact unpacking and products against numpy on both cards (`tools/check_kernels.py`), and the experts' kernels (including `MXFP4` INT8 Tensor Core grouped kernels on `sm_86`) against FP64 sums (`tools/check_experts.py`) |
 | `engine/cards` | Memory safety only, in the Rust dialect | The whole pass against the CPU pass (`tests/cards:compare`), and texts against the official code's (`tools/check_written.py`) |
 | `engine/reuse`, what is kept of earlier texts | Memory safety only, in the Rust dialect. The limit is checked with the proved `engine/memory` budget | That the scores are those of the whole text, and that the limit holds: random chats with a stand-in (`tests/reuse`), all three models (`tests/cards:back`), and the server |
@@ -47,6 +47,11 @@ trust.
   machine runs 7.3.7.
 - **The `rattle` executable is not verified.** We build it from source at `3237c1496`. The bootstrap compares its last
   two stages byte for byte, which shows that the build is reproducible and not that it is correct.
+- **Memory that changes hands on a card** (`shim_stock`, `shim_reserve`, `shim_back`, `shim_unback`; `Buffer::reserved` and the like): the
+  contracts cover the ranges only. A reserved buffer's length counts its addresses, and the contracts of the kernels don't say whether memory lies behind
+  them. That it does before every use depends on `fit`, which `read` and `put_back` call first (`engine/cards/src/elastic.rt`). A mistake there ends in an error of
+  the card, not in wrong bytes of another buffer. `shim_unback` waits for the card before it takes memory away. Tested with texts that grow to 24,000 tokens
+  and shrink again (`tests/cards:back`) and by reading all slots back (`tests/cards:check`, 10,784 slots, 0 wrong), not proved.
 - **All C and CUDA code is trusted.** Once it is linked, each foreign contract is an axiom, one false axiom voids every
   guarantee including memory safety, libc starts the process, and the verdict covers MIR only. Read
   `NAME.verdict.axioms` after each build.

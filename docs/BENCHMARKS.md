@@ -1,7 +1,7 @@
 # Benchmarks (2026-12-19, updated 2026-12-23)
 
 The sections are in the order of their dates, and a later one replaces the speeds of an earlier one. The newest for writing with Qwen4 and NemoChonk are under
-"faster card kernels for one token", for reading under "Qwen4 and NemoChonk read faster", and for Muse Glimmer under its `UD-Q4_K_XL` file.
+"memory for long chats holds experts", for reading under "Qwen4 and NemoChonk read faster", and for Muse Glimmer under its `UD-Q4_K_XL` file.
 
 ## 2026-12-19, first table
 
@@ -151,6 +151,25 @@ brackets the slowest and fastest text.
 The final build once more on Qwen4: 79.1 tok/s right after 61.4 with the program before. Reading speed didn't change beyond the noise.
 
 All scores of two texts of 300 tokens and 48 written ones (Muse Glimmer one text, 12 written) have the same bits before and after, for all three models.
+
+## 2026-12-23 update (memory for long chats holds experts)
+
+Branch `memory-2026-12-23`, the same build with `RATTLE_ELASTIC=0` (before) and without, in the order before, after, after, before. `tools/speed.sh` with the
+run scripts' settings (context 65,536), greedy, no drafts, `f32` KV, 0 bytes in swap, nothing else on the cards, the computer in its power-saver mode.
+192 tokens written after each text: three of 300 tokens, one of 2,048 and one of 8,000 a load. The means, and in brackets the slowest and fastest text.
+
+| Writing, tok/s | Qwen4 before | after | NemoChonk before | after |
+|---|---|---|---|---|
+| After 300 tokens, 6 texts | 76.0 (71.3 to 78.4) | **81.7** (80.6 to 82.5) | 44.3 (43.3 to 45.1) | **47.3** (46.4 to 48.1) |
+| After 2,048, 2 texts | 75.8 (74.6, 76.9) | **79.0** (80.3, 77.7) | 52.8 (52.9, 52.7) | **54.2** (54.6, 53.8) |
+| After 8,000, 2 texts | 71.4 (66.4, 76.4) | **78.9** (79.4, 78.3) | 42.9 (42.8, 43.0) | 43.9 (45.7, 42.0) |
+| All, a load | 72.5, 77.4 | **80.6, 80.4** | 45.7, 45.2 | **48.3, 47.3** |
+| Experts found on the cards after 300 tokens | 87 to 88% | 94 to 95% | 47 to 51% | 54 to 57% |
+| Slots on the 3060 Ti at the start | 2,240 | 3,103 | 762 | 1,054 |
+
+One slow load with Qwen4 (72.5) makes its gain look larger than it may be. After 8,000 tokens NemoChonk's gain is within the noise. Loading, reading
+and the first token didn't change beyond the noise.
+With 65,000 tokens in the text, where the keys and values need all of their memory, Qwen4 writes 71.8 and 70.7 tok/s before and 68.3 and 72.1 after.
 
 ## Muse Glimmer 1.5 (30B, `UD-Q4_K_XL`, 14.61 GiB) — 2026-12-22 and 2026-12-23
 
