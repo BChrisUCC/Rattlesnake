@@ -16,6 +16,11 @@ const APART: usize = 8192;
 const MOST: usize = 8;
 /// Shorter texts are read again sooner than copied.
 const SHORT: usize = 256;
+/// Where a prompt parts from an earlier text, it gets a mark if that saves so many tokens the next time.
+const PARTS: usize = 1024;
+/// Such marks are at multiples of this. Two questions often begin with the same few words, and a third one with others: a mark right
+/// where the first two part would come too late for it.
+const STEPS: usize = 256;
 
 /// A model with the one text that it has read.
 pub trait Reader {
@@ -168,6 +173,11 @@ impl<R: Reader> Memory<R> {
         Ok(())
     }
 
+    /// How many tokens at its start a prompt has in common with the text that has the most of them.
+    fn most_common(&self, prompt: &[u32]) -> usize {
+        self.texts.iter().map(|text| common(&text.tokens, prompt)).fold(common(&self.tokens, prompt), |most, other| most.max(other))
+    }
+
     /// Goes to the place from which a prompt can go on, and gives its number of tokens.
     #[unconfined]
     fn find(&mut self, reader: &mut R, prompt: &[u32]) -> Result<usize, R::Error> {
@@ -247,6 +257,8 @@ impl<R: Reader> Memory<R> {
 
     #[unconfined]
     fn try_read(&mut self, reader: &mut R, prompt: &[u32], reuses: bool) -> Result<Found, R::Error> {
+        // Before `find`, which can let texts go.
+        let parts = if reuses && self.limit > 0 { self.most_common(prompt) / STEPS * STEPS } else { 0 };
         let reused = if reuses { self.find(reader, prompt)? } else {
             self.keep(reader)?;
             self.forget(reader)?;
@@ -260,8 +272,12 @@ impl<R: Reader> Memory<R> {
         // Whole batches, so that the marks don't change how a text is cut.
         let step = batch * (APART / batch).max(1);
         let mut rest = &prompt[reused..];
+        // Texts with the same start, such as a system prompt, can go on from here the next time.
+        let mut parts = if parts < prompt.len() && parts >= reused + PARTS { parts - reused } else { 0 };
         while !rest.is_empty() {
-            let (part, after) = rest.split_at(if rest.len() > step { step } else { rest.len() });
+            let most = if parts > 0 { parts.min(step) } else { step };
+            let (part, after) = rest.split_at(if rest.len() > most { most } else { rest.len() });
+            parts -= part.len().min(parts);
             reader.read(part)?;
             self.tokens.extend_from_slice(part);
             rest = after;
