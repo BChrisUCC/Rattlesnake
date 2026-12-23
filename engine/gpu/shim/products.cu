@@ -438,6 +438,7 @@ uint32_t shim_multiply(const Allocation *weights, const Packed *it, const Alloca
     ((count == 1 ? (wide ? START(Format, 1, true) : START(Format, 1, false))                                   \
                  : (wide ? START(Format, 8, true) : START(Format, 8, false))),                                 \
      cudaGetLastError())
+    if (it->format == 0 && it->block_len == F32Fours::len && it->block_size == F32Fours::size && (uintptr_t)w % 16 == 0) return RUN(F32Fours);
     FOR_FORMAT(it->format, it->block_len, it->block_size, RUN)
 #undef RUN
 }

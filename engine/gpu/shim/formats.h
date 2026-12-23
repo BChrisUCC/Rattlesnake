@@ -131,6 +131,15 @@ struct F32 {
         for (int j = 0; j < 8; j++) out[j] = ((const float *)row)[8 * g + j];
     }
 };
+// The same with two loads of 16 bytes for eight of 4, for rows at multiples of 16 bytes. On the P100 (sm_60) that takes 13 to 32% less time
+// (tools/probe/lastprobe.cu, 2026-12-23).
+struct F32Fours {
+    static constexpr int len = 8, size = 32;
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int, int g, float *out) {
+        float4 a = ((const float4 *)row)[2 * g], b = ((const float4 *)row)[2 * g + 1];
+        out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w; out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
+    }
+};
 struct F16 {
     static constexpr int len = 8, size = 16;
     __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {

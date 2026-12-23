@@ -67,6 +67,53 @@ __global__ void route(const float *scores, const uint32_t *map, uint32_t *chosen
     if (tid < used) shares[(size_t)blockIdx.x * used + tid] = total > 0.0f ? first / total : 1.0f / (float)used;
 }
 
+// `route` with one warp for up to 32 * EACH experts: a thread keeps its codes in registers and strikes out what was chosen, so that
+// a round takes five exchanges and no wait for other warps. `used` is at most 32. Same bits.
+template <int EACH>
+__global__ void route_warp(const float *__restrict__ scores, const uint32_t *__restrict__ map, uint32_t *__restrict__ chosen, uint32_t *__restrict__ slots, float *__restrict__ shares, int experts, int used, float *__restrict__ gate) {
+    int tid = threadIdx.x;
+    const float *own = scores + (size_t)blockIdx.x * experts;
+    float v[EACH], best = -INFINITY, shared = 0;
+    #pragma unroll
+    for (int i = 0; i < EACH; i++) v[i] = tid + 32 * i < experts ? own[tid + 32 * i] : NAN;
+    if (gate && tid == 0) shared = own[experts];
+    #pragma unroll
+    for (int i = 0; i < EACH; i++) if (!isnan(v[i])) best = fmaxf(best, v[i]);
+    #pragma unroll
+    for (int far = 16; far; far >>= 1) best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, far));
+    uint64_t codes[EACH];
+    #pragma unroll
+    for (int i = 0; i < EACH; i++) {
+        int e = tid + 32 * i;
+        float w = isnan(v[i]) || best == -INFINITY ? 0.0f : expf(v[i] - best);
+        codes[i] = e < experts ? (uint64_t)__float_as_uint(w) << 32 | (uint32_t)(experts - e) : 0;
+    }
+    float first = 0, total = 0;
+    uint32_t mine_is = 0;
+    for (int u = 0; u < used; u++) {
+        uint64_t mine = 0;
+        #pragma unroll
+        for (int i = 0; i < EACH; i++) mine = codes[i] > mine ? codes[i] : mine;
+        #pragma unroll
+        for (int far = 16; far; far >>= 1) {
+            uint64_t other = __shfl_xor_sync(0xffffffffu, (unsigned long long)mine, far);
+            mine = other > mine ? other : mine;
+        }
+        #pragma unroll
+        for (int i = 0; i < EACH; i++) if (codes[i] == mine) codes[i] = 0;
+        float w = __uint_as_float((uint32_t)(mine >> 32));
+        total += w;
+        if (tid == u) { first = w; mine_is = experts - (uint32_t)mine; }
+    }
+    if (tid < used) {
+        size_t at = (size_t)blockIdx.x * used + tid;
+        chosen[at] = mine_is;
+        slots[at] = map[mine_is];
+        shares[at] = total > 0.0f ? first / total : 1.0f / (float)used;
+    }
+    if (gate && tid == 0) *gate = 1.0f / (1.0f + expf(-shared));
+}
+
 // A row of one matrix, times a vector. For a warp.
 template <typename Format> __device__ __forceinline__ float row_times(const uint8_t *row, int blocks, int columns, const float *x) {
     float sum = 0;
@@ -309,6 +356,94 @@ __global__ void outer_first(const uint8_t *__restrict__ downs, const uint32_t *_
     }
 }
 
+// The shared expert in Q8_0, for one token, with the bits of `inner` and `outer`: a thread loads AHEAD parts before it computes, and takes
+// 8 bytes at a time. A row with a multiple of 4 blocks is a multiple of 8 bytes, so the bytes of all its parts are shifted alike. Any other
+// count of blocks would break that. Measured with tools/probe/lastprobe.cu (2026-12-23).
+struct Q80Run {
+    Eight q; uint16_t scale;
+    __device__ __forceinline__ void load(const uint8_t *row, int g) {
+        const uint8_t *block = row + (g >> 2) * 34;
+        q.load(block + 2 + (g & 3) * 8);
+        scale = *(const uint16_t *)block;
+    }
+    __device__ __forceinline__ float times(int shift, float4 a, float4 b, float sum) const {
+        uint2 w = q.words(shift);
+        float s = half_of(scale), v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = s * (float)(int8_t)((j < 4 ? w.x : w.y) >> (8 * (j & 3)));
+        return eight(v, a, b, sum);
+    }
+};
+template <int ROWS, int AHEAD>
+__global__ void inner_q80(const uint8_t *__restrict__ gates, const uint8_t *__restrict__ ups, const uint32_t *__restrict__ slots, const float *__restrict__ x, float *__restrict__ out, int blocks, int rows, int used, int room) {
+    uint32_t slot = slots[blockIdx.y];
+    int first = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * ROWS, lane = threadIdx.x % 32, many = min(rows - first, ROWS), groups = blocks * 4;
+    if (slot >= (uint32_t)room || many <= 0) return;
+    size_t size = (size_t)blocks * 34, at = ((size_t)slot * rows + first) * size;
+    const uint8_t *gate = gates + at, *up = ups + at;
+    const float4 *in = (const float4 *)(x + (size_t)(blockIdx.y / used) * blocks * 32);
+    int to_gate = (uintptr_t)(gate + (lane >> 2) * 34 + 2) & 7, to_up = (uintptr_t)(up + (lane >> 2) * 34 + 2) & 7;
+    float sums[2][ROWS] = {};
+    for (int start = lane; start < groups; start += 32 * AHEAD) {
+        float4 a[AHEAD], b[AHEAD];
+        Q80Run runs[2][ROWS][AHEAD];
+        #pragma unroll
+        for (int u = 0; u < AHEAD; u++) if (start + 32 * u < groups) {
+            int g = start + 32 * u;
+            a[u] = in[2 * g]; b[u] = in[2 * g + 1];
+            #pragma unroll
+            for (int k = 0; k < ROWS; k++) if (k < many) { runs[0][k][u].load(gate + k * size, g); runs[1][k][u].load(up + k * size, g); }
+        }
+        #pragma unroll
+        for (int k = 0; k < ROWS; k++) if (k < many)
+            #pragma unroll
+            for (int u = 0; u < AHEAD; u++) if (start + 32 * u < groups) {
+                sums[0][k] = runs[0][k][u].times(to_gate, a[u], b[u], sums[0][k]);
+                sums[1][k] = runs[1][k][u].times(to_up, a[u], b[u], sums[1][k]);
+            }
+    }
+    #pragma unroll
+    for (int k = 0; k < ROWS; k++) {
+        float one = warp_sum(sums[0][k]), two = warp_sum(sums[1][k]);
+        if (lane == 0 && k < many) out[(size_t)blockIdx.y * rows + first + k] = one / (1.0f + expf(-one)) * two;
+    }
+}
+template <int ROWS, int AHEAD>
+__global__ void outer_q80(const uint8_t *__restrict__ downs, const uint32_t *__restrict__ slots, const float *__restrict__ shares, const float *__restrict__ x, float *__restrict__ out, int blocks, int rows, int room, int adds) {
+    uint32_t slot = slots[blockIdx.y];
+    int first = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * ROWS, lane = threadIdx.x % 32, many = min(rows - first, ROWS), groups = blocks * 4;
+    if (many <= 0) return;
+    size_t size = (size_t)blocks * 34;
+    const uint8_t *own = downs + ((size_t)slot * rows + first) * size;
+    const float4 *in = (const float4 *)(x + (size_t)blockIdx.y * blocks * 32);
+    int shift = (uintptr_t)(own + (lane >> 2) * 34 + 2) & 7;
+    bool there = slot < (uint32_t)room;
+    float sums[ROWS] = {}, by = shares[blockIdx.y];
+    if (there) for (int start = lane; start < groups; start += 32 * AHEAD) {
+        float4 a[AHEAD], b[AHEAD];
+        Q80Run runs[ROWS][AHEAD];
+        #pragma unroll
+        for (int u = 0; u < AHEAD; u++) if (start + 32 * u < groups) {
+            int g = start + 32 * u;
+            a[u] = in[2 * g]; b[u] = in[2 * g + 1];
+            #pragma unroll
+            for (int k = 0; k < ROWS; k++) if (k < many) runs[k][u].load(own + k * size, g);
+        }
+        #pragma unroll
+        for (int k = 0; k < ROWS; k++) if (k < many)
+            #pragma unroll
+            for (int u = 0; u < AHEAD; u++) if (start + 32 * u < groups) sums[k] = runs[k][u].times(shift, a[u], b[u], sums[k]);
+    }
+    #pragma unroll
+    for (int k = 0; k < ROWS; k++) {
+        float one = warp_sum(sums[k]);
+        if (lane || k >= many) continue;
+        float sum = there ? fmaf(one, by, 0.0f) : 0.0f;
+        float *to = out + (size_t)blockIdx.y * rows + first + k;
+        *to = adds ? *to + sum : sum;
+    }
+}
+
 __global__ void gate_share(const float *scores, float *shares, int n) {
     int i = blockIdx.x * 32 + threadIdx.x;
     if (i < n) shares[i] = 1.0f / (1.0f + expf(-scores[i]));
@@ -338,6 +473,13 @@ void start_inner(const Allocation *weights, const Packed *gates, const Packed *u
             return;
         }
     }
+    // On the 3060 Ti (sm_86) this was no faster than `inner`.
+    if constexpr (std::is_same_v<Format, Q80> && GATED) {
+        if (n == 1 && used == 1 && ups->blocks % 4 == 0 && gates->blocks == ups->blocks && !has_tensor(weights->device)) {
+            inner_q80<1, 2><<<(ups->rows + 1) / 2, 64>>>(gate, up, U(slots), F(x), F(out), ups->blocks, ups->rows, used, room);
+            return;
+        }
+    }
     if constexpr (Pairs<Format>::PAIR != 0) {
         constexpr int ROWS = Rows<Format>::INNER, IN_ALL = 8 * ROWS;
         if (can_pair<Format>(gate, gates) && can_pair<Format>(up, ups)) {
@@ -360,6 +502,12 @@ void start_outer(const Allocation *weights, const Packed *downs, uint32_t room, 
             return;
         }
     }
+    if constexpr (std::is_same_v<Format, Q80>) {
+        if (n == 1 && used == 1 && downs->blocks % 4 == 0) {
+            outer_q80<2, 1><<<(downs->rows + 7) / 8, 128>>>(down, U(slots), F(shares), F(x), F(out), downs->blocks, downs->rows, room, adds);
+            return;
+        }
+    }
     if constexpr (Pairs<Format>::PAIR != 0) {
         constexpr int ROWS = Rows<Format>::OUTER;
         if (used > 1 && can_pair<Format>(down, downs)) {
@@ -376,7 +524,8 @@ uint32_t shim_route(const Allocation *scores, const Allocation *map, const Alloc
                     uint32_t n, uint32_t experts, uint32_t used) {
     if (used > 256 || used > experts) return cudaErrorInvalidValue;
     START(scores)
-    route<<<n, 256>>>(F(scores), U(map), U(chosen), U(slots), F(shares), experts, used, nullptr);
+    if (experts <= 256 && used <= 32) route_warp<8><<<n, 32>>>(F(scores), U(map), U(chosen), U(slots), F(shares), experts, used, nullptr);
+    else route<<<n, 256>>>(F(scores), U(map), U(chosen), U(slots), F(shares), experts, used, nullptr);
     return cudaGetLastError();
 }
 
@@ -385,7 +534,8 @@ uint32_t shim_route_gate(const Allocation *scores, const Allocation *map, const 
                          const Allocation *gate, uint32_t experts, uint32_t used) {
     if (used > 256 || used > experts) return cudaErrorInvalidValue;
     START(scores)
-    route<<<1, 256>>>(F(scores), U(map), U(chosen), U(slots), F(shares), experts, used, F(gate));
+    if (experts <= 256 && used <= 32) route_warp<8><<<1, 32>>>(F(scores), U(map), U(chosen), U(slots), F(shares), experts, used, F(gate));
+    else route<<<1, 256>>>(F(scores), U(map), U(chosen), U(slots), F(shares), experts, used, F(gate));
     return cudaGetLastError();
 }
 
