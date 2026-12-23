@@ -2,6 +2,7 @@
 //! A block's experts on a card. If not all have a slot, the CPU computes the others, and those that are used most move in.
 
 use crate::block::{CardError, words};
+use crate::elastic::Stretch;
 use crate::engine::Counts;
 use crate::grouped::Sorted;
 use crate::room::send;
@@ -59,16 +60,21 @@ pub struct Cached {
     uses: Vec<u32>,
     /// Whether the card fetches some of the experts that a single token misses.
     fetches: bool,
+    /// Where the slots' memory comes from, if their number changes with the length of the text.
+    pub stretch: Option<Stretch>,
 }
 
 impl Cached {
     /// At first the experts with the lowest numbers are in the slots, in their order.
-    pub fn new(device: i32, count: usize, slots: usize, experts: Option<Experts>, guests: &Arc<Buffer>) -> Result<Cached, CardError> {
-        let guests = match &experts { Some(experts) if slots < count => experts.like(guests, 2 * count as u32), _ => None };
+    pub fn new(
+        device: i32, count: usize, slots: usize, experts: Option<Experts>, stretch: Option<Stretch>, guests: &Arc<Buffer>,
+    ) -> Result<Cached, CardError> {
+        let whole = slots == count && stretch.is_none();
+        let guests = match &experts { Some(experts) if !whole => experts.like(guests, 2 * count as u32), _ => None };
         let cache = Cache::new(count, slots, HALF_LIFE);
-        let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count, guests, pinned: Vec::new(), least: 1, now: 1, uses: vec![0; count], fetches: false };
+        let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count, guests, pinned: Vec::new(), least: 1, now: 1, uses: vec![0; count], fetches: false, stretch };
         own.put_map(&mut Vec::new())?;
-        if slots == count {
+        if whole {
             own.cache = None;
         }
         Ok(own)
@@ -123,6 +129,15 @@ impl Cached {
     /// Fetching pays only over a fast link.
     pub fn set_fetches(&mut self, speed: f64) {
         self.fetches = speed >= FAST && !self.pinned.is_empty();
+    }
+
+    /// How many slots there are now.
+    pub fn slots(&self) -> usize { self.cache.as_ref().map_or(self.count, |cache| cache.slots()) }
+
+    /// Changes the number of slots of a block with a `stretch`. The new ones are empty. The memory behind them is the caller's task.
+    pub fn resize(&mut self, slots: usize, bytes: &mut Vec<u8>) -> Result<(), CardError> {
+        if let Some(cache) = &mut self.cache { cache.resize(slots); }
+        self.put_map(bytes)
     }
 
     fn put_map(&mut self, bytes: &mut Vec<u8>) -> Result<(), CardError> {

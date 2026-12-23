@@ -56,7 +56,7 @@ echo hello | /mnt/Stuff/Engine/ref/bin/bazel run --distdir=/mnt/Stuff/Engine/ref
 tools/build.sh //engine/... //tests/...          # proves the crates and builds the test programs, exit 0 is the verdict
 tools/dev.sh //engine/kernels:kernels            # a quick proof trial of one crate, with no verdict
 tools/check_planted.sh                           # 19 planted bugs have to be refused (incl. 3 in engine/grammar). With a crate's name, only that crate's
-python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 68 Rattle/CUDA FFI calls
+python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 72 Rattle/CUDA FFI calls
 python3 tools/check_docs.py                      # crate-table completeness, PROGRESS.md chronology, and cross-file markdown sync
 python3 tools/features_page.py OUT.html          # a page to search and filter from the tables of docs/FEATURES.md
 bazel-bin/tests/grammar/check                    # engine/grammar unit + negative/positive fuzz suite
@@ -167,6 +167,13 @@ What is kept of earlier texts: what to keep, with a stand-in for the model, then
 tools/build.sh //tests/reuse/... //tests/cards:back && tools/capped.sh 8G bazel-bin/tests/reuse/chats
 tools/capped.sh 28G bazel-bin/tests/cards/back MODEL-00001-of-00002.gguf MODEL-00002-of-00002.gguf IDS 512 8192
 tools/capped.sh 30G bazel-bin/tests/cards/back MUSE_GLIMMER.gguf IDS 128 8192   # texts of 4,400 and 900 tokens, so that its sliding memory moves
+```
+
+Memory that long chats need holds experts before that (`engine/cards/src/elastic.rt`). `RATTLE_ELASTIC=0` turns it off, for comparison. It only
+works with the planner's split and a long context, so check it with one, with texts of different lengths (`logs/` isn't in git):
+```sh
+tools/capped.sh 40G bazel-bin/tests/cards/back MODEL-00001-of-00002.gguf MODEL-00002-of-00002.gguf IDS 1024 65536   # two texts of 8,000 tokens
+CONTEXT=65536 BATCH=1024 tools/capped.sh 40G bazel-bin/tests/cards/check check MODEL-00001-of-00002.gguf MODEL-00002-of-00002.gguf IDS OUT   # reads the slots back
 ```
 
 Each form of the KV cache, first the card's code alone and then a whole model (`KV` is `f32`, `f16` or `q8_0`):

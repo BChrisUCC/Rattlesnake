@@ -211,7 +211,7 @@ This project spans many sessions, tools, and context resets.
 </cross_session_continuity>
 
 <phased_milestones>
-*Status (2026-12-23): All v1 milestones (0–6) are complete and tagged `v1.0`; post-v1.0 updates (NVMe move, 6-phase tool calling with AnTT-proved `engine/grammar`, `MXFP4` Tensor Cores, default `batch=1024`, adaptive `--draft ngram`, parallel single-pass model loading, zero-alloc bitset exact sampling, and async `move_in` overlap) and Milestone 7 (Muse Glimmer, since 2026-12-22 with 4-bit weights) are also complete. Faster card kernels are on the unmerged branch `kernels-2026-12-23`. See `PROGRESS.md` and `PROJECT.md` for verified numbers and remaining optional/v2 work.*
+*Status (2026-12-23): All v1 milestones (0–6) are complete and tagged `v1.0`; post-v1.0 updates (NVMe move, 6-phase tool calling with AnTT-proved `engine/grammar`, `MXFP4` Tensor Cores, default `batch=1024`, adaptive `--draft ngram`, parallel single-pass model loading, zero-alloc bitset exact sampling, and async `move_in` overlap) and Milestone 7 (Muse Glimmer, since 2026-12-22 with 4-bit weights) are also complete. Faster card kernels and elastic card memory are in `main`. See `PROGRESS.md` and `PROJECT.md` for verified numbers and remaining optional/v2 work.*
 
 Work **one milestone at a time**. After each: compile, check AnTT proofs, run tests, report real outputs and gate numbers, update `PROGRESS.md`, commit, and **wait for the user's confirmation** before the next.
 

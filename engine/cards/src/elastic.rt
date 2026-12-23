@@ -1,0 +1,184 @@
+#![dialect(Rust)]
+//! Memory that keys and values of long texts need holds experts until a text gets so long.
+//!
+//! The planner counts the keys and values of a whole context. On a card where not all experts have a slot, that memory and the slots come
+//! from one stock of 2 MiB pieces. Before a text is read, `fit` gives it pieces for its tokens, and shares the others out to the
+//! slots. So with a full context, there are about as many slots as planned, and before that there are more.
+
+use crate::block::CardError;
+use crate::cached::Cached;
+use crate::engine::Place;
+use crate::saved::Rows;
+use gguf::Gguf;
+use gpu::{Buffer, PIECE};
+use std::sync::Arc;
+
+/// Texts get memory for so many tokens at a time. A row of keys or values has 1 KiB in both models, so that this is one piece for each.
+const STEP: usize = 2048;
+/// A text keeps memory that it no longer needs, up to so many tokens, so that slots don't come and go.
+const KEEPS: usize = 8192;
+/// Less than this isn't worth it.
+const LEAST: u64 = 64 << 20;
+
+/// The memory behind a block's slots. Each of the experts' matrices has a part of the buffer with addresses for all experts.
+pub struct Stretch {
+    buffer: Arc<Buffer>,
+    /// Where each matrix's part starts, and how many bytes an expert has there.
+    parts: Vec<(u64, u64)>,
+    count: u64,
+}
+
+fn pieces_of(sizes: impl Iterator<Item = u64>, slots: usize) -> u64 {
+    sizes.map(|size| (size * slots as u64).div_ceil(PIECE)).sum()
+}
+
+fn refused(done: bool) -> Result<(), CardError> {
+    if done { Ok(()) } else { Err(CardError::Place("the card's stock of memory")) }
+}
+
+impl Stretch {
+    /// For `count` experts, with nothing behind them yet. `sizes` are the bytes of an expert's matrices.
+    pub fn new(device: i32, count: usize, sizes: &[u64]) -> Result<Stretch, CardError> {
+        let mut parts = Vec::with_capacity(sizes.len());
+        let mut end = 0;
+        for &size in sizes {
+            parts.push((end, size));
+            end += (size * count as u64).next_multiple_of(PIECE);
+        }
+        Ok(Stretch { buffer: Arc::new(Buffer::reserved(device, end)?), parts, count: count as u64 })
+    }
+
+    pub fn buffer(&self) -> &Arc<Buffer> { &self.buffer }
+
+    /// Where a matrix's part starts.
+    pub fn start(&self, part: usize) -> u64 { self.parts[part].0 }
+
+    fn pieces(&self, slots: usize) -> u64 {
+        pieces_of(self.parts.iter().map(|&(_, size)| size), slots)
+    }
+
+    pub fn back(&self, slots: usize) -> Result<(), CardError> {
+        for &(start, size) in &self.parts {
+            refused(self.buffer.back(start, size * slots as u64)?)?;
+        }
+        Ok(())
+    }
+
+    /// Gives up what lies behind the slots from this one on.
+    fn unback(&self, slots: usize) -> Result<(), CardError> {
+        for &(start, size) in &self.parts {
+            let (first, end) = (size * slots as u64, (size * self.count).next_multiple_of(PIECE));
+            refused(self.buffer.unback(start + first, end - first)?)?;
+        }
+        Ok(())
+    }
+}
+
+/// How many slots each block gets from `room` pieces: one more for each in turn, until none has room. `blocks` has the bytes of an
+/// expert's matrices, and how many experts there are.
+fn share_out(blocks: &[(Vec<u64>, usize)], room: u64) -> Vec<usize> {
+    let mut slots = vec![0; blocks.len()];
+    let mut left = room;
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for ((sizes, count), own) in blocks.iter().zip(&mut slots) {
+            if *own == *count { continue; }
+            let more = pieces_of(sizes.iter().copied(), *own + 1) - pieces_of(sizes.iter().copied(), *own);
+            if more <= left {
+                left -= more;
+                *own += 1;
+                grew = true;
+            }
+        }
+    }
+    slots
+}
+
+/// The bytes of each matrix of one of a block's experts, in the order gate, up, down.
+fn expert_sizes(headers: &[&Gguf], block: usize, count: usize) -> Vec<u64> {
+    ["gate", "up", "down"].iter().filter_map(|part| {
+        let name = format!("blk.{block}.ffn_{part}_exps.weight");
+        headers.iter().find_map(|header| header.tensor(name.as_bytes())).map(|tensor| tensor.size / count as u64)
+    }).collect()
+}
+
+/// Makes the stock of a card on which some blocks have room for a part of their experts, if there is one, and raises the slots in `places` to
+/// what they are without a text. `states` has the bytes of each block's keys and values, or 0. Gives the card.
+pub fn prepare(headers: &[&Gguf], places: &mut [Place], states: &[u64], count: usize) -> Result<Option<i32>, CardError> {
+    if std::env::var("RATTLE_ELASTIC").is_ok_and(|text| text == "0") {
+        return Ok(None);
+    }
+    let Some(device) = places.iter().find(|place| place.slots > 0 && place.slots < count).map(|place| place.device) else { return Ok(None) };
+    let own: Vec<usize> = (0..places.len()).filter(|&block| places[block].device == device && places[block].slots > 0).collect();
+    let state: u64 = (0..places.len()).filter(|&block| places[block].device == device).map(|block| states[block]).sum();
+    if state < LEAST {
+        return Ok(None);
+    }
+    let blocks: Vec<(Vec<u64>, usize)> = own.iter().map(|&block| (expert_sizes(headers, block, count), count)).collect();
+    let slots: u64 = own.iter().zip(&blocks).map(|(&block, (sizes, _))| sizes.iter().sum::<u64>() * places[block].slots as u64).sum();
+    let room = gpu::stock(device, slots + state)?;
+    for (&block, slots) in own.iter().zip(share_out(&blocks, room)) {
+        places[block].slots = slots;
+    }
+    Ok(Some(device))
+}
+
+/// How many pieces lie behind the rows of the first `tokens`.
+fn pieces(rows: &[Rows], tokens: usize) -> u64 {
+    let mut all = 0;
+    for rows in rows {
+        let (stride, used) = (rows.stride() as u64, rows.room_for(tokens) as u64);
+        let mut last = 0;
+        for head in 0..if used > 0 { rows.heads as u64 } else { 0 } {
+            // Two heads can share a piece.
+            let (first, end) = ((head * stride / PIECE).max(last), (head * stride + used).div_ceil(PIECE));
+            all += end.saturating_sub(first);
+            last = last.max(end);
+        }
+    }
+    all
+}
+
+/// Whether a text that has memory for `held` tokens gets other memory before it has `tokens`, and for how many then.
+pub fn wanted(held: usize, tokens: usize, context: usize) -> Option<usize> {
+    let wanted = tokens.next_multiple_of(STEP).min(context);
+    if wanted > held || wanted + KEEPS < held { Some(wanted) } else { None }
+}
+
+/// Gives a text, whose `rows` on this card have memory for `held` tokens, memory for `wanted`. The slots of `experts` get what is left.
+#[unconfined]
+pub fn fit(device: i32, rows: &[Rows], held: usize, wanted: usize, experts: &mut [&mut Cached], bytes: &mut Vec<u8>) -> Result<(), CardError> {
+    // Copies and kernels may still use what is taken away.
+    gpu::wait(device)?;
+    let needs = pieces(rows, wanted);
+    let blocks: Vec<(Vec<u64>, usize)> = experts.iter().filter_map(|own| own.stretch.as_ref())
+        .map(|own| (own.parts.iter().map(|&(_, size)| size).collect(), own.count as usize)).collect();
+    let now: u64 = experts.iter().filter_map(|own| own.stretch.as_ref().map(|stretch| stretch.pieces(own.slots()))).sum();
+    let room = gpu::stock(device, 0)? + pieces(rows, held) + now;
+    refused(needs <= room)?;
+    let shares = share_out(&blocks, room - needs);
+    let mut stretched: Vec<(&mut &mut Cached, usize)> = experts.iter_mut().filter(|own| own.stretch.is_some()).zip(shares).collect();
+    for (own, slots) in &mut stretched {
+        if *slots < own.slots() {
+            own.resize(*slots, bytes)?;
+            if let Some(stretch) = &own.stretch { stretch.unback(*slots)?; }
+        }
+    }
+    for rows in rows {
+        let (stride, used) = (rows.stride() as u64, rows.room_for(wanted) as u64);
+        for head in 0..rows.heads as u64 {
+            if wanted < held { refused(rows.buffer.unback(head * stride + used, stride - used)?)?; }
+        }
+        for head in 0..rows.heads as u64 {
+            refused(rows.buffer.back(head * stride, used)?)?;
+        }
+    }
+    for (own, slots) in &mut stretched {
+        if *slots > own.slots() {
+            if let Some(stretch) = &own.stretch { stretch.back(*slots)?; }
+            own.resize(*slots, bytes)?;
+        }
+    }
+    Ok(())
+}

@@ -3,9 +3,12 @@
 // Each function returns 0 or CUDA's error number.
 #include <algorithm>
 #include <cstring>
+#include <cuda.h>
+#include <map>
 #include <mutex>
 #include <sched.h>
 #include <sys/mman.h>
+#include <type_traits>
 #include <vector>
 #include "shim.h"
 
@@ -106,7 +109,152 @@ static cudaError_t staging(int device, Staging **made) {
     return cudaSuccess;
 }
 
+// Memory that is handed from one buffer to another while the program runs. A card's stock are pieces of PIECE bytes, taken once at the
+// start. A reserved buffer has all its addresses from the start, and pieces lie behind some of them. A kernel that reads an address
+// without a piece fails with an error, and later calls to that card fail too, but no other memory is touched.
+static constexpr uint64_t PIECE = 2 << 20;
+struct Reserved {
+    uint64_t len;
+    std::vector<CUmemGenericAllocationHandle> pieces; // 0 where none is
+};
+// The driver's calls for this. They are looked up when the program runs, so that it also starts on a computer without a card.
+struct Driver {
+    decltype(&cuMemGetAllocationGranularity) granularity;
+    decltype(&cuMemCreate) create;
+    decltype(&cuMemAddressReserve) reserve;
+    decltype(&cuMemAddressFree) free;
+    decltype(&cuMemMap) map;
+    decltype(&cuMemUnmap) unmap;
+    decltype(&cuMemSetAccess) access;
+    bool whole;
+};
+static const Driver &driver() {
+    static const Driver found = [] {
+        Driver d = {};
+        d.whole = true;
+        auto find = [&](const char *name, auto &call) {
+            void *address = nullptr;
+            cudaDriverEntryPointQueryResult result;
+            cudaError_t error = cudaGetDriverEntryPoint(name, &address, cudaEnableDefault, &result);
+            d.whole = d.whole && !error && result == cudaDriverEntryPointSuccess && address;
+            call = (std::decay_t<decltype(call)>)address;
+        };
+        find("cuMemGetAllocationGranularity", d.granularity);
+        find("cuMemCreate", d.create);
+        find("cuMemAddressReserve", d.reserve);
+        find("cuMemAddressFree", d.free);
+        find("cuMemMap", d.map);
+        find("cuMemUnmap", d.unmap);
+        find("cuMemSetAccess", d.access);
+        return d;
+    }();
+    return found;
+}
+struct Stock {
+    std::vector<CUmemGenericAllocationHandle> spare;
+    std::map<uint64_t, Reserved> buffers; // by their address
+};
+static Stock stocks[CARDS];
+static std::mutex stock_locks[CARDS];
+
+// Takes away the pieces from `first` on, before `end`. The card has to be idle.
+static uint32_t take_away(Stock &stock, uint64_t address, Reserved &it, size_t first, size_t end) {
+    uint32_t error = 0;
+    for (size_t i = first; i < end; i++) {
+        if (!it.pieces[i]) continue;
+        uint32_t other = driver().unmap(address + i * PIECE, PIECE);
+        if (other) { error = other; continue; }
+        stock.spare.push_back(it.pieces[i]);
+        it.pieces[i] = 0;
+    }
+    return error;
+}
+
 extern "C" {
+
+// Adds pieces of together at most `len` bytes to a card's stock, and says how many it has to spare now.
+uint32_t shim_stock(int32_t device, uint64_t len, uint64_t *spare) {
+    if (device < 0 || device >= CARDS) return cudaErrorInvalidDevice;
+    cudaError_t failed = cudaSetDevice(device);
+    if (failed) return failed;
+    if (len >= PIECE && !driver().whole) return cudaErrorNotSupported;
+    std::lock_guard<std::mutex> own(stock_locks[device]);
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location = {CU_MEM_LOCATION_TYPE_DEVICE, {device}};
+    uint32_t error = 0;
+    if (len >= PIECE) {
+        size_t least;
+        error = driver().granularity(&least, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+        if (!error && PIECE % least) error = cudaErrorNotSupported;
+    }
+    for (uint64_t done = 0; !error && done + PIECE <= len; done += PIECE) {
+        CUmemGenericAllocationHandle piece;
+        error = driver().create(&piece, PIECE, &prop, 0);
+        if (!error) stocks[device].spare.push_back(piece);
+    }
+    *spare = stocks[device].spare.size();
+    return error;
+}
+
+// Addresses for `len` bytes, with nothing behind them yet.
+uint32_t shim_reserve(int32_t device, uint64_t len, Allocation *made) {
+    if (device < 0 || device >= CARDS) return cudaErrorInvalidDevice;
+    cudaError_t failed = cudaSetDevice(device);
+    if (failed) return failed;
+    if (!driver().whole) return cudaErrorNotSupported;
+    if (!len || len > UINT64_MAX - PIECE) return cudaErrorInvalidValue;
+    std::lock_guard<std::mutex> own(stock_locks[device]);
+    size_t count = (len + PIECE - 1) / PIECE;
+    CUdeviceptr address;
+    uint32_t error = driver().reserve(&address, count * PIECE, PIECE, 0, 0);
+    if (error) return error;
+    stocks[device].buffers[address] = {count * PIECE, std::vector<CUmemGenericAllocationHandle>(count, 0)};
+    *made = {(uint64_t)address, len, device};
+    return 0;
+}
+
+// Puts pieces from the stock behind these bytes of a reserved buffer, where none are. If the stock has too few, `enough` is 0 and nothing changes.
+uint32_t shim_back(const Allocation *it, uint64_t at, uint64_t len, uint32_t *enough) {
+    *enough = 0;
+    cudaError_t failed = cudaSetDevice(it->device);
+    if (failed) return failed;
+    std::lock_guard<std::mutex> own(stock_locks[(unsigned)it->device % CARDS]);
+    Stock &stock = stocks[(unsigned)it->device % CARDS];
+    auto found = stock.buffers.find(it->address);
+    if (found == stock.buffers.end()) return cudaErrorInvalidValue;
+    Reserved &own_pieces = found->second;
+    size_t first = at / PIECE, end = len ? (at + len + PIECE - 1) / PIECE : first, needs = 0;
+    for (size_t i = first; i < end; i++) needs += !own_pieces.pieces[i];
+    if (needs > stock.spare.size()) return 0;
+    CUmemAccessDesc access = {{CU_MEM_LOCATION_TYPE_DEVICE, {it->device}}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
+    for (size_t i = first; i < end; i++) {
+        if (own_pieces.pieces[i]) continue;
+        CUmemGenericAllocationHandle piece = stock.spare.back();
+        uint32_t error = driver().map(it->address + i * PIECE, PIECE, 0, piece, 0);
+        if (error) return error;
+        stock.spare.pop_back();
+        own_pieces.pieces[i] = piece;
+        if ((error = driver().access(it->address + i * PIECE, PIECE, &access, 1))) return error;
+    }
+    *enough = 1;
+    return 0;
+}
+
+// Gives the pieces that lie wholly in these bytes back to the stock, after all that the card was told before. What was in them is lost.
+uint32_t shim_unback(const Allocation *it, uint64_t at, uint64_t len) {
+    cudaError_t failed = cudaSetDevice(it->device);
+    if (!failed) failed = cudaDeviceSynchronize();
+    if (failed) return failed;
+    std::lock_guard<std::mutex> own(stock_locks[(unsigned)it->device % CARDS]);
+    Stock &stock = stocks[(unsigned)it->device % CARDS];
+    auto found = stock.buffers.find(it->address);
+    if (found == stock.buffers.end()) return cudaErrorInvalidValue;
+    // The last piece may go past the buffer's end, where nothing is.
+    uint64_t until = at + len == it->len ? found->second.len : at + len;
+    size_t first = (at + PIECE - 1) / PIECE, end = until / PIECE;
+    return first < end ? take_away(stock, it->address, found->second, first, end) : 0;
+}
 
 // Keeps this thread, and all that it starts from now on, on these CPUs. 1 if Linux refuses.
 uint32_t shim_keep_to(const uint64_t *cpus, size_t count) {
@@ -146,7 +294,20 @@ uint32_t shim_alloc(int32_t device, uint64_t len, Allocation *made) {
 
 uint32_t shim_free(const Allocation *it) {
     cudaError_t error = cudaSetDevice(it->device);
-    return error ? error : cudaFree((void *)it->address);
+    if (error) return error;
+    {
+        std::lock_guard<std::mutex> own(stock_locks[(unsigned)it->device % CARDS]);
+        Stock &stock = stocks[(unsigned)it->device % CARDS];
+        auto found = stock.buffers.find(it->address);
+        if (found != stock.buffers.end()) {
+            if ((error = cudaDeviceSynchronize())) return error;
+            uint32_t failed = take_away(stock, it->address, found->second, 0, found->second.pieces.size());
+            if (!failed) failed = driver().free(it->address, found->second.len);
+            stock.buffers.erase(found);
+            return failed;
+        }
+    }
+    return cudaFree((void *)it->address);
 }
 
 // Returns as soon as the bytes are in pinned memory. The card copies them after what it was told before, and before what it

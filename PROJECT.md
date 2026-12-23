@@ -12,7 +12,7 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 - Its answers have to agree with the official code within fixed limits, the gates in `PROMPT.md`.
 
 ## Where it stands
-**Version 1.0 is complete and tagged (`v1.0`).** Qwen4, NemoChonk and, since then, Muse Glimmer run from the command line and as a server (including for Unsloth, with OpenAI and Anthropic tool calling), loaded from NVMe with `MXFP4` INT8 Tensor Cores on the 3060 Ti, default `--batch-size 1024`, and suffix-lookup speculative decoding (`--draft ngram`, which the run scripts of Qwen4 and Muse Glimmer switch on). The newest speeds are on two local branches that aren't merged or pushed yet, `speed-2026-12-22` and, on top of it, `kernels-2026-12-23`.
+**Version 1.0 is complete and tagged (`v1.0`).** Qwen4, NemoChonk and, since then, Muse Glimmer run from the command line and as a server (including for Unsloth, with OpenAI and Anthropic tool calling), loaded from NVMe with `MXFP4` INT8 Tensor Cores on the 3060 Ti, default `--batch-size 1024`, and suffix-lookup speculative decoding (`--draft ngram`, which the run scripts of Qwen4 and Muse Glimmer switch on). The speed, kernel and memory work of 2026-12-22 and 2026-12-23 is in `main`.
 
 | Both cards (NVMe, `batch=1024`) | Qwen4 | NemoChonk |
 |---|---|---|
@@ -20,14 +20,14 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 | Reading a prompt of 2,200 tokens | 511.0 tokens/s | 342.1 tokens/s |
 | Reading a prompt of 8,000 tokens | 615.5 tokens/s | 370.7 tokens/s |
 | The same since 2026-12-22 (NemoChonk with `batch=2048`) | 667–714 tokens/s | 507 tokens/s |
-| Writing (`--draft none`, after 300 to 2,048 tokens) | 64 tokens/s, **76–77 tokens/s** on branch `kernels-2026-12-23` | 39–43 tokens/s, **45–49 tokens/s** on that branch |
+| Writing (`--draft none`, after 300 to 2,048 tokens) | 64 tokens/s, 76–77 tokens/s with the kernel work, **80–82 tokens/s** since the memory work | 39–43 tokens/s, 45–49 tokens/s with the kernel work, **47–54 tokens/s** now |
 | Writing (verbatim code repeat, `--draft ngram --draft-k 4`) | 91–98 tokens/s (adaptive) | 37.8 tokens/s |
 | First word of the next answer in a long chat | 0.7 s (10,000 tokens) | 0.8 s (7,300 tokens) |
 | Same most likely token as the official math (at least 99%) | 99.47% (99.79% w/ 10k sample) | 100% (99.99% w/ 10k sample) |
 | Perplexity on 10,000 tokens (within 1%) | +0.032% | +0.008% |
 | Same first 32 tokens (at least 90% of prompts) | 24 of 24 | 24 of 24 |
 
-Muse Glimmer (`UD-Q4_K_XL`, `--ctx-size 32768`, `batch=512`, on branch `kernels-2026-12-23`) lies on the cards as a whole:
+Muse Glimmer (`UD-Q4_K_XL`, `--ctx-size 32768`, `batch=512`) lies on the cards as a whole:
 
 | Muse Glimmer 1.5, both cards | |
 |---|---|
@@ -57,12 +57,12 @@ Muse Glimmer (`UD-Q4_K_XL`, `--ctx-size 32768`, `batch=512`, on branch `kernels-
 | Muse Glimmer 1.5 with long contexts (2026-12-22) | The 39 blocks with a window keep only that window on the cards, so more blocks fit there: 3.6 → 4.4 tokens/s with a context of 32,768. The accuracy, server and tool checks pass |
 | Muse Glimmer 1.5 reads prompts faster (2026-12-22) | The cards also do the processor's blocks while a prompt is read, and work at the same time: 18 → 124 tokens/s for a 3,000-token prompt. Takes about 6 GiB more RAM |
 | Muse Glimmer 1.5 in long chats (2026-12-22) | Writing after 3,000 tokens: 2.8 → 3.9 tokens/s, with a faster attention on the cards and on all threads |
-| Muse Glimmer 1.5 with 4-bit weights (2026-12-22, branch `kernels-2026-12-23`) | The `UD-Q4_K_XL` file fits on the two cards. With new kernels it writes 25.3 tokens/s after 300 tokens and 24.1 after 8,000, and reads 256 to 343 tokens/s. With drafts from earlier text, on by default, it gives back changed code at 39.9 tokens/s (`docs/BENCHMARKS.md`) |
+| Muse Glimmer 1.5 with 4-bit weights (2026-12-22) | The `UD-Q4_K_XL` file fits on the two cards. With new kernels it writes 25.3 tokens/s after 300 tokens and 24.1 after 8,000, and reads 256 to 343 tokens/s. With drafts from earlier text, on by default, it gives back changed code at 39.9 tokens/s (`docs/BENCHMARKS.md`) |
+| Memory for long chats holds experts until a chat needs it (2026-12-23) | The 3060 Ti has room for 3,103 instead of 2,240 of Qwen4's experts and 1,054 instead of 762 of NemoChonk's while a chat is short. Writing is 5 to 6% faster after 300 tokens on both. `docs/MEMORY_INSTRUCTIONS.md` has the rules for more work on memory |
 
 ## Still to do
 **Optional next, not decided**
 - `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 79 are here, 8 partly, and 213 are missing and could be built, in 11 groups with a proposed order. What `PROMPT.md` leaves out needs the owner's yes.
-- Merging `speed-2026-12-22` and `kernels-2026-12-23` into `main` (the owner decides).
 - A license for the public repository.
 - Run updated `tools/check_unsloth.py` against Unsloth Studio's Python environment (all live `check_tools.py` 22/22 and `check_server.py` 44/44 gates pass on both models as of 2026-12-20).
 - Draft models (`dflash`, Qwen4's MTP layer) won't be built (owner, 2026-12-22).

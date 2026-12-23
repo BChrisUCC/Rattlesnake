@@ -90,9 +90,10 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-22 | Muse Glimmer 1.5 — Reading prompts on the cards | **Done** | While many tokens are read, card 0 also does the processor's 9 blocks, and both cards work at once: 3,000 tokens at 18.2 → 91.3 tok/s. All model gates and the server and tool checks pass again |
 | 2026-12-22 | Muse Glimmer 1.5 — Long chats | **Done** | Attention on all threads and a new attention kernel: after 3,000 tokens writing 2.8 → 3.9 tok/s, reading them 91.3 → 124.5 tok/s. The accuracy, server and tool checks pass again |
 | 2026-12-22 | Qwen4 and NemoChonk read prompts faster | **Done** | 8,193 tokens: NemoChonk 361 → 507 tok/s, Qwen4 632 → 667–714 tok/s. The kernels give the same bits; NemoChonk now reads 2,048 tokens at once |
-| 2026-12-22 | Faster card kernels for one token | **Done**, on branch `kernels-2026-12-23` | The same bits on all three models. Writing after 300 tokens: Qwen4 65.2 → 77.2 tok/s, NemoChonk 39.4 → 45.0, Muse Glimmer 4.5 → 4.6. `docs/KERNEL_PLAN.md` |
-| 2026-12-22 | Muse Glimmer 1.5 with 4-bit weights | **Done**, on branch `kernels-2026-12-23` | `UD-Q4_K_XL` on the two cards alone, with kernels for `Q4_K` and a new attention: after 300 tokens writing 9.2 → 25.3 tok/s and reading 85 → 256, after 8,000 tokens 6.7 → 24.1 and 68 → 287. While reading, the 3060 Ti does 9 of the P100's blocks. `docs/KERNEL_PLAN.md`, section 0b |
-| 2026-12-23 | Muse Glimmer 1.5 — passes of a few tokens, drafts | **Done**, on branch `kernels-2026-12-23` | A pass of 5 tokens takes 87 ms instead of 175. With drafts from earlier text, now on by default, changed code is given back at 39.9 instead of 25.1 tok/s, other text as before |
+| 2026-12-22 | Faster card kernels for one token | **Done**, merged into `main` 2026-12-23 | The same bits on all three models. Writing after 300 tokens: Qwen4 65.2 → 77.2 tok/s, NemoChonk 39.4 → 45.0, Muse Glimmer 4.5 → 4.6. `docs/KERNEL_PLAN.md` |
+| 2026-12-22 | Muse Glimmer 1.5 with 4-bit weights | **Done**, merged into `main` 2026-12-23 | `UD-Q4_K_XL` on the two cards alone, with kernels for `Q4_K` and a new attention: after 300 tokens writing 9.2 → 25.3 tok/s and reading 85 → 256, after 8,000 tokens 6.7 → 24.1 and 68 → 287. While reading, the 3060 Ti does 9 of the P100's blocks. `docs/KERNEL_PLAN.md`, section 0b |
+| 2026-12-23 | Muse Glimmer 1.5 — passes of a few tokens, drafts | **Done**, merged into `main` 2026-12-23 | A pass of 5 tokens takes 87 ms instead of 175. With drafts from earlier text, now on by default, changed code is given back at 39.9 instead of 25.1 tok/s, other text as before |
+| 2026-12-23 | Memory for long chats holds experts until a chat needs it | **Done**, merged into `main` 2026-12-23 | Writing after 300 tokens: Qwen4 77.7 → 82.0 tok/s, NemoChonk 44.4 → 47.2. Accuracy gates of both pass with a context of 65,536. New: `docs/MEMORY_INSTRUCTIONS.md` |
 
 ## Open issues / blockers (2026-12-23)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -107,10 +108,10 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-23)
-All three models pass the model gates. `main` was pushed to GitHub at `74bbf17`; later commits are only local. The owner asked for a list of every feature of all inference engines, to work from: `docs/FEATURES.md`, with a proposed order in 11 groups. Open, for the owner to decide:
+All three models pass the model gates. The speed, kernel and memory branches are merged into `main`, which was pushed to GitHub on 2026-12-23. The owner asked for a list of every feature of all inference engines, to work from: `docs/FEATURES.md`, with a proposed order in 11 groups. Open, for the owner to decide:
 1. Whether to add the first groups to `PROMPT.md`, which leaves them out today, and build them: fixed answer shapes (JSON), small request settings, chats on disk.
 2. A license.
-3. Merging `speed-2026-12-22` and, on top of it, `kernels-2026-12-23` into `main`. Neither is pushed.
+3. Whether to keep Qwen4's lookup table in RAM (`docs/SPEEDUPS.md`, item 37).
 
 ## Detailed chronological log
 
@@ -773,3 +774,18 @@ The runs of 2026-12-22 wrote more slowly than those of 2026-12-20 (Qwen4 43 to 4
 - **Added:** 13 scripts that `docs/BUILD.md` didn't mention, the two plans and the two mismatch reports in the map of `AGENTS.md`, and notes at the top of older documents that say what has changed since.
 - `main` has one commit that this branch lacks, the owner's working rule in `AGENTS.md` (`9052661`). It comes in with the merge.
 - **Checks:** `tools/check_docs.py` OK, `tools/check_ffi.py` 68 of 68.
+
+### Memory for long chats holds experts until a chat needs it (2026-12-23)
+- **Asked for by the owner:** better management of the cards' memory and faster transfers, and instructions for such work. They are in `docs/MEMORY_INSTRUCTIONS.md`. Branch `memory-2026-12-23`, from `a48130b`, in its own worktree, merged into `main` on 2026-12-23.
+- **Found by measuring:** the keys and values of a whole context (65,536 tokens) were reserved from the start. With a context of 4,096 and a batch of 512, which leaves the experts far more room, Qwen4 writes 82.8 instead of 76.6 tok/s and NemoChonk 49.9 instead of 46.0. That is about the most that more room can give. What NemoChonk waits for beyond that is the processor and its RAM.
+- **What changed:** `engine/cards/src/elastic.rt`, and `shim_stock`, `shim_reserve`, `shim_back` and `shim_unback` in `engine/gpu/shim/memory.cu`. The 3060 Ti's memory for keys, values and slots is one stock of 2 MiB pieces. A text gets memory for 2,048 tokens at a time, the slots get the rest, and a slot that is taken away only loses a copy. Addresses never change. The P100 has all experts of its blocks and stays as it was. Muse Glimmer has no experts and doesn't use it.
+- **Speed** (`docs/BENCHMARKS.md`): above, and with 65,000 tokens in the text: Qwen4 71.8 and 70.7 tok/s before, 68.3 and 72.1 after, so no difference beyond the noise. NemoChonk 38.7 before and 37.6 after, one run each, which doesn't tell a small loss from the noise.
+- **Checks:** `tests/cards:back` with a context of 65,536 and two texts of 8,000 tokens passes on both models (the text grows to 24,000 tokens and shrinks again). `tests/cards:check` reads 7,179 and 3,605 slots back, 0 wrong. `tools/check_qwen4.py` with `CONTEXT=65536`: Qwen4 top token 3,546 of 3,559, perplexity +0.0324%; NemoChonk 3,306 of 3,306, +0.0062%; all gates pass. `tests/cache` covers slots that come and go. `tools/check_ffi.py` 72 of 72.
+- **Server** (`--ctx-size 65536`): `check_server.py` on Qwen4 with `--draft ngram` 44 of 44. NemoChonk 44 of 44. Both first failed at the check's own text of 40,000 tokens, which was meant to be too long and fits in this context. The check now makes its text from the server's context.
+- **Not run:** the 10,000-token perplexity and the written text against the official code, since no kernel changed; Muse Glimmer, whose code changed only in one signature.
+- **Dropped:** prefetching in the processor's read loops (33 to 39 GB/s with and without).
+- **What made Qwen4's runs differ:** its lookup table is read from the drive. After another model has run, its rows are no longer in Linux's file cache and take about 20 us each instead of under 1. Such runs are 3 to 5% slower or more in either build (74.0 to 74.3 against 77.4, 77.8 against 81.3 tok/s in performance mode). A first comparison mixed both kinds and showed 7%. Only runs with the rows in the cache are compared now.
+- **Power mode** (the owner allowed performance mode for the length of each test): with the rows in the cache, Qwen4 80.4 and 80.6 tok/s in power-saver and 81.2 to 81.3 in performance mode, about 1%. From the drive 71.6 to 75.8 against 77.8 (one run). NemoChonk 47.7 and 47.9 against 47.9, Muse Glimmer 25.3 and 25.4 against 25.4. So it hardly matters.
+- **`powerprofilesctl launch` left the computer in `balanced`** instead of `power-saver` when the command ended. It was set back by hand. Set the old mode again after each use and look.
+- **Open:** keeping Qwen4's lookup table in RAM (10.7 GiB) would avoid the slow runs. Not built.
+- **Merged and pushed** at the owner's request on 2026-12-23. A search of the new lines for keys, passwords, addresses and private names found nothing.

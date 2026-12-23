@@ -20,6 +20,8 @@ RATTLE_TO_C = {
     '&mut [u64]': ['uint64_t *', 'size_t'],
     '&mut [f32]': ['float *', 'size_t'],
     '&mut i32': ['int32_t *'],
+    '&mut u32': ['uint32_t *'],
+    '&mut u64': ['uint64_t *'],
     'i32': ['int32_t'],
     'u32': ['uint32_t'],
     'u64': ['uint64_t'],
