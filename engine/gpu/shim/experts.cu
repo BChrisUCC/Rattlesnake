@@ -1,4 +1,5 @@
 // The mixture of experts. Experts lie in slots, and a map says which slot an expert has, if any.
+#include <type_traits>
 #include "pairs.h"
 #include "parts.h"
 #define NOWHERE 0xffffffffu
@@ -219,6 +220,131 @@ __global__ void outer_pairs(const uint8_t *__restrict__ downs, const uint32_t *_
     }
 }
 
+// Where one thread's bytes of a row lie. The place in 8 bytes is the same for each row and each step, if a row's bytes are a multiple of 8.
+struct Spot {
+    size_t at;      // of the first 8 bytes, from the row's start
+    int more;       // to the second 8 bytes, 0 if all are in the first
+    int shift;
+    bool late;
+    __device__ __forceinline__ Spot(const uint8_t *row, int v) {
+        const uint8_t *p = row + (v >> 2) * 17 + 1 + (v & 1) * 8;
+        int off = (uintptr_t)p & 7;
+        at = p - row - off;
+        more = off ? 8 : 0;
+        shift = 8 * (off & 3);
+        late = off & 4;
+    }
+    __device__ __forceinline__ uint2 load(const uint8_t *row) const {
+        uint2 a = *(const uint2 *)(row + at), b = *(const uint2 *)(row + at + more);
+        uint32_t x = late ? a.y : a.x, y = late ? b.x : a.y, z = late ? b.y : b.x;
+        return make_uint2(__funnelshift_r(x, y, shift), __funnelshift_r(y, z, shift));
+    }
+};
+
+// PTX's `prmt`, which `__byte_perm` only gives without the selectors' highest bits: with that bit, a byte becomes its own highest bit, 8 times.
+__device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t d;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+}
+
+// Four weights at once from a table: byte i becomes bits 16 to 23 of the float 1.5 + weight / 16. `prmt` gives 0xff for a selector with its
+// highest bit, so each of the two tables leaves the other's weights alone. The scale is 2^(e - 127), and 16 times it is a float for e <= 250.
+__device__ __forceinline__ void unpack_mx(uint2 q, uint32_t e, float *low, float *high) {
+    float by = __uint_as_float((e + 4) << 23), less = -1.5f * by;
+    #pragma unroll
+    for (int w = 0; w < 2; w++) {
+        uint32_t word = w ? q.y : q.x, other = word ^ 0x88888888u;
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+            uint32_t four = prmt(0xccc8c4c0u, 0xf0e0d8d0u, h ? word >> 16 : word) & prmt(0xb4b8bcc0u, 0x90a0a8b0u, h ? other >> 16 : other);
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                (i & 1 ? high : low)[4 * w + 2 * h + i / 2] = fmaf(by, __uint_as_float(prmt(four, 0x3fu, 0x4055u | i << 8)), less);
+            }
+        }
+    }
+}
+
+// `inner_pairs` for MXFP4 without a gate, with the same bits for scales up to 2^123: 30% fewer instructions a weight, which were what
+// it waited for. Rows have to start at multiples of 8 bytes, as `can_pair` checks.
+template <int ROWS>
+__global__ void inner_mx(const uint8_t *__restrict__ ups, const uint32_t *__restrict__ slots, const float *__restrict__ x, float *__restrict__ out, int blocks, int rows, int used, int room) {
+    uint32_t slot = slots[blockIdx.y];
+    int first = (blockIdx.x * (blockDim.x / 16) + threadIdx.x / 16) * ROWS, v = run_of<2>(threadIdx.x % 16);
+    int columns = blocks * 32;
+    bool mine = slot < (uint32_t)room && first < rows;
+    size_t size = (size_t)blocks * 17;
+    const uint8_t *row = ups + ((size_t)slot * rows + first) * size;
+    const float4 *in = (const float4 *)(x + (size_t)(blockIdx.y / used) * columns) + 2 * v;
+    float up[ROWS][2] = {};
+    Spot spot(row, v);
+    int block = (v >> 2) * 17;
+    if (mine) for (int left = columns / 8; left > 0; left -= 32, row += 136, in += 64) {
+        float4 a = in[0], b = in[1], c = in[4], d = in[5];
+        #pragma unroll
+        for (int k = 0; k < ROWS; k++) if (first + k < rows) {
+            const uint8_t *own = row + k * size;
+            float low[8], high[8];
+            uint32_t e = own[block];
+            unpack_mx(spot.load(own), e, low, high);
+            up[k][0] = eight(low, a, b, up[k][0]);
+            up[k][1] = eight(high, c, d, up[k][1]);
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < ROWS; k++) {
+        float two = pair_sum<2>(up[k][0], up[k][1]);
+        if (mine && threadIdx.x % 16 == 0 && first + k < rows) out[(size_t)blockIdx.y * rows + first + k] = clamp_squared(two);
+    }
+}
+
+// `outer_pairs` for MXFP4, likewise, with a warp for each of up to 16 experts, so that none takes turns. The results are added in the order of `outer_pairs`.
+template <int ROWS>
+__global__ void outer_mx(const uint8_t *__restrict__ downs, const uint32_t *__restrict__ slots, const float *__restrict__ shares, const float *__restrict__ x, float *__restrict__ out, int blocks, int rows, int used, int room, int adds) {
+    __shared__ float share[16][2 * ROWS], parts[16];
+    __shared__ bool there[16];
+    int columns = blocks * 32, n = threadIdx.x / 32, half = threadIdx.x / 16 % 2, first = (blockIdx.x * 2 + half) * ROWS;
+    int v = run_of<2>(threadIdx.x % 16);
+    size_t size = (size_t)blocks * 17, at = (size_t)blockIdx.y * used + n;
+    uint32_t slot = slots[at];
+    float by = shares[at], own[ROWS][2] = {};
+    const uint8_t *row = downs + ((size_t)slot * rows + first) * size;
+    const float4 *in = (const float4 *)(x + at * columns) + 2 * v;
+    Spot spot(row, v);
+    int block = (v >> 2) * 17;
+    if (slot < (uint32_t)room && first < rows) for (int left = columns / 8; left > 0; left -= 32, row += 136, in += 64) {
+        float4 a = in[0], b = in[1], c = in[4], d = in[5];
+        #pragma unroll
+        for (int k = 0; k < ROWS; k++) if (first + k < rows) {
+            float low[8], high[8];
+            uint32_t e = row[k * size + block];
+            unpack_mx(spot.load(row + k * size), e, low, high);
+            own[k][0] = eight(low, a, b, own[k][0]);
+            own[k][1] = eight(high, c, d, own[k][1]);
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < ROWS; k++) {
+        float all = pair_sum<2>(own[k][0], own[k][1]);
+        if (threadIdx.x % 16 == 0) share[n][half * ROWS + k] = all;
+    }
+    if (threadIdx.x % 32 == 0) { parts[n] = by; there[n] = slot < (uint32_t)room; }
+    __syncthreads();
+    int k = threadIdx.x;
+    first = blockIdx.x * 2 * ROWS;
+    if (k < 2 * ROWS && first + k < rows) {
+        float all = 0;
+        for (int w = 0; w < 8; w++) {
+            float sum = 0;
+            for (int m = w; m < used; m += 8) if (there[m]) sum = fmaf(share[m][k], parts[m], sum);
+            all = w ? all + sum : sum;
+        }
+        size_t to = (size_t)blockIdx.y * rows + first + k;
+        out[to] = adds ? out[to] + all : all;
+    }
+}
+
 __global__ void gate_share(const float *scores, float *shares, int n) {
     int i = blockIdx.x * 32 + threadIdx.x;
     if (i < n) shares[i] = 1.0f / (1.0f + expf(-scores[i]));
@@ -237,7 +363,8 @@ void start_inner(const Allocation *weights, const Packed *gates, const Packed *u
     if constexpr (Pairs<Format>::PAIR != 0) {
         constexpr int ROWS = Rows<Format>::INNER, IN_ALL = 8 * ROWS;
         if (can_pair<Format>(gate, gates) && can_pair<Format>(up, ups)) {
-            inner_pairs<Format, GATED, ROWS><<<dim3((ups->rows + IN_ALL - 1) / IN_ALL, n * used), 128>>>(gate, up, U(slots), F(x), F(out), ups->blocks, ups->rows, used, room);
+            if constexpr (std::is_same_v<Format, MXFP4> && !GATED) inner_mx<2><<<dim3((ups->rows + 15) / 16, n * used), 128>>>(up, U(slots), F(x), F(out), ups->blocks, ups->rows, used, room);
+            else inner_pairs<Format, GATED, ROWS><<<dim3((ups->rows + IN_ALL - 1) / IN_ALL, n * used), 128>>>(gate, up, U(slots), F(x), F(out), ups->blocks, ups->rows, used, room);
             return;
         }
     }
@@ -253,6 +380,10 @@ void start_outer(const Allocation *weights, const Packed *downs, uint32_t room, 
     if constexpr (Pairs<Format>::PAIR != 0) {
         constexpr int ROWS = Rows<Format>::OUTER;
         if (used > 1 && can_pair<Format>(down, downs)) {
+            if constexpr (std::is_same_v<Format, MXFP4>) if (used <= 16) {
+                outer_mx<4><<<dim3((downs->rows + 7) / 8, n), used * 32>>>(down, U(slots), F(shares), F(x), F(out), downs->blocks, downs->rows, used, room, adds);
+                return;
+            }
             outer_pairs<Format, ROWS><<<dim3((downs->rows + 2 * ROWS - 1) / (2 * ROWS), n), 256>>>(down, U(slots), F(shares), F(x), F(out), downs->blocks, downs->rows, used, room, adds);
             return;
         }

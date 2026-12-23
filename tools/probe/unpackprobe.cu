@@ -1,5 +1,5 @@
 // Times ways to unpack and compute a single token's experts on each card, and compares their bits with the engine's kernels.
-// Every call takes other experts, as in the engine. nvcc with the flags in engine/gpu/BUILD.bazel, and -Iengine/gpu/shim. Run: unpackprobe CARD [FORMAT]
+// Every call takes other experts, as in the engine. nvcc with the flags in engine/gpu/BUILD.bazel, and -Iengine/gpu/shim. Run: unpackprobe CARD [FORMAT [absent]]
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -146,7 +146,59 @@ __global__ void outer_ahead(const uint8_t *__restrict__ downs, const uint32_t *_
     }
 }
 
+// As `outer_pairs`, but with a warp for each of up to 16 experts, so that none has to take turns. The results are added in the same order.
+template <typename Format, int ROWS, int AHEAD>
+__global__ void outer_each(const uint8_t *__restrict__ downs, const uint32_t *__restrict__ slots, const float *__restrict__ shares, const float *__restrict__ x, float *__restrict__ out, int blocks, int rows, int used, int room, int adds) {
+    typedef Pairs<Format> P;
+    __shared__ float share[16][2 * ROWS], parts[16];
+    __shared__ bool there[16];
+    int columns = blocks * Format::len, n = threadIdx.x / 32, half = threadIdx.x / 16 % 2, first = (blockIdx.x * 2 + half) * ROWS;
+    int v = run_of<P::PAIR>(threadIdx.x % 16);
+    size_t size = (size_t)blocks * Format::size, at = (size_t)blockIdx.y * used + n;
+    uint32_t slot = slots[at];
+    float by = shares[at], own[ROWS][2] = {};
+    if (slot < (uint32_t)room && first < rows) {
+        const uint8_t *row = downs + ((size_t)slot * rows + first) * size;
+        const float4 *in = (const float4 *)(x + at * columns) + 2 * v;
+        for (int start = 0; start < columns / 8; start += 32 * AHEAD) {
+            float4 a[AHEAD], b[AHEAD], c[AHEAD], d[AHEAD];
+            float low[ROWS][AHEAD][8], high[ROWS][AHEAD][8];
+            #pragma unroll
+            for (int u = 0; u < AHEAD; u++) if (start + 32 * u < columns / 8) {
+                int s = start + 32 * u;
+                a[u] = in[2 * s]; b[u] = in[2 * s + 1]; c[u] = in[2 * s + 2 * P::PAIR]; d[u] = in[2 * s + 2 * P::PAIR + 1];
+                #pragma unroll
+                for (int k = 0; k < ROWS; k++) if (first + k < rows) P::unpack(row + k * size, s, v, low[k][u], high[k][u]);
+            }
+            #pragma unroll
+            for (int u = 0; u < AHEAD; u++) if (start + 32 * u < columns / 8)
+                #pragma unroll
+                for (int k = 0; k < ROWS; k++) if (first + k < rows) { own[k][0] = eight(low[k][u], a[u], b[u], own[k][0]); own[k][1] = eight(high[k][u], c[u], d[u], own[k][1]); }
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < ROWS; k++) {
+        float all = pair_sum<P::PAIR>(own[k][0], own[k][1]);
+        if (threadIdx.x % 16 == 0) share[n][half * ROWS + k] = all;
+    }
+    if (threadIdx.x % 32 == 0) { parts[n] = by; there[n] = slot < (uint32_t)room; }
+    __syncthreads();
+    int k = threadIdx.x;
+    first = blockIdx.x * 2 * ROWS;
+    if (k < 2 * ROWS && first + k < rows) {
+        float all = 0;
+        for (int w = 0; w < 8; w++) {
+            float sum = 0;
+            for (int m = w; m < used; m += 8) if (there[m]) sum = fmaf(share[m][k], parts[m], sum);
+            all = w ? all + sum : sum;
+        }
+        size_t to = (size_t)blockIdx.y * rows + first + k;
+        out[to] = adds ? out[to] + all : all;
+    }
+}
+
 static int card;
+static bool argc_absent = false;
 static const char *only = "";
 template <typename Format, bool GATED> void compare(const char *name, int hidden, int inside, int used, int count) {
     if (*only && strcmp(only, name)) return;
@@ -161,6 +213,7 @@ template <typename Format, bool GATED> void compare(const char *name, int hidden
     for (int i = 0; i < hidden; i++) x[i] = sinf(i * 0.7f);
     for (int u = 0; u < used; u++) shares[u] = 0.1f + 0.01f * u;
     for (int u = 0; u < used * sets; u++) slots[u] = (u * 7 + 3) % count;
+    if (argc_absent) for (int u = 0; u < used * sets; u += 3) slots[u] = 0xffffffffu;
     uint8_t *w; float *in, *mid, *out, *by; uint32_t *at;
     T(cudaMalloc(&w, bytes.size())); T(cudaMalloc(&in, 4 * hidden)); T(cudaMalloc(&mid, 4 * used * inside)); T(cudaMalloc(&out, 4 * hidden)); T(cudaMalloc(&by, 4 * used)); T(cudaMalloc(&at, 4 * used * sets));
     T(cudaMemcpy(w, bytes.data(), bytes.size(), cudaMemcpyHostToDevice)); T(cudaMemcpy(in, x.data(), 4 * hidden, cudaMemcpyHostToDevice));
@@ -187,12 +240,15 @@ template <typename Format, bool GATED> void compare(const char *name, int hidden
     if constexpr (Bits<Format>::PAIR != 0) { IN(Bits, 1, 1, 4) IN(Bits, 1, 2, 4) IN(Bits, 2, 1, 4) IN(Bits, 4, 1, 4) }
     time("outer now", b, out, hidden, true, [&](uint32_t *s) { outer_pairs<Format, O><<<dim3((hidden + 2 * O - 1) / (2 * O), 1), 256>>>(down, s, by, mid, out, narrow, hidden, used, count, 0); });
     OUT(Pairs, 1, 2) OUT(Pairs, 2, 2) OUT(Pairs, 4, 1)
+    OUT(Pairs, 2, 1)
+#define EACH(ROWS, AHEAD) time("outer each " #ROWS " rows " #AHEAD " ahead", b, out, hidden, false, [&](uint32_t *s) { outer_each<Format, ROWS, AHEAD><<<dim3((hidden + 2 * ROWS - 1) / (2 * ROWS), 1), used * 32>>>(down, s, by, mid, out, narrow, hidden, used, count, 0); });
+    EACH(1, 1) EACH(1, 2) EACH(2, 1) EACH(2, 2) EACH(4, 1) EACH(4, 2) EACH(8, 1)
     if constexpr (Bits<Format>::PAIR != 0) { OUT(Bits, 1, 2) OUT(Bits, 2, 1) OUT(Bits, 2, 2) OUT(Bits, 4, 1) }
     for (void *p : {(void *)w, (void *)in, (void *)mid, (void *)out, (void *)by, (void *)at}) T(cudaFree(p));
 }
 
 int main(int argc, char **argv) {
-    card = argc > 1 ? atoi(argv[1]) : 0; only = argc > 2 ? argv[2] : "";
+    card = argc > 1 ? atoi(argv[1]) : 0; only = argc > 2 ? argv[2] : ""; argc_absent = argc > 3;
     T(cudaSetDevice(card));
     compare<Q45K<false>, true>("Q4_K", 2048, 512, 8, 64);
     compare<Q45K<true>, true>("Q5_K", 2048, 512, 8, 64);
