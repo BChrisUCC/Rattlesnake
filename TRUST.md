@@ -65,9 +65,9 @@ trust.
   `shim_group_keys` from a place inside a buffer): the contracts cover the devices and sizes. That they give the bits of the kernels that they
   replace follows from the same operations in the same order, and is neither proved nor covered by a kernel test yet.
   `tools/probe/` compares the bits of the kernels of 2026-12-22 with the ones before, on both cards.
-- **Muse Glimmer's kernels for `Q4_K` and for its attention** (`multiply_q4k_one`, `tensor_q4k`, `ahead_tiles`, `attn_tiles`, `attn_join`, `norm_ahead`): the
+- **Muse Glimmer's kernels for `Q4_K` and for its attention** (`multiply_q4k_one`, `multiply_q4k_few`, `tensor_q4k`, `ahead_tiles`, `attn_tiles`, `attn_join`, `norm_ahead`): the
   contracts are those of the calls that choose them and cover devices and sizes. `shim_muse_attn_swa` may also overwrite the rest of `out` behind the
-  results. `tools/probe/{q4kprobe,tileprobe,attnprobe}.cu` compare them with FP64 sums or the old kernels' bits, with sizes that don't fill a tile, and
+  results. `tools/probe/{q4kprobe,fewprobe,tileprobe,attnprobe}.cu` compare them with FP64 sums or the old kernels' bits, with sizes that don't fill a tile, and
   the model's gates run them. When both cards work at once without guests, that no buffer is overwritten too early depends on the order of the calls in
   `read` (`engine/cards/src/muse_glimmer_pass.rt`). It is tested by equal scores with `RATTLE_OVERLAP=0`, not proved.
 - **Copies that start early** (`shim_early_begin`, `shim_early_copy`, `shim_early_end`, `shim_early_floats`; `Buffer::start_read` and the like):

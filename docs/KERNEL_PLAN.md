@@ -114,6 +114,24 @@ block before. The first version gave 294 tok/s for 2,400 tokens, since a card's 
 
 With 9 blocks both cards are about equally busy.
 
+**Passes of 2 to 16 tokens** (short messages, and checking drafted tokens) still used the general `multiply` for `Q4_K` and the old attention. Milliseconds in the whole
+model, after 256 tokens:
+
+| Tokens | 1 | 2 | 3 | 5 | 9 | 16 |
+|---|---|---|---|---|---|---|
+| before | 39 | 110 | 143 | 175 | 302 | 445 |
+| after | 39 | **47** | **58** | **87** | **161** | **216** |
+
+| What | Alone: 3060 Ti, P100, 6,656 columns and 19,968 rows | Decision |
+|---|---|---|
+| `multiply_q4k_few`: `multiply_q4k_one` for 2 to 8 vectors, weights loaded and turned into floats once | 2 vectors: 356 to 170 us, 715 to 228. 5: 743 to 292, 1,359 to 472. 8: 1,114 to 478 (Tensor Cores 418), 2,031 to 738 | **Kept**, the bits of `multiply_q4k_one` for each vector (`tools/probe/fewprobe.cu`). On the P100 for up to 24 vectors, on the 3060 Ti for up to 7 |
+| The same without branches for rows past the end, and with addresses computed once | 7 to 14% less again | **Kept**, the same bits |
+| `__ldg` for the inputs, or 8 rows for all | no gain, or slower from 8 vectors on (255 registers) | **Dropped** |
+| That kernel for a single vector | within 3% of `multiply_q4k_one` | **Dropped**, the cards' memory is the limit |
+| Attention for 2 to 7 tokens: `attn_tiles` with parts, one token after another | after 8,000 tokens about 44 to 10 ms for 5 tokens in all blocks | **Kept**, each token has the bits it would have alone, if the pass starts after token 64. Before that the old kernel stays, and also with a batch size under about 45, for want of room |
+
+The limit is arithmetic, not loading: with all loads left out it takes nearly as long. Of 775 instructions for 4 rows and 4 vectors, 328 are the products themselves.
+
 **What is left:** a written token takes about 39 ms, and the large products run at 85 to 96% of the cards' memory speed. More lent blocks would let guests
 arrive before they are needed, so that a guest costs 9.1 instead of 11.7 ms: an estimated 5% for reading, 1.2 GB more RAM, and less than 3% for a
 question of 2,000 tokens with an answer of 300. That isn't built.

@@ -18,6 +18,7 @@ tools/speed.sh qwen4|nemochonk|muse LABEL                     # reads and writes
   -o /tmp/copyload tools/probe/copyload.cu                    # expertprobe, deltaprobe and vmmprobe too
 # The same command builds the kernel tests of 2026-12-22, which time new kernels beside the old ones and compare every bit. CARD is 0 or 1:
 #   rowprobe, attentionprobe, mixprobe [CARD]; smallprobe, copyprobe, lastprobe CARD; readerprobe CARD Q4_K|Q5_K|MXFP4 [EXPERTS_ON_THE_CARD]
+#   fewprobe [CARD]: Q4_K products of 2 to 16 vectors, with the bits of one vector at a time
 #   q4kprobe, tileprobe, attnprobe [CARD]: Muse Glimmer's products and attention, with the error against FP64
 nsys profile -t cuda -s none -o FILE PROGRAM && nsys export --type sqlite FILE.nsys-rep && python3 tools/probe/card_time.py FILE.sqlite 1
 python3 tools/slots_hits.py qwen4|nemochonk FIRST_BLOCK END_BLOCK SLOTS,...              # expected hits by slots
@@ -189,6 +190,7 @@ tools/capped.sh 6G ref/.venv/bin/python tools/check_chat_muse_glimmer.py bazel-b
 G=tests/golden/muse_glimmer     # its prompts.json was made by tools/reference/muse_glimmer_prompts.py from an older PROMPT.md
 THREADS=16 tools/capped.sh 30G ref/.venv/bin/python -u tools/reference/muse_glimmer_golden.py "$MODEL" $G/prompts.json $G
 BATCH=512 tools/capped.sh 30G ref/.venv/bin/python tools/check_qwen4.py bazel-bin/tests/cards/check "$MODEL" $G tests/golden/work_muse
+FEED=5 BATCH=128 tools/capped.sh 30G ref/.venv/bin/python tools/check_qwen4.py bazel-bin/tests/cards/check "$MODEL" $G tests/golden/work_muse   # 5 tokens at a time, as with drafts
 tools/check_generation_muse.sh   # first 32 tokens and 10,000-token perplexity, about half an hour
 # CLI & live HTTP/SSE server + ATEM strict tool-calling gate:
 tools/capped.sh 36G bazel-bin/app/rattlenode -m "$MODEL" --raw --temp 0 -n 6 -p "The capital of Italy is"

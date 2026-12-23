@@ -37,6 +37,8 @@ Ordered by value for the work. Sketches for unbuilt items are **not compiled or 
 | 30 | `Q6_K` products on the P100 with aligned loads, NemoChonk's expert choice in one warp, conversions without `I2F` alone, other pinned memory | Writing | Small | **Dropped** (2026-12-22, `docs/KERNEL_PLAN.md`: at most 1.5% for Muse Glimmer, no gain, no gain alone, no gain) |
 | 31 | Muse Glimmer's `Q4_K` file: kernels for one and many vectors, attention that shares the loads of keys, output matrix on a card, both cards at once without guests | Writing and reading with Muse Glimmer | Medium | **Done** (2026-12-22: after 300 tokens writing 9.2 → 25.5 tok/s and reading 85 → 195, after 8,000 6.7 → 24.4 and 68 → 206). `docs/KERNEL_PLAN.md`, section 0b |
 | 32 | Muse Glimmer: the 3060 Ti also does some of the P100's blocks while a prompt is read | Reading | Medium | **Done** (2026-12-23: 9 blocks. After 300, 2,048 and 8,000 tokens 195 → 256, 231 → 343 and 206 → 287 tok/s, for 3.8 GB of RAM). `docs/KERNEL_PLAN.md`, section 0b. Open: more lent blocks, an estimated 5% for reading |
+| 33 | Muse Glimmer: `Q4_K` products of 2 to 8 vectors, and attention for 2 to 7 tokens | Checking drafted tokens, short messages | Medium | **Done** (2026-12-23: a pass of 2 tokens 110 → 47 ms, of 5 175 → 87, of 16 445 → 216). `docs/KERNEL_PLAN.md`, section 0b |
+| 34 | Muse Glimmer: after a wrong draft, forget the wrong tokens instead of reading the right ones again, and drafts from earlier text in its run script | Writing text that repeats something | Small | **Done** (2026-12-23: code given back with a change 25.1 → 39.9 tok/s, new code and an explanation as before, always the same text) |
 
 ## 1. Keep the conversation between requests
 
@@ -189,3 +191,7 @@ Measured on 2026-12-22 with llama.cpp `0e66caddc` (`--spec-type draft-dflash --s
 
 Our engine takes 185 ms for the blocks of 1 token, 345 ms for 4 and 503 ms for 8 (17 / 26 / 9 blocks), and the output head comes on top.
 **Estimate, not a measurement:** with 3 drafted tokens about 5 tok/s instead of 4.4 on ordinary text, and 6 to 7 on arithmetic. It takes off what the draft (1.75 GiB) displaces from the cards. Since then row 19 takes about 60 ms off a pass of 4 tokens. By calculation that makes about 5.9 tok/s on ordinary text, before what the draft displaces.
+
+**With the `Q4_K` file (2026-12-23)** the numbers above are out of date: a pass takes 39 ms for 1 token, 47 for 2, 58 for 3, 87 for 5 and 161 for 9, and card 1 has about 4 GB
+free, so that the draft would displace nothing. **Estimate, not a measurement:** if 4 drafted tokens give 2.6 to 3 tokens for each check and the draft itself takes
+10 to 15 ms, ordinary text would go from 25 to about 26 to 31 tok/s, and arithmetic further. The draft model is a program part of its own.

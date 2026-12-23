@@ -399,15 +399,22 @@ uint32_t shim_muse_attn_swa(const Allocation *q, const Allocation *k_cache, cons
             attn_tiles<false><<<dim3(2, (n + 1) / 2), 128>>>(F(q), F(k_cache), F(v_cache), F(out), (int)n, (int)start_pos, (int)window, (int)is_swa, 0, 0);
             return cudaGetLastError();
         }
-        // One token: as many parts as fill the card (a P100 runs one block of this size on each of its 56 units). They go behind the result.
-        const uint32_t seen = is_swa && start_pos + 1 > window ? window : start_pos + 1, runs = (seen + SEEN - 1) / SEEN, most = has_tensor(q->device) ? 38 : 28;
-        const uint32_t each = (runs + most - 1) / most, parts = (runs + each - 1) / each;
-        if (n == 1 && seen > 64 && out->len / 4 >= 4096 * (uint64_t)(parts + 1) + 64 * (uint64_t)parts) {
-            attn_tiles<true><<<dim3(2, 1, parts), 128>>>(F(q), F(k_cache), F(v_cache), F(out) + 4096, 1, (int)start_pos, (int)window, (int)is_swa, (int)each, (int)parts);
-            cudaError_t failed = cudaGetLastError();
-            if (failed) return failed;
-            attn_join<<<32, 128>>>(F(out) + 4096, F(out), (int)parts);
-            return cudaGetLastError();
+        // Up to 7 tokens, one after another: as many parts as fill the card (a P100 runs one block of this size on each of its 56 units). They go
+        // behind the results, always to the same place, since a card runs one stream's kernels in order. The kernel below took 44 ms for 5 tokens after 8,000 in all 52 blocks, this about 10.
+        const uint32_t most = has_tensor(q->device) ? 38 : 28;
+        if ((is_swa && start_pos + 1 > window ? window : start_pos + 1) > 64 && out->len / 4 >= 4096 * (uint64_t)(most + n) + 64 * (uint64_t)most) {
+            float *behind = F(out) + 4096 * (size_t)n;
+            for (uint32_t at = 0; at < n; at++) {
+                const uint32_t end = start_pos + at + 1, seen = is_swa && end > window ? window : end, runs = (seen + SEEN - 1) / SEEN;
+                const uint32_t each = (runs + most - 1) / most, parts = (runs + each - 1) / each;
+                attn_tiles<true><<<dim3(2, 1, parts), 128>>>(F(q) + 4096 * (size_t)at, F(k_cache), F(v_cache), behind, 1, (int)(start_pos + at), (int)window, (int)is_swa, (int)each, (int)parts);
+                cudaError_t failed = cudaGetLastError();
+                if (failed) return failed;
+                attn_join<<<32, 128>>>(behind, F(out) + 4096 * (size_t)at, (int)parts);
+                failed = cudaGetLastError();
+                if (failed) return failed;
+            }
+            return cudaSuccess;
         }
     }
     dim3 grid(heads, n);

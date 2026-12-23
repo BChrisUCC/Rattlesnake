@@ -163,6 +163,17 @@ written after each before and 128 after. After 2,048 and 8,000: one or two texts
 (`RATTLE_GUESTS=0`) reading gives 195.5, 231.4 and 205.7 tok/s. By length, with and without: 64 tokens 159 and 156, 96 158 and 138, 128 192 and 169,
 200 204 and 160. By number, 2,400 tokens: 0 blocks 229, 8 328, **9 344**, 10 335. It takes 13 blocks of about 290 MB in RAM, 3.8 GB.
 
+**Drafts from earlier text (2026-12-23, `--draft ngram --draft-k 4`, now on in `run-muse-glimmer.sh`)**, through the server, greedy, 700 tokens written each. The answers are the
+same text with and without drafts:
+
+| Question | Without | With | Drafted tokens that were right |
+|---|---|---|---|
+| Give back a file of 70 lines with one name changed | 25.1 tok/s | **39.9** | 442 of 480 |
+| Write a class with tests | 25.3 | 25.6 | 56 of 134 |
+| Explain something in 250 words | 25.3 | 25.3 | 13 of 40 |
+
+With `--draft-k 7` these are 41.2, 25.5 and 25.2. After a prompt of 3,686 tokens, 1,100 tokens of changed code: 24.4 without and 37.6 with drafts, the same text.
+
 Loads in 3.4 s from the page cache, 2.9 s without borrowed blocks. Memory without them: card 0 7,768 MiB, card 1 8,438 MiB after 8,000 tokens, the program's own RAM 0.4 to 1.0 GiB.
 The `Q6_K_XL` file wrote 4.6 tok/s after 300 tokens on the same day and read about 114, since 9 of its blocks were on the processor.
 
