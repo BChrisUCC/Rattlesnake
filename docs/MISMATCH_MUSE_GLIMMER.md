@@ -1,7 +1,10 @@
 # Mismatch Report: Muse Glimmer 1.5 (30B) Unsloth GGUF
 
-Date: 2026-12-21  
-Model snapshot: `/mnt/Stuff/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/`
+Date: 2026-12-21, updated 2026-12-23  
+Model snapshot: `/mnt/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/`
+
+**Since 2026-12-22 the engine's file is `UD-Q4_K_XL`** (14.61 GiB, `docs/inventory/muse_glimmer_q4.txt`). Its architecture, tokenizer and chat template need nothing new. All its matrices are
+`Q4_K`, so M6 and the sizes in H1 and H2 only hold for the older `UD-Q6_K_XL` file, for which this report was made.
 
 Sources (in priority order):
 1. Actual GGUF v3 headers and tensor descriptors in `Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf`, `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`, and `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` (`docs/inventory/muse_glimmer_unsloth.txt`).
@@ -43,7 +46,7 @@ Confirmed: `general.architecture = "muse-glimmer"`, 52 blocks, `embedding_length
 |---|---|---|---|
 | **H1** | File sizes: `24.43 GiB` / `1.81 GiB` / `3.63 GiB` | Exact file sizes: `Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf` = **24.4430 GiB** (26,245,435,936 B; 24.4307 GiB tensor data + 12.5 MiB header); `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` = **1.7546 GiB** (1,883,987,232 B); `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` = **3.5882 GiB** (3,852,786,720 B). | Minor — informational. |
 | **H2** | Block split estimates: `0–14 (~7.0 GiB)`, `15–38 (~11.3 GiB)`, `39–51 (~6.1 GiB)` | Exact tensor byte totals: **Blocks 0–14 = 6.16 GiB**, **Blocks 15–38 = 9.83 GiB**, **Blocks 39–51 = 6.08 GiB**, plus `token_embd.weight` = **1.33 GiB** (`1362.69 MiB`) and `output.weight` = **1.03 GiB** (`1052.08 MiB`). Per-block weight size varies from `382.31 MiB` to `490.45 MiB`. | Positive — ~0.84 GiB more VRAM headroom on GPU 0 and ~1.47 GiB more on GPU 1 than estimated, allowing `output.weight` (1.03 GiB) or 1–2 extra blocks on GPU 1! |
-| **H3** | Storage speed | Snapshot blobs currently reside on `/mnt/Stuff/Models/hub/blobs/` (SATA SSD, ~567 MB/s) rather than `/mnt/Models/hub` (NVMe, ~6.7 GB/s). Cold load from SATA will take ~45 s vs ~4–5 s if moved to NVMe. | Informational — consider NVMe move later if load time matters. |
+| **H3** | Storage speed | **Settled 2026-12-22:** the file in use is on the NVMe drive. On 2026-12-21 the blobs were on `/mnt/Stuff/Models/hub/blobs/` (SATA SSD, ~567 MB/s) rather than `/mnt/Models/hub` (NVMe, ~6.7 GB/s). Cold load from SATA will take ~45 s vs ~4–5 s if moved to NVMe. | Informational — consider NVMe move later if load time matters. |
 | **H4** | GPU availability during M0 | At M0 probe time, another host process occupied 7,210 MiB on GPU 0 (630 MiB free) and 11,473 MiB on GPU 1 (715 MiB free). RAM has 46 GiB available. M0 reference runs on CPU only. | Operational — verify GPUs are free before M3/M4 runs. |
 
 ---

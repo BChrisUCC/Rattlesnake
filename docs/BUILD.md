@@ -1,6 +1,6 @@
 # Exact build commands
 
-Everything below was run on 2026-12-18 unless it says otherwise. Updated 2026-12-21 for v1.0, post-v1.0, and documentation checks.
+Everything below was run on 2026-12-18 unless it says otherwise. Updated 2026-12-23 for v1.0, post-v1.0, and documentation checks.
 
 ## Probes
 ```sh
@@ -8,6 +8,21 @@ gcc -O2 -pthread -o /tmp/diskbench tools/probe/diskbench.c
 gcc -O3 -mavx2 -pthread -o /tmp/membench tools/probe/membench.c
 python3 tools/probe/gguf_inventory.py --json /tmp/qwen4.json SHARD1 SHARD2
 python3 tools/probe/feasibility.py /tmp/qwen4.json qwen4
+```
+
+### Speed (2026-12-22)
+```sh
+tools/speed.sh qwen4|nemochonk|muse LABEL                     # reads and writes with the run scripts' settings, BIN= for another build
+/usr/local/cuda-12.9/bin/nvcc -O3 -std=c++17 -fmad=false -Wno-deprecated-gpu-targets -ccbin /usr/bin/g++-14 \
+  -gencode arch=compute_60,code=sm_60 -gencode arch=compute_86,code=sm_86 -Iengine/gpu/shim \
+  -o /tmp/copyload tools/probe/copyload.cu                    # expertprobe, deltaprobe and vmmprobe too
+# The same command builds the kernel tests of 2026-12-22, which time new kernels beside the old ones and compare every bit. CARD is 0 or 1:
+#   rowprobe, attentionprobe, mixprobe [CARD]; smallprobe, copyprobe, lastprobe CARD; readerprobe CARD Q4_K|Q5_K|MXFP4 [EXPERTS_ON_THE_CARD]
+#   fewprobe [CARD]: Q4_K products of 2 to 16 vectors, with the bits of one vector at a time
+#   q4kprobe, tileprobe, attnprobe [CARD]: Muse Glimmer's products and attention, with the error against FP64
+nsys profile -t cuda -s none -o FILE PROGRAM && nsys export --type sqlite FILE.nsys-rep && python3 tools/probe/card_time.py FILE.sqlite 1
+python3 tools/slots_hits.py qwen4|nemochonk FIRST_BLOCK END_BLOCK SLOTS,...              # expected hits by slots
+FEED=1 BATCH=1024 ... tools/check_qwen4.py bazel-bin/tests/cards/check ...               # the accuracy checks token by token, as while writing
 ```
 
 ## Rattle
@@ -41,7 +56,7 @@ echo hello | /mnt/Stuff/Engine/ref/bin/bazel run --distdir=/mnt/Stuff/Engine/ref
 tools/build.sh //engine/... //tests/...          # proves the crates and builds the test programs, exit 0 is the verdict
 tools/dev.sh //engine/kernels:kernels            # a quick proof trial of one crate, with no verdict
 tools/check_planted.sh                           # 19 planted bugs have to be refused (incl. 3 in engine/grammar). With a crate's name, only that crate's
-python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 59 Rattle/CUDA FFI calls
+python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 68 Rattle/CUDA FFI calls
 python3 tools/check_docs.py                      # crate-table completeness, PROGRESS.md chronology, and cross-file markdown sync
 python3 tools/features_page.py OUT.html          # a page to search and filter from the tables of docs/FEATURES.md
 bazel-bin/tests/grammar/check                    # engine/grammar unit + negative/positive fuzz suite
@@ -59,6 +74,7 @@ The speed run heats the CPU to 100 degrees within seconds, see `PROGRESS.md`.
 $PY tools/check_tokenizer.py bazel-bin/tests/tokenizer/tokens QWEN4_SHARD1 ref/qwen4-tokenizer.json
 $PY tools/check_chat.py bazel-bin/tests/chat/turns QWEN4_SHARD1 ref/qwen4-tokenizer.json ref/qwen4-encoding_qwen4.py
 $PY tools/check_sampling.py bazel-bin/tests/sampling/choose
+bazel-bin/tests/sampling/choose --self-test                   # the fast choice of the likeliest token against the plain one, 2,000 lists
 $PY tools/check_math.py bazel-bin/tests/math/maths
 $PY tools/reference/qwen4_prompts.py ref/qwen4-tokenizer.json ref/qwen4-encoding_qwen4.py PROMPT.md tests/golden/qwen4/prompts.json
 tools/reference/run_golden.sh QWEN4_FOLDER       # the official code's outputs for each layer, about 5 GB in tests/golden/qwen4
@@ -98,9 +114,9 @@ tools/gpu_profile.sh 21 150 250
 ```
 
 The kernels alone, on card 0 or 1 (`DEVICE`). `SPLIT` stores Q8_0 as the engine does. `CLOSE` allows that several vectors at once
-round differently (by 1e-6 of the products' sizes), which the 3060 Ti's Tensor Cores and the P100's kernels for many vectors and for Q6_K need. `RATTLE_TENSOR=0` turns those off, in
+round differently (by 1e-6 of the products' sizes), which the 3060 Ti's Tensor Cores, the P100's kernels for many vectors and for Q6_K, and the kernel for one vector and Q4_K need. `RATTLE_TENSOR=0` turns those off, in
 the engine too. `RATTLE_TILES=0` turns the kernels for many vectors off, and `1` uses them for small matrices too, for tests.
-`RATTLE_OVERLAP=0` makes the two cards take turns. `RATTLE_GUESTS=0` leaves Muse Glimmer's blocks on the processor also while many tokens are read. `SCORES=FILE` lets `tests/cards:write` save the scores, to compare two runs, and
+`RATTLE_OVERLAP=0` makes the two cards take turns. `RATTLE_GUESTS=0` leaves each of Muse Glimmer's blocks where it is also while many tokens are read, and with all blocks on the cards `RATTLE_GUESTS=N` lets card 0 do N of card 1's then (9). `SCORES=FILE` lets `tests/cards:write` save the scores, to compare two runs, and
 `BATCH` sets the batch of `tests/cards:check`:
 ```sh
 tools/build.sh //tests/gpu:rows //tests/gpu:experts
@@ -123,7 +139,7 @@ THREADS=8 tools/check_generation_nemo.sh
 ```
 
 ## The program (Milestone 6 and post-v1.0)
-Default `--batch-size` is `1024` (`run-nemochonk.sh` uses `2048`, the most); models live on NVMe under `/mnt/Models/hub`.
+Default `--batch-size` is `1024` (`run-nemochonk.sh` uses `2048`, the most, and `run-muse-glimmer.sh` `512`); models live on NVMe under `/mnt/Models/hub`.
 ```sh
 tools/build.sh //app:rattlenode
 tools/capped.sh 28G bazel-bin/app/rattlenode -m MODEL-00001-of-00002.gguf -p "Hello" -n 256
@@ -161,7 +177,7 @@ KV=f16 tools/capped.sh 40G ref/.venv/bin/python tools/check_qwen4.py bazel-bin/t
 
 ## Muse Glimmer 1.5 (30B)
 ```sh
-MODEL=/mnt/Stuff/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf
+MODEL=/mnt/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
 # CPU primitives + dual-GPU (sm_86 & sm_60) kernel parity + real-GGUF 52-layer smoke:
 tools/build.sh //tests/muse_glimmer:test_muse_glimmer_cpu
 tools/capped.sh 4G bazel-bin/tests/muse_glimmer/test_muse_glimmer_cpu --gpu-parity
@@ -174,13 +190,28 @@ tools/capped.sh 6G ref/.venv/bin/python tools/check_chat_muse_glimmer.py bazel-b
 G=tests/golden/muse_glimmer     # its prompts.json was made by tools/reference/muse_glimmer_prompts.py from an older PROMPT.md
 THREADS=16 tools/capped.sh 30G ref/.venv/bin/python -u tools/reference/muse_glimmer_golden.py "$MODEL" $G/prompts.json $G
 BATCH=512 tools/capped.sh 30G ref/.venv/bin/python tools/check_qwen4.py bazel-bin/tests/cards/check "$MODEL" $G tests/golden/work_muse
+FEED=5 BATCH=128 tools/capped.sh 30G ref/.venv/bin/python tools/check_qwen4.py bazel-bin/tests/cards/check "$MODEL" $G tests/golden/work_muse   # 5 tokens at a time, as with drafts
 tools/check_generation_muse.sh   # first 32 tokens and 10,000-token perplexity, about half an hour
 # CLI & live HTTP/SSE server + ATEM strict tool-calling gate:
 tools/capped.sh 36G bazel-bin/app/rattlenode -m "$MODEL" --raw --temp 0 -n 6 -p "The capital of Italy is"
-tools/capped.sh 36G python3 tools/check_muse_glimmer_server.py bazel-bin/app/rattlenode "$MODEL" --ctx-size 4096   # on the cards; `--backend cpu` works too
+tools/capped.sh 36G python3 tools/check_muse_glimmer_server.py bazel-bin/app/rattlenode "$MODEL" --ctx-size 4096   # on the cards; `--backend cpu` worked too with the UD-Q6_K_XL file
 tools/capped.sh 36G python3 tools/check_tools.py bazel-bin/app/rattlenode "$MODEL"
 tools/capped.sh 36G python3 tools/check_server.py bazel-bin/app/rattlenode "$MODEL"
 ```
+
+## Other checks and tools
+```sh
+$PY tools/check_chat_nemochonk.py bazel-bin/tests/chat/turns NEMOCHONK_SHARD1      # chat format against the GGUF's own template
+$PY tools/check_web.py bazel-bin/tests/web/web      # the readers of JSON and HTTP
+$PY tools/check_bad_models.py bazel-bin/app/rattlenode SHARD1 SHARD2 WORK_FOLDER   # damaged model files
+$PY tools/check_greedy.py TEXTS_JSON GOLDEN_FOLDER WORK_FOLDER                     # the last step of the check_generation scripts
+tools/check_unsloth.py [ADDRESS]                 # a running server through Unsloth's own client; run it with Unsloth's Python
+tools/bench.sh [qwen4] [nemochonk]               # the CPU, each card and both, about 20 minutes
+tools/gpu_speed.sh                               # the cards' matrix products on random blocks
+ref/.venv/bin/python tools/make_classes.py       # writes engine/tokenizer/src/classes.rt again
+```
+`tools/explain_partings.py`, `explain_nemochonk.py`, `explain_kv.py` and `explain_kv_nemochonk.py` look for the reason where a run parts from the official code or
+from an FP32 cache. Each says at its top which folders it takes. `tools/serve.sh` is the common part of the three run scripts.
 
 ## AnTT proof check
 ```sh

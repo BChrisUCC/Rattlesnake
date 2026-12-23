@@ -200,6 +200,17 @@ fn suffix_draft(history: &[u32], min_match: usize, max_draft: usize, out: &mut V
     }
 }
 
+/// Of the tokens read since the snapshot, only `kept` were right. A model that can't forget the others goes back and reads these once more.
+#[unconfined]
+fn keep_drafted<E: Engine>(present: &mut Present<'_, E>, snap: &Option<E::Snap>, kept: &[u32]) -> Result<(), String> {
+    let Some(snap) = snap else { return Err(String::from("a draft without a snapshot")) };
+    if present.engine.keep_first(&mut present.sequence, snap, kept.len()) {
+        return Ok(());
+    }
+    present.engine.snap_restore(&mut present.sequence, snap).map_err(|error| format!("{error:?}"))?;
+    present.engine.read(present.workers, &mut present.sequence, kept, false, &mut Nothing).map_err(|error| format!("{error:?}"))
+}
+
 /// Takes jobs until nobody can send one any more. `batch` is the most tokens at once, and `limit` how many bytes of the computer's
 /// memory may go to what is known of earlier texts.
 #[unconfined]
@@ -285,6 +296,7 @@ fn answer<'a, E: Engine>(
     let known = found.scores;
     let first = start.elapsed().as_secs_f64();
     let begun = Instant::now();
+    let (read_uses, read_misses) = (present.engine.counts().uses, present.engine.counts().misses);
     sampler.reset(job.settings, job.seed);
     let mut passes = 0;
     let mut draft_attempted = 0u64;
@@ -374,9 +386,7 @@ fn answer<'a, E: Engine>(
             };
             if job.ends.contains(&u) {
                 end = End::Finished;
-                let s = snap.as_ref().unwrap();
-                present.engine.snap_restore(&mut present.sequence, s).map_err(|error| format!("{error:?}"))?;
-                present.engine.read(present.workers, &mut present.sequence, &verify_buf[..i + 1], false, &mut Nothing).map_err(|error| format!("{error:?}"))?;
+                keep_drafted(present, snap, &verify_buf[..i + 1])?;
                 memory.record(&verify_buf[..i + 1]);
                 stopped = true;
                 matched_all = false;
@@ -386,9 +396,7 @@ fn answer<'a, E: Engine>(
             written += 1;
             let live = job.events.send(Event::Token(u, likely));
             if !live || u != draft_buf[i] {
-                let s = snap.as_ref().unwrap();
-                present.engine.snap_restore(&mut present.sequence, s).map_err(|error| format!("{error:?}"))?;
-                present.engine.read(present.workers, &mut present.sequence, &verify_buf[..i + 1], false, &mut Nothing).map_err(|error| format!("{error:?}"))?;
+                keep_drafted(present, snap, &verify_buf[..i + 1])?;
                 memory.record(&verify_buf[..i + 1]);
                 if live {
                     pending = Some(u);
@@ -401,9 +409,7 @@ fn answer<'a, E: Engine>(
             draft_accepted += 1;
             if written >= most {
                 if i + 1 < m {
-                    let s = snap.as_ref().unwrap();
-                    present.engine.snap_restore(&mut present.sequence, s).map_err(|error| format!("{error:?}"))?;
-                    present.engine.read(present.workers, &mut present.sequence, &verify_buf[..i + 1], false, &mut Nothing).map_err(|error| format!("{error:?}"))?;
+                    keep_drafted(present, snap, &verify_buf[..i + 1])?;
                     memory.record(&verify_buf[..i + 1]);
                 } else {
                     memory.record(verify_buf);
@@ -445,6 +451,7 @@ fn answer<'a, E: Engine>(
     }
     let writing = begun.elapsed().as_secs_f64();
     let _ = job.events.send(Event::End(end));
+    let (wrote_uses, wrote_misses) = (present.engine.counts().uses - read_uses, present.engine.counts().misses - read_misses);
     let (uses, misses) = (present.engine.counts().uses - uses, present.engine.counts().misses - misses);
     let mut numbers = numbers.lock().unwrap();
     let read = job.tokens.len() - found.reused;
@@ -459,7 +466,8 @@ fn answer<'a, E: Engine>(
     // Without new tokens there is no speed.
     if read > 0 { numbers.read_speed = read as f64 / first; }
     numbers.write_speed = if written > 1 { (written - 1) as f64 / writing } else if passes > 0 { passes as f64 / writing } else { 0.0 };
-    let hits = if uses > 0 { format!(", {:.1}% of the experts on the cards", 100.0 - 100.0 * misses as f64 / uses as f64) } else { String::new() };
+    let share = |misses: usize, uses: usize| 100.0 - 100.0 * misses as f64 / uses.max(1) as f64;
+    let hits = if uses > 0 { format!(", {:.1}% of the experts on the cards ({:.1}% while writing)", share(misses, uses), share(wrote_misses, wrote_uses)) } else { String::new() };
     let spec = if draft_attempted > 0 { format!(", draft {draft_accepted}/{draft_attempted} accepted ({passes} passes)") } else { String::new() };
     let mut active_devices: Vec<i32> = present.engine.places().iter().map(|place| place.device).collect();
     active_devices.sort_unstable();

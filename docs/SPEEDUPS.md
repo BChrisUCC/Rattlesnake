@@ -1,9 +1,9 @@
-# Speedups (2026-12-19, updated 2026-12-21)
+# Speedups (2026-12-19, updated 2026-12-23)
 
 Ordered by value for the work. Sketches for unbuilt items are **not compiled or proved**. Paths under `llama.cpp/` and `Strata/` mean
 `/mnt/Stuff/llama.cpp` and `/mnt/Stuff/Strata-git/Strata`. Both are MIT licensed: keep their copyright notice if you port code.
 
-| # | Technique | Speeds up | Size of job | Status (2026-12-21) |
+| # | Technique | Speeds up | Size of job | Status (2026-12-23) |
 |---|---|---|---|---|
 | 1 | Keep the conversation between requests | Time to first token in chats | Small | **Done** (`71f7efa`, `engine/reuse` + `saved.rt`; TTFT 0.7–0.8 s on 7k–10k chats) |
 | 2 | Draft with Qwen4's own MTP layer | Writing | Large | **Dropped** (the owner decided against draft models, 2026-12-22) |
@@ -24,6 +24,21 @@ Ordered by value for the work. Sketches for unbuilt items are **not compiled or 
 | 17 | `Q6_K` weights unpacked as bytes on the processor | Muse Glimmer's output matrix | Small | **Done** (2026-12-22, the same bits: 6.4 → 9.5 billion weights/s on one core, output 36 → 32 ms, a token 215 → 209 ms) |
 | 18 | Muse Glimmer: 16-bit keys and values, so that one more block fits on the cards | Writing | Medium | **Dropped** (built and measured 2026-12-22: no block more fits at `--ctx-size 32768`, and a token takes 228 ms with either format. The P100 has only 77 MiB free with `f32`, the change frees about 200, and the next block needs 524) |
 | 19 | `Q6_K` and `Q8_0` products of 2 to 16 vectors: a warp computes 2 or 4 rows at once and loads the vectors once for them | Short messages, and checking drafted tokens | Small | **Done** (2026-12-22, the same bits: Muse Glimmer's blocks on the P100, 4 tokens 123 → 74 ms, 15 tokens 394 → 201 ms). Open: 17 to 32 vectors, where it would replace the tiles and change the rounding |
+| 20 | Experts for a single token: a thread unpacks two runs of weights, helper threads stay awake for 1 ms, the recurrent memory in registers | Writing with Qwen4 and NemoChonk | Small | **Done** (2026-12-22, the same bits, together: Qwen4 56.0 → 61.3 tok/s, NemoChonk 35.4 → 37.9) |
+| 21 | The 3060 Ti fetches one or two of a block's missing experts while the processor computes the others | Writing with Qwen4 and NemoChonk | Medium | **Done** (2026-12-22, two rounds: NemoChonk 37.1 → 38.6 tok/s, Qwen4 60.0 → 62.3. Larger shares are slower: 60% of the missing ones took NemoChonk to 34.5) |
+| 22 | Read Qwen4's table rows with several threads | First token after a cold start | Small | **Dropped** (2026-12-22: 3.42 s, 3.28 to 3.33 without) |
+| 23 | More of NemoChonk's blocks on the P100, or slots shared unevenly between blocks | Writing | Small | **Dropped** (2026-12-22: 27/50/255 writes at 35.1 instead of 34.9 tok/s and reads at 134.8 instead of 204.0. Uneven slots: hits 46.6 → 46.8%, estimated) |
+| 24 | The processor computes the missing experts with the fewest uses while a prompt is read, and the 3060 Ti the others | Reading short prompts | Small | **Done** (2026-12-22, two rounds, 300 tokens: NemoChonk 202 → 247 tok/s, Qwen4 316 → 330) |
+| 25 | Load weights into huge pages, with 8 threads and both cards filled at once | Loading | Small | **Done** (2026-12-22, the same bits, two loads each: Qwen4 8.8 → 6.2 s, NemoChonk 14.0 → 12.9 s) |
+| 26 | The pool's threads start and end a job without one lock, and results are copied as a whole | Writing | Small | **Done** (2026-12-22, the same bits: a NemoChonk expert on the processor 121 → 111 us) |
+| 27 | 259 of the 1,149 kernel starts of a Qwen4 token joined with others | Writing with Qwen4 | Medium | **Done** (2026-12-22, the same bits, two rounds: 58.8 → 60.9 tok/s) |
+| 28 | Experts copied one block early, helpers that start before the card, experts in the memory for long prompts, 6 threads | Writing | Small to large | **Dropped** (2026-12-22, all measured: 38.5 instead of 39.2, 39.2 instead of 39.4, at most 39.7 instead of 39.4, 36.7 instead of 39.3 tok/s with NemoChonk) |
+| 29 | Faster card kernels for one token: loads that don't wait for each other, several rows for each load of the vector, a warp for each key and expert, joined kernels, scores copied while the rest is computed | Writing with Qwen4 and NemoChonk | Medium | **Done** (2026-12-22, the same bits: Qwen4 65.2 → 77.2 tok/s, NemoChonk 39.4 → 45.0, Muse Glimmer 4.5 → 4.6). Every idea and what became of it: `docs/KERNEL_PLAN.md` |
+| 30 | `Q6_K` products on the P100 with aligned loads, NemoChonk's expert choice in one warp, conversions without `I2F` alone, other pinned memory | Writing | Small | **Dropped** (2026-12-22, `docs/KERNEL_PLAN.md`: at most 1.5% for Muse Glimmer, no gain, no gain alone, no gain) |
+| 31 | Muse Glimmer's `Q4_K` file: kernels for one and many vectors, attention that shares the loads of keys, output matrix on a card, both cards at once without guests | Writing and reading with Muse Glimmer | Medium | **Done** (2026-12-22: after 300 tokens writing 9.2 → 25.5 tok/s and reading 85 → 195, after 8,000 6.7 → 24.4 and 68 → 206). `docs/KERNEL_PLAN.md`, section 0b |
+| 32 | Muse Glimmer: the 3060 Ti also does some of the P100's blocks while a prompt is read | Reading | Medium | **Done** (2026-12-23: 9 blocks. After 300, 2,048 and 8,000 tokens 195 → 256, 231 → 343 and 206 → 287 tok/s, for 3.8 GB of RAM). `docs/KERNEL_PLAN.md`, section 0b. Open: more lent blocks, an estimated 5% for reading |
+| 33 | Muse Glimmer: `Q4_K` products of 2 to 8 vectors, and attention for 2 to 7 tokens | Checking drafted tokens, short messages | Medium | **Done** (2026-12-23: a pass of 2 tokens 110 → 47 ms, of 5 175 → 87, of 16 445 → 216). `docs/KERNEL_PLAN.md`, section 0b |
+| 34 | Muse Glimmer: after a wrong draft, forget the wrong tokens instead of reading the right ones again, and drafts from earlier text in its run script | Writing text that repeats something | Small | **Done** (2026-12-23: code given back with a change 25.1 → 39.9 tok/s, new code and an explanation as before, always the same text) |
 
 ## 1. Keep the conversation between requests
 
@@ -176,3 +191,7 @@ Measured on 2026-12-22 with llama.cpp `0e66caddc` (`--spec-type draft-dflash --s
 
 Our engine takes 185 ms for the blocks of 1 token, 345 ms for 4 and 503 ms for 8 (17 / 26 / 9 blocks), and the output head comes on top.
 **Estimate, not a measurement:** with 3 drafted tokens about 5 tok/s instead of 4.4 on ordinary text, and 6 to 7 on arithmetic. It takes off what the draft (1.75 GiB) displaces from the cards. Since then row 19 takes about 60 ms off a pass of 4 tokens. By calculation that makes about 5.9 tok/s on ordinary text, before what the draft displaces.
+
+**With the `Q4_K` file (2026-12-23)** the numbers above are out of date: a pass takes 39 ms for 1 token, 47 for 2, 58 for 3, 87 for 5 and 161 for 9, and card 1 has about 4 GB
+free, so that the draft would displace nothing. **Estimate, not a measurement:** if 4 drafted tokens give 2.6 to 3 tokens for each check and the draft itself takes
+10 to 15 ms, ordinary text would go from 25 to about 26 to 31 tok/s, and arithmetic further. The draft model is a program part of its own. It stays dropped (item 9) unless the owner decides otherwise.

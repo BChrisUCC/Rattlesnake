@@ -3,11 +3,11 @@
 Read the top summary sections of this file first in every session (alongside `AGENTS.md` and `PROJECT.md`). Update the top status sections in place, **append** new detailed entries strictly chronologically at the bottom under `## Detailed chronological log`, synchronize affected `.md` files (`python3 tools/check_docs.py`), and git-commit at checkpoints.
 
 ## Goal
-A standalone, GGUF-only local LLM inference engine written in Anthropic's Rattle (with AnTT proofs) for x86-64 Linux: one binary with a CLI and a localhost OpenAI/Anthropic-compatible HTTP/SSE server. Targets: Qwen4-35B-A3B first, then Mistral 5 NemoChonk-Nano-95B-A7B-Preview (both Unsloth GGUFs, both required in v1). Full spec: `PROMPT.md`. Overview of what exists and what is left: `PROJECT.md`.
+A standalone, GGUF-only local LLM inference engine written in Anthropic's Rattle (with AnTT proofs) for x86-64 Linux: one binary with a CLI and a localhost OpenAI/Anthropic-compatible HTTP/SSE server. Targets: Qwen4-35B-A3B first, then Mistral 5 NemoChonk-Nano-95B-A7B-Preview (both Unsloth GGUFs, both required in v1), and since 2026-12-21 Muse-Glimmer-1.5-30B. Full spec: `PROMPT.md`. Overview of what exists and what is left: `PROJECT.md`.
 
 The project and its repository are called **Rattlesnake** (owner, 2026-12-20). The program is still `rattlenode`.
 
-## Decisions (2026-12-18, updated 2026-12-21)
+## Decisions (2026-12-18, updated 2026-12-23)
 - Backends: **CPU (pure Rattle) + CUDA 12.9 only. No Vulkan.** If only CUDA 13+ is installed, build `sm_86` only and run the P100's share on CPU.
 - v1 quant types = only those present in the user's two GGUF files (from the Milestone 0 inventory).
 - **Qwen4 first (owner, 2026-12-18: "Start with Qwen4 first in the prompt. The engine should be able to run the GGUFs of the listed models").** Qwen4 end to end is Milestone 5a, NemoChonk is 5b. Both are required v1 deliverables; a NemoChonk problem must not block Qwen4. Previous versions: `*.bak-nemofirst`.
@@ -19,7 +19,9 @@ The project and its repository are called **Rattlesnake** (owner, 2026-12-20). T
 - **Agents & documentation workflow (updated 2026-12-21):** primary agent owns architecture, `.rt`/`.antt` proofs, kernel math, and numerical debugging; fast/bounded subagents handle codebase/log research, `tools/capped.sh` test runs, and cross-file `.md` drift audits (`AGENTS.md`, `.agents/skills/update-docs/SKILL.md`, `tools/check_docs.py`).
 - **Models (2026-12-18): Unsloth GGUFs of NemoChonk-Nano-95B-A7B-Preview and Qwen4-35B-A3B**, from `/mnt/Stuff/Models/hub/` (owner: "Use Unsloth Qwen4 and NemoChonk"). Qwen4 replaces DeepSeek-V4.1 in v1; DeepSeek (with Engram sidecar and SSD expert streaming) and NemoChonk-Flash-422B are deferred to v2. Previous versions: `PROMPT.md.bak-deepseek`, `PROGRESS.md.bak-deepseek`.
 - SSD streaming is not a v1 requirement: bounded `pread64` overflow only if Milestone 3 shows a model exceeds the VRAM + RAM cap. Qwen4's lookup table may live in RAM or on disk.
-- Models are on `/mnt/Models/hub/` (NVMe, verified by SHA-256 on 2026-12-20). The 4 backing blobs under `/mnt/Stuff/Models/hub/blobs/` were replaced with symlinks to `/mnt/Models/hub/` (freed 83 GiB on `/mnt/Stuff`, 124G free then, 12G on 2026-12-22).
+- Models are on `/mnt/Models/hub/` (NVMe, verified by SHA-256 on 2026-12-20). The 4 backing blobs under `/mnt/Stuff/Models/hub/blobs/` were replaced with symlinks to `/mnt/Models/hub/` (freed 83 GiB on `/mnt/Stuff`, 124G free then, 16G on 2026-12-23).
+- **No draft models (owner, 2026-12-22):** neither `dflash` nor Qwen4's MTP layer. Drafts from earlier text (`--draft ngram`) stay, and are on in the run scripts of Qwen4 and Muse Glimmer.
+- **Muse Glimmer runs from `UD-Q4_K_XL` (owner, 2026-12-22)** instead of `UD-Q6_K_XL`. NVFP4 isn't wanted for now.
 - **Mismatch report accepted (owner, 2026-12-18)**, see `docs/MISMATCH.md`:
   - Weights are read with `pread64`. `mlock` and thread pinning go in the C shim.
   - The CUDA binary links libc, and its verdict covers MIR only, with the C code trusted.
@@ -39,16 +41,18 @@ The project and its repository are called **Rattlesnake** (owner, 2026-12-20). T
 - Types: IQ4_NL 10.73 GiB (one n-gram per-layer embedding table, shard 2), Q5_K 9.12, Q4_K 6.75, Q8_0 2.24, IQ4_XS 2.12, Q6_K 1.64, F32 0.09, BF16 0.07, F16 <0.01
 - Use snapshot `400b9113…`; the older `baa46a43…` is missing shard 1.
 
-**Muse Glimmer 1.5 (30B)** (probed 2026-12-21, full inventory in `docs/inventory/muse_glimmer_unsloth.txt`, mismatch report in `docs/MISMATCH_MUSE_GLIMMER.md`), UD-Q6_K_XL, 24.4430 GiB file (24.4307 GiB tensor data), 731 tensors, arch `muse-glimmer`. Snapshot folder:
-`/mnt/Stuff/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/`
-- `Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf` (24.4430 GiB, 731 tensors: Q8_0 13.86 GiB, Q6_K 10.49 GiB, Q5_K 0.07 GiB, F32 0.01 GiB)
+**Muse Glimmer 1.5 (30B)**, UD-Q4_K_XL since 2026-12-22 (owner), 731 tensors, arch `muse-glimmer`, inventory in `docs/inventory/muse_glimmer_q4.txt`, mismatch report in `docs/MISMATCH_MUSE_GLIMMER.md`. Snapshot folder:
+`/mnt/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/`
+- `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (15,686,273,120 bytes, 14.61 GiB: all matrices Q4_K, norms F32)
+- Before: `Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf` (24.4430 GiB: Q8_0 13.86 GiB, Q6_K 10.49 GiB, Q5_K 0.07 GiB, F32 0.01 GiB, inventory in `docs/inventory/muse_glimmer_unsloth.txt`). It was on `/mnt/Stuff` and is in the home folder's trash since 2026-12-22. The engine still reads it.
+- `Muse-Glimmer-1.5-30B-NVFP4.gguf` lies there too. The engine can't read it (`docs/FEATURES.md` 2.15).
 - `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (1.7546 GiB, 81 tensors, arch `dflash` DFlash2 variant: Q4_K, BF16, F32; optional speculative draft)
 - `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` (3.5882 GiB, 810 tensors, arch `clip`; deferred to v2)
 
 These are a header read only, not the full Milestone 0 inventory or mismatch report.
 
 ## Environment facts
-- **Storage (updated 2026-12-20):** active model files live on `/mnt/Models/hub` (NVMe Samsung 980 PRO 1TB, 79 GiB free; 6.7 GB/s sequential). `/mnt/Stuff` is a SATA SSD (Samsung 870 EVO, 567 MB/s sequential, 12 GiB free on 2026-12-22) whose old model blobs are symlinked to `/mnt/Models/hub`.
+- **Storage (updated 2026-12-23):** active model files live on `/mnt/Models/hub` (NVMe Samsung 980 PRO 1TB, 308 GiB free; 6.7 GB/s sequential). `/mnt/Stuff` is a SATA SSD (Samsung 870 EVO, 567 MB/s sequential, 16 GiB free) whose old model blobs are symlinked to `/mnt/Models/hub`.
 - Probed 2026-12-18, details in `docs/HOST_PROBE.md`: RAM reads at 39 GB/s with 8 P cores (low, and the limit for CPU experts). SATA 567 MB/s sequential, NVMe 6.7 GB/s. P100 sits on a PCIe 3 **x4** link.
 - GPUs work since the reboot (driver 580.196.11). Free VRAM 7.5 + 11.6 GiB, no peer access, VRAM reads 580 and 454 GB/s, PCIe 24.3 and 3.3 GB/s. The desktop runs on the Intel GPU.
 - CUDA 12.9.86 is first on PATH. It refuses GCC 16, so use g++-14.
@@ -86,12 +90,15 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-22 | Muse Glimmer 1.5 — Reading prompts on the cards | **Done** | While many tokens are read, card 0 also does the processor's 9 blocks, and both cards work at once: 3,000 tokens at 18.2 → 91.3 tok/s. All model gates and the server and tool checks pass again |
 | 2026-12-22 | Muse Glimmer 1.5 — Long chats | **Done** | Attention on all threads and a new attention kernel: after 3,000 tokens writing 2.8 → 3.9 tok/s, reading them 91.3 → 124.5 tok/s. The accuracy, server and tool checks pass again |
 | 2026-12-22 | Qwen4 and NemoChonk read prompts faster | **Done** | 8,193 tokens: NemoChonk 361 → 507 tok/s, Qwen4 632 → 667–714 tok/s. The kernels give the same bits; NemoChonk now reads 2,048 tokens at once |
+| 2026-12-22 | Faster card kernels for one token | **Done**, on branch `kernels-2026-12-23` | The same bits on all three models. Writing after 300 tokens: Qwen4 65.2 → 77.2 tok/s, NemoChonk 39.4 → 45.0, Muse Glimmer 4.5 → 4.6. `docs/KERNEL_PLAN.md` |
+| 2026-12-22 | Muse Glimmer 1.5 with 4-bit weights | **Done**, on branch `kernels-2026-12-23` | `UD-Q4_K_XL` on the two cards alone, with kernels for `Q4_K` and a new attention: after 300 tokens writing 9.2 → 25.3 tok/s and reading 85 → 256, after 8,000 tokens 6.7 → 24.1 and 68 → 287. While reading, the 3060 Ti does 9 of the P100's blocks. `docs/KERNEL_PLAN.md`, section 0b |
+| 2026-12-23 | Muse Glimmer 1.5 — passes of a few tokens, drafts | **Done**, on branch `kernels-2026-12-23` | A pass of 5 tokens takes 87 ms instead of 175. With drafts from earlier text, now on by default, changed code is given back at 39.9 instead of 25.1 tok/s, other text as before |
 
-## Open issues / blockers (2026-12-22)
+## Open issues / blockers (2026-12-23)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - **KV cache in `f16` and `q8_0`:** kernel-exact (`tests/gpu:kv` 0 diffs) and all four keep prompt perplexity well below 1%, but even under the tie rule their `1e-3`–`1e-2` rounding flips downstream MoE routing choices vs an FP32-KV reference (and at 16K context on Qwen4, `f32` decode is faster: 56.5 vs 49.2 tok/s). Decision: `f32` is the v1-certified default; `f16`/`q8_0` remain opt-in with a startup warning.
 - **Qwen4's top token agrees at 99.47% (rerun 2026-12-21, batch 1024), and the limit is 99%.** It was 99.27% on 2026-12-20 and 100% with batches of 32. Any change to the rounding needs the gates again.
-- **Muse Glimmer passes the model gates on both cards (2026-12-21, 24 prompts again 2026-12-22).** On the cards with a context of 32,768: `check_tools.py` 22 of 22, `check_server.py` 44 of 44 in one run, `check_muse_glimmer_server.py` 6 of 6 (2026-12-22).
+- **Muse Glimmer passes the model gates on both cards (2026-12-21, 24 prompts again 2026-12-22).** On the cards with a context of 32,768: `check_tools.py` 22 of 22, `check_server.py` 44 of 44 in one run, `check_muse_glimmer_server.py` 6 of 6 (2026-12-22, and again 2026-12-23 with the 4-bit file).
 - **NemoChonk CPU-only 10,000-token perplexity** was not run on the CPU backend (~18 min); CPU 24-prompt gates, CPU 24/24 greedy 32-token texts (0 allocs), and dual-GPU 10k perplexity (+0.00588% at `batch=1024`) all pass.
 - **Tool calls (Phases 1–6 complete and live-verified 2026-12-20; `allow_bits` + `repetition_penalty` sampling bug fixed 2026-12-21):** Full OpenAI & Anthropic tool calling is implemented across `engine/json`, `engine/grammar` (AnTT-proved), `engine/sampling`, `engine/serve`, and `app/src/main.rt`. All offline and live GPU gates pass on both **Qwen4-35B-A3B** and **NemoChonk-Nano-95B-A7B**: `tools/check_tools.py` **22/22** on both models, `tools/check_server.py` **44/44** on both models (0 swap delta), and CLI `--tools --tool-choice required` smoke tests pass.
 - The CPU reached 99 to 100 degrees within seconds under load on 2026-12-18, also after the fan repair. It reached 91 degrees in short runs on 2026-12-22.
@@ -99,10 +106,11 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
   The accepted ways around this are in `docs/MISMATCH.md`, part A.
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
-## Next step (2026-12-22)
+## Next step (2026-12-23)
 All three models pass the model gates. `main` was pushed to GitHub at `74bbf17`; later commits are only local. The owner asked for a list of every feature of all inference engines, to work from: `docs/FEATURES.md`, with a proposed order in 11 groups. Open, for the owner to decide:
 1. Whether to add the first groups to `PROMPT.md`, which leaves them out today, and build them: fixed answer shapes (JSON), small request settings, chats on disk.
-2. A license, and whether to copy Muse Glimmer's 24 GB file to the NVMe drive.
+2. A license.
+3. Merging `speed-2026-12-22` and, on top of it, `kernels-2026-12-23` into `main`. Neither is pushed.
 
 ## Detailed chronological log
 
@@ -694,3 +702,74 @@ The runs of 2026-12-22 wrote more slowly than those of 2026-12-20 (Qwen4 43 to 4
 - **How:** read from the engines' READMEs and documentation, not tried. Read only in part: LM Studio (names of its pages), SGLang's sampling settings and Strata's long `DETAILS.md`. The state here was looked up in the code; no test was run and no engine code changed.
 - The plan of five steps from before is done but for steps 3, 6, 7 and 8, which are groups 1, 5, 3 and 7 now.
 - **New:** `tools/features_page.py` makes a page to search and filter from the tables.
+
+### Writing speed: where the time goes, and four changes (2026-12-22)
+- **Plan and baseline:** `docs/PERFORMANCE_PLAN.md` has the time of each part, the ceilings, the ranked ideas and their sources. Branch `speed-2026-12-22`, from `d637c16`. `tools/speed.sh MODEL LABEL` measures, `BIN=` names another build. The numbers below are five texts of 300 tokens with 128 written after each, old and new right after each other, `--cores all-fast --temp 0 --draft none`, the run scripts' contexts and batches, no swap.
+- **Kept, the same bits** (two texts of 300 tokens and 48 written ones on Qwen4 and NemoChonk): expert kernels that unpack two runs of weights per thread (`11f799e`), helper threads that stay awake for a millisecond (`63d2442`), and the recurrent memory in registers for single tokens too (`6f130d6`). All three together, one round: Qwen4 56.0 to 61.3 tok/s, NemoChonk 35.4 to 37.9.
+- **The first change's own gain is smaller than its commit says.** The commit quotes one round on Qwen4 (53.8 to 60.0). Three more rounds gave 56.8 to 57.4, 57.3 to 57.7 and 56.5 to 58.7, so about 4% over all four.
+- **A mistake in my own script, corrected:** `ab.sh` printed the last text's speed as the mean. The numbers in the commits were worked out from all five texts and are right. It also always ran the old build first. Now the order changes with each round.
+- **Not worth it:** reading Qwen4's table rows with several threads (first token after 3.42 s, 3.28 to 3.33 before). Slots shared unevenly between blocks (estimated: hits 46.6 to 46.8% and 88.1 to 89.0%). More of NemoChonk's blocks on the P100 (27/50/255 instead of 31/33/512: writing 35.1 and 34.9 tok/s, reading 134.8 instead of 204.0). The slow cores beside the fast ones (no gain).
+- **RAM:** the CPU's experts read 32.6 GB/s, and copies to the 3060 Ti at the same time bring it to 44.6 GB/s together (`tools/probe/copyload.cu`).
+
+### Speed work finished (2026-12-22)
+- **Kept, after the four changes above:** expert sharing while reading too, the pool without one lock, the loader (huge pages, 8 threads), joined Qwen4 kernels. `docs/PERFORMANCE_PLAN.md` has all 17 ideas with results, `docs/SPEEDUPS.md` rows 24 to 28, `docs/BENCHMARKS.md` the before and after: writing after 300 tokens Qwen4 55.7 to 63.9 tok/s, NemoChonk 33.2 to 39.4, Muse Glimmer the same.
+- **Dropped after measuring:** experts copied one block early, helpers that start before the card, experts in the memory for long prompts, 6 threads.
+- **Accuracy at `9e431d2`, in batches** (`logs/gates-speed/run.sh`): Qwen4 top token 99.7190%, perplexity +0.0144%, 10,000 tokens +0.02908%, 24 of 24. NemoChonk 100%, +0.0067%, +0.00755%, 24 of 24. The long texts print "FAILED" only for the known cosine line (0.9752 and 0.9685, proven ties are not left out there); their top token is 99.8534% and 99.9858%. The one later change only chooses the kind of memory pages.
+- **A slowdown found at the end and fixed:** the new loader made Muse Glimmer's warm load 0.7 s slower. Huge pages now only hold what stays in RAM.
+- **Checks:** all targets build with their proofs, `tools/check_planted.sh` passes, `tools/check_ffi.py` 63 of 63. The joined kernels have no kernel test of their own, only equal scores in whole-model runs. The server and tool checks pass with Qwen4 on the final build; NemoChonk and Muse Glimmer were not run through them again.
+- **For the owner:** Muse Glimmer's file on the NVMe drive, the RAM's real speed (`sudo dmidecode -t 17`), the CPU's cooling, a mark at the end of the system prompt, merging the branch, and `logs/gates-fetch/work` (4.9 GB of check output on the full drive).
+
+### Faster card kernels for one token (2026-12-22)
+- **Branch `kernels-2026-12-23`**, worktree `Engine-kernels`, on top of `speed-2026-12-22` (`17a4850`). Plan, results of every idea and the time of each kernel before and after: `docs/KERNEL_PLAN.md`. Prototypes: `tools/probe/{rowprobe,attentionprobe,mixprobe,smallprobe,readerprobe,copyprobe,lastprobe}.cu`.
+- **Speed**, order before, after, after, before, nothing else running (`docs/BENCHMARKS.md`): after 300 tokens Qwen4 65.2 → 77.2 tok/s, NemoChonk 39.4 → 45.0, Muse Glimmer 4.5 → 4.6. After 8,000 tokens, one run each: Qwen4 55.1 → 69.7, NemoChonk 36.4 → 44.1.
+- **Kernels:** a token's work while recording fell from 16.57 to 13.03 ms with Qwen4 and from 26.13 to 22.95 ms with NemoChonk, which now mostly waits for the CPU's experts and the copies to the 3060 Ti.
+- **Accuracy:** the scores of all three models have the same bits as before (md5 of 3,973,120, 4,194,304 and 1,616,384 bytes of scores). The long accuracy checks weren't run again, since nothing that they measure changed.
+- **Checks:** `tools/check_kernels.py` with `SPLIT=1 CLOSE=1` 45 of 45 on each card, `tools/check_experts.py` 192 of 192, `tests/sampling/choose --self-test`, `tools/check_ffi.py` 68 of 68 (it now knows float slices), `tools/probe/mxfp4_scales.py` (61 to 125 of 255 in all 2.8 billion blocks, the new kernel is right up to 250). The kernel checks were repeated on the final code (`13d864c`).
+- **Server, final build, `--ctx-size 32768`:** `check_server.py` 44 of 44 and `check_tools.py` 22 of 22 on Qwen4 and on NemoChonk. Muse Glimmer: `check_muse_glimmer_server.py` 6 of 6, `check_server.py` stopped by the owner after 20 of 44, all passed, and `check_tools.py` not run.
+- **Muse Glimmer's Q6_K_XL file was taken off `/mnt/Stuff`** on 2026-12-22 at the owner's request, to make room for an NVFP4 file. `run-muse-glimmer.sh` and that model's checks need it (or `MUSE_GLIMMER=FILE`). The engine can't read NVFP4 (GGUF type 40) yet, `docs/FEATURES.md` 2.15.
+- **What helped most:** all loads of a step before all arithmetic. A card waits for a load that comes after arithmetic on the one before. More rows or loads ahead also take registers, so the best size differs by card and has to be measured.
+- **Mistakes on the way:** `check_kernels.py` without `CLOSE=1` reports failures on the cards that are none (`docs/BUILD.md` has the right call). `__byte_perm` ignores the highest bit of its selectors, unlike PTX's `prmt`. A new header has to be added to `srcs` in `engine/gpu/BUILD.bazel`, or changes to it build nothing.
+- **Left:** what remains in the kernels is about 2% for Qwen4 and NemoChonk. The next larger gains are outside: the CPU's experts, the copies over PCIe, and choosing a token with a temperature, which still looks at one score at a time.
+
+### Muse Glimmer with 4-bit weights (2026-12-22)
+- **File:** the owner replaced `UD-Q6_K_XL` by `UD-Q4_K_XL` (`/mnt/Models/hub/...`, 15,686,273,120 bytes, all matrices `Q4_K`). All 52 blocks and the output matrix fit on the two cards. The run script, `tools/speed.sh` and `tools/check_generation_muse.sh` use it. `MUSE_GLIMMER=FILE` still takes another one.
+- **Speed**, `tools/speed.sh muse`, `--ctx-size 32768`, nothing else running, 0 bytes in swap, `13d864c` against the new kernels with the same file: after 300 tokens reading 85 → 195 tok/s and writing 9.2 → 25.5, after 2,048 81 → 231 and 7.6 → 24.8, after 8,000 68 → 206 and 6.7 → 24.4. The Q6 file wrote 4.6 tok/s after 300 tokens.
+- **What changed** (times of each kernel and what was decided: `docs/KERNEL_PLAN.md`, section 0b): `Q4_K` kernels for one vector and for many (Tensor Cores on the 3060 Ti), tiles that load ahead on the P100 (also for `Q8_0`), an attention that loads keys and values once for the 16 heads that share them, norms that load all numbers at once, the output matrix on the last card, and both cards at once while reading also without guests.
+- **Why the attention mattered:** its time grew with the text, so after 8,000 tokens it was 45 of 88 ms for a written token and about half of the reading. The old kernel used about 5% of the P100. A speed after 300 tokens alone didn't show that.
+- **Accuracy:** `tools/check_qwen4.py` against new outputs of the official code for this file: top token 5,271 of 5,271, worst cosine 0.9999960, perplexity 27.27009 against 27.27010. A text of 3,300 tokens gives the same bits with `RATTLE_OVERLAP=0`. `tests/cards:back` passes all checks.
+- **Qwen4 and NemoChonk** give the same bits as the program before. Their checksums differed from those of earlier the same evening, for both programs: the 3060 Ti had 15 MB less free, so another number of experts was on the card. Compare two programs one right after the other.
+- **Checks:** `tools/check_kernels.py` with `SPLIT=1 CLOSE=1` 45 of 45 on each card, the P100 again on the last build. `test_muse_glimmer_cpu --gpu-parity` passes, but its small sizes take the old attention kernel. The new one is compared with FP64 sums by `tools/probe/attnprobe.cu`. With `--ctx-size 32768`: `check_muse_glimmer_server.py` 6 of 6, `check_server.py` 44 of 44, `check_tools.py` 22 of 22. After those, only the choice for `Q8_0` with 17 to 32 vectors on the P100 changed, which this model doesn't use.
+- **Left:** the large products for a written token run at 85 to 96% of the cards' memory speed. While reading, the 3060 Ti was busy for only 36% of the time in a recording, and else waited for the P100 (`docs/SPEEDUPS.md` 32, built the day after, next entry).
+
+### Muse Glimmer reads faster: the 3060 Ti does some of the P100's blocks (2026-12-23)
+- **Written text** of the build before this change, `tools/check_generation_muse.sh` (1,427 s): the same first 32 tokens as the official code for 24 of 24 prompts, perplexity of 10,000 tokens 4.049964 against 4.049957.
+- **What changed** (`engine/cards/src/muse_glimmer_pass.rt`): while 64 tokens or more are read, the P100's first 9 blocks are guests of the 3060 Ti, as the processor's blocks were with the Q6 file. Their weights come from RAM into the memory of the 3060 Ti's last 4 blocks, which come back afterwards. Their keys and values are in RAM for one read (`Visit`) and go back to the P100 at its end, also after a stop. Writing is as before.
+- **Speed**, `tools/speed.sh muse`, 128 tokens written, nothing else running, 0 bytes in swap: reading 300 tokens 195.5 → 256, 2,048 231 → 343, 8,000 206 → 287 tok/s. Writing 25.3, 24.7 and 24.1. With 64 tokens it makes no difference, with 96 it is 14% faster. Loading takes 3.4 s instead of 2.9, and the server holds 3.8 GiB of RAM.
+- **What cost time:** a card's copies in one direction run one after another in the order of the calls. Small copies that a kernel waits for have to be started before large ones (`docs/KERNEL_PLAN.md`, 0b). That took 2,400 tokens from 294 to 344 tok/s.
+- **Checks:** `tools/check_qwen4.py`: top token 5,271 of 5,271, worst cosine 0.9999960, perplexity 27.27009 against 27.27010. A text of 3,300 tokens gives the same bits with `RATTLE_OVERLAP=0`, and with `RATTLE_GUESTS=0` those of the build before. `tests/cards:back` passes. Compare checksums only with the same number of guests, since the cards round differently.
+- **A second reading of the code** found no wrong result, but needless copies with a batch size under 64, and a possible race after a failed CUDA call in the middle of a guest. Both are fixed, with the same bits.
+- **Server, final build, `--ctx-size 32768`:** `check_muse_glimmer_server.py` 6 of 6, `check_tools.py` 22 of 22, `check_server.py` 44 of 44.
+- **Written text with the final build:** the same 32 tokens after each of the 24 prompts, so the official code's outputs still hold: 24 of 24, perplexity of 10,000 tokens 4.049964 against 4.049957.
+- **Blocks on the processor**, which only the Q6 file has: 3,300 tokens and 8 written ones give the same bits as the program before, at the same speed (147 tok/s reading). The file was read from the owner's trash.
+- **Not run again:** Qwen4 and NemoChonk, since only `muse_glimmer_pass.rt` changed, which they don't use.
+- **Left:** a guest still costs 11.7 ms for its copy instead of 9.1 for its products. More lent blocks would hide that: an estimated 5% for reading, for 1.2 GB more RAM. Not built, since it is below 3% for a usual question with its answer.
+
+### Muse Glimmer: passes of a few tokens, and drafts from earlier text (2026-12-23)
+- **Found by measuring:** a pass of 2 tokens took 110 ms and one of 5 175, against 39 for a single one, since `Q4_K` had no kernel for a few vectors and attention for 2 to 7 tokens was the old one. So checking drafted tokens couldn't pay.
+- **What changed:** `multiply_q4k_few` (`engine/gpu/shim/products.cu`) for 2 to 8 vectors at once, attention for 2 to 7 tokens one after another with the kernel for one (`shim_muse_attn_swa`), and `Engine::keep_first`: after a partly wrong draft this model forgets the wrong tokens and doesn't read the right ones again. Qwen4 and NemoChonk can't do that, since they have state that isn't kept for each token, and go on as before.
+- **Speed**, whole model after 256 tokens: 2 tokens 110 → 47 ms, 3 143 → 58, 5 175 → 87, 9 302 → 161, 16 445 → 216. Drafts of 4 tokens through the server: code given back with a change 25.1 → 39.9 tok/s, new code 25.3 → 25.6, an explanation 25.3 → 25.3. `run-muse-glimmer.sh` now has `DRAFT=ngram`, as `run-qwen4.sh` does.
+- **Bits:** `tools/probe/fewprobe.cu` finds the bits of `multiply_q4k_one` for 2 to 8 and 16 vectors on both cards, also with rows that don't fill a block. The three answers of 700 tokens are the same text with and without drafts.
+- **Accuracy:** `tools/check_qwen4.py` with `BATCH=7`, with `BATCH=12` and with `FEED=5 BATCH=128`: top token 5,271 of 5,271 each time, worst cosine 0.9999953, perplexity 27.27009 to 27.27010 against 27.27010. Only `FEED=5 BATCH=128` runs the new attention: with a batch size under about 45 its scratch memory doesn't fit and the old kernel runs, which a second reading of the code noticed.
+- **Written text:** `tests/cards:write`, 32 tokens for each of 24 prompts: the same tokens as before, which are those of the official code. `tests/cards:back`: all checks pass.
+- **Long chat:** 1,100 tokens after a prompt of 3,686, so that the sliding memory moves meanwhile: the same text with and without drafts, 24.4 → 37.6 tok/s.
+- **Server with `--draft ngram --draft-k 4`:** Muse Glimmer `check_muse_glimmer_server.py` 6 of 6, `check_tools.py` 22 of 22, `check_server.py` 44 of 44 (`--ctx-size 32768`). Qwen4 `check_server.py` 44 of 44. The accuracy checks of Qwen4 and NemoChonk were not run again: none of their matrices outside of the experts is `Q4_K`, and the attention is Muse Glimmer's own.
+- **Dropped:** a longer draft (7 instead of 4 tokens: 41.2 against 39.9 tok/s on code, nothing elsewhere), the new kernel for a single vector (within 3%), `__ldg` for the inputs (no gain).
+- **Left:** nothing above about 3% for a typical question among the kernel ideas. More lent blocks are estimated at 5% for reading only (`docs/KERNEL_PLAN.md`, section 0b). A draft model for ordinary text is estimated at up to a quarter more (`docs/SPEEDUPS.md`, at the end), not measured, and the owner decided against draft models on 2026-12-22.
+
+### All documents compared with the code (2026-12-23)
+- Every `.md` file but the backups, `docs/RATTLE_CHEATSHEET.md`, `docs/HOST_PROBE.md`, `docs/MISMATCH.md` and `docs/inventory/` was compared with the run scripts, `rattlenode --help`, the model folder and `docs/BENCHMARKS.md`. The cheat sheet was only read at its start, and the other three are records of a date and stay as they are. No model was run.
+- **Corrected:** `README.md` said that every script's chats can have 65,536 tokens and that the batch is 1,024 (Muse Glimmer: 32,768 and 512), and had no speeds. `PROJECT.md` had no table for Muse Glimmer and still listed the trial of `--batch-size 2048`, which was done on 2026-12-22. `PROMPT.md` and this file had old free disk space, and this file's decisions lacked the one against draft models.
+- **Corrected:** `docs/FEATURES.md` listed huge memory pages as missing. They have been used for weights that stay in RAM since 2026-12-22 (`engine/shards/src/all.rt`), so 79 features work and 213 are missing. The tables were counted again.
+- **Added:** 13 scripts that `docs/BUILD.md` didn't mention, the two plans and the two mismatch reports in the map of `AGENTS.md`, and notes at the top of older documents that say what has changed since.
+- `main` has one commit that this branch lacks, the owner's working rule in `AGENTS.md` (`9052661`). It comes in with the merge.
+- **Checks:** `tools/check_docs.py` OK, `tools/check_ffi.py` 68 of 68.

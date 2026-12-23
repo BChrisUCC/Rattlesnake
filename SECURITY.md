@@ -1,6 +1,6 @@
 # Security
 
-**Status: v1.0 + post-v1.0 (2026-12-22).** `tools/check_server.py` checks the rules for the network on the running server,
+**Status: v1.0 + post-v1.0 (2026-12-23).** `tools/check_server.py` checks the rules for the network on the running server,
 `tools/check_tools.py` checks OpenAI/Anthropic tool-calling validation and refusals,
 `tools/check_features.py` checks the API key, that a client that leaves doesn't keep the model busy, and that unsupported fields are refused,
 `tools/fuzz_server.py` sends it damaged requests, and `tools/check_bad_models.py` gives the program damaged model files.
@@ -14,7 +14,7 @@
 - **Model files are untrusted input.** The parser refuses truncated, overlapping, out-of-range or oversized headers
   before it allocates, and names any unsupported quant type. Parsers get proofs and fuzzing.
 - **Chat input and tool payloads are untrusted text.** They must never turn into control tokens. Qwen4's official encoder and
-  NemoChonk's Tekken encoder separate control tokens from data; tool names are restricted to `[A-Za-z0-9_.-]{1,128}` and
+  NemoChonk's Tekken encoder separate control tokens from data, and Muse Glimmer's format breaks up `<|` in them as its template does; tool names are restricted to `[A-Za-z0-9_.-]{1,128}` and
   duplicates are rejected; tool declarations, tool arguments, and tool results are parsed through the AnTT-proven
   `engine/json` parser (nesting cap 64) and serialized as data text rather than control tokens.
   `strict: true` tool schemas are compiled through the AnTT-proven `engine/grammar` crate with hard caps (depth 32,

@@ -1,7 +1,8 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 //! `experts THREADS COUNT SECONDS`: experts with random Q4_K weights, as large as Qwen4's. Compares the dispatcher with a
-//! plain loop, then measures how long a token's experts take when 1 to 8 of them are computed on the CPU.
+//! plain loop, then measures how long a token's experts take when 1 to 8 of them are computed on the CPU, and the same for experts
+//! with MXFP4 weights as large as NemoChonk's.
 
 use compute::{Expert, Matrix, Workers};
 use gguf::Quant;
@@ -23,6 +24,41 @@ fn matrices(state: &mut u64, columns: usize, rows: usize, count: usize) -> Vec<M
         bytes.extend_from_slice(&(random(state) & 0xb7ff_b7ff_b7ff_b7ff).to_le_bytes());
     }
     Matrix::several(Quant::Q4K, columns, rows, count, bytes)
+}
+
+/// The same with MXFP4: a block of 32 weights is an exponent and 16 bytes.
+fn small_floats(state: &mut u64, columns: usize, rows: usize, count: usize) -> Vec<Matrix> {
+    let blocks = columns / 32 * rows * count;
+    let mut bytes = Vec::with_capacity(blocks * 17);
+    for _ in 0..blocks {
+        bytes.push(120);
+        bytes.extend_from_slice(&random(state).to_le_bytes());
+        bytes.extend_from_slice(&random(state).to_le_bytes());
+    }
+    Matrix::several(Quant::Mxfp4, columns, rows, count, bytes)
+}
+
+/// How long it takes when 1 to 8 experts are missing. No expert is used twice until all were.
+fn measure(workers: &mut Workers, experts: &[Arc<Expert>], x: &[f32], seconds: f64) {
+    let hidden = x.len();
+    let pick = |number: usize| -> Result<Arc<Expert>, ()> { Ok(experts[number % experts.len()].clone()) };
+    let first = &experts[0];
+    let matrices = if first.gate.is_some() { 3 } else { 2 };
+    for missing in [1, 2, 4, 8] {
+        let start = Instant::now();
+        let mut rounds = 0;
+        let mut at = 0;
+        let mut out = vec![0.0f32; hidden];
+        while start.elapsed().as_secs_f64() < seconds {
+            let uses: Vec<(usize, usize, f32)> = (at..at + missing).map(|number| (number, 0, 0.1)).collect();
+            workers.add_chosen(&uses, pick, x, &mut out, hidden).unwrap();
+            at += missing;
+            rounds += 1;
+        }
+        let each = start.elapsed().as_secs_f64() / rounds as f64;
+        let weights = (matrices * hidden * first.up.rows * missing) as f64;
+        println!("    {missing} experts: {:.0} microseconds, {:.1} billion weights/s", each * 1e6, weights / each / 1e9);
+    }
 }
 
 fn unpacked(matrix: &Matrix) -> Vec<Vec<f32>> {
@@ -78,19 +114,12 @@ fn main() {
         std::process::exit(1);
     }
 
-    for missing in [1, 2, 4, 8] {
-        let start = Instant::now();
-        let mut rounds = 0;
-        let mut at = 0;
-        let mut out = vec![0.0f32; hidden];
-        while start.elapsed().as_secs_f64() < seconds {
-            let uses: Vec<(usize, usize, f32)> = (at..at + missing).map(|number| (number, 0, 0.1)).collect();
-            workers.add_chosen(&uses, pick, &x[..hidden], &mut out, hidden).unwrap();
-            at += missing;
-            rounds += 1;
-        }
-        let each = start.elapsed().as_secs_f64() / rounds as f64;
-        let weights = (3 * hidden * size * missing) as f64;
-        println!("    {missing} experts: {:.0} microseconds, {:.1} billion weights/s", each * 1e6, weights / each / 1e9);
-    }
+    measure(&mut workers, &experts, &x[..hidden], seconds);
+
+    let (latent, size) = (768, 4096);
+    let ups = small_floats(&mut state, latent, size, count / 2);
+    let downs = small_floats(&mut state, size, latent, count / 2);
+    let experts: Vec<Arc<Expert>> = ups.into_iter().zip(downs).map(|(up, down)| Arc::new(Expert { gate: None, up, down })).collect();
+    println!("MXFP4, {latent} times {size}:");
+    measure(&mut workers, &experts, &vec![0.01; latent], seconds);
 }

@@ -1,4 +1,5 @@
 // The parts of the layers that aren't products with packed matrices. `n` is always the number of tokens.
+#include "formats.h"
 #include "parts.h"
 
 // Divides each run of `size` by the root of its mean square. The weights repeat after `groups` runs.
@@ -22,6 +23,48 @@ __global__ void mix_low(const float *both, float *low, float *shares, int rank, 
     if (shares && threadIdx.x < streams) shares[(size_t)blockIdx.x * streams + threadIdx.x] = 2.0f * sigmoid(own[rank + threadIdx.x] * by);
 }
 
+// `multiply_q80split<1, true>` and then `mix_low` in one kernel, with the same bits: any change there belongs here too. A block
+// has two rows, which share the loads of the vector, four times the bytes of a row's weights. `rows` is `rank`, or `rank` and `streams` with shares.
+__global__ void mix_down(const uint8_t *__restrict__ weights, int blocks, const float *__restrict__ x, float *__restrict__ low, float *__restrict__ shares, int rows, int rank, int streams) {
+    constexpr int ROWS = 2;
+    __shared__ float share[ROWS][8];
+    int warp = threadIdx.x / 32, lane = threadIdx.x & 31, first = blockIdx.x * ROWS;
+    size_t size = (size_t)blocks * 34;
+    const uint8_t *own = weights + first * size;
+    float sum[ROWS] = {};
+    for (int g = threadIdx.x; g < blocks * 4; g += 256) {
+        float4 a = ((const float4 *)x)[2 * g], b = ((const float4 *)x)[2 * g + 1];
+        uint2 nums[ROWS];
+        float scales[ROWS];
+        // All loads first, so that no row waits for the one before.
+        #pragma unroll
+        for (int k = 0; k < ROWS; k++) if (first + k < rows) {
+            nums[k] = ((const uint2 *)(own + k * size))[g];
+            scales[k] = half_at(own + k * size + blocks * 32 + (g >> 2) * 2);
+        }
+        #pragma unroll
+        for (int k = 0; k < ROWS; k++) if (first + k < rows) {
+            uint2 q = nums[k];
+            float scale = scales[k], d0 = fmaf((float)(int8_t)(q.x >> 24), a.w, fmaf((float)(int8_t)(q.x >> 16), a.z, fmaf((float)(int8_t)(q.x >> 8), a.y, (float)(int8_t)(q.x) * a.x)));
+            float d1 = fmaf((float)(int8_t)(q.y >> 24), b.w, fmaf((float)(int8_t)(q.y >> 16), b.z, fmaf((float)(int8_t)(q.y >> 8), b.y, (float)(int8_t)(q.y) * b.x)));
+            sum[k] = fmaf(scale, d0 + d1, sum[k]);
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < ROWS; k++) {
+        sum[k] = warp_sum(sum[k]);
+        if (lane == 0) share[k][warp] = sum[k];
+    }
+    __syncthreads();
+    int k = threadIdx.x, row = first + k;
+    if (k >= ROWS || row >= rows) return;
+    float all = share[k][0];
+    for (int w = 1; w < 8; w++) all += share[k][w];
+    float v = all * (1.0f / streams);
+    if (row < rank) low[row] = v * sigmoid(v);
+    else shares[row - rank] = 2.0f * sigmoid(v);
+}
+
 __global__ void mix_sum(const float *gates, const float *normed, float *out, int streams, int hidden) {
     size_t at = (size_t)blockIdx.y * streams * hidden;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < hidden; i += gridDim.x * blockDim.x) {
@@ -31,10 +74,83 @@ __global__ void mix_sum(const float *gates, const float *normed, float *out, int
     }
 }
 
+// `multiply_q80split` for one vector and then `mix_sum` in one kernel, with the same bits: any change there belongs here too. A warp has the
+// STREAMS rows whose results are added, so it loads the vector once for them, and needs no memory in between. A block has 8 warps.
+template <int STREAMS>
+__global__ void mix_up(const uint8_t *__restrict__ weights, int blocks, const float *__restrict__ low, const float *__restrict__ normed, float *__restrict__ out, int hidden) {
+    int i = blockIdx.x * 8 + threadIdx.x / LANES, lane = threadIdx.x % LANES;
+    if (i >= hidden) return;
+    size_t size = (size_t)blocks * 34;
+    float sums[STREAMS] = {}, others[STREAMS];
+    #pragma unroll
+    for (int s = 0; s < STREAMS; s++) others[s] = lane ? 0.0f : normed[s * hidden + i];
+    for (int g = lane; g < blocks * 4; g += LANES) {
+        float4 a = ((const float4 *)low)[2 * g], b = ((const float4 *)low)[2 * g + 1];
+        uint2 nums[STREAMS];
+        float scales[STREAMS];
+        // All loads first, so that no row waits for the one before.
+        #pragma unroll
+        for (int s = 0; s < STREAMS; s++) {
+            const uint8_t *own = weights + (size_t)(s * hidden + i) * size;
+            nums[s] = ((const uint2 *)own)[g];
+            scales[s] = half_at(own + blocks * 32 + (g >> 2) * 2);
+        }
+        #pragma unroll
+        for (int s = 0; s < STREAMS; s++) {
+            uint2 q = nums[s];
+            float d0 = fmaf((float)(int8_t)(q.x >> 24), a.w, fmaf((float)(int8_t)(q.x >> 16), a.z, fmaf((float)(int8_t)(q.x >> 8), a.y, (float)(int8_t)(q.x) * a.x)));
+            float d1 = fmaf((float)(int8_t)(q.y >> 24), b.w, fmaf((float)(int8_t)(q.y >> 16), b.z, fmaf((float)(int8_t)(q.y >> 8), b.y, (float)(int8_t)(q.y) * b.x)));
+            sums[s] = fmaf(scales[s], d0 + d1, sums[s]);
+        }
+    }
+    float sum = 0;
+    #pragma unroll
+    for (int s = 0; s < STREAMS; s++) sum += sigmoid(warp_sum(sums[s])) * others[s];
+    if (lane == 0) out[i] = sum * (1.0f / STREAMS);
+}
+
 __global__ void inject(float *streams_of, const float *results, const float *shares, int streams, int hidden) {
     float share = shares[(size_t)blockIdx.y * streams + blockIdx.x];
     float *to = streams_of + ((size_t)blockIdx.y * streams + blockIdx.x) * hidden;
     for (int i = blockIdx.z * blockDim.x + threadIdx.x; i < hidden; i += gridDim.z * blockDim.x) to[i] = fmaf(results[(size_t)blockIdx.y * hidden + i], share, to[i]);
+}
+
+// `inject` and then `norm` of the streams in one kernel, for one token, with the same bits: a block has as many threads as for `norm`.
+__global__ void inject_norm(float *streams_of, const float *results, const float *shares, const float *weights, float *out, int size, float epsilon) {
+    __shared__ float share[16];
+    size_t at = (size_t)blockIdx.x * size;
+    float part = shares[blockIdx.x], sum = 0;
+    for (int i = threadIdx.x; i < size; i += blockDim.x) {
+        float v = fmaf(results[i], part, streams_of[at + i]);
+        streams_of[at + i] = v;
+        sum = fmaf(v, v, sum);
+    }
+    float by = 1.0f / sqrtf(block_sum(sum, share) / size + epsilon);
+    for (int i = threadIdx.x; i < size; i += blockDim.x) out[at + i] = streams_of[at + i] * by * weights[at + i];
+}
+
+// The same for at most AHEAD numbers a thread, with all of a thread's loads at once, since they don't wait for each other.
+template <int AHEAD>
+__global__ void inject_norm_ahead(float *streams_of, const float *results, const float *shares, const float *weights, float *out, int size, float epsilon) {
+    __shared__ float share[16];
+    size_t at = (size_t)blockIdx.x * size;
+    float part = shares[blockIdx.x], sum = 0, v[AHEAD], r[AHEAD], w[AHEAD];
+    #pragma unroll
+    for (int u = 0; u < AHEAD; u++) {
+        int i = threadIdx.x + u * blockDim.x;
+        if (i < size) { v[u] = streams_of[at + i]; r[u] = results[i]; w[u] = weights[at + i]; }
+    }
+    #pragma unroll
+    for (int u = 0; u < AHEAD; u++) {
+        int i = threadIdx.x + u * blockDim.x;
+        if (i < size) { v[u] = fmaf(r[u], part, v[u]); streams_of[at + i] = v[u]; sum = fmaf(v[u], v[u], sum); }
+    }
+    float by = 1.0f / sqrtf(block_sum(sum, share) / size + epsilon);
+    #pragma unroll
+    for (int u = 0; u < AHEAD; u++) {
+        int i = threadIdx.x + u * blockDim.x;
+        if (i < size) out[at + i] = v[u] * by * w[u];
+    }
 }
 
 // Each thread has one channel. `recent` holds the inputs of the (kernel - 1) * step tokens before, the oldest first.
@@ -401,6 +517,59 @@ __global__ void collect(const uint32_t *cache, const uint32_t *chosen, const flo
     for (int h = 0; h < shared; h++) parts[(((size_t)token * heads + kv * shared + h) * gridDim.x + blockIdx.x) * size + i] = sums[h];
 }
 
+// `match` and `collect` for one token, with the same bits. The ones above keep most of the card idle then: they have a few blocks, whose
+// threads load one number after another and wait for each. Loads that don't depend on each other overlap on both cards (sm_60 and sm_86),
+// so these have more blocks, and load several numbers before they compute. The order of the sums must stay as above.
+// A warp has one key, and loads all queries that share it.
+template <int KIND, int SHARED>
+__global__ void match_one(const float *__restrict__ queries, const uint32_t *__restrict__ cache, const uint32_t *__restrict__ list, float *__restrict__ weights,
+                          int tokens, int size, int capacity, int group, int room, int gated) {
+    int j = blockIdx.x * (blockDim.x / LANES) + threadIdx.x / LANES, kv = blockIdx.y, lane = threadIdx.x % LANES;
+    int at = chosen_at(list, j, tokens, group);
+    if (at < 0) return;
+    const uint32_t *key = cache + ((size_t)kv * capacity + at) * kv_words(KIND, size);
+    float root = 1.0f / sqrtf((float)size), sums[SHARED] = {};
+    for (int i = lane; i < size / 4; i += LANES) {
+        float4 a = kv_four<KIND>(key, size, i), b[SHARED];
+        #pragma unroll
+        for (int h = 0; h < SHARED; h++) b[h] = ((const float4 *)(queries + (size_t)(kv * SHARED + h) * (1 + gated) * size))[i];
+        #pragma unroll
+        for (int h = 0; h < SHARED; h++) sums[h] = fmaf(a.w, b[h].w, fmaf(a.z, b[h].z, fmaf(a.y, b[h].y, fmaf(a.x, b[h].x, sums[h]))));
+    }
+    #pragma unroll
+    for (int h = 0; h < SHARED; h++) {
+        sums[h] = warp_sum(sums[h]);
+        if (lane == 0) weights[(size_t)(kv * SHARED + h) * room + j] = sums[h] * root;
+    }
+}
+
+// A block has blockDim.x of the `size` numbers. AHEAD has to divide KEYS.
+template <int KIND, int SHARED, int AHEAD>
+__global__ void collect_one(const uint32_t *__restrict__ cache, const uint32_t *__restrict__ list, const float *__restrict__ weights, float *__restrict__ parts,
+                            int tokens, int size, int capacity, int group, int room, int count) {
+    __shared__ float own[SHARED][KEYS];
+    __shared__ int places[KEYS];
+    int kv = blockIdx.y, first = blockIdx.x * KEYS, tid = threadIdx.x, i = blockIdx.z * blockDim.x + tid;
+    for (int at = tid; at < KEYS * SHARED; at += blockDim.x) own[at / KEYS][at % KEYS] = weights[(size_t)(kv * SHARED + at / KEYS) * room + first + at % KEYS];
+    for (int j = tid; j < KEYS; j += blockDim.x) places[j] = chosen_at(list, first + j, tokens, group);
+    __syncthreads();
+    float sums[SHARED] = {};
+    for (int j = 0; j < KEYS && places[j] >= 0; j += AHEAD) {
+        float values[AHEAD];
+        #pragma unroll
+        for (int u = 0; u < AHEAD; u++) {
+            int at = places[j + u];
+            values[u] = at >= 0 ? kv_one<KIND>(cache + ((size_t)kv * capacity + at) * kv_words(KIND, size), size, i) : 0.0f;
+        }
+        #pragma unroll
+        for (int u = 0; u < AHEAD; u++) if (places[j + u] >= 0)
+            #pragma unroll
+            for (int h = 0; h < SHARED; h++) sums[h] = fmaf(own[h][j + u], values[u], sums[h]);
+    }
+    #pragma unroll
+    for (int h = 0; h < SHARED; h++) parts[((size_t)(kv * SHARED + h) * count + blockIdx.x) * size + i] = sums[h];
+}
+
 __global__ void gather(const float *parts, const float *queries, float *out, int heads, int size, int count, int gated) {
     size_t head = (size_t)blockIdx.y * heads + blockIdx.x;
     float sum = 0;
@@ -445,15 +614,52 @@ uint32_t shim_mix_low_last(const Allocation *both, const Allocation *low, uint32
     return cudaGetLastError();
 }
 
+// For one vector and a wide matrix of split Q8_0. All its rows are `rank`, and then `streams` if there are shares.
+static uint32_t start_mix_down(const Allocation *weights, const Packed *it, const Allocation *x, const Allocation *low, float *shares,
+                               uint32_t rank, uint32_t streams) {
+    REFUSE_IF(it->format != 108 || it->block_len != 32 || it->block_size != 34 || it->blocks < 64 || it->rows > 1024 || !it->rows || !streams)
+    START(weights)
+    mix_down<<<(it->rows + 1) / 2, 256>>>(place<uint8_t>(weights, it->at), it->blocks, F(x), F(low), shares, it->rows, rank, streams);
+    return cudaGetLastError();
+}
+
+uint32_t shim_mix_down(const Allocation *weights, const Packed *it, const Allocation *x, const Allocation *low, const Allocation *shares,
+                       uint32_t rank, uint32_t streams) {
+    REFUSE_IF(it->rows != (uint64_t)rank + streams)
+    return start_mix_down(weights, it, x, low, F(shares), rank, streams);
+}
+
+uint32_t shim_mix_down_last(const Allocation *weights, const Packed *it, const Allocation *x, const Allocation *low, uint32_t rank, uint32_t streams) {
+    REFUSE_IF(it->rows != rank)
+    return start_mix_down(weights, it, x, low, nullptr, rank, streams);
+}
+
 uint32_t shim_mix_sum(const Allocation *gates, const Allocation *normed, const Allocation *out, uint32_t n, uint32_t streams, uint32_t hidden) {
     START(gates)
     mix_sum<<<dim3(8, n), 256>>>(F(gates), F(normed), F(out), streams, hidden);
     return cudaGetLastError();
 }
 
+// For one vector and 4 streams. The matrix has a row for each number of each stream.
+uint32_t shim_mix_up(const Allocation *weights, const Packed *it, const Allocation *low, const Allocation *normed, const Allocation *out,
+                     uint32_t streams, uint32_t hidden) {
+    REFUSE_IF(it->format != 108 || it->block_len != 32 || it->block_size != 34 || !it->blocks || streams != 4 || it->rows != (uint64_t)streams * hidden)
+    START(weights)
+    mix_up<4><<<(hidden + 7) / 8, 256>>>(place<uint8_t>(weights, it->at), it->blocks, F(low), F(normed), F(out), hidden);
+    return cudaGetLastError();
+}
+
 uint32_t shim_inject(const Allocation *to, const Allocation *results, const Allocation *shares, uint32_t n, uint32_t streams, uint32_t hidden) {
     START(to)
     inject<<<dim3(streams, n, 8), 256>>>(F(to), F(results), F(shares), streams, hidden);
+    return cudaGetLastError();
+}
+
+uint32_t shim_inject_norm(const Allocation *to, const Allocation *results, const Allocation *shares, const Allocation *weights,
+                          const Allocation *out, uint32_t streams, uint32_t hidden, float epsilon) {
+    START(to)
+    if (hidden <= 2048) inject_norm_ahead<4><<<streams, 512>>>(F(to), F(results), F(shares), F(weights), F(out), hidden, epsilon);
+    else inject_norm<<<streams, 512>>>(F(to), F(results), F(shares), F(weights), F(out), hidden, epsilon);
     return cudaGetLastError();
 }
 
@@ -472,7 +678,7 @@ uint32_t shim_delta(const Allocation *qkv, const Allocation *projected, const Al
     REFUSE_IF(!key_heads)
     START(qkv)
     uint32_t wide = (2 * key_heads + value_heads) * size;
-    if (size == 128 && n >= 8) {
+    if (size == 128) {
         delta_reg<128><<<value_heads, 128>>>(F(qkv), F(projected) + wide, wide + value_heads * size, F(rates), F(memory), F(fade), F(bias),
                                              F(weights), F(out), n, key_heads, value_heads, epsilon);
     } else {
@@ -497,11 +703,12 @@ uint32_t shim_append(const Allocation *x, const Allocation *cache, uint32_t n, u
     return cudaGetLastError();
 }
 
-uint32_t shim_group_keys(const Allocation *x, const Allocation *weights, const Allocation *turns, const Allocation *groups,
+// `x` starts at the float `x_first`.
+uint32_t shim_group_keys(const Allocation *x, uint64_t x_first, const Allocation *weights, const Allocation *turns, const Allocation *groups,
                          const Allocation *sums, uint32_t n, uint32_t before, uint32_t size, uint32_t pairs, uint32_t group, uint32_t rooms, float epsilon) {
     REFUSE_IF(size % LANES || size > 1024 || !group || !rooms)
     START(x)
-    group_keys<<<1, size>>>(F(x), F(weights), F(turns), F(groups), F(sums), n, before, size, pairs, group, epsilon);
+    group_keys<<<1, size>>>(F(x) + x_first, F(weights), F(turns), F(groups), F(sums), n, before, size, pairs, group, epsilon);
     return cudaGetLastError();
 }
 
@@ -551,6 +758,22 @@ uint32_t shim_attend(const Allocation *queries, const Allocation *keys, const Al
         const uint32_t *list = U(chosen) + (size_t)done * (most + 1);
         float *to = F(out) + (size_t)done * heads * size;
         dim3 grid(count, kv_heads, here);
+        if (here == 1 && (shared == 8 || shared == 16)) {
+#define MATCH_ONE(KIND, SHARED) match_one<KIND, SHARED><<<dim3(count * KEYS / 4, kv_heads), 4 * LANES>>>(q, U(keys), list, F(weights), at + 1, size, capacity, group, room, gated)
+#define COLLECT_ONE(KIND, SHARED) collect_one<KIND, SHARED, 16><<<dim3(count, kv_heads, size / 128), 128>>>(U(values), list, F(weights), F(parts), at + 1, size, capacity, group, room, count)
+#define OF_KIND(kind, START_ONE)                                                                               \
+    if (kind == KV_F32) { if (shared == 8) START_ONE(KV_F32, 8); else START_ONE(KV_F32, 16); }                 \
+    else if (kind == KV_F16) { if (shared == 8) START_ONE(KV_F16, 8); else START_ONE(KV_F16, 16); }            \
+    else { if (shared == 8) START_ONE(KV_Q8, 8); else START_ONE(KV_Q8, 16); }
+            OF_KIND(key_kind, MATCH_ONE)
+            soften<<<dim3(heads, 1), 256>>>(list, F(weights), at, heads, group, most, room);
+            OF_KIND(value_kind, COLLECT_ONE)
+#undef OF_KIND
+#undef COLLECT_ONE
+#undef MATCH_ONE
+            gather<<<dim3(heads, 1), size>>>(F(parts), q, to, heads, size, count, gated);
+            continue;
+        }
 #define MATCH(KIND) match<KIND><<<grid, 256>>>(q, U(keys), list, F(weights), at, heads, shared, size, capacity, group, most, room, gated)
         if (key_kind == KV_F32) MATCH(KV_F32); else if (key_kind == KV_F16) MATCH(KV_F16); else MATCH(KV_Q8);
         soften<<<dim3(heads, here), 256>>>(list, F(weights), at, heads, group, most, room);
@@ -561,15 +784,16 @@ uint32_t shim_attend(const Allocation *queries, const Allocation *keys, const Al
     return cudaGetLastError();
 }
 
-uint32_t shim_store(const Allocation *x, const Allocation *cache, uint32_t n, uint32_t heads, uint32_t size, uint32_t before, uint32_t capacity,
+// `x` starts at the float `x_first`.
+uint32_t shim_store(const Allocation *x, uint64_t x_first, const Allocation *cache, uint32_t n, uint32_t heads, uint32_t size, uint32_t before, uint32_t capacity,
                     uint32_t kind, uint32_t words) {
     REFUSE_IF(size % 128 || size > 8192 || kind > KV_Q8 || words != kv_words(kind, size))
     START(x)
     dim3 grid(heads, n);
     uint32_t threads = size < 256 ? size : 256;
-    if (kind == KV_F32) store_coalesced<KV_F32><<<grid, threads>>>(F(x), U(cache), heads, size, before, capacity);
-    else if (kind == KV_F16) store_coalesced<KV_F16><<<grid, threads>>>(F(x), U(cache), heads, size, before, capacity);
-    else store<KV_Q8><<<grid, size / 32>>>(F(x), U(cache), heads, size, before, capacity);
+    if (kind == KV_F32) store_coalesced<KV_F32><<<grid, threads>>>(F(x) + x_first, U(cache), heads, size, before, capacity);
+    else if (kind == KV_F16) store_coalesced<KV_F16><<<grid, threads>>>(F(x) + x_first, U(cache), heads, size, before, capacity);
+    else store<KV_Q8><<<grid, size / 32>>>(F(x) + x_first, U(cache), heads, size, before, capacity);
     return cudaGetLastError();
 }
 

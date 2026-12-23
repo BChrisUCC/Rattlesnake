@@ -479,7 +479,14 @@ impl Workers {
                 for (part, result) in kept.parts.iter().zip(results.iter()) {
                     let (_, from, to) = &kept.experts[part.share];
                     let own = &kept.uses[*from..*to];
-                    turn(&result.lock().unwrap(), own.len(), part.first, |use_, row, value| out[own[use_].0 * width + row] += value);
+                    let result = result.lock().unwrap();
+                    if own.len() == 1 {
+                        // As for most experts while writing.
+                        let at = own[0].0 * width + part.first;
+                        for (out, &value) in out[at..at + result.len()].iter_mut().zip(result.iter()) { *out += value; }
+                    } else {
+                        turn(&result, own.len(), part.first, |use_, row, value| out[own[use_].0 * width + row] += value);
+                    }
                 }
                 break;
             }
@@ -490,7 +497,13 @@ impl Workers {
             for (part, result) in kept.parts.iter().zip(results.iter()) {
                 let (_, from, to) = &kept.experts[part.share];
                 let inner = &mut self.inner;
-                turn(&result.lock().unwrap(), to - from, part.first, |use_, row, value| inner[(from + use_) * size + row] = value);
+                let result = result.lock().unwrap();
+                if to - from == 1 {
+                    let at = from * size + part.first;
+                    inner[at..at + result.len()].copy_from_slice(&result);
+                } else {
+                    turn(&result, to - from, part.first, |use_, row, value| inner[(from + use_) * size + row] = value);
+                }
             }
             drop(results);
             refill(&mut kept.inner, &self.inner, size);

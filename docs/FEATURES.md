@@ -1,6 +1,6 @@
 # Every feature of inference engines
 
-What the engines of others can do, and where Rattlesnake stands. As of 2026-12-22. This is the list that further work follows.
+What the engines of others can do, and where Rattlesnake stands. As of 2026-12-23. This is the list that further work follows.
 
 It comes from reading the descriptions of the 36 engines named in the tables. None of them was tried, and an engine without a name in a row can still have the feature. The state of Rattlesnake comes from its own code and checks.
 
@@ -8,9 +8,9 @@ The rule stays: a field works and has a check, or it is refused with a clear mes
 
 | State | Features | Meaning |
 |---|---|---|
-| Works | 78 | Here |
+| Works | 79 | Here |
 | Partly | 8 | A part is here, the note says which |
-| Missing | 214 | Could be built |
+| Missing | 213 | Could be built |
 | Dropped | 5 | The owner decided against models that guess ahead on 2026-12-22 |
 | Doesn't fit | 17 | Needs other hardware, several computers or another system than the specification names |
 
@@ -29,7 +29,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 8 | Watching and running it | 18 | Useful once other people or computers use it |
 | 9 | Apps and tools | 22 | Not part of the engine itself. Other programs already do much of it |
 | 10 | Adapters | 8 | Only useful with adapters made for these three models, which nobody has looked for yet |
-| 11 | Speed trials | 29 | Beside the rest. Each stays only if it measures faster |
+| 11 | Speed trials | 28 | Beside the rest. Each stays only if it measures faster |
 
 `PROMPT.md` leaves out several of these today (free JSON answers, several answers at once, chats on disk, pictures, LoRA, formats other than GGUF, access from other computers). They need the owner's yes before they are built.
 
@@ -107,7 +107,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 4.2 | Experts that move as use changes | llama.cpp, Strata, Basalt, KTransformers | Works |  |  |
 | 4.3 | Expert copies that overlap with computing | Strata, Basalt | Works |  |  |
 | 4.4 | The processor computes experts that aren't on a card | llama.cpp, Strata, Basalt, KTransformers | Works |  |  |
-| 4.5 | Whole blocks on the processor | llama.cpp, KoboldCpp, Ollama, LM Studio | Works |  | Muse Glimmer |
+| 4.5 | Whole blocks on the processor | llama.cpp, KoboldCpp, Ollama, LM Studio | Works |  | Muse Glimmer's `UD-Q6_K_XL` file. `UD-Q4_K_XL` fits on the cards |
 | 4.6 | The user chooses the place of each layer or tensor | llama.cpp, KoboldCpp, LM Studio | Missing | 4 | Only the tests can |
 | 4.7 | A saved profile of the busy experts for the next start | Strata, Basalt | Missing | 11 | Would make the first minutes faster |
 | 4.8 | Expert prefetch from a guess of the next layer | Strata, KTransformers | Missing | 11 |  |
@@ -121,7 +121,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 4.16 | Only the active neurons on the card | PowerInfer | Doesn't fit |  | Needs models with ReLU |
 | 4.17 | Fast cores chosen, threads pinned | llama.cpp, Strata, KTransformers | Works |  | `--cores` |
 | 4.18 | Several processors (NUMA) | llama.cpp, KTransformers, vLLM | Doesn't fit |  | This computer has one |
-| 4.19 | Huge memory pages | Strata, KTransformers | Missing | 11 |  |
+| 4.19 | Huge memory pages | Strata, KTransformers | Works |  | For weights that stay in RAM |
 
 ## 5. Remembered text (KV cache)
 | Nr. | Feature | Seen in | Here | Group | Note |
@@ -170,7 +170,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 ## 7. Guessing tokens ahead
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
-| 7.1 | Guesses from earlier text (n-gram) | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, Basalt | Works |  | `--draft ngram` |
+| 7.1 | Guesses from earlier text (n-gram) | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, Basalt | Works |  | `--draft ngram`, on in the run scripts of Qwen4 and Muse Glimmer |
 | 7.2 | Guess length that adapts | llama.cpp, Strata, Infernix, Basalt | Works |  |  |
 | 7.3 | Guesses from other requests and from saved files | llama.cpp, vLLM | Missing | 11 |  |
 | 7.4 | Guesses while a grammar limits the answer | llama.cpp, vLLM, Frink | Missing | 11 | Paused today |

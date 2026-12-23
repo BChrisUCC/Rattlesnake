@@ -8,7 +8,8 @@
 //! With ON=cpu in the environment it runs on the CPU alone.
 //! It counts the requests for memory after the first 8 new tokens of each text. There should be none.
 //! The variable SCORES names a file for all scores after each text and after its last new token.
-//! With `time` it measures each part of the pass after the first 8 new tokens of a text.
+//! With `time` it measures each part of the pass after the first 8 new tokens of a text, and with `read` each part while a text is read.
+//! The timer waits for the card after each part, so nothing overlaps while it runs.
 
 use cards::{Kept, CardError, Engine, MuseGlimmer, NemoChonk, Qwen4, Split};
 use compute::Workers;
@@ -105,17 +106,26 @@ fn run<E: Engine>(paths: &[String], args: &[String]) -> Result<(), CardError> {
     for line in std::fs::read_to_string(&args[3]).unwrap().lines() {
         let ids: Vec<u32> = line.split_whitespace().map(|word| word.parse().unwrap()).collect();
         let mut sequence = cards.sequence().unwrap();
+        let reads = args.len() > 10 && args[10] == "read";
+        if reads { cards.counts().time(); }
         let start = Instant::now();
         cards.read(&mut workers, &mut sequence, &ids, false, &mut Nothing).unwrap();
         read += ids.len();
-        reading += start.elapsed().as_secs_f64();
+        let took = start.elapsed().as_secs_f64();
+        reading += took;
+        if let (true, Some(timer)) = (reads, cards.counts().timer.take()) {
+            eprintln!("{} tokens in {:.0} ms", ids.len(), took * 1000.0);
+            for (part, seconds) in &timer.parts {
+                eprintln!("{part}: {:.1} ms", seconds * 1000.0);
+            }
+        }
         seen.extend(cards.scores().iter().flat_map(|score| score.to_le_bytes()));
         let mut tokens = Vec::with_capacity(number(4) + 1);
         tokens.push(best(cards.scores()));
         let mut before = 0;
         let start = Instant::now();
         while tokens.len() < number(4) {
-            if args.len() > 10 && tokens.len() == 8 { cards.counts().time(); }
+            if args.len() > 10 && args[10] == "time" && tokens.len() == 8 { cards.counts().time(); }
             if tokens.len() == 8 { before = REQUESTS.load(Ordering::Relaxed); }
             let last = [tokens[tokens.len() - 1]];
             cards.read(&mut workers, &mut sequence, &last, false, &mut Nothing).unwrap();

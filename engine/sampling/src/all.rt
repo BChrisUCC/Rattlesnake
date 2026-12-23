@@ -1,5 +1,7 @@
 #![dialect(Rust)]
 
+use std::simd::prelude::*;
+
 /// The filters apply in the order of the fields, as in Hugging Face's library.
 #[derive(Clone, Copy)]
 pub struct Settings {
@@ -44,6 +46,35 @@ fn clear_seen(seen_bits: &mut [u64], seen_touched: &mut Vec<usize>) {
         seen_bits[w] = 0;
     }
     seen_touched.clear();
+}
+
+/// The first of the greatest scores, 32 at a time. Nothing if none is a number above minus infinity.
+fn first_best(scores: &[f32]) -> Option<u32> {
+    let mut bests = [f32x8::splat(f32::NEG_INFINITY); 4];
+    let parts = scores.chunks_exact(32);
+    let mut best = f32::NEG_INFINITY;
+    for &score in parts.remainder() {
+        if score > best { best = score; }
+    }
+    for part in parts {
+        for i in 0..4 {
+            let some = f32x8::from_slice(&part[8 * i..8 * i + 8]);
+            // Not true for what isn't a number.
+            bests[i] = some.simd_gt(bests[i]).select(some, bests[i]);
+        }
+    }
+    for some in bests {
+        for score in some.to_array() {
+            if score > best { best = score; }
+        }
+    }
+    if best == f32::NEG_INFINITY { return None; }
+    let wanted = f32x8::splat(best);
+    let mut at = 0;
+    while at + 8 <= scores.len() && !f32x8::from_slice(&scores[at..at + 8]).simd_eq(wanted).any() {
+        at += 8;
+    }
+    scores[at..].iter().position(|&score| score == best).map(|more| (at + more) as u32)
 }
 
 /// Puts what `probabilities` gives into `room.kept`, optionally restricting candidates to `allow_bits`.
@@ -340,6 +371,9 @@ impl Sampler {
     pub fn pick_with_mask(&mut self, scores: &[f32], before: &[u32], allow_bits: Option<&[u64]>) -> Option<u32> {
         let temp = if self.settings.temperature.is_nan() { 0.0 } else { self.settings.temperature };
         if temp <= 0.0 && self.settings.repetition_penalty == 1.0 {
+            if allow_bits.is_none() {
+                return first_best(scores);
+            }
             let mut best: Option<(u32, f32)> = None;
             for (token, &score) in scores.iter().enumerate() {
                 if let Some(bits) = allow_bits {

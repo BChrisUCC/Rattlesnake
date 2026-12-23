@@ -1,5 +1,8 @@
 # Feasibility, Milestone 0
 
+**What came of it (2026-12-23):** the engine writes 70 to 77 tok/s with Qwen4 and 44 to 49 with NemoChonk (`docs/BENCHMARKS.md`). NemoChonk is above the bound of 36 below, since the
+bound assumes that experts are used evenly, and the cache holds the busy ones. The text below is the estimate of 2026-12-18, unchanged. Muse Glimmer came later and isn't in it.
+
 Made by `tools/probe/feasibility.py` from the two GGUF inventories. **These are upper bounds, not predictions.**
 Each weight byte that a token touches is charged to the memory that holds it, and compute, synchronisation and
 attention over the KV cache are free. RAM, disk, VRAM and PCIe speeds and free VRAM were measured (`HOST_PROBE.md`).

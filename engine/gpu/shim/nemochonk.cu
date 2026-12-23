@@ -16,6 +16,40 @@ __global__ void read_streams(const float *streams_of, const float *shares, const
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) to[i] = to[i] * by * weights[i];
 }
 
+// The same for up to EACH numbers a thread, with the same bits: all loads at once, since they don't wait for each other, and the
+// sums stay in registers.
+template <int STREAMS, int EACH>
+__global__ void read_streams_ahead(const float *__restrict__ streams_of, const float *__restrict__ shares, const float *__restrict__ weights, float *__restrict__ out, int hidden, float epsilon) {
+    __shared__ float share[16];
+    const float *from = streams_of + (size_t)blockIdx.x * STREAMS * hidden;
+    float *to = out + (size_t)blockIdx.x * hidden, squares = 0, v[EACH][STREAMS], w[EACH], by[STREAMS], sums[EACH];
+    #pragma unroll
+    for (int s = 0; s < STREAMS; s++) by[s] = shares[s];
+    #pragma unroll
+    for (int u = 0; u < EACH; u++) {
+        int i = threadIdx.x + u * blockDim.x;
+        if (i < hidden) {
+            #pragma unroll
+            for (int s = 0; s < STREAMS; s++) v[u][s] = from[s * hidden + i];
+            w[u] = weights[i];
+        }
+    }
+    #pragma unroll
+    for (int u = 0; u < EACH; u++) if (threadIdx.x + u * blockDim.x < hidden) {
+        float sum = 0;
+        #pragma unroll
+        for (int s = 0; s < STREAMS; s++) sum = fmaf(v[u][s], by[s], sum);
+        sums[u] = sum;
+        squares = fmaf(sum, sum, squares);
+    }
+    float scale = 1.0f / sqrtf(block_sum(squares, share) / hidden + epsilon);
+    #pragma unroll
+    for (int u = 0; u < EACH; u++) {
+        int i = threadIdx.x + u * blockDim.x;
+        if (i < hidden) to[i] = sums[u] * scale * w[u];
+    }
+}
+
 // Each stream keeps a part of itself and takes a part of the result.
 __global__ void write_streams(float *streams_of, const float *results, const float *keeps, const float *takes, int streams, int hidden) {
     float keep = keeps[blockIdx.x], take = takes[blockIdx.x];
@@ -254,7 +288,8 @@ extern "C" {
 uint32_t shim_read_streams(const Allocation *from, const Allocation *shares, const Allocation *weights, const Allocation *out, uint32_t n,
                            uint32_t streams, uint32_t hidden, float epsilon) {
     START(from)
-    read_streams<<<n, 512>>>(F(from), F(shares), F(weights), F(out), streams, hidden, epsilon);
+    if (streams == 3 && hidden <= 6 * 512) read_streams_ahead<3, 6><<<n, 512>>>(F(from), F(shares), F(weights), F(out), hidden, epsilon);
+    else read_streams<<<n, 512>>>(F(from), F(shares), F(weights), F(out), streams, hidden, epsilon);
     return cudaGetLastError();
 }
 
@@ -284,10 +319,10 @@ uint32_t shim_delta_product(const Allocation *queries, const Allocation *keys, c
                             uint32_t value_size, uint32_t updates, float least, float epsilon) {
     REFUSE_IF(size % LANES || size > 256 || !value_size || size % value_size || !updates)
     START(queries)
-    if (size == 128 && value_size == 64 && n >= 8) {
+    if (size == 128 && value_size == 64) {
         delta_product_reg<128, 64><<<heads, 128>>>(F(queries), F(keys), F(values), F(gates), F(fades), F(corrects), F(memory), F(speed), F(bias), F(weights),
                                                    F(out), n, heads, updates, least, epsilon);
-    } else if (size == 128 && value_size == 128 && n >= 8) {
+    } else if (size == 128 && value_size == 128) {
         delta_product_reg<128, 128><<<heads, 128>>>(F(queries), F(keys), F(values), F(gates), F(fades), F(corrects), F(memory), F(speed), F(bias), F(weights),
                                                     F(out), n, heads, updates, least, epsilon);
     } else {

@@ -105,6 +105,22 @@ pub(crate) fn cut(cards: impl Iterator<Item = usize>) -> Option<usize> {
     found
 }
 
+/// How many blocks are read from the disk at the same time.
+pub(crate) const LOADERS: usize = 8;
+
+/// The order in which the blocks are loaded: each card's blocks are spread evenly over it. In their own order, those of the last card
+/// would all come at the end, and the disk would wait for the link to that card.
+pub(crate) fn load_order(places: &[Place]) -> Vec<usize> {
+    let mut order: Vec<(usize, usize)> = Vec::with_capacity(places.len());
+    for (number, place) in places.iter().enumerate() {
+        let all = places.iter().filter(|other| other.device == place.device).count();
+        let before = places[..number].iter().filter(|other| other.device == place.device).count();
+        order.push(((2 * before + 1) * 65536 / all, number));
+    }
+    order.sort_unstable_by_key(|&(at, number)| (at, number));
+    order.into_iter().map(|(_, number)| number).collect()
+}
+
 /// How many batches of `tokens` two cards can read at the same time, each a batch behind the other. A short one at the end doesn't
 /// count, since this computer may have to help with it.
 pub(crate) fn overlapping(tokens: usize, batch: usize) -> usize {
@@ -145,6 +161,9 @@ pub trait Engine: Sized {
     fn snap_save(&self, sequence: &Self::Sequence, snap: &mut Option<Self::Snap>) -> Result<(), CardError>;
     #[unconfined]
     fn snap_restore(&self, sequence: &mut Self::Sequence, snap: &Self::Snap) -> Result<(), CardError>;
+    /// Forgets all but the first `tokens` that were read since the snapshot, if the model can do that without reading them again. If it can't,
+    /// the answer is false, and nothing has changed. `scores` stays as it was.
+    fn keep_first(&self, _sequence: &mut Self::Sequence, _snap: &Self::Snap, _tokens: usize) -> bool { false }
     /// Of the first `tokens`, of which there has to be a mark too.
     #[unconfined]
     fn copy(&self, sequence: &Self::Sequence, tokens: usize) -> Result<Self::Copy, CardError>;

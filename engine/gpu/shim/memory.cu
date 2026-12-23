@@ -55,6 +55,37 @@ static cudaError_t ahead(int device, Ahead **made) {
     return cudaSuccess;
 }
 
+// For copies to the computer while kernels run: a stream of its own, and pinned memory with PLACES places.
+static constexpr size_t PLACE = 1 << 20;
+static constexpr uint32_t PLACES = 8;
+struct Early {
+    cudaStream_t stream;
+    uint8_t *in;
+    cudaEvent_t made, read[PLACES];
+    size_t len[PLACES];
+};
+static Early earlies[CARDS];
+
+static cudaError_t early(int device, Early **made) {
+    if (device < 0 || device >= CARDS) return cudaErrorInvalidDevice;
+    cudaError_t error = cudaSetDevice(device);
+    if (error) return error;
+    Early *e = *made = &earlies[device];
+    if (e->stream) return cudaSuccess;
+    Early fresh = {};
+    if ((error = cudaHostAlloc((void **)&fresh.in, PLACES * PLACE, cudaHostAllocDefault))) return error;
+    error = cudaEventCreateWithFlags(&fresh.made, cudaEventDisableTiming);
+    for (uint32_t i = 0; i < PLACES && !error; i++) error = cudaEventCreateWithFlags(&fresh.read[i], cudaEventDisableTiming);
+    // Without this flag, it would wait for the kernels.
+    if (!error) error = cudaStreamCreateWithFlags(&fresh.stream, cudaStreamNonBlocking);
+    if (error) {
+        cudaFreeHost(fresh.in);
+        return error;
+    }
+    *e = fresh;
+    return cudaSuccess;
+}
+
 // Makes the card current, and its pinned memory at the first use.
 static cudaError_t staging(int device, Staging **made) {
     if (device < 0 || device >= CARDS) return cudaErrorInvalidDevice;
@@ -238,6 +269,45 @@ uint32_t shim_read(const Allocation *from, uint64_t at, uint8_t *to, size_t len)
     }
     return error;
 }
+
+// The copies of `shim_early_copy` that follow wait for all that the card was told before, and kernels started later don't wait for them.
+uint32_t shim_early_begin(int32_t device) {
+    std::lock_guard<std::mutex> own(lock_of(device));
+    Early *e;
+    cudaError_t error = early(device, &e);
+    if (!error) error = cudaEventRecord(e->made, nullptr);
+    return error ? error : cudaStreamWaitEvent(e->stream, e->made, 0);
+}
+
+// Starts a copy to a place in pinned memory. The caller sees to it that no kernel writes to those bytes before `shim_early_end`.
+uint32_t shim_early_copy(const Allocation *from, uint64_t at, uint64_t len, uint32_t place) {
+    std::lock_guard<std::mutex> own(lock_of(from->device));
+    if (place >= PLACES || !len || len > PLACE) return cudaErrorInvalidValue;
+    Early *e;
+    cudaError_t error = early(from->device, &e);
+    if (error) return error;
+    e->len[place] = 0;
+    error = cudaMemcpyAsync(e->in + place * PLACE, (const void *)(from->address + at), len, cudaMemcpyDeviceToHost, e->stream);
+    if (!error) error = cudaEventRecord(e->read[place], e->stream);
+    if (!error) e->len[place] = len;
+    return error;
+}
+
+// Waits for the copy to this place, and so for the copies started before it. It has to have been this long.
+static uint32_t early_end(int32_t device, uint32_t place, void *to, size_t len) {
+    std::lock_guard<std::mutex> own(lock_of(device));
+    if (place >= PLACES) return cudaErrorInvalidValue;
+    Early *e;
+    cudaError_t error = early(device, &e);
+    if (error) return error;
+    if (e->len[place] != len) return cudaErrorInvalidValue;
+    if ((error = cudaEventSynchronize(e->read[place]))) return error;
+    memcpy(to, e->in + place * PLACE, len);
+    e->len[place] = 0; // each copy is read once, so a second read is an error and not old bytes
+    return 0;
+}
+uint32_t shim_early_end(int32_t device, uint32_t place, uint8_t *to, size_t len) { return early_end(device, place, to, len); }
+uint32_t shim_early_floats(int32_t device, uint32_t place, float *to, size_t len) { return early_end(device, place, to, len * 4); }
 
 uint32_t shim_copy(const Allocation *to, const Allocation *from) {
     if (to->device != from->device || to->len != from->len) return cudaErrorInvalidValue;

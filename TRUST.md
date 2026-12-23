@@ -1,6 +1,6 @@
 # What is proved, tested and trusted
 
-**Status: v1.0 + post-v1.0 (2026-12-21).** Update the first table whenever trust boundaries change (`python3 tools/check_docs.py` checks that every crate under `engine/` is listed). "Proved" means that `tools/build.sh //engine/...`
+**Status: v1.0 + post-v1.0 (2026-12-23).** Update the first table whenever trust boundaries change (`python3 tools/check_docs.py` checks that every crate under `engine/` is listed). "Proved" means that `tools/build.sh //engine/...`
 checks it. Every proved crate is also free of overflow, bad indices and other memory errors in our own code.
 
 | Part | Proved | Only tested |
@@ -15,10 +15,10 @@ checks it. Every proved crate is also free of overflow, bad indices and other me
 | `engine/tokenizer` | For any text: no bad index or overflow, each character and each piece ends after it starts and inside the text, and so does each control token that is found | That the tokens are the right ones (`tools/check_tokenizer.py`) |
 | `engine/math`, `engine/chat`, `engine/sampling`, `engine/qwen4` | Memory safety only. They are in Rattle's Rust dialect, where a bad index, a wrong length or an overflow stops the program | All numbers and tokens (`tools/check_math.py`, `check_chat.py`, `check_sampling.py`, `check_qwen4.py`, `check_generation.sh`) |
 | `engine/compute`, `engine/planner`, `engine/cache` | Memory safety only, in the Rust dialect. The planner counts every byte through the proved `engine/memory` budget | The dispatcher's numbers (`tests/compute`), the plans (`tools/check_plan.py`), the cache's choices (`tests/cache`) |
-| `engine/gpu`, memory on the cards | For each copy (`shim_write`, `shim_read`, `shim_write_ahead`) and on-card D2D snapshot copy (`shim_copy`), the device, offset and length fit in the buffer(s) before CUDA is called | That bytes come back the same from both cards (`tests/gpu`), plus `tools/check_ffi.py` (59/59 1:1 signature match between Rattle and CUDA shim, including 8 Muse Glimmer kernels) |
+| `engine/gpu`, memory on the cards | For each copy (`shim_write`, `shim_read`, `shim_write_ahead`) and on-card D2D snapshot copy (`shim_copy`), the device, offset and length fit in the buffer(s) before CUDA is called | That bytes come back the same from both cards (`tests/gpu`), plus `tools/check_ffi.py` (68/68 1:1 signature match between Rattle and CUDA shim, including 8 Muse Glimmer kernels) |
 | `engine/gpu`, kernels | Before each launch, that every buffer is as large as the kernel's contract says | The kernels themselves: bit-exact unpacking and products against numpy on both cards (`tools/check_kernels.py`), and the experts' kernels (including `MXFP4` INT8 Tensor Core grouped kernels on `sm_86`) against FP64 sums (`tools/check_experts.py`) |
 | `engine/cards` | Memory safety only, in the Rust dialect | The whole pass against the CPU pass (`tests/cards:compare`), and texts against the official code's (`tools/check_written.py`) |
-| `engine/reuse`, what is kept of earlier texts | Memory safety only, in the Rust dialect. The limit is checked with the proved `engine/memory` budget | That the scores are those of the whole text, and that the limit holds: random chats with a stand-in (`tests/reuse`), both models (`tests/cards:back`), and the server |
+| `engine/reuse`, what is kept of earlier texts | Memory safety only, in the Rust dialect. The limit is checked with the proved `engine/memory` budget | That the scores are those of the whole text, and that the limit holds: random chats with a stand-in (`tests/reuse`), all three models (`tests/cards:back`), and the server |
 | `engine/json` | For any bytes: no bad index or overflow, and each value ends after it starts and inside the text (including `parse_prefix`) | That the values are the right ones (37,290 valid and 22,070 other texts against Python, `tools/check_web.py`), and that the nesting limit of 64 holds |
 | `engine/grammar` | For any schema or byte stream: no bad index, overflow, or bad bit shift; bounded depth (32), node count (4096), stack (64), cursor count (64), and branch count (32); `set_bit` preserves mask length | JSON, Qwen4-XML, and ATEM-XML compilation and matching, 10,000 negative fuzz inputs + 101 positive random walks (`tests/grammar:check`), 3 planted bugs refused, plus live Muse Glimmer ATEM `strict: true` check |
 | `engine/http` | For any bytes: no bad index or overflow, and lines end inside the request | That heads are read as HTTP says: 33 requests by hand, 146 cut ones, 20,000 random ones (`tools/check_web.py`) |
@@ -50,7 +50,7 @@ trust.
 - **All C and CUDA code is trusted.** Once it is linked, each foreign contract is an axiom, one false axiom voids every
   guarantee including memory safety, libc starts the process, and the verdict covers MIR only. Read
   `NAME.verdict.axioms` after each build.
-- **Copies go through pinned memory in the shim** (`engine/gpu/shim/memory.cu`, 40 MiB a card). A write returns before the card has the bytes; that they arrive in order, and that a pinned part isn't used again too early, is tested with 100 MB on both cards (`tests/gpu:cards`), not proved. On-card state rollback (`shim_copy`, used by `--draft ngram`) checks matching device and length in Rattle; CUDA's `cudaMemcpyAsync` execution is trusted and tested end to end via exact-match decode checks.
+- **Copies go through pinned memory in the shim** (`engine/gpu/shim/memory.cu`, 40 MiB a card). A write returns before the card has the bytes; that they arrive in order, and that a pinned part isn't used again too early, is tested with 100 MB on both cards (`tests/gpu:cards`), not proved. On-card state rollback (`shim_copy`, used by `--draft ngram`) checks matching device and length in Rattle; CUDA's `cudaMemcpyAsync` execution is trusted and tested end to end via exact-match decode checks. Muse Glimmer needs no such copy: `keep_first` only forgets the wrong tokens, whose keys and values are written over later. That this gives the same text is tested (answers of 700 and 1,100 tokens with and without drafts), not proved.
 - **`engine/gpu` trusts its shim for these:** `shim_alloc` gives an address with as many bytes as it says, or an error.
   A copy touches only the range that it was given. A freed buffer isn't used again, since only `Buffer`'s drop frees it.
   CUDA's calls fit in the 100 KiB of stack that Rattle leaves for C code, unless the program's rule gives more.
@@ -59,7 +59,21 @@ trust.
   for the copies. That a half of the guest slots is written only after the kernels that read it, and read only after its copies,
   depends on the order of the calls in `engine/cards/src/grouped.rt` and on deferred `Scratch.pending_move` synchronization in `engine/cards/src/cached.rt`. It is tested through the models' gates and slot read-backs (`tests/cards:check`, 8,164 slots verified with 0 wrong bytes), not proved.
 - Muse Glimmer's guests overwrite the memory of card 0's last 4 blocks while kernels run. That no kernel reads them too early or too late depends on the order of the calls in
-  `Guests` (`engine/cards/src/muse_glimmer_pass.rt`). It is tested through the model's gates and `tests/cards:back`, not proved.
+  `Guests` (`engine/cards/src/muse_glimmer_pass.rt`). It is tested through the model's gates and `tests/cards:back`, not proved. The same holds when the guests
+  are card 1's blocks. Their keys and values are then in RAM for one read (`Visit`), and `end_visits` writes them to card 1, also after a stop or an error.
+- **Joined kernels for single tokens** (`shim_mix_down`, `shim_mix_down_last`, `shim_mix_up`, `shim_inject_norm`, `shim_route_gate`, and `shim_store` and
+  `shim_group_keys` from a place inside a buffer): the contracts cover the devices and sizes. That they give the bits of the kernels that they
+  replace follows from the same operations in the same order, and is neither proved nor covered by a kernel test yet.
+  `tools/probe/` compares the bits of the kernels of 2026-12-22 with the ones before, on both cards.
+- **Muse Glimmer's kernels for `Q4_K` and for its attention** (`multiply_q4k_one`, `multiply_q4k_few`, `tensor_q4k`, `ahead_tiles`, `attn_tiles`, `attn_join`, `norm_ahead`): the
+  contracts are those of the calls that choose them and cover devices and sizes. `shim_muse_attn_swa` may also overwrite the rest of `out` behind the
+  results. `tools/probe/{q4kprobe,fewprobe,tileprobe,attnprobe}.cu` compare them with FP64 sums or the old kernels' bits, with sizes that don't fill a tile, and
+  the model's gates run them. When both cards work at once without guests, that no buffer is overwritten too early depends on the order of the calls in
+  `read` (`engine/cards/src/muse_glimmer_pass.rt`). It is tested by equal scores with `RATTLE_OVERLAP=0`, not proved.
+- **Copies that start early** (`shim_early_begin`, `shim_early_copy`, `shim_early_end`, `shim_early_floats`; `Buffer::start_read` and the like):
+  the contracts cover the range in the buffer and that the length stays, and the shim refuses a place past the 8, more than 1 MiB, and an end with
+  another length than the copy's. That nothing writes to a buffer while it is copied depends on the order of the calls in `engine/cards/src/room.rt`,
+  `pass.rt` and `nemochonk_pass.rt`. It is tested by equal scores in whole-model runs, not proved.
 - **`keep_to` and `lock_memory`** (the shim's `sched_setaffinity` and `mlockall`) only change where threads run and whether
   memory can be swapped out. If Linux refuses the lock, the program warns and goes on.
 - **The caches in 16 and 8 bits** (`shim_store`, `shim_attend`): the buffers' sizes are checked before the call. The shim

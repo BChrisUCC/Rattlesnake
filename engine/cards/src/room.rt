@@ -2,6 +2,7 @@
 //! Lists in the computer's memory that a pass fills again and again, so that a new token needs no new memory.
 
 use crate::block::CardError;
+use crate::cached::Fetched;
 use crate::grouped::Sorted;
 use compute::Workers;
 use gpu::layers::AT_ONCE;
@@ -19,6 +20,7 @@ pub struct Room {
     pub shares: Vec<f32>,
     /// The expert, the token and the share of each use that this computer works on.
     pub uses: Vec<(usize, usize, f32)>,
+    pub fetched: Fetched,
     /// The experts' inputs and results.
     pub x: Vec<f32>,
     pub out: Vec<f32>,
@@ -51,6 +53,7 @@ impl Room {
             chosen: Vec::with_capacity(batch * used),
             shares: Vec::with_capacity(batch * used),
             uses: Vec::with_capacity(batch * used),
+            fetched: Fetched { own: Vec::with_capacity(used), guests: Vec::with_capacity(used) },
             x: Vec::with_capacity(batch * width),
             out: Vec::with_capacity(batch * width),
             scores: Vec::with_capacity(vocabulary),
@@ -65,6 +68,9 @@ impl Sizes {
         workers.reserve(uses.min(self.experts), uses, self.batch, self.width, self.inner);
     }
 }
+
+/// Into how many parts one token's scores are cut. A card has as many places for copies that run beside kernels.
+const PLACES: usize = 8;
 
 /// Writes values to the start of a buffer.
 pub fn send(buffer: &mut Buffer, values: impl Iterator<Item = u32>, bytes: &mut Vec<u8>) -> Result<(), CardError> {
@@ -98,12 +104,54 @@ pub fn get_floats(buffer: &Buffer, count: usize, values: &mut Vec<f32>, bytes: &
     add_floats(buffer, count, values, bytes)
 }
 
+/// Starts to copy one token's choices to the computer, while the card goes on: the shares, what the experts get, and last the experts' numbers.
+pub fn start_choices(experts: &Buffer, shares: &Buffer, x: &Buffer, used: usize, width: usize) -> Result<(), CardError> {
+    experts.begin_reads()?;
+    let fits = shares.start_read(0, used as u64 * 4, 1)? && x.start_read(0, width as u64 * 4, 2)? && experts.start_read(0, used as u64 * 4, 0)?;
+    if fits { Ok(()) } else { Err(CardError::Place("start_choices")) }
+}
+
+/// Waits for `start_choices`, and gives the experts' numbers. The rest is there then too.
+pub fn end_choices(experts: &Buffer, used: usize, chosen: &mut Vec<u16>, bytes: &mut Vec<u8>) -> Result<(), CardError> {
+    bytes.clear();
+    bytes.resize(used * 4, 0);
+    experts.end_read(0, bytes)?;
+    chosen.clear();
+    chosen.extend(bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u16));
+    Ok(())
+}
+
+/// What else `start_choices` copied: the shares, and what the experts get.
+pub fn rest_of_choices(shares: &Buffer, x: &Buffer, used: usize, width: usize, to_shares: &mut Vec<f32>, to_x: &mut Vec<f32>) -> Result<(), CardError> {
+    to_shares.resize(used, 0.0);
+    shares.end_floats(1, to_shares)?;
+    to_x.resize(width, 0.0);
+    x.end_floats(2, to_x)?;
+    Ok(())
+}
+
 /// Adds the scores of `wanted` tokens to a list. `x` has what comes before the output matrix, for `n` tokens of `width` floats, and the last
 /// of them are wanted. `scores` has room for `AT_ONCE` tokens, so more take turns.
 pub fn add_scores(
     output: &Matrix, x: &Buffer, n: usize, wanted: usize, width: usize, vocabulary: usize, scores: &mut Buffer, made: &mut Vec<f32>, bytes: &mut Vec<u8>,
 ) -> Result<(), CardError> {
     let mut token = n - wanted;
+    // For one token, the first scores go to the computer while the card makes the others. A part of 1,024 rows or fewer could take another
+    // kernel than the whole matrix, which adds in another order.
+    let part = vocabulary / PLACES;
+    if wanted == 1 && vocabulary % (64 * PLACES) == 0 && part > 1024 && part * 4 <= 1 << 20 {
+        for place in 0..PLACES {
+            output.multiply_rows(x, (token * width) as u64, scores, (place * part) as u64, part as u64)?;
+            scores.begin_reads()?;
+            if !scores.start_read((place * part * 4) as u64, (part * 4) as u64, place as u32)? { return Err(CardError::Place("scores")); }
+        }
+        let first = made.len();
+        made.resize(first + vocabulary, 0.0);
+        for (place, floats) in made[first..].chunks_exact_mut(part).enumerate() {
+            scores.end_floats(place as u32, floats)?;
+        }
+        return Ok(());
+    }
     while token < n {
         let many = (n - token).min(AT_ONCE as usize);
         output.multiply(x, (token * width) as u64, scores, 0, many as u64)?;
