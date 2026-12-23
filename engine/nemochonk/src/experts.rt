@@ -38,11 +38,16 @@ impl Dense {
 pub struct Pool {
     files: Arc<Files>,
     names: [String; 2],
-    /// Those that were read so far.
-    read: Mutex<BTreeMap<usize, Arc<Expert>>>,
+    /// Those that were read so far. None after `forget`.
+    read: Mutex<Option<BTreeMap<usize, Arc<Expert>>>>,
 }
 
 impl Pool {
+    /// Lets all experts go, for a block whose experts stay on a card. If one is asked for later, it is read again and not kept.
+    pub fn forget(&self) {
+        *self.read.lock().unwrap() = None;
+    }
+
     /// With `all`, reads every expert now. Otherwise each is read when it is first needed, and stays.
     #[unconfined]
     pub fn read(all: bool, config: &Config, files: Arc<Files>, block: usize) -> Result<Pool, LoadError> {
@@ -55,13 +60,13 @@ impl Pool {
                 read.insert(number, Arc::new(Expert { gate: None, up, down }));
             }
         }
-        Ok(Pool { files, names, read: Mutex::new(read) })
+        Ok(Pool { files, names, read: Mutex::new(Some(read)) })
     }
 
     #[unconfined]
     pub fn expert(&self, config: &Config, number: usize) -> Result<Arc<Expert>, LoadError> {
         let mut read = self.read.lock().unwrap();
-        if let Some(expert) = read.get(&number) {
+        if let Some(expert) = read.as_ref().and_then(|read| read.get(&number)) {
             return Ok(expert.clone());
         }
         let (latent, inner) = (config.latent, config.expert_size);
@@ -70,7 +75,7 @@ impl Pool {
             up: self.files.part(&self.names[0], latent, inner, config.experts, number)?,
             down: self.files.part(&self.names[1], inner, latent, config.experts, number)?,
         });
-        read.insert(number, expert.clone());
+        if let Some(read) = &mut *read { read.insert(number, expert.clone()); }
         Ok(expert)
     }
 }

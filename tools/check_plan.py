@@ -33,7 +33,7 @@ for model in sys.argv[2:]:
     def state(b, context):
         if b in conv: return get('ssm.inner_size') * get('ssm.state_size') * 4 + conv[b]
         group = max(1, at(get('attention.compress_ratios', 1), b))
-        return context * at(get('attention.head_count_kv'), b) * (get('attention.key_length') + get('attention.value_length')) * 2 + -(-context // group) * get('attention.indexer.key_length') * 4
+        return context * at(get('attention.head_count_kv'), b) * (get('attention.key_length') + get('attention.value_length')) * 4 + -(-context // group) * get('attention.indexer.key_length') * 4
     for context in (4096, 32768, 262144):
         for ram in (200, 2000, 12000, 20000, 33000, 47 * 1024, 60000):
             for gpus in ((7699, 11929), (7699, 0), (500, 11929), (30000, 60000)):
@@ -58,9 +58,10 @@ for model in sys.argv[2:]:
                         check(e == sum(slots[b] * up(experts[b] // count) for b in own), 'experts', *what)
                         check(total == d + s + e + scratch <= free, 'over the GPU\'s memory', *what)
                     used, cap = map(int, rows['RAM']); pool = out.split('pool ')[1].split('\n')[0]; disk = int(rows['Disk'][0])
-                    held = sum(experts) if pool == 'All' else left - (int(pool[5:-1]) if pool.startswith('Part') else 0)
+                    own = sum(experts[b] for b in range(main) if slots[b] < count)
+                    held = own if pool == 'All' else left - (int(pool[5:-1]) if pool.startswith('Part') else 0)
                     in_ram = used - embed - held; check(in_ram in (0, table) and used <= cap == ram * MIB, 'RAM', used, held, *what)
                     check(disk == (0 if in_ram else table) + (int(pool[5:-1]) if pool.startswith('Part') else 0), 'disk', *what)
-                    check(pool == 'All' or embed + sum(experts) > cap, 'the pool would fit', *what)
+                    check(pool == 'All' or embed + own > cap, 'the pool would fit', *what)
                     check(int(rows['skipped'][0]) == skipped, 'skipped', *what)
 print(f'{runs} plans, {bad} failed checks'); sys.exit(bool(bad))
