@@ -46,6 +46,15 @@ mod shim {
             ensures { length values.new ≡ length values.old };
         pub safe fn shim_alloc(device: i32, len: u64, made: &mut Allocation) -> u32
             ensures { result ≡ 0 → made.new.len ≡ len };
+        /// Pieces of 2 MiB that reserved buffers hand to each other. `spare` is how many are in no buffer.
+        pub safe fn shim_stock(device: i32, len: u64, spare: &mut u64) -> u32;
+        /// Like `shim_alloc`, but reading and writing works only where `shim_back` put pieces. Elsewhere it is an error of the card.
+        pub safe fn shim_reserve(device: i32, len: u64, made: &mut Allocation) -> u32
+            ensures { result ≡ 0 → made.new.len ≡ len };
+        pub safe fn shim_back(it: &Allocation, at: u64, len: u64, enough: &mut u32) -> u32
+            requires { at + len ≤ it.now.len };
+        pub safe fn shim_unback(it: &Allocation, at: u64, len: u64) -> u32
+            requires { at + len ≤ it.now.len };
         /// Only for an allocation that nobody uses after this, so only `Buffer`'s drop calls it.
         pub unsafe fn shim_free(it: &Allocation) -> u32
             requires { 0 < it.now.len };
@@ -261,6 +270,16 @@ pub fn cards() -> Result<Vec<Card>, CudaError> {
     Ok(cards)
 }
 
+/// The size of the pieces that `Buffer::back` hands out.
+pub const PIECE: u64 = 2 << 20;
+
+/// Takes memory for a card's stock, in whole pieces of together at most `len` bytes. Says how many pieces are in no buffer now.
+pub fn stock(device: i32, len: u64) -> Result<u64, CudaError> {
+    let mut spare = 0u64;
+    checked(shim::shim_stock(device, len, &mut spare))?;
+    Ok(spare)
+}
+
 /// Bytes on one card.
 pub struct Buffer {
     it: Allocation,
@@ -289,6 +308,35 @@ impl Buffer {
         let buffer = Buffer::new(device, bytes)?;
         buffer.zero()?;
         Ok(buffer)
+    }
+
+    /// Addresses for `len` bytes on the card, without memory. `back` puts some of the card's stock behind a part of them, and only that part
+    /// can be used. What is in it at first isn't known.
+    pub fn reserved(device: i32, len: u64) -> Result<Buffer, CudaError> {
+        let mut it = Allocation { address: 0, len: 0, device };
+        if len > 0 {
+            checked(shim::shim_reserve(device, len, &mut it))?;
+        }
+        Ok(Buffer { it })
+    }
+
+    /// Puts memory behind these bytes of a `reserved` buffer. False if they aren't in it or the stock has too little, and then nothing changes.
+    pub fn back(&self, at: u64, len: u64) -> Result<bool, CudaError> {
+        if at > self.it.len || len > self.it.len - at {
+            return Ok(false);
+        }
+        let mut enough = 0u32;
+        checked(shim::shim_back(&self.it, at, len, &mut enough))?;
+        Ok(enough != 0)
+    }
+
+    /// Gives the memory behind these bytes back to the stock, in whole pieces, once the card has done all that it was told.
+    pub fn unback(&self, at: u64, len: u64) -> Result<bool, CudaError> {
+        if at > self.it.len || len > self.it.len - at {
+            return Ok(false);
+        }
+        checked(shim::shim_unback(&self.it, at, len))?;
+        Ok(true)
     }
 
     pub fn copy_from(&self, from: &Buffer) -> Result<bool, CudaError> {

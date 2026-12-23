@@ -73,7 +73,8 @@ impl State {
         floats as u64 * 4
     }
 
-    pub fn new(config: &Config, device: i32, recurrent: bool, context: usize, kept: [Kept; 2]) -> Result<State, CardError> {
+    /// With `elastic`, the keys and values have no memory before `elastic::fit`.
+    pub fn new(config: &Config, device: i32, recurrent: bool, context: usize, kept: [Kept; 2], elastic: bool) -> Result<State, CardError> {
         let row = |which: usize| kept[which].words(config.head_size as u32) as usize;
         let floats = |count: usize| Buffer::floats(device, count as u64);
         if recurrent {
@@ -81,10 +82,11 @@ impl State {
             let recent = [floats(config.kernel * queries)?, floats(config.kernel * keys)?, floats(config.kernel * values)?];
             return Ok(State::Recurrent { recent, memory: floats(config.memory_heads * config.key_size * config.value_size)? });
         }
+        let rows = |count: usize| if elastic { Buffer::reserved(device, count as u64 * 4) } else { floats(count) };
         Ok(State::Attention {
-            keys: floats(context * row(0))?,
-            values: floats(context * row(1))?,
-            indexer_keys: floats(context * config.indexer_size)?,
+            keys: rows(context * row(0))?,
+            values: rows(context * row(1))?,
+            indexer_keys: rows(context * config.indexer_size)?,
         })
     }
 

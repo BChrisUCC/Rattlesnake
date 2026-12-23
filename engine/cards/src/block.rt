@@ -251,7 +251,8 @@ impl State {
         floats as u64 * 4
     }
 
-    pub fn new(config: &Config, device: i32, recurrent: bool, context: usize, kept: [Kept; 2]) -> Result<State, CardError> {
+    /// With `elastic`, the keys and values have no memory before `elastic::fit`.
+    pub fn new(config: &Config, device: i32, recurrent: bool, context: usize, kept: [Kept; 2], elastic: bool) -> Result<State, CardError> {
         let row = |which: usize| kept[which].words(config.head_size as u32) as usize;
         let floats = |count: usize| Buffer::floats(device, count as u64);
         let size = config.state_size;
@@ -263,10 +264,11 @@ impl State {
             });
         }
         let cache = config.kv_heads * context;
+        let rows = |count: usize| if elastic { Buffer::reserved(device, count as u64 * 4) } else { floats(count) };
         Ok(State::Attention {
-            keys: floats(cache * row(0))?,
-            values: floats(cache * row(1))?,
-            groups: floats(context / config.group * config.indexer_size)?,
+            keys: rows(cache * row(0))?,
+            values: rows(cache * row(1))?,
+            groups: rows(context / config.group * config.indexer_size)?,
             sums: floats(config.indexer_size)?,
         })
     }

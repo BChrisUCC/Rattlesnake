@@ -5,6 +5,7 @@
 use crate::arrange::arrange;
 use crate::block::{CardError, Loader, get};
 use crate::cached::{Cached, Source};
+use crate::elastic::{self, Stretch};
 use crate::grouped::{FROM, moves};
 use crate::engine::{Counts, Engine, LOADERS, Place, Split, crossings, cut, load_order, overlapping};
 use crate::pass::Blind;
@@ -73,10 +74,14 @@ pub struct NemoChonk {
     overlaps: bool,
     sizes: Sizes,
     kept: [Kept; 2],
+    /// The card on which keys and values share a stock of memory with the slots.
+    elastic: Option<i32>,
 }
 
 pub struct NemoChonkSequence {
     tokens: usize,
+    /// For how many tokens there is memory on the elastic card.
+    held: usize,
     states: Vec<State>,
 }
 
@@ -92,59 +97,37 @@ impl NemoChonkSequence {
 }
 
 /// Empty slots for experts.
-fn slots(config: &Config, device: i32, count: usize, like: &Expert) -> Result<Experts, CardError> {
+fn slots(config: &Config, device: i32, count: usize, like: &Expert, elastic: bool) -> Result<(Experts, Option<Stretch>), CardError> {
     let (up, down) = (like.up.bytes().len(), like.down.bytes().len());
-    let buffer = Arc::new(Buffer::new(device, (count * (up + down)) as u64)?);
+    let stretch = if elastic {
+        let stretch = Stretch::new(device, config.experts, &[up as u64, down as u64])?;
+        stretch.back(count)?;
+        Some(stretch)
+    } else {
+        None
+    };
+    let (buffer, down_at, room) = match &stretch {
+        Some(stretch) => (stretch.buffer().clone(), stretch.start(1), config.experts),
+        None => (Arc::new(Buffer::new(device, (count * (up + down)) as u64)?), (count * up) as u64, count),
+    };
     let (latent, inner) = (config.latent as u64, config.expert_size as u64);
     let ups = Matrix::new(buffer.clone(), 0, like.up.quant(), latent, inner).ok_or(CardError::Place("experts"))?;
-    let downs = Matrix::new(buffer, (count * up) as u64, like.down.quant(), inner, latent).ok_or(CardError::Place("experts"))?;
-    Ok(Experts::new(None, ups, downs, count as u32))
+    let downs = Matrix::new(buffer, down_at, like.down.quant(), inner, latent).ok_or(CardError::Place("experts"))?;
+    Ok((Experts::new(None, ups, downs, room as u32), stretch))
 }
 
 impl NemoChonk {
+    /// Makes sure that a text has memory for `tokens` tokens where the slots and it share a stock. Slots come and go for that.
     #[unconfined]
-    fn block(config: &Config, files: &Arc<Files>, number: usize, place: &Place, card: usize, scratch: &Scratch) -> Result<Block, CardError> {
-        let loader = Loader::new(files, place.device, &format!("blk.{number}."))?;
-        let name = |part: &str| format!("blk.{number}.{part}");
-        Ok(Block {
-            card,
-            input: Reader::read(config, &loader, &name("hc_attn_read.weight"), &name("attn_norm.weight"))?,
-            memory: if config.is_recurrent[number] {
-                Memory::Recurrent(Recurrent::read(config, &loader, &name)?)
-            } else {
-                Memory::Attention(Attention::read(config, &loader, &name)?)
-            },
-            output: Writer::read(config, &loader, &name("hc_attn"))?,
-            work: match config.second[number] {
-                Second::Nothing => Work::Nothing,
-                Second::Dense => Work::Dense {
-                    input: Reader::read(config, &loader, &name("hc_ffn_read.weight"), &name("ffn_norm.weight"))?,
-                    output: Writer::read(config, &loader, &name("hc_ffn"))?,
-                    layer: Dense::read(config, &loader, config.dense_size, "", &name)?,
-                },
-                Second::Experts => {
-                    let pool = Pool::read(true, config, files.clone(), number)?;
-                    let experts = if place.slots == 0 { None } else {
-                        let experts = slots(config, place.device, place.slots, &*pool.expert(config, 0)?)?;
-                        for slot in 0..place.slots {
-                            let own = pool.expert(config, slot)?;
-                            if !experts.fill(slot as u32, None, own.up.bytes(), own.down.bytes())? {
-                                return Err(CardError::Place("a slot"));
-                            }
-                        }
-                        Some(experts)
-                    };
-                    Work::Experts {
-                        before: Reader::read(config, &loader, &name("hc_moe_read.weight"), &name("ffn_pre_exp_norm.weight"))?,
-                        input: Reader::read(config, &loader, &name("hc_ffn_read.weight"), &name("ffn_norm.weight"))?,
-                        output: Writer::read(config, &loader, &name("hc_ffn"))?,
-                        routing: Routing::read(config, &loader, &name)?,
-                        experts: Cached::new(place.device, config.experts, place.slots, experts, &scratch.group.guests)?,
-                        pool,
-                    }
-                }
-            },
-        })
+    fn fit(&mut self, sequence: &mut NemoChonkSequence, tokens: usize) -> Result<(), CardError> {
+        let Some(device) = self.elastic else { return Ok(()) };
+        let Some(wanted) = elastic::wanted(sequence.held, tokens, self.context) else { return Ok(()) };
+        let rows: Vec<Rows> = sequence.pieces(&self.config, self.kept).1.into_iter().filter(|rows| rows.buffer.device() == device).collect();
+        let mut experts: Vec<&mut Cached> = self.blocks.iter_mut().filter_map(|block| match &mut block.work { Work::Experts { experts, .. } => Some(experts), _ => None }).collect();
+        elastic::fit(device, &rows, sequence.held, wanted, &mut experts, &mut self.rooms[0].bytes)?;
+        drop(rows);
+        sequence.held = wanted;
+        Ok(())
     }
 
     /// Up to a batch of tokens, and the scores of the last `wanted`.
@@ -441,7 +424,8 @@ impl Engine for NemoChonk {
     }
 
     #[unconfined]
-    fn put_back(&self, sequence: &mut NemoChonkSequence, copy: &Copy) -> Result<(), CardError> {
+    fn put_back(&mut self, sequence: &mut NemoChonkSequence, copy: &Copy) -> Result<(), CardError> {
+        self.fit(sequence, copy.tokens)?;
         saved::put_back(&sequence.pieces(&self.config, self.kept).1, copy)
     }
 
@@ -461,13 +445,16 @@ impl Engine for NemoChonk {
                 return Err(CardError::Load(LoadError::TooLarge { block, needs: need.experts, left: budget.left() as u64 }));
             }
         }
+        let mut elastic = None;
         let (places, plan) = match split.by_hand(config.blocks, |block| config.second[block] == Second::Experts) {
             Some(places) => (places, None),
             None => {
                 let states: Vec<u64> = config.is_recurrent.iter().map(|&recurrent| State::bytes(&config, recurrent, context, kept)).collect();
                 let scores = (AT_ONCE as usize * vocabulary * 4) as u64;
-                let (places, plan) =
+                let (mut places, plan) =
                     arrange(&files.headers(), &states, context, scores, ram, split.only(), |device| Scratch::new(&config, device, batch, context))?;
+                let rows: Vec<u64> = states.iter().zip(&config.is_recurrent).map(|(&state, &recurrent)| if recurrent { 0 } else { state }).collect();
+                elastic = elastic::prepare(&files.headers(), &mut places, &rows, config.experts)?;
                 (places, Some(plan))
             }
         };
@@ -523,19 +510,20 @@ impl Engine for NemoChonk {
                         },
                         Second::Experts => {
                             let pool = Pool::read(true, &config_arc, files.clone(), number)?;
-                            let experts = if place.slots == 0 {
-                                None
+                            let (experts, stretch) = if place.slots == 0 {
+                                (None, None)
                             } else {
-                                let experts = slots(&config_arc, place.device, place.slots, &*pool.expert(&config_arc, 0)?)?;
+                                let own = pool.expert(&config_arc, 0)?;
+                                let (experts, stretch) = slots(&config_arc, place.device, place.slots, &own, elastic == Some(place.device))?;
                                 for slot in 0..place.slots {
                                     let own = pool.expert(&config_arc, slot)?;
                                     if !experts.fill(slot as u32, None, own.up.bytes(), own.down.bytes())? {
                                         return Err(CardError::Place("a slot"));
                                     }
                                 }
-                                Some(experts)
+                                (Some(experts), stretch)
                             };
-                            let mut cached = Cached::new(place.device, config_arc.experts, place.slots, experts, &guests_by_card[card])?;
+                            let mut cached = Cached::new(place.device, config_arc.experts, place.slots, experts, stretch, &guests_by_card[card])?;
                             ok = cached.pin_memory(&Own(&config_arc, &pool))?;
                             Work::Experts {
                                 before: Reader::read(&config_arc, &loader, &name("hc_moe_read.weight"), &name("ffn_pre_exp_norm.weight"))?,
@@ -613,6 +601,7 @@ impl Engine for NemoChonk {
             vocabulary,
             batch,
             context,
+            elastic,
         };
         Ok((engine, plan))
     }
@@ -628,9 +617,10 @@ impl Engine for NemoChonk {
     fn sequence(&self) -> Result<NemoChonkSequence, CardError> {
         let mut states = Vec::new();
         for (block, &recurrent) in self.blocks.iter().zip(&self.config.is_recurrent) {
-            states.push(State::new(&self.config, self.scratch[block.card].x.device(), recurrent, self.context, self.kept)?);
+            let device = self.scratch[block.card].x.device();
+            states.push(State::new(&self.config, device, recurrent, self.context, self.kept, self.elastic == Some(device))?);
         }
-        Ok(NemoChonkSequence { tokens: 0, states })
+        Ok(NemoChonkSequence { tokens: 0, held: 0, states })
     }
 
     #[unconfined]
@@ -641,6 +631,8 @@ impl Engine for NemoChonk {
         if sequence.tokens + tokens.len() > self.context {
             return Err(CardError::TooLong);
         }
+        let end = sequence.tokens + tokens.len();
+        self.fit(sequence, end)?;
         let parts = tokens.len().div_ceil(self.batch);
         let wanted = |number: usize, part: &[u32]| if all { part.len() } else if number + 1 == parts { 1 } else { 0 };
         let mut done = 0;
