@@ -201,6 +201,53 @@ __global__ void multiply_q80split(const uint8_t *weights, int blocks, int rows, 
     }
 }
 
+// `multiply_q80split` for one vector and many rows, with the same bits. A warp has ROWS rows, so that it loads each part of the vector
+// once for all of them: the vector's floats take four times the bytes of a row's weights, and the P100 (sm_60) has only 24 KB of L1
+// for them. Each thread loads AHEAD of its parts of a row before it computes, as loads that don't wait for each other overlap. That is what
+// helps the 3060 Ti (sm_86). The order of the sums in each lane must stay as in `multiply_q80split`. A block has 4 warps.
+template <int ROWS, int AHEAD>
+__global__ void multiply_q80split_one(const uint8_t *__restrict__ weights, int blocks, int rows, const float *__restrict__ x, float *__restrict__ y) {
+    int warp = threadIdx.x / 32, lane = threadIdx.x & 31, row = (blockIdx.x * 4 + warp) * ROWS;
+    if (row >= rows) return;
+    int groups = blocks * 4, many = min(rows - row, ROWS);
+    size_t size = (size_t)blocks * 34;
+    const uint8_t *own = weights + row * size;
+    float sums[ROWS] = {};
+    for (int g = lane; g < groups; g += 32 * AHEAD) {
+        float4 a[AHEAD], b[AHEAD];
+        uint2 q[ROWS][AHEAD];
+        float scale[ROWS][AHEAD];
+        #pragma unroll
+        for (int u = 0; u < AHEAD; u++) if (g + 32 * u < groups) {
+            const float4 *in = (const float4 *)x + 2 * (g + 32 * u);
+            a[u] = in[0];
+            b[u] = in[1];
+        }
+        #pragma unroll
+        for (int k = 0; k < ROWS; k++) if (k < many)
+            #pragma unroll
+            for (int u = 0; u < AHEAD; u++) if (g + 32 * u < groups) {
+                q[k][u] = ((const uint2 *)(own + k * size))[g + 32 * u];
+                scale[k][u] = half_at(own + k * size + blocks * 32 + ((g + 32 * u) >> 2) * 2);
+            }
+        #pragma unroll
+        for (int k = 0; k < ROWS; k++) if (k < many)
+            #pragma unroll
+            for (int u = 0; u < AHEAD; u++) if (g + 32 * u < groups) {
+                uint2 w = q[k][u];
+                float d0 = fmaf((float)(int8_t)(w.x >> 24), a[u].w, fmaf((float)(int8_t)(w.x >> 16), a[u].z, fmaf((float)(int8_t)(w.x >> 8), a[u].y, (float)(int8_t)w.x * a[u].x)));
+                float d1 = fmaf((float)(int8_t)(w.y >> 24), b[u].w, fmaf((float)(int8_t)(w.y >> 16), b[u].z, fmaf((float)(int8_t)(w.y >> 8), b[u].y, (float)(int8_t)w.y * b[u].x)));
+                sums[k] = fmaf(scale[k][u], d0 + d1, sums[k]);
+            }
+    }
+    #pragma unroll
+    for (int k = 0; k < ROWS; k++) {
+        if (k >= many) continue;
+        for (int far = 16; far; far >>= 1) sums[k] += __shfl_xor_sync(0xffffffffu, sums[k], far);
+        if (!lane) y[row + k] = sums[k];
+    }
+}
+
 // `multiply_q6k` and `multiply_q80split` for a few vectors and many rows, with the same bits. A warp computes ROWS rows at once,
 // so that each part of the vectors is loaded once for all of them. A block has 4 warps.
 template <int AT_ONCE, int ROWS>
@@ -369,6 +416,15 @@ uint32_t shim_multiply(const Allocation *weights, const Packed *it, const Alloca
         return cudaGetLastError();
     }
     if (it->format == 108 && it->block_len == 32 && it->block_size == 34) {
+        if (count == 1 && !wide) {
+            // The best on each card for the models' shapes, measured with tools/probe/rowprobe.cu (2026-12-22).
+            uint64_t columns = it->blocks * 32;
+#define START_ONE(ROWS, AHEAD) multiply_q80split_one<ROWS, AHEAD><<<(it->rows + 4 * ROWS - 1) / (4 * ROWS), 128>>>(w, it->blocks, it->rows, in, out)
+            if (has_tensor(weights->device)) { if (columns >= 2048) START_ONE(1, 4); else START_ONE(2, 1); }
+            else { if (columns >= 6144) START_ONE(2, 2); else START_ONE(2, 1); }
+#undef START_ONE
+            return cudaGetLastError();
+        }
 #define START_Q8S(AT_ONCE, WIDE)                                                                               \
     multiply_q80split<AT_ONCE, WIDE><<<dim3(across, (count + AT_ONCE - 1) / AT_ONCE), 256>>>(w, it->blocks, it->rows, in, out, count)
         (count == 1 ? (wide ? START_Q8S(1, true) : START_Q8S(1, false))

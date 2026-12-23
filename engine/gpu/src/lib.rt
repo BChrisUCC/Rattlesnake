@@ -102,6 +102,18 @@ mod shim {
                 × ((it.now.blocks * it.now.block_len) * 4 ≤ x.now.len)
                 × (rank * 4 ≤ low.now.len)
             };
+        /// The product of one vector, and `shim_mix_sum` of it.
+        pub safe fn shim_mix_up(
+            weights: &Allocation, it: &Packed, low: &Allocation, normed: &Allocation, out: &Allocation, streams: u32, hidden: u32,
+        ) -> u32
+            requires {
+                (low.now.device ≡ weights.now.device) × (normed.now.device ≡ weights.now.device) × (out.now.device ≡ weights.now.device)
+                × (it.now.rows ≡ streams * hidden)
+                × (it.now.at + it.now.rows * (it.now.blocks * it.now.block_size) ≤ weights.now.len)
+                × ((it.now.blocks * it.now.block_len) * 4 ≤ low.now.len)
+                × ((streams * hidden) * 4 ≤ normed.now.len)
+                × (hidden * 4 ≤ out.now.len)
+            };
         /// Each matrix stands for `room` of them, one after another. A slot past the last is left out.
         pub safe fn shim_inner(
             weights: &Allocation, gates: &Packed, ups: &Packed, room: u32, slots: &Allocation, x: &Allocation, out: &Allocation,
@@ -506,6 +518,28 @@ impl Matrix {
             return Err(Refused::Place("mix_down_last"));
         }
         started(shim::shim_mix_down_last(weights, it, &x.it, &low.it, rank, streams))
+    }
+
+    /// Whether `mix_up` can take this matrix. It gives the bits of `multiply` with one vector and then `layers::mix_sum`.
+    pub fn can_mix_up(&self, streams: u32) -> bool {
+        let it = &self.it;
+        it.format == 108 && it.block_len == 32 && it.block_size == 34 && it.blocks > 0 && streams == 4
+    }
+
+    /// The mean over the streams for one token, each number with its gate, from the low rank's vector.
+    pub fn mix_up(&self, low: &Buffer, normed: &Buffer, out: &Buffer, streams: u32, hidden: u32) -> Result<(), Refused> {
+        let (weights, it) = (&self.buffer.it, &self.it);
+        let Some(row) = it.blocks.checked_mul(it.block_size) else { return Err(Refused::Place("mix_up")) };
+        let Some(columns) = it.blocks.checked_mul(it.block_len) else { return Err(Refused::Place("mix_up")) };
+        let fits = it.rows == streams as u64 * hidden as u64
+            && ends_by(it.at, it.rows, row, 1, weights.len)
+            && layers::fits1(&low.it, weights.device, columns)
+            && layers::fits2(&normed.it, weights.device, streams as u64, hidden as u64)
+            && layers::fits1(&out.it, weights.device, hidden as u64);
+        if !fits {
+            return Err(Refused::Place("mix_up"));
+        }
+        started(shim::shim_mix_up(weights, it, &low.it, &normed.it, &out.it, streams, hidden))
     }
 
     /// Unpacks the whole matrix. Only tests do this.
