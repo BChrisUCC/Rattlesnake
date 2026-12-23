@@ -18,13 +18,6 @@ uint32_t tile_multiply(const uint8_t *, const Packed *, const float *, float *, 
 #define T(x) if (int e = (x)) { printf("line %d: %d\n", __LINE__, e); exit(1); }
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-// The scales and minima of the two runs of 32 in part `p` (0 to 3) of a block, as whole numbers.
-__device__ __forceinline__ void six_bits(const uint4 &head, int p, uint32_t &scales, uint32_t &mins) {
-    uint32_t by = 16 * (p & 1), a = head.y >> by, b = head.z >> by, c = head.w >> by;
-    if (p < 2) { scales = a & 0x3f3f; mins = b & 0x3f3f; }
-    else { scales = (c & 0x0f0f) | ((a >> 2) & 0x3030); mins = ((c >> 4) & 0x0f0f) | ((b >> 2) & 0x3030); }
-}
-
 // Same bits as `multiply`: half a warp has a block, each thread 16 of its weights: 8 for the lane of `multiply` that has `g`, and 8 for the one
 // four further. So a warp of `multiply` (one block) is 16 threads here, each with two sums.
 template <int ROWS, int AHEAD>

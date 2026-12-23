@@ -75,7 +75,7 @@ struct Q8Strip {
 
 // `tile_product` for 64 vectors, with the same bits. A strip has 64 columns here, and each thread loads its part of the next one before it computes
 // with this one, so that it never waits for the card's memory. It has 4 rows and 8 vectors instead of 4 and 4, so that each number from the shared
-// memory is used more often. On the P100 (sm_60) that takes 17 to 54% less time for Q4_K (tools/probe/tileprobe.cu, 2026-12-22). A block has 128 threads and
+// memory is used more often. On the P100 (sm_60) that takes 3 to 50% less time for Q4_K and 11 to 21% for Q8_0 (tools/probe/tileprobe.cu, 2026-12-22). A block has 128 threads and
 // needs 32 KB of shared memory. The order of the sums must stay: 32 columns are added up on their own first.
 template <typename Part>
 __global__ void ahead_tiles(const uint8_t *__restrict__ weights, int blocks, int rows, const float *__restrict__ x, float *__restrict__ y, int count) {
@@ -153,7 +153,8 @@ uint32_t tile_multiply(const uint8_t *weights, const Packed *it, const float *x,
     if (!has_tensor(device)) {
 #define AHEAD(Part) return ahead_tiles<Part><<<dim3(across, (count + 63) / 64), 128>>>(weights, it->blocks, it->rows, x, y, count), cudaGetLastError()
         if (it->format == 12 && fits_ahead<Q4Strip>(weights, it)) AHEAD(Q4Strip);
-        if (it->format == 108 && fits_ahead<Q8Strip>(weights, it)) AHEAD(Q8Strip);
+        // For up to 32 vectors `tile_product` takes 25 to 26% less time with Q8_0, since half of the tile would be empty here.
+        if (it->format == 108 && count > 32 && fits_ahead<Q8Strip>(weights, it)) AHEAD(Q8Strip);
 #undef AHEAD
     }
 #define START(Format, V) tile_product<Format, V><<<dim3(across, (count + V - 1) / V), 4 * V>>>(weights, it->blocks, it->rows, x, y, count)

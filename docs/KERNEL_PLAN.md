@@ -95,15 +95,16 @@ nothing else running, 0 bytes in swap:
 |---|---|---|
 | `multiply_q4k_one`: a warp for 2 rows (3060 Ti), 4 or 8 (P100), all loads of two blocks at once, a nibble put into a float with one `prmt` | 36 to 45%, 50 to 64% less | **Kept**, other rounding, error against FP64 the same or lower. A version with the same bits gave 31%, 51% |
 | `tensor_q4k`: Tensor Cores, weights as whole numbers from 0 to 15, inputs of 24 bits | 62 to 86% less, not on the P100 | **Kept**, error 2.0e-7 to 5.7e-7 against 1.7e-7 to 4.3e-7 |
-| `ahead_tiles`: each thread loads the next strip before it computes with this one, for `Q4_K` and `Q8_0` | P100: 17 to 54% less for `Q4_K`, 12% less or better for `Q8_0` in quiet runs | **Kept** on the P100, the same bits. Without the loads it would only be 5% faster still |
+| `ahead_tiles`: each thread loads the next strip before it computes with this one, for `Q4_K` and `Q8_0` | P100, against the better of the two old sizes: 3 to 50% less for `Q4_K` with 20 to 512 vectors, 11 to 21% for `Q8_0` with more than 32 | **Kept** on the P100, the same bits. For `Q8_0` and up to 32 vectors the old kernel is faster and stays. Without the loads it would only be 5% faster still |
 | `attn_tiles`, `attn_join`: 32 questions and 32 keys at a time, so that 16 heads share the loads of their keys. One token's keys are split into up to 38 or 28 parts | 128 tokens: 81 to 82%, 81 to 84% less. One token after 2,100: 94%, 89%, after 8,000: 96%, 94% | **Kept**, error 1.0e-6 to 1.8e-6 against 0.9e-6. The old kernel stays for 2 to 7 tokens and up to 64 keys |
 | `norm_ahead`: both norms load all their numbers at once | 50%, 62% less for one token | **Kept**, the same bits |
 | The output matrix on the last card instead of the processor | a token's last step 37.8 to 2.6 ms | **Kept** when it fits beside the blocks |
 | Both cards at once while reading, also without guests | a text of 3,300 tokens 159 to 223 tok/s | **Kept**, the same bits (`RATTLE_OVERLAP=0` turns it off) |
 
 Checked on the final kernels: the official code's top token at all 5,271 positions, the same scores for 3,300 tokens with the cards at once and in
-turns, and the same scores as before for Qwen4 and NemoChonk. **What is left:** a written token takes about 39 ms, and the products run at 85 to 97% of
-the cards' memory speed. While reading, the 3060 Ti still waits about half of the time for the P100. It could do some of the P100's blocks, as it
+turns, and the same scores as before for Qwen4 and NemoChonk. **What is left:** a written token takes about 39 ms, and the large products run at 85 to 96% of
+the cards' memory speed. While reading, the 3060 Ti mostly waits for the P100
+(it was busy for 579 of 1,601 ms in a recording of two texts of 300 tokens, before the new attention). It could do some of the P100's blocks, as it
 did the processor's before, for about 290 MB of RAM a block. That isn't built.
 
 ## 1. Baseline (measured)
