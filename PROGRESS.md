@@ -94,7 +94,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-22 | Muse Glimmer 1.5 with 4-bit weights | **Done**, merged into `main` 2026-12-23 | `UD-Q4_K_XL` on the two cards alone, with kernels for `Q4_K` and a new attention: after 300 tokens writing 9.2 → 25.3 tok/s and reading 85 → 256, after 8,000 tokens 6.7 → 24.1 and 68 → 287. While reading, the 3060 Ti does 9 of the P100's blocks. `docs/KERNEL_PLAN.md`, section 0b |
 | 2026-12-23 | Muse Glimmer 1.5 — passes of a few tokens, drafts | **Done**, merged into `main` 2026-12-23 | A pass of 5 tokens takes 87 ms instead of 175. With drafts from earlier text, now on by default, changed code is given back at 39.9 instead of 25.1 tok/s, other text as before |
 | 2026-12-23 | Memory for long chats holds experts until a chat needs it | **Done**, merged into `main` 2026-12-23 | Writing after 300 tokens: Qwen4 77.7 → 82.0 tok/s, NemoChonk 44.4 → 47.2. Accuracy gates of both pass with a context of 65,536. New: `docs/MEMORY_INSTRUCTIONS.md` |
-| 2026-12-23 | Memory, second round | **Done**, on the local branch `memory2-2026-12-23` | Qwen4 writes new text at 81 instead of 71 tok/s with an empty file cache. NemoChonk 46.9 → 48.6 tok/s after 300 tokens. 8 GiB less RAM for each. Chats with the same system prompt go on from it |
+| 2026-12-23 | Memory, second round | **Done**, merged into `main` 2026-12-23 | Qwen4 writes new text at 81 instead of 71 tok/s with an empty file cache. NemoChonk 46.9 → 48.6 tok/s after 300 tokens. 8 GiB less RAM for each. Chats with the same system prompt go on from it |
 
 ## Open issues / blockers (2026-12-23)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -112,7 +112,6 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 All three models pass the model gates. The speed, kernel and memory branches are merged into `main`, which was pushed to GitHub on 2026-12-23. The owner asked for a list of every feature of all inference engines, to work from: `docs/FEATURES.md`, with a proposed order in 11 groups. Open, for the owner to decide:
 1. Whether to add the first groups to `PROMPT.md`, which leaves them out today, and build them: fixed answer shapes (JSON), small request settings, chats on disk.
 2. A license.
-3. Whether to merge `memory2-2026-12-23` (the second round of memory work) into `main` and push it.
 
 ## Detailed chronological log
 
@@ -792,7 +791,7 @@ The runs of 2026-12-22 wrote more slowly than those of 2026-12-20 (Qwen4 43 to 4
 - **Merged and pushed** at the owner's request on 2026-12-23. A search of the new lines for keys, passwords, addresses and private names found nothing.
 
 ### Memory, second round: a plan of six steps (2026-12-23)
-- **Asked for by the owner:** a plan for work on memory management (a Claude Doc, "Rattlesnake memory plan"). It was then built on the local branch `memory2-2026-12-23`, from `efd0c22`. The owner hasn't decided about merging.
+- **Asked for by the owner:** a plan for work on memory management (a Claude Doc, "Rattlesnake memory plan"). It was then built on the local branch `memory2-2026-12-23`, from `efd0c22`. Merged into `main` and pushed at the owner's request on 2026-12-23. A search of the new lines for keys, passwords, addresses and private names found nothing.
 - **Found by measuring `efd0c22`:** Qwen4 writes a text that is new since the start at 67 to 74 tok/s with its lookup table on the drive (20 to 22 us a row) and at 80 to 83 from memory (0.7 us). The 4% in the documents mixed new and repeated texts. NemoChonk's token takes 22.1 ms in a recording (`nsys`): the 3060 Ti waits 3.6 ms for the processor's experts and 1.0 ms for copied ones, and nothing is copied to it during the P100's 6.5 ms. RAM held a second copy of all experts that stay on the P100, 8.0 GiB in each model.
 - **Step 1, Qwen4's table read ahead:** `Files::read_ahead` (`engine/shards`), started by `engine/cards/src/pass.rt` after loading if the table and 4 GiB more are free. Three starts with an empty file cache: the second new text 71.4 tok/s without and 81.5 and 81.4 with it, the first 70.7 and 76.0 and 77.0. A first version ran on the fast cores, where the compute threads are, and one of its two starts wrote the first text at 61.5 tok/s. On the efficient cores that didn't happen again.
 - **Step 2, no second copy in RAM:** `Pool::forget` for blocks with a slot for every expert outside of the elastic card. If such an expert is asked for later, as the slot check does, it is read from the file. The planner doesn't count them. Planned RAM: Qwen4 19.1 → 11.1 GiB, NemoChonk 45.4 → 37.5 GiB. In use while writing: 11.7 GiB and 38.3 to 38.9 GiB. Loading time didn't change (Qwen4 5.4 to 6.7 s, NemoChonk 12.3 to 13.0 s). With `RATTLE_ELASTIC=0 RATTLE_BRING=0`, all scores of two texts and 32 written tokens each have the same bits as those of the build of `190869d`, on both models.
