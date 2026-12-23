@@ -52,6 +52,8 @@ trust.
   them. That it does before every use depends on `fit`, which `read` and `put_back` call first (`engine/cards/src/elastic.rt`). A mistake there ends in an error of
   the card, not in wrong bytes of another buffer. `shim_unback` waits for the card before it takes memory away. Tested with texts that grow to 24,000 tokens
   and shrink again (`tests/cards:back`) and by reading all slots back (`tests/cards:check`, 10,784 slots, 0 wrong), not proved.
+- **Experts that move while the other card works** (NemoChonk, one token at a time) are copied on a stream of their own. The next token's kernels wait for all of
+  these copies (`Half::ready` at the start of `run`), and a copy waits for the kernels that read its slot before. Tested by reading the slots back, not proved.
 - **All C and CUDA code is trusted.** Once it is linked, each foreign contract is an axiom, one false axiom voids every
   guarantee including memory safety, libc starts the process, and the verdict covers MIR only. Read
   `NAME.verdict.axioms` after each build.

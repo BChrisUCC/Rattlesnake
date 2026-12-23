@@ -47,7 +47,8 @@ Muse Glimmer gives back changed code at about 40 instead of 25 tok/s, with the s
 The default `--batch-size` is `1024` and the most is `2048`, which `run-nemochonk.sh` uses.
 
 The first run has to read the model from the disk, 15 to 50 GB (about 6 s for Qwen4 and 12 s for NemoChonk from NVMe; Muse Glimmer takes 3.4 s once Linux has the file in memory).
-The program takes at most as much RAM as is free, less 4 GB. `--ram-gib` sets another limit. Muse Glimmer needs about 4 GB.
+The program takes at most as much RAM as is free, less 4 GB. `--ram-gib` sets another limit. Without earlier chats, Qwen4 needs about 12 GB, NemoChonk 41 GB and Muse Glimmer 4 GB.
+If 15 GB more are free, Qwen4 also reads its lookup table once after the start, so that Linux keeps it in memory. Other programs can take that memory back at any time.
 
 ## Serve a model, for Unsloth and others
 ```sh
@@ -79,6 +80,7 @@ in between. Nothing has to be switched on. It stays in RAM only: nothing goes to
 
 - It works for texts with the same start: the next question, the same question again, an edited one, or another question about a long document.
   The model can go back to the end of each earlier prompt and to about every 8,192nd token of a long one, at most 8 places a chat.
+  Chats that share a start of 1,024 tokens or more, such as a system prompt, go on from there from the third one on.
   What is after that place is read again.
 - `CACHE=4 ./run-qwen4.sh` sets how many GiB of RAM it may take (`--cache-gib`, 0 for none). The scripts allow 8 for Qwen4 and 2 for
   NemoChonk and Muse Glimmer. If it is full, the chats that weren't used for the longest time go first.

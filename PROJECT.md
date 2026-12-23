@@ -59,6 +59,7 @@ Muse Glimmer (`UD-Q4_K_XL`, `--ctx-size 32768`, `batch=512`) lies on the cards a
 | Muse Glimmer 1.5 in long chats (2026-12-22) | Writing after 3,000 tokens: 2.8 → 3.9 tokens/s, with a faster attention on the cards and on all threads |
 | Muse Glimmer 1.5 with 4-bit weights (2026-12-22) | The `UD-Q4_K_XL` file fits on the two cards. With new kernels it writes 25.3 tokens/s after 300 tokens and 24.1 after 8,000, and reads 256 to 343 tokens/s. With drafts from earlier text, on by default, it gives back changed code at 39.9 tokens/s (`docs/BENCHMARKS.md`) |
 | Memory for long chats holds experts until a chat needs it (2026-12-23) | The 3060 Ti has room for 3,103 instead of 2,240 of Qwen4's experts and 1,054 instead of 762 of NemoChonk's while a chat is short. Writing is 5 to 6% faster after 300 tokens on both. `docs/MEMORY_INSTRUCTIONS.md` has the rules for more work on memory |
+| Memory, second round (2026-12-23, branch `memory2-2026-12-23`) | Qwen4 reads its lookup table into free memory after the start, and writes new text at 81 instead of 71 tokens/s. NemoChonk gets experts while the P100 works: 46.9 → 48.6 tokens/s. Experts that stay on the P100 leave RAM: 8 GiB less for each model. New chats with a known system prompt don't read it again |
 
 ## Still to do
 **Optional next, not decided**

@@ -172,6 +172,45 @@ With the table rows from the drive, Qwen4 writes 74.3 and 74.0 before and 77.8 a
 beyond the noise.
 With 65,000 tokens in the text, where the keys and values need all of their memory, Qwen4 writes 71.8 and 70.7 tok/s before and 68.3 and 72.1 after, and NemoChonk 38.7 and 37.6 (one run each).
 
+## 2026-12-23 update, second round (Qwen4's table in memory, experts that come while the P100 works)
+
+Branch `memory2-2026-12-23`, `tools/speed.sh` with the run scripts' settings (context 65,536), greedy, no drafts, `f32` KV, power-saver mode, 0 bytes in swap. 192 tokens written after each text.
+
+**Qwen4**, a start with an empty file cache each time, texts of 300 tokens. One start without reading the table ahead (`RATTLE_TABLE_AHEAD=0`) and two with it.
+
+| Writing, tok/s | Without | With |
+|---|---|---|
+| First text after the start, its table rows come from the drive | 70.7 | 76.0, 77.0 |
+| The same text again | 82.6 | 82.8, 82.6 |
+| The next new text | 71.4 | **81.5, 81.4** |
+| The same text again | 80.3 | 82.0, 82.0 |
+
+**NemoChonk**, the medians of four texts of 300 tokens, two of 2,048 and two of 8,000. Before: `efd0c22`, two loads. After: one load.
+
+| Writing, tok/s | Before | After |
+|---|---|---|
+| After 300 tokens | 46.9 | **48.6** (47.0 to 48.8) |
+| After 2,048 | 54.2 | 55.1 (54.3 and 55.9) |
+| After 8,000 | 45.4 | **47.4** (47.4 and 47.4) |
+
+With the same build and three texts of 300 tokens, `RATTLE_BRING=0` gives 46.4, 45.8 and 47.3 and the new way 48.8, 48.8 and 49.1, then 48.4, 48.7 and 47.7 in a second load. 60% instead of 55% of the experts are found on the
+cards then. More room for experts on top of that hardly helps: with 58 instead of 46 slots a block, 49.0 and 49.5 instead of 48.3 and 48.0 tok/s (31 blocks on the 3060 Ti, batch 512, context 4,096).
+
+| RAM as planned | Before | After |
+|---|---|---|
+| Qwen4 | 19.1 GiB | **11.1 GiB** |
+| NemoChonk | 45.4 GiB | **37.5 GiB** |
+
+Three chats, one after another, with the same system prompt and different questions, through the server. Seconds until an answer of 24 tokens is complete:
+
+| | Qwen4 (4,960 tokens) before | after | NemoChonk (4,326 tokens) before | after |
+|---|---|---|---|---|
+| First chat | 7.65 | 7.64 | 9.50 | 9.08 |
+| Second chat, which sets the mark | 7.63 | 8.22 | 9.32 | 10.05 |
+| Third chat | 7.65 | **1.09** (4,864 tokens known) | 9.36 | **1.64** (4,096 known) |
+
+The third answer is the same as with `"cache_prompt": false`, which reads the whole prompt.
+
 ## Muse Glimmer 1.5 (30B, `UD-Q4_K_XL`, 14.61 GiB) — 2026-12-22 and 2026-12-23
 
 `tools/speed.sh muse` with the run script's settings (`--ctx-size 32768 --batch-size 512 --threads 16`), greedy, no drafts, `f32` KV, nothing else running,
