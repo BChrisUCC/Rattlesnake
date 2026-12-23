@@ -2,15 +2,15 @@
 //! Dual-GPU + CPU hybrid forward pass for Muse Glimmer 1.5 (30B).
 //!
 //! Places as many contiguous blocks as fit on GPU 0 (RTX 3060 Ti), then GPU 1 (Tesla P100),
-//! and runs the remaining blocks + output head on CPU in RAM (strict zero-swap budget).
+//! and runs the remaining blocks + output head on CPU in RAM (strict zero-swap budget). If all blocks fit on the cards, the output head does too.
 
 use crate::arrange::SPARE;
 use crate::block::{CardError, put};
 use crate::engine::{Counts, Engine, Place, Split};
-use crate::room::{Room, Sizes, get_floats, put_floats};
+use crate::room::{Room, Sizes, add_scores, get_floats, put_floats};
 use compute::{Matrix as CpuMatrix, Workers, factors};
 use gguf::Quant;
-use gpu::layers::Kept;
+use gpu::layers::{AT_ONCE, Kept};
 use gpu::{Buffer, Half, Matrix as GpuMatrix, Pinned, muse_glimmer as kernels};
 use math::{Rope, rms_norm};
 use memory::Budget;
@@ -72,6 +72,49 @@ struct StagedGpuBlock {
 }
 
 #[unconfined]
+fn stage_matrix(files: &Files, name: &str, cols: usize, rows: usize) -> Result<StagedMatrix, CardError> {
+    let (quant, mut bytes) = files.packed(name, cols, rows, 1)?;
+    let split = if quant == Quant::Q8_0 { split_q8_0(&bytes, cols / 32) } else { None };
+    let is_split = split.is_some();
+    if let Some(s) = split {
+        bytes = s;
+    }
+    Ok(StagedMatrix { quant, is_split, cols: cols as u64, rows: rows as u64, bytes })
+}
+
+/// The matrix that makes the scores, on a card, for models whose blocks all lie on cards.
+struct Head {
+    output: GpuMatrix,
+    /// The last hidden states, after the norm.
+    x: Buffer,
+    scores: Buffer,
+}
+
+impl Head {
+    #[unconfined]
+    fn bytes(files: &Files, config: &Config, batch: usize, vocabulary: usize) -> u64 {
+        let matrix = weight_bytes(files, |name| name == b"output.weight");
+        matrix + (batch * config.hidden * 4) as u64 + (AT_ONCE as usize * vocabulary * 4) as u64 + (6 << 20)
+    }
+
+    #[unconfined]
+    fn load(files: &Files, config: &Config, device: i32, batch: usize, vocabulary: usize) -> Result<Head, CardError> {
+        let staged = stage_matrix(files, "output.weight", config.hidden, vocabulary)?;
+        let room = Arc::new(Buffer::new(device, staged.bytes.len() as u64)?);
+        if !room.write(0, &staged.bytes)? {
+            return Err(CardError::Place("output matrix"));
+        }
+        let output = GpuMatrix::new(room, 0, staged.quant, staged.cols, staged.rows);
+        let output = (if staged.is_split { output.and_then(|x| x.is_split()) } else { output }).ok_or(CardError::Place("output matrix"))?;
+        Ok(Head {
+            output,
+            x: Buffer::floats(device, (batch * config.hidden) as u64)?,
+            scores: Buffer::floats(device, (AT_ONCE as usize * vocabulary) as u64)?,
+        })
+    }
+}
+
+#[unconfined]
 fn stage_gpu_block(config: &Config, files: &Files, number: usize) -> Result<StagedGpuBlock, CardError> {
     let b = format!("blk.{number}.");
     let q_width = config.heads * config.head_size;
@@ -85,30 +128,15 @@ fn stage_gpu_block(config: &Config, files: &Files, number: usize) -> Result<Stag
     norms.extend_from_slice(&files.numbers(&format!("{b}attn_q_norm.weight"), config.head_size, 1)?);
     norms.extend_from_slice(&files.numbers(&format!("{b}attn_k_norm.weight"), config.head_size, 1)?);
 
-    let load_m = |name: &str, cols: usize, rows: usize| -> Result<StagedMatrix, CardError> {
-        let (quant, mut bytes) = files.packed(name, cols, rows, 1)?;
-        let is_split = if quant == Quant::Q8_0 {
-            if let Some(s) = split_q8_0(&bytes, cols / 32) {
-                bytes = s;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        Ok(StagedMatrix { quant, is_split, cols: cols as u64, rows: rows as u64, bytes })
-    };
-
     let matrices = [
-        load_m(&format!("{b}attn_q.weight"), config.hidden, q_width)?,
-        load_m(&format!("{b}attn_k.weight"), config.hidden, kv_width)?,
-        load_m(&format!("{b}attn_v.weight"), config.hidden, kv_width)?,
-        load_m(&format!("{b}attn_gate.weight"), config.hidden, q_width)?,
-        load_m(&format!("{b}attn_output.weight"), q_width, config.hidden)?,
-        load_m(&format!("{b}ffn_gate.weight"), config.hidden, config.ffn_size)?,
-        load_m(&format!("{b}ffn_up.weight"), config.hidden, config.ffn_size)?,
-        load_m(&format!("{b}ffn_down.weight"), config.ffn_size, config.hidden)?,
+        stage_matrix(files, &format!("{b}attn_q.weight"), config.hidden, q_width)?,
+        stage_matrix(files, &format!("{b}attn_k.weight"), config.hidden, kv_width)?,
+        stage_matrix(files, &format!("{b}attn_v.weight"), config.hidden, kv_width)?,
+        stage_matrix(files, &format!("{b}attn_gate.weight"), config.hidden, q_width)?,
+        stage_matrix(files, &format!("{b}attn_output.weight"), q_width, config.hidden)?,
+        stage_matrix(files, &format!("{b}ffn_gate.weight"), config.hidden, config.ffn_size)?,
+        stage_matrix(files, &format!("{b}ffn_up.weight"), config.hidden, config.ffn_size)?,
+        stage_matrix(files, &format!("{b}ffn_down.weight"), config.ffn_size, config.hidden)?,
     ];
     Ok(StagedGpuBlock { number, norms, matrices })
 }
@@ -500,7 +528,9 @@ pub struct MuseGlimmer {
     blocks: Vec<PlacedBlock>,
     scratches: Vec<GpuScratch>,
     output_norm: Arc<Vec<f32>>,
-    output: Arc<CpuMatrix>,
+    /// The scores' matrix, on a card or else in RAM.
+    head: Option<Head>,
+    output: Option<Arc<CpuMatrix>>,
     counts: Counts,
     batch: usize,
     context: usize,
@@ -513,19 +543,24 @@ pub struct MuseGlimmer {
 }
 
 #[unconfined]
-fn block_weight_bytes(files: &Files, number: usize) -> u64 {
-    let prefix = format!("blk.{number}.");
+fn weight_bytes(files: &Files, wanted: impl Fn(&[u8]) -> bool) -> u64 {
     let mut total = 0u64;
     for header in files.headers() {
         for tensor in header.tensors() {
             if let Some(name) = header.bytes_if_in(tensor.name) {
-                if name.starts_with(prefix.as_bytes()) {
+                if wanted(name) {
                     total = total.saturating_add(tensor.size);
                 }
             }
         }
     }
     total
+}
+
+#[unconfined]
+fn block_weight_bytes(files: &Files, number: usize) -> u64 {
+    let prefix = format!("blk.{number}.");
+    weight_bytes(files, |name| name.starts_with(prefix.as_bytes()))
 }
 
 impl MuseGlimmer {
@@ -749,15 +784,18 @@ impl MuseGlimmer {
         Ok(())
     }
 
-    /// If the guests' card has the first blocks, another card the next ones, and all others are guests: where each part ends.
-    /// Then both cards can work at once, the first one a batch ahead.
+    /// If one card has the first blocks, another the next ones, and all others, if there are any, are the first card's guests: where each part
+    /// ends. Then both cards can work at once, the first one a batch ahead.
     fn two_parts(&self) -> Option<(usize, usize)> {
-        let guests = self.guests.as_ref()?;
-        let first = self.places.iter().take_while(|place| place.device == guests.device).count();
+        let (host, visitors) = match &self.guests {
+            Some(guests) => (guests.device, guests.guests.len()),
+            None => (self.places.first()?.device, 0),
+        };
+        let first = self.places.iter().take_while(|place| place.device == host).count();
         let other = self.places.get(first)?.device;
         let second = first + self.places[first..].iter().take_while(|place| place.device == other).count();
         let at_once = std::env::var("RATTLE_OVERLAP").map_or(true, |value| value != "0");
-        (at_once && other >= 0 && first > 0 && second + guests.guests.len() == self.config.blocks).then_some((first, second))
+        (at_once && host >= 0 && other >= 0 && first > 0 && second + visitors == self.config.blocks).then_some((first, second))
     }
 }
 
@@ -857,8 +895,11 @@ impl Engine for MuseGlimmer {
         }
 
         let output_norm = cpu_model.final_norm()?;
-        let output = cpu_model.output()?;
-        cpu_ram_needed += output.bytes().len() as u64;
+        // With all blocks on the cards, the scores are made on the last of them if its matrix fits too.
+        let head_bytes = Head::bytes(&files, &config, batch, vocabulary);
+        let head_on = free_vram.get(card_idx).filter(|(_, cap)| used_on_card + head_bytes <= *cap && places.iter().all(|place| place.device >= 0)).map(|(dev, _)| *dev);
+        let output = if head_on.is_none() { Some(cpu_model.output()?) } else { None };
+        cpu_ram_needed += output.as_ref().map_or(0, |output| output.bytes().len() as u64);
 
         let mut budget = Budget::new(ram as usize);
         if !budget.reserve(cpu_ram_needed as usize) {
@@ -967,9 +1008,10 @@ impl Engine for MuseGlimmer {
             })
         };
 
-        let (r_gpu0, r_gpu1, r_other, r_cpu, r_pinned) = std::thread::scope(|s| {
+        let (r_gpu0, r_gpu1, r_other, r_cpu, r_pinned, r_head) = std::thread::scope(|s| {
             let cfg_ref = &config;
             let files_ref = &files;
+            let hh = s.spawn(move || head_on.map(|dev| Head::load(files_ref, cfg_ref, dev, batch, vocabulary)).transpose());
             let h0 = s.spawn(|| load_gpu_pipelined(0, gpu0_ids));
             let h1 = s.spawn(|| load_gpu_pipelined(1, gpu1_ids));
             let ho = s.spawn(move || -> Result<Vec<(usize, PlacedBlock)>, CardError> {
@@ -1002,11 +1044,12 @@ impl Engine for MuseGlimmer {
                 let mine = one();
                 (mine, other.join().unwrap())
             });
-            (h0.join().unwrap(), h1.join().unwrap(), ho.join().unwrap(), hc.join().unwrap(), pinned)
+            (h0.join().unwrap(), h1.join().unwrap(), ho.join().unwrap(), hc.join().unwrap(), pinned, hh.join().unwrap())
         });
         let (v0, t_gpu0, st0, up0) = r_gpu0?;
         let (v1, t_gpu1, st1, up1) = r_gpu1?;
         let vo = r_other?;
+        let head = r_head?;
         let (vc, t_cpu) = r_cpu?;
 
         let mut slots: Vec<Option<PlacedBlock>> = (0..config.blocks).map(|_| None).collect();
@@ -1024,7 +1067,7 @@ impl Engine for MuseGlimmer {
             _ => None,
         };
         if prof {
-            eprintln!("[profile open] guests: {:?}", guests.as_ref().map(|it| (it.guests.len(), it.from)));
+            eprintln!("[profile open] scores on card: {head_on:?}, guests: {:?}", guests.as_ref().map(|it| (it.guests.len(), it.from)));
         }
         if prof {
             eprintln!(
@@ -1052,6 +1095,7 @@ impl Engine for MuseGlimmer {
                 blocks,
                 scratches,
                 output_norm,
+                head,
                 output,
                 counts: Counts::default(),
                 batch,
@@ -1222,6 +1266,7 @@ impl Engine for MuseGlimmer {
                 }
             }
             let from = self.guests.as_ref().map_or(usize::MAX, |guests| guests.from);
+            let least = self.guests.as_ref().map_or(1, |guests| guests.from);
 
             // 1. The blocks in order, card 0, card 1 and the processor. With many tokens the processor's are guests on a card.
             let mut on_device: i32 = -1;
@@ -1239,7 +1284,7 @@ impl Engine for MuseGlimmer {
             // 2. While card 1 works on this batch, card 0 begins with the next one, unless the windows have to move before it.
             if let (Some((first, second)), Some(next)) = (ends, parts.get(chunk_idx + 1)) {
                 let after = start_pos + n;
-                if n >= from && next.len() >= from && !trace.watches() && after - sequence.base + next.len() <= room {
+                if n >= least && next.len() >= least && !trace.watches() && after - sequence.base + next.len() <= room {
                     self.run_blocks(workers, sequence, done..second, n, start_pos, false, &mut on_device, &mut times, trace)?;
                     done = second;
                     let other = on_device;
@@ -1270,15 +1315,18 @@ impl Engine for MuseGlimmer {
             }
             sequence.tokens += n;
             let is_last_chunk = chunk_idx + 1 == total_chunks;
-            if all {
-                let mut logits = workers.multiply(&self.output, &factors(&self.room.found, hidden));
-                finish_logits(&mut logits, self.config.logit_scale, self.config.softcap);
-                self.room.scores.extend_from_slice(&logits);
-            } else if is_last_chunk && !self.room.found.is_empty() {
-                let last = &self.room.found[self.room.found.len() - hidden..];
-                let mut logits = workers.multiply(&self.output, &factors(last, hidden));
-                finish_logits(&mut logits, self.config.logit_scale, self.config.softcap);
-                self.room.scores.extend_from_slice(&logits);
+            let wanted = if all { n } else if is_last_chunk { 1 } else { 0 };
+            if wanted > 0 {
+                let last = &self.room.found[(n - wanted) * hidden..];
+                let made = self.room.scores.len();
+                if let Some(head) = &mut self.head {
+                    // Not in the card's `hidden`, where the next batch may already be.
+                    put_floats(&mut head.x, last, &mut self.room.bytes)?;
+                    add_scores(&head.output, &head.x, wanted, wanted, hidden, self.vocabulary, &mut head.scores, &mut self.room.scores, &mut self.room.bytes)?;
+                } else if let Some(output) = &self.output {
+                    self.room.scores.extend_from_slice(&workers.multiply(output, &factors(last, hidden)));
+                }
+                finish_logits(&mut self.room.scores[made..], self.config.logit_scale, self.config.softcap);
             }
             if prof && (n > 1 || start_pos < 53 || start_pos % 8 == 0) {
                 let ms_cpu = times.cpu_attn + times.cpu_ffn + times.cpu_norm;

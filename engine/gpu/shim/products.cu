@@ -1,5 +1,6 @@
 // Products of packed matrices with vectors, and unpacking for the tests.
 #include "formats.h"
+#include "readers.h"
 #include "shim.h"
 
 // Where the Tensor Cores were faster when measured (tests/gpu:rows speed). They need enough blocks to fill the card.
@@ -248,6 +249,61 @@ __global__ void multiply_q80split_one(const uint8_t *__restrict__ weights, int b
     }
 }
 
+// Q4_K for one vector and many rows. A warp has ROWS rows and two blocks at a time, and each lane two words of a block: 8 weights of one run of 32
+// and 8 of the next. A weight's 4 bits go into a float from 1 to 2, f = 1 + q / 16, with one `prmt` instead of a conversion, so that the sum of
+// (scale * q - min) * x is 16 * scale * sum(f * x) - (16 * scale + min) * sum(x), and sum(x) serves all rows of the warp. The bits differ from
+// `multiply`'s, the error doesn't (tools/probe/q4kprobe.cu, 2026-12-22: 3e-7 for both). It takes 36 to 45% less time on the 3060 Ti (sm_86) with 2 rows
+// and 50 to 64% less on the P100 (sm_60) with 4, or 8 for very long rows. A row has to start at a multiple of 16 bytes, since the heads are loaded as 16. A block has 4 warps.
+template <int ROWS>
+__global__ void multiply_q4k_one(const uint8_t *__restrict__ weights, int blocks, int rows, const float *__restrict__ x, float *__restrict__ y) {
+    int warp = threadIdx.x / 32, lane = threadIdx.x & 31, row = (blockIdx.x * 4 + warp) * ROWS;
+    if (row >= rows) return;
+    int many = min(rows - row, ROWS), p = (lane & 15) >> 2, i = lane & 3;
+    size_t size = (size_t)blocks * 144;
+    const uint8_t *own = weights + row * size;
+    float sums[ROWS] = {};
+    for (int at = lane >> 4; at < blocks; at += 2) {
+        const float4 *in = (const float4 *)(x + (size_t)at * 256 + p * 64) + 2 * i;
+        float4 a[2] = {in[0], in[1]}, b[2] = {in[8], in[9]};
+        uint4 head[ROWS];
+        uint2 q[ROWS];
+        #pragma unroll
+        for (int k = 0; k < ROWS; k++) if (k < many) {
+            const uint8_t *block = own + k * size + (size_t)at * 144;
+            head[k] = *(const uint4 *)block;
+            q[k] = ((const uint2 *)(block + 16 + p * 32))[i];
+        }
+        float xa = 0, xb = 0;
+        #pragma unroll
+        for (int e = 0; e < 2; e++) {
+            xa += (a[e].x + a[e].y) + (a[e].z + a[e].w);
+            xb += (b[e].x + b[e].y) + (b[e].z + b[e].w);
+        }
+        #pragma unroll
+        for (int k = 0; k < ROWS; k++) if (k < many) {
+            uint32_t scales, mins;
+            six_bits(head[k], p, scales, mins);
+            float scale = half_of(head[k].x) * 16.0f, min = half_of(head[k].x >> 16);
+            float s0 = scale * (float)byte_of(scales, 0), s1 = scale * (float)byte_of(scales, 1);
+            float m0 = fmaf(min, (float)byte_of(mins, 0), s0), m1 = fmaf(min, (float)byte_of(mins, 1), s1);
+            float d0 = 0, d1 = 0;
+            #pragma unroll
+            for (int e = 0; e < 2; e++) {
+                uint32_t word = e ? q[k].y : q[k].x, l = ((word << 3) & 0x78787878u) | 0x80808080u, h = ((word >> 1) & 0x78787878u) | 0x80808080u;
+                d0 = fmaf(placed(l, 3), a[e].w, fmaf(placed(l, 2), a[e].z, fmaf(placed(l, 1), a[e].y, fmaf(placed(l, 0), a[e].x, d0))));
+                d1 = fmaf(placed(h, 3), b[e].w, fmaf(placed(h, 2), b[e].z, fmaf(placed(h, 1), b[e].y, fmaf(placed(h, 0), b[e].x, d1))));
+            }
+            sums[k] = fmaf(s0, d0, fmaf(-m0, xa, fmaf(s1, d1, fmaf(-m1, xb, sums[k]))));
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < ROWS; k++) {
+        if (k >= many) continue;
+        for (int far = 16; far; far >>= 1) sums[k] += __shfl_xor_sync(0xffffffffu, sums[k], far);
+        if (!lane) y[row + k] = sums[k];
+    }
+}
+
 // `multiply_q6k` and `multiply_q80split` for a few vectors and many rows, with the same bits. A warp computes ROWS rows at once,
 // so that each part of the vectors is loaded once for all of them. A block has 4 warps.
 template <int AT_ONCE, int ROWS>
@@ -356,6 +412,7 @@ cudaError_t tensor_multiply(const uint8_t *weights, uint64_t blocks, uint64_t ro
 // In tiles.cu.
 bool fits_tiles(const Packed *it);
 uint32_t tile_multiply(const uint8_t *weights, const Packed *it, const float *x, float *y, uint64_t count);
+cudaError_t tensor_multiply_q4k(const uint8_t *weights, uint64_t blocks, uint64_t rows, const float *x, float *y, uint64_t count);
 
 extern "C" {
 
@@ -368,6 +425,8 @@ uint32_t shim_multiply(const Allocation *weights, const Packed *it, const Alloca
     const uint8_t *w = place<uint8_t>(weights, it->at);
     const float *in = place<float>(x, 4 * x_first);
     float *out = place<float>(y, 4 * y_first);
+    bool aligned_q4k = it->format == 12 && it->block_len == 256 && it->block_size == 144 && it->blocks && (uintptr_t)w % 16 == 0;
+    if (aligned_q4k && count > 4 && it->rows * count >= 12288 && has_tensor(weights->device)) return tensor_multiply_q4k(w, it->blocks, it->rows, in, out, count);
     // Tiles pay off with enough work for a launch, but not yet with 16 vectors: Muse Glimmer's blocks took 1.6 times as long as with 15. RATTLE_TILES=0 turns them off, and for tests 1 takes them for small products too.
     static const char *tiles = getenv("RATTLE_TILES");
     if (count >= 16 && ((count > 16 && it->rows * count >= 65536) || (tiles && *tiles == '1')) && fits_tiles(it) && !(it->format == 108 && tensor_pays(it->rows, count) && has_tensor(weights->device)) && !(tiles && *tiles == '0'))
@@ -430,6 +489,12 @@ uint32_t shim_multiply(const Allocation *weights, const Packed *it, const Alloca
         (count == 1 ? (wide ? START_Q8S(1, true) : START_Q8S(1, false))
                     : (wide ? START_Q8S(8, true) : START_Q8S(8, false)));
 #undef START_Q8S
+        return cudaGetLastError();
+    }
+    if (aligned_q4k && count == 1 && !wide) {
+#define START_ONE(ROWS) multiply_q4k_one<ROWS><<<(it->rows + 4 * ROWS - 1) / (4 * ROWS), 128>>>(w, it->blocks, it->rows, in, out)
+        if (has_tensor(weights->device)) START_ONE(2); else if (it->blocks >= 64) START_ONE(8); else START_ONE(4);
+#undef START_ONE
         return cudaGetLastError();
     }
 #define START(Format, AT_ONCE, WIDE)                                                                           \

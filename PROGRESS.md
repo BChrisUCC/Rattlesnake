@@ -39,9 +39,11 @@ The project and its repository are called **Rattlesnake** (owner, 2026-12-20). T
 - Types: IQ4_NL 10.73 GiB (one n-gram per-layer embedding table, shard 2), Q5_K 9.12, Q4_K 6.75, Q8_0 2.24, IQ4_XS 2.12, Q6_K 1.64, F32 0.09, BF16 0.07, F16 <0.01
 - Use snapshot `400b9113…`; the older `baa46a43…` is missing shard 1.
 
-**Muse Glimmer 1.5 (30B)** (probed 2026-12-21, full inventory in `docs/inventory/muse_glimmer_unsloth.txt`, mismatch report in `docs/MISMATCH_MUSE_GLIMMER.md`), UD-Q6_K_XL, 24.4430 GiB file (24.4307 GiB tensor data), 731 tensors, arch `muse-glimmer`. Snapshot folder:
-`/mnt/Stuff/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/`
-- `Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf` (24.4430 GiB, 731 tensors: Q8_0 13.86 GiB, Q6_K 10.49 GiB, Q5_K 0.07 GiB, F32 0.01 GiB)
+**Muse Glimmer 1.5 (30B)**, UD-Q4_K_XL since 2026-12-22 (owner), 731 tensors, arch `muse-glimmer`, inventory in `docs/inventory/muse_glimmer_q4.txt`, mismatch report in `docs/MISMATCH_MUSE_GLIMMER.md`. Snapshot folder:
+`/mnt/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/`
+- `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (15,686,273,120 bytes, 14.61 GiB: all matrices Q4_K, norms F32)
+- Before: `Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf` (24.4430 GiB: Q8_0 13.86 GiB, Q6_K 10.49 GiB, Q5_K 0.07 GiB, F32 0.01 GiB, inventory in `docs/inventory/muse_glimmer_unsloth.txt`). It was on `/mnt/Stuff` and is in the home folder's trash since 2026-12-22. The engine still reads it.
+- `Muse-Glimmer-1.5-30B-NVFP4.gguf` lies there too. The engine can't read it (`docs/FEATURES.md` 2.15).
 - `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (1.7546 GiB, 81 tensors, arch `dflash` DFlash2 variant: Q4_K, BF16, F32; optional speculative draft)
 - `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` (3.5882 GiB, 810 tensors, arch `clip`; deferred to v2)
 
@@ -87,6 +89,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-22 | Muse Glimmer 1.5 — Long chats | **Done** | Attention on all threads and a new attention kernel: after 3,000 tokens writing 2.8 → 3.9 tok/s, reading them 91.3 → 124.5 tok/s. The accuracy, server and tool checks pass again |
 | 2026-12-22 | Qwen4 and NemoChonk read prompts faster | **Done** | 8,193 tokens: NemoChonk 361 → 507 tok/s, Qwen4 632 → 667–714 tok/s. The kernels give the same bits; NemoChonk now reads 2,048 tokens at once |
 | 2026-12-22 | Faster card kernels for one token | **Done**, on branch `kernels-2026-12-23` | The same bits on all three models. Writing after 300 tokens: Qwen4 65.2 → 77.2 tok/s, NemoChonk 39.4 → 45.0, Muse Glimmer 4.5 → 4.6. `docs/KERNEL_PLAN.md` |
+| 2026-12-22 | Muse Glimmer 1.5 with 4-bit weights | **Done**, on branch `kernels-2026-12-23` | `UD-Q4_K_XL` on the two cards alone, with kernels for `Q4_K` and a new attention: after 300 tokens writing 9.2 → 25.5 tok/s and reading 85 → 195, after 8,000 tokens 6.7 → 24.4 and 68 → 206. `docs/KERNEL_PLAN.md`, section 0b |
 
 ## Open issues / blockers (2026-12-22)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -103,7 +106,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 ## Next step (2026-12-22)
 All three models pass the model gates. `main` was pushed to GitHub at `74bbf17`; later commits are only local. The owner asked for a list of every feature of all inference engines, to work from: `docs/FEATURES.md`, with a proposed order in 11 groups. Open, for the owner to decide:
 1. Whether to add the first groups to `PROMPT.md`, which leaves them out today, and build them: fixed answer shapes (JSON), small request settings, chats on disk.
-2. A license, and whether to copy Muse Glimmer's 24 GB file to the NVMe drive.
+2. A license.
 3. Merging `speed-2026-12-22` and, on top of it, `kernels-2026-12-23` into `main`. Neither is pushed.
 
 ## Detailed chronological log

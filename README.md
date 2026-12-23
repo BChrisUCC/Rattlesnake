@@ -6,7 +6,7 @@ The program itself is called `rattlenode`. It has a command line and a server, f
 
 - **Qwen4-35B-A3B** (`UD-Q4_K_M`, two files)
 - **NemoChonk-Nano-95B-A7B-Preview** (`UD-Q4_K_XL`, two files)
-- **Muse-Glimmer-1.5-30B** (`UD-Q6_K_XL`, single file, 24.44 GiB)
+- **Muse-Glimmer-1.5-30B** (`UD-Q4_K_XL`, single file, 14.61 GiB; `UD-Q6_K_XL` works too, with `MUSE_GLIMMER=FILE ./run-muse-glimmer.sh`)
 
 Other models are refused. The engine is made for one machine: an RTX 3060 Ti (8 GB), a Tesla P100 (12 GB), an Intel CPU with
 AVX2 and 64 GB of RAM. It keeps the experts that are used most on the cards, and computes the others on the CPU.

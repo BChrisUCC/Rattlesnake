@@ -7,7 +7,7 @@ H=/mnt/Models/hub
 case $1 in
 qwen4) m=($H/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/400b9113*/UD-Q4_K_M/*-00001-of-*.gguf); s="--ctx-size 65536 --batch-size 1024 --threads 8"; ram=40G;;
 nemochonk) m=($H/models--unsloth--NemoChonk-Nano-95B-A7B-Preview-GGUF/snapshots/25d0e957*/UD-Q4_K_XL/*-00001-of-*.gguf); s="--ctx-size 65536 --batch-size 2048 --threads 8"; ram=57G;;
-muse) m=(/mnt/Stuff/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b68*/Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf); s="--ctx-size 32768 --batch-size 512 --threads 16"; ram=40G;;
+muse) m=($H/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b68*/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf); s="--ctx-size 32768 --batch-size 512 --threads 16"; ram=40G;;
 *) echo "qwen4, nemochonk or muse"; exit 1;;
 esac
 busy=$(nvidia-smi --query-compute-apps=name --format=csv,noheader); [ -z "$busy" ] || { echo "the cards are in use: $busy"; exit 1; }

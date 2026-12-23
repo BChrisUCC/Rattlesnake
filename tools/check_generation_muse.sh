@@ -4,7 +4,7 @@
 # REUSE=1 keeps the written tokens.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-M=${MUSE_GLIMMER:-/mnt/Stuff/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf}
+M=${MUSE_GLIMMER:-/mnt/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf}
 PY=ref/.venv/bin/python out=tests/golden/greedy_muse
 mkdir -p "$out" logs
 $PY -c "import json

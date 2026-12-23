@@ -4,12 +4,13 @@
 # CACHE=4 ./run-muse-glimmer.sh sets RAM for earlier chats (GiB), BATCH=512 changes prefill batch size,
 # and DRAFT=ngram enables suffix-lookup speculative decoding.
 NAME="Muse-Glimmer-1.5-30B"
-MODEL=${MUSE_GLIMMER:-/mnt/Stuff/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf}
+MODEL=${MUSE_GLIMMER:-/mnt/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf}
 CONTEXT_DEFAULT=32768
 CACHE_DEFAULT=2
 BATCH_DEFAULT=512
 DRAFT_DEFAULT=none
 DRAFT_K_DEFAULT=4
-# The layers on the processor are limited by the RAM's speed, and 16 threads get more of it than 8 (4.4 against 3.8 tokens/s).
+# Only matters for files that don't fit on the cards, such as UD-Q6_K_XL: layers on the processor are limited by the RAM's speed, and 16 threads get
+# more of it than 8 (4.4 against 3.8 tokens/s). UD-Q4_K_XL lies on the cards as a whole.
 THREADS=${THREADS:-16}
 . "$(dirname "$(readlink -f "$0")")/tools/serve.sh"

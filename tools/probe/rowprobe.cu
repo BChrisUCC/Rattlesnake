@@ -11,6 +11,7 @@
 #include "products.cu"
 bool has_tensor(int device) { return device == 0; }
 cudaError_t tensor_multiply(const uint8_t *, uint64_t, uint64_t, const float *, float *, uint64_t) { return cudaErrorInvalidValue; }
+cudaError_t tensor_multiply_q4k(const uint8_t *, uint64_t, uint64_t, const float *, float *, uint64_t) { return cudaErrorInvalidValue; }
 bool fits_tiles(const Packed *) { return false; }
 uint32_t tile_multiply(const uint8_t *, const Packed *, const float *, float *, uint64_t) { return 1; }
 #define T(x) if (int e = (x)) { printf("line %d: %d\n", __LINE__, e); exit(1); }

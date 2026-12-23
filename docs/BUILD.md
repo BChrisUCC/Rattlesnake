@@ -18,6 +18,7 @@ tools/speed.sh qwen4|nemochonk|muse LABEL                     # reads and writes
   -o /tmp/copyload tools/probe/copyload.cu                    # expertprobe, deltaprobe and vmmprobe too
 # The same command builds the kernel tests of 2026-12-22, which time new kernels beside the old ones and compare every bit. CARD is 0 or 1:
 #   rowprobe, attentionprobe, mixprobe [CARD]; smallprobe, copyprobe, lastprobe CARD; readerprobe CARD Q4_K|Q5_K|MXFP4 [EXPERTS_ON_THE_CARD]
+#   q4kprobe, tileprobe, attnprobe [CARD]: Muse Glimmer's products and attention, with the error against FP64
 nsys profile -t cuda -s none -o FILE PROGRAM && nsys export --type sqlite FILE.nsys-rep && python3 tools/probe/card_time.py FILE.sqlite 1
 python3 tools/slots_hits.py qwen4|nemochonk FIRST_BLOCK END_BLOCK SLOTS,...              # expected hits by slots
 FEED=1 BATCH=1024 ... tools/check_qwen4.py bazel-bin/tests/cards/check ...               # the accuracy checks token by token, as while writing
@@ -112,7 +113,7 @@ tools/gpu_profile.sh 21 150 250
 ```
 
 The kernels alone, on card 0 or 1 (`DEVICE`). `SPLIT` stores Q8_0 as the engine does. `CLOSE` allows that several vectors at once
-round differently (by 1e-6 of the products' sizes), which the 3060 Ti's Tensor Cores and the P100's kernels for many vectors and for Q6_K need. `RATTLE_TENSOR=0` turns those off, in
+round differently (by 1e-6 of the products' sizes), which the 3060 Ti's Tensor Cores, the P100's kernels for many vectors and for Q6_K, and the kernel for one vector and Q4_K need. `RATTLE_TENSOR=0` turns those off, in
 the engine too. `RATTLE_TILES=0` turns the kernels for many vectors off, and `1` uses them for small matrices too, for tests.
 `RATTLE_OVERLAP=0` makes the two cards take turns. `RATTLE_GUESTS=0` leaves Muse Glimmer's blocks on the processor also while many tokens are read. `SCORES=FILE` lets `tests/cards:write` save the scores, to compare two runs, and
 `BATCH` sets the batch of `tests/cards:check`:
@@ -175,7 +176,7 @@ KV=f16 tools/capped.sh 40G ref/.venv/bin/python tools/check_qwen4.py bazel-bin/t
 
 ## Muse Glimmer 1.5 (30B)
 ```sh
-MODEL=/mnt/Stuff/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf
+MODEL=/mnt/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
 # CPU primitives + dual-GPU (sm_86 & sm_60) kernel parity + real-GGUF 52-layer smoke:
 tools/build.sh //tests/muse_glimmer:test_muse_glimmer_cpu
 tools/capped.sh 4G bazel-bin/tests/muse_glimmer/test_muse_glimmer_cpu --gpu-parity

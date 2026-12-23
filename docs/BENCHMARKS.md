@@ -147,6 +147,21 @@ The final build once more on Qwen4: 79.1 tok/s right after 61.4 with the program
 
 All scores of two texts of 300 tokens and 48 written ones (Muse Glimmer one text, 12 written) have the same bits before and after, for all three models.
 
+## Muse Glimmer 1.5 (30B, `UD-Q4_K_XL`, 14.61 GiB) — 2026-12-22
+
+`tools/speed.sh muse` with the run script's settings (`--ctx-size 32768 --batch-size 512 --threads 16`), greedy, no drafts, `f32` KV, nothing else running,
+0 bytes in swap. All 52 blocks and the output matrix are on the cards. "Before" is `13d864c` with the same file. After 300 tokens: two texts, 64 tokens
+written after each before and 128 after. After 2,048 and 8,000: one or two texts, 48 to 64 tokens written.
+
+| After | Reading before | after | Writing before | after |
+|---|---|---|---|---|
+| 300 tokens | 85.0 tok/s | **195.5** | 9.2 tok/s | **25.5** |
+| 2,048 | 81 | **231.4** | 7.6 | **24.8** |
+| 8,000 | 68.3 | **205.7** | 6.7 | **24.4** |
+
+Loads in 2.9 s from the page cache. Memory: card 0 7,768 MiB, card 1 8,438 MiB after 8,000 tokens, the program's own RAM 0.4 to 1.0 GiB.
+The `Q6_K_XL` file wrote 4.6 tok/s after 300 tokens on the same day and read about 114, since 9 of its blocks were on the processor.
+
 ## Muse Glimmer 1.5 (30B, `UD-Q6_K_XL`, 24.44 GiB) — 2026-12-21
 
 Measured with `tools/capped.sh 36G` (`MemorySwapMax=0`, 16 P-core threads `--cores all-fast`):

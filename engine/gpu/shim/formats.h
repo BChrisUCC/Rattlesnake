@@ -27,6 +27,13 @@ __device__ __forceinline__ void scale_and_min(const uint8_t *s, int run, float &
     min *= b;
 }
 
+// The first 16 bytes of a block of Q4_K or Q5_K: the scales and minima of the two runs of 32 in part `p` (0 to 3), as whole numbers of 6 bits.
+__device__ __forceinline__ void six_bits(const uint4 &head, int p, uint32_t &scales, uint32_t &mins) {
+    uint32_t by = 16 * (p & 1), a = head.y >> by, b = head.z >> by, c = head.w >> by;
+    if (p < 2) { scales = a & 0x3f3f; mins = b & 0x3f3f; }
+    else { scales = (c & 0x0f0f) | ((a >> 2) & 0x3030); mins = ((c >> 4) & 0x0f0f) | ((b >> 2) & 0x3030); }
+}
+
 template <bool FIVE> struct Q45K {
     static constexpr int len = 256, size = FIVE ? 176 : 144;
     __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
