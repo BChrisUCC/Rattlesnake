@@ -86,14 +86,21 @@ __global__ void mix_up(const uint8_t *__restrict__ weights, int blocks, const fl
     for (int s = 0; s < STREAMS; s++) others[s] = lane ? 0.0f : normed[s * hidden + i];
     for (int g = lane; g < blocks * 4; g += LANES) {
         float4 a = ((const float4 *)low)[2 * g], b = ((const float4 *)low)[2 * g + 1];
+        uint2 nums[STREAMS];
+        float scales[STREAMS];
+        // All loads first, so that no row waits for the one before.
         #pragma unroll
         for (int s = 0; s < STREAMS; s++) {
             const uint8_t *own = weights + (size_t)(s * hidden + i) * size;
-            uint2 q = ((const uint2 *)own)[g];
-            float scale = half_at(own + blocks * 32 + (g >> 2) * 2);
+            nums[s] = ((const uint2 *)own)[g];
+            scales[s] = half_at(own + blocks * 32 + (g >> 2) * 2);
+        }
+        #pragma unroll
+        for (int s = 0; s < STREAMS; s++) {
+            uint2 q = nums[s];
             float d0 = fmaf((float)(int8_t)(q.x >> 24), a.w, fmaf((float)(int8_t)(q.x >> 16), a.z, fmaf((float)(int8_t)(q.x >> 8), a.y, (float)(int8_t)(q.x) * a.x)));
             float d1 = fmaf((float)(int8_t)(q.y >> 24), b.w, fmaf((float)(int8_t)(q.y >> 16), b.z, fmaf((float)(int8_t)(q.y >> 8), b.y, (float)(int8_t)(q.y) * b.x)));
-            sums[s] = fmaf(scale, d0 + d1, sums[s]);
+            sums[s] = fmaf(scales[s], d0 + d1, sums[s]);
         }
     }
     float sum = 0;

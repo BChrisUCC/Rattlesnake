@@ -15,39 +15,6 @@ uint32_t tile_multiply(const uint8_t *, const Packed *, const float *, float *, 
 #define T(x) if (int e = (x)) { printf("line %d: %d\n", __LINE__, e); exit(1); }
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-template <int STREAMS, int EACH>
-__global__ void mix_up(const uint8_t *__restrict__ weights, int blocks, const float *__restrict__ low, const float *__restrict__ normed, float *__restrict__ out, int hidden) {
-    int first = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * EACH, lane = threadIdx.x & 31;
-    if (first >= hidden) return;
-    size_t size = (size_t)blocks * 34;
-    float sums[EACH][STREAMS] = {}, others[EACH][STREAMS];
-    #pragma unroll
-    for (int e = 0; e < EACH; e++)
-        #pragma unroll
-        for (int s = 0; s < STREAMS; s++) if (first + e < hidden) others[e][s] = lane ? 0.0f : normed[s * hidden + first + e];
-    for (int g = lane; g < blocks * 4; g += 32) {
-        float4 a = ((const float4 *)low)[2 * g], b = ((const float4 *)low)[2 * g + 1];
-        #pragma unroll
-        for (int e = 0; e < EACH; e++)
-            #pragma unroll
-            for (int s = 0; s < STREAMS; s++) if (first + e < hidden) {
-                const uint8_t *own = weights + (size_t)(s * hidden + first + e) * size;
-                uint2 w = ((const uint2 *)own)[g];
-                float scale = half_at(own + blocks * 32 + (g >> 2) * 2);
-                float d0 = fmaf((float)(int8_t)(w.x >> 24), a.w, fmaf((float)(int8_t)(w.x >> 16), a.z, fmaf((float)(int8_t)(w.x >> 8), a.y, (float)(int8_t)w.x * a.x)));
-                float d1 = fmaf((float)(int8_t)(w.y >> 24), b.w, fmaf((float)(int8_t)(w.y >> 16), b.z, fmaf((float)(int8_t)(w.y >> 8), b.y, (float)(int8_t)w.y * b.x)));
-                sums[e][s] = fmaf(scale, d0 + d1, sums[e][s]);
-            }
-    }
-    #pragma unroll
-    for (int e = 0; e < EACH; e++) {
-        float sum = 0;
-        #pragma unroll
-        for (int s = 0; s < STREAMS; s++) sum += sigmoid(warp_sum(sums[e][s])) * others[e][s];
-        if (!lane && first + e < hidden) out[first + e] = sum * (1.0f / STREAMS);
-    }
-}
-
 int main(int argc, char **argv) {
     int from = argc > 1 ? atoi(argv[1]) : 0, to = argc > 1 ? from + 1 : 2;
     const int blocks = 8, hidden = 2048, rows = 4 * hidden, copies = 64;
@@ -84,7 +51,6 @@ int main(int argc, char **argv) {
         };
         time("now, two kernels", true, [&](uint8_t *m) { multiply_q80split<1, false><<<rows / 8, 256>>>(m, blocks, rows, low, gates, 1); mix_sum<<<dim3(8, 1), 256>>>(gates, normed, out, 4, hidden); });
         time("two rows, two kernels", false, [&](uint8_t *m) { multiply_q80split_one<2, 1><<<rows / 8, 128>>>(m, blocks, rows, low, gates); mix_sum<<<dim3(8, 1), 256>>>(gates, normed, out, 4, hidden); });
-#define WAY(EACH, WARPS) time("one, " #EACH " each, " #WARPS " warps", false, [&](uint8_t *m) { mix_up<4, EACH><<<hidden / (EACH * WARPS), WARPS * 32>>>(m, blocks, low, normed, out, hidden); });
-        WAY(1, 2) WAY(1, 4) WAY(1, 8) WAY(2, 2) WAY(2, 4)
+time("one, in the engine", false, [&](uint8_t *m) { mix_up<4><<<hidden / 8, 256>>>(m, blocks, low, normed, out, hidden); });
     }
 }

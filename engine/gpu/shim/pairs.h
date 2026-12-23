@@ -20,7 +20,6 @@ template <typename Format> struct Pairs { static constexpr int PAIR = 0; };
 // cards with tools/probe/expertprobe.cu (2026-12-22).
 template <typename Format> struct Rows { static constexpr int INNER = 1, OUTER = 2; };
 template <> struct Rows<Q6K> { static constexpr int INNER = 2, OUTER = 2; };
-template <> struct Rows<MXFP4> { static constexpr int INNER = 2, OUTER = 1; };
 
 template <bool FIVE> struct Pairs<Q45K<FIVE>> {
     static constexpr int PAIR = 4;
@@ -101,34 +100,6 @@ template <> struct Pairs<IQ4XS> {
                 high[4 * w + j] = scale * iq4_one(word, 8 * j + 4);
             }
         }
-    }
-};
-
-template <> struct Pairs<MXFP4> {
-    static constexpr int PAIR = 2;
-    // A weight has a sign, two bits of exponent and one of mantissa, just as a float has. In a float's place it is 2^-126 times
-    // what it stands for (without an exponent too, since a float without one works alike), and the scale makes up for that.
-    __device__ __forceinline__ static float tiny(uint32_t word, int at) {
-        uint32_t sign = word << (28 - at), rest = at <= 22 ? word << ((22 - at) & 31) : word >> ((at - 22) & 31);
-        return __uint_as_float((sign & 0x80000000u) | (rest & 0x01c00000u));
-    }
-    __device__ __forceinline__ static void unpack(const uint8_t *row, int start, int v, float *low, float *high) {
-        const uint8_t *block = row + ((start + v) >> 2) * MXFP4::size;
-        uint32_t e = *block;
-        uint2 q = two_words(block + 1 + (v & 1) * 8);
-        // 2^(e - 127), times 2^126 if a float can hold that. It can for all but absurdly large weights.
-        bool usual = e <= 128;
-        float scale = __uint_as_float(usual ? (e + 126) << 23 : (e - 1) << 23);
-        #pragma unroll
-        for (int w = 0; w < 2; w++) {
-            uint32_t word = w ? q.y : q.x;
-            #pragma unroll
-            for (int j = 0; j < 4; j++) {
-                low[4 * w + j] = tiny(word, 8 * j) * scale;
-                high[4 * w + j] = tiny(word, 8 * j + 4) * scale;
-            }
-        }
-        if (!usual) for (int j = 0; j < 8; j++) { low[j] = low[j] * 0x1p126f * 2.0f; high[j] = high[j] * 0x1p126f * 2.0f; }
     }
 };
 
