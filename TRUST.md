@@ -1,6 +1,6 @@
 # What is proved, tested and trusted
 
-**Status: v1.0 + post-v1.0 (2026-12-21).** Update the first table whenever trust boundaries change (`python3 tools/check_docs.py` checks that every crate under `engine/` is listed). "Proved" means that `tools/build.sh //engine/...`
+**Status: v1.0 + post-v1.0 (2026-12-23).** Update the first table whenever trust boundaries change (`python3 tools/check_docs.py` checks that every crate under `engine/` is listed). "Proved" means that `tools/build.sh //engine/...`
 checks it. Every proved crate is also free of overflow, bad indices and other memory errors in our own code.
 
 | Part | Proved | Only tested |
@@ -18,7 +18,7 @@ checks it. Every proved crate is also free of overflow, bad indices and other me
 | `engine/gpu`, memory on the cards | For each copy (`shim_write`, `shim_read`, `shim_write_ahead`) and on-card D2D snapshot copy (`shim_copy`), the device, offset and length fit in the buffer(s) before CUDA is called | That bytes come back the same from both cards (`tests/gpu`), plus `tools/check_ffi.py` (68/68 1:1 signature match between Rattle and CUDA shim, including 8 Muse Glimmer kernels) |
 | `engine/gpu`, kernels | Before each launch, that every buffer is as large as the kernel's contract says | The kernels themselves: bit-exact unpacking and products against numpy on both cards (`tools/check_kernels.py`), and the experts' kernels (including `MXFP4` INT8 Tensor Core grouped kernels on `sm_86`) against FP64 sums (`tools/check_experts.py`) |
 | `engine/cards` | Memory safety only, in the Rust dialect | The whole pass against the CPU pass (`tests/cards:compare`), and texts against the official code's (`tools/check_written.py`) |
-| `engine/reuse`, what is kept of earlier texts | Memory safety only, in the Rust dialect. The limit is checked with the proved `engine/memory` budget | That the scores are those of the whole text, and that the limit holds: random chats with a stand-in (`tests/reuse`), both models (`tests/cards:back`), and the server |
+| `engine/reuse`, what is kept of earlier texts | Memory safety only, in the Rust dialect. The limit is checked with the proved `engine/memory` budget | That the scores are those of the whole text, and that the limit holds: random chats with a stand-in (`tests/reuse`), all three models (`tests/cards:back`), and the server |
 | `engine/json` | For any bytes: no bad index or overflow, and each value ends after it starts and inside the text (including `parse_prefix`) | That the values are the right ones (37,290 valid and 22,070 other texts against Python, `tools/check_web.py`), and that the nesting limit of 64 holds |
 | `engine/grammar` | For any schema or byte stream: no bad index, overflow, or bad bit shift; bounded depth (32), node count (4096), stack (64), cursor count (64), and branch count (32); `set_bit` preserves mask length | JSON, Qwen4-XML, and ATEM-XML compilation and matching, 10,000 negative fuzz inputs + 101 positive random walks (`tests/grammar:check`), 3 planted bugs refused, plus live Muse Glimmer ATEM `strict: true` check |
 | `engine/http` | For any bytes: no bad index or overflow, and lines end inside the request | That heads are read as HTTP says: 33 requests by hand, 146 cut ones, 20,000 random ones (`tools/check_web.py`) |
@@ -50,7 +50,7 @@ trust.
 - **All C and CUDA code is trusted.** Once it is linked, each foreign contract is an axiom, one false axiom voids every
   guarantee including memory safety, libc starts the process, and the verdict covers MIR only. Read
   `NAME.verdict.axioms` after each build.
-- **Copies go through pinned memory in the shim** (`engine/gpu/shim/memory.cu`, 40 MiB a card). A write returns before the card has the bytes; that they arrive in order, and that a pinned part isn't used again too early, is tested with 100 MB on both cards (`tests/gpu:cards`), not proved. On-card state rollback (`shim_copy`, used by `--draft ngram`) checks matching device and length in Rattle; CUDA's `cudaMemcpyAsync` execution is trusted and tested end to end via exact-match decode checks.
+- **Copies go through pinned memory in the shim** (`engine/gpu/shim/memory.cu`, 40 MiB a card). A write returns before the card has the bytes; that they arrive in order, and that a pinned part isn't used again too early, is tested with 100 MB on both cards (`tests/gpu:cards`), not proved. On-card state rollback (`shim_copy`, used by `--draft ngram`) checks matching device and length in Rattle; CUDA's `cudaMemcpyAsync` execution is trusted and tested end to end via exact-match decode checks. Muse Glimmer needs no such copy: `keep_first` only forgets the wrong tokens, whose keys and values are written over later. That this gives the same text is tested (answers of 700 and 1,100 tokens with and without drafts), not proved.
 - **`engine/gpu` trusts its shim for these:** `shim_alloc` gives an address with as many bytes as it says, or an error.
   A copy touches only the range that it was given. A freed buffer isn't used again, since only `Buffer`'s drop frees it.
   CUDA's calls fit in the 100 KiB of stack that Rattle leaves for C code, unless the program's rule gives more.

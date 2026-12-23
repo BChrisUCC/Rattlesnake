@@ -1,6 +1,6 @@
 # Exact build commands
 
-Everything below was run on 2026-12-18 unless it says otherwise. Updated 2026-12-21 for v1.0, post-v1.0, and documentation checks.
+Everything below was run on 2026-12-18 unless it says otherwise. Updated 2026-12-23 for v1.0, post-v1.0, and documentation checks.
 
 ## Probes
 ```sh
@@ -139,7 +139,7 @@ THREADS=8 tools/check_generation_nemo.sh
 ```
 
 ## The program (Milestone 6 and post-v1.0)
-Default `--batch-size` is `1024` (`run-nemochonk.sh` uses `2048`, the most); models live on NVMe under `/mnt/Models/hub`.
+Default `--batch-size` is `1024` (`run-nemochonk.sh` uses `2048`, the most, and `run-muse-glimmer.sh` `512`); models live on NVMe under `/mnt/Models/hub`.
 ```sh
 tools/build.sh //app:rattlenode
 tools/capped.sh 28G bazel-bin/app/rattlenode -m MODEL-00001-of-00002.gguf -p "Hello" -n 256
@@ -194,10 +194,24 @@ FEED=5 BATCH=128 tools/capped.sh 30G ref/.venv/bin/python tools/check_qwen4.py b
 tools/check_generation_muse.sh   # first 32 tokens and 10,000-token perplexity, about half an hour
 # CLI & live HTTP/SSE server + ATEM strict tool-calling gate:
 tools/capped.sh 36G bazel-bin/app/rattlenode -m "$MODEL" --raw --temp 0 -n 6 -p "The capital of Italy is"
-tools/capped.sh 36G python3 tools/check_muse_glimmer_server.py bazel-bin/app/rattlenode "$MODEL" --ctx-size 4096   # on the cards; `--backend cpu` works too
+tools/capped.sh 36G python3 tools/check_muse_glimmer_server.py bazel-bin/app/rattlenode "$MODEL" --ctx-size 4096   # on the cards; `--backend cpu` worked too with the UD-Q6_K_XL file
 tools/capped.sh 36G python3 tools/check_tools.py bazel-bin/app/rattlenode "$MODEL"
 tools/capped.sh 36G python3 tools/check_server.py bazel-bin/app/rattlenode "$MODEL"
 ```
+
+## Other checks and tools
+```sh
+$PY tools/check_chat_nemochonk.py bazel-bin/tests/chat/turns NEMOCHONK_SHARD1      # chat format against the GGUF's own template
+$PY tools/check_web.py bazel-bin/tests/web/web      # the readers of JSON and HTTP
+$PY tools/check_bad_models.py bazel-bin/app/rattlenode SHARD1 SHARD2 WORK_FOLDER   # damaged model files
+$PY tools/check_greedy.py TEXTS_JSON GOLDEN_FOLDER WORK_FOLDER                     # the last step of the check_generation scripts
+tools/check_unsloth.py [ADDRESS]                 # a running server through Unsloth's own client; run it with Unsloth's Python
+tools/bench.sh [qwen4] [nemochonk]               # the CPU, each card and both, about 20 minutes
+tools/gpu_speed.sh                               # the cards' matrix products on random blocks
+ref/.venv/bin/python tools/make_classes.py       # writes engine/tokenizer/src/classes.rt again
+```
+`tools/explain_partings.py`, `explain_nemochonk.py`, `explain_kv.py` and `explain_kv_nemochonk.py` look for the reason where a run parts from the official code or
+from an FP32 cache. Each says at its top which folders it takes. `tools/serve.sh` is the common part of the three run scripts.
 
 ## AnTT proof check
 ```sh

@@ -1,6 +1,6 @@
 # Rattlesnake
 
-A from-scratch LLM inference engine in Rattle and CUDA for consumer GPUs plus CPU. It runs Qwen4-35B-A3B and NemoChonk (mixture-of-experts GGUF models) with fast prefill, prompt caching and an OpenAI-compatible server for Unsloth.
+A from-scratch LLM inference engine in Rattle and CUDA for consumer GPUs plus CPU. It runs Qwen4-35B-A3B and NemoChonk (mixture-of-experts GGUF models) and Muse Glimmer 1.5 (a dense one) with fast prefill, prompt caching and an OpenAI-compatible server for Unsloth.
 
 The program itself is called `rattlenode`. It has a command line and a server, for three models on one computer:
 
@@ -10,6 +10,7 @@ The program itself is called `rattlenode`. It has a command line and a server, f
 
 Other models are refused. The engine is made for one machine: an RTX 3060 Ti (8 GB), a Tesla P100 (12 GB), an Intel CPU with
 AVX2 and 64 GB of RAM. It keeps the experts that are used most on the cards, and computes the others on the CPU.
+Muse Glimmer has no experts, and its `UD-Q4_K_XL` file fits on the two cards as a whole.
 
 **It is a research project.** The readers for model files, JSON and HTTP and the checks before each kernel are proved. The
 numbers are only tested, and Rattle itself is an unaudited preview. Read `TRUST.md` and `SECURITY.md` before you rely on it.
@@ -41,9 +42,11 @@ MoE routing choices vs FP32 KV, so a startup warning is printed). The CPU backen
 
 `--draft ngram --draft-k 4` turns on adaptive suffix-lookup speculative decoding (default `none`). On Qwen4 it reaches ~91–98 tok/s on
 verbatim code/text repetition with exact output parity and automatic cooldown backoff on free text; it uses ~62 MiB extra VRAM lazily.
+Muse Glimmer gives back changed code at about 40 instead of 25 tok/s, with the same text, and writes other text as fast as without.
 The default `--batch-size` is `1024` and the most is `2048`, which `run-nemochonk.sh` uses.
 
-The first run has to read the model from the disk, 20 to 50 GB (about 6 s for Qwen4 and 12 s for NemoChonk from NVMe). The program takes as much RAM as is free, less 4 GB.
+The first run has to read the model from the disk, 15 to 50 GB (about 6 s for Qwen4 and 12 s for NemoChonk from NVMe; Muse Glimmer takes 3.4 s once Linux has the file in memory).
+The program takes at most as much RAM as is free, less 4 GB. `--ram-gib` sets another limit. Muse Glimmer needs about 4 GB.
 
 ## Serve a model, for Unsloth and others
 ```sh
@@ -64,8 +67,8 @@ llama.cpp, the switch for thinking works for Qwen4 (NemoChonk always thinks). Wi
 OpenAI and Anthropic tool calling (`tools`, incremental streaming `tool_calls`/`tool_use`, `role: "tool"`/`tool_result` with `is_error`, `parallel_tool_calls`/`disable_parallel_tool_use`, `tool_choice: "auto"|"none"|"required"|"any"` or named tool, and `strict: true` schema-constrained arguments via the AnTT-proved `engine/grammar` crate) are supported for all three models. Don't load a model in Unsloth itself at the
 same time, since it needs the same cards.
 
-A chat can have 65,536 tokens. `CONTEXT=131072 ./run-qwen4.sh` allows longer ones, `PORT=8081 ./run-qwen4.sh` uses another port,
-`BATCH=512` overrides the prefill batch size (default `1024`, and `2048` for NemoChonk), and `DRAFT=ngram|none` / `DRAFT_K=N` configures suffix-lookup
+A chat can have 65,536 tokens, and 32,768 with Muse Glimmer. `CONTEXT=131072 ./run-qwen4.sh` allows longer ones, `PORT=8081 ./run-qwen4.sh` uses another port,
+`BATCH=512` overrides the prefill batch size (default `1024`, `2048` for NemoChonk and `512` for Muse Glimmer), and `DRAFT=ngram|none` / `DRAFT_K=N` configures suffix-lookup
 speculative decoding (`run-qwen4.sh` and `run-muse-glimmer.sh` enable `ngram`, `k=4`; `run-nemochonk.sh` keeps `none`). `THREADS=N` sets the threads on the processor (8, and 16 for Muse Glimmer). Other options of the
 program can follow the script's name. `tools/check_unsloth.py` tests a running server with Unsloth's own client code.
 
@@ -77,7 +80,7 @@ in between. Nothing has to be switched on. It stays in RAM only: nothing goes to
   The model can go back to the end of each earlier prompt and to about every 8,192nd token of a long one, at most 8 places a chat.
   What is after that place is read again.
 - `CACHE=4 ./run-qwen4.sh` sets how many GiB of RAM it may take (`--cache-gib`, 0 for none). The scripts allow 8 for Qwen4 and 2 for
-  NemoChonk. If it is full, the chats that weren't used for the longest time go first.
+  NemoChonk and Muse Glimmer. If it is full, the chats that weren't used for the longest time go first.
 - Answers have the number of tokens that weren't read again: `usage.prompt_tokens_details.cached_tokens` in OpenAI's form and
   `cache_read_input_tokens` in Anthropic's. `/metrics` has the sum, and the memory in use.
 - `"cache_prompt": false` in a request reads its whole prompt again.
@@ -111,7 +114,16 @@ In CLI mode, `--tools FILE --tool-choice auto|none|required|<name>` enables tool
 NemoChonk and Muse Glimmer can't stop thinking. A request to turn it off is refused with status 400, except for `enable_thinking`, which they ignore.
 
 ## Speed
-See `docs/BENCHMARKS.md`. `tools/bench.sh` measures it again.
+Both cards, the run scripts' settings, without drafts. Tokens a second, on branch `kernels-2026-12-23`:
+
+| After a prompt of | Qwen4 | NemoChonk | Muse Glimmer |
+|---|---|---|---|
+| 300 tokens, writing | 77 | 45 | 25 |
+| 2,048 tokens, writing | 76 | 49 | 25 |
+| 8,000 tokens, writing | 70 | 44 | 24 |
+| 8,000 tokens, reading | 667 to 714 | 507 | 287 |
+
+`docs/BENCHMARKS.md` has the details. `tools/speed.sh qwen4|nemochonk|muse LABEL` measures one model again, and `tools/bench.sh` Qwen4 and NemoChonk on each card and the CPU.
 
 ## Files
 `engine/` has the parts, `app/` the program, `tests/` and `tools/` the checks, `PROGRESS.md` the results of each milestone, and `AGENTS.md` the AI workflow and documentation rules.

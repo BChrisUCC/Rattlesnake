@@ -1,4 +1,9 @@
-# Benchmarks (2026-12-19, updated 2026-12-21)
+# Benchmarks (2026-12-19, updated 2026-12-23)
+
+The sections are in the order of their dates, and a later one replaces the speeds of an earlier one. The newest for writing with Qwen4 and NemoChonk are under
+"faster card kernels for one token", for reading under "Qwen4 and NemoChonk read faster", and for Muse Glimmer under its `UD-Q4_K_XL` file.
+
+## 2026-12-19, first table
 
 `tools/bench.sh` made this table. Each run reads 4 texts (Qwen4: 85, 172, 216 and 600 tokens; NemoChonk: 81, 86, 101 and
 600) and writes 128 tokens after each, always the likeliest. Context 4096, batch 512, 8 CPU threads, the planner's own
@@ -147,7 +152,7 @@ The final build once more on Qwen4: 79.1 tok/s right after 61.4 with the program
 
 All scores of two texts of 300 tokens and 48 written ones (Muse Glimmer one text, 12 written) have the same bits before and after, for all three models.
 
-## Muse Glimmer 1.5 (30B, `UD-Q4_K_XL`, 14.61 GiB) — 2026-12-22
+## Muse Glimmer 1.5 (30B, `UD-Q4_K_XL`, 14.61 GiB) — 2026-12-22 and 2026-12-23
 
 `tools/speed.sh muse` with the run script's settings (`--ctx-size 32768 --batch-size 512 --threads 16`), greedy, no drafts, `f32` KV, nothing else running,
 0 bytes in swap. All 52 blocks and the output matrix are on the cards. "Before" is `13d864c` with the same file. After 300 tokens: two texts, 64 tokens

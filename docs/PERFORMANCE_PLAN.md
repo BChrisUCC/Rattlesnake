@@ -1,5 +1,8 @@
 # Performance plan (2026-12-22)
 
+**Finished.** The card kernels went on in `docs/KERNEL_PLAN.md`, and the newest speeds are in `docs/BENCHMARKS.md`. Muse Glimmer's numbers here are for its older `UD-Q6_K_XL` file.
+Its `UD-Q4_K_XL` file is on the NVMe drive (idea 9) and fits on the cards.
+
 Where the time goes in each model, how fast it could be on this computer, and what to try, best value first. "Measured" means on this
 computer. "Estimate" is worked out from those measurements. Claims from papers are theirs, on their hardware.
 Baseline: commit `d637c16`, `tools/speed.sh MODEL LABEL` (greedy, no drafts, the run scripts' settings).
@@ -140,6 +143,8 @@ TensorRT-LLM: nothing found on experts kept in RAM. No source explains the 37 to
 `docs/` has only the best rows; ideas that were estimated under 1% or change the results (rebuilding recurrent states) are left out.
 
 ### Draft models (estimates only, nothing built)
+
+The owner decided against draft models on 2026-12-22.
 
 - **Qwen4's built-in MTP:** each checked token brings its own experts, so an MoE model gains less than a dense one. Reports differ:
   a [16 GB RTX 4080](https://dev.to/rosgluk/qwen-36-27b-and-35b-mtp-vs-standard-on-16gb-gpu-42jd) lost with a 35B MoE model in practice, and an

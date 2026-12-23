@@ -3,11 +3,11 @@
 Read the top summary sections of this file first in every session (alongside `AGENTS.md` and `PROJECT.md`). Update the top status sections in place, **append** new detailed entries strictly chronologically at the bottom under `## Detailed chronological log`, synchronize affected `.md` files (`python3 tools/check_docs.py`), and git-commit at checkpoints.
 
 ## Goal
-A standalone, GGUF-only local LLM inference engine written in Anthropic's Rattle (with AnTT proofs) for x86-64 Linux: one binary with a CLI and a localhost OpenAI/Anthropic-compatible HTTP/SSE server. Targets: Qwen4-35B-A3B first, then Mistral 5 NemoChonk-Nano-95B-A7B-Preview (both Unsloth GGUFs, both required in v1). Full spec: `PROMPT.md`. Overview of what exists and what is left: `PROJECT.md`.
+A standalone, GGUF-only local LLM inference engine written in Anthropic's Rattle (with AnTT proofs) for x86-64 Linux: one binary with a CLI and a localhost OpenAI/Anthropic-compatible HTTP/SSE server. Targets: Qwen4-35B-A3B first, then Mistral 5 NemoChonk-Nano-95B-A7B-Preview (both Unsloth GGUFs, both required in v1), and since 2026-12-21 Muse-Glimmer-1.5-30B. Full spec: `PROMPT.md`. Overview of what exists and what is left: `PROJECT.md`.
 
 The project and its repository are called **Rattlesnake** (owner, 2026-12-20). The program is still `rattlenode`.
 
-## Decisions (2026-12-18, updated 2026-12-21)
+## Decisions (2026-12-18, updated 2026-12-23)
 - Backends: **CPU (pure Rattle) + CUDA 12.9 only. No Vulkan.** If only CUDA 13+ is installed, build `sm_86` only and run the P100's share on CPU.
 - v1 quant types = only those present in the user's two GGUF files (from the Milestone 0 inventory).
 - **Qwen4 first (owner, 2026-12-18: "Start with Qwen4 first in the prompt. The engine should be able to run the GGUFs of the listed models").** Qwen4 end to end is Milestone 5a, NemoChonk is 5b. Both are required v1 deliverables; a NemoChonk problem must not block Qwen4. Previous versions: `*.bak-nemofirst`.
@@ -19,7 +19,9 @@ The project and its repository are called **Rattlesnake** (owner, 2026-12-20). T
 - **Agents & documentation workflow (updated 2026-12-21):** primary agent owns architecture, `.rt`/`.antt` proofs, kernel math, and numerical debugging; fast/bounded subagents handle codebase/log research, `tools/capped.sh` test runs, and cross-file `.md` drift audits (`AGENTS.md`, `.agents/skills/update-docs/SKILL.md`, `tools/check_docs.py`).
 - **Models (2026-12-18): Unsloth GGUFs of NemoChonk-Nano-95B-A7B-Preview and Qwen4-35B-A3B**, from `/mnt/Stuff/Models/hub/` (owner: "Use Unsloth Qwen4 and NemoChonk"). Qwen4 replaces DeepSeek-V4.1 in v1; DeepSeek (with Engram sidecar and SSD expert streaming) and NemoChonk-Flash-422B are deferred to v2. Previous versions: `PROMPT.md.bak-deepseek`, `PROGRESS.md.bak-deepseek`.
 - SSD streaming is not a v1 requirement: bounded `pread64` overflow only if Milestone 3 shows a model exceeds the VRAM + RAM cap. Qwen4's lookup table may live in RAM or on disk.
-- Models are on `/mnt/Models/hub/` (NVMe, verified by SHA-256 on 2026-12-20). The 4 backing blobs under `/mnt/Stuff/Models/hub/blobs/` were replaced with symlinks to `/mnt/Models/hub/` (freed 83 GiB on `/mnt/Stuff`, 124G free then, 12G on 2026-12-22).
+- Models are on `/mnt/Models/hub/` (NVMe, verified by SHA-256 on 2026-12-20). The 4 backing blobs under `/mnt/Stuff/Models/hub/blobs/` were replaced with symlinks to `/mnt/Models/hub/` (freed 83 GiB on `/mnt/Stuff`, 124G free then, 16G on 2026-12-23).
+- **No draft models (owner, 2026-12-22):** neither `dflash` nor Qwen4's MTP layer. Drafts from earlier text (`--draft ngram`) stay, and are on in the run scripts of Qwen4 and Muse Glimmer.
+- **Muse Glimmer runs from `UD-Q4_K_XL` (owner, 2026-12-22)** instead of `UD-Q6_K_XL`. NVFP4 isn't wanted for now.
 - **Mismatch report accepted (owner, 2026-12-18)**, see `docs/MISMATCH.md`:
   - Weights are read with `pread64`. `mlock` and thread pinning go in the C shim.
   - The CUDA binary links libc, and its verdict covers MIR only, with the C code trusted.
@@ -50,7 +52,7 @@ The project and its repository are called **Rattlesnake** (owner, 2026-12-20). T
 These are a header read only, not the full Milestone 0 inventory or mismatch report.
 
 ## Environment facts
-- **Storage (updated 2026-12-20):** active model files live on `/mnt/Models/hub` (NVMe Samsung 980 PRO 1TB, 79 GiB free; 6.7 GB/s sequential). `/mnt/Stuff` is a SATA SSD (Samsung 870 EVO, 567 MB/s sequential, 12 GiB free on 2026-12-22) whose old model blobs are symlinked to `/mnt/Models/hub`.
+- **Storage (updated 2026-12-23):** active model files live on `/mnt/Models/hub` (NVMe Samsung 980 PRO 1TB, 308 GiB free; 6.7 GB/s sequential). `/mnt/Stuff` is a SATA SSD (Samsung 870 EVO, 567 MB/s sequential, 16 GiB free) whose old model blobs are symlinked to `/mnt/Models/hub`.
 - Probed 2026-12-18, details in `docs/HOST_PROBE.md`: RAM reads at 39 GB/s with 8 P cores (low, and the limit for CPU experts). SATA 567 MB/s sequential, NVMe 6.7 GB/s. P100 sits on a PCIe 3 **x4** link.
 - GPUs work since the reboot (driver 580.196.11). Free VRAM 7.5 + 11.6 GiB, no peer access, VRAM reads 580 and 454 GB/s, PCIe 24.3 and 3.3 GB/s. The desktop runs on the Intel GPU.
 - CUDA 12.9.86 is first on PATH. It refuses GCC 16, so use g++-14.
@@ -89,8 +91,8 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-22 | Muse Glimmer 1.5 — Long chats | **Done** | Attention on all threads and a new attention kernel: after 3,000 tokens writing 2.8 → 3.9 tok/s, reading them 91.3 → 124.5 tok/s. The accuracy, server and tool checks pass again |
 | 2026-12-22 | Qwen4 and NemoChonk read prompts faster | **Done** | 8,193 tokens: NemoChonk 361 → 507 tok/s, Qwen4 632 → 667–714 tok/s. The kernels give the same bits; NemoChonk now reads 2,048 tokens at once |
 | 2026-12-22 | Faster card kernels for one token | **Done**, on branch `kernels-2026-12-23` | The same bits on all three models. Writing after 300 tokens: Qwen4 65.2 → 77.2 tok/s, NemoChonk 39.4 → 45.0, Muse Glimmer 4.5 → 4.6. `docs/KERNEL_PLAN.md` |
-| 2026-12-23 | Muse Glimmer 1.5 — passes of a few tokens, drafts | **Done**, on branch `kernels-2026-12-23` | A pass of 5 tokens takes 87 ms instead of 175. With drafts from earlier text, now on by default, changed code is given back at 39.9 instead of 25.1 tok/s, other text as before |
 | 2026-12-22 | Muse Glimmer 1.5 with 4-bit weights | **Done**, on branch `kernels-2026-12-23` | `UD-Q4_K_XL` on the two cards alone, with kernels for `Q4_K` and a new attention: after 300 tokens writing 9.2 → 25.3 tok/s and reading 85 → 256, after 8,000 tokens 6.7 → 24.1 and 68 → 287. While reading, the 3060 Ti does 9 of the P100's blocks. `docs/KERNEL_PLAN.md`, section 0b |
+| 2026-12-23 | Muse Glimmer 1.5 — passes of a few tokens, drafts | **Done**, on branch `kernels-2026-12-23` | A pass of 5 tokens takes 87 ms instead of 175. With drafts from earlier text, now on by default, changed code is given back at 39.9 instead of 25.1 tok/s, other text as before |
 
 ## Open issues / blockers (2026-12-23)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -763,3 +765,11 @@ The runs of 2026-12-22 wrote more slowly than those of 2026-12-20 (Qwen4 43 to 4
 - **Server with `--draft ngram --draft-k 4`:** Muse Glimmer `check_muse_glimmer_server.py` 6 of 6, `check_tools.py` 22 of 22, `check_server.py` 44 of 44 (`--ctx-size 32768`). Qwen4 `check_server.py` 44 of 44. The accuracy checks of Qwen4 and NemoChonk were not run again: none of their matrices outside of the experts is `Q4_K`, and the attention is Muse Glimmer's own.
 - **Dropped:** a longer draft (7 instead of 4 tokens: 41.2 against 39.9 tok/s on code, nothing elsewhere), the new kernel for a single vector (within 3%), `__ldg` for the inputs (no gain).
 - **Left:** nothing above about 3% for a typical question among the kernel ideas. More lent blocks are estimated at 5% for reading only (`docs/KERNEL_PLAN.md`, section 0b). A draft model for ordinary text is estimated at up to a quarter more (`docs/SPEEDUPS.md`, at the end), not measured, and the owner decided against draft models on 2026-12-22.
+
+### All documents compared with the code (2026-12-23)
+- Every `.md` file but the backups, `docs/RATTLE_CHEATSHEET.md`, `docs/HOST_PROBE.md`, `docs/MISMATCH.md` and `docs/inventory/` was compared with the run scripts, `rattlenode --help`, the model folder and `docs/BENCHMARKS.md`. The cheat sheet was only read at its start, and the other three are records of a date and stay as they are. No model was run.
+- **Corrected:** `README.md` said that every script's chats can have 65,536 tokens and that the batch is 1,024 (Muse Glimmer: 32,768 and 512), and had no speeds. `PROJECT.md` had no table for Muse Glimmer and still listed the trial of `--batch-size 2048`, which was done on 2026-12-22. `PROMPT.md` and this file had old free disk space, and this file's decisions lacked the one against draft models.
+- **Corrected:** `docs/FEATURES.md` listed huge memory pages as missing. They have been used for weights that stay in RAM since 2026-12-22 (`engine/shards/src/all.rt`), so 79 features work and 213 are missing. The tables were counted again.
+- **Added:** 13 scripts that `docs/BUILD.md` didn't mention, the two plans and the two mismatch reports in the map of `AGENTS.md`, and notes at the top of older documents that say what has changed since.
+- `main` has one commit that this branch lacks, the owner's working rule in `AGENTS.md` (`9052661`). It comes in with the merge.
+- **Checks:** `tools/check_docs.py` OK, `tools/check_ffi.py` 68 of 68.

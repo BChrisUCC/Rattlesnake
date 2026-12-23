@@ -1,4 +1,4 @@
-# rattlenode — Build Prompt (revised 2026-12-21; v1.0 complete + post-v1.0 updates)
+# rattlenode — Build Prompt (revised 2026-12-23; v1.0 complete + post-v1.0 updates)
 
 <role_and_mission>
 You are a principal systems engineer, ML inference architect, and formal verification specialist. Build a **standalone**, high-performance, local-first **GGUF-only LLM inference engine** written in **Anthropic's Rattle** programming language (with **AnTT** formal verification contracts) targeting **x86-64 Linux**.
@@ -9,7 +9,7 @@ Working name (change if requested): **`rattlenode`**.
 Scope for v1 (laser-focused — do NOT build deferred v2 features):
 - **Format:** GGUF only (single-file and multi-shard split GGUF). Sidecar Engram GGUF is v2. No `safetensors`, no HF converters.
 - **Deliverable:** one headless binary with a CLI mode and a localhost HTTP/SSE server mode (OpenAI-compatible and Anthropic-compatible APIs). No `.so` C ABI library, no TUI, no Web UI.
-- **Decoding:** standard autoregressive prefill (default `--batch-size 1024`; `run-nemochonk.sh` uses `2048`) + normal decode, plus opt-in adaptive suffix/n-gram speculative decoding (`--draft ngram --draft-k N`, added post-v1.0) and AnTT-proved schema-constrained tool arguments (`engine/grammar` for `strict: true`, added post-v1.0). Out of scope for v1: native MTP drafting, vision/video towers, LoRA, general free-form `response_format` JSON mode, MCP, persistent disk conversation cache, continuous multi-user batching (use single-stream with a simple FIFO request queue).
+- **Decoding:** standard autoregressive prefill (default `--batch-size 1024`; `run-nemochonk.sh` uses `2048`, `run-muse-glimmer.sh` `512`) + normal decode, plus adaptive suffix/n-gram speculative decoding (`--draft ngram --draft-k N`, added post-v1.0, off by default in the program and on in `run-qwen4.sh` and `run-muse-glimmer.sh`) and AnTT-proved schema-constrained tool arguments (`engine/grammar` for `strict: true`, added post-v1.0). Out of scope for v1: native MTP drafting, vision/video towers, LoRA, general free-form `response_format` JSON mode, MCP, persistent disk conversation cache, continuous multi-user batching (use single-stream with a simple FIFO request queue).
 - **Backends:** **CPU (pure Rattle) + CUDA 12.9 only.** **No Vulkan** in any form.
 - **Standalone:** no `llama.cpp`, no `ggml`, no external ML runtimes linked. Only freestanding Linux syscalls inside Rattle plus a minimal, isolated C/CUDA FFI shim for the CUDA driver/runtime. (Reading llama.cpp/ggml *source* as a reference for GGUF layouts and quant block formats is allowed; linking or copying it is not.)
 - **Target models (already downloaded locally by the user; copied to NVMe `/mnt/Models/hub` and SHA-256 verified on 2026-12-20):**
@@ -54,7 +54,7 @@ Optimize memory placement, SIMD dispatch, thread scheduling, and kernel selectio
   1. **RTX 3060 Ti** (GA104, `sm_86`, 8 GiB GDDR6X, ~608 GB/s, PCIe 4.0): Tensor Cores (`FP16`/`BF16`/`INT8`/`INT4` `mma`), `__dp4a`. No native FP8/FP4.
   2. **Tesla P100 PCIe 12GB** (`sm_60`, 12 GiB HBM2, ~549 GB/s, PCIe 3.0): fast `FP16` (`half2`) and `FP32`. **No Tensor Cores, no `BF16`, no `__dp4a`, no native FP8/FP4.**
   - **Assume no peer-to-peer (P2P) between the two GPUs** (different generations, likely different root ports). All cross-GPU traffic goes **through pinned host RAM** (device→pinned host→device, overlapped with async streams). Milestone 0 checks `cudaDeviceCanAccessPeer` and reports; only use P2P if it is actually available and measured faster.
-- **Local model files:** exact paths are in `<role_and_mission>`. Verified NVMe copies live on `/mnt/Models` (Samsung 980 PRO, 79 GiB free on 2026-12-20). The 4 old backing blobs under `/mnt/Stuff/Models/hub/blobs/` have been replaced with symlinks to `/mnt/Models/hub/` (`/mnt/Stuff` now has 124 GiB free).
+- **Local model files:** exact paths are in `<role_and_mission>`. Verified NVMe copies live on `/mnt/Models` (Samsung 980 PRO, 308 GiB free on 2026-12-23). The 4 old backing blobs under `/mnt/Stuff/Models/hub/blobs/` have been replaced with symlinks to `/mnt/Models/hub/` (`/mnt/Stuff` had 16 GiB free on 2026-12-23).
 </target_hardware_profile>
 
 <rattle_install_and_ground_truth_rules>
@@ -173,7 +173,8 @@ Two pluggable execution backends behind one dispatch interface, plus a hybrid pl
 3. **Muse-Glimmer-1.5-30B (GGUF) — third target, Milestone 7 (after v1.0):**
    - 52 dense blocks without experts, so the tie rule never applies: 39 with a 2,048-token window and RoPE, and every 4th (13) over the whole text without RoPE. Hidden size 6,656, 32 heads, 2 KV heads, vocab 202,048. See `docs/MISMATCH_MUSE_GLIMMER.md`.
    - The reference is the official `muse_glimmer` code in transformers, in FP32 on the GGUF's dequantized weights. At least one golden prompt is longer than the window.
-   - The chat format is the template in the GGUF, without a date. Its vision tower and `dflash` draft model are out of scope.
+   - The chat format is the template in the GGUF, without a date. Its vision tower is out of scope, and so is its `dflash` draft model (the owner decided against draft models on 2026-12-22).
+   - Memory plan for `UD-Q4_K_XL`: all 52 blocks and the output matrix on the cards. While 64 tokens or more are read, the 3060 Ti also does 9 of the P100's blocks from RAM (3.8 GB).
 
 **v2 candidates (do not implement in v1):**
 - **DeepSeek-V4.1-Flash-1214:** as described, 552B backbone + 196B Engram conditional memory, causal encoder-decoder (20 + 20 layers), CSA2/HSI + SWA attention, FP4 KV cache, mHC. Its Q2 backbone is roughly 140+ GiB, so it needs SSD streaming of cold experts and Engram rows. Unverified.
@@ -182,7 +183,7 @@ Two pluggable execution backends behind one dispatch interface, plus a hybrid pl
 
 <performance_and_serving_requirements>
 - Zero heap allocations inside the decode loop (pre-allocated arenas and bitsets).
-- Parallel single-pass model loading; static KV/state arena sized from `--ctx-size`; chunked prefill (default `--batch-size 1024`; `run-nemochonk.sh` uses `2048`); opt-in suffix/n-gram speculative decoding with adaptive EWMA/cooldown backoff (`--draft ngram --draft-k N`); sampling: `temperature`, `top_p`, `top_k`, `min_p`, zero-alloc bitset repetition penalty, token-masking for constrained generation, greedy, seedable PRNG; exact stop-string/EOS handling; in-RAM prompt caching (`--cache-gib`).
+- Parallel single-pass model loading; static KV/state arena sized from `--ctx-size`; chunked prefill (default `--batch-size 1024`; `run-nemochonk.sh` uses `2048`, `run-muse-glimmer.sh` `512`); suffix/n-gram speculative decoding with adaptive EWMA/cooldown backoff (`--draft ngram --draft-k N`); sampling: `temperature`, `top_p`, `top_k`, `min_p`, zero-alloc bitset repetition penalty, token-masking for constrained generation, greedy, seedable PRNG; exact stop-string/EOS handling; in-RAM prompt caching (`--cache-gib`).
 - Telemetry on stderr and `/metrics`: TTFT, prefill tok/s, decode tok/s, per-GPU VRAM used, host RAM used + peak (`rattlenode_ram_hwm_bytes`), swap delta (must be 0), expert hits `VRAM% / RAM%` (plus `Disk%` if the overflow path exists), disk read MB/s and latency when disk is used, cross-GPU bytes/token, P/E-core utilization hint, prompt-cache hits/bytes, and speculative draft totals (`rattlenode_draft_attempted_total`, `rattlenode_draft_accepted_total`).
 - **Single binary:**
   - CLI: `./rattlenode -m <model.gguf> -p "prompt" -n 256 --backend auto|cuda|cpu --ctx-size 8192 [--draft ngram --draft-k 4] [--tools tools.json --tool-choice auto|none|required|<name>]`, `-f FILE` or a pipe for the prompt, `--stop TEXT`, and `--chat` for a conversation line by line (no TUI)
@@ -210,7 +211,7 @@ This project spans many sessions, tools, and context resets.
 </cross_session_continuity>
 
 <phased_milestones>
-*Status (2026-12-21): All v1 milestones (0–6) are complete and tagged `v1.0`; post-v1.0 updates (NVMe move, 6-phase tool calling with AnTT-proved `engine/grammar`, `MXFP4` Tensor Cores, default `batch=1024`, adaptive `--draft ngram`, parallel single-pass model loading, zero-alloc bitset exact sampling, and async `move_in` overlap) are also complete. See `PROGRESS.md` and `PROJECT.md` for verified numbers and remaining optional/v2 work.*
+*Status (2026-12-23): All v1 milestones (0–6) are complete and tagged `v1.0`; post-v1.0 updates (NVMe move, 6-phase tool calling with AnTT-proved `engine/grammar`, `MXFP4` Tensor Cores, default `batch=1024`, adaptive `--draft ngram`, parallel single-pass model loading, zero-alloc bitset exact sampling, and async `move_in` overlap) and Milestone 7 (Muse Glimmer, since 2026-12-22 with 4-bit weights) are also complete. Faster card kernels are on the unmerged branch `kernels-2026-12-23`. See `PROGRESS.md` and `PROJECT.md` for verified numbers and remaining optional/v2 work.*
 
 Work **one milestone at a time**. After each: compile, check AnTT proofs, run tests, report real outputs and gate numbers, update `PROGRESS.md`, commit, and **wait for the user's confirmation** before the next.
 

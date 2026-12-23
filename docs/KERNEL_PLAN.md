@@ -1,7 +1,7 @@
-# Plan for faster card kernels (2026-12-22)
+# Plan for faster card kernels (2026-12-22, finished 2026-12-23)
 
 What the cards' kernels take while a model writes one token, how fast they could be, and what to build, in order.
-"Measured" is from this computer today. "Estimate" is worked out from measurements. **Section 0 has the results.** Sections 1 to 7 are the plan
+"Measured" is from this computer today. "Estimate" is worked out from measurements. **Sections 0 and 0b have the results.** Sections 1 to 7 are the plan
 as it was written before the first kernel.
 
 ## 0. Results (2026-12-22, measured)
@@ -79,7 +79,7 @@ The largest product, the scores on the P100, went from 379 to 418 GB/s in the re
 - The early copies (`shim_early_...`) depend on the order of the calls in `engine/cards/src/room.rt` and `pass.rt`: nothing may write to a buffer
   that is still being copied. That is tested through whole-model runs and was read through by a second reviewer, not proved.
 
-## 0b. Muse Glimmer's 4-bit file (2026-12-22, measured)
+## 0b. Muse Glimmer's 4-bit file (2026-12-22 and 2026-12-23, measured)
 
 The owner replaced Muse Glimmer's `UD-Q6_K_XL` file by `UD-Q4_K_XL` (14.61 GiB). All its matrices are `Q4_K` and it fits on the two cards, so the
 plan's numbers for this model no longer apply. `Q4_K` had no kernels of its own for one or many vectors. `tools/speed.sh muse`, `--ctx-size 32768`,

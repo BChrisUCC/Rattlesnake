@@ -1,9 +1,9 @@
-# Speedups (2026-12-19, updated 2026-12-21)
+# Speedups (2026-12-19, updated 2026-12-23)
 
 Ordered by value for the work. Sketches for unbuilt items are **not compiled or proved**. Paths under `llama.cpp/` and `Strata/` mean
 `/mnt/Stuff/llama.cpp` and `/mnt/Stuff/Strata-git/Strata`. Both are MIT licensed: keep their copyright notice if you port code.
 
-| # | Technique | Speeds up | Size of job | Status (2026-12-21) |
+| # | Technique | Speeds up | Size of job | Status (2026-12-23) |
 |---|---|---|---|---|
 | 1 | Keep the conversation between requests | Time to first token in chats | Small | **Done** (`71f7efa`, `engine/reuse` + `saved.rt`; TTFT 0.7–0.8 s on 7k–10k chats) |
 | 2 | Draft with Qwen4's own MTP layer | Writing | Large | **Dropped** (the owner decided against draft models, 2026-12-22) |
