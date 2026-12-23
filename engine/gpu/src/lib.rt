@@ -65,6 +65,13 @@ mod shim {
         pub safe fn shim_read(from: &Allocation, at: u64, to: &mut [u8]) -> u32
             requires { at + length to.old ≤ from.now.len }
             ensures { length to.new ≡ length to.old };
+        pub safe fn shim_early_begin(device: i32) -> u32;
+        pub safe fn shim_early_copy(from: &Allocation, at: u64, len: u64, place: u32) -> u32
+            requires { at + len ≤ from.now.len };
+        pub safe fn shim_early_end(device: i32, place: u32, to: &mut [u8]) -> u32
+            ensures { length to.new ≡ length to.old };
+        pub safe fn shim_early_floats(device: i32, place: u32, to: &mut [f32]) -> u32
+            ensures { length to.new ≡ length to.old };
         pub safe fn shim_copy(to: &Allocation, from: &Allocation) -> u32
             requires { (to.now.device ≡ from.now.device) × (to.now.len ≡ from.now.len) };
         pub safe fn shim_zero(it: &Allocation) -> u32;
@@ -331,6 +338,31 @@ impl Buffer {
         checked(shim::shim_read(&self.it, at, bytes))?;
         Ok(true)
     }
+
+    /// The copies of `start_read` that follow wait for all that this card was told before. The card goes on meanwhile, so nothing that is
+    /// started later may write to what they copy, until `end_read` or `end_floats` has waited.
+    pub fn begin_reads(&self) -> Result<(), CudaError> {
+        checked(shim::shim_early_begin(self.it.device))
+    }
+
+    /// Starts to copy bytes to one of the card's 8 places, each with room for 1 MiB. False if the buffer has less, and then nothing is copied.
+    pub fn start_read(&self, at: u64, len: u64, place: u32) -> Result<bool, CudaError> {
+        if at > self.it.len || len > self.it.len - at {
+            return Ok(false);
+        }
+        checked(shim::shim_early_copy(&self.it, at, len, place))?;
+        Ok(true)
+    }
+
+    /// Waits for the copy to a place, and for those started before it. It has to be as long as `bytes`.
+    pub fn end_read(&self, place: u32, bytes: &mut [u8]) -> Result<(), CudaError> {
+        checked(shim::shim_early_end(self.it.device, place, bytes))
+    }
+
+    /// The same for floats.
+    pub fn end_floats(&self, place: u32, floats: &mut [f32]) -> Result<(), CudaError> {
+        checked(shim::shim_early_floats(self.it.device, place, floats))
+    }
 }
 
 /// Bytes that the cards may read on their own, while kernels run. They can't change, since they are shared.
@@ -480,6 +512,26 @@ impl Matrix {
             return Err(Refused::Place("multiply"));
         }
         started(shim::shim_multiply(weights, it, &x.it, x_first, &y.it, y_first, count))
+    }
+
+    /// The part of `multiply` with one vector that makes the results from `first` on, with the same bits.
+    pub fn multiply_rows(&self, x: &Buffer, x_first: u64, y: &mut Buffer, first: u64, rows: u64) -> Result<(), Refused> {
+        let (weights, it) = (&self.buffer.it, &self.it);
+        let Some(row) = it.blocks.checked_mul(it.block_size) else { return Err(Refused::Place("multiply_rows")) };
+        let Some(columns) = it.blocks.checked_mul(it.block_len) else { return Err(Refused::Place("multiply_rows")) };
+        if first > it.rows || rows > it.rows - first {
+            return Err(Refused::Place("multiply_rows"));
+        }
+        let Some(before) = first.checked_mul(row) else { return Err(Refused::Place("multiply_rows")) };
+        let Some(at) = it.at.checked_add(before) else { return Err(Refused::Place("multiply_rows")) };
+        let part = Packed { at, rows, ..*it };
+        let fits = ends_by(part.at, part.rows, row, 1, weights.len)
+            && ends_by(x_first, 1, columns, 4, x.it.len)
+            && ends_by(first, 1, part.rows, 4, y.it.len);
+        if !fits || weights.device != x.it.device || weights.device != y.it.device || x_first % 4 != 0 {
+            return Err(Refused::Place("multiply_rows"));
+        }
+        started(shim::shim_multiply(weights, &part, &x.it, x_first, &y.it, first, 1))
     }
 
     /// Whether `mix_down` and `mix_down_last` can take this matrix. They give the bits of `multiply` with one vector and then

@@ -6,7 +6,7 @@ use crate::block::{Attention, CardError, Loader, Mixer, Recurrent, State, Table,
 use crate::cached::{Cached, Source};
 use crate::grouped::{FROM, moves};
 use crate::engine::{Counts, Engine, LOADERS, Place, Split, crossings, cut, load_order, overlapping};
-use crate::room::{Room, Sizes, add_scores, get_floats, get_numbers, put_floats, send};
+use crate::room::{Room, Sizes, add_scores, end_choices, get_floats, get_numbers, put_floats, rest_of_choices, send, start_choices};
 use crate::saved::{self, Copy, Mark, Rows, Snap};
 use crate::scratch::Scratch;
 use compute::{Expert, Workers};
@@ -536,6 +536,9 @@ fn run(
             layers::gate_share(&s.shared_scores, &s.shared_shares, n as u32)?;
         }
         counts.tick(device, "6 router")?;
+        // The choices go to the computer while the shared expert runs, which writes neither them nor `s.x`.
+        let early = n == 1 && !watches && !block.experts.is_whole();
+        if early { start_choices(&s.experts, &s.expert_shares, &s.x, used, config.hidden)?; }
         block.shared.run(&s.zeros, &s.shared_shares, &s.x, &s.inner, &s.y, n as u32, 1, false)?;
         counts.tick(device, "7 shared expert")?;
         let pool = Pool(config, &block.pool);
@@ -544,13 +547,17 @@ fn run(
         // on stream 0 would otherwise wait for `experts.run` to finish and serialize GPU experts with CPU misses!
         let (mut misses, mut fetched) = (false, false);
         if !block.experts.is_whole() || watches || many {
-            get_numbers(&s.experts, n * used, &mut room.chosen, &mut room.bytes)?;
+            if early { end_choices(&s.experts, used, &mut room.chosen, &mut room.bytes)?; } else { get_numbers(&s.experts, n * used, &mut room.chosen, &mut room.bytes)?; }
             trace.chose(0, number, &room.chosen);
             let gaps = block.experts.note(&room.chosen, used, counts);
             if many { block.experts.divide(&room.chosen, workers.is_some()); }
             if gaps && block.experts.needs_help(&room.chosen, many) {
-                get_floats(&s.expert_shares, n * used, &mut room.shares, &mut room.bytes)?;
-                get_floats(&s.x, n * config.hidden, &mut room.x, &mut room.bytes)?;
+                if early {
+                    rest_of_choices(&s.expert_shares, &s.x, used, config.hidden, &mut room.shares, &mut room.x)?;
+                } else {
+                    get_floats(&s.expert_shares, n * used, &mut room.shares, &mut room.bytes)?;
+                    get_floats(&s.x, n * config.hidden, &mut room.x, &mut room.bytes)?;
+                }
                 block.experts.missing(&room.chosen, &room.shares, used, many, &mut room.uses);
                 misses = true;
                 fetched = n == 1 && block.experts.fetch(&room.chosen, &pool, &mut room.uses, &mut room.fetched, counts, &mut room.bytes)?;

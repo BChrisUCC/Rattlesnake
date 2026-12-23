@@ -9,7 +9,7 @@ use crate::grouped::{FROM, moves};
 use crate::engine::{Counts, Engine, LOADERS, Place, Split, crossings, cut, load_order, overlapping};
 use crate::pass::Blind;
 use crate::nemochonk_block::{Attention, Dense, Reader, Recurrent, Routing, State, Writer};
-use crate::room::{Room, Sizes, add_scores, get_floats, get_numbers, put_floats, send};
+use crate::room::{Room, Sizes, add_scores, end_choices, get_floats, get_numbers, put_floats, rest_of_choices, send, start_choices};
 use crate::nemochonk_scratch::Scratch;
 use crate::saved::{self, Copy, Mark, Rows, Snap};
 use compute::{Expert, Workers};
@@ -298,13 +298,23 @@ fn run(
             routing.choose(config, s, &experts.map, n)?;
             counts.tick(device, "2 router")?;
             if !experts.is_whole() || watches || n >= FROM {
-                get_numbers(&s.experts, n * used, &mut room.chosen, &mut room.bytes)?;
+                let early = n == 1 && !watches;
+                if early {
+                    start_choices(&s.experts, &s.shares, &s.small, used, config.latent)?;
+                    end_choices(&s.experts, used, &mut room.chosen, &mut room.bytes)?;
+                } else {
+                    get_numbers(&s.experts, n * used, &mut room.chosen, &mut room.bytes)?;
+                }
                 trace.chose(0, number, &room.chosen);
                 let gaps = experts.note(&room.chosen, used, counts);
                 if n >= FROM { experts.divide(&room.chosen, workers.is_some()); }
                 if gaps && experts.needs_help(&room.chosen, n >= FROM) {
-                    get_floats(&s.shares, n * used, &mut room.shares, &mut room.bytes)?;
-                    get_floats(&s.small, n * config.latent, &mut room.x, &mut room.bytes)?;
+                    if early {
+                        rest_of_choices(&s.shares, &s.small, used, config.latent, &mut room.shares, &mut room.x)?;
+                    } else {
+                        get_floats(&s.shares, n * used, &mut room.shares, &mut room.bytes)?;
+                        get_floats(&s.small, n * config.latent, &mut room.x, &mut room.bytes)?;
+                    }
                     experts.missing(&room.chosen, &room.shares, used, n >= FROM, &mut room.uses);
                     misses = true;
                     fetched = n == 1 && experts.fetch(&room.chosen, &Own(config, pool), &mut room.uses, &mut room.fetched, counts, &mut room.bytes)?;
