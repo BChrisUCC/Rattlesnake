@@ -211,6 +211,21 @@ Three chats, one after another, with the same system prompt and different questi
 
 The third answer is the same as with `"cache_prompt": false`, which reads the whole prompt.
 
+## 2026-12-23: what a context of 262,144 tokens costs
+
+`tools/speed.sh` with `--ctx-size`, greedy, no drafts, `f32` KV, power-saver mode, 0 bytes in swap, one load each. The texts are short in the first three rows; only the size that is set aside differs. After 300 tokens: the second of two texts.
+
+| tok/s | Qwen4 65,536 | 262,144 | NemoChonk 65,536 | 262,144 |
+|---|---|---|---|---|
+| Writing after 300 tokens | 83.3 | 79.6 | 49.0 | 48.4 |
+| Writing after 2,048 / 8,000 | 78.8 / 79.0 | 72.1 / 73.1 | 54.0 / 48.2 | 43.9 / 45.3 |
+| Reading 2,048 / 8,000 tokens | 638 / 764 | 423 / 535 | 456 / 524 | 326 / 504 |
+| Reading 100,000 tokens, then writing | | 485, 62.6 | | 372, 37.9 |
+| RAM while running | 11.5 GiB | 19.6 GiB | 37.9 GiB | 46.2 GiB |
+
+The P100 no longer has room for all experts of its blocks then, so RAM holds them too. Muse Glimmer has no experts to give up: it writes 24.8 tok/s with 65,536, 24.5 with 131,072, 24.4 with 163,840, 24.3 with 180,224,
+16.6 with 196,608 and 11.3 with 262,144, where some blocks go to the processor. `run-muse-glimmer.sh` uses 163,840, the other two 262,144.
+
 ## Muse Glimmer 1.5 (30B, `UD-Q4_K_XL`, 14.61 GiB) — 2026-12-22 and 2026-12-23
 
 `tools/speed.sh muse` with the run script's settings (`--ctx-size 32768 --batch-size 512 --threads 16`), greedy, no drafts, `f32` KV, nothing else running,

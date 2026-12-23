@@ -1,11 +1,12 @@
 #!/bin/bash
 # Serves Muse-Glimmer-1.5-30B on http://127.0.0.1:8080/v1, for Unsloth and other programs that speak OpenAI's or Anthropic's API.
-# PORT=8081 ./run-muse-glimmer.sh uses another port, CONTEXT=32768 ./run-muse-glimmer.sh allows longer chats,
+# PORT=8081 ./run-muse-glimmer.sh uses another port, CONTEXT=262144 ./run-muse-glimmer.sh allows longer chats but halves the speed,
 # CACHE=4 ./run-muse-glimmer.sh sets RAM for earlier chats (GiB), BATCH=512 changes prefill batch size,
 # and DRAFT=none disables suffix-lookup speculative decoding.
 NAME="Muse-Glimmer-1.5-30B"
 MODEL=${MUSE_GLIMMER:-/mnt/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf}
-CONTEXT_DEFAULT=32768
+# At most about 180,000 tokens fit with the whole model on the cards. With 262,144, 11 instead of 24 tokens/s are written.
+CONTEXT_DEFAULT=163840
 CACHE_DEFAULT=2
 BATCH_DEFAULT=512
 DRAFT_DEFAULT=ngram

@@ -1,5 +1,5 @@
 #!/bin/bash
-# tools/speed.sh qwen4|nemochonk|muse LABEL [OPTIONS]: loads a model once with its run script's settings and prints each answer's speeds.
+# tools/speed.sh qwen4|nemochonk|muse LABEL [OPTIONS]: loads a model once with its run script's settings (but the shorter context of before 2026-12-23, to compare with older numbers) and prints each answer's speeds.
 # The texts are lines of token numbers in IDS (default logs/speed/MODEL_ids), and TOKENS (64) are written after each.
 # BIN is another build of the program to compare with. Repeat a text in IDS to get several runs. The first answer after a start is slower. The output is kept in logs/speed/.
 cd "$(dirname "$0")/.."

@@ -27,7 +27,7 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 | Perplexity on 10,000 tokens (within 1%) | +0.032% | +0.008% |
 | Same first 32 tokens (at least 90% of prompts) | 24 of 24 | 24 of 24 |
 
-Muse Glimmer (`UD-Q4_K_XL`, `--ctx-size 32768`, `batch=512`) lies on the cards as a whole:
+Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies on the cards as a whole. `run-muse-glimmer.sh` uses 163,840, the other two 262,144:
 
 | Muse Glimmer 1.5, both cards | |
 |---|---|

@@ -47,7 +47,7 @@ Muse Glimmer gives back changed code at about 40 instead of 25 tok/s, with the s
 The default `--batch-size` is `1024` and the most is `2048`, which `run-nemochonk.sh` uses.
 
 The first run has to read the model from the disk, 15 to 50 GB (about 6 s for Qwen4 and 12 s for NemoChonk from NVMe; Muse Glimmer takes 3.4 s once Linux has the file in memory).
-The program takes at most as much RAM as is free, less 4 GB. `--ram-gib` sets another limit. Without earlier chats, Qwen4 needs about 12 GB, NemoChonk 41 GB and Muse Glimmer 4 GB.
+The program takes at most as much RAM as is free, less 4 GB. `--ram-gib` sets another limit. Without earlier chats and with the run scripts' context, Qwen4 needs about 21 GB, NemoChonk 50 GB and Muse Glimmer 4 GB.
 If 15 GB more are free, Qwen4 also reads its lookup table once after the start, so that Linux keeps it in memory. Other programs can take that memory back at any time.
 
 ## Serve a model, for Unsloth and others
@@ -69,7 +69,8 @@ llama.cpp, the switch for thinking works for Qwen4 (NemoChonk always thinks). Wi
 OpenAI and Anthropic tool calling (`tools`, incremental streaming `tool_calls`/`tool_use`, `role: "tool"`/`tool_result` with `is_error`, `parallel_tool_calls`/`disable_parallel_tool_use`, `tool_choice: "auto"|"none"|"required"|"any"` or named tool, and `strict: true` schema-constrained arguments via the AnTT-proved `engine/grammar` crate) are supported for all three models. Don't load a model in Unsloth itself at the
 same time, since it needs the same cards.
 
-A chat can have 65,536 tokens, and 32,768 with Muse Glimmer. `CONTEXT=131072 ./run-qwen4.sh` allows longer ones, `PORT=8081 ./run-qwen4.sh` uses another port,
+A chat can have 262,144 tokens, and 163,840 with Muse Glimmer, which writes at half the speed with more than about 180,000. `CONTEXT=65536 ./run-qwen4.sh` saves about 8 GB of RAM
+with Qwen4 and NemoChonk and reads prompts faster (`docs/BENCHMARKS.md`), `PORT=8081 ./run-qwen4.sh` uses another port,
 `BATCH=512` overrides the prefill batch size (default `1024`, `2048` for NemoChonk and `512` for Muse Glimmer), and `DRAFT=ngram|none` / `DRAFT_K=N` configures suffix-lookup
 speculative decoding (`run-qwen4.sh` and `run-muse-glimmer.sh` enable `ngram`, `k=4`; `run-nemochonk.sh` keeps `none`). `THREADS=N` sets the threads on the processor (8, and 16 for Muse Glimmer). Other options of the
 program can follow the script's name. `tools/check_unsloth.py` tests a running server with Unsloth's own client code.
