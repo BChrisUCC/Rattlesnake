@@ -107,6 +107,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-24 | Plan without loading, automatic context, weight check, live page, logs, commands | **Done**, branch `features-2026-12-24` | See the entries of that day |
 | 2026-12-24 | 13 more weight formats (Q4_0 to Q5_1, Q2_K, Q3_K, IQ1 to IQ3) | **Done**, branch `features-2026-12-24` | Bit-exact with ggml on the processor, and both cards pass |
 | 2026-12-24 | NemoChonk and Muse Glimmer see pictures, Muse Glimmer also video frames | **Done**, branch `features-2026-12-24` | Rows within 1.7e-5 (NemoChonk) and 1.7e-4 (Muse Glimmer) of the official code |
+| 2026-12-24 | Chat templates from files (`--chat-template`) and a picture's `detail` | **Done**, branch `features-2026-12-24` | `tools/check_layout.py` all ok on all three models |
 
 ## Open issues / blockers (2026-12-24)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -122,7 +123,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-24)
-Rounds 2 to 7 of the feature plan are built on `features-2026-12-24`, with pictures for all three models and 13 more weight formats. Next: embeddings (the rest of round 9). Several answers at once (round 8) only if waiting times show a need.
+Rounds 2 to 7 of the feature plan are built on `features-2026-12-24`, with pictures for all three models, 13 more weight formats and chat templates from files. Next: embeddings (the rest of round 9). Several answers at once (round 8) only if waiting times show a need.
 
 Before that day:
 
@@ -940,3 +941,15 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
 - **Speed:** Qwen4 0.19 s on a card for 91 rows. NemoChonk 1.1 s for 504x308 and 3.7 s for 840x504 on the 3060 Ti (4.8 s on the P100). Muse Glimmer 1.8 s for 306 rows and 6.4 s for 1,024 (P100: 3.0 and 10.1 s). The processor alone needs about 30 s (NemoChonk, 208 rows) to 73 s (Muse Glimmer, 306 to 414 rows). All were measured before the attention kernel stopped calculating each share once per column.
 - **Not settled:** Muse Glimmer's order of the position table isn't proven against the official code, since `transformers` scrambles pictures that aren't square. We follow llama.cpp's reading, and it answers questions about such pictures correctly.
 - **Not tried:** the picture file in `Q4_K_M`, which has `Q4_1` matrices.
+
+### Chat templates from files, and a picture's detail (2026-12-24)
+- **Built:** `--chat-template FILE|own` (`engine/serve/src/layout.rt`) writes chats with a Jinja template instead of the built-in one, rendered by `engine/template`. Only the template's own marks become control tokens. `chat_template_kwargs` sets further variables, but none that the server fills itself and none whose name ends in `_token`. `strftime_now` gives UTC, and a template's exception gives status 400.
+- **Limits:** only the three model families, and answers and tool calls are still read in the family's form.
+- **Detail:** a picture's `detail` in OpenAI's chat and Responses forms: `low` gives at most 128 tokens; `high`, `original` and `auto` what `--image-max-tokens` allows; others get status 400.
+- **Check:** `tools/check_layout.py` (under `tools/capped.sh`): all ok for Qwen4, NemoChonk and Muse Glimmer 1.5. The same text as `transformers` for four talks (also with tools and a system text), an answer, a tool call, pictures with both details (Qwen4: 271 and 143 prompt tokens), an own template, a mark in a message stays plain text, and a refusal.
+
+### The same scores and speeds as the published version (2026-12-24)
+- **What:** `main` at `11d3c75` against the branch `features-2026-12-24` with rounds 2 to 7 and 9, on both cards with a context of 8,192. Each program read the first 14,000 bytes of `PROMPT.md` (3,840 to 4,163 tokens) through `/v1/completions`, then wrote 300 tokens at temperature 0 with the five best tokens' scores.
+- **Scores:** the same text and the same scores to the last printed digit (a millionth) for Qwen4, NemoChonk and Muse Glimmer 1.5. The branch ran with `--no-warmup`, because the pass that the server makes before the first request changes which experts are on the cards, and the last bits with them (seen in Qwen4: scores differ by 5 millionths). So the long accuracy checks weren't run again.
+- **Speeds** (read, written tokens/s; `main` then branch, one run each): Qwen4 641 and 72.7, 641 and 69.8 (72.4 and 69.7 in two other runs, `main` 72.5 and 72.0); NemoChonk 428 and 40.9, 428 and 47.7; Muse Glimmer 311 and 24.2, 310 and 24.0.
+- **Not run:** perplexity over 10,000 tokens and the check against the official code.

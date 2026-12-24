@@ -235,6 +235,7 @@ tools/build.sh //tests/sight:see_nemochonk && tools/capped.sh 16G ref/.venv/bin/
 tools/build.sh //tests/sight:see_muse_glimmer && tools/capped.sh 16G ref/.venv/bin/python tools/check_sight_muse_glimmer.py bazel-bin/tests/sight/see_muse_glimmer MMPROJ [CARD]   # Muse Glimmer's
 tools/capped.sh 58G python3 tools/check_seeing.py bazel-bin/app/rattlenode QWEN4_SHARD1 MMPROJ   # questions about drawn pictures and videos
 # For NemoChonk add --thinks --no-video after MMPROJ, for Muse Glimmer --thinks.
+tools/capped.sh 58G ref/.venv/bin/python tools/check_layout.py bazel-bin/app/rattlenode MODEL [MMPROJ]   # --chat-template and a picture's detail; prompts compared with transformers'
 ```
 
 ## Other checks and tools

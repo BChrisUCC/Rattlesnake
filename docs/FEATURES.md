@@ -8,9 +8,9 @@ The rule stays: a field works and has a check, or it is refused with a clear mes
 
 | State | Features | Meaning |
 |---|---|---|
-| Works | 161 | Here |
-| Partly | 16 | A part is here, the note says which |
-| Missing | 125 | Could be built |
+| Works | 164 | Here |
+| Partly | 15 | A part is here, the note says which |
+| Missing | 123 | Could be built |
 | Dropped | 3 | The owner decided against models that guess ahead on 2026-12-22, and asked for them on 2026-12-24. 7.7, 7.8, 7.10 and 7.11 weren't judged again |
 | Doesn't fit | 17 | Needs other hardware, several computers or another system than the specification names |
 
@@ -24,8 +24,8 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 3 | Chats on disk | 3 | Done, but for some | Chats survive a restart since 2026-12-23. The rest is about sharing and choosing files |
 | 4 | Loading and switching models | 11 | Mostly done. Placing single tensors is missing | Three models, and changing between them needed a restart |
 | 5 | Several requests at once | 11 | Not begun | The largest change to the engine. Helps only when several programs ask at once |
-| 6 | Pictures, sound and embeddings | 17 | Pictures work with all three models, video frames with Qwen4 and Muse Glimmer. Embeddings not begun | A new part for each model. Embeddings need a further model |
-| 7 | More models and formats | 25 | 13 more weight formats are read. The rest is not begun | One at a time, each with the full accuracy checks |
+| 6 | Pictures, sound and embeddings | 16 | Pictures work with all three models, video frames with Qwen4 and Muse Glimmer. Embeddings not begun | A new part for each model. Embeddings need a further model |
+| 7 | More models and formats | 23 | 13 more weight formats are read, and chat templates from files. The rest is not begun | One at a time, each with the full accuracy checks |
 | 8 | Watching and running it | 10 | Partly: the live page, logs, crash reports and numbers | Useful once other people or computers use it |
 | 9 | Apps and tools | 16 | Partly: the commands `doctor`, `cards`, `model`, `check`, `setup`, `service` and `completion` | Not part of the engine itself. Other programs already do much of it |
 | 10 | Adapters | 8 | Not begun | Only useful with adapters made for these three models, which nobody has looked for yet |
@@ -276,8 +276,8 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
 | 12.1 | The three models' own formats | llama.cpp, vLLM, SGLang | Works |  | Written by hand and checked against the template |
-| 12.2 | Any chat template from the file (Jinja) | llama.cpp, vLLM, SGLang, KoboldCpp, LM Studio | Missing | 7 | Needed for many models |
-| 12.3 | Own template file and settings for it | llama.cpp, vLLM, SGLang | Missing | 7 | Only `enable_thinking` today |
+| 12.2 | Any chat template from the file (Jinja) | llama.cpp, vLLM, SGLang, KoboldCpp, LM Studio | Works |  | `--chat-template own`, for the three model families. Answers and tool calls are still read in the family's form |
+| 12.3 | Own template file and settings for it | llama.cpp, vLLM, SGLang | Works |  | `--chat-template FILE`, and `chat_template_kwargs` for further variables |
 | 12.4 | Seeing the finished prompt (`/apply-template`) | llama.cpp, vLLM | Works |  |  |
 | 12.5 | Going on with a started answer | llama.cpp, vLLM, SGLang | Works |  |  |
 | 12.6 | Plain text without the format | llama.cpp, Ollama | Works |  | `--raw`, `/v1/completions` |
@@ -332,7 +332,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
 | 16.1 | Pictures in the prompt | llama.cpp, Strata, Basalt, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Ollama, LM Studio, Frink | Works |  | All three models with `--mmproj`, in every form of request and with `--image` |
-| 16.2 | Several picture sizes and limits | llama.cpp, vLLM | Partly | 6 | `--image-max-tokens`, for all requests alike. `detail` of a request isn't read |
+| 16.2 | Several picture sizes and limits | llama.cpp, vLLM | Works |  | `--image-max-tokens` for all requests, and a picture's `detail` in OpenAI's forms: `low` gives at most 128 tokens |
 | 16.3 | Remembered pictures | vLLM, SGLang, TensorRT-LLM, llama.cpp | Works |  | The rows of the last pictures, up to 256 MB of RAM |
 | 16.4 | The picture part on another card or the processor | llama.cpp, Strata | Works |  | `--mmproj-device auto\|cpu\|N` |
 | 16.5 | Video in the prompt | llama.cpp, vLLM, SGLang, NInfer | Partly | 6 | Qwen4 and Muse Glimmer, as frames in vLLM's form (`data:video/jpeg;base64,FRAME,FRAME`) with `fps`. No video files, and NemoChonk sees only pictures |

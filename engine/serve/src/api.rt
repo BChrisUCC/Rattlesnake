@@ -586,8 +586,10 @@ fn conversation(body: &Value, speaker: &Speaker, seen: &mut Vec<Seen>) -> Result
     }
 }
 
-fn effort(form: Form, body: &Value, family: Family) -> Result<Effort, String> {
+fn effort(form: Form, body: &Value, speaker: &Speaker) -> Result<Effort, String> {
     let mut effort = Effort::High;
+    // Another template can have the switch that the built-in one of these models lacks.
+    let can_stop = speaker.family == Family::Qwen4 || speaker.layout.is_some();
     let kwargs = field(body, "chat_template_kwargs");
     // Unsloth gives it to the template, and Anthropic's form has its own place for it.
     let given = field(body, "reasoning_effort").or_else(|| kwargs.and_then(|own| field(own, "reasoning_effort")))
@@ -629,11 +631,11 @@ fn effort(form: Form, body: &Value, family: Family) -> Result<Effort, String> {
         }
     }
     for place in [kwargs, Some(body)].into_iter().flatten() {
-        if field(place, "enable_thinking").is_some() && !truth(place, "enable_thinking")? && family == Family::Qwen4 {
+        if field(place, "enable_thinking").is_some() && !truth(place, "enable_thinking")? && can_stop {
             effort = Effort::Off;
         }
     }
-    if effort == Effort::Off && family != Family::Qwen4 {
+    if effort == Effort::Off && !can_stop {
         return Err(String::from("this model always thinks, so thinking can't be turned off"));
     }
     Ok(effort)
@@ -895,7 +897,7 @@ fn prompt(form: Form, body: &Value, speaker: &Speaker) -> Result<Prompt, String>
         }
         let mut seen = Vec::new();
         let mut messages = conversation(body, speaker, &mut seen)?;
-        let effort = effort(form, body, speaker.family)?;
+        let effort = effort(form, body, speaker)?;
         let keeps = keeps_thoughts(body)?;
         if keeps == Some(false) {
             let last = messages.iter().rposition(|message| message.role == Role::User).unwrap_or(0);

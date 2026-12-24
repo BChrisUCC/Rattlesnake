@@ -24,6 +24,10 @@
   nests at most 32 deep and has at most 2,048 rules). References stay inside the schema, so nothing is fetched.
   A schema with a limit that the grammar can't hold the model to, such as `multipleOf`, is refused.
   The server does not execute tools locally — it only parses and returns structured tool-call requests to the client.
+  With `--chat-template`, the proved `engine/template` renders the template, with limits on steps, depth and output, and only marks that the template
+  itself wrote become control tokens. Text from messages, tools and `chat_template_kwargs` can't. A request can't set `messages`, `tools`,
+  `add_generation_prompt`, `enable_thinking`, `reasoning_effort` or `preserve_thinking` through `chat_template_kwargs`, nor a name that ends in `_token`,
+  whose text would count as the template's. The template file and the model's own template are chosen on the command line only.
   The exception is on purpose: `/v1/completions` takes a prompt of token numbers, which can be control tokens.
 - **Chats on the disk (`--cache-disk`, off by default)** are not encrypted: a file has the tokens of a chat, which anybody who can read it can
   turn back into text, and what the model remembers of it. The folder is made with mode 0700 and the files with 0600. A folder that others can

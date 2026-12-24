@@ -57,6 +57,7 @@ Newer options:
 | `--models FILE`, `--unload-after SEC` | Several models, one at a time |
 | `--show-plan`, `--first-blocks N`, `--ctx-size auto` | Where the model's parts would go, without loading it; how many blocks the first of two cards gets; the longest text that the memory allows |
 | `--mmproj FILE`, `--mmproj-device auto\|cpu\|N`, `--image-max-tokens N` (576), `--image FILE` | Pictures (below) |
+| `--chat-template FILE\|own` | Writes chats with a Jinja template instead of the built-in one (below) |
 | `RATTLENODE_API_KEY` (in the environment) | A key that clients have to send, beside those of `--api-key-file` |
 
 `--cores all-fast|fast|any` says where the threads may run. `--cache-type-k` and `--cache-type-v` choose how the cards keep
@@ -148,7 +149,7 @@ It listens on `http://127.0.0.1:8080`, only for programs on this computer. With 
 
 It understands `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `seed`, `max_tokens`, `stop` (or
 `stop_sequences`), `reasoning_effort`, and Anthropic's `thinking` switch. From llama.cpp it also knows `repeat_penalty` and
-`chat_template_kwargs` with `enable_thinking`. Without them, the model file's defaults count.
+`chat_template_kwargs` with `enable_thinking` (with `--chat-template` also further variables, below). Without them, the model file's defaults count.
 `n` gives several answers to a prompt, one after another, each with the next seed. A request can have 32 answers at most, all prompts together.
 If the last message is an answer, the model goes on with it, and only the new text comes back. NemoChonk may think first.
 Thoughts end after `thinking.budget_tokens` tokens in Anthropic's form, or `thinking_token_budget` in OpenAI's. With 128 or more, the closing sentence of `--think-end` counts among them.
@@ -159,12 +160,22 @@ What isn't supported is refused with status 400 and not ignored: fields that the
 In CLI mode, `--tools FILE --tool-choice auto|none|required|<name>` enables tool calling and emits structured JSON on stdout.
 NemoChonk and Muse Glimmer can't stop thinking. A request to turn it off is refused with status 400, except for `enable_thinking`, which they ignore.
 
+### Chat templates
+`--chat-template FILE` writes chats with the Jinja template in FILE instead of the built-in one, and `--chat-template own` with the one in the model's file.
+It works with the three model families only, and answers and tool calls are still read in the family's form. So a template has to keep that form for them.
+- Only the template's own marks become control tokens. Text from messages, tools and `chat_template_kwargs` can't.
+- `chat_template_kwargs` can set any further variable of the template. It can't set `messages`, `tools`, `add_generation_prompt`, `enable_thinking`, `reasoning_effort` or `preserve_thinking`
+  this way, which the server fills itself (from the request's usual fields), nor any name that ends in `_token`, since such a text would count as the template's.
+- `strftime_now` gives UTC. A template that raises an exception gives status 400 with its text.
+- Pictures stand where the template puts its mark. A template that doesn't show each picture once is refused.
+
 ### Pictures and videos
 All three models can see pictures, each with the picture part that belongs to it, a second GGUF file: `--mmproj mmproj-BF16.gguf`.
 Pictures are PNG or JPEG files inside the request, as `image_url` with a `data:` address, `input_image`, Anthropic's `image` or Ollama's `images`. The server opens no address.
 A video comes as its frames, `{"type": "video_url", "video_url": {"url": "data:video/jpeg;base64,FRAME,FRAME,...", "fps": 2}}`. Video files can't be read.
 Qwen4 and Muse Glimmer see videos. They take the frames in pairs, with the time before each pair, and Muse Glimmer gives a pair 144 rows at most. NemoChonk sees only pictures, and a video gets status 400.
-A picture has 64 to 576 tokens, or as many as `--image-max-tokens` allows (4096 at most). The first card looks at them. Qwen4 takes about 0.2 s for a small one and 1.3 s for 576 tokens.
+A picture has 64 to 576 tokens, or as many as `--image-max-tokens` allows (4096 at most). A picture's `detail` in OpenAI's chat form (beside the `url`) and Responses form (beside the picture) can ask for less: `low` gives at most 128 tokens, `high`, `original` and `auto` what `--image-max-tokens` allows, and other values get status 400.
+The first card looks at them. Qwen4 takes about 0.2 s for a small one and 1.3 s for 576 tokens.
 On the 3060 Ti NemoChonk takes 1.1 s for 504x308 and 3.7 s for 840x504, and Muse Glimmer 1.8 s for 306 rows and 6.4 s for 1,024.
 `--mmproj-device` chooses another card or the processor. The processor is much slower: NemoChonk and Muse Glimmer need about 30 to 73 s there for a small picture. In the terminal, `--image FILE` goes with `-p`, `-f` or `--chat`, and `/image FILE` adds one to the next message of a chat.
 Muse Glimmer's order of its learned positions isn't proven against the official code for pictures that aren't square (`PROGRESS.md`).
