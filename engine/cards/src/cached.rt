@@ -3,7 +3,7 @@
 
 use crate::block::{CardError, words};
 use crate::elastic::Stretch;
-use crate::engine::Counts;
+use crate::engine::{Busy, Counts};
 use crate::grouped::Sorted;
 use crate::room::send;
 use cache::Cache;
@@ -73,6 +73,9 @@ pub struct Cached {
     pub stretch: Option<Stretch>,
     /// Whether every expert is in its slot now.
     full: bool,
+    /// Since the start: how often its experts were chosen, and how often one had no slot.
+    chosen: u64,
+    missed: u64,
 }
 
 impl Cached {
@@ -83,7 +86,7 @@ impl Cached {
         let whole = slots == count && stretch.is_none();
         let guests = match &experts { Some(experts) if !whole => experts.like(guests, 2 * count as u32), _ => None };
         let cache = Cache::new(count, slots, HALF_LIFE);
-        let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count, guests, pinned: Vec::new(), least: 1, now: 1, uses: vec![0; count], fetches: false, margin: 1.0, waits: false, stretch, full: slots == count };
+        let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count, guests, pinned: Vec::new(), least: 1, now: 1, uses: vec![0; count], fetches: false, margin: 1.0, waits: false, stretch, full: slots == count, chosen: 0, missed: 0 };
         own.put_map(&mut Vec::new())?;
         if whole {
             own.cache = None;
@@ -267,12 +270,20 @@ impl Cached {
 
     pub fn is_whole(&self) -> bool { self.full }
 
+    /// How busy this block's experts were, for people to look at.
+    pub fn busy(&self, block: usize, device: i32) -> Busy {
+        let slots = match &self.cache { Some(cache) => (0..self.count).filter(|&expert| cache.slot(expert).is_some()).count(), None => self.count };
+        Busy { block, device, experts: self.count, slots, uses: self.chosen, misses: self.missed }
+    }
+
     /// Notes which experts `used` at a time were chosen, and says whether one of them has no slot.
     pub fn note(&mut self, chosen: &[u16], used: usize, counts: &mut Counts) -> bool {
         let Some(cache) = &mut self.cache else { return false };
         let misses = chosen.iter().filter(|&&expert| cache.slot(expert as usize).is_none()).count();
         counts.uses += chosen.len();
         counts.misses += misses;
+        self.chosen += chosen.len() as u64;
+        self.missed += misses as u64;
         for token in chosen.chunks_exact(used) {
             cache.used(token);
         }

@@ -56,6 +56,8 @@ struct Answer {
     status: u16,
     kind: &'static str,
     body: String,
+    /// More headers, each with its line's end.
+    more: String,
 }
 
 fn quoted(text: &str) -> String {
@@ -64,7 +66,7 @@ fn quoted(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn good(body: String) -> Answer { Answer { status: 200, kind: "application/json", body } }
+fn good(body: String) -> Answer { Answer { status: 200, kind: "application/json", body, more: String::new() } }
 
 fn refuse(form: Form, status: u16, message: &str) -> Answer {
     let message = quoted(message);
@@ -74,7 +76,7 @@ fn refuse(form: Form, status: u16, message: &str) -> Answer {
     } else {
         format!("{{\"error\":{{\"message\":{message},\"type\":\"{kind}\",\"param\":null,\"code\":null}}}}")
     };
-    Answer { status, kind: "application/json", body }
+    Answer { status, kind: "application/json", body, more: String::new() }
 }
 
 #[unconfined]
@@ -90,13 +92,14 @@ fn respond(stream: &mut TcpStream, answer: &Answer) -> std::io::Result<()> {
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
+        500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Error",
     };
     let head = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-        answer.status, answer.kind, answer.body.len(),
+        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\n{}Connection: close\r\n\r\n",
+        answer.status, answer.kind, answer.body.len(), answer.more,
     );
     stream.write_all(head.as_bytes())?;
     stream.write_all(answer.body.as_bytes())
@@ -117,10 +120,10 @@ pub fn serve(listener: TcpListener, options: Options, ending: Arc<AtomicBool>) {
     let keeper = Arc::new(Keeper::new(program, models, settings.on_start.unwrap_or(0), idle, ending.clone()));
     if let Some(model) = settings.on_start { keeper.order_load(model); }
     // Before any program of a model can say the same of its own port.
-    eprintln!("listening on http://{host}:{port}");
+    watch::always(&format!("listening on http://{host}:{port}"));
     let own = keeper.clone();
     let Ok(work) = std::thread::Builder::new().spawn(move || own.run()) else {
-        eprintln!("no thread for the models");
+        watch::error("no thread for the models");
         return;
     };
     // The accept below only looks up when somebody comes.
@@ -136,7 +139,7 @@ pub fn serve(listener: TcpListener, options: Options, ending: Arc<AtomicBool>) {
             let _ = TcpStream::connect_timeout(&SocketAddr::new(ip, address.port()), Duration::from_secs(1));
         }
     });
-    if waker.is_err() { eprintln!("no thread to end the server, which then only ends after another request"); }
+    if waker.is_err() { watch::warn("no thread to end the server, which then only ends after another request"); }
     let shared = Arc::new(Shared { keeper, settings, keys, port, open: AtomicUsize::new(0) });
     while !ending.load(Ordering::SeqCst) {
         let Ok((mut stream, _)) = listener.accept() else {
@@ -152,7 +155,8 @@ pub fn serve(listener: TcpListener, options: Options, ending: Arc<AtomicBool>) {
         if count >= MOST_CONNECTIONS {
             // A slow client mustn't hold up the others here.
             let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-            let _ = respond(&mut stream, &refuse(Form::OpenAi, 503, "too many connections"));
+            let more = format!("Retry-After: {}\r\n", shared.keeper.retry());
+            let _ = respond(&mut stream, &Answer { more, ..refuse(Form::OpenAi, 503, "too many connections") });
             continue;
         }
         let _ = std::thread::Builder::new().spawn(move || {
@@ -231,14 +235,21 @@ fn connection(stream: &mut TcpStream, shared: &Shared) -> Option<Answer> {
         }
         _ => None,
     };
-    let may = shared.keys.is_empty() || path == "/health" || given.is_some_and(|given| shared.keys.iter().fold(false, |found, key| found | is_same(key.as_bytes(), given)));
+    // The live page has nothing private. It asks the user for the key and sends it with what it asks for.
+    let is_page = method == "GET" && matches!(path.as_str(), "/" | "/page");
+    let may = shared.keys.is_empty() || path == "/health" || is_page || given.is_some_and(|given| shared.keys.iter().fold(false, |found, key| found | is_same(key.as_bytes(), given)));
     if !may { return Some(refuse(form, 401, "this server needs its API key")); }
     // Those about an answer that is there or being written are for the loaded model. In the line they could come too late.
     let is_about_answer = path == "/v1/chat/completions/control" || (path.starts_with("/v1/responses/") && path != "/v1/responses/input_tokens");
     match (path.as_str(), method.as_str()) {
         ("/health", "GET") => return Some(good(String::from("{\"status\":\"ok\"}"))),
         ("/models" | "/v1/models", "GET") => return Some(good(list(shared))),
-        ("/health" | "/models" | "/v1/models", _) => return Some(refuse(form, 405, "nothing here for this method")),
+        ("/" | "/page", "GET") => return Some(match watch::page() {
+            Ok((more, body)) => Answer { status: 200, kind: "text/html; charset=utf-8", body, more },
+            Err(_) => refuse(form, 500, "Linux gives no random numbers"),
+        }),
+        ("/openapi.json", "GET") => return Some(good(String::from(watch::OPENAPI))),
+        ("/health" | "/models" | "/v1/models" | "/" | "/page" | "/openapi.json" | "/numbers" | "/experts", _) => return Some(refuse(form, 405, "nothing here for this method")),
         ("/models/load" | "/models/unload", "POST") => {}
         ("/models/load" | "/models/unload", _) => return Some(refuse(form, 405, "use POST here")),
         ("/api/version", "GET") => return Some(good(String::from("{\"version\":\"0.13.0\"}"))),
@@ -379,9 +390,18 @@ fn ask_loaded(stream: &mut TcpStream, shared: &Shared, bytes: &[u8], head: &Head
     }
     Some(match path {
         "/slots" => good(String::from("[]")),
-        "/metrics" => Answer { status: 200, kind: "text/plain; version=0.0.4", body: String::new() },
+        "/numbers" => good(numbers(shared)),
+        "/experts" => good(String::from("{\"blocks\":[]}")),
+        "/metrics" => Answer { status: 200, kind: "text/plain; version=0.0.4", body: String::new(), more: String::new() },
         _ => refuse(form, 503, "no model is loaded. A request that needs one loads it, and so does POST /models/load"),
     })
+}
+
+/// What the live page gets while no model is there.
+fn numbers(shared: &Shared) -> String {
+    let states = shared.keeper.states();
+    let loading = states.iter().position(|own| own.0 == "loading").map(|number| quoted(&shared.settings.models[number].name));
+    format!("{{\"model\":{},\"state\":\"{}\"}}", loading.as_deref().unwrap_or("null"), if loading.is_some() { "loading" } else { "empty" })
 }
 
 /// All names, each with the state of its model, in the forms of OpenAI and llama.cpp. `root` is the model's own name, as with vLLM.

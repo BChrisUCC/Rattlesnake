@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+use watch::Lasts;
 
 /// How often to look whether a client is still there, or whether all shall end, in milliseconds.
 const LOOKS: u64 = 500;
@@ -48,6 +49,8 @@ struct State {
     /// Requests that the loaded model answers, and when the last one ended.
     running: usize,
     since: Instant,
+    /// How long the last answers took, without what they waited for others that ran beside them.
+    lasts: Lasts,
     line: VecDeque<Waiting>,
     /// For clients whose model can't be loaded: their tickets, and why.
     failures: Vec<(u64, String)>,
@@ -82,6 +85,7 @@ pub struct Permit {
     keeper: Arc<Keeper>,
     pub child: Arc<Child>,
     pub port: u16,
+    begun: Instant,
 }
 
 pub enum Refused {
@@ -104,6 +108,9 @@ impl Drop for Permit {
         let is_there = matches!(&state.phase, Phase::Loaded(_, child, _) if Arc::ptr_eq(child, &self.child));
         if is_there {
             state.running = state.running.saturating_sub(1);
+            // The model writes one answer at a time, so this one began when the one before it ended, or later.
+            let own = self.begun.max(state.since).elapsed().as_secs_f64();
+            state.lasts.note(own);
             state.since = Instant::now();
             drop(state);
             self.keeper.news.notify_all();
@@ -137,7 +144,7 @@ impl State {
 impl Keeper {
     pub fn new(program: String, models: Vec<Launch>, first: usize, idle: Option<Duration>, ending: Arc<AtomicBool>) -> Keeper {
         let state = State {
-            phase: Phase::Empty, running: 0, since: Instant::now(), line: VecDeque::new(), failures: Vec::new(), tickets: 0, gives_up: false, ends: false,
+            phase: Phase::Empty, running: 0, since: Instant::now(), lasts: Lasts::default(), line: VecDeque::new(), failures: Vec::new(), tickets: 0, gives_up: false, ends: false,
             failed: models.iter().map(|_| None).collect(),
         };
         Keeper { state: Mutex::new(state), news: Condvar::new(), program, models, first, idle, ending }
@@ -268,7 +275,7 @@ impl Keeper {
                     }
                 }
                 drop(state);
-                eprintln!("{why}");
+                watch::error(&why);
             }
         }
         self.news.notify_all();
@@ -295,7 +302,7 @@ impl Keeper {
                     drop(state);
                     // The next one may go too.
                     self.news.notify_all();
-                    return Ok(Permit { keeper: self.clone(), child, port });
+                    return Ok(Permit { keeper: self.clone(), child, port, begun: Instant::now() });
                 }
             }
             if looked.elapsed() >= looks() {
@@ -340,6 +347,12 @@ impl Keeper {
         drop(state);
         self.news.notify_all();
         true
+    }
+
+    /// The seconds after which a client that is refused may come back.
+    pub fn retry(&self) -> u64 {
+        let state = self.state.lock().unwrap();
+        watch::retry_after(state.lasts.mean(), (state.line.len() + state.running.saturating_sub(1)).max(1))
     }
 
     /// llama.cpp's word for the state of each model, and the status if it failed to start.
