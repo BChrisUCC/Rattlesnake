@@ -1,0 +1,142 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! `trial DIR` checks each aid with files that it writes into DIR, and ends with 0 if all is right. `trial DIR weights FILE`
+//! checks the weights of a model, and `trial DIR show TOPIC [WORDS]` prints what an aid says.
+
+use aids::{check_weights, shards};
+
+/// A tensor of a made file: its name, its type, the numbers in its one row, and its bytes.
+struct Made {
+    name: &'static str,
+    kind: u32,
+    numbers: u64,
+    data: Vec<u8>,
+}
+
+fn text(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(&(text.len() as u64).to_le_bytes());
+    out.extend_from_slice(text.as_bytes());
+}
+
+/// A GGUF file with one value of each sort that the header reader treats in its own way.
+fn gguf(tensors: &[Made]) -> Vec<u8> {
+    let mut out = b"GGUF".to_vec();
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&2u64.to_le_bytes());
+    text(&mut out, "general.architecture");
+    out.extend_from_slice(&8u32.to_le_bytes());
+    text(&mut out, "made-up");
+    text(&mut out, "made.list");
+    out.extend_from_slice(&9u32.to_le_bytes());
+    out.extend_from_slice(&4u32.to_le_bytes());
+    out.extend_from_slice(&100u64.to_le_bytes());
+    for number in 0..100u32 {
+        out.extend_from_slice(&number.to_le_bytes());
+    }
+    let mut offset = 0u64;
+    for tensor in tensors {
+        text(&mut out, tensor.name);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&tensor.numbers.to_le_bytes());
+        out.extend_from_slice(&tensor.kind.to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset += (tensor.data.len() as u64).next_multiple_of(32);
+    }
+    out.resize(out.len().next_multiple_of(32), 0);
+    for tensor in tensors {
+        out.extend_from_slice(&tensor.data);
+        out.resize(out.len().next_multiple_of(32), 0);
+    }
+    out
+}
+
+/// Each checked type: name, number, weights and bytes of a block, the places of its float fields, and a 16 or 32-bit NaN.
+const CHECKED: [(&str, u32, u64, usize, &[(usize, u32)]); 9] = [
+    ("f32", 0, 1, 4, &[(0, 0x7fc00000)]),
+    ("f16", 1, 1, 2, &[(0, 0x7e00)]),
+    ("bf16", 30, 1, 2, &[(0, 0x7fc0)]),
+    ("q8_0", 8, 32, 34, &[(0, 0x7e00)]),
+    ("q4_k", 12, 256, 144, &[(0, 0x7e00), (2, 0xfc00)]),
+    ("q5_k", 13, 256, 176, &[(0, 0x7c00), (2, 0x7e00)]),
+    ("q6_k", 14, 256, 210, &[(208, 0x7e00)]),
+    ("iq4_nl", 20, 32, 18, &[(0, 0x7e00)]),
+    ("iq4_xs", 23, 256, 136, &[(0, 0x7e00)]),
+];
+
+/// Enough blocks for more than one part of 4 MiB, so that a find in a later part is placed right.
+fn made(name: &'static str, kind: u32, weights: u64, size: usize) -> Made {
+    let blocks = (5 << 20) / size;
+    Made { name, kind, numbers: blocks as u64 * weights, data: vec![0x11; blocks * size] }
+}
+
+fn write(path: &str, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn weights_of(path: &str) -> Result<String, String> {
+    check_weights(&[String::from(path)], |line| eprintln!("{line}"))
+}
+
+fn weights(dir: &str) {
+    let clean: Vec<Made> = CHECKED.iter().map(|one| made(one.0, one.1, one.2, one.3)).collect();
+    let path = format!("{dir}/clean.gguf");
+    write(&path, &gguf(&clean));
+    let said = weights_of(&path).expect("a clean file passes");
+    assert!(said.starts_with("ok  9 tensors"), "{said}");
+
+    for (number, &(name, kind, weights, size, fields)) in CHECKED.iter().enumerate() {
+        for &(field, nan) in fields {
+            let mut tensors: Vec<Made> = CHECKED.iter().map(|one| made(one.0, one.1, one.2, one.3)).collect();
+            let blocks = tensors[number].data.len() / size;
+            let width = if kind == 0 { 4 } else { 2 };
+            // One in the last part and one before the end of the file's tensor: the first of the two is named.
+            for block in [blocks - 2, blocks - 1] {
+                let at = block * size + field;
+                tensors[number].data[at..at + width].copy_from_slice(&nan.to_le_bytes()[..width]);
+            }
+            let path = format!("{dir}/bad.gguf");
+            write(&path, &gguf(&tensors));
+            let said = weights_of(&path).expect_err("a planted NaN is found");
+            let place = blocks - 2;
+            assert!(said.contains(&format!("bad  {name} (")), "{said}");
+            assert!(said.contains(": 2 broken numbers"), "{said}");
+            assert!(said.contains(&format!(" {place}, at byte ")), "{weights} {said}");
+            assert!(said.contains(", 1 with NaN or infinity"), "{said}");
+        }
+    }
+
+    let other = [made("strange", 2, 32, 18), Made { name: "stranger", kind: 77, numbers: 8, data: vec![0; 64] }];
+    let path = format!("{dir}/other.gguf");
+    write(&path, &gguf(&other));
+    let said = weights_of(&path).expect("unknown types aren't broken");
+    assert!(said.contains("1 tensor of Q4_0 weren't") && said.contains("1 tensor of type 77 weren't"), "{said}");
+
+    let whole = gguf(&clean);
+    let path = format!("{dir}/cut.gguf");
+    write(&path, &whole[..whole.len() - 1000]);
+    assert!(weights_of(&path).expect_err("a cut file").contains("cut off"));
+    write(&path, &whole[..40]);
+    assert!(weights_of(&path).expect_err("a cut header").contains("ends early"));
+    write(&path, b"nothing");
+    assert!(weights_of(&path).is_err());
+    println!("check_weights: ok");
+}
+
+fn main() {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let dir = words.first().expect("trial DIR");
+    match words.get(1).map(|word| word.as_str()) {
+        Some("weights") => {
+            let paths: Vec<String> = words[2..].iter().flat_map(|path| shards(path)).collect();
+            match check_weights(&paths, |line| eprintln!("{line}")) {
+                Ok(said) => print!("{said}"),
+                Err(said) => {
+                    print!("{said}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => weights(dir),
+    }
+}

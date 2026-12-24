@@ -1,0 +1,237 @@
+#![dialect(Rust)]
+//! Reads all weights and looks for numbers that are no numbers. A damaged file or a broken conversion shows up so, long
+//! before an answer of nonsense does.
+
+use crate::header::{Header, kind_name, kind_of, open};
+use files::{expect_in_order, read_exact_at};
+use std::fs::File;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::channel;
+use std::time::Instant;
+
+/// What a thread reads at once, and how many threads read. Together 32 MiB.
+const PART: u64 = 4 << 20;
+const THREADS: usize = 8;
+
+/// Where the float numbers of a block lie.
+#[derive(Clone, Copy)]
+enum Fields {
+    F32,
+    F16,
+    Bf16,
+    /// The places of the 16-bit scales in a block, with their names. An empty name means that there is no second one.
+    Halves(usize, &'static str, usize, &'static str),
+}
+
+/// None for a type that isn't checked, and `Halves` with empty names for one that has nothing that could be broken.
+fn fields(kind: u32) -> Option<Fields> {
+    Some(match kind {
+        0 => Fields::F32,
+        1 => Fields::F16,
+        30 => Fields::Bf16,
+        8 | 20 | 23 => Fields::Halves(0, "d", 0, ""),
+        12 | 13 => Fields::Halves(0, "d", 2, "m"),
+        14 => Fields::Halves(208, "d", 0, ""),
+        // The exponent bytes of MXFP4: 255 is NaN in the standard, but ggml and this engine read it as a number.
+        39 => Fields::Halves(0, "", 0, ""),
+        _ => return None,
+    })
+}
+
+/// One part of a tensor: whole blocks.
+struct Job {
+    file: usize,
+    tensor: usize,
+    /// From the start of the tensor.
+    from: u64,
+    len: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Found {
+    count: u64,
+    /// The first bad one: its block, its field, and its byte from the start of the tensor.
+    block: u64,
+    field: &'static str,
+    byte: u64,
+}
+
+fn broken_half(bytes: &[u8], at: usize, ones: u16) -> bool {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]]) & ones == ones
+}
+
+/// Looks through one part. `first` is the number of its first block in the tensor.
+fn look(bytes: &[u8], fields: Fields, block_size: usize, first: u64) -> Found {
+    let mut found = Found { count: 0, block: 0, field: "", byte: 0 };
+    let mut note = |block: usize, field: &'static str, offset: usize| {
+        if found.count == 0 {
+            found.block = first + block as u64;
+            found.field = field;
+            found.byte = found.block * block_size as u64 + offset as u64;
+        }
+        found.count += 1;
+    };
+    match fields {
+        // The exponent bits of infinity and of NaN are all ones.
+        Fields::F32 => {
+            for (block, number) in bytes.chunks_exact(4).enumerate() {
+                if u32::from_le_bytes([number[0], number[1], number[2], number[3]]) & 0x7f80_0000 == 0x7f80_0000 {
+                    note(block, "", 0);
+                }
+            }
+        }
+        Fields::F16 | Fields::Bf16 => {
+            let ones = if matches!(fields, Fields::F16) { 0x7c00 } else { 0x7f80 };
+            for (block, number) in bytes.chunks_exact(2).enumerate() {
+                if broken_half(number, 0, ones) {
+                    note(block, "", 0);
+                }
+            }
+        }
+        Fields::Halves(one, one_name, two, two_name) => {
+            for (block, numbers) in bytes.chunks_exact(block_size).enumerate() {
+                if !one_name.is_empty() && broken_half(numbers, one, 0x7c00) {
+                    note(block, one_name, one);
+                }
+                if !two_name.is_empty() && broken_half(numbers, two, 0x7c00) {
+                    note(block, two_name, two);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Checks all weights in these files. `tell` gets lines about the progress. `Ok` when nothing is broken, with the types that
+/// couldn't be checked named in it, and `Err` with each broken tensor, or with why a file can't be read.
+pub fn check_weights(paths: &[String], mut tell: impl FnMut(String)) -> Result<String, String> {
+    let started = Instant::now();
+    let mut files: Vec<(File, Header)> = Vec::new();
+    for path in paths {
+        files.push(open(path)?);
+    }
+    if files.is_empty() {
+        return Err(String::from("no model file was given"));
+    }
+    let mut jobs = Vec::new();
+    let mut skipped: Vec<(u32, u64)> = Vec::new();
+    let (mut total, mut checked) = (0u64, 0u64);
+    for (file, (opened, header)) in files.iter().enumerate() {
+        expect_in_order(opened);
+        for (tensor, info) in header.tensors.iter().enumerate() {
+            let block_size = match (fields(info.kind), kind_of(info.kind)) {
+                (Some(_), Some((_, _, size))) => size,
+                _ => {
+                    match skipped.iter_mut().find(|one| one.0 == info.kind) {
+                        Some(one) => one.1 += 1,
+                        None => skipped.push((info.kind, 1)),
+                    }
+                    continue;
+                }
+            };
+            let part = PART / block_size * block_size;
+            let mut from = 0;
+            while from < info.size {
+                let len = part.min(info.size - from);
+                jobs.push(Job { file, tensor, from, len });
+                from += len;
+            }
+            total += info.size;
+            checked += 1;
+        }
+    }
+
+    let next = AtomicUsize::new(0);
+    let (send, receive) = channel::<(usize, Option<Found>)>();
+    let mut results: Vec<(usize, Found)> = Vec::new();
+    let mut unread: Option<usize> = None;
+    let threads = std::thread::available_parallelism().map_or(1, |own| own.get()).min(THREADS);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let (send, files, jobs, next) = (send.clone(), &files, &jobs, &next);
+            scope.spawn(move || {
+                let mut bytes = vec![0u8; PART as usize];
+                loop {
+                    let number = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = jobs.get(number) else { break };
+                    let (file, header) = &files[job.file];
+                    let info = &header.tensors[job.tensor];
+                    let part = &mut bytes[..job.len as usize];
+                    let found = match (fields(info.kind), kind_of(info.kind)) {
+                        (Some(fields), Some((_, _, size))) if read_exact_at(file, part, info.start + job.from).is_ok() => {
+                            Some(look(part, fields, size as usize, job.from / size))
+                        }
+                        _ => None,
+                    };
+                    if send.send((number, found)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(send);
+        let mut done = 0u64;
+        let mut tenth = 1u64;
+        for (number, found) in receive.iter() {
+            done += jobs[number].len;
+            match found {
+                Some(found) => if found.count > 0 { results.push((number, found)) },
+                None => unread = Some(number),
+            }
+            if total >= 1 << 30 && tenth < 10 && done >= total / 10 * tenth {
+                tell(format!("checked {:.1} of {:.1} GiB", gib(done), gib(total)));
+                tenth = done / (total / 10).max(1) + 1;
+            }
+        }
+    });
+    if let Some(number) = unread {
+        let job = &jobs[number];
+        return Err(format!("{}: {} can't be read", paths[job.file], files[job.file].1.tensors[job.tensor].name));
+    }
+
+    // Parts of a tensor are numbered in order, so the first part with a find has the tensor's first one.
+    results.sort_unstable_by_key(|one| one.0);
+    let mut bad: Vec<(usize, usize, Found)> = Vec::new();
+    for (number, found) in results {
+        let job = &jobs[number];
+        match bad.last_mut() {
+            Some(last) if last.0 == job.file && last.1 == job.tensor => last.2.count += found.count,
+            _ => bad.push((job.file, job.tensor, found)),
+        }
+    }
+
+    let mut out = String::new();
+    for &(file, tensor, found) in &bad {
+        let header = &files[file].1;
+        let info = &header.tensors[tensor];
+        let place = if found.field.is_empty() {
+            format!("number {}", found.block)
+        } else {
+            format!("the scale `{}` of block {}", found.field, found.block)
+        };
+        out.push_str(&format!(
+            "bad  {} ({}): {} broken number{}, the first is {place}, at byte {} of {}\n",
+            info.name,
+            kind_name(info.kind),
+            found.count,
+            if found.count == 1 { "" } else { "s" },
+            info.start + found.byte,
+            paths[file],
+        ));
+    }
+    for &(kind, count) in &skipped {
+        out.push_str(&format!("note  {count} tensor{} of {} weren't checked: the layout isn't known here\n", if count == 1 { "" } else { "s" }, kind_name(kind)));
+    }
+    let seconds = started.elapsed().as_secs_f64();
+    out.push_str(&format!(
+        "{}  {checked} tensors, {:.2} GiB read in {seconds:.1} s, {} with NaN or infinity\n",
+        if bad.is_empty() { "ok" } else { "bad" },
+        gib(total),
+        bad.len(),
+    ));
+    if bad.is_empty() { Ok(out) } else { Err(out) }
+}
+
+fn gib(bytes: u64) -> f64 {
+    bytes as f64 / (1u64 << 30) as f64
+}
