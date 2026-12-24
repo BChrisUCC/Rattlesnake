@@ -1,12 +1,101 @@
 #!/usr/bin/env python3
-"""check_terminal.py PROGRAM MODEL [OPTIONS]: checks the program without the server: a conversation, prompts from a file and a pipe, stop texts, and
-the limit on thoughts. Loads the model four times."""
-import os, pty, re, subprocess, sys, tempfile
-bad = 0; program = sys.argv[1:2] + ['-m', sys.argv[2]] + sys.argv[3:]
+"""check_terminal.py PROGRAM [MODEL [OPTIONS]]: checks `chat` and the line editor with a small server of its own, which needs no model. With MODEL also the
+program without a server: a conversation, prompts from a file and a pipe, stop texts, and the limit on thoughts. That loads the model five times."""
+import fcntl, http.server, json, os, pty, re, select, signal, struct, subprocess, sys, tempfile, termios, threading, time, unicodedata
+bad = 0; program = sys.argv[1:2] + ['-m'] + sys.argv[2:]; asked = []; PROMPT = b'\n> '; UP, DOWN, RIGHT, LEFT = (b'\x1b[' + x for x in (b'A', b'B', b'C', b'D'))
 def check(name, ok, seen=''):
     global bad; bad += not ok; print(('ok     ' if ok else 'FAILED ') + name + ('' if ok else f': {str(seen)[-900:]}'), flush=True)
 def run(args, given=''):
     r = subprocess.run(program + args, input=given, capture_output=True, text=True, timeout=600); return r.returncode, r.stdout, r.stderr
+def typed(command, steps, columns=80, lines=24, patience=600, **env):
+    """Runs a command in a terminal. Each step is what to wait for and what to type then, at once or as a list of keys. Gives the exit code, the output, and whether the terminal is as before."""
+    one, other = pty.openpty(); fcntl.ioctl(other, termios.TIOCSWINSZ, struct.pack('HHHH', lines, columns, 0, 0)); usual = termios.tcgetattr(other)
+    p = subprocess.Popen(command, stdin=other, stdout=other, stderr=other, env={**os.environ, 'TERM': 'xterm', **env}, preexec_fn=lambda: (os.setsid(), fcntl.ioctl(0, termios.TIOCSCTTY, 0)))
+    seen = b''; at = 0; steps = list(steps); end = time.time() + patience
+    while time.time() < end:
+        if select.select([one], [], [], .1)[0]: seen += os.read(one, 65536)
+        elif p.poll() is not None: break
+        while steps and (found := seen.find(steps[0][0], at)) >= 0:
+            at = found + len(steps[0][0]); keys = steps.pop(0)[1]
+            if callable(keys): keys(p)
+            else:
+                for part in keys if isinstance(keys, list) else [keys]: os.write(one, part); time.sleep(.005)
+    else: p.kill()
+    same = termios.tcgetattr(other) == usual; os.close(one); os.close(other); return p.wait(), seen, same and not steps
+def screen(data, columns, lines):
+    """What a terminal of this size shows, with the lines that went out at its top, and the cursor's place."""
+    rows, row, col, top = [[]], 0, 0, 0
+    for own in re.findall(r'\x1b\[[?\d;]*[A-Za-z]|[^\x1b]', data.decode(errors='replace')):
+        count = int(own[2:-1]) if own[0] == '\x1b' and own[2:-1].isdigit() else 1
+        if own == '\r': col = 0
+        elif own == '\n': row += 1
+        elif own[0] == '\x1b':
+            if own[-1] == 'A': row = max(row - count, top)
+            elif own[-1] == 'C': col = min(col + count, columns - 1)
+            elif own[-1] == 'J': rows[row] = rows[row][:col]; del rows[row + 1:]
+        elif unicodedata.combining(own): rows[row][col - 1] += own
+        else:
+            wide = 1 + (unicodedata.east_asian_width(own) in 'WF')
+            if col + wide > columns: row += 1; col = 0
+            while len(rows) <= row: rows.append([])
+            rows[row] += [' '] * (col + wide - len(rows[row])); rows[row][col:col + wide] = [own] + [''] * (wide - 1); col += wide
+        while len(rows) <= row: rows.append([])
+        top = max(top, row - lines + 1)
+    return [''.join(own).rstrip() for own in rows], (row, col)
+# A server that answers with the question, thinks before, writes for ever, fails, or breaks off.
+class Fake(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_): pass
+    def give(self, status, body): self.send_response(status); self.end_headers(); self.wfile.write(json.dumps(body).encode())
+    def do_GET(self): self.give(*((200, dict(data=[dict(id='made-up')])) if self.headers.get('Authorization') in (None, 'Bearer right') else (401, dict(error=dict(message='wrong key')))))
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length']))); asked.append(body); text = body['messages'][-1]['content']
+        if text == 'fail': return self.give(400, dict(error=dict(message='no \x1b[31m luck')))
+        self.send_response(200); self.end_headers()
+        def say(end=None, **delta): self.wfile.write(b'data: ' + json.dumps(dict(choices=[dict(delta=delta, finish_reason=end)])).encode() + b'\n\n'); self.wfile.flush()
+        try:
+            say(role='assistant', content=''); say(reasoning_content='hm \x1b[5m')
+            if text == 'break': return
+            if text == 'later': self.wfile.write(b'data: {"error": {"message": "too much"}}\n\n'); return
+            if text == 'slow':
+                for i in range(600): say(content=f'tick{i} '); time.sleep(.05)
+            say(content='you said: '); say(content=text); say('length' if text == 'long' else 'stop'); self.wfile.write(b'data: [DONE]\n\n')
+        except OSError: asked.append('closed')
+server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Fake); threading.Thread(target=server.serve_forever, daemon=True).start()
+here = f'127.0.0.1:{server.server_port}'; chat = sys.argv[1:2] + ['chat', here]; os.environ.pop('RATTLENODE_API_KEY', None)
+def piped(command, given, **env): asked.clear(); r = subprocess.run(command, input=given, capture_output=True, text=True, timeout=60, env={**os.environ, **env}); return r.returncode, r.stdout, r.stderr
+def lines(steps, **more): asked.clear(); return typed(chat, steps, patience=30, **more)
+def bodies(): return [body for body in asked if body != 'closed']
+def questions(): return [body['messages'][-1]['content'] for body in bodies()]
+for args in (['chat', '127.0.0.1:1'], ['chat', 'example.com:80'], ['chat', here, '--what'], ['chat', here, '-n', '0'], ['chat', here, '--think', 'x'], ['chat', here, '--system'], ['chat', here, 'a', 'b']):
+    code, out, err = piped(sys.argv[1:2] + args, 'hello\n'); check(f'refuses {" ".join(args).replace(here, "ADDRESS")}', code == 1 and not out and err.count('\n') == 1 and not asked, (code, out, err))
+code, out, err = piped(chat, 'a\n', RATTLENODE_API_KEY='wrong'); check('a wrong key', code == 1 and 'wrong key' in err, err)
+code, out, err = piped(chat + ['own', '--system', 'Be "kind".', '-n', '7', '--think', 'off'], 'one\\\ntwo\n\nfail\nbreak\nlater\nlong\n/back\n/back\n/back\nthree\nfour\n/new\nfive\n/quit\nnever\n', RATTLENODE_API_KEY='right')
+first, last = asked[0], asked[-2]
+check('chat through a pipe: the answers', code == 0 and out == ''.join(f'you said: {x}\n' for x in ('one\ntwo', 'long', 'three', 'four', 'five')).replace('you said: long', '\n\nyou said: long') and '> ' not in err, (code, out, err))
+check('the fields of a request', {k: v for k, v in first.items() if k != 'messages'} == dict(model='own', stream=True, max_tokens=7, reasoning_effort='none') and first['messages'] == [dict(role='system', content='Be "kind".'), dict(role='user', content='one\ntwo')], first)
+check('its errors, and the answers that broke off, are told and left out', all(x in err for x in ('(that failed: no \x1b[31m luck)', '(that failed: the answer broke off)', '(that failed: too much)', '(stopped after the most tokens', '(taken back: long)', '(taken back: one\ntwo)', '(nothing to take back)', '(a new conversation)')), err)
+check('the conversation with its thoughts, and /new', last['messages'][1:] == [dict(role='user', content='three'), dict(role='assistant', content='you said: three', reasoning_content='hm \x1b[5m'), dict(role='user', content='four')] and len(asked[-1]['messages']) == 2, asked[-2:])
+# In a terminal: the line editor.
+code, seen, same = lines([(PROMPT, b'helo' + LEFT + b'l\x1b[Hoh \x1b[F!\r'), (PROMPT, b'new' + UP + DOWN + b'\x7f\x7fo\r'), (PROMPT, UP + UP + b'\x17\xc3\xa4\xe6\xbc\xa2e\xcc\x81' + LEFT + LEFT + b'\x1b[3~\r'), (PROMPT, b'a b' + b'\x1b[1;5D' + b'\x15c\x05\x04\r'), (PROMPT, b'x\x1b'), (b'x', lambda p: time.sleep(.4)), (b'', b'y\r'), (PROMPT, b'\x04')])
+check('keys', code == 0 and same and questions() == ['oh hello!', 'no', 'oh \xe4e\u0301', 'cb', 'xy'], (code, same, questions(), seen))
+check('pale thoughts, and no answer steers the terminal', re.search(rb'\x1b\[2mhm \xe2\x90\x9b\[5m\x1b\[0m\s*you said: oh hello!', seen), seen)
+code, seen, same = lines([(PROMPT, b'one\\\rtwo\r'), (PROMPT, b'\x1b[200~def f():\r\n\treturn 1\r\x1b[2'), (b'', lambda p: time.sleep(.4)), (b'', b'01~end\r'), (PROMPT, UP + UP + UP + b'X\r'), (PROMPT, b'a\rb\r'), (PROMPT, b''), (PROMPT, b'never\x03')])
+check('texts of several lines, and two messages at once', code == 0 and same and questions() == ['one\ntwo', 'def f():\n\treturn 1\nend', 'defX f():\n\treturn 1\nend', 'a', 'b'], (code, same, questions(), seen))
+code, seen, same = lines([(PROMPT, b'first\r'), (PROMPT, b'secnd\r'), (PROMPT, b'/back\r'), (PROMPT, LEFT + LEFT + b'o\r'), (PROMPT, b'/back\r'), (PROMPT, b'\x15/new\r'), (PROMPT, b'/back\r'), (PROMPT, b'\x04')])
+check('/back puts the question into the line', code == 0 and same and questions() == ['first', 'secnd', 'second'] and len(asked[-1]['messages']) == 3 and b'(nothing to take back)' in seen, (code, same, asked, seen))
+code, seen, same = lines([(PROMPT, b'slow\r'), (b'tick3', b'\x03'), (PROMPT, b'next\r'), (PROMPT, b'\x03')])
+check('Ctrl+C ends an answer, and what came stays', code == 0 and same and b'(stopped)' in seen and 'closed' in asked and bodies()[-1]['messages'][1]['content'].startswith('tick0 tick1 tick2 tick3') and b'tick99' not in seen, (code, same, asked, seen))
+code, seen, same = lines([(PROMPT, b'half a line'), (b'line', lambda p: p.send_signal(signal.SIGTERM))]); check('a signal gives the terminal back', code == -signal.SIGTERM and same and seen.endswith(b'\x1b[?2004l'), (code, same, seen))
+code, seen, same = lines([(PROMPT, b'plain\r'), (PROMPT, b'\x04')], TERM='dumb'); check('a terminal that knows no marks gets plain lines', code == 0 and questions() == ['plain'] and b'\x1b[J' not in seen, (code, asked, seen))
+# What the screen shows after changes in lines that wrap, against the text itself.
+for name, text, columns, high in (('a long line', 'abcdefghij' * 9, 20, 24), ('one that ends at the edge', 'x' * 38, 20, 24), ('wide characters', '\u6f22a' * 25, 21, 24), ('more than the screen has', ''.join(f'{i:03} ' for i in range(150)), 20, 8)):
+    keys = [x.encode() for x in text] + [LEFT] * 30 + [b'-'] + [RIGHT] * 5 + [b'\x7f', b'\x1b[F', b'\r']
+    want = text[:-30] + '-' + text[-30:]; want = want[:-26] + want[-25:]
+    code, seen, same = lines([(PROMPT, keys), (PROMPT, b'\x04')], columns=columns, lines=high)
+    rows, _ = screen(seen, columns, high); shown = '\n'.join(rows); own = ''.join(rows[next(i for i, row in enumerate(rows) if row.startswith('> ')):]).split('hm ')[0]
+    squeezed = lambda t: t.replace(' ', ''); check(f'the screen with {name}', code == 0 and same and questions() == [want] and (high < 24 or squeezed(own) == '>' + squeezed(want)) and squeezed(want)[-60:] in squeezed(own), (questions(), shown))
+server.shutdown()
+if len(sys.argv) < 3: print('all ok' if not bad else f'{bad} FAILED'); sys.exit(bad > 0)
 with tempfile.NamedTemporaryFile('w', suffix='.txt') as f:
     f.write('The box holds 17 green marbles and 4 red ones.'); f.flush()
     # Mistakes, which are told before the model is loaded.
@@ -19,11 +108,9 @@ with tempfile.NamedTemporaryFile('w', suffix='.txt') as f:
     code, out, err = run(few + ['--chat', '--system', 'Answer with one word.', '-p', 'My name is Zoe. Say hello.'], 'What is\\\nmy name?\n\n/new\nDo you know my name? Say yes or no.\n/quit\nnever read\n')
     lines = [line for line in out.split('\n') if line.strip()]; check('a conversation: it is remembered, and /new forgets it', code == 0 and len(lines) == 3 and 'Zoe' in lines[1] and lines[2].lower().startswith('no') and '\x1b' not in out + err, (code, lines, err))
 # The same in a terminal: with a mark for the input, pale thoughts, and an end at Ctrl-D.
-one, other = pty.openpty(); p = subprocess.Popen(program + few + ['--chat'], stdin=other, stdout=other, stderr=other, close_fds=True); os.close(other); seen = b''; sent = 0
-try:
-    while part := os.read(one, 65536):
-        seen += part
-        if sent < seen.count(b'\n> '): sent += 1; os.write(one, b'Say exactly: blue whale\n' if sent == 1 else b'\x04')
-except OSError: pass
-check('a conversation in a terminal', p.wait(60) == 0 and sent == 2 and re.search(rb'\x1b\[2m.*\x1b\[0m\s*[Bb]lue whale', seen, re.S), seen)
+code, seen, same = typed(program + few + ['--chat'], [(PROMPT, b'Say exactly: blue whaXle' + LEFT * 2 + b'\x7f\n'), (PROMPT, b'/back\r'), (PROMPT, b'\x15Is there an earlier question in this chat? Say yes or no.\r'), (PROMPT, b'\x04')])
+check('a conversation in a terminal', code == 0 and same and re.search(rb'\x1b\[2m.*\x1b\[0m\s*[Bb]lue whale', seen, re.S), seen)
+check('/back is forgotten by the model', re.search(rb'\x1b\[0m\s*[Nn]o\b', seen.split(b'(taken back)')[-1]), seen)
+code, seen, same = typed(program + ['--chat', '--temp', '0', '-n', '4000'], [(PROMPT, b'Count from 1 to 2000, all numbers.\r'), (b'\x1b[2m', lambda p: time.sleep(2)), (b'', b'\x03'), (PROMPT, b'\x04')])
+check('Ctrl+C ends an answer of the model', code == 0 and same and b'(stopped)' in seen, seen)
 print('all ok' if not bad else f'{bad} FAILED'); sys.exit(bad > 0)
