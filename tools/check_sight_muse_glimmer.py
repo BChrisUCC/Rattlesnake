@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """ref/.venv/bin/python tools/check_sight_muse_glimmer.py SEE_MUSE_GLIMMER MMPROJ.gguf [CARD]: compares Muse Glimmer 1.5's picture part with the official code
-(transformers), layer by layer, on a wide picture of four windows of different sizes. The official code only has the order of version 1 for the learned positions, so
-this script gives it each of the three orders in turn, and says which one the engine has. Each layer's weights are only read for its turn, to save RAM."""
+(transformers), layer by layer, on a wide picture whose windows have different sizes: four, or six on a card, where two of the same size run together. The official code only has the order of version 1 for the learned positions, so
+this script gives it each of the three orders in turn, and says which one the engine has. Each layer's weights are only read for its turn, to save RAM.
+
+Up to layer 30 at most 1e-5 may differ, and 3e-4 later. Between layers 30 and 35 a few patches get very large numbers, and there the model itself enlarges the rounding: when
+the official code's own numbers are changed by 3e-7 at random, its rows move by 6e-5 to 7e-5 if that is done once, and by 2.2e-4 to 2.7e-4 if it is done before each layer."""
 import os, struct, subprocess, sys, tempfile, time
 import numpy as np, torch
 from transformers.models.muse_glimmer import modeling_muse_glimmer as official
@@ -72,17 +75,17 @@ def drawn(w, h):
     p[60:120, 200:300] = [250, 10, 30]; p[h // 2:, :80] = rng.integers(0, 256, (h - h // 2, 80, 3)); return p.astype(np.uint8)
 
 if __name__ == '__main__':
-    see, path = sys.argv[1:3]; card = sys.argv[3:]; W, H = 46 * 14, 36 * 14; p = drawn(W, H)
+    see, path = sys.argv[1:3]; card = sys.argv[3:]; W, H = (70 if card else 36) * 14, 34 * 14; p = drawn(W, H)
     with tempfile.TemporaryDirectory(dir='/dev/shm') as d:
         open(d + '/p', 'wb').write(p.tobytes()); r = subprocess.run([see, path, str(W), str(H), d + '/p', d + '/o', *card], capture_output=True, text=True); print(r.stdout, r.stderr[-1500:])
         if r.returncode: sys.exit(1)
         own = np.fromfile(d + '/o', np.float32)
     model = Official(path); seen = []
-    def first(order): seen.clear(); model.run(p, order, lambda x: seen.append(x), layers=0 or 1); return np.linalg.norm(seen[0].numpy().ravel() - own[:seen[0].numel()]) / np.linalg.norm(seen[0])
+    def first(order): seen.clear(); model.run(p, order, lambda x: seen.append(x), layers=1); return np.linalg.norm(seen[0].numpy().ravel() - own[:seen[0].numel()]) / np.linalg.norm(seen[0])
     far = {order: first(order) for order in ORDERS}; order = min(far, key=far.get); print('learned positions, off by', ', '.join(f'{k} {v:.1e}' for k, v in far.items()), f'-> the engine has {order}')
     seen.clear(); start = time.time(); seen.append(model.run(p, order, lambda x: seen.append(x))); print(f'official: {time.time() - start:.1f} s')
-    at, worst = 0, 0
+    at, early, worst = 0, 0, 0
     for i, ref in enumerate(seen):
-        ref = ref.numpy(); mine = own[at:at + ref.size].reshape(ref.shape); at += ref.size; off = np.linalg.norm(mine - ref) / np.linalg.norm(ref); each = (np.linalg.norm(mine - ref, axis=1) / np.linalg.norm(ref, axis=1)).max(); worst = max(worst, off)
+        ref = ref.numpy(); mine = own[at:at + ref.size].reshape(ref.shape); at += ref.size; off = np.linalg.norm(mine - ref) / np.linalg.norm(ref); each = (np.linalg.norm(mine - ref, axis=1) / np.linalg.norm(ref, axis=1)).max(); worst = max(worst, off); early = max(early, off if i <= 30 else 0)
         if i in (0, 1, 3, 4, 12, 25, 40, 49, 50, 51): print(f'{"rows" if i == 51 else f"layer {i}"}: off by {off:.1e}, the worst row by {each:.1e}, largest {np.abs(mine - ref).max():.1e} of {np.abs(ref).max():.1f}')
-    ok = at == own.size and len(seen) == 52 and worst < 1e-4; print(f'worst {worst:.1e}:', 'all ok' if ok else 'FAILED'); sys.exit(not ok)
+    ok = at == own.size and len(seen) == 52 and early < 1e-5 and worst < 3e-4; print(f'worst {early:.1e} up to layer 30, and {worst:.1e} of all:', 'all ok' if ok else 'FAILED'); sys.exit(not ok)
