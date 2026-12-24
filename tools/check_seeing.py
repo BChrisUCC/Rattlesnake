@@ -69,6 +69,7 @@ FOUR = Drawing(512, 512).box(0, 0, 256, 256, RED).box(256, 0, 256, 256, GREEN).b
 
 def url(png): return "data:image/png;base64," + base64.b64encode(png).decode()
 def picture(png): return {"type": "image_url", "image_url": {"url": url(png)}}
+def video(frames, **own): return {"type": "video_url", "video_url": {"url": "data:video/png;base64," + ",".join(base64.b64encode(own).decode() for own in frames), **own}}
 def words(text): return {"type": "text", "text": text}
 
 
@@ -118,7 +119,12 @@ def main():
         status, answer = ask("/api/chat", {"stream": False, "think": False, "options": {"temperature": 0}, "messages": [{"role": "user", "content": question, "images": [coded]}]})
         say(status == 200 and "river" in answer["message"]["content"].lower(), "Ollama's form")
 
+        moves = [Drawing(384, 256).disc(50 + 40 * i, 128, 36, RED).png() for i in range(8)]
+        way = "In which direction does the circle move, to the left or to the right? Answer with one word."
+        told("a video to the right", [video(moves), words(way)], "right")
+        told("a video to the left", [video(moves[::-1]), words(way)], "left")
         for name, parts in {
+            "a video's address": [{"type": "video_url", "video_url": {"url": "http://127.0.0.1:1/x.mp4"}}],
             "a web address": [{"type": "image_url", "image_url": {"url": "http://127.0.0.1:1/x.png"}}], "a file": [{"type": "image_url", "image_url": {"url": "file:///etc/hostname"}}],
             "no picture": [picture(b"hello")], "half a picture": [picture(WORDS[:len(WORDS) // 2])], "bad base64": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,@@@"}}],
             "a strip": [picture(Drawing(3000, 4).png())],

@@ -51,8 +51,8 @@ struct Layer {
 }
 
 pub struct Tower {
-    /// The two kernels for the two frames of a video, added up, since both see the same still picture.
-    patches: Arc<Matrix>,
+    /// The two kernels for the two frames of a video.
+    patches: [Arc<Matrix>; 2],
     patch_bias: Vec<f32>,
     positions: Vec<f32>,
     layers: Vec<Layer>,
@@ -155,9 +155,10 @@ impl Tower {
     pub fn open(path: &str) -> Result<Tower, LoadError> {
         let files = Files::open(&[String::from(path)])?;
         let kernel = [PATCH as u64, PATCH as u64, 3, WIDTH as u64];
-        let mut both = files.floats("v.patch_embd.weight", kernel)?;
-        add_scaled(&mut both, &files.floats("v.patch_embd.weight.1", kernel)?, 1.0);
-        let bytes = both.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let read = |name: &str| -> Result<Arc<Matrix>, LoadError> {
+            let bytes = files.floats(name, kernel)?.iter().flat_map(|value| value.to_le_bytes()).collect();
+            Ok(Arc::new(Matrix::new(gguf::Quant::F32, PIXELS, WIDTH, bytes)))
+        };
         let mut layers = Vec::with_capacity(LAYERS);
         for number in 0..LAYERS {
             let name = |part: &str| format!("v.blk.{number}.{part}");
@@ -172,7 +173,7 @@ impl Tower {
         }
         let wide = files.rows_of("mm.2.weight")?;
         Ok(Tower {
-            patches: Arc::new(Matrix::new(gguf::Quant::F32, PIXELS, WIDTH, bytes)),
+            patches: [read("v.patch_embd.weight")?, read("v.patch_embd.weight.1")?],
             patch_bias: files.floats("v.patch_embd.bias", [WIDTH as u64, 1, 1, 1])?,
             positions: files.floats("v.position_embd.weight", [WIDTH as u64, (SIDE * SIDE) as u64, 1, 1])?,
             layers,
@@ -198,26 +199,30 @@ impl Tower {
         }
     }
 
-    /// The patches of a picture as rows with their positions, and the turns of each.
+    /// The patches of two frames as rows with their positions, and the turns of each. A picture is both frames itself.
     #[unconfined]
-    fn begin(&self, workers: &mut Workers, picture: &Picture) -> Option<(Vec<f32>, Vec<Vec<f32>>)> {
-        let (width, height) = (picture.width as usize, picture.height as usize);
-        if width == 0 || height == 0 || width % STEP != 0 || height % STEP != 0 || picture.rgb.len() != width * height * 3 { return None; }
+    fn begin(&self, workers: &mut Workers, frames: [&Picture; 2]) -> Option<(Vec<f32>, Vec<Vec<f32>>)> {
+        let (width, height) = (frames[0].width as usize, frames[0].height as usize);
+        if width == 0 || height == 0 || width % STEP != 0 || height % STEP != 0 { return None; }
+        if frames.iter().any(|own| (own.width as usize, own.height as usize) != (width, height) || own.rgb.len() != width * height * 3) { return None; }
         let (wide, high) = (width / PATCH, height / PATCH);
         let order = order(high, wide);
         let count = order.len();
         let mut pixels = vec![0f32; count * PIXELS];
-        for (own, &(y, x)) in pixels.chunks_exact_mut(PIXELS).zip(&order) {
-            for colour in 0..3 {
-                for line in 0..PATCH {
-                    for column in 0..PATCH {
-                        let at = ((y * PATCH + line) * width + x * PATCH + column) * 3 + colour;
-                        own[(colour * PATCH + line) * PATCH + column] = picture.rgb[at] as f32 / 127.5 - 1.0;
+        let mut x = vec![0f32; count * WIDTH];
+        for (kernel, frame) in self.patches.iter().zip(frames) {
+            for (own, &(y, x)) in pixels.chunks_exact_mut(PIXELS).zip(&order) {
+                for colour in 0..3 {
+                    for line in 0..PATCH {
+                        for column in 0..PATCH {
+                            let at = ((y * PATCH + line) * width + x * PATCH + column) * 3 + colour;
+                            own[(colour * PATCH + line) * PATCH + column] = frame.rgb[at] as f32 / 127.5 - 1.0;
+                        }
                     }
                 }
             }
+            add_scaled(&mut x, &workers.multiply(kernel, &factors(&pixels, PIXELS)), 1.0);
         }
-        let mut x = workers.multiply(&self.patches, &factors(&pixels, PIXELS)).to_vec();
         drop(pixels);
         for row in x.chunks_exact_mut(WIDTH) { add_scaled(row, &self.patch_bias, 1.0); }
         self.add_positions(&mut x, &order, high, wide);
@@ -234,8 +239,8 @@ impl Tower {
     /// The rows for a picture whose sides are multiples of `STEP`: one for each 32 x 32 pixels, line by line. `see` gets what each layer gives, and ends the
     /// work with false.
     #[unconfined]
-    pub fn rows(&self, workers: &mut Workers, threads: usize, picture: &Picture, mut see: impl FnMut(usize, &[f32]) -> bool) -> Option<Vec<f32>> {
-        let (mut x, turns) = self.begin(workers, picture)?;
+    pub fn rows(&self, workers: &mut Workers, threads: usize, frames: [&Picture; 2], mut see: impl FnMut(usize, &[f32]) -> bool) -> Option<Vec<f32>> {
+        let (mut x, turns) = self.begin(workers, frames)?;
         let count = turns.len();
         if !see(0, &x) { return None; }
         for (number, layer) in self.layers.iter().enumerate() {

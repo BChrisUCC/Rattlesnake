@@ -1,10 +1,12 @@
 #![dialect(Rust)]
 //! The pictures of requests: what a client may send, the tokens that stand for them in a text, and the rows that the model's picture part makes.
 //!
+//! A video comes as its frames, each a JPEG or PNG picture, and the model sees each two of them together.
+//!
 //! Only pictures that are in the request itself are read. The server never opens an address or a file for a client.
 
 use crate::speaker::Speaker;
-use cards::{PICTURES, Sight};
+use cards::{PICTURES, Sight, VIDEO};
 use compute::Workers;
 use json::Value;
 use pictures::Picture;
@@ -33,10 +35,33 @@ pub struct Seen {
     tokens: Vec<u32>,
     key: [u8; 32],
     picture: Arc<Picture>,
+    /// The second frame of a video's pair.
+    later: Option<Arc<Picture>>,
 }
 
-/// A picture's place among the parts of a message, and its bytes.
-pub type Sent = (usize, Vec<u8>);
+pub enum Shown {
+    /// The bytes of a PNG or JPEG picture.
+    Picture(Vec<u8>),
+    /// Those of each frame, and how many there are in a second.
+    Video(Vec<Vec<u8>>, f64),
+}
+
+/// The place of a picture or video among the parts of a message.
+pub type Sent = (usize, Shown);
+
+/// A video in vLLM's form for one that is already taken apart: `data:video/jpeg;base64,FRAME,FRAME,...`, with `fps` beside it.
+pub fn video(value: &Value) -> Result<Shown, String> {
+    let wrong = || String::from("a video has to come as its frames, `data:video/jpeg;base64,FRAME,FRAME,...`. Video files can't be read, and the server opens no addresses");
+    let url = value.get(b"url").and_then(|own| own.text()).ok_or_else(wrong)?;
+    let rest = url.strip_prefix(b"data:video/jpeg;base64,").or_else(|| url.strip_prefix(b"data:video/png;base64,")).ok_or_else(wrong)?;
+    let fps = match value.get(b"fps") {
+        None => 2.0,
+        Some(own) => own.number().and_then(|digits| std::str::from_utf8(digits).ok()?.parse::<f64>().ok()).filter(|own| (0.01..=240.0).contains(own)).ok_or("`fps` has to be a number from 0.01 to 240")?,
+    };
+    let frames = rest.split(|&byte| byte == b',').take(2 * MOST_PICTURES + 1).map(|own| pictures::base64(own).ok_or_else(|| String::from("a frame isn't valid base64"))).collect::<Result<Vec<_>, _>>()?;
+    if frames.len() > 2 * MOST_PICTURES { return Err(format!("a video can have {} frames at most", 2 * MOST_PICTURES)); }
+    Ok(Shown::Video(frames, fps))
+}
 
 /// The bytes of a picture that a request has in one of the usual forms, given the field that has it.
 pub fn bytes(value: &Value) -> Result<Vec<u8>, String> {
@@ -59,28 +84,58 @@ pub fn bytes(value: &Value) -> Result<Vec<u8>, String> {
     pictures::base64(&data).ok_or_else(|| String::from("a picture isn't valid base64"))
 }
 
-/// Reads a picture and gives its tokens, with the marks around them.
-pub fn take(speaker: &Speaker, bytes: &[u8], all: &mut Vec<Seen>) -> Result<Vec<u32>, String> {
+/// Reads a picture or video and gives its tokens, with the marks around them.
+pub fn take(speaker: &Speaker, shown: &Shown, all: &mut Vec<Seen>) -> Result<Vec<u32>, String> {
     let Some(eyes) = &speaker.eyes else { return Err(String::from("this model can't see pictures here: the server was started without --mmproj")) };
-    if all.len() >= MOST_PICTURES { return Err(format!("a request can have {MOST_PICTURES} pictures at most")); }
+    let mut out = Vec::new();
+    match shown {
+        Shown::Picture(bytes) => {
+            let own = read(bytes, eyes.most)?;
+            add(speaker, eyes, own, None, all, &mut out)?;
+        }
+        Shown::Video(frames, fps) => {
+            // All pairs together get four times what a picture may have.
+            let most = (4 * eyes.most / frames.len().div_ceil(2)).clamp(sight::LEAST_ROWS, eyes.most);
+            for (number, pair) in frames.chunks(2).enumerate() {
+                let first = read(&pair[0], most)?;
+                // The last frame stands for a missing one.
+                let second = match pair.get(1) { Some(own) => read(own, most)?, None => first.clone() };
+                if (first.width, first.height) != (second.width, second.height) { return Err(String::from("the frames of a video have different shapes")); }
+                let time = (2 * number) as f64 / fps;
+                let end = (2 * number + pair.len() - 1) as f64 / fps;
+                speaker.tokenizer.encode(&format!("<{:.1} seconds>", (time + end) / 2.0), false, &mut out);
+                add(speaker, eyes, first, Some(second), all, &mut out)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The pixels, in the size that the model sees.
+fn read(bytes: &[u8], most: usize) -> Result<Picture, String> {
     let own = pictures::read(bytes, MOST_PIXELS).map_err(|refused| String::from(refused.text()))?;
-    let own = sight::fitted(&own, eyes.most).ok_or("a picture is more than 200 times as long as wide, or the other way round")?;
+    sight::fitted(&own, most).ok_or_else(|| String::from("a picture is more than 200 times as long as wide, or the other way round"))
+}
+
+fn add(speaker: &Speaker, eyes: &Eyes, own: Picture, later: Option<Picture>, all: &mut Vec<Seen>, out: &mut Vec<u32>) -> Result<(), String> {
+    if all.len() >= MOST_PICTURES { return Err(format!("a request can have {MOST_PICTURES} pictures or pairs of frames at most")); }
     let (high, wide) = (own.height as usize / STEP, own.width as usize / STEP);
-    let key = reuse::sha256(&[b"rattlenode picture\n", &eyes.identity[..], &own.width.to_le_bytes(), &own.height.to_le_bytes(), &own.rgb].concat());
+    let more: &[u8] = later.as_ref().map_or(&[], |own| &own.rgb);
+    let key = reuse::sha256(&[b"rattlenode picture\n", &eyes.identity[..], &own.width.to_le_bytes(), &own.height.to_le_bytes(), &own.rgb, more].concat());
+    let mark = PICTURES | if later.is_some() { VIDEO } else { 0 };
     let mut tokens = Vec::with_capacity(high * wide);
     let mut part = 0u32;
     while tokens.len() < high * wide {
         for word in reuse::sha256(&[&key[..], &part.to_le_bytes()].concat()).chunks_exact(4) {
-            if tokens.len() < high * wide { tokens.push(PICTURES | u32::from_le_bytes([word[0], word[1], word[2], word[3]])); }
+            if tokens.len() < high * wide { tokens.push(mark | u32::from_le_bytes([word[0], word[1], word[2], word[3]]) & !(PICTURES | VIDEO)); }
         }
         part += 1;
     }
-    let mut out = Vec::with_capacity(tokens.len() + 2);
-    speaker.tokenizer.encode("<|vision_start|>", true, &mut out);
+    speaker.tokenizer.encode("<|vision_start|>", true, out);
     out.extend_from_slice(&tokens);
-    speaker.tokenizer.encode("<|vision_end|>", true, &mut out);
-    all.push(Seen { tokens, key, picture: Arc::new(own) });
-    Ok(out)
+    speaker.tokenizer.encode("<|vision_end|>", true, out);
+    all.push(Seen { tokens, key, picture: Arc::new(own), later: later.map(Arc::new) });
+    Ok(())
 }
 
 /// Makes the rows of pictures, and remembers the latest.
@@ -98,14 +153,15 @@ impl Looker {
 
     /// On the card, or on the processor if the card has no room now.
     #[unconfined]
-    fn rows(&self, workers: &mut Workers, picture: &Picture, goes_on: &impl Fn() -> bool) -> Option<Vec<f32>> {
+    fn rows(&self, workers: &mut Workers, own: &Seen, goes_on: &impl Fn() -> bool) -> Option<Vec<f32>> {
+        let frames = [&*own.picture, &**own.later.as_ref().unwrap_or(&own.picture)];
         if let Some(device) = self.device {
-            match self.tower.rows_on(device, workers, picture, |_, _| goes_on(), false) {
+            match self.tower.rows_on(device, workers, frames, |_, _| goes_on(), false) {
                 Ok(rows) => return rows,
                 Err(error) => watch::warn(&format!("a picture is looked at on the processor, since the card failed: {error:?}")),
             }
         }
-        self.tower.rows(workers, self.threads, picture, |_, _| goes_on())
+        self.tower.rows(workers, self.threads, frames, |_, _| goes_on())
     }
 
     /// The pictures of a text where they stand in it. None if `goes_on` said no, or one can't be found.
@@ -123,7 +179,7 @@ impl Looker {
                     rows
                 }
                 None => {
-                    let rows = Arc::new(self.rows(workers, &own.picture, &goes_on)?);
+                    let rows = Arc::new(self.rows(workers, own, &goes_on)?);
                     self.known.push((own.key, rows.clone()));
                     while self.known.len() > 1 && self.known.iter().map(|(_, rows)| rows.len() * 4).sum::<usize>() > MOST_BYTES { self.known.remove(0); }
                     rows

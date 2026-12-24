@@ -8,7 +8,7 @@ use compute::Workers;
 use host::{HostMuseGlimmer, HostNemoChonk, HostQwen4};
 use planner::Plan;
 use sampling::{Nudges, Settings};
-use serve::{Constraint, Disk, Draft, End, Event, Eyes, Family, Job, Keeping, Limits, Looker, Numbers, Order, Output, Piece, Speaker, TextsAsk, ToolSpec, Wanted, Wishes, Work, events, listen, work_with_draft};
+use serve::{Constraint, Disk, Draft, End, Event, Eyes, Family, Job, Keeping, Limits, Looker, Numbers, Order, Output, Piece, Seen, Speaker, TextsAsk, ToolSpec, Wanted, Wishes, Work, events, listen, work_with_draft};
 use shards::Files;
 use sight::Tower;
 use watch::{Level, LogFile};
@@ -61,6 +61,9 @@ rattlenode completion bash|zsh|fish              prints a script that completes 
       --first-blocks N    so many of the model's blocks on the first of two cards (default: what should be fastest)
       --slots N           at most N experts of each block on its card
       --mmproj FILE       lets the model see pictures, with the picture part that belongs to it (Qwen4 only)
+      --mmproj-device D   what looks at pictures: auto, cpu or the number of a card (default auto: the first card that the model uses)
+      --image FILE        with -p, -f or --chat: a PNG or JPEG picture for the first message. Can be given several times. In a chat,
+                          `/image FILE` adds one to the next message
       --image-max-tokens N  the most tokens for a picture, at least 64 (default 576). More show finer detail, but take longer
       --spare-mib N       leaves so much memory of each card free for other programs
       --ctx-size N        the most tokens in a text, a multiple of 128 (default 8192), or auto: as many as the model knows and the memory
@@ -142,6 +145,8 @@ struct Options {
     spare: u64,
     eyes: Option<String>,
     eyes_most: usize,
+    eyes_on: String,
+    images: Vec<String>,
     batch: usize,
     ram: Option<u64>,
     cache: u64,
@@ -199,7 +204,7 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 
 fn options() -> Options {
     let mut out = Options {
-        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, chooses: false, shows_plan: false, first_blocks: None, slots: None, spare: 0, eyes: None, eyes_most: 576, batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, saves: None, saves_most: 20 << 30, order: Order::LongestUnused, prompt_cache: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
+        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, chooses: false, shows_plan: false, first_blocks: None, slots: None, spare: 0, eyes: None, eyes_most: 576, eyes_on: String::from("auto"), images: Vec::new(), batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, saves: None, saves_most: 20 << 30, order: Order::LongestUnused, prompt_cache: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
         serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None, models: None, unload_after: None, log_file: None, log_prompts: None, crash_folder: None,
     };
     // A key in the environment isn't seen in the list of programs, as one on the command line would be.
@@ -253,6 +258,8 @@ fn options() -> Options {
             "--slots" => out.slots = Some(parsed(&name, value)),
             "--spare-mib" => out.spare = parsed::<u64>(&name, value).saturating_mul(1 << 20),
             "--mmproj" => out.eyes = Some(value),
+            "--mmproj-device" => out.eyes_on = value,
+            "--image" => out.images.push(value),
             "--image-max-tokens" => out.eyes_most = parsed::<usize>(&name, value).clamp(64, 4096),
             "--ctx-size" if value == "auto" => out.chooses = true,
             "--ctx-size" => out.context = parsed(&name, value),
@@ -313,6 +320,7 @@ fn options() -> Options {
         out.prompt = Some(match out.prompt.take() { Some(first) => format!("{first}\n\n{text}"), None => text });
     }
     if out.chats && (out.raw || out.serves || out.bench.is_some() || out.tools_file.is_some()) { stop("--chat doesn't go with --raw, --serve, --bench or --tools"); }
+    if !out.images.is_empty() && (out.raw || out.serves || out.bench.is_some() || out.eyes.is_none()) { stop("--image only goes with -p, -f or --chat, and needs --mmproj"); }
     if out.shape_file.is_some() && (out.chats || out.serves || out.bench.is_some()) { stop("--json-schema and --grammar only go with -p or -f. The server takes a shape with each request"); }
     if !(0.0..=1.0).contains(&out.prefer) { stop("--prefer-loaded has to be from 0 to 1"); }
     if out.cache_disk.is_some() && !out.serves && !out.chats { stop("--cache-disk only goes with --serve or --chat"); }
@@ -552,8 +560,18 @@ fn told(paths: &[String], what: &str) -> u64 {
     file.number(key.as_bytes()).unwrap_or(0)
 }
 
+/// The card that looks at pictures, if there is a picture part and it isn't the processor's work.
+fn sight_on(options: &Options) -> Option<i32> {
+    if options.eyes.is_none() || options.eyes_on == "cpu" || options.backend == "cpu" { return None; }
+    let cards: Vec<i32> = gpu::cards().ok()?.iter().map(|card| card.device).collect();
+    if options.eyes_on == "auto" { return options.gpu.or(cards.first().copied()); }
+    let own = options.eyes_on.parse::<i32>().ok().filter(|own| cards.contains(own));
+    if own.is_none() { stop("--mmproj-device is auto, cpu or the number of a card. `rattlenode cards` lists them"); }
+    own
+}
+
 fn split_of(options: &Options) -> Split {
-    Split::Planned(Wish { only: options.gpu, first: options.first_blocks, slots: options.slots, spare: options.spare, sight: if options.eyes.is_some() { sight::needs(options.eyes_most) } else { 0 } })
+    Split::Planned(Wish { only: options.gpu, first: options.first_blocks, slots: options.slots, spare: options.spare, sight: sight_on(options).map(|device| (device, sight::needs(options.eyes_most))) })
 }
 
 /// The RAM that the model may take.
@@ -664,7 +682,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     if options.prefer > 0.0 && !engine.prefer_loaded(options.prefer) { watch::warn("--prefer-loaded does nothing with this model"); }
     // Chats that wait to be written take RAM beside those that are kept, but only of what is free now.
     let looker = options.eyes.as_ref().map(|path| match Tower::open(path) {
-        Ok(tower) => Looker::new(tower, options.threads, if options.backend == "cpu" { None } else { options.gpu.or_else(|| gpu::cards().ok()?.first().map(|card| card.device)) }),
+        Ok(tower) => Looker::new(tower, options.threads, sight_on(options)),
         Err(error) => stop(&format!("can't load the picture part: {error:?}")),
     });
     let holds = cpu::available_memory().unwrap_or(0).saturating_sub(4 << 30).saturating_sub(cache).min(cache) as usize;
@@ -782,10 +800,13 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     } else {
         (Vec::new(), Vec::new(), serve::ToolChoice::None, Vec::new())
     };
+    let mut seen = Vec::new();
     let tokens = if options.raw { speaker.plain(&prompt) } else {
         let mut messages = Vec::new();
         if let Some(system) = &options.system { messages.push(message(Role::System, system)); }
-        messages.push(message(Role::User, &prompt));
+        let mut own = message(Role::User, &prompt);
+        if let Err(error) = add_images(&speaker, &options.images, &mut own, &mut seen) { stop(&error); }
+        messages.push(own);
         match speaker.conversation(&messages, &tool_strs, options.effort, false) { Some(tokens) => tokens, None => stop(ALWAYS_THINKS) }
     };
     if tokens.is_empty() || tokens.len() >= options.context { stop(&format!("the prompt has {} tokens, and the context {}", tokens.len(), options.context)); }
@@ -804,7 +825,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
                 if let Err(reason) = talker.texts(TextsAsk::LoadFile { path: path.clone() }) { eprintln!("{path} isn't used: {reason}"); }
             }
         }
-        if talker.answer(tokens, constraint, tool_specs, seed).is_err() { std::process::exit(1) }
+        if talker.answer(tokens, seen, constraint, tool_specs, seed).is_err() { std::process::exit(1) }
         if let Some(path) = &talker.options.prompt_cache {
             if let Err(reason) = talker.texts(TextsAsk::SaveFile { path: path.clone() }) { eprintln!("the text can't be saved in {path}: {reason}"); }
         }
@@ -820,6 +841,16 @@ fn message(role: Role, text: &str) -> Message {
 }
 
 /// Asks the model, and shows its answers in the terminal.
+/// Puts pictures from files before the text of a message.
+#[unconfined]
+fn add_images(speaker: &Speaker, files: &[String], to: &mut Message, seen: &mut Vec<Seen>) -> Result<(), String> {
+    for path in files {
+        let bytes = std::fs::read(path).map_err(|error| format!("can't read {path}: {error}"))?;
+        to.pictures.push((0, serve::take(speaker, &serve::Shown::Picture(bytes), seen).map_err(|error| format!("{path}: {error}"))?));
+    }
+    Ok(())
+}
+
 struct Talker {
     speaker: Arc<Speaker>,
     jobs: Sender<Work>,
@@ -838,7 +869,7 @@ impl Talker {
 
     /// Has the model answer. Gives its thoughts and its text, or what went wrong.
     #[unconfined]
-    fn answer(&self, tokens: Vec<u32>, mut constraint: Constraint, tools: Vec<ToolSpec>, seed: u64) -> Result<(String, String), String> {
+    fn answer(&self, tokens: Vec<u32>, seen: Vec<Seen>, mut constraint: Constraint, tools: Vec<ToolSpec>, seed: u64) -> Result<(String, String), String> {
         let options = &self.options;
         let most = options.most.min(options.context - tokens.len());
         let thinking = !options.raw && self.speaker.starts_thinking(&tokens);
@@ -849,7 +880,7 @@ impl Talker {
         nudges.last_n = self.speaker.extra.penalty_last_n;
         let limits = Limits::new(&self.speaker, Wanted { endless: options.endless, ..Wanted::default() }, thinking, options.raw);
         let ends = if options.endless { Vec::new() } else { self.speaker.ends.clone() };
-        let _ = self.jobs.send(Work::Answer(Job { wishes: Wishes { reuses: options.chats || options.prompt_cache.is_some(), ..Wishes::default() }, constraint, nudges, limits, extra: self.speaker.extra.clone(), ..Job::new(tokens, self.settings, seed, most, ends, events) }));
+        let _ = self.jobs.send(Work::Answer(Job { wishes: Wishes { reuses: options.chats || options.prompt_cache.is_some(), ..Wishes::default() }, constraint, nudges, limits, extra: self.speaker.extra.clone(), seen, ..Job::new(tokens, self.settings, seed, most, ends, events) }));
         let mut output = Output::new(&self.speaker, options.stops.clone(), thinking, !options.raw, tools, true, "cli");
         let (mut thoughts, mut text) = (String::new(), String::new());
         // The thoughts go to standard error, so that standard output has only the answer. In a terminal they are pale.
@@ -933,6 +964,9 @@ fn converse(talker: &Talker) {
     let mut messages = system.clone();
     let mut first = options.prompt.clone();
     let mut asked = 0;
+    let mut images = options.images.clone();
+    // All pictures of the conversation.
+    let mut seen = Vec::new();
     loop {
         let Some(text) = first.take().or_else(|| next_message(shows)) else { break };
         match text.trim() {
@@ -940,12 +974,25 @@ fn converse(talker: &Talker) {
             "/quit" | "/exit" => break,
             "/new" => {
                 messages = system.clone();
+                images.clear();
+                seen.clear();
                 eprintln!("(a new conversation)");
                 continue;
             }
-            _ => {}
+            other => if let Some(path) = other.strip_prefix("/image ") {
+                images.push(String::from(path.trim()));
+                eprintln!("({} for the next message)", if images.len() == 1 { String::from("a picture") } else { format!("{} pictures", images.len()) });
+                continue;
+            },
         }
-        messages.push(message(Role::User, &text));
+        let mut own = message(Role::User, &text);
+        let added = add_images(&talker.speaker, &images, &mut own, &mut seen);
+        images.clear();
+        if let Err(error) = added {
+            eprintln!("({error})");
+            continue;
+        }
+        messages.push(own);
         let Some(tokens) = talker.speaker.conversation(&messages, &[], options.effort, false) else { stop(ALWAYS_THINKS) };
         if tokens.len() >= options.context {
             eprintln!("(no room: the conversation has {} tokens, and the context {}. Without the last message it goes on, and /new begins another)", tokens.len(), options.context);
@@ -953,7 +1000,7 @@ fn converse(talker: &Talker) {
             continue;
         }
         asked += 1;
-        match talker.answer(tokens, Constraint::none(), Vec::new(), talker.seed.wrapping_add(asked)) {
+        match talker.answer(tokens, seen.clone(), Constraint::none(), Vec::new(), talker.seed.wrapping_add(asked)) {
             Ok((thoughts, text)) => {
                 let mut own = message(Role::Assistant, &text);
                 own.reasoning = thoughts;

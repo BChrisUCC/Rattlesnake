@@ -2,7 +2,7 @@
 //! Requests and answers in the forms of OpenAI and Anthropic.
 
 use crate::constrain::{ToolChoice, refusal};
-use crate::seen::{self, Seen, Sent};
+use crate::seen::{self, Seen, Sent, Shown};
 use crate::speaker::{Family, Speaker};
 use chat::{Call, Effort, Message, Role};
 use grammar::{CompileError, Grammar, Target as GrammarTarget};
@@ -467,8 +467,9 @@ fn content(value: Option<&Value>) -> Result<Content, String> {
                 let part = |name: &str| field(item, name).and_then(string);
                 match part("type").as_deref() {
                     Some("text") => texts.push(part("text").ok_or("a text part has no `text`")?),
-                    Some("image_url" | "input_image") => pictures.push((texts.len(), seen::bytes(field(item, "image_url").ok_or("a picture has no `image_url`")?)?)),
-                    Some("image") => pictures.push((texts.len(), seen::bytes(field(item, "source").ok_or("an `image` part has no `source`")?)?)),
+                    Some("image_url" | "input_image") => pictures.push((texts.len(), Shown::Picture(seen::bytes(field(item, "image_url").ok_or("a picture has no `image_url`")?)?))),
+                    Some("video_url") => pictures.push((texts.len(), seen::video(field(item, "video_url").ok_or("a video has no `video_url`")?)?)),
+                    Some("image") => pictures.push((texts.len(), Shown::Picture(seen::bytes(field(item, "source").ok_or("an `image` part has no `source`")?)?))),
                     Some("thinking") => thoughts.push_str(&part("thinking").ok_or("a thinking part has no `thinking`")?),
                     Some("tool_use") => {
                         let name = part("name").ok_or("a `tool_use` part has no `name`")?;
@@ -504,7 +505,7 @@ fn content(value: Option<&Value>) -> Result<Content, String> {
 fn conversation(body: &Value, speaker: &Speaker, seen: &mut Vec<Seen>) -> Result<Vec<Message>, String> {
     let mut message = |role: Role, content: Vec<String>, sent: Vec<Sent>, reasoning: String, calls: Vec<Call>, call_id: Option<String>| -> Result<Message, String> {
         if role == Role::Assistant && !sent.is_empty() { return Err(String::from("an answer can't have pictures")); }
-        let pictures = sent.into_iter().map(|(at, bytes)| Ok((at, seen::take(speaker, &bytes, seen)?))).collect::<Result<_, String>>()?;
+        let pictures = sent.into_iter().map(|(at, shown)| Ok((at, seen::take(speaker, &shown, seen)?))).collect::<Result<_, String>>()?;
         Ok(Message { role, content, pictures, reasoning, calls, call_id })
     };
     let mut all = Vec::new();
