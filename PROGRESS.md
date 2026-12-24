@@ -991,3 +991,10 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
 - **Also:** `tools/check_planted.sh tokenizer`: 3 bugs refused. `check_ffi.py` 90 of 90, `check_openapi.py` and `check_docs.py` OK.
 - **Trap:** NemoChonk failed to load at first (`TooLarge`), because test outputs in `/tmp` held 23 GB of RAM.
 - **Not run:** perplexity over 10,000 tokens with the new kernels.
+
+### Accuracy with the new kernels, and large pictures on the P100 (2026-12-24)
+- **Qwen4 against the official code** (`tests/cards:check`, `CONTEXT=65536`, the outputs of the official code from before): `tools/check_greedy.py`: 24 of 24 prompts with the same 32 tokens, perplexity of 10,000 tokens 3.540040 against 3.539051 (+0.028%). `tools/check_qwen4.py` with every block: all gates pass. Top token 3,524 of 3,559 (99.0166%, limit 99%), perplexity -0.0682%, and before the proven ties the worst cosine is 1.0000000.
+- **The top token was at 3,546 before.** The 35 differences are all in the long text, whose drift starts at a proven tie (block 7, token 488, gap 9.5e-7). It isn't the new kernels' exactness: on the long text alone the program from before them agrees at 2,590 of 2,600, and with `RATTLE_TENSOR=0` at 2,574, the same as the new one. So this gate is close to its limit by chance of rounding, and a later change could miss it without being wrong.
+- **Pictures on the P100:** `sight_attend` loads all keys or values of a step before it stores them. 896x896: NemoChonk 7.4 to 5.4 s, Muse Glimmer 5.9 to 5.0, Qwen4 2.5 to 2.1; the 3060 Ti: NemoChonk 2.7 to 2.4, the others the same. Loading four columns ahead from the shared memory brought nothing.
+- **Checks:** `check_sight.py`, `check_sight_nemochonk.py`, `check_sight_muse_glimmer.py` and `check_embed.py` (both models) all ok on both cards.
+- **Round 8:** `rattlenode_wait_seconds` counts how long requests wait, but only once this version is in daily use. No numbers yet.

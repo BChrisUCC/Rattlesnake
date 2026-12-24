@@ -85,7 +85,7 @@ __global__ void sight_attend(const float *__restrict__ queries, const float *__r
     __shared__ __align__(16) float asks[WIDE][ASKS];
     __shared__ __align__(16) union { float keys[WIDE][KEYS]; float values[KEYS][WIDE]; } room;
     __shared__ __align__(16) float shares[KEYS][ASKS];
-    constexpr int OWN = KEYS / 16; // keys of a thread
+    constexpr int OWN = KEYS / 16, LOADS = KEYS * WIDE / 128; // keys of a thread, and the numbers it loads at once
     const int tid = threadIdx.x, group = tid / 16, own = tid % 16;
     const int tiles = (run + ASKS - 1) / ASKS, head = blockIdx.y, from = begin + (int)(blockIdx.x / tiles) * run, last = min(stop, from + run);
     const int first = from + (int)(blockIdx.x % tiles) * ASKS, count = min(ASKS, last - first), end = causal ? first + count : last;
@@ -100,10 +100,15 @@ __global__ void sight_attend(const float *__restrict__ queries, const float *__r
     float sums[4][COLUMNS] = {}, all[4] = {}, top[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
     for (int at = from; at < end; at += KEYS) {
         const int here = min(KEYS, end - at);
-        for (int i = tid; i < size * KEYS; i += 128) {
-            const int column = i / KEYS, key = i % KEYS;
-            room.keys[column][key] = key < here ? keys[kept + (size_t)column * n + at + key] : 0.0f;
+        // All loads come before the first store, since they overlap then: with one after another the P100 took 1.4 times as long for a picture.
+        float in[LOADS];
+        #pragma unroll
+        for (int l = 0; l < LOADS; l++) {
+            const int i = tid + 128 * l, column = i / KEYS, key = i % KEYS;
+            in[l] = key < here && column < size ? keys[kept + (size_t)column * n + at + key] : 0.0f;
         }
+        #pragma unroll
+        for (int l = 0; l < LOADS; l++) { const int i = tid + 128 * l; room.keys[i / KEYS][i % KEYS] = in[l]; }
         __syncthreads();
         float dots[4][OWN] = {};
         for (int i = 0; i < size; i++) {
@@ -142,10 +147,13 @@ __global__ void sight_attend(const float *__restrict__ queries, const float *__r
                 all[r] += share;
             }
         }
-        for (int i = tid; i < KEYS * WIDE; i += 128) {
-            const int key = i / WIDE, column = i % WIDE;
-            room.values[key][column] = key < here && column < size ? values[kept + (size_t)(at + key) * size + column] : 0.0f;
+        #pragma unroll
+        for (int l = 0; l < LOADS; l++) {
+            const int i = tid + 128 * l, key = i / WIDE, column = i % WIDE;
+            in[l] = key < here && column < size ? values[kept + (size_t)(at + key) * size + column] : 0.0f;
         }
+        #pragma unroll
+        for (int l = 0; l < LOADS; l++) { const int i = tid + 128 * l; room.values[i / WIDE][i % WIDE] = in[l]; }
         __syncthreads();
         for (int k = 0; k < here; k++) {
             const float4 a = ((const float4 *)shares[k])[group];

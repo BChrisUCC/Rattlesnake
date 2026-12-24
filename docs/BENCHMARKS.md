@@ -302,9 +302,9 @@ A picture of 896x896, seconds:
 | Card | | NemoChonk | Muse Glimmer | Qwen4 |
 |---|---|---|---|---|
 | 3060 Ti | before | 8.7 | 5.9 | 2.1 |
-| 3060 Ti | after | 2.7 | 2.6 | 0.7 |
+| 3060 Ti | after | 2.4 | 2.6 | 0.7 |
 | P100 | before | 8.9 | 8.0 | 3.1 |
-| P100 | after | 7.4 | 5.9 | 2.5 |
+| P100 | after | 5.4 | 5.0 | 2.1 |
 
 Matrices in BF16 or F16 on the 3060 Ti's Tensor Cores (`tensor_halves`): 4.4 against 2.1 thousand billion products/s with FP32 tiles.
 

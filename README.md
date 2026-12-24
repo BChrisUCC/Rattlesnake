@@ -178,7 +178,7 @@ Pictures are PNG or JPEG files inside the request, as `image_url` with a `data:`
 A video comes as its frames, `{"type": "video_url", "video_url": {"url": "data:video/jpeg;base64,FRAME,FRAME,...", "fps": 2}}`. Video files can't be read.
 Qwen4 and Muse Glimmer see videos. They take the frames in pairs, with the time before each pair, and Muse Glimmer gives a pair 144 rows at most. NemoChonk sees only pictures, and a video gets status 400.
 A picture has 64 to 576 tokens, or as many as `--image-max-tokens` allows (4096 at most). A picture's `detail` in OpenAI's chat form (beside the `url`) and Responses form (beside the picture) can ask for less: `low` gives at most 128 tokens, `high`, `original` and `auto` what `--image-max-tokens` allows, and other values get status 400.
-The first card looks at them. On the 3060 Ti a picture of 896x896 takes 0.7 s with Qwen4, 2.6 s with Muse Glimmer and 2.7 s with NemoChonk, and on the P100 2.5, 5.9 and 7.4 s.
+The first card looks at them. On the 3060 Ti a picture of 896x896 takes 0.7 s with Qwen4, 2.6 s with Muse Glimmer and 2.4 s with NemoChonk, and on the P100 2.1, 5.0 and 5.4 s.
 `--mmproj-device` chooses another card or the processor. The processor is much slower: NemoChonk and Muse Glimmer need about 30 to 73 s there for a small picture. In the terminal, `--image FILE` goes with `-p`, `-f` or `--chat`, and `/image FILE` adds one to the next message of a chat.
 Muse Glimmer's order of its learned positions isn't proven against the official code for pictures that aren't square (`PROGRESS.md`).
 

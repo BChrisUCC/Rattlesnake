@@ -170,7 +170,9 @@ A picture of 896x896 took 8.7 s with NemoChonk and 5.9 s with Muse Glimmer on th
 | About half to two thirds of the time was attention with one read of the keys for 16 queries | 32 queries share the keys in shared memory (`sight_attend`, `gpu/shim/sight.cu`) | **Kept** |
 | Most of the rest was FP32 tiles for BF16 and F16 matrices | `tensor_halves` (`gpu/shim/tensor.cu`) uses the Tensor Cores: an input is the sum of three BF16 or two F16 numbers, so nothing of it is lost. 4.4 against 2.1 thousand billion products/s | **Kept** |
 
-After both, on the 3060 Ti: NemoChonk 2.7 s, Muse Glimmer 2.6, Qwen4 0.7 (from 2.1). On the P100: 7.4, 5.9 and 2.5 s (from 8.9, 8.0 and 3.1).
+After both, the P100 still needed 7.4, 5.9 and 2.5 s (from 8.9, 8.0 and 3.1), at 123 ms for each of NemoChonk's attentions. Its threads copied keys and values to the shared memory one number after another, and waited for the card's memory each time. With all loads before the first store it is 54 ms. Loading four columns at once from the shared memory brought nothing.
+
+Now, on the 3060 Ti: NemoChonk 2.4 s, Muse Glimmer 2.6, Qwen4 0.7 (from 2.1). On the P100: 5.4, 5.0 and 2.1 s. There 46% of NemoChonk's time is matrix products, 31% attention and 19% copying weights to the card.
 
 ## 1. Baseline (measured)
 
