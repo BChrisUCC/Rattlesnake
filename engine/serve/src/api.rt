@@ -1,11 +1,12 @@
 #![dialect(Rust)]
 //! Requests and answers in the forms of OpenAI and Anthropic.
 
-use crate::constrain::{Constraint, ToolChoice};
+use crate::constrain::{ToolChoice, refusal};
 use crate::speaker::{Family, Speaker};
 use chat::{Call, Effort, Message, Role};
-use grammar::{Grammar, Target as GrammarTarget};
+use grammar::{CompileError, Grammar, Target as GrammarTarget};
 use json::Value;
+use std::sync::Arc;
 use sampling::{Nudges, Settings};
 use crate::responses::{as_chat, repeated};
 
@@ -83,6 +84,8 @@ pub struct Ask {
     pub tool_choice: ToolChoice,
     /// Compiled AnTT-proved grammars for tools declared with `strict: true`.
     pub strict_grammars: Vec<(String, Grammar)>,
+    /// What the whole answer has to follow.
+    pub shape: Option<Arc<Grammar>>,
 }
 
 pub fn string(value: &Value) -> Option<String> {
@@ -501,53 +504,15 @@ fn effort(form: Form, body: &Value, family: Family) -> Result<Effort, String> {
     Ok(effort)
 }
 
-/// The first limit in a schema that `engine/grammar` doesn't hold the model to. Descriptions, defaults and formats are no limits here.
-fn unheld_limit(schema: &Value) -> Option<String> {
-    const LIMITS: [&str; 22] = [
-        "minLength", "maxLength", "pattern", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minItems", "maxItems",
-        "uniqueItems", "contains", "prefixItems", "minProperties", "maxProperties", "patternProperties", "propertyNames", "dependentRequired",
-        "dependentSchemas", "allOf", "not", "if",
-    ];
-    let Value::Object(fields) = schema else { return None };
-    for name in LIMITS {
-        match field(schema, name) {
-            None | Some(Value::Bool(false)) => {}
-            // At least 0 of something is no limit.
-            Some(Value::Number(digits)) if name != "minimum" && name.starts_with("min") && digits.as_slice() == b"0" => {}
-            Some(_) => return Some(String::from(name)),
-        }
-    }
-    for (name, value) in fields {
-        let found = match name.as_slice() {
-            b"properties" | b"$defs" | b"definitions" => match value {
-                Value::Object(own) => own.iter().find_map(|(_, own)| unheld_limit(own)),
-                _ => None,
-            },
-            b"anyOf" | b"oneOf" => value.list().and_then(|own| own.iter().find_map(unheld_limit)),
-            b"items" => unheld_limit(value),
-            _ => None,
-        };
-        if found.is_some() {
-            return found;
-        }
-    }
-    None
-}
-
 fn strict_grammar(name: &str, schema: &Value, target: GrammarTarget) -> Result<Grammar, String> {
-    if let Some(limit) = unheld_limit(schema) {
-        return Err(format!("strict tool schema for `{name}` rejected: `{limit}` isn't supported with `strict: true`"));
-    }
-    Grammar::compile(schema, target).map_err(|err| format!("strict tool schema for `{name}` rejected: {err:?}"))
+    Grammar::compile(schema, target).map_err(|err| format!("strict tool schema for `{name}` rejected: {}", refusal(err)))
 }
 
 /// A field that changes an answer and isn't supported. Values that change nothing are fine, since some clients always send them.
 fn unsupported(body: &Value) -> Option<&'static str> {
     // The number, if there is one, is the value that changes nothing.
-    const FIELDS: [(&str, Option<f64>); 22] = [
-        ("functions", None), ("suffix", None), ("grammar", None), ("json_schema", None), ("echo", None),
-        ("guided_json", None), ("guided_regex", None), ("guided_choice", None), ("guided_grammar", None), ("structured_outputs", None),
-        ("output_format", None), ("lora", None), ("ignore_eos", None), ("best_of", Some(1.0)), ("n_probs", Some(0.0)),
+    const FIELDS: [(&str, Option<f64>); 14] = [
+        ("functions", None), ("suffix", None), ("echo", None), ("lora", None), ("ignore_eos", None), ("best_of", Some(1.0)), ("n_probs", Some(0.0)),
         ("min_tokens", Some(0.0)), ("typical_p", Some(1.0)), ("mirostat", Some(0.0)), ("dry_multiplier", Some(0.0)), ("xtc_probability", Some(0.0)),
         ("dynatemp_range", Some(0.0)), ("top_a", Some(0.0)),
     ];
@@ -555,7 +520,7 @@ fn unsupported(body: &Value) -> Option<&'static str> {
         let is_neutral = match field(body, name) {
             None | Some(Value::Bool(false)) => true,
             Some(Value::List(items)) => items.is_empty(),
-            Some(Value::Object(items)) => items.is_empty() && name != "json_schema" && name != "guided_json",
+            Some(Value::Object(items)) => items.is_empty(),
             Some(Value::Text(text)) => text.is_empty(),
             Some(Value::Number(digits)) => neutral.is_some() && std::str::from_utf8(digits).ok().and_then(|digits| digits.parse::<f64>().ok()) == neutral,
             _ => false,
@@ -564,7 +529,112 @@ fn unsupported(body: &Value) -> Option<&'static str> {
             return Some(name);
         }
     }
-    if field(body, "output_config").and_then(|own| field(own, "format")).is_some() { Some("output_config.format") } else { None }
+    None
+}
+
+/// The schema of a field, which some clients send as a text.
+fn schema_of(name: &str, value: &Value) -> Result<Value, String> {
+    match value {
+        Value::Text(text) => json::parse(text).ok_or_else(|| format!("`{name}` isn't JSON")),
+        Value::Object(_) | Value::Bool(_) => Ok(value.clone()),
+        _ => Err(format!("`{name}` has to be a schema")),
+    }
+}
+
+/// vLLM's free text with fixed parts in it. They stand in `structures` with `triggers`, or in `format` in the newer form.
+fn tagged(name: &str, value: &Value) -> Result<Grammar, String> {
+    let wrong = || format!("`{name}` needs `triggers`, and `structures` or `tags` with `begin`, `schema` and `end`");
+    let own = match value { Value::Text(text) => json::parse(text).ok_or_else(wrong)?, _ => value.clone() };
+    let own = field(&own, "format").unwrap_or(&own);
+    if field(own, "type").and_then(string).is_some_and(|kind| kind != "structural_tag" && kind != "triggered_tags") {
+        return Err(format!("`{name}.format.type` can only be triggered_tags"));
+    }
+    for other in ["at_least_one", "stop_after_first"] {
+        if truth(own, other)? { return Err(format!("`{name}.{other}` isn't supported")); }
+    }
+    let mut parts = Vec::new();
+    for item in field(own, "structures").or_else(|| field(own, "tags")).and_then(|list| list.list()).ok_or_else(wrong)? {
+        let text = |name: &str| field(item, name).and_then(|text| text.text()).map(|text| text.to_vec());
+        let schema = match (field(item, "schema"), field(item, "content")) {
+            (Some(schema), _) => schema,
+            (None, Some(content)) if field(content, "type").and_then(string).as_deref() == Some("json_schema") => field(content, "json_schema").ok_or_else(wrong)?,
+            _ => return Err(wrong()),
+        };
+        parts.push((text("begin").ok_or_else(wrong)?, schema_of(name, schema)?, text("end").ok_or_else(wrong)?));
+    }
+    let triggers: Vec<Vec<u8>> = strings(own, "triggers")?.into_iter().map(String::into_bytes).collect();
+    Grammar::tags(&parts, &triggers).map_err(|error| format!("`{name}` was refused: {}", refusal(error)))
+}
+
+/// What the whole answer has to follow, in the names of OpenAI, Anthropic, vLLM and llama.cpp.
+fn shape(body: &Value) -> Result<Option<Arc<Grammar>>, String> {
+    let mut found: Vec<(String, Grammar)> = Vec::new();
+    let told = |name: &str, made: Result<Grammar, CompileError>| made.map(|made| (String::from(name), made)).map_err(|error| format!("`{name}` was refused: {}", refusal(error)));
+    let by_schema = |name: &str, value: &Value| told(name, Grammar::answer(&schema_of(name, value)?));
+    for (outer, inner) in [("response_format", None), ("output_format", None), ("output_config", Some("format"))] {
+        let Some(mut format) = field(body, outer) else { continue };
+        let mut name = String::from(outer);
+        if !matches!(format, Value::Object(_)) { return Err(format!("`{name}` has to be an object")); }
+        if let Some(inner) = inner {
+            let Some(own) = field(format, inner) else { continue };
+            format = own;
+            name = format!("{outer}.{inner}");
+        }
+        match field(format, "type").map(|kind| string(kind).unwrap_or_default()).as_deref() {
+            None if matches!(format, Value::Object(own) if own.is_empty()) => {}
+            Some("text") => {}
+            Some("json_object") => found.push(match field(format, "schema") {
+                Some(schema) => by_schema(&name, schema)?,
+                None => told(&name, Grammar::any_object())?,
+            }),
+            Some("json_schema") => {
+                let schema = field(format, "json_schema").and_then(|own| field(own, "schema")).or_else(|| field(format, "schema"));
+                found.push(by_schema(&name, schema.ok_or_else(|| format!("`{name}` has no `schema`"))?)?);
+            }
+            Some("structural_tag") => found.push((name.clone(), tagged(&name, format)?)),
+            _ => return Err(format!("`{name}.type` has to be text, json_object, json_schema or structural_tag")),
+        }
+    }
+    let mut one = |place: &Value, prefix: &str, names: [&str; 6]| -> Result<(), String> {
+        let is_set = |name: &str| field(place, name).filter(|value| match value {
+            Value::Text(text) => !text.is_empty(),
+            Value::List(items) => !items.is_empty(),
+            Value::Bool(is) => *is,
+            _ => true,
+        });
+        let [json, regex, choice, grammar, object, tag] = names;
+        if let Some(value) = is_set(json) { found.push(by_schema(&format!("{prefix}{json}"), value)?); }
+        if let Some(value) = is_set(regex) {
+            let name = format!("{prefix}{regex}");
+            found.push(told(&name, Grammar::pattern(value.text().ok_or_else(|| format!("`{name}` has to be a string"))?))?);
+        }
+        if is_set(choice).is_some() {
+            let texts: Vec<Vec<u8>> = strings(place, choice)?.into_iter().map(String::into_bytes).collect();
+            found.push(told(&format!("{prefix}{choice}"), Grammar::choice(&texts))?);
+        }
+        if let Some(value) = is_set(grammar) {
+            let name = format!("{prefix}{grammar}");
+            found.push(told(&name, Grammar::rules(value.text().ok_or_else(|| format!("`{name}` has to be a string"))?))?);
+        }
+        if is_set(object).is_some() { found.push(told(&format!("{prefix}{object}"), Grammar::any_object())?); }
+        if let Some(value) = is_set(tag) {
+            let name = format!("{prefix}{tag}");
+            let made = tagged(&name, value)?;
+            found.push((name, made));
+        }
+        Ok(())
+    };
+    one(body, "", ["guided_json", "guided_regex", "guided_choice", "guided_grammar", "guided_json_object", "structural_tag"])?;
+    one(body, "", ["json_schema", "", "", "grammar", "", ""])?;
+    if let Some(own) = field(body, "structured_outputs") {
+        if !matches!(own, Value::Object(_)) { return Err(String::from("`structured_outputs` has to be an object")); }
+        one(own, "structured_outputs.", ["json", "regex", "choice", "grammar", "json_object", "structural_tag"])?;
+    }
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(found.pop().map(|(_, grammar)| Arc::new(grammar))),
+        _ => Err(format!("`{}` and `{}` can't be used together", found[0].0, found[1].0)),
+    }
 }
 
 /// `logit_bias`: token numbers as the names, and what is added to their scores.
@@ -761,24 +831,15 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
         bias(body, speaker.tokenizer.len())?,
     );
     let chances = chances(form, body)?;
-    if let Some(format) = field(body, "response_format") {
-        if !matches!(format, Value::Object(_)) {
-            return Err(String::from("`response_format` has to be an object"));
-        }
-        if let Some(kind_val) = field(format, "type") {
-            let Some(kind) = string(kind_val) else {
-                return Err(String::from("`response_format.type` has to be a string"));
-            };
-            if kind != "text" {
-                return Err(String::from("`response_format` can only be text"));
-            }
-        }
-    }
+    let shape = shape(body)?;
     let copies = whole(body, "n")?.unwrap_or(1);
     if matches!(form, Form::Messages | Form::Responses) && copies != 1 {
         return Err(String::from("`n` isn't supported here"));
     }
     let Prompt { texts, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars } = prompt(form, body, speaker)?;
+    if continues && shape.is_some() {
+        return Err(String::from("an answer that is continued can't get a fixed shape"));
+    }
     if copies == 0 || copies > MOST_ANSWERS as u64 || texts.len() * copies as usize > MOST_ANSWERS {
         return Err(format!("`n` has to be at least 1, and a request can have {MOST_ANSWERS} answers at most"));
     }
@@ -832,6 +893,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
         allow_parallel,
         tool_choice,
         strict_grammars,
+        shape,
         stops: {
             let list = strings(body, if form == Form::Messages { "stop_sequences" } else { "stop" })?;
             if list.len() > 64 || list.iter().any(|s| s.len() > 256) {
@@ -882,6 +944,12 @@ pub fn load_cli_tools(
         _ => {}
     }
     Ok((tools, specs, tool_choice, grammars))
+}
+
+/// The shape that the terminal asks for: a JSON schema, or rules like those of llama.cpp.
+pub fn load_cli_shape(bytes: &[u8], is_schema: bool) -> Result<Arc<Grammar>, String> {
+    let made = if is_schema { Grammar::answer(&json::parse(bytes).ok_or_else(|| String::from("the schema isn't valid JSON"))?) } else { Grammar::rules(bytes) };
+    made.map(Arc::new).map_err(|error| format!("the {} was refused: {}", if is_schema { "schema" } else { "grammar" }, refusal(error)))
 }
 
 /// A string in JSON.

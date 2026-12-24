@@ -34,7 +34,73 @@ fn parse_schema(s: &str) -> json::Value {
     json::parse(s.as_bytes()).unwrap_or_else(|| fail(&format!("bad test schema: {s}")))
 }
 
+/// For `tools/check_grammar.py`: each line of the input is a grammar with texts to try, and each line of the output says which of them match,
+/// and has random texts that the grammar allows.
+fn answer_lines() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    for line in std::io::read_to_string(std::io::stdin()).unwrap().lines() {
+        let ask = json::parse(line.as_bytes()).unwrap_or_else(|| fail("a line isn't JSON"));
+        let kind = String::from_utf8(ask.get(b"kind").and_then(|v| v.text()).unwrap().to_vec()).unwrap();
+        let what = ask.get(b"what").unwrap();
+        let made = match kind.as_str() {
+            "schema" => Grammar::answer(what),
+            "object" => Grammar::any_object(),
+            "pattern" => Grammar::pattern(what.text().unwrap()),
+            "rules" => Grammar::rules(what.text().unwrap()),
+            "choice" => Grammar::choice(&what.list().unwrap().iter().map(|one| one.text().unwrap().to_vec()).collect::<Vec<_>>()),
+            "tags" => {
+                let parts: Vec<(Vec<u8>, json::Value, Vec<u8>)> = what.get(b"parts").unwrap().list().unwrap().iter().map(|part| {
+                    let part = part.list().unwrap();
+                    (part[0].text().unwrap().to_vec(), part[1].clone(), part[2].text().unwrap().to_vec())
+                }).collect();
+                Grammar::tags(&parts, &what.get(b"triggers").unwrap().list().unwrap().iter().map(|one| one.text().unwrap().to_vec()).collect::<Vec<_>>())
+            }
+            _ => fail("an unknown kind"),
+        };
+        let g = match made {
+            Ok(g) => g,
+            Err(error) => {
+                println!("{{\"error\":\"{}\"}}", format!("{error:?}").replace('\\', "").replace('"', "'"));
+                continue;
+            }
+        };
+        let texts = ask.get(b"texts").and_then(|v| v.list()).unwrap_or(&[]);
+        let fits: Vec<String> = texts.iter().map(|text| matches_full(&g, std::str::from_utf8(text.text().unwrap()).unwrap()).to_string()).collect();
+        let mut walks = Vec::new();
+        for _ in 0..ask.get(b"walks").and_then(|v| v.number()).map_or(0, |n| std::str::from_utf8(n).unwrap().parse::<usize>().unwrap()) {
+            let (mut cur, mut buf) = (g.initial_cursors(), Vec::new());
+            for step in 0..3000usize {
+                if g.is_accepted(&cur) && rng.pick(3) == 0 { break; }
+                let table = g.allowed_first_bytes(&cur);
+                // Sooner or later, what closes something, so that the text ends.
+                let closes: Vec<u8> = b"\"]},:".iter().copied().filter(|&b| table[b as usize]).collect();
+                let all: Vec<u8> = (0..=255u8).filter(|&b| table[b as usize] && (b >= 32 || rng.pick(20) == 0)).collect();
+                let all = if all.is_empty() { (0..=255u8).filter(|&b| table[b as usize]).collect() } else { all };
+                if all.is_empty() {
+                    if !g.is_accepted(&cur) { fail(&format!("a dead end after {:?} in {line}", String::from_utf8_lossy(&buf))); }
+                    break;
+                }
+                let b = if !closes.is_empty() && rng.pick(if step < 100 { 4 } else { 2 }) == 0 { closes[rng.pick(closes.len())] } else { all[rng.pick(all.len())] };
+                buf.push(b);
+                cur = g.step_byte(&cur, b);
+            }
+            if g.is_accepted(&cur) {
+                let mut out = Vec::new();
+                match String::from_utf8(buf) {
+                    Ok(text) => json::write_text(text.as_bytes(), &mut out),
+                    Err(_) => continue,
+                }
+                walks.push(String::from_utf8(out).unwrap());
+            }
+        }
+        println!("{{\"fits\":[{}],\"walks\":[{}]}}", fits.join(","), walks.join(","));
+    }
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("lines") {
+        return answer_lines();
+    }
     // 1. Bitset bounds
     let mut mask = vec![0u64; 2];
     set_bit(&mut mask, 0);
@@ -131,13 +197,13 @@ fn main() {
         fail("expected TooDeep error for depth 40");
     }
     let mut many_enum = String::from("{\"enum\":[");
-    for i in 0..40 {
+    for i in 0..600 {
         if i > 0 { many_enum.push(','); }
         many_enum.push_str(&i.to_string());
     }
     many_enum.push_str("]}");
     if Grammar::compile(&parse_schema(&many_enum), Target::Json).err() != Some(CompileError::TooManyBranches) {
-        fail("expected TooManyBranches error for 40 enum items");
+        fail("expected TooManyBranches error for 600 enum items");
     }
     if Grammar::compile(&parse_schema("{\"$ref\":\"https://evil.example/s.json\"}"), Target::Json).err() != Some(CompileError::Unsupported) {
         fail("expected Unsupported error for remote $ref");

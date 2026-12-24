@@ -32,7 +32,7 @@ plant json_past_end          json    lib.rt     'if bytes.len() - at < word.len(
 plant json_escape_past_end   json    lib.rt     'if bytes.len() - at < 4 {' 'if bytes.len() - at < 3 {'
 plant http_head_past_end     http    lib.rt     'if bytes.get(at + 1) == Some(&b'"'\\n'"') { Some(at) }' 'if bytes.get(at) != None { Some(at) }'
 plant tokenizer_control_len  tokenizer vocabulary.rt ' && own.len() <= text.len()' ''
-plant grammar_depth_cap      grammar   lib.rt     'if depth >= MAX_DEPTH {' 'if false {'
+plant grammar_items_below_0  grammar   schema.rt  'while i > 0 {' 'while i < 9 {'
 plant grammar_sub_overflow   grammar   lib.rt     'if let Some(nxt_sub) = cur.sub.checked_add(1) {' 'let nxt_sub = cur.sub + 1; if true {'
 plant grammar_bad_bit_shift  grammar   lib.rt     'let bit = token & 63;' 'let bit = token;'
 targets=(); for name in "${names[@]}"; do targets+=("//$planted/$name"); done

@@ -36,6 +36,8 @@ pub struct Speaker {
     pub settings: Settings,
     /// Non-control tokens bucketed by their first byte (256 entries) for fast constrained decoding.
     pub first_byte: Vec<Vec<u32>>,
+    /// The same tokens in the order of their bytes, each with how many of its first bytes the one before has too.
+    pub in_order: Vec<(u32, u32)>,
 }
 
 impl Speaker {
@@ -80,9 +82,18 @@ impl Speaker {
                 first_byte[b as usize].push(id);
             }
         }
+        let mut sorted: Vec<u32> = first_byte.iter().flatten().copied().collect();
+        sorted.sort_unstable_by(|&a, &b| tokenizer.bytes(a).cmp(tokenizer.bytes(b)));
+        let mut in_order = Vec::with_capacity(sorted.len());
+        let mut before: &[u8] = &[];
+        for token in sorted {
+            let bytes = tokenizer.bytes(token);
+            in_order.push((token, bytes.iter().zip(before).take_while(|(a, b)| a == b).count() as u32));
+            before = bytes;
+        }
         let mut last_words = Vec::new();
         tokenizer.encode(THOUGHTS_END, false, &mut last_words);
-        Some(Speaker { family, name, last_words, tokenizer, ends: all, opens, closes, tool_open, tool_close, context, settings, first_byte })
+        Some(Speaker { family, name, last_words, tokenizer, ends: all, opens, closes, tool_open, tool_close, context, settings, first_byte, in_order })
     }
 
     /// Other last words for thoughts that a limit ends. None if the text is empty.

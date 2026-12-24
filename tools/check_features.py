@@ -124,21 +124,24 @@ try:
     if call:
         then = dict(brief, input=first['input'] + a['output'] + [dict(type='function_call_output', call_id=call[0]['call_id'], output='Hail, 3 degrees')], tools=tools, max_output_tokens=200); a = json.loads(ask('/v1/responses', then)[1])
         check('and read its result', any(i['type'] == 'message' and 'hail' in i['content'][0]['text'].lower() for i in a.get('output', [])), a)
-    for more in (dict(previous_response_id='resp_1'), dict(background=True), dict(text=dict(format=dict(type='json_object'))), dict(tools=[dict(type='web_search')]), dict(input=[dict(type='item_reference', id='x')]), dict(input=[dict(role='user', content=[dict(type='input_image', image_url='x')])]), dict(n=2), dict(input=None)):
+    for more in (dict(previous_response_id='resp_1'), dict(background=True), dict(text=dict(format=dict(type='sonnet'))), dict(tools=[dict(type='web_search')]), dict(input=[dict(type='item_reference', id='x')]), dict(input=[dict(role='user', content=[dict(type='input_image', image_url='x')])]), dict(n=2), dict(input=None)):
         s, t = ask('/v1/responses', dict(dict(input='Hi', max_output_tokens=1), **more)); check(f'responses refuse {more}', s == 400 and 'error' in json.loads(t), (s, t))
     # Refused, not ignored.
     base = dict(messages=user('Hi'), max_tokens=1)
-    for name, value in dict(grammar='root ::= "a"', json_schema={}, echo=True, best_of=2, top_logprobs=3, guided_json={}, min_tokens=5, typical_p=.5, mirostat=2, dry_multiplier=1, xtc_probability=.5,
-                            presence_penalty=3, frequency_penalty=-3, logit_bias={'99999999': 1}, response_format={'type': 'json_object'}, output_config={'format': {'type': 'json_schema'}}).items():
+    for name, value in dict(echo=True, best_of=2, top_logprobs=3, min_tokens=5, typical_p=.5, mirostat=2, dry_multiplier=1, xtc_probability=.5,
+                            presence_penalty=3, frequency_penalty=-3, logit_bias={'99999999': 1}, response_format={'type': 'sonnet'}, output_config={'format': {'type': 'json_schema'}}).items():
         s, t = ask('/v1/chat/completions', {**base, name: value}); check(f'refuses {name}', s == 400 and name in json.loads(t)['error']['message'], (s, t))
     s, t = ask('/v1/chat/completions', dict(base, echo=False, best_of=1, top_logprobs=0, typical_p=1.0, mirostat=0, dry_multiplier=0.0, xtc_probability=0, logit_bias={}, presence_penalty=0, grammar='', user='me', metadata={})); check('values that change nothing are fine', s == 200, (s, t))
     s, t = ask('/v1/messages', dict(base, logprobs=True)); check('messages refuse logprobs', s == 400 and 'logprobs' in t, (s, t))
     for name, value in [('top_logprobs', 21), ('logit_bias', {'5': 101}), ('logit_bias', [1])]: s, t = ask('/v1/chat/completions', dict(base, logprobs=True, **{name: value})); check(f'refuses {name} {value}', s == 400 and name in t, (s, t))
     def tool(schema, form): return dict(tools=[dict(name='f', strict=True, input_schema=schema)]) if form == 'messages' else dict(tools=[dict(type='function', function=dict(name='f', strict=True, parameters=schema))])
     def of(own, **more): return dict(type='object', properties=dict(a=own), required=['a'], additionalProperties=False, **more)
-    for name, schema in dict(minLength=of(dict(type='string', minLength=2)), pattern=of(dict(type='string', pattern='a+')), maximum=of(dict(type='integer', maximum=5)), minItems=of(dict(type='array', items=dict(type='string'), minItems=2)),
-                             maxLength=of(dict(type='array', items=dict(type='string', maxLength=2))), allOf=of(dict(allOf=[dict(type='string')])), multipleOf=of({'$ref': '#/$defs/x'}, **{'$defs': dict(x=dict(type='number', multipleOf=2))})).items():
-        got = [ask('/v1/' + p, dict(base, **tool(schema, p))) for p in ('chat/completions', 'messages')]; check(f'strict tools refuse {name}', all(s == 400 and name in t for s, t in got), got)
+    ref = {'$ref': '#/$defs/x'}; held = dict(maximum=of(dict(type='integer', maximum=5)), minItems=of(dict(type='array', items=dict(type='string'), minItems=2)), maxLength=of(dict(type='array', items=dict(type='string', maxLength=2))), allOf=of(dict(allOf=[dict(type='string')])))
+    unheld = dict(multipleOf=of(ref, **{'$defs': dict(x=dict(type='number', multipleOf=2))}), uniqueItems=of(dict(type='array', items=dict(type='string'), uniqueItems=True)))
+    # The arguments of Qwen4 and Muse Glimmer are plain text, so a limit on their own letters can't be held.
+    (held if 'Nemo' in sys.argv[2] else unheld).update(minLength=of(dict(type='string', minLength=2)), pattern=of(dict(type='string', pattern='a+')))
+    for name, schema in unheld.items(): got = [ask('/v1/' + p, dict(base, **tool(schema, p))) for p in ('chat/completions', 'messages')]; check(f'strict tools refuse {name}', all(s == 400 and name in t for s, t in got), got)
+    for name, schema in held.items(): got = [ask('/v1/' + p, dict(base, **tool(schema, p))) for p in ('chat/completions', 'messages')]; check(f'strict tools hold {name}', all(s == 200 for s, t in got), got)
     s, t = ask('/v1/chat/completions', dict(base, **tool(of(dict(type='string', description='minLength', minLength=0, format='date', default='x')), ''))); check('strict tools accept what is no limit', s == 200, (s, t))
     s, t = ask('/v1/chat/completions', dict(base, **tool(dict(type='object', properties=dict(pattern=dict(type='string')), required=['pattern']), ''))); check('a parameter may be called pattern', s == 200, (s, t))
     check('no request failed', number('requests_failed_total') == 0 and number('swap_delta_bytes') == 0, log[-9:])

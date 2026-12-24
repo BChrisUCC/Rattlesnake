@@ -1,0 +1,481 @@
+//! Regular expressions as in JSON Schema, and the sets of characters that they and the grammars in GBNF have.
+
+use crate::{CompileError, Node, any, door, lead, push_node};
+
+const MOST_NESTED: u32 = 32;
+/// `{m,n}` can ask for so many at most.
+const MOST_TIMES: u32 = 2000;
+pub const LAST: u32 = 0x10ffff;
+
+pub type Range = (u32, u32);
+
+/// The characters of a text.
+pub fn characters(text: &[u8]) -> Option<Vec<u32>> {
+    let text = std::str::from_utf8(text).ok()?;
+    let mut out: Vec<u32> = Vec::new();
+    for c in text.chars() {
+        out.push(c as u32);
+    }
+    Some(out)
+}
+
+/// All characters that aren't in `ranges`.
+pub fn others(ranges: &[Range]) -> Vec<Range> {
+    let mut left: Vec<Range> = Vec::new();
+    left.push((0, LAST));
+    for &(from, to) in ranges {
+        let mut kept: Vec<Range> = Vec::new();
+        for &(a, b) in left.iter() {
+            if to < a || from > b {
+                kept.push((a, b));
+                continue;
+            }
+            if from > a {
+                kept.push((a, from.saturating_sub(1)));
+            }
+            if to < b {
+                kept.push((to.saturating_add(1), b));
+            }
+        }
+        left = kept;
+    }
+    left
+}
+
+fn has(ranges: &[Range], c: u32) -> bool {
+    ranges.iter().any(|&(from, to)| from <= c && c <= to)
+}
+
+fn bytes_from_to(nodes: &mut Vec<Node>, from: u8, to: u8, next: usize) -> Result<usize, CompileError> {
+    let mut set = [0u64; 4];
+    let mut b = from as usize;
+    while b <= to as usize {
+        crate::set_bit(&mut set, b);
+        b += 1;
+    }
+    push_node(nodes, Node::Byte { set, next })
+}
+
+/// A character's bytes in UTF-8, and how many they are.
+fn encoded(c: u32) -> ([u8; 4], usize) {
+    if c < 0x80 {
+        ([(c & 127) as u8, 0, 0, 0], 1)
+    } else if c < 0x800 {
+        ([0xc0 | (c >> 6 & 31) as u8, 0x80 | (c & 63) as u8, 0, 0], 2)
+    } else if c < 0x10000 {
+        ([0xe0 | (c >> 12 & 15) as u8, 0x80 | (c >> 6 & 63) as u8, 0x80 | (c & 63) as u8, 0], 3)
+    } else {
+        ([0xf0 | (c >> 18 & 7) as u8, 0x80 | (c >> 12 & 63) as u8, 0x80 | (c >> 6 & 63) as u8, 0x80 | (c & 63) as u8], 4)
+    }
+}
+
+/// The bytes from `at` on of all characters between two that have the same number of bytes.
+fn run(nodes: &mut Vec<Node>, low: [u8; 4], high: [u8; 4], at: usize, count: usize, next: usize) -> Result<usize, CompileError> {
+    let (from, to) = (low.get(at).copied().unwrap_or(0), high.get(at).copied().unwrap_or(0));
+    let after = at.saturating_add(1);
+    if after >= count || at >= 4 {
+        return bytes_from_to(nodes, from, to, next);
+    }
+    if from == to {
+        let rest = run(nodes, low, high, after, count, next)?;
+        return bytes_from_to(nodes, from, from, rest);
+    }
+    let (least, most) = ([0x80u8; 4], [0xbfu8; 4]);
+    let mut all: Vec<usize> = Vec::new();
+    let rest = run(nodes, low, most, after, count, next)?;
+    all.push(bytes_from_to(nodes, from, from, rest)?);
+    if to.saturating_sub(from) > 1 {
+        let rest = run(nodes, least, most, after, count, next)?;
+        all.push(bytes_from_to(nodes, from.saturating_add(1), to.saturating_sub(1), rest)?);
+    }
+    let rest = run(nodes, least, high, after, count, next)?;
+    all.push(bytes_from_to(nodes, to, to, rest)?);
+    any(nodes, all)
+}
+
+/// One character of a set. Inside a JSON string (`quoted`), some of them are written with a backslash.
+pub fn one_of(nodes: &mut Vec<Node>, ranges: &[Range], quoted: bool, next: usize) -> Result<usize, CompileError> {
+    let mut all: Vec<usize> = Vec::new();
+    let mut plain = [0u64; 4];
+    let mut has_plain = false;
+    let mut c: u32 = 0;
+    while c < 128 {
+        if has(ranges, c) {
+            if quoted && (c < 32 || c == 34 || c == 92) {
+                let mark = match c { 34 => b'"', 92 => b'\\', 8 => b'b', 9 => b't', 10 => b'n', 12 => b'f', 13 => b'r', _ => 0 };
+                if mark != 0 {
+                    all.push(push_node(nodes, Node::Lit { bytes: [b'\\', mark].to_vec(), next })?);
+                }
+            } else {
+                crate::set_bit(&mut plain, c as usize);
+                has_plain = true;
+            }
+        }
+        c += 1;
+    }
+    if has_plain {
+        all.push(push_node(nodes, Node::Byte { set: plain, next })?);
+    }
+    // Between these, all characters have the same number of bytes. Halves of pairs are left out.
+    const PARTS: [Range; 4] = [(0x80, 0x7ff), (0x800, 0xd7ff), (0xe000, 0xffff), (0x10000, 0x10ffff)];
+    for &(from, to) in ranges {
+        for &(first, last) in PARTS.iter() {
+            let (from, to) = (from.max(first), to.min(last));
+            if from <= to {
+                let ((low, count), (high, _)) = (encoded(from), encoded(to));
+                all.push(run(nodes, low, high, 0, count, next)?);
+            }
+        }
+    }
+    if all.is_empty() {
+        return Err(CompileError::Pattern("a set of characters that can't be written here"));
+    }
+    any(nodes, all)
+}
+
+/// How often something may come: at least, and at most.
+pub type Times = (u32, u32);
+
+/// Reads `{2}`, `{2,}` or `{2,5}`, or `{,5}` too if `open` says so. None if it is something else.
+pub fn times(text: &[u32], at: usize, open: bool) -> Option<(Times, usize)> {
+    let mut i = at.checked_add(1)?;
+    let mut read = [None, None];
+    let mut has_comma = false;
+    loop {
+        let &c = text.get(i)?;
+        i = i.checked_add(1)?;
+        if c >= 48 && c <= 57 {
+            let slot = if has_comma { read.get_mut(1)? } else { read.get_mut(0)? };
+            *slot = Some(slot.unwrap_or(0u32).saturating_mul(10).saturating_add(c.saturating_sub(48)));
+        } else if c == 44 && !has_comma {
+            has_comma = true;
+        } else if c == 125 {
+            break;
+        } else {
+            return None;
+        }
+    }
+    let [first, second] = read;
+    let least = match first {
+        Some(least) => least,
+        None if open && has_comma => 0,
+        None => return None,
+    };
+    let most = if has_comma { second.unwrap_or(crate::NO_LIMIT) } else { least };
+    Some(((least, most), i))
+}
+
+/// Something `count` times. `make` builds it once, in front of what follows.
+pub fn repeat<F: FnMut(&mut Vec<Node>, usize) -> Result<usize, CompileError> + Unconditional + Drop>(
+    nodes: &mut Vec<Node>, count: Times, next: usize, mut make: F,
+) -> Result<usize, CompileError> {
+    let (least, most) = count;
+    if least > most {
+        return Err(CompileError::Pattern("a repetition from more to fewer"));
+    }
+    if least > MOST_TIMES || (most > MOST_TIMES && most != crate::NO_LIMIT) {
+        return Err(CompileError::Pattern("a repetition of more than 2000"));
+    }
+    let mut start = next;
+    if most == crate::NO_LIMIT {
+        let more = door(nodes)?;
+        let one = make(nodes, more)?;
+        let either = push_node(nodes, Node::Alt { a: one, b: next })?;
+        lead(nodes, more, either);
+        start = more;
+    } else {
+        let mut i = least;
+        while i < most {
+            let one = make(nodes, start)?;
+            start = push_node(nodes, Node::Alt { a: one, b: next })?;
+            i += 1;
+        }
+    }
+    let mut i: u32 = 0;
+    while i < least {
+        start = make(nodes, start)?;
+        i += 1;
+    }
+    Ok(start)
+}
+
+fn hex(c: u32) -> Option<u32> {
+    if c >= 48 && c <= 57 {
+        Some(c.saturating_sub(48))
+    } else if c >= 97 && c <= 102 {
+        Some(c.saturating_sub(87))
+    } else if c >= 65 && c <= 70 {
+        Some(c.saturating_sub(55))
+    } else {
+        None
+    }
+}
+
+/// So many hexadecimal digits.
+pub fn code(text: &[u32], at: usize, count: usize) -> Option<(u32, usize)> {
+    let mut value: u32 = 0;
+    let mut i = at;
+    for _ in 0..count {
+        value = value.checked_mul(16)?.checked_add(hex(*text.get(i)?)?)?;
+        i = i.checked_add(1)?;
+    }
+    if value > LAST { None } else { Some((value, i)) }
+}
+
+const DIGITS: [Range; 1] = [(48, 57)];
+const WORDS: [Range; 4] = [(48, 57), (65, 90), (95, 95), (97, 122)];
+const SPACES: [Range; 10] = [(9, 13), (32, 32), (160, 160), (0x1680, 0x1680), (0x2000, 0x200a), (0x2028, 0x2029), (0x202f, 0x202f), (0x205f, 0x205f), (0x3000, 0x3000), (0xfeff, 0xfeff)];
+
+/// The set after a backslash, which is at `at`, and the place after it.
+fn escaped(text: &[u32], at: usize) -> Result<(Vec<Range>, usize), CompileError> {
+    const WRONG: CompileError = CompileError::Pattern("an escape that isn't supported");
+    let Some(&c) = text.get(at.saturating_add(1)) else { return Err(WRONG) };
+    let after = at.saturating_add(2);
+    let single = |c: u32| -> Vec<Range> { [(c, c)].to_vec() };
+    // The numbers are the characters' own.
+    match c {
+        100 => Ok((DIGITS.to_vec(), after)),
+        68 => Ok((others(&DIGITS), after)),
+        119 => Ok((WORDS.to_vec(), after)),
+        87 => Ok((others(&WORDS), after)),
+        115 => Ok((SPACES.to_vec(), after)),
+        83 => Ok((others(&SPACES), after)),
+        110 => Ok((single(10), after)),
+        114 => Ok((single(13), after)),
+        116 => Ok((single(9), after)),
+        102 => Ok((single(12), after)),
+        118 => Ok((single(11), after)),
+        120 => match code(text, after, 2) {
+            Some((c, after)) => Ok((single(c), after)),
+            None => Err(WRONG),
+        },
+        117 => match code(text, after, 4) {
+            Some((c, after)) if c < 0xd800 || c > 0xdfff => Ok((single(c), after)),
+            _ => Err(WRONG),
+        },
+        _ if c < 128 && !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122) => Ok((single(c), after)),
+        _ => Err(WRONG),
+    }
+}
+
+/// A set in square brackets, which begins at `at`, and the place after it.
+fn set(text: &[u32], at: usize) -> Result<(Vec<Range>, usize), CompileError> {
+    const WRONG: CompileError = CompileError::Pattern("a set in [ ] that doesn't end or is wrong");
+    let mut i = at.saturating_add(1);
+    let is_other = text.get(i) == Some(&94);
+    if is_other {
+        i = i.saturating_add(1);
+    }
+    let mut all: Vec<Range> = Vec::new();
+    while i < text.len() {
+        let Some(&c) = text.get(i) else { return Err(WRONG) };
+        if c == 93 {
+            return Ok((if is_other { others(&all) } else { all }, i.saturating_add(1)));
+        }
+        let (mut own, after) = if c == 92 {
+            // Here it means a backspace.
+            if text.get(i.saturating_add(1)) == Some(&98) { ([(8, 8)].to_vec(), i.saturating_add(2)) } else { escaped(text, i)? }
+        } else {
+            ([(c, c)].to_vec(), i.saturating_add(1))
+        };
+        i = after;
+        let is_range = text.get(i) == Some(&45) && !matches!(text.get(i.saturating_add(1)), Some(&93) | None);
+        if is_range {
+            let from = i.saturating_add(1);
+            let (end, after) = match text.get(from) {
+                Some(&92) => escaped(text, from)?,
+                Some(&c) => ([(c, c)].to_vec(), from.saturating_add(1)),
+                None => return Err(WRONG),
+            };
+            match (own.first(), end.first()) {
+                (Some(&(a, b)), Some(&(c, d))) if a == b && c == d && a <= c && own.len() == 1 && end.len() == 1 => own = [(a, c)].to_vec(),
+                _ => return Err(WRONG),
+            }
+            i = after;
+        }
+        for &range in own.iter() {
+            all.push(range);
+        }
+    }
+    Err(WRONG)
+}
+
+/// The place after the bracket that closes the group at `at`.
+fn group_end(text: &[u32], at: usize) -> Option<usize> {
+    let mut i = at;
+    let mut depth: usize = 0;
+    let mut in_set = false;
+    while i < text.len() {
+        match text.get(i) {
+            Some(&92) => i = i.saturating_add(1),
+            Some(&91) => in_set = true,
+            Some(&93) => in_set = false,
+            Some(&40) if !in_set => depth = depth.saturating_add(1),
+            Some(&41) if !in_set => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i.saturating_add(1));
+                }
+            }
+            _ => {}
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+#[derive(Drop)]
+struct Reader<'a> {
+    text: &'a [u32],
+    quoted: bool,
+}
+
+impl Reader<'_> {
+    /// One thing without its repetition, which lies between `at` and `end`.
+    fn one(&self, nodes: &mut Vec<Node>, at: usize, end: usize, next: usize, depth: u32) -> Result<usize, CompileError> {
+        match self.text.get(at) {
+            Some(&40) => {
+                let mut from = at.saturating_add(1);
+                if self.text.get(from) == Some(&63) {
+                    let (second, third) = (self.text.get(from.saturating_add(1)), self.text.get(from.saturating_add(2)));
+                    let name = match second {
+                        Some(&58) => None,
+                        Some(&60) if !matches!(third, Some(&33) | Some(&61)) => Some(2usize),
+                        Some(&80) if third == Some(&60) => Some(3),
+                        _ => return Err(CompileError::Pattern("a group that looks ahead or back, or sets flags")),
+                    };
+                    match name {
+                        None => from = from.saturating_add(2),
+                        Some(skipped) => {
+                            from = from.saturating_add(skipped);
+                            while from < end && self.text.get(from) != Some(&62) {
+                                from = from.saturating_add(1);
+                            }
+                            from = from.saturating_add(1);
+                        }
+                    }
+                }
+                self.choice(nodes, from, end.saturating_sub(1), false, true, next, depth.saturating_add(1))
+            }
+            Some(&91) => {
+                let (ranges, _) = set(self.text, at)?;
+                one_of(nodes, &ranges, self.quoted, next)
+            }
+            Some(&92) => {
+                let (ranges, _) = escaped(self.text, at)?;
+                one_of(nodes, &ranges, self.quoted, next)
+            }
+            Some(&46) => one_of(nodes, &others(&[(10, 10), (13, 13), (0x2028, 0x2029)]), self.quoted, next),
+            Some(&c) => one_of(nodes, &[(c, c)], self.quoted, next),
+            None => Err(CompileError::Pattern("it ends too early")),
+        }
+    }
+
+    /// Any text.
+    fn anything(&self, nodes: &mut Vec<Node>, next: usize) -> Result<usize, CompileError> {
+        let quoted = self.quoted;
+        repeat(nodes, (0, crate::NO_LIMIT), next, |nodes, next| one_of(nodes, &[(0, LAST)], quoted, next))
+    }
+
+    /// What lies between two bars.
+    fn sequence(&self, nodes: &mut Vec<Node>, from: usize, to: usize, is_top: bool, whole: bool, next: usize, depth: u32) -> Result<usize, CompileError> {
+        let (mut at, mut to) = (from, to);
+        let mut starts = whole || !is_top;
+        let mut ends = starts;
+        if is_top && at < to && self.text.get(at) == Some(&94) {
+            starts = true;
+            at = at.saturating_add(1);
+        }
+        if is_top && at < to && self.text.get(to.saturating_sub(1)) == Some(&36) {
+            // Not if a backslash stands before it.
+            let mut slashes: usize = 0;
+            while slashes < to.saturating_sub(1).saturating_sub(at) && self.text.get(to.saturating_sub(2).saturating_sub(slashes)) == Some(&92) {
+                slashes += 1;
+            }
+            if slashes & 1 == 0 {
+                ends = true;
+                to = to.saturating_sub(1);
+            }
+        }
+        let last = if ends { next } else { self.anything(nodes, next)? };
+        let start = door(nodes)?;
+        let mut before = start;
+        while at < to {
+            let end = match self.text.get(at) {
+                Some(&40) => match group_end(self.text, at) {
+                    Some(end) => end,
+                    None => return Err(CompileError::Pattern("a group that doesn't end")),
+                },
+                Some(&91) => set(self.text, at)?.1,
+                Some(&92) => escaped(self.text, at)?.1,
+                Some(&94) | Some(&36) => return Err(CompileError::Pattern("^ or $ in the middle")),
+                Some(&42) | Some(&43) | Some(&63) => return Err(CompileError::Pattern("a repetition of nothing")),
+                Some(&41) => return Err(CompileError::Pattern("a ) without its (")),
+                _ => at.saturating_add(1),
+            };
+            let (count, mut after) = match self.text.get(end) {
+                Some(&42) => ((0, crate::NO_LIMIT), end.saturating_add(1)),
+                Some(&43) => ((1, crate::NO_LIMIT), end.saturating_add(1)),
+                Some(&63) => ((0, 1), end.saturating_add(1)),
+                Some(&123) => match times(self.text, end, false) {
+                    Some(found) => found,
+                    None => ((1, 1), end),
+                },
+                _ => ((1, 1), end),
+            };
+            // A lazy repetition allows the same texts.
+            if after > end && self.text.get(after) == Some(&63) {
+                after = after.saturating_add(1);
+            }
+            if end > to || after > to {
+                return Err(CompileError::Pattern("a part that doesn't end"));
+            }
+            let then = door(nodes)?;
+            let made = if count == (1, 1) { self.one(nodes, at, end, then, depth)? } else {
+                repeat(nodes, count, then, |nodes, next| self.one(nodes, at, end, next, depth))?
+            };
+            lead(nodes, before, made);
+            before = then;
+            at = after;
+        }
+        lead(nodes, before, last);
+        if starts { Ok(start) } else { self.anything(nodes, start) }
+    }
+
+    /// Parts with bars between them.
+    fn choice(&self, nodes: &mut Vec<Node>, from: usize, to: usize, is_top: bool, whole: bool, next: usize, depth: u32) -> Result<usize, CompileError> {
+        if depth > MOST_NESTED {
+            return Err(CompileError::TooDeep);
+        }
+        let mut all: Vec<usize> = Vec::new();
+        let (mut at, mut begin) = (from, from);
+        while at < to {
+            match self.text.get(at) {
+                Some(&92) => at = at.saturating_add(2),
+                Some(&91) => at = set(self.text, at)?.1,
+                Some(&40) => match group_end(self.text, at) {
+                    Some(end) => at = end,
+                    None => return Err(CompileError::Pattern("a group that doesn't end")),
+                },
+                Some(&124) => {
+                    all.push(self.sequence(nodes, begin, at, is_top, whole, next, depth)?);
+                    at = at.saturating_add(1);
+                    begin = at;
+                }
+                _ => at = at.saturating_add(1),
+            }
+        }
+        all.push(self.sequence(nodes, begin, to, is_top, whole, next, depth)?);
+        if all.len() > crate::MAX_BRANCHES {
+            return Err(CompileError::TooManyBranches);
+        }
+        any(nodes, all)
+    }
+}
+
+/// A regular expression. If it isn't `whole`, it may match anywhere in the text, as in JSON Schema.
+pub fn compile(nodes: &mut Vec<Node>, text: &[u8], quoted: bool, whole: bool, next: usize) -> Result<usize, CompileError> {
+    let Some(text) = characters(text) else { return Err(CompileError::Pattern("it isn't UTF-8")) };
+    let reader = Reader { text: &text, quoted };
+    reader.choice(nodes, 0, text.len(), true, whole, next, 0)
+}

@@ -321,7 +321,9 @@ fn pick_constrained(
         Some(forced) => forced,
         None => {
             let nudged = if nudges.acts() { nudges.apply(scores) } else { scores };
-            if constraint.fill_mask(allow_mask) { sampler.pick_with_mask(nudged, text, Some(allow_mask)) } else { sampler.pick(nudged, text) }?
+            // The model's own choice first. Only if a grammar forbids it, all tokens are tried.
+            let own = if constraint.has_grammar() { sampler.pick(nudged, text).filter(|&token| constraint.allows(token) == Some(true)) } else { None };
+            if own.is_some() { own } else if constraint.fill_mask(allow_mask) { sampler.pick_with_mask(nudged, text, Some(allow_mask)) } else { sampler.pick(nudged, text) }?
         }
     };
     constraint.observe(token);
@@ -402,7 +404,7 @@ fn answer<'a, E: Engine>(
         if written >= most {
             break;
         }
-        let max_k = if job.constraint.is_forcing_or_masking() || base_k == 0 {
+        let max_k = if job.constraint.is_forcing() || base_k == 0 {
             0
         } else if cooldown > 0 {
             cooldown -= 1;

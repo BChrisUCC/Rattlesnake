@@ -1,0 +1,368 @@
+//! Grammars in GBNF, llama.cpp's form: rules with texts in quotes, sets, groups, bars and repetitions.
+
+use crate::regex::{Range, Times, characters, code, one_of, others, repeat, times};
+use crate::{CompileError, Node, any, door, lead, push_node};
+
+const MOST_NESTED: u32 = 32;
+const MOST_RULES: usize = 2048;
+
+#[derive(Drop)]
+struct Rule {
+    name: Vec<u32>,
+    door: usize,
+    is_defined: bool,
+}
+
+#[derive(Drop)]
+struct Reader<'a> {
+    text: &'a [u32],
+    rules: Vec<Rule>,
+}
+
+fn is_name(c: u32) -> bool {
+    c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 95
+}
+
+/// The next place that isn't white space or a comment. Ends of lines only count as white space if `lines` says so.
+fn skip(text: &[u32], from: usize, lines: bool) -> usize {
+    let mut at = from;
+    while at < text.len() {
+        match text.get(at) {
+            Some(&32) | Some(&9) => {}
+            Some(&10) | Some(&13) if lines => {}
+            Some(&35) => {
+                while at < text.len() && !matches!(text.get(at), Some(&10) | Some(&13)) {
+                    at += 1;
+                }
+                continue;
+            }
+            _ => return at,
+        }
+        at += 1;
+    }
+    at
+}
+
+/// A character of a text in quotes or of a set, and the place after it.
+fn letter(text: &[u32], at: usize) -> Result<(u32, usize), CompileError> {
+    const WRONG: CompileError = CompileError::Rules("an escape that isn't supported");
+    let Some(&c) = text.get(at) else { return Err(CompileError::Rules("a text or a set that doesn't end")) };
+    let after = at.saturating_add(1);
+    if c != 92 {
+        return Ok((c, after));
+    }
+    let Some(&c) = text.get(after) else { return Err(WRONG) };
+    let after = after.saturating_add(1);
+    let count: usize = match c {
+        110 => return Ok((10, after)),
+        114 => return Ok((13, after)),
+        116 => return Ok((9, after)),
+        34 | 45 | 91 | 92 | 93 | 94 => return Ok((c, after)),
+        120 => 2,
+        117 => 4,
+        85 => 8,
+        _ => return Err(WRONG),
+    };
+    match code(text, after, count) {
+        Some((c, _)) if c >= 0xd800 && c < 0xe000 => Err(WRONG),
+        Some(found) => Ok(found),
+        None => Err(WRONG),
+    }
+}
+
+/// The set that begins at `at`, and the place after it.
+fn set(text: &[u32], at: usize) -> Result<(Vec<Range>, usize), CompileError> {
+    let mut i = at.saturating_add(1);
+    let is_other = text.get(i) == Some(&94);
+    if is_other {
+        i = i.saturating_add(1);
+    }
+    let mut all: Vec<Range> = Vec::new();
+    while i < text.len() && text.get(i) != Some(&93) {
+        let (from, after) = letter(text, i)?;
+        i = after;
+        let mut to = from;
+        if text.get(i) == Some(&45) && !matches!(text.get(i.saturating_add(1)), Some(&93) | None) {
+            let (end, after) = letter(text, i.saturating_add(1))?;
+            to = end;
+            i = after;
+        }
+        if from > to {
+            return Err(CompileError::Rules("a set from a later to an earlier character"));
+        }
+        all.push((from, to));
+    }
+    if i >= text.len() {
+        return Err(CompileError::Rules("a text or a set that doesn't end"));
+    }
+    Ok((if is_other { others(&all) } else { all }, i.saturating_add(1)))
+}
+
+/// The text in quotes that begins at `at`, and the place after it.
+fn literal(text: &[u32], at: usize) -> Result<(Vec<u8>, usize), CompileError> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut i = at.saturating_add(1);
+    while i < text.len() && text.get(i) != Some(&34) {
+        let (c, after) = letter(text, i)?;
+        i = after;
+        let Some(c) = char::from_u32(c) else { return Err(CompileError::Rules("an escape that isn't supported")) };
+        let mut room = [0u8; 4];
+        for &b in c.encode_utf8(&mut room).as_bytes() {
+            bytes.push(b);
+        }
+    }
+    if i >= text.len() {
+        return Err(CompileError::Rules("a text or a set that doesn't end"));
+    }
+    Ok((bytes, i.saturating_add(1)))
+}
+
+/// The end of the name that begins at `at`.
+fn name_end(text: &[u32], at: usize) -> usize {
+    let mut i = at;
+    while i < text.len() && text.get(i).is_some_and(|&c| is_name(c)) {
+        i += 1;
+    }
+    i
+}
+
+/// The place after the bracket that closes the group at `at`.
+fn group_end(text: &[u32], at: usize) -> Result<usize, CompileError> {
+    let mut i = at;
+    let mut depth: usize = 0;
+    while i < text.len() {
+        i = match text.get(i) {
+            Some(&34) => literal(text, i)?.1,
+            Some(&91) => set(text, i)?.1,
+            Some(&35) => skip(text, i, true).max(i.saturating_add(1)),
+            Some(&40) => {
+                depth = depth.saturating_add(1);
+                i.saturating_add(1)
+            }
+            Some(&41) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Ok(i.saturating_add(1));
+                }
+                i.saturating_add(1)
+            }
+            _ => i.saturating_add(1),
+        };
+    }
+    Err(CompileError::Rules("a group that doesn't end"))
+}
+
+impl Reader<'_> {
+    /// The number of the rule with the name that lies between two places.
+    fn rule(&mut self, nodes: &mut Vec<Node>, from: usize, to: usize) -> Result<usize, CompileError> {
+        let mut name: Vec<u32> = Vec::new();
+        for &c in self.text.iter().take(to).skip(from) {
+            name.push(c);
+        }
+        for (i, rule) in self.rules.iter().enumerate() {
+            if rule.name == name {
+                return Ok(i);
+            }
+        }
+        if self.rules.len() >= MOST_RULES {
+            return Err(CompileError::TooLarge);
+        }
+        let door = door(nodes)?;
+        let made = self.rules.len();
+        self.rules.push(Rule { name, door, is_defined: false });
+        Ok(made)
+    }
+
+    fn one(&mut self, nodes: &mut Vec<Node>, at: usize, end: usize, next: usize, depth: u32) -> Result<usize, CompileError> {
+        match self.text.get(at) {
+            Some(&34) => push_node(nodes, Node::Lit { bytes: literal(self.text, at)?.0, next }),
+            Some(&91) => one_of(nodes, &set(self.text, at)?.0, false, next),
+            Some(&46) => one_of(nodes, &[(0, crate::regex::LAST)], false, next),
+            Some(&40) => self.choice(nodes, at.saturating_add(1), true, next, depth.saturating_add(1)).map(|(start, _)| start),
+            _ => {
+                let rule = self.rule(nodes, at, end)?;
+                let first = match self.rules.get(rule) {
+                    Some(rule) => rule.door,
+                    None => return Err(CompileError::TooLarge),
+                };
+                push_node(nodes, Node::Seq { first, then: next })
+            }
+        }
+    }
+
+    /// Parts with bars between them, from `from` to the end of the rule or the group, and the place where it stopped.
+    fn choice(&mut self, nodes: &mut Vec<Node>, from: usize, nested: bool, next: usize, depth: u32) -> Result<(usize, usize), CompileError> {
+        if depth > MOST_NESTED {
+            return Err(CompileError::TooDeep);
+        }
+        let text = self.text;
+        let mut all: Vec<usize> = Vec::new();
+        let mut at = skip(text, from, true);
+        loop {
+            let start = door(nodes)?;
+            let mut before = start;
+            loop {
+                at = skip(text, at, nested);
+                let end = match text.get(at) {
+                    Some(&34) => literal(text, at)?.1,
+                    Some(&91) => set(text, at)?.1,
+                    Some(&40) => group_end(text, at)?,
+                    Some(&46) => at.saturating_add(1),
+                    Some(&c) if is_name(c) => name_end(text, at),
+                    _ => break,
+                };
+                let (count, after): (Times, usize) = match text.get(end) {
+                    Some(&42) => ((0, crate::NO_LIMIT), end.saturating_add(1)),
+                    Some(&43) => ((1, crate::NO_LIMIT), end.saturating_add(1)),
+                    Some(&63) => ((0, 1), end.saturating_add(1)),
+                    Some(&123) => match times(text, end, true) {
+                        Some(found) => found,
+                        None => return Err(CompileError::Rules("a repetition that is wrong")),
+                    },
+                    _ => ((1, 1), end),
+                };
+                let then = door(nodes)?;
+                let made = if count == (1, 1) { self.one(nodes, at, end, then, depth)? } else {
+                    repeat(nodes, count, then, |nodes, next| self.one(nodes, at, end, next, depth))?
+                };
+                lead(nodes, before, made);
+                before = then;
+                at = after;
+            }
+            lead(nodes, before, next);
+            all.push(start);
+            if all.len() > crate::MAX_BRANCHES {
+                return Err(CompileError::TooManyBranches);
+            }
+            // A line may also begin with the bar.
+            let bar = skip(text, at, true);
+            if text.get(bar) == Some(&124) {
+                at = skip(text, bar.saturating_add(1), true);
+            } else {
+                break;
+            }
+        }
+        Ok((any(nodes, all)?, at))
+    }
+}
+
+/// Whether a rule can begin with itself, which no text could ever leave. Such rules have to be written with a repetition.
+fn begins_with_itself(nodes: &[Node], rules: &[Rule]) -> bool {
+    // The nodes that lead to the end of their rule without a byte.
+    let mut empty: Vec<bool> = Vec::new();
+    for _ in nodes {
+        empty.push(false);
+    }
+    let is = |empty: &[bool], at: usize| empty.get(at).copied().unwrap_or(false);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut i = nodes.len();
+        while i > 0 {
+            i -= 1;
+            if is(&empty, i) {
+                continue;
+            }
+            let now = match nodes.get(i) {
+                Some(Node::Accept) => true,
+                Some(Node::Lit { bytes, next }) => bytes.is_empty() && is(&empty, *next),
+                Some(Node::Alt { a, b }) => is(&empty, *a) || is(&empty, *b),
+                Some(Node::Any { all }) => all.iter().any(|&one| is(&empty, one)),
+                Some(Node::Seq { first, then }) => is(&empty, *first) && is(&empty, *then),
+                _ => false,
+            };
+            if now {
+                changed = true;
+                if let Some(slot) = empty.get_mut(i) {
+                    *slot = true;
+                }
+            }
+        }
+    }
+    for rule in rules {
+        let mut seen: Vec<bool> = Vec::new();
+        for _ in nodes {
+            seen.push(false);
+        }
+        let mut waiting: Vec<usize> = Vec::new();
+        waiting.push(rule.door);
+        let mut is_first = true;
+        while let Some(at) = waiting.pop() {
+            if at == rule.door && !is_first {
+                return true;
+            }
+            is_first = false;
+            match seen.get_mut(at) {
+                Some(slot) if !*slot => *slot = true,
+                _ => continue,
+            }
+            match nodes.get(at) {
+                Some(Node::Lit { bytes, next }) if bytes.is_empty() => waiting.push(*next),
+                Some(Node::Alt { a, b }) => {
+                    waiting.push(*a);
+                    if *b != *a {
+                        waiting.push(*b);
+                    }
+                }
+                Some(Node::Any { all }) => {
+                    for &one in all {
+                        waiting.push(one);
+                    }
+                }
+                Some(Node::Seq { first, then }) => {
+                    waiting.push(*first);
+                    if is(&empty, *first) {
+                        waiting.push(*then);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+pub fn compile(nodes: &mut Vec<Node>, text: &[u8]) -> Result<usize, CompileError> {
+    let Some(text) = characters(text) else { return Err(CompileError::Rules("it isn't UTF-8")) };
+    let mut reader = Reader { text: &text, rules: Vec::new() };
+    let mut at = skip(&text, 0, true);
+    while at < text.len() {
+        let end = name_end(&text, at);
+        let sign = skip(&text, end, false);
+        let is_rule = end > at && text.get(sign) == Some(&58) && text.get(sign.saturating_add(1)) == Some(&58) && text.get(sign.saturating_add(2)) == Some(&61);
+        if !is_rule {
+            return Err(CompileError::Rules("a line that isn't `name ::= ...`, or something that isn't supported"));
+        }
+        let rule = reader.rule(nodes, at, end)?;
+        let door = match reader.rules.get_mut(rule) {
+            Some(rule) if !rule.is_defined => {
+                rule.is_defined = true;
+                rule.door
+            }
+            _ => return Err(CompileError::Rules("a rule that is there twice")),
+        };
+        let accept = push_node(nodes, Node::Accept)?;
+        let (start, after) = reader.choice(nodes, sign.saturating_add(3), false, accept, 0)?;
+        lead(nodes, door, start);
+        let next = skip(&text, after, true);
+        // Each rule needs its own line.
+        if next < text.len() && skip(&text, after, false) == next {
+            return Err(CompileError::Rules("a line that isn't `name ::= ...`, or something that isn't supported"));
+        }
+        at = next;
+    }
+    let mut root: Option<usize> = None;
+    for rule in reader.rules.iter() {
+        if !rule.is_defined {
+            return Err(CompileError::Rules("a rule that is used but not there"));
+        }
+        if rule.name.as_slice() == [114u32, 111, 111, 116].as_slice() {
+            root = Some(rule.door);
+        }
+    }
+    let Some(root) = root else { return Err(CompileError::Rules("no rule with the name `root`")) };
+    if begins_with_itself(nodes, &reader.rules) {
+        return Err(CompileError::Rules("a rule that begins with itself"));
+    }
+    Ok(root)
+}

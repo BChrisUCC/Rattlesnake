@@ -1,0 +1,754 @@
+//! JSON Schema to nodes. What the nodes allow always follows the schema. They can allow less: the properties come in their order,
+//! and no others beside them. A limit that can't be held is refused by its name.
+
+use crate::ranges::{between, bound};
+use crate::{CompileError, MAX_BRANCHES, MAX_DEPTH, NO_LIMIT, Node, any, door, lead, push_node, regex};
+use json::Value;
+
+fn get_field<'a>(obj: &'a Value, key: &[u8]) -> Option<&'a Value> {
+    obj.get(key)
+}
+
+fn is_string_eq(val: &Value, expected: &[u8]) -> bool {
+    match val.text() {
+        Some(t) => *t == *expected,
+        None => false,
+    }
+}
+
+fn write_json_str(text: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    json::write_text(text, &mut out);
+    out
+}
+
+fn value_bytes(val: &Value) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    val.write(&mut out);
+    out
+}
+
+fn value_xml_bytes(val: &Value) -> Vec<u8> {
+    match val.text() {
+        Some(raw) => raw.to_vec(),
+        None => value_bytes(val),
+    }
+}
+
+fn is_required(schema: &Value, key: &[u8]) -> bool {
+    match get_field(schema, b"required").and_then(|v| v.list()) {
+        Some(items) => {
+            for item in items {
+                if is_string_eq(item, key) {
+                    return true;
+                }
+            }
+            false
+        }
+        None => false,
+    }
+}
+
+/// A limit that is a whole number.
+fn count(schema: &Value, key: &[u8]) -> Result<Option<u32>, CompileError> {
+    let Some(value) = get_field(schema, key) else { return Ok(None) };
+    let Some(digits) = value.number() else { return Err(CompileError::InvalidSchema) };
+    let mut out: u32 = 0;
+    let mut in_part = false;
+    for &b in digits {
+        if b >= b'0' && b <= b'9' {
+            if in_part {
+                if b != b'0' {
+                    return Err(CompileError::InvalidSchema);
+                }
+            } else {
+                out = out.saturating_mul(10).saturating_add((b - b'0') as u32);
+            }
+        } else if b == b'.' {
+            in_part = true;
+        } else {
+            return Err(CompileError::InvalidSchema);
+        }
+    }
+    Ok(Some(out.min(NO_LIMIT - 1)))
+}
+
+/// What only describes a value, or isn't a limit here.
+fn is_note(key: &[u8]) -> bool {
+    *key == *b"title" || *key == *b"description" || *key == *b"default" || *key == *b"examples" || *key == *b"example" || *key == *b"deprecated"
+        || *key == *b"readOnly" || *key == *b"writeOnly" || *key == *b"$comment" || *key == *b"$schema" || *key == *b"$id" || *key == *b"$defs"
+        || *key == *b"definitions" || *key == *b"$anchor" || *key == *b"discriminator" || *key == *b"nullable"
+}
+
+/// The place that `#/$defs/name` and other local references mean.
+fn resolve<'a>(root: &'a Value, reference: &[u8]) -> Option<&'a Value> {
+    if reference.first() != Some(&b'#') {
+        return None;
+    }
+    let mut at = root;
+    let mut name: Vec<u8> = Vec::new();
+    let mut in_name = false;
+    let mut tilde = false;
+    for &b in reference.iter().skip(1) {
+        if b == b'/' {
+            if in_name {
+                at = at.get(&name)?;
+                name = Vec::new();
+            }
+            in_name = true;
+        } else if !in_name {
+            return None;
+        } else if tilde {
+            tilde = false;
+            name.push(if b == b'1' { b'/' } else { b'~' });
+        } else if b == b'~' {
+            tilde = true;
+        } else {
+            name.push(b);
+        }
+    }
+    if in_name { at.get(&name) } else { Some(at) }
+}
+
+/// What both schemas say. Where they limit the same thing in different ways, they can't be put together.
+fn merged(a: &Value, b: &Value) -> Result<Value, CompileError> {
+    let (Value::Object(first), Value::Object(second)) = (a, b) else { return Err(CompileError::InvalidSchema) };
+    let mut out: Vec<(Vec<u8>, Value)> = Vec::new();
+    for (key, value) in first {
+        if !is_note(key) {
+            out.push((key.clone(), value.clone()));
+        }
+    }
+    for (key, value) in second {
+        if is_note(key) {
+            continue;
+        }
+        let mut is_new = true;
+        for (old, own) in out.iter_mut() {
+            if *old != *key {
+                continue;
+            }
+            is_new = false;
+            if *own == *value {
+                break;
+            }
+            match (own, value) {
+                (Value::Object(own), Value::Object(more)) if *key.as_slice() == *b"properties" => {
+                    for (name, schema) in more {
+                        if own.iter().any(|(old, _)| *old == *name) {
+                            return Err(CompileError::Unheld("the same property in two parts of `allOf` or `anyOf`"));
+                        }
+                        own.push((name.clone(), schema.clone()));
+                    }
+                }
+                (Value::List(own), Value::List(more)) if *key.as_slice() == *b"required" => {
+                    for name in more {
+                        if !own.contains(name) {
+                            own.push(name.clone());
+                        }
+                    }
+                }
+                _ => return Err(CompileError::Unheld("the same limit twice, in `allOf` or beside `anyOf` or `$ref`")),
+            }
+            break;
+        }
+        if is_new {
+            out.push((key.clone(), value.clone()));
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+/// The schema without one of its fields. The flag says whether anything is left that limits a value.
+fn without(schema: &Value, key: &[u8]) -> (Value, bool) {
+    let mut out: Vec<(Vec<u8>, Value)> = Vec::new();
+    let mut limits = false;
+    if let Value::Object(fields) = schema {
+        for (name, value) in fields {
+            if *name.as_slice() != *key {
+                if !is_note(name) {
+                    limits = true;
+                }
+                out.push((name.clone(), value.clone()));
+            }
+        }
+    }
+    (Value::Object(out), limits)
+}
+
+fn is_there(schema: &Value, key: &[u8]) -> bool {
+    match get_field(schema, key) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Object(own)) => !own.is_empty() || *key == *b"not",
+        Some(_) => true,
+    }
+}
+
+/// Formats that have a pattern here. The others only describe a value.
+fn format_pattern(name: &[u8]) -> Option<&'static [u8]> {
+    if *name == *b"date" {
+        Some(b"[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9])")
+    } else if *name == *b"time" {
+        Some(b"([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])")
+    } else if *name == *b"date-time" {
+        Some(b"[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])")
+    } else if *name == *b"uuid" {
+        Some(b"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+    } else if *name == *b"ipv4" {
+        Some(b"((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])")
+    } else if *name == *b"email" {
+        Some(b"[A-Za-z0-9_+-]+(\\.[A-Za-z0-9_+-]+)*@([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\\.)+[A-Za-z]{2,}")
+    } else {
+        None
+    }
+}
+
+#[derive(Drop)]
+struct Known {
+    reference: Vec<u8>,
+    door: usize,
+}
+
+#[derive(Drop)]
+pub struct Maker<'a> {
+    root: &'a Value,
+    pub nodes: Vec<Node>,
+    known: Vec<Known>,
+    /// The node for any value, once it is made.
+    free: Option<usize>,
+}
+
+impl<'a> Maker<'a> {
+    pub fn new(root: &'a Value) -> Maker<'a> {
+        Maker { root, nodes: Vec::new(), known: Vec::new(), free: None }
+    }
+
+    fn put(&mut self, node: Node) -> Result<usize, CompileError> {
+        push_node(&mut self.nodes, node)
+    }
+
+    fn lit(&mut self, bytes: &[u8], next: usize) -> Result<usize, CompileError> {
+        self.put(Node::Lit { bytes: bytes.to_vec(), next })
+    }
+
+    fn string(&mut self, next: usize) -> Result<usize, CompileError> {
+        self.put(Node::JsonString { min: 0, max: NO_LIMIT, next })
+    }
+
+    /// Any value. It is made once, and comes back to where it was called from.
+    fn free_value(&mut self, next: usize) -> Result<usize, CompileError> {
+        if let Some(first) = self.free {
+            return self.put(Node::Seq { first, then: next });
+        }
+        let first = door(&mut self.nodes)?;
+        self.free = Some(first);
+        let accept = self.put(Node::Accept)?;
+        let mut all: Vec<usize> = Vec::new();
+        all.push(self.free_object(accept)?);
+        let list = self.items_of(first, 0, NO_LIMIT, b"]", accept)?;
+        all.push(self.lit(b"[", list)?);
+        all.push(self.string(accept)?);
+        all.push(self.put(Node::JsonNumber { is_int: false, next: accept })?);
+        for word in [b"true".to_vec(), b"false".to_vec(), b"null".to_vec()] {
+            all.push(self.put(Node::Lit { bytes: word, next: accept })?);
+        }
+        let either = any(&mut self.nodes, all)?;
+        lead(&mut self.nodes, first, either);
+        self.put(Node::Seq { first, then: next })
+    }
+
+    /// Any object.
+    pub fn free_object(&mut self, next: usize) -> Result<usize, CompileError> {
+        self.map(None, 0, NO_LIMIT, next, 0)
+    }
+
+    /// The items after the opening bracket. `elem` is one item and ends with an `Accept`.
+    fn items_of(&mut self, elem: usize, min: u32, max: u32, close: &[u8], next: usize) -> Result<usize, CompileError> {
+        let close = self.lit(close, next)?;
+        self.put(Node::Items { elem, close, min, max })
+    }
+
+    /// An object with any names, whose values follow a schema if there is one.
+    fn map(&mut self, values: Option<&Value>, min: u32, max: u32, next: usize, depth: u32) -> Result<usize, CompileError> {
+        let accept = self.put(Node::Accept)?;
+        let value = match values {
+            Some(schema) => self.value(schema, accept, depth.saturating_add(1))?,
+            None => self.free_value(accept)?,
+        };
+        let space = self.put(Node::OptWs { next: value })?;
+        let colon = self.lit(b":", space)?;
+        let name = self.string(colon)?;
+        let items = self.items_of(name, min, max, b"}", next)?;
+        self.lit(b"{", items)
+    }
+
+    /// One of several, each made by a schema.
+    fn branches(&mut self, branches: &[Value], beside: Option<&Value>, next: usize, depth: u32) -> Result<usize, CompileError> {
+        if branches.is_empty() {
+            return Err(CompileError::InvalidSchema);
+        }
+        if branches.len() > MAX_BRANCHES {
+            return Err(CompileError::TooManyBranches);
+        }
+        let mut all: Vec<usize> = Vec::new();
+        for branch in branches {
+            let made = match beside {
+                Some(own) => {
+                    let both = merged(own, branch)?;
+                    self.value(&both, next, depth.saturating_add(1))?
+                }
+                None => self.value(branch, next, depth.saturating_add(1))?,
+            };
+            all.push(made);
+        }
+        any(&mut self.nodes, all)
+    }
+
+    /// One of the values themselves.
+    fn values(&mut self, items: &[Value], in_xml: bool, next: usize) -> Result<usize, CompileError> {
+        if items.is_empty() {
+            return Err(CompileError::InvalidSchema);
+        }
+        if items.len() > MAX_BRANCHES {
+            return Err(CompileError::TooManyBranches);
+        }
+        let mut all: Vec<usize> = Vec::new();
+        for item in items {
+            let bytes = if in_xml { value_xml_bytes(item) } else { value_bytes(item) };
+            all.push(self.put(Node::Lit { bytes, next })?);
+        }
+        any(&mut self.nodes, all)
+    }
+
+    /// A value that follows a schema, in JSON.
+    pub fn value(&mut self, schema: &Value, next: usize, depth: u32) -> Result<usize, CompileError> {
+        if depth >= MAX_DEPTH {
+            return Err(CompileError::TooDeep);
+        }
+        match schema {
+            Value::Bool(true) => return self.free_value(next),
+            Value::Object(_) => {}
+            _ => return Err(CompileError::InvalidSchema),
+        }
+        for (key, name) in [
+            (b"not".to_vec(), "not"), (b"if".to_vec(), "if"), (b"dependentRequired".to_vec(), "dependentRequired"),
+            (b"dependentSchemas".to_vec(), "dependentSchemas"), (b"dependencies".to_vec(), "dependencies"),
+        ] {
+            if is_there(schema, &key) {
+                return Err(CompileError::Unheld(name));
+            }
+        }
+        if let Some(ref_val) = get_field(schema, b"$ref") {
+            let Some(reference) = ref_val.text() else { return Err(CompileError::InvalidSchema) };
+            let Some(target) = resolve(self.root, reference) else { return Err(CompileError::Unsupported) };
+            let (own, limits) = without(schema, b"$ref");
+            if limits {
+                let both = merged(&own, target)?;
+                return self.value(&both, next, depth.saturating_add(1));
+            }
+            for known in self.known.iter() {
+                if *known.reference.as_slice() == *reference {
+                    let first = known.door;
+                    return self.put(Node::Seq { first, then: next });
+                }
+            }
+            // It is known before it is made, so that it can contain itself.
+            let first = door(&mut self.nodes)?;
+            self.known.push(Known { reference: reference.to_vec(), door: first });
+            let accept = self.put(Node::Accept)?;
+            let made = self.value(target, accept, depth.saturating_add(1))?;
+            lead(&mut self.nodes, first, made);
+            return self.put(Node::Seq { first, then: next });
+        }
+        if let Some(parts) = get_field(schema, b"allOf") {
+            let Some(parts) = parts.list() else { return Err(CompileError::InvalidSchema) };
+            let (mut all, _) = without(schema, b"allOf");
+            for part in parts {
+                let part = match get_field(part, b"$ref").and_then(|v| v.text()) {
+                    Some(reference) => {
+                        let Some(target) = resolve(self.root, reference) else { return Err(CompileError::Unsupported) };
+                        merged(&without(part, b"$ref").0, target)?
+                    }
+                    None => part.clone(),
+                };
+                all = merged(&all, &part)?;
+            }
+            return self.value(&all, next, depth.saturating_add(1));
+        }
+        if let Some(items) = get_field(schema, b"enum") {
+            let Some(items) = items.list() else { return Err(CompileError::InvalidSchema) };
+            return self.values(items, false, next);
+        }
+        if let Some(only) = get_field(schema, b"const") {
+            return self.put(Node::Lit { bytes: value_bytes(only), next });
+        }
+        for key in [b"anyOf".to_vec(), b"oneOf".to_vec()] {
+            if let Some(branches) = get_field(schema, &key) {
+                let Some(branches) = branches.list() else { return Err(CompileError::InvalidSchema) };
+                let (own, limits) = without(schema, &key);
+                return self.branches(branches, if limits { Some(&own) } else { None }, next, depth);
+            }
+        }
+        let Some(ty) = get_field(schema, b"type") else { return self.untyped(schema, next, depth) };
+        if let Some(types) = ty.list() {
+            if types.is_empty() {
+                return Err(CompileError::InvalidSchema);
+            }
+            if types.len() > MAX_BRANCHES {
+                return Err(CompileError::TooManyBranches);
+            }
+            let mut all: Vec<usize> = Vec::new();
+            for one in types {
+                let Some(name) = one.text() else { return Err(CompileError::InvalidSchema) };
+                all.push(self.typed(schema, name, next, depth.saturating_add(1))?);
+            }
+            return any(&mut self.nodes, all);
+        }
+        let Some(name) = ty.text() else { return Err(CompileError::InvalidSchema) };
+        self.typed(schema, name, next, depth.saturating_add(1))
+    }
+
+    /// Without a type, the limits say what is meant, and without limits it is any value.
+    fn untyped(&mut self, schema: &Value, next: usize, depth: u32) -> Result<usize, CompileError> {
+        let has = |key: &[u8]| get_field(schema, key).is_some();
+        if has(b"properties") || has(b"required") || has(b"additionalProperties") || has(b"patternProperties") || has(b"propertyNames") || has(b"minProperties") || has(b"maxProperties") {
+            self.typed(schema, b"object", next, depth.saturating_add(1))
+        } else if has(b"items") || has(b"prefixItems") || has(b"minItems") || has(b"maxItems") || has(b"contains") || has(b"uniqueItems") {
+            self.typed(schema, b"array", next, depth.saturating_add(1))
+        } else if has(b"pattern") || has(b"minLength") || has(b"maxLength") || has(b"format") {
+            self.typed(schema, b"string", next, depth.saturating_add(1))
+        } else if has(b"minimum") || has(b"maximum") || has(b"exclusiveMinimum") || has(b"exclusiveMaximum") || has(b"multipleOf") {
+            self.typed(schema, b"number", next, depth.saturating_add(1))
+        } else {
+            self.free_value(next)
+        }
+    }
+
+    fn typed(&mut self, schema: &Value, name: &[u8], next: usize, depth: u32) -> Result<usize, CompileError> {
+        if depth >= MAX_DEPTH {
+            return Err(CompileError::TooDeep);
+        }
+        if *name == *b"string" {
+            return self.limited_string(schema, next);
+        }
+        if *name == *b"integer" {
+            return self.number(schema, true, next);
+        }
+        if *name == *b"number" {
+            return self.number(schema, false, next);
+        }
+        if *name == *b"boolean" {
+            let a = self.lit(b"true", next)?;
+            let b = self.lit(b"false", next)?;
+            return self.put(Node::Alt { a, b });
+        }
+        if *name == *b"null" {
+            return self.lit(b"null", next);
+        }
+        if *name == *b"array" {
+            return self.list(schema, next, depth.saturating_add(1));
+        }
+        if *name == *b"object" {
+            return self.object(schema, next, depth.saturating_add(1));
+        }
+        Err(CompileError::Unsupported)
+    }
+
+    fn limited_string(&mut self, schema: &Value, next: usize) -> Result<usize, CompileError> {
+        let min = count(schema, b"minLength")?.unwrap_or(0);
+        let max = count(schema, b"maxLength")?.unwrap_or(NO_LIMIT);
+        let has_length = min > 0 || max != NO_LIMIT;
+        let (text, whole): (&[u8], bool) = if let Some(pattern) = get_field(schema, b"pattern") {
+            let Some(pattern) = pattern.text() else { return Err(CompileError::InvalidSchema) };
+            if has_length {
+                return Err(CompileError::Unheld("`pattern` together with `minLength` or `maxLength`"));
+            }
+            (pattern, false)
+        } else if let Some(found) = get_field(schema, b"format").and_then(|v| v.text()).and_then(|name| format_pattern(name)) {
+            if has_length {
+                return self.put(Node::JsonString { min, max, next });
+            }
+            (found, true)
+        } else {
+            if min > max {
+                return Err(CompileError::InvalidSchema);
+            }
+            return self.put(Node::JsonString { min, max, next });
+        };
+        let quote = self.lit(b"\"", next)?;
+        let inner = regex::compile(&mut self.nodes, text, true, whole, quote)?;
+        self.lit(b"\"", inner)
+    }
+
+    fn number(&mut self, schema: &Value, is_int: bool, next: usize) -> Result<usize, CompileError> {
+        if let Some(step) = get_field(schema, b"multipleOf") {
+            if !(is_int && step.number().is_some_and(|digits| *digits == *b"1")) {
+                return Err(CompileError::Unheld("multipleOf"));
+            }
+        }
+        let limit = |key: &[u8], open_key: &[u8]| -> Result<Option<Vec<(Vec<u8>, bool)>>, CompileError> {
+            let mut found: Vec<(Vec<u8>, bool)> = Vec::new();
+            // In older schemas, the open limit is a switch.
+            let switch = matches!(get_field(schema, open_key), Some(Value::Bool(true)));
+            if let Some(value) = get_field(schema, key) {
+                let Some(digits) = value.number() else { return Err(CompileError::InvalidSchema) };
+                found.push((digits.to_vec(), switch));
+            }
+            match get_field(schema, open_key) {
+                None | Some(Value::Bool(_)) => {}
+                Some(value) => {
+                    let Some(digits) = value.number() else { return Err(CompileError::InvalidSchema) };
+                    found.push((digits.to_vec(), true));
+                }
+            }
+            if found.is_empty() { Ok(None) } else { Ok(Some(found)) }
+        };
+        let low = limit(b"minimum", b"exclusiveMinimum")?;
+        let high = limit(b"maximum", b"exclusiveMaximum")?;
+        if low.is_none() && high.is_none() {
+            return self.put(Node::JsonNumber { is_int, next });
+        }
+        let one = |found: Option<Vec<(Vec<u8>, bool)>>, name: &'static str| match found {
+            None => Ok(None),
+            Some(found) if found.len() > 1 => Err(CompileError::Unheld(name)),
+            Some(found) => match found.first() {
+                Some((digits, is_open)) => match bound(digits, *is_open) {
+                    Some(bound) => Ok(Some(bound)),
+                    None => Err(CompileError::Unheld("a limit with more than 40 digits")),
+                },
+                None => Ok(None),
+            },
+        };
+        let low = one(low, "`minimum` together with `exclusiveMinimum`")?;
+        let high = one(high, "`maximum` together with `exclusiveMaximum`")?;
+        between(&mut self.nodes, low, high, is_int, next)
+    }
+
+    fn list(&mut self, schema: &Value, next: usize, depth: u32) -> Result<usize, CompileError> {
+        for (key, name) in [(b"uniqueItems".to_vec(), "uniqueItems"), (b"contains".to_vec(), "contains")] {
+            if is_there(schema, &key) {
+                return Err(CompileError::Unheld(name));
+            }
+        }
+        let min = count(schema, b"minItems")?.unwrap_or(0);
+        let max = count(schema, b"maxItems")?.unwrap_or(NO_LIMIT);
+        if min > max {
+            return Err(CompileError::InvalidSchema);
+        }
+        let first: &[Value] = match get_field(schema, b"prefixItems") {
+            Some(own) => match own.list() {
+                Some(own) => own,
+                None => return Err(CompileError::InvalidSchema),
+            },
+            None => &[],
+        };
+        if first.len() > MAX_BRANCHES {
+            return Err(CompileError::TooManyBranches);
+        }
+        let items = get_field(schema, b"items");
+        // Beside the first ones, others only come if the schema says something about them or needs them.
+        let ends = matches!(items, Some(Value::Bool(false))) || (items.is_none() && !first.is_empty() && min as usize <= first.len());
+        let max = if ends { max.min(first.len() as u32) } else { max };
+        if min > max {
+            return Err(CompileError::InvalidSchema);
+        }
+        let accept = self.put(Node::Accept)?;
+        let elem = if ends { accept } else {
+            match items {
+                Some(schema) => self.value(schema, accept, depth.saturating_add(1))?,
+                None => self.free_value(accept)?,
+            }
+        };
+        let rest = self.items_of(elem, min, max, b"]", next)?;
+        let mut then = if first.is_empty() { rest } else { self.put(Node::Start { node: rest, count: first.len() as u32 })? };
+        let mut i = first.len();
+        while i > 0 {
+            i -= 1;
+            let Some(schema) = first.get(i) else { break };
+            if i as u32 >= max {
+                then = self.closing(b"]", next)?;
+                continue;
+            }
+            let value = self.value(schema, then, depth.saturating_add(1))?;
+            let value = self.put(Node::OptWs { next: value })?;
+            let mut all: Vec<usize> = Vec::new();
+            if i == 0 {
+                all.push(value);
+            } else {
+                let comma = self.lit(b",", value)?;
+                all.push(self.put(Node::OptWs { next: comma })?);
+            }
+            if i as u32 >= min {
+                all.push(self.closing(b"]", next)?);
+            }
+            then = any(&mut self.nodes, all)?;
+        }
+        self.lit(b"[", then)
+    }
+
+    /// White space and a closing bracket.
+    fn closing(&mut self, bracket: &[u8], next: usize) -> Result<usize, CompileError> {
+        let close = self.lit(bracket, next)?;
+        self.put(Node::OptWs { next: close })
+    }
+
+    fn object(&mut self, schema: &Value, next: usize, depth: u32) -> Result<usize, CompileError> {
+        for (key, name) in [(b"patternProperties".to_vec(), "patternProperties"), (b"propertyNames".to_vec(), "propertyNames")] {
+            if is_there(schema, &key) {
+                return Err(CompileError::Unheld(name));
+            }
+        }
+        let min = count(schema, b"minProperties")?.unwrap_or(0);
+        let max = count(schema, b"maxProperties")?.unwrap_or(NO_LIMIT);
+        let others = match get_field(schema, b"additionalProperties") {
+            Some(Value::Bool(true)) | None => None,
+            own => own,
+        };
+        let is_closed = matches!(others, Some(Value::Bool(false)));
+        let mut props: Vec<(&[u8], Option<&Value>, bool)> = Vec::new();
+        match get_field(schema, b"properties") {
+            Some(Value::Object(items)) => {
+                for (key, own) in items {
+                    props.push((key.as_slice(), Some(own), is_required(schema, key)));
+                }
+            }
+            None => {}
+            _ => return Err(CompileError::InvalidSchema),
+        }
+        if let Some(names) = get_field(schema, b"required") {
+            let Some(names) = names.list() else { return Err(CompileError::InvalidSchema) };
+            for name in names {
+                let Some(name) = name.text() else { return Err(CompileError::InvalidSchema) };
+                if !props.iter().any(|(key, _, _)| **key == *name) {
+                    if is_closed {
+                        return Err(CompileError::InvalidSchema);
+                    }
+                    props.push((name, others, true));
+                }
+            }
+        }
+        if props.is_empty() {
+            if is_closed {
+                if min > 0 {
+                    return Err(CompileError::InvalidSchema);
+                }
+                let close = self.closing(b"}", next)?;
+                return self.lit(b"{", close);
+            }
+            // The same name can come twice, and then counts once.
+            if min > 1 {
+                return Err(CompileError::Unheld("`minProperties` above 1 without `required`"));
+            }
+            if min > max {
+                return Err(CompileError::InvalidSchema);
+            }
+            return self.map(others, min, max, next, depth);
+        }
+        let needed = props.iter().filter(|(_, _, needed)| *needed).count();
+        if min as usize > needed {
+            return Err(CompileError::Unheld("`minProperties` above the number of required ones"));
+        }
+        if (max as usize) < props.len() {
+            return Err(CompileError::Unheld("`maxProperties` below the number of properties"));
+        }
+        // The properties come in their order, and are made from the last to the first. `after_none` goes on where none is written yet,
+        // and `after_some` where the next one needs a comma.
+        let close = self.closing(b"}", next)?;
+        let mut after_none = close;
+        let mut after_some = close;
+        for &(key, own, needed) in props.iter().rev() {
+            let value = match own {
+                Some(own) => self.value(own, after_some, depth.saturating_add(1))?,
+                None => self.free_value(after_some)?,
+            };
+            let space = self.put(Node::OptWs { next: value })?;
+            let mut name = write_json_str(key);
+            name.push(b':');
+            let first = self.put(Node::Lit { bytes: name, next: space })?;
+            let first = self.put(Node::OptWs { next: first })?;
+            let comma = self.lit(b",", first)?;
+            let comma = self.put(Node::OptWs { next: comma })?;
+            if needed {
+                after_none = first;
+                after_some = comma;
+            } else {
+                after_none = self.put(Node::Alt { a: first, b: after_none })?;
+                after_some = self.put(Node::Alt { a: comma, b: after_some })?;
+            }
+        }
+        self.lit(b"{", after_none)
+    }
+
+    /// The parameters of a call in the form of Qwen4 or Muse Glimmer.
+    fn parameters(&mut self, schema: &Value, end: &[u8], before: [&[u8]; 2], after: &[u8], in_qwen4: bool) -> Result<usize, CompileError> {
+        if get_field(schema, b"$ref").is_some() {
+            return Err(CompileError::Unsupported);
+        }
+        if let Some(ty) = get_field(schema, b"type") {
+            if !is_string_eq(ty, b"object") {
+                return Err(CompileError::Unsupported);
+            }
+        }
+        for (key, name) in [
+            (b"allOf".to_vec(), "allOf"), (b"anyOf".to_vec(), "anyOf"), (b"oneOf".to_vec(), "oneOf"), (b"not".to_vec(), "not"), (b"if".to_vec(), "if"),
+            (b"patternProperties".to_vec(), "patternProperties"), (b"propertyNames".to_vec(), "propertyNames"), (b"dependentRequired".to_vec(), "dependentRequired"),
+            (b"dependentSchemas".to_vec(), "dependentSchemas"),
+        ] {
+            if is_there(schema, &key) {
+                return Err(CompileError::Unheld(name));
+            }
+        }
+        if count(schema, b"minProperties")?.unwrap_or(0) > 0 {
+            return Err(CompileError::Unheld("minProperties"));
+        }
+        if count(schema, b"maxProperties")?.is_some() {
+            return Err(CompileError::Unheld("maxProperties"));
+        }
+        let accept = self.put(Node::Accept)?;
+        let close = self.lit(end, accept)?;
+        let props = match get_field(schema, b"properties") {
+            Some(Value::Object(items)) => items,
+            None => return Ok(close),
+            _ => return Err(CompileError::InvalidSchema),
+        };
+        let mut cur = close;
+        for (key, own) in props.iter().rev() {
+            let last = self.lit(after, cur)?;
+            let value = if let Some(items) = get_field(own, b"enum").and_then(|v| v.list()) {
+                self.values(items, true, last)?
+            } else if let Some(only) = get_field(own, b"const") {
+                self.put(Node::Lit { bytes: value_xml_bytes(only), next: last })?
+            } else if get_field(own, b"type").is_some_and(|ty| is_string_eq(ty, b"string")) {
+                // These stand there without quotes, where the matcher can't count them.
+                for (key, name) in [(b"pattern".to_vec(), "pattern"), (b"maxLength".to_vec(), "maxLength")] {
+                    if get_field(own, &key).is_some() {
+                        return Err(CompileError::Unheld(name));
+                    }
+                }
+                if count(own, b"minLength")?.unwrap_or(0) > 0 {
+                    return Err(CompileError::Unheld("minLength"));
+                }
+                self.put(if in_qwen4 { Node::XmlString { next: last } } else { Node::AtemString { next: last } })?
+            } else {
+                self.value(own, last, 1)?
+            };
+            let [open, middle] = before;
+            let mut tag = open.to_vec();
+            tag.extend_from_slice(key);
+            tag.extend_from_slice(middle);
+            let first = self.put(Node::Lit { bytes: tag, next: value })?;
+            cur = if is_required(schema, key) { first } else { self.put(Node::Alt { a: first, b: cur })? };
+        }
+        Ok(cur)
+    }
+
+    /// `<parameter=KEY>\nVAL\n</parameter>\n ... </function>`
+    pub fn qwen4_xml(&mut self, schema: &Value) -> Result<usize, CompileError> {
+        self.parameters(schema, b"</function>", [b"<parameter=", b">\n"], b"\n</parameter>\n", true)
+    }
+
+    /// `<atem:parameter name="KEY">VAL</atem:parameter>\n ... </atem:invoke>\n</atem:function_calls>`
+    pub fn atem_xml(&mut self, schema: &Value) -> Result<usize, CompileError> {
+        self.parameters(schema, b"</atem:invoke>\n</atem:function_calls>", [b"<atem:parameter name=\"", b"\">"], b"</atem:parameter>\n", false)
+    }
+}

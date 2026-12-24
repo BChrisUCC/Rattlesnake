@@ -57,6 +57,8 @@ rattlenode -m MODEL.gguf --serve [options]       serves on this computer
       --draft-model FILE  the GGUF file of Muse Glimmer's dflash drafter. It takes about 1.9 GB on the cards
       --tools FILE        JSON file with an OpenAI-format tools array (CLI mode)
       --tool-choice MODE  auto, none, required, or a tool name (default auto when --tools is set)
+      --json-schema FILE  with -p or -f: the answer is JSON that fits this schema
+      --grammar FILE      with -p or -f: the answer follows these rules, written as for llama.cpp (GBNF)
       --serve             starts the server
       --host ADDRESS      127.0.0.1, ::1 or localhost. Others are refused
       --port N            (default 8080)
@@ -99,6 +101,7 @@ struct Options {
     draft_k: Option<usize>,
     draft_model: Option<String>,
     tools_file: Option<String>,
+    shape_file: Option<(String, bool)>,
     keys: Vec<String>,
     tool_choice: String,
     kept: [Kept; 2],
@@ -130,7 +133,7 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 fn options() -> Options {
     let mut out = Options {
         model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, most: 1024, effort: Effort::High, temperature: None, top_k: None, top_p: None,
-        min_p: None, penalty: None, presence: 0.0, frequency: 0.0, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
+        min_p: None, penalty: None, presence: 0.0, frequency: 0.0, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
         serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None,
     };
     let mut file: Option<String> = None;
@@ -210,6 +213,10 @@ fn options() -> Options {
             "--draft-k" => out.draft_k = Some(parsed(&name, value)),
             "--draft-model" => out.draft_model = Some(value),
             "--tools" => out.tools_file = Some(value),
+            "--json-schema" | "--grammar" => {
+                if out.shape_file.is_some() { stop("only one of --json-schema and --grammar, once"); }
+                out.shape_file = Some((value, name == "--json-schema"));
+            }
             "--tool-choice" => out.tool_choice = value,
             "--host" => out.host = value,
             "--api-key-file" => out.keys = keys_of(&value),
@@ -224,6 +231,7 @@ fn options() -> Options {
         out.prompt = Some(match out.prompt.take() { Some(first) => format!("{first}\n\n{text}"), None => text });
     }
     if out.chats && (out.raw || out.serves || out.bench.is_some() || out.tools_file.is_some()) { stop("--chat doesn't go with --raw, --serve, --bench or --tools"); }
+    if out.shape_file.is_some() && (out.chats || out.serves || out.bench.is_some()) { stop("--json-schema and --grammar only go with -p or -f. The server takes a shape with each request"); }
     if !(0.0..=1.0).contains(&out.prefer) { stop("--prefer-loaded has to be from 0 to 1"); }
     if out.cache_disk.is_some() && !out.serves && !out.chats { stop("--cache-disk only goes with --serve or --chat"); }
     if out.cache_disk.is_some() && out.cache == 0 { stop("--cache-disk needs --cache-gib above 0, since chats go through RAM"); }
@@ -476,7 +484,11 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
     if tokens.is_empty() || tokens.len() >= options.context { stop(&format!("the prompt has {} tokens, and the context {}", tokens.len(), options.context)); }
     let thinking = !options.raw && speaker.starts_thinking(&tokens);
     let tool_names: Vec<String> = tool_specs.iter().map(|s| s.name.clone()).collect();
-    let constraint = Constraint::build(&speaker, &tool_choice, &tool_names, strict_grammars, thinking);
+    let shape = options.shape_file.as_ref().map(|(path, is_schema)| {
+        let bytes = match std::fs::read(path) { Ok(bytes) => bytes, Err(error) => stop(&format!("can't read {path}: {error}")) };
+        match serve::load_cli_shape(&bytes, *is_schema) { Ok(shape) => shape, Err(error) => stop(&error) }
+    });
+    let constraint = Constraint::build(&speaker, &tool_choice, &tool_names, strict_grammars, thinking).shape_answer(&speaker, shape, !tool_specs.is_empty(), thinking, options.raw);
     let talker = Talker { speaker: speaker.clone(), jobs, settings, seed, options: options.clone() };
     let printer = std::thread::spawn(move || if talker.answer(tokens, constraint, tool_specs, seed).is_err() { std::process::exit(1) });
     if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, 0, draft, None) { stop(&format!("no room for a text: {error:?}")); }

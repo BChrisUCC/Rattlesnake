@@ -6,12 +6,20 @@
 
 use json::Value;
 
-pub const MAX_DEPTH: u32 = 32;
-pub const MAX_NODES: usize = 4096;
-pub const MAX_STACK: usize = 64;
-pub const MAX_CURSORS: usize = 64;
-pub const MAX_REFS: usize = 64;
-pub const MAX_BRANCHES: usize = 32;
+mod gbnf;
+mod ranges;
+mod regex;
+mod schema;
+
+pub const MAX_DEPTH: u32 = 96;
+pub const MAX_NODES: usize = 32768;
+pub const MAX_STACK: usize = 256;
+pub const MAX_CURSORS: usize = 512;
+pub const MAX_BRANCHES: usize = 512;
+/// The most white space in one place. Without a limit, a model can go on with it for ever.
+pub const MAX_SPACE: u32 = 100;
+/// A count that has no upper limit.
+pub const NO_LIMIT: u32 = 4294967295;
 
 /// Target wire syntax for tool arguments.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
@@ -21,7 +29,7 @@ pub enum Target {
     AtemXml,
 }
 
-/// Errors returned when a JSON Schema cannot be compiled safely within the caps.
+/// Errors returned when a schema, a pattern or a grammar cannot be compiled safely within the caps.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
 pub enum CompileError {
     TooDeep,
@@ -29,20 +37,37 @@ pub enum CompileError {
     TooManyBranches,
     Unsupported,
     InvalidSchema,
+    /// A limit of a schema that the matcher can't hold the model to, by its name.
+    Unheld(&'static str),
+    /// A regular expression that is wrong, or that has parts which aren't supported.
+    Pattern(&'static str),
+    /// The same for a grammar in GBNF.
+    Rules(&'static str),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Drop)]
 pub enum Node {
+    /// The end, or the return to the place on top of the stack.
     Accept,
     Lit { bytes: Vec<u8>, next: usize },
+    /// `first` up to its `Accept`, and then `then`.
     Seq { first: usize, then: usize },
     Alt { a: usize, b: usize },
-    JsonString { next: usize },
+    Any { all: Vec<usize> },
+    /// One byte of a set.
+    Byte { set: [u64; 4], next: usize },
+    /// A string with its quotes, with this many characters.
+    JsonString { min: u32, max: u32, next: usize },
     XmlString { next: usize },
     AtemString { next: usize },
     JsonNumber { is_int: bool, next: usize },
     OptWs { next: usize },
-    ArrTail { elem: usize, close: usize },
+    /// The items of a list or an object, with commas between them. `elem` ends with an `Accept`.
+    Items { elem: usize, close: usize, min: u32, max: u32 },
+    /// Goes to `node`, which is an `Items`, as if it had `count` items already.
+    Start { node: usize, count: u32 },
+    /// Any text. After one of the marks it goes on at the hit with the same number.
+    Free { marks: Vec<Vec<u8>>, hits: Vec<usize>, next: usize },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Drop)]
@@ -52,11 +77,20 @@ pub struct Grammar {
     pub target: Target,
 }
 
+/// Where to go on after a part, and how many items there were.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub struct Frame {
+    pub node: usize,
+    pub count: u32,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Drop)]
 pub struct Cursor {
     pub node: usize,
     pub sub: u32,
-    pub stack: Vec<usize>,
+    /// Characters of a string, or items of a list.
+    pub count: u32,
+    pub stack: Vec<Frame>,
 }
 
 /// Sets the bit for `token` in `mask` if `(token / 64) < mask.len()`.
@@ -95,7 +129,7 @@ fn is_hex(b: u8) -> bool {
 const XML_CLOSE_TAG: [u8; 12] = *b"</parameter>";
 const ATEM_CLOSE_TAG: [u8; 17] = *b"</atem:parameter>";
 
-fn push_node(nodes: &mut Vec<Node>, node: Node) -> Result<usize, CompileError> {
+pub(crate) fn push_node(nodes: &mut Vec<Node>, node: Node) -> Result<usize, CompileError> {
     if nodes.len() >= MAX_NODES {
         return Err(CompileError::TooLarge);
     }
@@ -104,406 +138,203 @@ fn push_node(nodes: &mut Vec<Node>, node: Node) -> Result<usize, CompileError> {
     Ok(id)
 }
 
-fn get_field<'a>(obj: &'a Value, key: &[u8]) -> Option<&'a Value> {
-    obj.get(key)
+/// A node that only leads to another one, whose number is set later with `lead`.
+pub(crate) fn door(nodes: &mut Vec<Node>) -> Result<usize, CompileError> {
+    push_node(nodes, Node::Accept)
 }
 
-fn is_string_eq(val: &Value, expected: &[u8]) -> bool {
-    match val.text() {
-        Some(t) => *t == *expected,
-        None => false,
-    }
-}
-
-fn write_json_str(text: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    json::write_text(text, &mut out);
-    out
-}
-
-fn value_bytes(val: &Value) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    val.write(&mut out);
-    out
-}
-
-fn is_required(schema: &Value, key: &[u8]) -> bool {
-    match get_field(schema, b"required").and_then(|v| v.list()) {
-        Some(items) => {
-            for item in items {
-                if is_string_eq(item, key) {
-                    return true;
-                }
-            }
-            false
-        }
-        None => false,
+pub(crate) fn lead(nodes: &mut Vec<Node>, door: usize, to: usize) {
+    if let Some(slot) = nodes.get_mut(door) {
+        *slot = Node::Alt { a: to, b: to };
     }
 }
 
-fn resolve_local_ref<'a>(root: &'a Value, ref_bytes: &[u8]) -> Option<&'a Value> {
-    let prefix = b"#/$defs/";
-    if ref_bytes.len() <= prefix.len() {
-        return None;
-    }
-    if ref_bytes[..prefix.len()] != *prefix {
-        return None;
-    }
-    let name = &ref_bytes[prefix.len()..];
-    get_field(root, b"$defs")?.get(name)
-}
-
-fn resolve_legacy_ref<'a>(root: &'a Value, ref_bytes: &[u8]) -> Option<&'a Value> {
-    let prefix = b"#/definitions/";
-    if ref_bytes.len() <= prefix.len() {
-        return None;
-    }
-    if ref_bytes[..prefix.len()] != *prefix {
-        return None;
-    }
-    let name = &ref_bytes[prefix.len()..];
-    get_field(root, b"definitions")?.get(name)
-}
-
-/// Compiles a JSON Schema value into a bounded JSON-syntax grammar ending at `next`.
-fn compile_json(
-    root: &Value, schema: &Value, next: usize, depth: u32, nodes: &mut Vec<Node>,
-) -> Result<usize, CompileError> {
-    if depth >= MAX_DEPTH {
-        return Err(CompileError::TooDeep);
-    }
-    if let Some(ref_val) = get_field(schema, b"$ref") {
-        let Some(ref_bytes) = ref_val.text() else { return Err(CompileError::InvalidSchema) };
-        let target = match resolve_local_ref(root, ref_bytes) {
-            Some(v) => v,
-            None => match resolve_legacy_ref(root, ref_bytes) {
-                Some(v) => v,
-                None => return Err(CompileError::Unsupported),
-            },
-        };
-        return compile_json(root, target, next, depth + 1, nodes);
-    }
-    if let Some(enum_items) = get_field(schema, b"enum").and_then(|v| v.list()) {
-        if enum_items.is_empty() {
-            return Err(CompileError::InvalidSchema);
-        }
-        if enum_items.len() > MAX_BRANCHES {
-            return Err(CompileError::TooManyBranches);
-        }
-        let mut cur = push_node(nodes, Node::Lit { bytes: value_bytes(&enum_items[0]), next })?;
-        let mut i: usize = 1;
-        while i < enum_items.len() {
-            if let Some(item) = enum_items.get(i) {
-                let alt = push_node(nodes, Node::Lit { bytes: value_bytes(item), next })?;
-                cur = push_node(nodes, Node::Alt { a: alt, b: cur })?;
-            }
-            i += 1;
-        }
-        return Ok(cur);
-    }
-    if let Some(const_val) = get_field(schema, b"const") {
-        return push_node(nodes, Node::Lit { bytes: value_bytes(const_val), next });
-    }
-    if let Some(branches) = get_field(schema, b"anyOf").or_else(|| get_field(schema, b"oneOf")).and_then(|v| v.list()) {
-        if branches.is_empty() {
-            return Err(CompileError::InvalidSchema);
-        }
-        if branches.len() > MAX_BRANCHES {
-            return Err(CompileError::TooManyBranches);
-        }
-        let mut cur = compile_json(root, &branches[0], next, depth + 1, nodes)?;
-        let mut i: usize = 1;
-        while i < branches.len() {
-            if let Some(br) = branches.get(i) {
-                let alt = compile_json(root, br, next, depth + 1, nodes)?;
-                cur = push_node(nodes, Node::Alt { a: alt, b: cur })?;
-            }
-            i += 1;
-        }
-        return Ok(cur);
-    }
-    let Some(ty) = get_field(schema, b"type") else {
-        return Err(CompileError::Unsupported);
-    };
-    if let Some(ty_list) = ty.list() {
-        if ty_list.is_empty() {
-            return Err(CompileError::InvalidSchema);
-        }
-        if ty_list.len() > MAX_BRANCHES {
-            return Err(CompileError::TooManyBranches);
-        }
-        let mut cur = compile_json_type_name(root, schema, &ty_list[0], next, depth + 1, nodes)?;
-        let mut i: usize = 1;
-        while i < ty_list.len() {
-            if let Some(t) = ty_list.get(i) {
-                let alt = compile_json_type_name(root, schema, t, next, depth + 1, nodes)?;
-                cur = push_node(nodes, Node::Alt { a: alt, b: cur })?;
-            }
-            i += 1;
-        }
-        return Ok(cur);
-    }
-    compile_json_type_name(root, schema, ty, next, depth + 1, nodes)
-}
-
-fn compile_json_type_name(
-    root: &Value, schema: &Value, ty: &Value, next: usize, depth: u32, nodes: &mut Vec<Node>,
-) -> Result<usize, CompileError> {
-    if depth >= MAX_DEPTH {
-        return Err(CompileError::TooDeep);
-    }
-    let Some(name) = ty.text() else { return Err(CompileError::InvalidSchema) };
-    if *name == *b"string" {
-        return push_node(nodes, Node::JsonString { next });
-    }
-    if *name == *b"integer" {
-        return push_node(nodes, Node::JsonNumber { is_int: true, next });
-    }
-    if *name == *b"number" {
-        return push_node(nodes, Node::JsonNumber { is_int: false, next });
-    }
-    if *name == *b"boolean" {
-        let t = push_node(nodes, Node::Lit { bytes: b"true".to_vec(), next })?;
-        let f = push_node(nodes, Node::Lit { bytes: b"false".to_vec(), next })?;
-        return push_node(nodes, Node::Alt { a: t, b: f });
-    }
-    if *name == *b"null" {
-        return push_node(nodes, Node::Lit { bytes: b"null".to_vec(), next });
-    }
-    if *name == *b"array" {
-        let items_schema = match get_field(schema, b"items") {
-            Some(s) => s,
-            None => return Err(CompileError::Unsupported),
-        };
-        let close = push_node(nodes, Node::Lit { bytes: b"]".to_vec(), next })?;
-        let tail = push_node(nodes, Node::ArrTail { elem: 0, close })?;
-        let elem = compile_json(root, items_schema, tail, depth + 1, nodes)?;
-        let ws_elem = push_node(nodes, Node::OptWs { next: elem })?;
-        if let Some(slot) = nodes.get_mut(tail) {
-            *slot = Node::ArrTail { elem: ws_elem, close };
-        }
-        let body = push_node(nodes, Node::Alt { a: close, b: ws_elem })?;
-        let ws_open = push_node(nodes, Node::OptWs { next: body })?;
-        return push_node(nodes, Node::Lit { bytes: b"[".to_vec(), next: ws_open });
-    }
-    if *name == *b"object" {
-        return compile_json_object(root, schema, next, depth + 1, nodes);
-    }
-    Err(CompileError::Unsupported)
-}
-
-fn compile_json_object(
-    root: &Value, schema: &Value, next: usize, depth: u32, nodes: &mut Vec<Node>,
-) -> Result<usize, CompileError> {
-    if depth >= MAX_DEPTH {
-        return Err(CompileError::TooDeep);
-    }
-    let props = match get_field(schema, b"properties") {
-        Some(Value::Object(items)) => items,
-        None => {
-            // Empty object `{}`.
-            let close = push_node(nodes, Node::Lit { bytes: b"}".to_vec(), next })?;
-            let ws = push_node(nodes, Node::OptWs { next: close })?;
-            return push_node(nodes, Node::Lit { bytes: b"{".to_vec(), next: ws });
-        }
-        _ => return Err(CompileError::InvalidSchema),
-    };
-    if props.is_empty() {
-        let close = push_node(nodes, Node::Lit { bytes: b"}".to_vec(), next })?;
-        let ws = push_node(nodes, Node::OptWs { next: close })?;
-        return push_node(nodes, Node::Lit { bytes: b"{".to_vec(), next: ws });
-    }
-    // Emit properties in deterministic declared order.
-    let close = push_node(nodes, Node::Lit { bytes: b"}".to_vec(), next })?;
-    let ws_close = push_node(nodes, Node::OptWs { next: close })?;
-    // Track two continuations from right to left: `after_none` (no property emitted yet)
-    // and `after_some` (at least one property emitted, so the next needs a leading comma).
-    let mut after_none = ws_close;
-    let mut after_some = ws_close;
-    let mut idx = props.len();
-    while idx > 0 {
-        idx -= 1;
-        let Some((key, prop_schema)) = props.get(idx) else { break };
-        let req = is_required(schema, key);
-        // After this property finishes, we have definitely emitted at least one property.
-        let val_node_first = compile_json(root, prop_schema, after_some, depth + 1, nodes)?;
-        let ws_val_first = push_node(nodes, Node::OptWs { next: val_node_first })?;
-        let mut key_colon = write_json_str(key);
-        key_colon.push(b':');
-        let prop_first = push_node(nodes, Node::Lit { bytes: key_colon.clone(), next: ws_val_first })?;
-        let ws_prop_first = push_node(nodes, Node::OptWs { next: prop_first })?;
-
-        let comma_prop = push_node(nodes, Node::Lit { bytes: b",".to_vec(), next: ws_prop_first })?;
-        let ws_comma = push_node(nodes, Node::OptWs { next: comma_prop })?;
-
-        if req {
-            after_none = ws_prop_first;
-            after_some = ws_comma;
-        } else {
-            after_none = push_node(nodes, Node::Alt { a: ws_prop_first, b: after_none })?;
-            after_some = push_node(nodes, Node::Alt { a: ws_comma, b: after_some })?;
-        }
-    }
-    push_node(nodes, Node::Lit { bytes: b"{".to_vec(), next: after_none })
-}
-
-fn value_xml_bytes(val: &Value) -> Vec<u8> {
-    match val.text() {
-        Some(raw) => raw.to_vec(),
-        None => value_bytes(val),
+/// One of these.
+pub(crate) fn any(nodes: &mut Vec<Node>, all: Vec<usize>) -> Result<usize, CompileError> {
+    match all.len() {
+        0 => Err(CompileError::InvalidSchema),
+        1 => match all.first() {
+            Some(&only) => Ok(only),
+            None => Err(CompileError::InvalidSchema),
+        },
+        _ => push_node(nodes, Node::Any { all }),
     }
 }
 
-/// Compiles a Qwen4 XML parameter body:
-/// `<parameter=KEY>\nVAL\n</parameter>\n ... </function>`
-fn compile_qwen4_xml(root: &Value, schema: &Value, nodes: &mut Vec<Node>) -> Result<usize, CompileError> {
-    if get_field(schema, b"$ref").is_some() {
-        return Err(CompileError::Unsupported);
+/// How many bytes follow the first one of a character. Nothing if none starts with it.
+fn follow(b: u8) -> Option<u32> {
+    if b < 0x80 {
+        Some(0)
+    } else if b >= 0xc2 && b < 0xe0 {
+        Some(1)
+    } else if b >= 0xe0 && b < 0xf0 {
+        Some(2)
+    } else if b >= 0xf0 && b < 0xf5 {
+        Some(3)
+    } else {
+        None
     }
-    if let Some(ty) = get_field(schema, b"type") {
-        if !is_string_eq(ty, b"object") {
-            return Err(CompileError::Unsupported);
-        }
-    }
-    let accept = push_node(nodes, Node::Accept)?;
-    let close_fn = push_node(nodes, Node::Lit { bytes: b"</function>".to_vec(), next: accept })?;
-    let props = match get_field(schema, b"properties") {
-        Some(Value::Object(items)) => items,
-        None => return Ok(close_fn),
-        _ => return Err(CompileError::InvalidSchema),
-    };
-    let mut cur = close_fn;
-    let mut idx = props.len();
-    while idx > 0 {
-        idx -= 1;
-        let Some((key, prop_schema)) = props.get(idx) else { break };
-        let req = is_required(schema, key);
-        let after_val = push_node(nodes, Node::Lit { bytes: b"\n</parameter>\n".to_vec(), next: cur })?;
-        let val_node = if let Some(enum_items) = get_field(prop_schema, b"enum").and_then(|v| v.list()) {
-            if enum_items.is_empty() {
-                return Err(CompileError::InvalidSchema);
-            }
-            if enum_items.len() > MAX_BRANCHES {
-                return Err(CompileError::TooManyBranches);
-            }
-            let mut ec = push_node(nodes, Node::Lit { bytes: value_xml_bytes(&enum_items[0]), next: after_val })?;
-            let mut ei: usize = 1;
-            while ei < enum_items.len() {
-                if let Some(item) = enum_items.get(ei) {
-                    let alt = push_node(nodes, Node::Lit { bytes: value_xml_bytes(item), next: after_val })?;
-                    ec = push_node(nodes, Node::Alt { a: alt, b: ec })?;
-                }
-                ei += 1;
-            }
-            ec
-        } else if let Some(const_val) = get_field(prop_schema, b"const") {
-            push_node(nodes, Node::Lit { bytes: value_xml_bytes(const_val), next: after_val })?
-        } else {
-            let val_is_string = match get_field(prop_schema, b"type").and_then(|v| v.text()) {
-                Some(t) => *t == *b"string",
-                None => false,
-            };
-            if val_is_string {
-                push_node(nodes, Node::XmlString { next: after_val })?
-            } else {
-                compile_json(root, prop_schema, after_val, 1, nodes)?
-            }
-        };
-        let mut open_tag = b"<parameter=".to_vec();
-        open_tag.extend_from_slice(key);
-        open_tag.extend_from_slice(b">\n");
-        let prop_node = push_node(nodes, Node::Lit { bytes: open_tag, next: val_node })?;
-        if req {
-            cur = prop_node;
-        } else {
-            cur = push_node(nodes, Node::Alt { a: prop_node, b: cur })?;
-        }
-    }
-    Ok(cur)
 }
 
-/// Compiles a Muse Glimmer ATEM XML parameter body:
-/// `<atem:parameter name="KEY">VAL</atem:parameter>\n ... </atem:invoke>\n</atem:function_calls>`
-fn compile_atem_xml(root: &Value, schema: &Value, nodes: &mut Vec<Node>) -> Result<usize, CompileError> {
-    if get_field(schema, b"$ref").is_some() {
-        return Err(CompileError::Unsupported);
-    }
-    if let Some(ty) = get_field(schema, b"type") {
-        if !is_string_eq(ty, b"object") {
-            return Err(CompileError::Unsupported);
+/// One more. Without an upper limit, only the way to the lower one is counted, so that equal places stay equal.
+fn counted(count: u32, min: u32, max: u32) -> u32 {
+    if max == NO_LIMIT && count >= min { count } else { count.saturating_add(1) }
+}
+
+/// The place in `marks` after one more byte: the number of a mark that is complete, or the longest start of one.
+fn text_step(marks: &[Vec<u8>], sub: u32, b: u8) -> (Option<usize>, u32) {
+    let mut seen: Vec<u8> = Vec::new();
+    if let Some(mark) = marks.get((sub >> 16) as usize) {
+        for &old in mark.iter().take((sub & 0xffff) as usize) {
+            seen.push(old);
         }
     }
-    let accept = push_node(nodes, Node::Accept)?;
-    let close_fn = push_node(nodes, Node::Lit { bytes: b"</atem:invoke>\n</atem:function_calls>".to_vec(), next: accept })?;
-    let props = match get_field(schema, b"properties") {
-        Some(Value::Object(items)) => items,
-        None => return Ok(close_fn),
-        _ => return Err(CompileError::InvalidSchema),
-    };
-    let mut cur = close_fn;
-    let mut idx = props.len();
-    while idx > 0 {
-        idx -= 1;
-        let Some((key, prop_schema)) = props.get(idx) else { break };
-        let req = is_required(schema, key);
-        let after_val = push_node(nodes, Node::Lit { bytes: b"</atem:parameter>\n".to_vec(), next: cur })?;
-        let val_node = if let Some(enum_items) = get_field(prop_schema, b"enum").and_then(|v| v.list()) {
-            if enum_items.is_empty() {
-                return Err(CompileError::InvalidSchema);
-            }
-            if enum_items.len() > MAX_BRANCHES {
-                return Err(CompileError::TooManyBranches);
-            }
-            let mut ec = push_node(nodes, Node::Lit { bytes: value_xml_bytes(&enum_items[0]), next: after_val })?;
-            let mut ei: usize = 1;
-            while ei < enum_items.len() {
-                if let Some(item) = enum_items.get(ei) {
-                    let alt = push_node(nodes, Node::Lit { bytes: value_xml_bytes(item), next: after_val })?;
-                    ec = push_node(nodes, Node::Alt { a: alt, b: ec })?;
-                }
-                ei += 1;
-            }
-            ec
-        } else if let Some(const_val) = get_field(prop_schema, b"const") {
-            push_node(nodes, Node::Lit { bytes: value_xml_bytes(const_val), next: after_val })?
-        } else {
-            let val_is_string = match get_field(prop_schema, b"type").and_then(|v| v.text()) {
-                Some(t) => *t == *b"string",
-                None => false,
-            };
-            if val_is_string {
-                push_node(nodes, Node::AtemString { next: after_val })?
-            } else {
-                compile_json(root, prop_schema, after_val, 1, nodes)?
-            }
-        };
-        let mut open_tag = b"<atem:parameter name=\"".to_vec();
-        open_tag.extend_from_slice(key);
-        open_tag.extend_from_slice(b"\">");
-        let prop_node = push_node(nodes, Node::Lit { bytes: open_tag, next: val_node })?;
-        if req {
-            cur = prop_node;
-        } else {
-            cur = push_node(nodes, Node::Alt { a: prop_node, b: cur })?;
+    seen.push(b);
+    for (i, mark) in marks.iter().enumerate() {
+        if !mark.is_empty() && seen.ends_with(mark.as_slice()) {
+            return (Some(i), 0);
         }
     }
-    Ok(cur)
+    let mut from: usize = 0;
+    while from < seen.len() {
+        let tail = &seen[from..];
+        for (i, mark) in marks.iter().enumerate() {
+            if mark.starts_with(tail) {
+                return (None, (((i & 0xffff) as u32) << 16) | ((tail.len() & 0xffff) as u32));
+            }
+        }
+        from += 1;
+    }
+    (None, 0)
 }
 
 impl Grammar {
     /// Compiles a JSON Schema into a bounded grammar for either JSON or Qwen4 XML arguments.
     pub fn compile(schema: &Value, target: Target) -> Result<Grammar, CompileError> {
-        let mut nodes: Vec<Node> = Vec::new();
+        let mut made = schema::Maker::new(schema);
         let start = match target {
             Target::Json => {
-                let accept = push_node(&mut nodes, Node::Accept)?;
-                let ws_end = push_node(&mut nodes, Node::OptWs { next: accept })?;
-                compile_json(schema, schema, ws_end, 0, &mut nodes)?
+                let accept = push_node(&mut made.nodes, Node::Accept)?;
+                let ws_end = push_node(&mut made.nodes, Node::OptWs { next: accept })?;
+                made.value(schema, ws_end, 0)?
             }
-            Target::Qwen4Xml => compile_qwen4_xml(schema, schema, &mut nodes)?,
-            Target::AtemXml => compile_atem_xml(schema, schema, &mut nodes)?,
+            Target::Qwen4Xml => made.qwen4_xml(schema)?,
+            Target::AtemXml => made.atem_xml(schema)?,
         };
-        Ok(Grammar { nodes, start, target })
+        Self::checked(made.nodes, start, target)
+    }
+
+    /// A whole answer in JSON that follows a schema. Nothing comes after it.
+    pub fn answer(schema: &Value) -> Result<Grammar, CompileError> {
+        let mut made = schema::Maker::new(schema);
+        let accept = push_node(&mut made.nodes, Node::Accept)?;
+        let start = made.value(schema, accept, 0)?;
+        Self::checked(made.nodes, start, Target::Json)
+    }
+
+    /// Any object in JSON.
+    pub fn any_object() -> Result<Grammar, CompileError> {
+        let schema = Value::Object(Vec::new());
+        let mut made = schema::Maker::new(&schema);
+        let accept = push_node(&mut made.nodes, Node::Accept)?;
+        let start = made.free_object(accept)?;
+        Self::checked(made.nodes, start, Target::Json)
+    }
+
+    /// One of these texts.
+    pub fn choice(texts: &[Vec<u8>]) -> Result<Grammar, CompileError> {
+        if texts.is_empty() {
+            return Err(CompileError::InvalidSchema);
+        }
+        if texts.len() > MAX_BRANCHES {
+            return Err(CompileError::TooManyBranches);
+        }
+        let mut nodes: Vec<Node> = Vec::new();
+        let accept = push_node(&mut nodes, Node::Accept)?;
+        let mut all: Vec<usize> = Vec::new();
+        for text in texts {
+            if text.is_empty() {
+                return Err(CompileError::InvalidSchema);
+            }
+            all.push(push_node(&mut nodes, Node::Lit { bytes: text.clone(), next: accept })?);
+        }
+        let start = any(&mut nodes, all)?;
+        Self::checked(nodes, start, Target::Json)
+    }
+
+    /// A text that matches a regular expression from its start to its end.
+    pub fn pattern(text: &[u8]) -> Result<Grammar, CompileError> {
+        let mut nodes: Vec<Node> = Vec::new();
+        let accept = push_node(&mut nodes, Node::Accept)?;
+        let start = regex::compile(&mut nodes, text, false, true, accept)?;
+        Self::checked(nodes, start, Target::Json)
+    }
+
+    /// llama.cpp's form of grammars, which begins with the rule `root`.
+    pub fn rules(text: &[u8]) -> Result<Grammar, CompileError> {
+        let mut nodes: Vec<Node> = Vec::new();
+        let start = gbnf::compile(&mut nodes, text)?;
+        Self::checked(nodes, start, Target::Json)
+    }
+
+    /// Free text in which each trigger begins one of the parts: its first words, a value by its schema, and its last words.
+    pub fn tags(parts: &[(Vec<u8>, Value, Vec<u8>)], triggers: &[Vec<u8>]) -> Result<Grammar, CompileError> {
+        if parts.is_empty() || triggers.is_empty() {
+            return Err(CompileError::InvalidSchema);
+        }
+        if parts.len() > MAX_BRANCHES || triggers.len() > MAX_BRANCHES {
+            return Err(CompileError::TooManyBranches);
+        }
+        let mut nodes: Vec<Node> = Vec::new();
+        let accept = push_node(&mut nodes, Node::Accept)?;
+        let text = door(&mut nodes)?;
+        let mut hits: Vec<Vec<usize>> = Vec::new();
+        for trigger in triggers {
+            if trigger.is_empty() || trigger.len() > 1000 {
+                return Err(CompileError::InvalidSchema);
+            }
+            hits.push(Vec::new());
+        }
+        for (begin, schema, end) in parts {
+            let mut found = false;
+            for (i, trigger) in triggers.iter().enumerate() {
+                if !found && begin.starts_with(trigger.as_slice()) {
+                    found = true;
+                    let mut made = schema::Maker::new(schema);
+                    made.nodes = nodes;
+                    let last = push_node(&mut made.nodes, Node::Lit { bytes: end.clone(), next: text })?;
+                    let inner = made.value(schema, last, 0)?;
+                    let mut rest: Vec<u8> = Vec::new();
+                    for &byte in begin.iter().skip(trigger.len()) {
+                        rest.push(byte);
+                    }
+                    let first = push_node(&mut made.nodes, Node::Lit { bytes: rest, next: inner })?;
+                    nodes = made.nodes;
+                    if let Some(list) = hits.get_mut(i) {
+                        list.push(first);
+                    }
+                }
+            }
+            if !found {
+                return Err(CompileError::InvalidSchema);
+            }
+        }
+        let mut firsts: Vec<usize> = Vec::new();
+        for list in hits {
+            firsts.push(any(&mut nodes, list)?);
+        }
+        let free = push_node(&mut nodes, Node::Free { marks: triggers.to_vec(), hits: firsts, next: accept })?;
+        lead(&mut nodes, text, free);
+        Self::checked(nodes, text, Target::Json)
+    }
+
+    /// Refuses a grammar that no text can begin.
+    fn checked(nodes: Vec<Node>, start: usize, target: Target) -> Result<Grammar, CompileError> {
+        let made = Grammar { nodes, start, target };
+        if made.initial_cursors().is_empty() {
+            return Err(CompileError::InvalidSchema);
+        }
+        Ok(made)
     }
 
     fn push_cursor(out: &mut Vec<Cursor>, cur: Cursor) {
@@ -515,7 +346,37 @@ impl Grammar {
         }
     }
 
-    /// Expands epsilon transitions (`Alt`, `Seq`, `OptWs`, empty `Lit`, `JsonNumber` exit) up to `MAX_CURSORS`.
+    /// The same place in the stack, somewhere else.
+    fn go(cur: &Cursor, node: usize, sub: u32, count: u32) -> Cursor {
+        Cursor { node, sub, count, stack: cur.stack.clone() }
+    }
+
+    fn only_returns(&self, node: usize) -> bool {
+        let mut at = node;
+        for _ in 0..64usize {
+            match self.nodes.get(at) {
+                Some(Node::Accept) => return true,
+                Some(Node::Alt { a, b }) if *a == *b => at = *a,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Goes into a part that comes back to `back`. None if the stack is full.
+    fn enter(&self, cur: &Cursor, part: usize, back: Frame) -> Option<Cursor> {
+        let mut stack = cur.stack.clone();
+        // What only returns needs no place of its own, so lists written by recursion don't fill the stack.
+        if !self.only_returns(back.node) {
+            if stack.len() >= MAX_STACK {
+                return None;
+            }
+            stack.push(back);
+        }
+        Some(Cursor { node: part, sub: 0, count: 0, stack })
+    }
+
+    /// Follows what needs no byte, up to `MAX_CURSORS`, and keeps the places that wait for a byte or are the end.
     fn expand_eps(&self, cursors: &mut Vec<Cursor>) {
         let mut i: usize = 0;
         while i < cursors.len() && cursors.len() < MAX_CURSORS {
@@ -524,59 +385,80 @@ impl Grammar {
             let Some(node) = self.nodes.get(cur.node) else { continue };
             match node {
                 Node::Accept => {
-                    if let Some(&ret) = cur.stack.last() {
+                    if let Some(&back) = cur.stack.last() {
                         let mut st = cur.stack.clone();
                         st.pop();
-                        Self::push_cursor(cursors, Cursor { node: ret, sub: 0, stack: st });
+                        Self::push_cursor(cursors, Cursor { node: back.node, sub: 0, count: back.count, stack: st });
                     }
                 }
                 Node::Lit { bytes, next } => {
                     if bytes.is_empty() {
-                        Self::push_cursor(cursors, Cursor { node: *next, sub: 0, stack: cur.stack });
+                        Self::push_cursor(cursors, Self::go(&cur, *next, 0, 0));
                     }
                 }
                 Node::Seq { first, then } => {
-                    if cur.stack.len() < MAX_STACK {
-                        let mut st = cur.stack.clone();
-                        st.push(*then);
-                        Self::push_cursor(cursors, Cursor { node: *first, sub: 0, stack: st });
+                    if let Some(inner) = self.enter(&cur, *first, Frame { node: *then, count: 0 }) {
+                        Self::push_cursor(cursors, inner);
                     }
                 }
                 Node::Alt { a, b } => {
-                    Self::push_cursor(cursors, Cursor { node: *a, sub: 0, stack: cur.stack.clone() });
-                    Self::push_cursor(cursors, Cursor { node: *b, sub: 0, stack: cur.stack });
-                }
-                Node::OptWs { next } => {
-                    Self::push_cursor(cursors, Cursor { node: *next, sub: 0, stack: cur.stack });
-                }
-                Node::XmlString { next } => {
-                    if cur.sub == 0 {
-                        Self::push_cursor(cursors, Cursor { node: *next, sub: 0, stack: cur.stack });
+                    Self::push_cursor(cursors, Self::go(&cur, *a, 0, 0));
+                    if *a != *b {
+                        Self::push_cursor(cursors, Self::go(&cur, *b, 0, 0));
                     }
                 }
-                Node::AtemString { next } => {
+                Node::Any { all } => {
+                    for &one in all {
+                        Self::push_cursor(cursors, Self::go(&cur, one, 0, 0));
+                    }
+                }
+                Node::Start { node, count } => Self::push_cursor(cursors, Self::go(&cur, *node, 0, *count)),
+                Node::OptWs { next } | Node::Free { next, .. } => {
+                    Self::push_cursor(cursors, Self::go(&cur, *next, 0, 0));
+                }
+                Node::XmlString { next } | Node::AtemString { next } => {
                     if cur.sub == 0 {
-                        Self::push_cursor(cursors, Cursor { node: *next, sub: 0, stack: cur.stack });
+                        Self::push_cursor(cursors, Self::go(&cur, *next, 0, 0));
                     }
                 }
                 Node::JsonNumber { next, .. } => {
-                    if cur.sub == 2 || cur.sub == 3 || cur.sub == 5 || cur.sub == 8 {
-                        Self::push_cursor(cursors, Cursor { node: *next, sub: 0, stack: cur.stack });
+                    if cur.sub == 2 || cur.sub == 3 || cur.sub == 5 || cur.sub == 8 || cur.sub == 9 {
+                        Self::push_cursor(cursors, Self::go(&cur, *next, 0, 0));
                     }
                 }
-                Node::ArrTail { close, .. } => {
-                    Self::push_cursor(cursors, Cursor { node: *close, sub: 0, stack: cur.stack });
+                Node::Items { elem, close, min, max } => {
+                    let after_comma = cur.sub & 1 == 1;
+                    if (after_comma || cur.count == 0) && cur.count < *max {
+                        let back = Frame { node: cur.node, count: counted(cur.count, (*min).max(1), *max) };
+                        if let Some(inner) = self.enter(&cur, *elem, back) {
+                            Self::push_cursor(cursors, inner);
+                        }
+                    }
+                    if !after_comma && cur.count >= *min {
+                        Self::push_cursor(cursors, Self::go(&cur, *close, 0, 0));
+                    }
                 }
-                Node::JsonString { .. } => {}
+                Node::JsonString { .. } | Node::Byte { .. } => {}
             }
         }
+        cursors.retain(|cur| match self.nodes.get(cur.node) {
+            Some(Node::Accept) => cur.stack.is_empty(),
+            Some(Node::Lit { bytes, .. }) => !bytes.is_empty(),
+            Some(Node::Seq { .. } | Node::Alt { .. } | Node::Any { .. } | Node::Start { .. }) | None => false,
+            Some(_) => true,
+        });
     }
 
     pub fn initial_cursors(&self) -> Vec<Cursor> {
         let mut cursors: Vec<Cursor> = Vec::new();
-        cursors.push(Cursor { node: self.start, sub: 0, stack: Vec::new() });
+        cursors.push(Cursor { node: self.start, sub: 0, count: 0, stack: Vec::new() });
         self.expand_eps(&mut cursors);
         cursors
+    }
+
+    /// Whether nothing is written yet.
+    pub fn is_start(&self, cursors: &[Cursor]) -> bool {
+        *cursors == *self.initial_cursors()
     }
 
     pub fn is_accepted(&self, cursors: &[Cursor]) -> bool {
@@ -605,60 +487,90 @@ impl Grammar {
                         if b == want {
                             if let Some(nxt_sub) = cur.sub.checked_add(1) {
                                 if nxt_sub as usize >= bytes.len() {
-                                    Self::push_cursor(&mut next_cursors, Cursor { node: *next, sub: 0, stack: cur.stack.clone() });
+                                    Self::push_cursor(&mut next_cursors, Self::go(cur, *next, 0, 0));
                                 } else {
-                                    Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: nxt_sub, stack: cur.stack.clone() });
+                                    Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, nxt_sub, 0));
                                 }
                             }
                         }
                     }
                 }
                 Node::OptWs { .. } => {
-                    if is_ws(b) {
-                        Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 0, stack: cur.stack.clone() });
+                    if is_ws(b) && cur.sub < MAX_SPACE {
+                        Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, cur.sub.saturating_add(1), 0));
                     }
                 }
-                Node::ArrTail { elem, .. } => {
-                    if is_ws(b) {
-                        Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 0, stack: cur.stack.clone() });
-                    } else if b == b',' {
-                        Self::push_cursor(&mut next_cursors, Cursor { node: *elem, sub: 0, stack: cur.stack.clone() });
+                Node::Byte { set, next } => {
+                    if get_bit(set, b as usize) {
+                        Self::push_cursor(&mut next_cursors, Self::go(cur, *next, 0, 0));
                     }
                 }
-                Node::JsonString { next } => match cur.sub {
-                    0 => {
-                        if b == b'"' {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 1, stack: cur.stack.clone() });
+                Node::Free { marks, hits, .. } => {
+                    let (hit, sub) = text_step(marks, cur.sub, b);
+                    match hit {
+                        Some(i) => {
+                            if let Some(&to) = hits.get(i) {
+                                Self::push_cursor(&mut next_cursors, Self::go(cur, to, 0, 0));
+                            }
                         }
+                        None => Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, sub, 0)),
                     }
-                    1 => {
-                        if b == b'"' {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: *next, sub: 0, stack: cur.stack.clone() });
-                        } else if b == b'\\' {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 2, stack: cur.stack.clone() });
-                        } else if b >= 0x20 {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 1, stack: cur.stack.clone() });
+                }
+                // The lowest bit of `sub` says that a comma came last, the others count white space.
+                Node::Items { max, .. } => {
+                    if is_ws(b) {
+                        if cur.sub >> 1 < MAX_SPACE {
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, cur.sub.saturating_add(2), cur.count));
                         }
+                    } else if b == b',' && cur.sub & 1 == 0 && cur.count > 0 && cur.count < *max {
+                        Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 1, cur.count));
                     }
-                    2 => {
-                        if b == b'"' || b == b'\\' || b == b'/' || b == b'b' || b == b'f' || b == b'n' || b == b'r' || b == b't' {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 1, stack: cur.stack.clone() });
-                        } else if b == b'u' {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 3, stack: cur.stack.clone() });
+                }
+                Node::JsonString { min, max, next } => {
+                    let (min, max) = (*min, *max);
+                    let is_free = min == 0 && max == NO_LIMIT;
+                    let place = match cur.sub {
+                        0 => if b == b'"' { Some((1, 0)) } else { None },
+                        1 => {
+                            if b == b'"' {
+                                if cur.count >= min {
+                                    Self::push_cursor(&mut next_cursors, Self::go(cur, *next, 0, 0));
+                                }
+                                None
+                            } else if b < 0x20 || cur.count >= max {
+                                None
+                            } else if b == b'\\' {
+                                Some((2, cur.count))
+                            } else {
+                                match follow(b) {
+                                    Some(0) => Some((1, counted(cur.count, min, max))),
+                                    Some(more) => Some((more.saturating_add(6), cur.count)),
+                                    None => None,
+                                }
+                            }
                         }
+                        2 => match b {
+                            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => Some((1, counted(cur.count, min, max))),
+                            b'u' => Some((3, cur.count)),
+                            _ => None,
+                        },
+                        // Half of a pair would count as a character, so where they are counted it can't be written this way.
+                        3 if !is_free && (b == b'd' || b == b'D') => Some((10, cur.count)),
+                        3 => if is_hex(b) { Some((4, cur.count)) } else { None },
+                        4 => if is_hex(b) { Some((5, cur.count)) } else { None },
+                        5 => if is_hex(b) { Some((6, cur.count)) } else { None },
+                        6 => if is_hex(b) { Some((1, counted(cur.count, min, max))) } else { None },
+                        // So many more bytes of a character.
+                        7 => if b & 0xc0 == 0x80 { Some((1, counted(cur.count, min, max))) } else { None },
+                        8 => if b & 0xc0 == 0x80 { Some((7, cur.count)) } else { None },
+                        9 => if b & 0xc0 == 0x80 { Some((8, cur.count)) } else { None },
+                        10 => if b >= b'0' && b <= b'7' { Some((5, cur.count)) } else { None },
+                        _ => None,
+                    };
+                    if let Some((sub, count)) = place {
+                        Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, sub, count));
                     }
-                    3 | 4 | 5 => {
-                        if is_hex(b) {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: cur.sub + 1, stack: cur.stack.clone() });
-                        }
-                    }
-                    6 => {
-                        if is_hex(b) {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 1, stack: cur.stack.clone() });
-                        }
-                    }
-                    _ => {}
-                },
+                }
                 Node::XmlString { .. } => {
                     if b != 0 {
                         let matched = cur.sub as usize;
@@ -667,14 +579,14 @@ impl Grammar {
                                 let nxt = matched + 1;
                                 // Reject completing literal "</parameter>" inside a string value.
                                 if nxt < XML_CLOSE_TAG.len() {
-                                    Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: nxt as u32, stack: cur.stack.clone() });
+                                    Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, nxt as u32, 0));
                                 }
                             } else {
                                 let restart = if b == b'<' { 1u32 } else { 0u32 };
-                                Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: restart, stack: cur.stack.clone() });
+                                Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, restart, 0));
                             }
                         } else {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 0, stack: cur.stack.clone() });
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 0, 0));
                         }
                     }
                 }
@@ -686,82 +598,83 @@ impl Grammar {
                                 let nxt = matched + 1;
                                 // Reject completing literal "</atem:parameter>" inside a string value.
                                 if nxt < ATEM_CLOSE_TAG.len() {
-                                    Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: nxt as u32, stack: cur.stack.clone() });
+                                    Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, nxt as u32, 0));
                                 }
                             } else {
                                 let restart = if b == b'<' { 1u32 } else { 0u32 };
-                                Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: restart, stack: cur.stack.clone() });
+                                Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, restart, 0));
                             }
                         } else {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 0, stack: cur.stack.clone() });
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 0, 0));
                         }
                     }
                 }
                 Node::JsonNumber { is_int, .. } => match cur.sub {
                     0 => {
                         if b == b'-' {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 1, stack: cur.stack.clone() });
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 1, 0));
                         } else if b == b'0' {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 3, stack: cur.stack.clone() });
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 3, 0));
                         } else if b >= b'1' && b <= b'9' {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 2, stack: cur.stack.clone() });
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 2, 0));
                         }
                     }
                     1 => {
                         if b == b'0' {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 3, stack: cur.stack.clone() });
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 3, 0));
                         } else if b >= b'1' && b <= b'9' {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 2, stack: cur.stack.clone() });
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 2, 0));
                         }
                     }
                     2 => {
                         if is_digit(b) {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 2, stack: cur.stack.clone() });
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 2, 0));
                         } else if !*is_int && b == b'.' {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 4, stack: cur.stack.clone() });
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 4, 0));
                         } else if !*is_int && (b == b'e' || b == b'E') {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 6, stack: cur.stack.clone() });
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 6, 0));
                         }
                     }
                     3 => {
                         if !*is_int && b == b'.' {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 4, stack: cur.stack.clone() });
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 4, 0));
                         } else if !*is_int && (b == b'e' || b == b'E') {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 6, stack: cur.stack.clone() });
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 6, 0));
                         }
                     }
                     4 => {
                         if is_digit(b) {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 5, stack: cur.stack.clone() });
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 5, 0));
                         }
                     }
                     5 => {
                         if is_digit(b) {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 5, stack: cur.stack.clone() });
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 5, 0));
                         } else if b == b'e' || b == b'E' {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 6, stack: cur.stack.clone() });
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 6, 0));
                         }
                     }
                     6 => {
                         if b == b'+' || b == b'-' {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 7, stack: cur.stack.clone() });
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 7, 0));
                         } else if is_digit(b) {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 8, stack: cur.stack.clone() });
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 8, 0));
                         }
                     }
                     7 => {
                         if is_digit(b) {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 8, stack: cur.stack.clone() });
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 8, 0));
                         }
                     }
+                    // Two digits are enough. More would be infinite for most programs.
                     8 => {
                         if is_digit(b) {
-                            Self::push_cursor(&mut next_cursors, Cursor { node: cur.node, sub: 8, stack: cur.stack.clone() });
+                            Self::push_cursor(&mut next_cursors, Self::go(cur, cur.node, 9, 0));
                         }
                     }
                     _ => {}
                 },
-                Node::Seq { .. } | Node::Alt { .. } => {}
+                Node::Seq { .. } | Node::Alt { .. } | Node::Any { .. } | Node::Start { .. } => {}
             }
         }
         self.expand_eps(&mut next_cursors);

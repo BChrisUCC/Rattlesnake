@@ -1,0 +1,342 @@
+//! Numbers between two limits, as nodes that read one digit after another.
+
+use crate::{CompileError, Node, any, push_node};
+
+/// A limit has this many digits at most, before and after the point.
+const MOST_DIGITS: usize = 40;
+
+/// A decimal number. `whole` has no zeros in front (0 is "0"), and `part` none at the end.
+#[derive(Clone, PartialEq, Eq, Debug, Drop)]
+pub struct Bound {
+    pub below_zero: bool,
+    pub whole: Vec<u8>,
+    pub part: Vec<u8>,
+    /// Whether the number itself is outside.
+    pub is_open: bool,
+}
+
+fn is_zero(bound: &Bound) -> bool {
+    bound.part.is_empty() && bound.whole.len() == 1 && bound.whole.first() == Some(&b'0')
+}
+
+/// Reads a number as JSON writes it. None if it has too many digits.
+pub fn bound(text: &[u8], is_open: bool) -> Option<Bound> {
+    let mut below_zero = false;
+    let mut digits: Vec<u8> = Vec::new();
+    // Where the point is, counted in digits.
+    let mut point: Option<usize> = None;
+    let mut power: usize = 0;
+    let mut in_power = false;
+    let mut power_below = false;
+    for &b in text {
+        if b == b'-' {
+            if in_power { power_below = true; } else { below_zero = true; }
+        } else if b == b'.' {
+            point = Some(digits.len());
+        } else if b == b'e' || b == b'E' {
+            in_power = true;
+        } else if b >= b'0' && b <= b'9' {
+            if in_power {
+                power = power.saturating_mul(10).saturating_add((b - b'0') as usize);
+            } else {
+                digits.push(b);
+            }
+        }
+    }
+    if power > MOST_DIGITS || digits.len() > MOST_DIGITS {
+        return None;
+    }
+    let mut at = point.unwrap_or(digits.len());
+    if power_below {
+        while power > at {
+            digits.insert(0, b'0');
+            at = at.saturating_add(1);
+        }
+        at = at.saturating_sub(power);
+    } else {
+        at = at.saturating_add(power);
+        while digits.len() < at {
+            digits.push(b'0');
+        }
+    }
+    let mut whole: Vec<u8> = Vec::new();
+    let mut part: Vec<u8> = Vec::new();
+    for (i, &digit) in digits.iter().enumerate() {
+        if i < at {
+            if !(whole.is_empty() && digit == b'0') {
+                whole.push(digit);
+            }
+        } else {
+            part.push(digit);
+        }
+    }
+    if whole.is_empty() {
+        whole.push(b'0');
+    }
+    while part.last() == Some(&b'0') {
+        part.pop();
+    }
+    let mut made = Bound { below_zero, whole, part, is_open };
+    if is_zero(&made) {
+        made.below_zero = false;
+    }
+    Some(made)
+}
+
+fn more(digits: &[u8]) -> Vec<u8> {
+    let mut out = digits.to_vec();
+    let mut at = out.len();
+    while at > 0 {
+        at -= 1;
+        let Some(digit) = out.get_mut(at) else { return out };
+        if *digit < b'9' {
+            *digit = digit.wrapping_add(1);
+            return out;
+        }
+        *digit = b'0';
+    }
+    out.insert(0, b'1');
+    out
+}
+
+/// One less. The number isn't 0.
+fn less(digits: &[u8]) -> Vec<u8> {
+    let mut out = digits.to_vec();
+    let mut at = out.len();
+    while at > 0 {
+        at -= 1;
+        let Some(digit) = out.get_mut(at) else { return out };
+        if *digit > b'0' {
+            *digit = digit.wrapping_sub(1);
+            break;
+        }
+        *digit = b'9';
+    }
+    while out.len() > 1 && out.first() == Some(&b'0') {
+        out.remove(0);
+    }
+    out
+}
+
+fn turned(bound: &Bound) -> Bound {
+    Bound { below_zero: !bound.below_zero && !is_zero(bound), whole: bound.whole.clone(), part: bound.part.clone(), is_open: bound.is_open }
+}
+
+/// The smallest whole number that a lower limit allows.
+fn up(bound: &Bound) -> Bound {
+    let steps = !bound.part.is_empty() || bound.is_open;
+    let mut out = Bound { below_zero: bound.below_zero, whole: bound.whole.clone(), part: Vec::new(), is_open: false };
+    if !bound.below_zero {
+        if steps {
+            out.whole = more(&bound.whole);
+        }
+    } else if bound.part.is_empty() && bound.is_open {
+        out.whole = less(&bound.whole);
+    }
+    if is_zero(&out) {
+        out.below_zero = false;
+    }
+    out
+}
+
+#[derive(Copy, Clone, Drop)]
+struct Ways<'a> {
+    low: &'a Bound,
+    high: Option<&'a Bound>,
+    is_int: bool,
+    next: usize,
+    /// Any digits after a point, or none.
+    any_part: usize,
+}
+
+fn digits(nodes: &mut Vec<Node>, from: u8, to: u8, next: usize) -> Result<usize, CompileError> {
+    let mut set = [0u64; 4];
+    let mut b = from;
+    while b <= to && b < 128 {
+        crate::set_bit(&mut set, b as usize);
+        b += 1;
+    }
+    push_node(nodes, Node::Byte { set, next })
+}
+
+/// Digits after the point, or the end of the number. `low` and `high` say whether the number is the same as that limit so far.
+fn part(nodes: &mut Vec<Node>, ways: Ways<'_>, at: usize, low: bool, high: bool, depth: u32) -> Result<Option<usize>, CompileError> {
+    let least = &ways.low.part;
+    let low_ends = at >= least.len();
+    // From here on, nothing is too small.
+    let low = low && !(low_ends && !ways.low.is_open);
+    let (high_ends, high_open) = match ways.high {
+        Some(most) => (at >= most.part.len(), most.is_open),
+        None => (false, false),
+    };
+    if !low && !high {
+        return Ok(Some(if at == 0 { ways.any_part } else {
+            let more = crate::door(nodes)?;
+            let digit = digits(nodes, b'0', b'9', more)?;
+            let either = push_node(nodes, Node::Alt { a: digit, b: ways.next })?;
+            crate::lead(nodes, more, either);
+            either
+        }));
+    }
+    let mut all: Vec<usize> = Vec::new();
+    if !low && !(high && high_ends && high_open) {
+        all.push(ways.next);
+        // A whole number as a limit may also be written with a zero after the point.
+        if at == 0 && high && high_ends {
+            all.push(push_node(nodes, Node::Lit { bytes: b".0".to_vec(), next: ways.next })?);
+        }
+    }
+    if depth < MOST_DIGITS as u32 + 4 && !(high && high_ends) {
+        let from = if low { least.get(at).copied().unwrap_or(b'0') } else { b'0' };
+        let to = if high { ways.high.and_then(|most| most.part.get(at).copied()).unwrap_or(b'0') } else { b'9' };
+        let after = at.saturating_add(1);
+        let mut choices: Vec<usize> = Vec::new();
+        let mut d = b'0';
+        while d <= b'9' {
+            if d >= from && d <= to {
+                if let Some(rest) = part(nodes, ways, after, low && d == from, high && d == to, depth.saturating_add(1))? {
+                    choices.push(digits(nodes, d, d, rest)?);
+                }
+            }
+            d += 1;
+        }
+        if !choices.is_empty() {
+            let choice = any(nodes, choices)?;
+            all.push(if at == 0 { push_node(nodes, Node::Lit { bytes: b".".to_vec(), next: choice })? } else { choice });
+        }
+    }
+    if all.is_empty() { Ok(None) } else { Ok(Some(any(nodes, all)?)) }
+}
+
+/// The digits before the point from `at` on, of a number with `count` of them.
+fn whole(nodes: &mut Vec<Node>, ways: Ways<'_>, at: usize, count: usize, low: bool, high: bool) -> Result<Option<usize>, CompileError> {
+    if at >= count {
+        return if ways.is_int { Ok(Some(ways.next)) } else { part(nodes, ways, 0, low, high, 0) };
+    }
+    let first = if at == 0 && count > 1 { b'1' } else { b'0' };
+    let after = at.saturating_add(1);
+    if !low && !high {
+        let Some(rest) = whole(nodes, ways, after, count, false, false)? else { return Ok(None) };
+        return Ok(Some(digits(nodes, first, b'9', rest)?));
+    }
+    let from = if low { ways.low.whole.get(at).copied().unwrap_or(b'0') } else { first };
+    let to = if high { ways.high.and_then(|most| most.whole.get(at).copied()).unwrap_or(b'9') } else { b'9' };
+    let mut all: Vec<usize> = Vec::new();
+    // The digits between the two limits all go on in the same way.
+    let mut free: Option<usize> = None;
+    let mut d = b'0';
+    while d <= b'9' {
+        if d >= from && d <= to {
+            let (low, high) = (low && d == from, high && d == to);
+            let rest = if low || high { whole(nodes, ways, after, count, low, high)? } else {
+                if free.is_none() {
+                    free = whole(nodes, ways, after, count, false, false)?;
+                }
+                free
+            };
+            if let Some(rest) = rest {
+                all.push(digits(nodes, d, d, rest)?);
+            }
+        }
+        d += 1;
+    }
+    if all.is_empty() { Ok(None) } else { Ok(Some(any(nodes, all)?)) }
+}
+
+/// Whether a number that isn't below zero is above another one.
+fn above(a: &Bound, b: &Bound) -> bool {
+    if a.whole.len() != b.whole.len() {
+        return a.whole.len() > b.whole.len();
+    }
+    for (x, y) in a.whole.iter().zip(b.whole.iter()) {
+        if *x != *y {
+            return *x > *y;
+        }
+    }
+    let most = a.part.len().max(b.part.len());
+    let mut i: usize = 0;
+    while i < most {
+        let (x, y) = (a.part.get(i).copied().unwrap_or(b'0'), b.part.get(i).copied().unwrap_or(b'0'));
+        if x != y {
+            return x > y;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Numbers from `low` to `high` that aren't below zero.
+fn sizes(nodes: &mut Vec<Node>, low: &Bound, high: Option<&Bound>, is_int: bool, next: usize, any_part: usize, all: &mut Vec<usize>) -> Result<(), CompileError> {
+    if high.is_some_and(|high| above(low, high)) {
+        return Ok(());
+    }
+    let ways = Ways { low, high, is_int, next, any_part };
+    let least = low.whole.len();
+    let most = high.map(|high| high.whole.len());
+    if let Some(found) = whole(nodes, ways, 0, least, true, most == Some(least))? {
+        all.push(found);
+    }
+    match most {
+        Some(most) => {
+            let mut count = least.saturating_add(1);
+            while count <= most && count <= MOST_DIGITS * 2 {
+                if let Some(found) = whole(nodes, ways, 0, count, false, count == most)? {
+                    all.push(found);
+                }
+                count += 1;
+            }
+        }
+        None => {
+            // More digits than the lower limit has.
+            let end = if is_int { next } else { any_part };
+            let more = crate::door(nodes)?;
+            let digit = digits(nodes, b'0', b'9', more)?;
+            let either = push_node(nodes, Node::Alt { a: digit, b: end })?;
+            crate::lead(nodes, more, either);
+            let mut chain = more;
+            for _ in 0..least {
+                chain = digits(nodes, b'0', b'9', chain)?;
+            }
+            all.push(digits(nodes, b'1', b'9', chain)?);
+        }
+    }
+    Ok(())
+}
+
+/// Numbers between two limits, without powers of ten such as `1e5`.
+pub fn between(nodes: &mut Vec<Node>, low: Option<Bound>, high: Option<Bound>, is_int: bool, next: usize) -> Result<usize, CompileError> {
+    let low = low.map(|low| if is_int { up(&low) } else { low });
+    let high = high.map(|high| if is_int { turned(&up(&turned(&high))) } else { high });
+    // Any digits after a point, or none.
+    let any_part = if is_int { next } else {
+        let more = crate::door(nodes)?;
+        let digit = digits(nodes, b'0', b'9', more)?;
+        let either = push_node(nodes, Node::Alt { a: digit, b: next })?;
+        crate::lead(nodes, more, either);
+        let point = push_node(nodes, Node::Lit { bytes: b".".to_vec(), next: digit })?;
+        push_node(nodes, Node::Alt { a: point, b: next })?
+    };
+    let zero = Bound { below_zero: false, whole: b"0".to_vec(), part: Vec::new(), is_open: false };
+    let mut all: Vec<usize> = Vec::new();
+    // Zero and above.
+    if !high.as_ref().is_some_and(|high| high.below_zero) {
+        let least = match &low { Some(low) if !low.below_zero => low, _ => &zero };
+        sizes(nodes, least, high.as_ref(), is_int, next, any_part, &mut all)?;
+    }
+    // Below zero, by their distance from it.
+    if low.as_ref().map_or(true, |low| low.below_zero) {
+        let least = match &high {
+            Some(high) if high.below_zero => turned(high),
+            _ if is_int => Bound { below_zero: false, whole: b"1".to_vec(), part: Vec::new(), is_open: false },
+            _ => Bound { below_zero: false, whole: b"0".to_vec(), part: Vec::new(), is_open: true },
+        };
+        let most = low.as_ref().map(|low| turned(low));
+        let mut own: Vec<usize> = Vec::new();
+        sizes(nodes, &least, most.as_ref(), is_int, next, any_part, &mut own)?;
+        if !own.is_empty() {
+            let own = any(nodes, own)?;
+            all.push(push_node(nodes, Node::Lit { bytes: b"-".to_vec(), next: own })?);
+        }
+    }
+    any(nodes, all)
+}

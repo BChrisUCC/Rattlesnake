@@ -1,9 +1,9 @@
 #![dialect(Rust)]
 //! Decoding constraint controller for forced `tool_choice` (`required`, `any`, named tool)
-//! and AnTT-proved `strict: true` JSON-Schema / Qwen4-XML grammar masking.
+//! and AnTT-proved `strict: true` JSON-Schema / Qwen4-XML grammar masking, and for whole answers with a fixed shape.
 
 use crate::speaker::{Family, Speaker};
-use grammar::{Cursor, Grammar, set_bit};
+use grammar::{CompileError, Cursor, Grammar, set_bit};
 use std::sync::Arc;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -21,7 +21,14 @@ enum Stage {
     WatchToolOpen,
     WatchToolName,
     GrammarArgs { idx: usize, cursors: Vec<Cursor> },
+    /// Muse Glimmer's words between `<|start|>` and `<|message|>`, until the answer to the user begins. None outside of them.
+    WatchAnswer { header: Option<String> },
+    /// The whole answer follows `shape`. `begun` says whether anything of it is written.
+    Answer { cursors: Vec<Cursor>, begun: bool },
 }
+
+/// So many finished masks are kept for places in a grammar that come again.
+const MASKS: usize = 64;
 
 /// With fewer tokens of thoughts than this, they end without last words, which would take too many of them.
 const WORDS_FROM: usize = 128;
@@ -123,6 +130,12 @@ pub struct Constraint {
     /// Completed forced tool name, if matched.
     pub matched_name: Option<String>,
     limit: Option<Limit>,
+    /// What the whole answer has to follow.
+    shape: Option<Arc<Grammar>>,
+    /// Whether the model may also call a tool in place of the answer.
+    has_tools: bool,
+    /// The places of a grammar whose masks are known, the last used at the end.
+    masks: Vec<(Vec<Cursor>, Vec<u64>)>,
 }
 
 impl Constraint {
@@ -141,13 +154,36 @@ impl Constraint {
             ends: Vec::new(),
             family: Family::Qwen4,
             matched_name: None,
-            limit: None,
+            limit: None, shape: None, has_tools: false, masks: Vec::new(),
         }
     }
 
     /// Ends thoughts after `most` tokens. `thinking` says whether the prompt ends inside them, and `continues` whether it ends inside an answer.
     pub fn limit_thoughts(&mut self, speaker: &Arc<Speaker>, most: usize, thinking: bool, continues: bool) {
         self.limit = Some(Limit::new(speaker, most, thinking, continues));
+    }
+
+    /// Holds the whole answer to a grammar, from its first word or from the end of the thoughts. In a `raw` text, that is at once.
+    /// Without a shape, or if a call is forced, nothing changes.
+    pub fn shape_answer(self, speaker: &Arc<Speaker>, shape: Option<Arc<Grammar>>, has_tools: bool, thinking: bool, raw: bool) -> Constraint {
+        let Some(shape) = shape else { return self };
+        if matches!(self.stage, Stage::ForcePrefix { .. }) { return self; }
+        let cursors = shape.initial_cursors();
+        let mut prefix = Vec::new();
+        // This model's thoughts are followed by an empty line, which isn't a part of the answer.
+        if thinking && speaker.family == Family::Qwen4 { speaker.tokenizer.encode("\n\n", false, &mut prefix); }
+        let stage = if !raw && speaker.family == Family::MuseGlimmer { Stage::WatchAnswer { header: Some(String::new()) } }
+            else if !prefix.is_empty() { Stage::ForcePrefix { pos: 0 } }
+            else { Stage::Answer { cursors, begun: false } };
+        Constraint {
+            speaker: Some(speaker.clone()), wait_think_close: thinking, think_close: speaker.closes, stage, prefix, shape: Some(shape), has_tools,
+            name_buf: Vec::with_capacity(128), tool_open: speaker.tool_open, tool_close: speaker.tool_close, ends: speaker.ends.clone(),
+            family: speaker.family, ..self
+        }
+    }
+
+    fn begin_answer(&self) -> Stage {
+        match &self.shape { Some(shape) => Stage::Answer { cursors: shape.initial_cursors(), begun: false }, None => Stage::Inactive }
     }
 
     pub fn build(
@@ -173,7 +209,7 @@ impl Constraint {
                         ends: speaker.ends.clone(),
                         family: speaker.family,
                         matched_name: None,
-                        limit: None,
+                        limit: None, shape: None, has_tools: false, masks: Vec::new(),
                     }
                 }
             }
@@ -224,7 +260,7 @@ impl Constraint {
             ends: speaker.ends.clone(),
             family: speaker.family,
             matched_name: Some(String::from(name)),
-            limit: None,
+            limit: None, shape: None, has_tools: false, masks: Vec::new(),
         }
     }
 
@@ -274,13 +310,64 @@ impl Constraint {
             ends: speaker.ends.clone(),
             family: speaker.family,
             matched_name: None,
-            limit: None,
+            limit: None, shape: None, has_tools: false, masks: Vec::new(),
         }
     }
 
-    /// True while forcing exact tokens or masking the name trie / grammar FSM (pauses n-gram drafting).
-    pub fn is_forcing_or_masking(&self) -> bool {
-        !self.wait_think_close && matches!(self.stage, Stage::ForcePrefix { .. } | Stage::NameChoice | Stage::GrammarArgs { .. })
+    /// True while exact tokens or one of several names are forced, when guesses are of no use.
+    pub fn is_forcing(&self) -> bool {
+        !self.wait_think_close && matches!(self.stage, Stage::ForcePrefix { .. } | Stage::NameChoice)
+    }
+
+    pub fn has_grammar(&self) -> bool {
+        !self.wait_think_close && matches!(self.stage, Stage::GrammarArgs { .. } | Stage::Answer { .. })
+    }
+
+    /// Whether a grammar allows this token now. None if there is no grammar here. Asking for one token is much cheaper than `fill_mask`, and the
+    /// model's own choice nearly always fits.
+    pub fn allows(&self, token: u32) -> Option<bool> {
+        if self.wait_think_close { return None; }
+        let speaker = self.speaker.as_ref()?;
+        match &self.stage {
+            Stage::GrammarArgs { idx, cursors } => Some(self.fits(speaker, &self.strict_grammars.get(*idx)?.1, cursors, token)),
+            Stage::Answer { cursors, begun } => {
+                if !begun && self.leaves(speaker).contains(&token) { return Some(true); }
+                Some(self.fits(speaker, self.shape.as_ref()?, cursors, token))
+            }
+            _ => None,
+        }
+    }
+
+    /// The marks that may come in place of the answer: a call, or NemoChonk's thoughts.
+    fn leaves(&self, speaker: &Speaker) -> Vec<u32> {
+        let mut all = Vec::new();
+        if self.has_tools && self.family != Family::MuseGlimmer { all.push(self.tool_open); }
+        if self.family == Family::NemoChonk { all.push(speaker.opens); }
+        all
+    }
+
+    fn fits(&self, speaker: &Speaker, g: &Grammar, cursors: &[Cursor], token: u32) -> bool {
+        let is_answer = matches!(self.stage, Stage::Answer { .. });
+        if g.is_accepted(cursors) && self.after(is_answer).contains(&token) { return true; }
+        if speaker.tokenizer.is_control(token) { return false; }
+        let bytes = speaker.tokenizer.bytes(token);
+        if bytes.is_empty() { return false; }
+        self.is_space(g, cursors, bytes, is_answer) || g.accepts_bytes(cursors, bytes)
+    }
+
+    /// The marks that may follow once the text is complete.
+    fn after(&self, is_answer: bool) -> Vec<u32> {
+        if is_answer { return self.ends.clone(); }
+        if self.family == Family::Qwen4 { return vec![self.tool_close]; }
+        let mut all = self.ends.clone();
+        all.push(self.tool_open);
+        all
+    }
+
+    /// White space around the arguments of a call, which isn't a part of them.
+    fn is_space(&self, g: &Grammar, cursors: &[Cursor], bytes: &[u8], is_answer: bool) -> bool {
+        if is_answer || !bytes.iter().all(|byte| matches!(byte, b'\n' | b'\r' | b' ')) { return false; }
+        g.is_accepted(cursors) || self.family == Family::Qwen4 && !bytes.contains(&b' ') && g.is_start(cursors)
     }
 
     /// Returns the next forced token if in `ForcePrefix` and ready to emit.
@@ -313,13 +400,16 @@ impl Constraint {
 
     /// Populates `mask` with allowed token IDs when in `NameChoice` or `GrammarArgs`.
     /// Returns `true` if masking should be applied, `false` for unconstrained sampling.
-    pub fn fill_mask(&self, mask: &mut [u64]) -> bool {
+    pub fn fill_mask(&mut self, mask: &mut [u64]) -> bool {
         if self.wait_think_close {
             return false;
         }
         match &self.stage {
             Stage::NameChoice => self.fill_name_mask(mask),
-            Stage::GrammarArgs { idx, cursors } => self.fill_grammar_mask(*idx, cursors, mask),
+            Stage::GrammarArgs { cursors, .. } | Stage::Answer { cursors, .. } => {
+                let cursors = cursors.clone();
+                self.fill_grammar_mask(cursors, mask)
+            }
             _ => false,
         }
     }
@@ -369,48 +459,57 @@ impl Constraint {
         any
     }
 
-    fn fill_grammar_mask(&self, idx: usize, cursors: &[Cursor], mask: &mut [u64]) -> bool {
-        let Some(speaker) = &self.speaker else { return false };
-        let Some((_, g)) = self.strict_grammars.get(idx) else { return false };
-        for word in mask.iter_mut() {
-            *word = 0;
+    fn fill_grammar_mask(&mut self, cursors: Vec<Cursor>, mask: &mut [u64]) -> bool {
+        let Some(speaker) = self.speaker.clone() else { return false };
+        // What may come only depends on the place, but for the marks at the start of an answer.
+        let first = matches!(self.stage, Stage::Answer { begun: false, .. });
+        if let Some(at) = self.masks.iter().position(|(known, _)| *known == cursors && !first) {
+            let found = self.masks.remove(at);
+            mask.copy_from_slice(&found.1);
+            self.masks.push(found);
+            return true;
         }
-        let mut any = false;
-        let accepted = g.is_accepted(cursors);
-        let qwen_at_start = self.family == Family::Qwen4 && cursors.iter().any(|c| c.node == g.start && c.sub == 0);
-        if accepted {
-            if self.family == Family::Qwen4 {
-                set_bit(mask, self.tool_close as usize);
-                any = true;
-            } else {
-                set_bit(mask, self.tool_open as usize);
-                for &end in &self.ends {
-                    set_bit(mask, end as usize);
+        let is_answer = matches!(self.stage, Stage::Answer { .. });
+        let g = match &self.stage {
+            Stage::GrammarArgs { idx, .. } => self.strict_grammars.get(*idx).map(|(_, g)| g),
+            _ => self.shape.as_deref(),
+        };
+        let Some(g) = g else { return false };
+        mask.fill(0);
+        if first { for token in self.leaves(&speaker) { set_bit(mask, token as usize); } }
+        if g.is_accepted(&cursors) { for token in self.after(is_answer) { set_bit(mask, token as usize); } }
+        // Tokens with the same first bytes lie side by side, so each start is only tried once. `steps` has the places after each byte.
+        let mut steps: Vec<Vec<Cursor>> = vec![cursors.clone()];
+        // The first so many bytes of the last token don't fit.
+        let mut wrong = usize::MAX;
+        for &(token, same) in &speaker.in_order {
+            let same = same as usize;
+            if same >= wrong { continue; }
+            let bytes = speaker.tokenizer.bytes(token);
+            wrong = usize::MAX;
+            steps.truncate(same + 1);
+            for (at, &byte) in bytes.iter().enumerate().skip(same) {
+                let next = g.step_byte(&steps[at], byte);
+                if next.is_empty() {
+                    wrong = at + 1;
+                    break;
                 }
-                any = true;
+                steps.push(next);
+            }
+            if wrong == usize::MAX && !bytes.is_empty() { set_bit(mask, token as usize); }
+        }
+        for byte in [b'\n', b'\r', b' '] {
+            for &token in &speaker.first_byte[byte as usize] {
+                if self.is_space(g, &cursors, speaker.tokenizer.bytes(token), is_answer) { set_bit(mask, token as usize); }
             }
         }
-        let allowed_first = g.allowed_first_bytes(cursors);
-        for (b, &wanted) in allowed_first.iter().enumerate() {
-            let ws_ok = (accepted && (b == b'\n' as usize || b == b' ' as usize || b == b'\r' as usize))
-                || (qwen_at_start && (b == b'\n' as usize || b == b'\r' as usize));
-            if !wanted && !ws_ok {
-                continue;
-            }
-            for &tok in &speaker.first_byte[b] {
-                let tb = speaker.tokenizer.bytes(tok);
-                if (accepted && tb.iter().all(|c| *c == b'\n' || *c == b' ' || *c == b'\r'))
-                    || (qwen_at_start && tb.iter().all(|c| *c == b'\n' || *c == b'\r'))
-                {
-                    set_bit(mask, tok as usize);
-                    any = true;
-                } else if g.accepts_bytes(cursors, tb) {
-                    set_bit(mask, tok as usize);
-                    any = true;
-                }
-            }
+        // Nothing fits: better an answer that ends than one that goes on without its shape.
+        if mask.iter().all(|&word| word == 0) { for &end in &self.ends { set_bit(mask, end as usize); } }
+        if !first {
+            if self.masks.len() >= MASKS { self.masks.remove(0); }
+            self.masks.push((cursors, mask.to_vec()));
         }
-        any
+        true
     }
 
     /// Advances the constraint state after `token` has been chosen/emitted.
@@ -436,6 +535,8 @@ impl Constraint {
                         if self.targets.is_empty() {
                             if let Some(name) = self.matched_name.clone() {
                                 self.stage = self.activate_grammar(&name, true);
+                            } else if self.shape.is_some() {
+                                self.stage = self.begin_answer();
                             } else {
                                 self.stage = if self.strict_grammars.is_empty() { Stage::Inactive } else { Stage::WatchToolOpen };
                             }
@@ -555,7 +656,7 @@ impl Constraint {
                     return;
                 }
                 // For Qwen4 XML, skip leading newlines right after `<function=NAME>`.
-                let slice = if self.family == Family::Qwen4 && cursors.iter().any(|c| c.node == g.start && c.sub == 0) {
+                let slice = if self.family == Family::Qwen4 && g.is_start(&cursors) {
                     let s = tb.iter().position(|c| *c != b'\n' && *c != b'\r').unwrap_or(tb.len());
                     &tb[s..]
                 } else {
@@ -572,7 +673,48 @@ impl Constraint {
                     self.stage = Stage::GrammarArgs { idx, cursors: next_cursors };
                 }
             }
+            Stage::WatchAnswer { header } => {
+                let Some(speaker) = &self.speaker else { return };
+                self.stage = if token == speaker.opens {
+                    Stage::WatchAnswer { header: Some(String::new()) }
+                } else if token == speaker.closes {
+                    // Thoughts and calls name somebody else.
+                    let is_answer = header.is_some_and(|header| !header.contains("to=") || header.contains("to=user"));
+                    if is_answer { self.begin_answer() } else { Stage::WatchAnswer { header: None } }
+                } else {
+                    Stage::WatchAnswer { header: header.map(|header| header + &String::from_utf8_lossy(speaker.tokenizer.bytes(token))) }
+                };
+            }
+            Stage::Answer { cursors, begun } => {
+                let (Some(speaker), Some(shape)) = (&self.speaker, &self.shape) else { return };
+                if !begun && token == self.tool_open && self.has_tools {
+                    self.name_buf.clear();
+                    self.stage = if self.strict_grammars.is_empty() { Stage::Inactive } else { Stage::WatchToolName };
+                    return;
+                }
+                if !begun && token == speaker.opens && self.family == Family::NemoChonk {
+                    self.wait_think_close = true;
+                    self.stage = Stage::Answer { cursors, begun };
+                    return;
+                }
+                if self.ends.contains(&token) { return; }
+                self.stage = Stage::Answer { cursors: shape.advance_bytes(&cursors, speaker.tokenizer.bytes(token)), begun: true };
+            }
             Stage::Inactive => {}
         }
+    }
+}
+
+/// What is wrong with a schema, a pattern or a grammar, in words.
+pub fn refusal(error: CompileError) -> String {
+    match error {
+        CompileError::Unheld(name) => format!("{name} isn't supported here"),
+        CompileError::Pattern(why) => format!("the regular expression has {why}"),
+        CompileError::Rules(why) => format!("the grammar has {why}"),
+        CompileError::TooDeep => String::from("it is nested too deeply"),
+        CompileError::TooLarge => String::from("it is too large"),
+        CompileError::TooManyBranches => String::from("it has more than 512 choices in one place"),
+        CompileError::Unsupported => String::from("it has a type or a reference that isn't supported"),
+        CompileError::InvalidSchema => String::from("it isn't valid, or no text could follow it"),
     }
 }
