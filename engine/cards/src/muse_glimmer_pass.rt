@@ -6,7 +6,7 @@
 
 use crate::arrange::SPARE;
 use crate::block::{CardError, put};
-use crate::engine::{Counts, Engine, Place, Split};
+use crate::engine::{Counts, Engine, Place, Span, Split};
 /// See `Engine::costs`.
 const COSTS: [f32; 9] = [1.31, 1.56, 1.9, 2.45, 2.9, 3.4, 3.9, 4.4, 4.9];
 
@@ -989,12 +989,16 @@ impl MuseGlimmer {
                     let t0 = Instant::now();
                     let x = apply_pre_norm(&self.room.found, &cb.attn_norm, hidden, self.config.epsilon);
                     let t1 = Instant::now();
+                    let span = Span::new("attention on the processor");
                     let mut y = cb.attention.run(&self.config, workers, st, is_swa, &self.rope, &x);
+                    drop(span);
                     let t2 = Instant::now();
                     apply_post_norm_residual(&mut self.room.found, &mut y, &cb.post_attention_norm, hidden, POST_NORM_EPS);
                     let ffn_in = apply_pre_norm(&self.room.found, &cb.ffn_norm, hidden, self.config.epsilon);
                     let t3 = Instant::now();
+                    let span = Span::new("feed-forward on the processor");
                     let mut ffn_out = cb.ffn.run(&self.config, workers, &ffn_in);
+                    drop(span);
                     let t4 = Instant::now();
                     apply_post_norm_residual(&mut self.room.found, &mut ffn_out, &cb.post_ffw_norm, hidden, POST_NORM_EPS);
                     let t5 = Instant::now();
@@ -1051,6 +1055,7 @@ impl MuseGlimmer {
     /// The tokens' embeddings, with an unweighted RMSNorm (M0 finding M1).
     #[unconfined]
     fn embed(&mut self, part: &[u32], before: usize) -> Result<(), CardError> {
+        let _span = Span::new("rows of the tokens");
         let hidden = self.config.hidden;
         self.room.rows.clear();
         self.room.rows.extend(part.iter().map(|&t| if t < PICTURES { t } else { PATCH } as u64));
@@ -1171,6 +1176,7 @@ impl MuseGlimmer {
                     put_floats(&mut head.x, last, &mut self.room.bytes)?;
                     add_scores(&head.output, &head.x, wanted, wanted, hidden, self.vocabulary, &mut head.scores, &mut self.room.scores, &mut self.room.bytes)?;
                 } else if let Some(output) = &self.output {
+                    let _span = Span::new("scores on the processor");
                     self.room.scores.extend_from_slice(&workers.multiply(output, &factors(last, hidden)));
                 }
                 finish_logits(&mut self.room.scores[made..], self.config.logit_scale, self.config.softcap);
@@ -1753,6 +1759,7 @@ impl Engine for MuseGlimmer {
         if sequence.tokens + tokens.len() > self.context {
             return Err(CardError::TooLong);
         }
+        let _span = Span::read(tokens.len(), all);
         let borrowing = self.guests.as_ref().is_some_and(|guests| guests.borrowed && tokens.len() >= guests.from);
         if !borrowing {
             return self.read_parts(workers, sequence, tokens, all, trace, false);
@@ -1783,6 +1790,7 @@ impl Engine for MuseGlimmer {
         let (Some(drafter), Some(past)) = (&mut self.drafter, &sequence.past) else { return Ok(()) };
         let count = most.min(MOST).min(self.context.saturating_sub(sequence.tokens + 1));
         if count == 0 || !past.ready(sequence.tokens) { return Ok(()); }
+        let _span = Span::new("draft");
         let began = Instant::now();
         self.room.rows.clear();
         self.room.rows.push(last as u64);
@@ -1801,6 +1809,7 @@ impl Engine for MuseGlimmer {
             put_floats(&mut head.x, states, &mut self.room.bytes)?;
             add_scores(&head.output, &head.x, count, count, hidden, self.vocabulary, &mut head.scores, &mut self.guesses, &mut self.room.bytes)?;
         } else if let Some(output) = &self.output {
+            let _span = Span::new("scores on the processor");
             self.guesses.extend_from_slice(&workers.multiply(output, &factors(states, hidden)));
         }
         let scored = began.elapsed();

@@ -6,7 +6,7 @@ use crate::block::{Attention, CardError, Loader, Mixer, REDO, Recurrent, State, 
 use crate::cached::{Cached, Source};
 use crate::elastic::{self, Elastic, Stretch};
 use crate::grouped::{FEW_TOKENS, FROM, moves};
-use crate::engine::{Busy, Counts, Engine, LOADERS, Place, Split, crossings, cut, load_order, overlapping, reserve_experts, stays};
+use crate::engine::{Busy, Counts, Engine, LOADERS, Place, Span, Split, crossings, cut, load_order, overlapping, reserve_experts, stays};
 use crate::qwen4_drafter::{self, Drafter, LEARNS, Past, Shared};
 use crate::room::{Room, Sizes, add_scores, end_choices, get_floats, get_numbers, put_floats, rest_of_choices, send, start_choices};
 use crate::saved::{self, Copy, Mark, Rows, Snap};
@@ -537,6 +537,7 @@ impl Trace for Blind {
 /// The streams of some tokens before the first block, and their rows of the table.
 #[unconfined]
 fn look_up(config: &Config, model: &Model, before: usize, earlier: &mut Vec<u32>, tokens: &[u32], room: &mut Room) -> Result<(), CardError> {
+    let _span = Span::new("rows of the tokens");
     room.rows.clear();
     room.rows.extend(tokens.iter().map(|&token| plain(token) as u64));
     room.x.clear();
@@ -691,6 +692,7 @@ fn run(
             let Some(workers) = &mut workers else { return Err(CardError::Place("the CPU's share")) };
             room.out.clear();
             room.out.resize(room.x.len(), 0.0);
+            let _span = Span::new("experts on the processor");
             workers.add_chosen(&room.uses, |number| pool.expert(number), &room.x, &mut room.out, config.hidden)?;
             put_floats(&mut s.normed, &room.out, &mut room.bytes)?;
             layers::add(&s.y, &s.normed, (n * config.hidden) as u32)?;
@@ -901,6 +903,7 @@ impl Engine for Qwen4 {
         let (Some(drafter), Some(past)) = (&mut cards.drafter, &mut sequence.past) else { return Ok(()) };
         let most = most.min(cards.context.saturating_sub(sequence.tokens + 1));
         if most == 0 { return Ok(()); }
+        let _span = Span::new("draft");
         let began = std::time::Instant::now();
         let mut with = Shared { config: &cards.config, files: &self.model.files, rope: &self.model.rope, sights: &self.model.sights, s: &mut cards.scratch[card], room: &mut cards.rooms[0] };
         drafter.guess(past, &mut with, &cards.output, &mut cards.scores, cards.vocabulary, last, sequence.tokens, most, out, chances)?;
@@ -924,6 +927,7 @@ impl Engine for Qwen4 {
     fn read(
         &mut self, workers: &mut Workers, sequence: &mut CardSequence, tokens: &[u32], all: bool, trace: &mut impl Trace,
     ) -> Result<(), CardError> {
+        let _span = Span::read(tokens.len(), all);
         self.cards.read(&mut self.model, workers, sequence, tokens, all, trace)
     }
 

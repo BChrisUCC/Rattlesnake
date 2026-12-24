@@ -6,6 +6,7 @@
 #include <cuda.h>
 #include <map>
 #include <mutex>
+#include <nvtx3/nvToolsExt.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -502,6 +503,20 @@ uint32_t shim_copy(const Allocation *to, const Allocation *from) {
 uint32_t shim_zero(const Allocation *it) {
     cudaError_t error = cudaSetDevice(it->device);
     return error ? error : cudaMemset((void *)it->address, 0, it->len);
+}
+
+// Marks in a recording by nsys (tools/timeline.sh) what the processor does. Without a recording, they do nothing.
+uint32_t shim_span_begin(const uint8_t *name, size_t len) {
+    char text[64];
+    if (len >= sizeof text) len = sizeof text - 1;
+    memcpy(text, name, len);
+    text[len] = 0;
+    nvtxRangePushA(text);
+    return 0;
+}
+uint32_t shim_span_end() {
+    nvtxRangePop();
+    return 0;
 }
 
 // Waits until a card has done all that it was told.
