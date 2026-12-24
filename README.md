@@ -12,6 +12,7 @@ Other models are refused. The engine is made for one machine: an RTX 3060 Ti (8 
 AVX2 and 64 GB of RAM. It keeps the experts that are used most on the cards, and computes the others on the CPU.
 A short chat leaves the cards more room for experts than a long one, so it is a little faster.
 Muse Glimmer has no experts, and its `UD-Q4_K_XL` file fits on the two cards as a whole.
+Besides the formats of these files, the program reads Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K and the IQ1 to IQ3 formats (`docs/FORMATS.md`).
 
 **It is a research project.** The readers for model files, JSON and HTTP and the checks before each kernel are proved. The
 numbers are only tested, and Rattle itself is an unaudited preview. Read `TRUST.md` and `SECURITY.md` before you rely on it.
@@ -159,11 +160,14 @@ In CLI mode, `--tools FILE --tool-choice auto|none|required|<name>` enables tool
 NemoChonk and Muse Glimmer can't stop thinking. A request to turn it off is refused with status 400, except for `enable_thinking`, which they ignore.
 
 ### Pictures and videos
-Qwen4 can see pictures with the picture part that belongs to it, a second GGUF file: `--mmproj mmproj-BF16.gguf`. NemoChonk and Muse Glimmer can't yet.
+All three models can see pictures, each with the picture part that belongs to it, a second GGUF file: `--mmproj mmproj-BF16.gguf`.
 Pictures are PNG or JPEG files inside the request, as `image_url` with a `data:` address, `input_image`, Anthropic's `image` or Ollama's `images`. The server opens no address.
 A video comes as its frames, `{"type": "video_url", "video_url": {"url": "data:video/jpeg;base64,FRAME,FRAME,...", "fps": 2}}`. Video files can't be read.
-A picture has 64 to 576 tokens, or as many as `--image-max-tokens` allows (4096 at most). The first card looks at them, in about 0.2 s for a small one and 1.3 s for 576 tokens.
-`--mmproj-device` chooses another card or the processor, which takes about ten times as long. In the terminal, `--image FILE` goes with `-p`, `-f` or `--chat`, and `/image FILE` adds one to the next message of a chat.
+Qwen4 and Muse Glimmer see videos. They take the frames in pairs, with the time before each pair, and Muse Glimmer gives a pair 144 rows at most. NemoChonk sees only pictures, and a video gets status 400.
+A picture has 64 to 576 tokens, or as many as `--image-max-tokens` allows (4096 at most). The first card looks at them. Qwen4 takes about 0.2 s for a small one and 1.3 s for 576 tokens.
+On the 3060 Ti NemoChonk takes 1.1 s for 504x308 and 3.7 s for 840x504, and Muse Glimmer 1.8 s for 306 rows and 6.4 s for 1,024.
+`--mmproj-device` chooses another card or the processor. The processor is much slower: NemoChonk and Muse Glimmer need about 30 to 73 s there for a small picture. In the terminal, `--image FILE` goes with `-p`, `-f` or `--chat`, and `/image FILE` adds one to the next message of a chat.
+Muse Glimmer's order of its learned positions isn't proven against the official code for pictures that aren't square (`PROGRESS.md`).
 
 ### Further request fields
 With llama.cpp's or vLLM's names:

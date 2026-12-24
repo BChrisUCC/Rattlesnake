@@ -467,9 +467,14 @@ fn content(value: Option<&Value>) -> Result<Content, String> {
                 let part = |name: &str| field(item, name).and_then(string);
                 match part("type").as_deref() {
                     Some("text") => texts.push(part("text").ok_or("a text part has no `text`")?),
-                    Some("image_url" | "input_image") => pictures.push((texts.len(), Shown::Picture(seen::bytes(field(item, "image_url").ok_or("a picture has no `image_url`")?)?))),
+                    Some("image_url" | "input_image") => pictures.push((texts.len(), {
+                        let url = field(item, "image_url").ok_or("a picture has no `image_url`")?;
+                        // OpenAI's chat form has it beside the address, and its Responses form beside the picture.
+                        let is_small = seen::is_small(field(url, "detail").or_else(|| field(item, "detail")))?;
+                        Shown::Picture(seen::bytes(url)?, is_small)
+                    })),
                     Some("video_url") => pictures.push((texts.len(), seen::video(field(item, "video_url").ok_or("a video has no `video_url`")?)?)),
-                    Some("image") => pictures.push((texts.len(), Shown::Picture(seen::bytes(field(item, "source").ok_or("an `image` part has no `source`")?)?))),
+                    Some("image") => pictures.push((texts.len(), Shown::Picture(seen::bytes(field(item, "source").ok_or("an `image` part has no `source`")?)?, false))),
                     Some("thinking") => thoughts.push_str(&part("thinking").ok_or("a thinking part has no `thinking`")?),
                     Some("tool_use") => {
                         let name = part("name").ok_or("a `tool_use` part has no `name`")?;
@@ -902,8 +907,8 @@ fn prompt(form: Form, body: &Value, speaker: &Speaker) -> Result<Prompt, String>
         if continues && matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_)) {
             return Err(String::from("`tool_choice` can't force a call in an answer that is continued"));
         }
-        let tokens = if continues { speaker.continued(&messages, &tools, effort, keeps) } else { speaker.conversation(&messages, &tools, effort, keeps) };
-        let tokens = tokens.ok_or("the model can't be asked like that")?;
+        let more = field(body, "chat_template_kwargs");
+        let tokens = if continues { speaker.continued(&messages, &tools, effort, keeps, more) } else { speaker.conversation(&messages, &tools, effort, keeps, more) }?;
         let thinking = !continues && speaker.starts_thinking(&tokens);
         Ok(Prompt { texts: vec![tokens], seen, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars })
     }

@@ -1,0 +1,181 @@
+#![dialect(Rust)]
+//! Chat templates from a model file or a file of the user, in place of the built-in ones.
+
+use crate::speaker::{Family, Speaker};
+use cards::{PICTURES, VIDEO};
+use chat::{Effort, Message, Role};
+use json::Value;
+use std::time::{SystemTime, UNIX_EPOCH};
+use template::{Template, is_trusted};
+use tokenizer::Tokenizer;
+
+pub struct Layout {
+    template: Template,
+    /// What is written like a control token, the longest first.
+    marks: Vec<(Vec<u8>, u32)>,
+    /// The texts of the tokens that begin and end a text.
+    begins: Vec<u8>,
+    ends: Vec<u8>,
+}
+
+/// The variables that a request can't set.
+const OWN: [&[u8]; 6] = [b"messages", b"tools", b"add_generation_prompt", b"enable_thinking", b"reasoning_effort", b"preserve_thinking"];
+
+fn text(own: &str) -> Value { Value::Text(own.as_bytes().to_vec()) }
+fn object(pairs: Vec<(&str, Value)>) -> Value { Value::Object(pairs.into_iter().map(|(name, value)| (name.as_bytes().to_vec(), value)).collect()) }
+
+/// What is asked for beside the messages.
+pub struct Asked<'a> {
+    pub tools: &'a [String],
+    pub effort: Effort,
+    /// Whether the text goes on to where the answer starts.
+    pub generate: bool,
+    /// Whether earlier thoughts stay.
+    pub keeps: bool,
+    /// `chat_template_kwargs`.
+    pub more: Option<&'a Value>,
+}
+
+impl Layout {
+    /// Reads a template. `begins` and `ends` are its `bos_token` and `eos_token`.
+    pub fn new(source: &[u8], tokenizer: &Tokenizer, begins: Option<u32>, ends: Option<u32>) -> Result<Layout, String> {
+        let template = Template::compile(source).map_err(|error| String::from_utf8_lossy(&error.message()).into_owned())?;
+        let mut marks: Vec<(Vec<u8>, u32)> = (0..tokenizer.len() as u32).filter(|&token| tokenizer.is_control(token)).map(|token| (tokenizer.bytes(token).to_vec(), token)).collect();
+        marks.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let bytes = |token: Option<u32>| token.map_or(Vec::new(), |token| tokenizer.bytes(token).to_vec());
+        Ok(Layout { template, marks, begins: bytes(begins), ends: bytes(ends) })
+    }
+
+    pub fn encode(&self, speaker: &Speaker, messages: &[Message], asked: &Asked) -> Result<Vec<u32>, String> {
+        let vars = self.variables(speaker.family, messages, asked)?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |own| own.as_secs() as i64);
+        let made = self.template.render(&vars, now).map_err(|error| format!("the chat template refused this: {}", String::from_utf8_lossy(&error.message())))?;
+        let tokens = self.tokens(&speaker.tokenizer, &made.text, &made.untrusted)?;
+        with_pictures(speaker, tokens, messages)
+    }
+
+    /// Only the template's own marks become control tokens. The text between two of them is made into tokens as a whole, whoever wrote it.
+    fn tokens(&self, tokenizer: &Tokenizer, all: &[u8], untrusted: &[(usize, usize)]) -> Result<Vec<u32>, String> {
+        let mut out = Vec::new();
+        let plain = |from: usize, to: usize, out: &mut Vec<u32>| -> Result<(), String> {
+            tokenizer.encode(std::str::from_utf8(&all[from..to]).map_err(|_| "the chat template cut a character in two")?, false, out);
+            Ok(())
+        };
+        let (mut from, mut at, mut next) = (0, 0, 0);
+        while at < all.len() {
+            // A mark has to end before the next untrusted part starts.
+            let (start, end) = untrusted.get(next).copied().unwrap_or((all.len(), all.len()));
+            if at >= start {
+                at = end;
+                next += 1;
+                continue;
+            }
+            match self.marks.iter().find(|(mark, _)| all[at..start].starts_with(mark)) {
+                Some((mark, token)) => {
+                    plain(from, at, &mut out)?;
+                    out.push(*token);
+                    at += mark.len();
+                    from = at;
+                }
+                None => at += 1,
+            }
+        }
+        plain(from, all.len(), &mut out)?;
+        Ok(out)
+    }
+
+    fn variables(&self, family: Family, messages: &[Message], asked: &Asked) -> Result<Value, String> {
+        let mut turns = Vec::with_capacity(messages.len());
+        for message in messages {
+            let role = match message.role { Role::System => "system", Role::User => "user", Role::Assistant => "assistant", Role::Tool => "tool" };
+            let content = if message.pictures.is_empty() { text(&message.content.concat()) } else {
+                let mut parts = Vec::new();
+                for at in 0..=message.content.len() {
+                    for (_, tokens) in message.pictures.iter().filter(|own| own.0 == at) {
+                        parts.push(object(vec![("type", text(if is_video(tokens) { "video" } else { "image" }))]));
+                    }
+                    if let Some(own) = message.content.get(at) { parts.push(object(vec![("type", text("text")), ("text", text(own))])); }
+                }
+                Value::List(parts)
+            };
+            let mut turn = vec![("role", text(role)), ("content", content)];
+            if !message.reasoning.is_empty() { turn.push(("reasoning_content", text(&message.reasoning))); }
+            if !message.calls.is_empty() {
+                let calls = message.calls.iter().map(|call| {
+                    let arguments = json::parse(call.json.as_bytes()).unwrap_or_else(|| text(&call.json));
+                    let mut own = vec![("type", text("function")), ("function", object(vec![("name", text(&call.name)), ("arguments", arguments)]))];
+                    if let Some(id) = &call.id { own.push(("id", text(id))); }
+                    object(own)
+                });
+                turn.push(("tool_calls", Value::List(calls.collect())));
+            }
+            if let Some(id) = &message.call_id {
+                turn.push(("tool_call_id", text(id)));
+                // Some templates want the tool's name, which the call has.
+                let calls = messages.iter().flat_map(|own| &own.calls);
+                if let Some(call) = calls.filter(|call| call.id.as_ref() == Some(id)).last() { turn.push(("name", text(&call.name))); }
+            }
+            turns.push(object(turn));
+        }
+        let level = match asked.effort {
+            Effort::Off => "none",
+            Effort::Low => "low",
+            Effort::Medium if family != Family::NemoChonk => "medium",
+            Effort::Medium | Effort::High => "high",
+            Effort::Highest => "max",
+        };
+        let mut vars = vec![
+            ("messages", Value::List(turns)), ("add_generation_prompt", Value::Bool(asked.generate)), ("enable_thinking", Value::Bool(asked.effort != Effort::Off)),
+            ("reasoning_effort", text(level)), ("preserve_thinking", Value::Bool(asked.keeps)),
+            ("bos_token", Value::Text(self.begins.clone())), ("eos_token", Value::Text(self.ends.clone())),
+        ];
+        if !asked.tools.is_empty() {
+            let tools = asked.tools.iter().map(|tool| json::parse(tool.as_bytes()).ok_or("a tool isn't JSON"));
+            vars.push(("tools", Value::List(tools.collect::<Result<_, _>>()?)));
+        }
+        let Value::Object(mut vars) = object(vars) else { return Err(String::new()) };
+        if let Some(Value::Object(more)) = asked.more {
+            // The text of a variable like `bos_token` counts as the template's, so no request may set one.
+            vars.extend(more.iter().filter(|(name, _)| !OWN.contains(&name.as_slice()) && !is_trusted(name)).cloned());
+        }
+        Ok(Value::Object(vars))
+    }
+}
+
+fn is_video(tokens: &[u32]) -> bool { tokens.iter().any(|&token| token >= PICTURES && token & VIDEO != 0) }
+
+/// Puts the tokens of the pictures where the template has its marks for them.
+fn with_pictures(speaker: &Speaker, tokens: Vec<u32>, messages: &[Message]) -> Result<Vec<u32>, String> {
+    let (still, moving) = match speaker.family {
+        Family::Qwen4 => ("<|image_pad|>", "<|video_pad|>"),
+        Family::NemoChonk => ("[IMG]", ""),
+        Family::MuseGlimmer => ("<|patch|>", "<|video|>"),
+    };
+    let mut all = messages.iter().flat_map(|message| {
+        let mut own: Vec<&(usize, Vec<u32>)> = message.pictures.iter().collect();
+        own.sort_by_key(|own| own.0);
+        own
+    });
+    let pads = [speaker.tokenizer.control(still), speaker.tokenizer.control(moving)];
+    let wrong = "the chat template doesn't show each picture once";
+    let mut out: Vec<u32> = Vec::with_capacity(tokens.len());
+    let mut tokens = tokens.into_iter().peekable();
+    // Whether the last token is the template's, and not a picture's.
+    let mut is_its = false;
+    while let Some(token) = tokens.next() {
+        if !pads.contains(&Some(token)) {
+            out.push(token);
+            is_its = true;
+            continue;
+        }
+        let (_, own) = all.next().ok_or(wrong)?;
+        // The template can have the marks around a picture, which are here already. Those of a video stand around each pair of frames.
+        let is_mark = |token: Option<&u32>| token.is_some_and(|token| own.contains(token) && speaker.tokenizer.is_control(*token));
+        if is_its && is_mark(out.last()) { out.pop(); }
+        out.extend_from_slice(own);
+        if is_mark(tokens.peek()) { tokens.next(); }
+        is_its = false;
+    }
+    if all.next().is_some() { return Err(String::from(wrong)); }
+    Ok(out)
+}

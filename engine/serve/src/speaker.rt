@@ -1,9 +1,11 @@
 #![dialect(Rust)]
 //! What the threads that read and write text need to know of the model.
 
+use crate::layout::{Asked, Layout};
 use crate::seen::Eyes;
 use chat::{Effort, Message};
 use gguf::Gguf;
+use json::Value;
 use sampling::{Extra, Settings};
 use tokenizer::Tokenizer;
 
@@ -42,6 +44,8 @@ pub struct Speaker {
     pub aliases: Vec<String>,
     /// What it sees, if it was started with its picture part.
     pub eyes: Option<Eyes>,
+    /// The chat template in place of the built-in one.
+    pub layout: Option<Layout>,
     /// Non-control tokens bucketed by their first byte (256 entries) for fast constrained decoding.
     pub first_byte: Vec<Vec<u32>>,
     /// The same tokens in the order of their bytes, each with how many of its first bytes the one before has too.
@@ -101,7 +105,7 @@ impl Speaker {
         }
         let mut last_words = Vec::new();
         tokenizer.encode(THOUGHTS_END, false, &mut last_words);
-        Some(Speaker { family, name, last_words, tokenizer, ends: all, opens, closes, tool_open, tool_close, context, settings, extra: Extra::default(), nudges: (0.0, 0.0), aliases: Vec::new(), eyes: None, first_byte, in_order })
+        Some(Speaker { family, name, last_words, tokenizer, ends: all, opens, closes, tool_open, tool_close, context, settings, extra: Extra::default(), nudges: (0.0, 0.0), aliases: Vec::new(), eyes: None, layout: None, first_byte, in_order })
     }
 
     /// Other last words for thoughts that a limit ends. None if the text is empty.
@@ -110,34 +114,49 @@ impl Speaker {
         self.tokenizer.encode(text, false, &mut self.last_words);
     }
 
-    /// The conversation's tokens, up to where the model's answer starts. `None` if the model can't be asked like that.
-    /// Qwen4's format leaves out the thoughts of earlier answers unless `keeps` is set. The others keep them.
-    pub fn conversation(&self, messages: &[Message], tools: &[String], effort: Effort, keeps: bool) -> Option<Vec<u32>> {
-        self.encode(messages, tools, effort, true, keeps)
+    /// Takes the chat template of the model's file, or another one, in place of the built-in one.
+    pub fn follow(&mut self, file: &Gguf, own: Option<&[u8]>) -> Result<(), String> {
+        let source = match own {
+            Some(own) => own,
+            None => file.text(b"tokenizer.chat_template").and_then(|key| file.bytes_if_in(key)).ok_or("the model's file has no chat template")?,
+        };
+        let token = |key: &[u8]| file.number(key).map(|own| own as u32);
+        self.layout = Some(Layout::new(source, &self.tokenizer, token(b"tokenizer.ggml.bos_token_id"), token(b"tokenizer.ggml.eos_token_id"))?);
+        Ok(())
     }
 
-    fn encode(&self, messages: &[Message], tools: &[String], effort: Effort, generate: bool, keeps: bool) -> Option<Vec<u32>> {
-        match self.family {
+    /// The conversation's tokens, up to where the model's answer starts.
+    /// Qwen4's format leaves out the thoughts of earlier answers unless `keeps` is set. The others keep them.
+    pub fn conversation(&self, messages: &[Message], tools: &[String], effort: Effort, keeps: bool, more: Option<&Value>) -> Result<Vec<u32>, String> {
+        self.encode(messages, &Asked { tools, effort, generate: true, keeps, more })
+    }
+
+    fn encode(&self, messages: &[Message], asked: &Asked) -> Result<Vec<u32>, String> {
+        if let Some(layout) = &self.layout { return layout.encode(self, messages, asked); }
+        let &Asked { tools, effort, generate, keeps, .. } = asked;
+        let made = match self.family {
             Family::Qwen4 => Some(chat::encode(&self.tokenizer, messages, tools, effort, generate, keeps)),
             Family::NemoChonk => chat::encode_nemochonk(&self.tokenizer, messages, tools, effort, None),
             Family::MuseGlimmer if effort == Effort::Off => None,
             Family::MuseGlimmer => Some(chat::encode_muse_glimmer(&self.tokenizer, messages, tools, effort, generate)),
-        }
+        };
+        made.ok_or_else(|| String::from("this model always thinks, so thinking can't be turned off"))
     }
 
     /// The conversation's tokens up to the end of its last message, an answer that the model shall go on with.
-    pub fn continued(&self, messages: &[Message], tools: &[String], effort: Effort, keeps: bool) -> Option<Vec<u32>> {
+    pub fn continued(&self, messages: &[Message], tools: &[String], effort: Effort, keeps: bool, more: Option<&Value>) -> Result<Vec<u32>, String> {
         let mut messages = messages.to_vec();
-        let last = messages.last_mut()?;
+        let wrong = "the last answer can't be continued";
+        let last = messages.last_mut().ok_or(wrong)?;
         // The templates take the space off the end, which matters here. It is put back below.
         let text = last.content.concat();
         let rest = text.trim_end();
         last.content = vec![String::from(rest)];
-        let mut tokens = self.encode(&messages, tools, effort, false, keeps)?;
-        let end = tokens.iter().rposition(|token| self.ends.contains(token))?;
+        let mut tokens = self.encode(&messages, &Asked { tools, effort, generate: false, keeps, more })?;
+        let end = tokens.iter().rposition(|token| self.ends.contains(token)).ok_or(wrong)?;
         tokens.truncate(end);
         self.tokenizer.encode(&text[rest.len()..], false, &mut tokens);
-        Some(tokens)
+        Ok(tokens)
     }
 
     /// Whether the conversation's tokens end inside the model's thoughts.
@@ -145,7 +164,9 @@ impl Speaker {
         if self.family == Family::MuseGlimmer {
             return false;
         }
-        tokens.last() == Some(&self.opens)
+        // Some templates have a line's end after the mark.
+        let last = tokens.iter().rev().find(|&&token| self.layout.is_none() || !self.tokenizer.bytes(token).iter().all(|byte| byte.is_ascii_whitespace()));
+        last == Some(&self.opens)
     }
 
     /// The tokens of a text that the model shall continue. Marks in it count as plain text.

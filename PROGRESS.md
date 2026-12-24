@@ -48,7 +48,7 @@ The project and its repository are called **Rattlesnake** (owner, 2026-12-20). T
 - Before: `Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf` (24.4430 GiB: Q8_0 13.86 GiB, Q6_K 10.49 GiB, Q5_K 0.07 GiB, F32 0.01 GiB, inventory in `docs/inventory/muse_glimmer_unsloth.txt`). It was on `/mnt/Stuff` and is in the home folder's trash since 2026-12-22. The engine still reads it.
 - `Muse-Glimmer-1.5-30B-NVFP4.gguf` lies there too. The engine can't read it (`docs/FEATURES.md` 2.15).
 - `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (1.7546 GiB, 81 tensors, arch `dflash` DFlash2 variant: Q4_K, BF16, F32; optional speculative draft)
-- `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` (3.5882 GiB, 810 tensors, arch `clip`; deferred to v2)
+- `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` (3.5882 GiB, 810 tensors, arch `clip`; read with `--mmproj` since 2026-12-24)
 
 These are a header read only, not the full Milestone 0 inventory or mismatch report.
 
@@ -105,6 +105,8 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-24 | Several models with `--models`, and Ollama's form | **Built**, branch `features-2026-12-24` | `check_router.py` 133 checks with programs that act as models. Qwen4 and Muse Glimmer: `check_models.py` all ok |
 | 2026-12-24 | Qwen4 sees pictures and video frames (`--mmproj`) | **Done**, branch `features-2026-12-24` | Rows off by 7.7e-6 at most from the official code. 0.19 s for 91 tokens on the 3060 Ti. The long accuracy checks for the round are open |
 | 2026-12-24 | Plan without loading, automatic context, weight check, live page, logs, commands | **Done**, branch `features-2026-12-24` | See the entries of that day |
+| 2026-12-24 | 13 more weight formats (Q4_0 to Q5_1, Q2_K, Q3_K, IQ1 to IQ3) | **Done**, branch `features-2026-12-24` | Bit-exact with ggml on the processor, and both cards pass |
+| 2026-12-24 | NemoChonk and Muse Glimmer see pictures, Muse Glimmer also video frames | **Done**, branch `features-2026-12-24` | Rows within 1.7e-5 (NemoChonk) and 1.7e-4 (Muse Glimmer) of the official code |
 
 ## Open issues / blockers (2026-12-24)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -120,7 +122,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-24)
-Rounds 2 to 7 of the feature plan are built on `features-2026-12-24`, but for the pictures of NemoChonk and Muse Glimmer. Next: those, then more weight formats and embeddings (round 9). Several answers at once (round 8) only if waiting times show a need.
+Rounds 2 to 7 of the feature plan are built on `features-2026-12-24`, with pictures for all three models and 13 more weight formats. Next: embeddings (the rest of round 9). Several answers at once (round 8) only if waiting times show a need.
 
 Before that day:
 
@@ -923,3 +925,18 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
 - **Commands** (`engine/aids`), tried by hand. `rattlenode check` on Muse Glimmer: 731 tensors, 14.6 GiB in 3.3 s, 0 broken.
 - **Templates:** `engine/template` renders 88 of 92 local templates as jinja2 does, and jinja2 can't render the other 4. The program doesn't use it yet.
 - **Not checked:** the long accuracy checks, and the speed without pictures compared with before.
+
+### Thirteen more weight formats (2026-12-24)
+- **Built:** Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S, on the processor (`engine/kernels/src/groups.rt`) and the cards (`engine/gpu/shim/formats.h`). The IQ tables are made by `tools/make_grids.py`. Layouts in `docs/FORMATS.md`.
+- **Checks:** `tools/check_kernels.py` on the processor: 61 ok, bit-exact with ggml. On each card (`CLOSE=1 SPLIT=1`): 84 ok. `tools/check_experts.py` for Q4_0, Q5_1, Q2_K, Q3_K, IQ2_XXS, IQ3_S and IQ1_S: 168 ok.
+- **Speed:** the new formats run at 1.6 to 10.5 billion weights a second on the processor. They are simpler and slower than the common ones.
+- **Size:** the program grew from 24.4 to 32.2 MB.
+- **Whole models in the formats:** Two whole models gave sensible answers on both cards: Qwen4 in Q2_K wrote 60.9 tokens/s, and Muse Glimmer 1.5 in Q3_K_S 9.9 tokens/s (read 93.3/s), slower than in Q4_K_XL (about 25). The files were made with llama-quantize from the local files and deleted afterwards
+
+### Pictures for NemoChonk and Muse Glimmer (2026-12-24)
+- **Built:** `engine/sight/src/nemochonk.rt` and `muse_glimmer.rt`, the chat formats' places for pictures, and `engine/serve/src/seen.rt`. `--mmproj` works for all three models. Muse Glimmer also takes video frames, as pairs of at most 144 rows with the time before each. NemoChonk sees only pictures, and a video gets status 400.
+- **Against the official code:** `tools/check_sight_nemochonk.py`: the final rows are off by 1.7e-5 on the processor and 1.4e-5 on either card. `tools/check_sight_muse_glimmer.py`: 3.7e-5 to 1.7e-4. Its limit is 1e-5 up to layer 30 and 3e-4 after, since changing the official code's own numbers by 3e-7 moves its rows by up to 2.7e-4.
+- **Answers:** `tools/check_seeing.py` (new options `--thinks` and `--no-video`): all ok for NemoChonk and Muse Glimmer (shapes left and right, words, digits, colors, two pictures, a later question, all request forms, and videos for Muse Glimmer).
+- **Speed:** Qwen4 0.19 s on a card for 91 rows. NemoChonk 1.1 s for 504x308 and 3.7 s for 840x504 on the 3060 Ti (4.8 s on the P100). Muse Glimmer 1.8 s for 306 rows and 6.4 s for 1,024 (P100: 3.0 and 10.1 s). The processor alone needs about 30 s (NemoChonk, 208 rows) to 73 s (Muse Glimmer, 306 to 414 rows). All were measured before the attention kernel stopped calculating each share once per column.
+- **Not settled:** Muse Glimmer's order of the position table isn't proven against the official code, since `transformers` scrambles pictures that aren't square. We follow llama.cpp's reading, and it answers questions about such pictures correctly.
+- **Not tried:** the picture file in `Q4_K_M`, which has `Q4_1` matrices.

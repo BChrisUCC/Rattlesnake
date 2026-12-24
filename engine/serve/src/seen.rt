@@ -72,8 +72,8 @@ impl Tower {
 }
 
 pub enum Shown {
-    /// The bytes of a PNG or JPEG picture.
-    Picture(Vec<u8>),
+    /// The bytes of a PNG or JPEG picture, and whether few rows are enough.
+    Picture(Vec<u8>, bool),
     /// Those of each frame, and how many there are in a second.
     Video(Vec<Vec<u8>>, f64),
 }
@@ -124,7 +124,8 @@ pub fn take(speaker: &Speaker, shown: &Shown, all: &mut Vec<Seen>) -> Result<Vec
     let say = |text: &str, out: &mut Vec<u32>| speaker.tokenizer.encode(text, false, out);
     let muse = speaker.family == Family::MuseGlimmer;
     match shown {
-        Shown::Picture(bytes) => {
+        Shown::Picture(bytes, is_small) => {
+            let most = if *is_small { eyes.most.min(SMALL) } else { eyes.most };
             let (before, after) = match speaker.family {
                 Family::Qwen4 => ("<|vision_start|>", "<|vision_end|>"),
                 Family::NemoChonk => ("", "[IMG_END]"),
@@ -133,13 +134,13 @@ pub fn take(speaker: &Speaker, shown: &Shown, all: &mut Vec<Seen>) -> Result<Vec
             mark(before, &mut out);
             let own = read(bytes)?;
             if speaker.family == Family::NemoChonk {
-                let own = nemochonk::fitted(&own, eyes.most).ok_or(WRONG_SHAPE)?;
+                let own = nemochonk::fitted(&own, most).ok_or(WRONG_SHAPE)?;
                 let (high, wide) = (own.height as usize / nemochonk::STEP, own.width as usize / nemochonk::STEP);
                 let bytes: Vec<u8> = own.rgb.iter().flat_map(|value| value.to_le_bytes()).collect();
                 // Each line but the last ends with a row of its own. The places of this model are counted, so the rows are as good as one line.
                 add(eyes, Image::Colours(own), &[&bytes[..], &(wide as u32).to_le_bytes()].concat(), 1, high * (wide + 1) - 1, 0, all, &mut out)?;
             } else {
-                pixels(eyes, fitted(muse, &own, eyes.most)?, None, muse, all, &mut out)?;
+                pixels(eyes, fitted(muse, &own, most)?, None, muse, all, &mut out)?;
             }
             mark(after, &mut out);
         }
@@ -166,6 +167,18 @@ pub fn take(speaker: &Speaker, shown: &Shown, all: &mut Vec<Seen>) -> Result<Vec
         }
     }
     Ok(out)
+}
+
+/// The most rows of a picture with `"detail": "low"`.
+const SMALL: usize = 128;
+
+/// OpenAI's `detail` of a picture. All others are seen as large as the server lets them be.
+pub fn is_small(detail: Option<&Value>) -> Result<bool, String> {
+    match detail.map(|own| own.text().unwrap_or(b"")) {
+        Some(b"low") => Ok(true),
+        None | Some(b"auto" | b"high" | b"original") => Ok(false),
+        _ => Err(String::from("a picture's `detail` has to be low, high, original or auto")),
+    }
 }
 
 const WRONG_SHAPE: &str = "a picture is empty or far too long for its width, or the other way round";

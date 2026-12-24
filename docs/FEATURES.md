@@ -8,9 +8,9 @@ The rule stays: a field works and has a check, or it is refused with a clear mes
 
 | State | Features | Meaning |
 |---|---|---|
-| Works | 158 | Here |
-| Partly | 17 | A part is here, the note says which |
-| Missing | 127 | Could be built |
+| Works | 161 | Here |
+| Partly | 16 | A part is here, the note says which |
+| Missing | 125 | Could be built |
 | Dropped | 3 | The owner decided against models that guess ahead on 2026-12-22, and asked for them on 2026-12-24. 7.7, 7.8, 7.10 and 7.11 weren't judged again |
 | Doesn't fit | 17 | Needs other hardware, several computers or another system than the specification names |
 
@@ -24,8 +24,8 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 3 | Chats on disk | 3 | Done, but for some | Chats survive a restart since 2026-12-23. The rest is about sharing and choosing files |
 | 4 | Loading and switching models | 11 | Mostly done. Placing single tensors is missing | Three models, and changing between them needed a restart |
 | 5 | Several requests at once | 11 | Not begun | The largest change to the engine. Helps only when several programs ask at once |
-| 6 | Pictures, sound and embeddings | 18 | Pictures work with Qwen4, also video frames. NemoChonk and Muse Glimmer are in work, embeddings not begun | A new part for each model. Embeddings need a further model |
-| 7 | More models and formats | 27 | Not begun | One at a time, each with the full accuracy checks |
+| 6 | Pictures, sound and embeddings | 17 | Pictures work with all three models, video frames with Qwen4 and Muse Glimmer. Embeddings not begun | A new part for each model. Embeddings need a further model |
+| 7 | More models and formats | 25 | 13 more weight formats are read. The rest is not begun | One at a time, each with the full accuracy checks |
 | 8 | Watching and running it | 10 | Partly: the live page, logs, crash reports and numbers | Useful once other people or computers use it |
 | 9 | Apps and tools | 16 | Partly: the commands `doctor`, `cards`, `model`, `check`, `setup`, `service` and `completion` | Not part of the engine itself. Other programs already do much of it |
 | 10 | Adapters | 8 | Not begun | Only useful with adapters made for these three models, which nobody has looked for yet |
@@ -70,8 +70,8 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 2.9 | F32, F16, BF16 | llama.cpp, vLLM, SGLang, TensorRT-LLM | Works |  |  |
 | 2.10 | Q8_0, Q6_K, Q5_K, Q4_K | llama.cpp, Strata, KoboldCpp, Ollama, Frink | Works |  |  |
 | 2.11 | IQ4_NL, IQ4_XS, MXFP4 | llama.cpp, Frink | Works |  |  |
-| 2.12 | Q2_K, Q3_K, Q4_0, Q4_1, Q5_0, Q5_1 | llama.cpp, KoboldCpp, Ollama, Frink | Missing | 7 | Small job for each: a processor and a card kernel |
-| 2.13 | IQ1 to IQ3 | llama.cpp, Frink | Missing | 7 |  |
+| 2.12 | Q2_K, Q3_K, Q4_0, Q4_1, Q5_0, Q5_1 | llama.cpp, KoboldCpp, Ollama, Frink | Works |  | On the processor and the cards (`docs/FORMATS.md`) |
+| 2.13 | IQ1 to IQ3 | llama.cpp, Frink | Works |  | IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S, on the processor and the cards |
 | 2.14 | Ternary formats (TQ1_0, TQ2_0, PTQ1_0) | llama.cpp, Frink | Missing | 7 |  |
 | 2.15 | NVFP4, FP8, MXFP8 | vLLM, SGLang, TensorRT-LLM | Missing | 7 |  |
 | 2.16 | GPTQ, AWQ, bitsandbytes, compressed-tensors | vLLM, SGLang, TensorRT-LLM | Missing | 7 |  |
@@ -331,11 +331,11 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 ## 16. Pictures, sound and video
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
-| 16.1 | Pictures in the prompt | llama.cpp, Strata, Basalt, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Ollama, LM Studio, Frink | Partly | 6 | Qwen4 with `--mmproj`, in every form of request and with `--image`. Not yet NemoChonk and Muse Glimmer |
+| 16.1 | Pictures in the prompt | llama.cpp, Strata, Basalt, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Ollama, LM Studio, Frink | Works |  | All three models with `--mmproj`, in every form of request and with `--image` |
 | 16.2 | Several picture sizes and limits | llama.cpp, vLLM | Partly | 6 | `--image-max-tokens`, for all requests alike. `detail` of a request isn't read |
 | 16.3 | Remembered pictures | vLLM, SGLang, TensorRT-LLM, llama.cpp | Works |  | The rows of the last pictures, up to 256 MB of RAM |
 | 16.4 | The picture part on another card or the processor | llama.cpp, Strata | Works |  | `--mmproj-device auto\|cpu\|N` |
-| 16.5 | Video in the prompt | llama.cpp, vLLM, SGLang, NInfer | Partly | 6 | Qwen4, as frames in vLLM's form (`data:video/jpeg;base64,FRAME,FRAME`) with `fps`. No video files |
+| 16.5 | Video in the prompt | llama.cpp, vLLM, SGLang, NInfer | Partly | 6 | Qwen4 and Muse Glimmer, as frames in vLLM's form (`data:video/jpeg;base64,FRAME,FRAME`) with `fps`. No video files, and NemoChonk sees only pictures |
 | 16.6 | Sound in the prompt | llama.cpp, vLLM, SGLang, LiteRT-LM | Missing | 6 |  |
 | 16.7 | PDF and office files | Basalt, LM Studio, TextGen, Infernix | Missing | 9 |  |
 | 16.8 | Speech to text | llama.cpp, vLLM, KoboldCpp, LocalAI, mistral.rs | Missing | 6 |  |

@@ -78,15 +78,16 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Small settings | llama.cpp's and vLLM's further request fields: samplers, limits, what comes back, and the pages about the server. Unknown fields are refused |
 | Chats and answers | Chats saved under a name, `cache_salt`, `cache_control`, kept and background answers of the Responses form, a clean ending |
 | Several models | `--models FILE`: one model at a time, each in a program of its own. Checked with Qwen4 and Muse Glimmer (`tools/check_models.py`) |
-| Pictures | Qwen4 sees PNG and JPEG pictures and the frames of videos, with the picture part that belongs to it (`--mmproj`). It takes 0.19 s for 91 tokens of a picture on the 3060 Ti. NemoChonk and Muse Glimmer: in work |
+| Pictures | All three models see PNG and JPEG pictures, and Qwen4 and Muse Glimmer also the frames of videos, each with the picture part that belongs to it (`--mmproj`). Qwen4 takes 0.19 s for 91 tokens of a picture on the 3060 Ti |
+| Weight formats | 13 more: Q4_0 to Q5_1, Q2_K, Q3_K and IQ1 to IQ3, on the processor and the cards (`docs/FORMATS.md`) |
 | Loading | `--show-plan`, `--first-blocks`, `--ctx-size auto` |
 | Watching | A live page at `/`, `/numbers`, `/experts`, `/openapi.json`, logs and crash reports |
 | Commands | `rattlenode doctor`, `cards`, `model`, `check`, `setup`, `service`, `completion` |
 
 ## Still to do
 **Optional next, not decided**
-- `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 158 are here, 17 partly, and 127 are missing and could be built, in 11 groups with a proposed order.
-- Planned, see `docs/FEATURES.md`: several answers written at once, pictures for NemoChonk and Muse Glimmer, more weight formats and embeddings.
+- `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 161 are here, 16 partly, and 125 are missing and could be built, in 11 groups with a proposed order.
+- Planned, see `docs/FEATURES.md`: several answers written at once and embeddings.
 - A license for the public repository.
 - Run updated `tools/check_unsloth.py` against Unsloth Studio's Python environment (`check_server.py` passes 44 of 44 on all three models with the run scripts' contexts, 2026-12-23).
 - Draft models for all three models: the owner wants them in the plan since 2026-12-24 (before, on 2026-12-22, they were ruled out). Qwen4's and Muse Glimmer's are built. NemoChonk's would gain nothing (calculated, `docs/SPEEDUPS.md`).

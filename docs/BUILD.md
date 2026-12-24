@@ -231,7 +231,10 @@ tools/build.sh //tests/router/... && tools/capped.sh 4G python3 tools/check_rout
 tools/capped.sh 57G python3 tools/check_models.py bazel-bin/app/rattlenode QWEN4_SHARD1 MUSE_GLIMMER.gguf   # two real models, and nvidia-smi
 tools/build.sh //engine/pictures //tests/pictures:check && python3 tools/check_pictures.py bazel-bin/tests/pictures/check   # needs numpy, libturbojpeg, cjpeg
 tools/build.sh //tests/sight:see && tools/capped.sh 16G ref/.venv/bin/python tools/check_sight.py bazel-bin/tests/sight/see MMPROJ [CARD]   # Qwen4's picture part against the official code
+tools/build.sh //tests/sight:see_nemochonk && tools/capped.sh 16G ref/.venv/bin/python tools/check_sight_nemochonk.py bazel-bin/tests/sight/see_nemochonk MMPROJ [CARD]   # NemoChonk's
+tools/build.sh //tests/sight:see_muse_glimmer && tools/capped.sh 16G ref/.venv/bin/python tools/check_sight_muse_glimmer.py bazel-bin/tests/sight/see_muse_glimmer MMPROJ [CARD]   # Muse Glimmer's
 tools/capped.sh 58G python3 tools/check_seeing.py bazel-bin/app/rattlenode QWEN4_SHARD1 MMPROJ   # questions about drawn pictures and videos
+# For NemoChonk add --thinks --no-video after MMPROJ, for Muse Glimmer --thinks.
 ```
 
 ## Other checks and tools
@@ -249,6 +252,7 @@ tools/check_unsloth.py [ADDRESS]                 # a running server through Unsl
 tools/bench.sh [qwen4] [nemochonk]               # the CPU, each card and both, about 20 minutes
 tools/gpu_speed.sh                               # the cards' matrix products on random blocks
 ref/.venv/bin/python tools/make_classes.py       # writes engine/tokenizer/src/classes.rt again
+ref/.venv/bin/python tools/make_grids.py [GGUF_PY_FOLDER]   # writes the IQ tables: engine/kernels/src/grids.rt and engine/gpu/shim/grids.h
 ```
 `tools/explain_partings.py`, `explain_nemochonk.py`, `explain_kv.py` and `explain_kv_nemochonk.py` look for the reason where a run parts from the official code or
 from an FP32 cache. Each says at its top which folders it takes. `tools/serve.sh` is the common part of the three run scripts.
