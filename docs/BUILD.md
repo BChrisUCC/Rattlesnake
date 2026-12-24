@@ -63,6 +63,7 @@ python3 tools/check_docs.py                      # crate-table completeness, PRO
 python3 tools/features_page.py OUT.html          # a page to search and filter from the tables of docs/FEATURES.md
 bazel-bin/tests/grammar/check                    # engine/grammar unit + negative/positive fuzz suite
 bazel-bin/tests/serve/tools                      # tool-call parser + json::parse_prefix unit + 10,000 random texts for each of the two parsers
+CUDA_VISIBLE_DEVICES= bazel-bin/tests/serve/beside  # /v1/embeddings, /api/embed and /v1/rerank of a running server, with models that only pretend
 PY=ref/.venv/bin/python
 $PY tools/check_gguf.py bazel-bin/tests/gguf/dump bazel-bin/tests/gguf/fuzz 300000 QWEN4_SHARDS -- NEMOCHONK_SHARDS
 $PY tools/check_kernels.py bazel-bin/tests/kernels/rows [--speed] SHARDS

@@ -2,6 +2,7 @@
 //! The server. Each connection has a thread and brings one request.
 
 use crate::api::{Aside, Ask, Form, failure, field, quoted, string, understand, write_json};
+use crate::embed::{self, Fault};
 use crate::limits::Limits;
 use crate::ollama::{self, Turned, Turner};
 use crate::constrain::Constraint;
@@ -17,7 +18,7 @@ use http::{Head, Read as Request, bytes_of, is_local, is_word, read};
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -91,7 +92,38 @@ struct Shared {
     watch: Watch,
     /// Where each request is written down with its prompt and its answer, if the user wants that.
     prompts: Option<Mutex<watch::LogFile>>,
+    /// The most tokens of a text for the models of embeddings and of reranking, and the numbers of a vector. Asking the models would wait for them.
+    embeds_most: usize,
+    embeds_width: usize,
+    ranks_most: usize,
+    beside: Beside,
 }
+
+/// What the models of embeddings and of reranking do and did.
+#[derive(Default)]
+struct Beside {
+    running: AtomicUsize,
+    /// Requests that were answered, and their tokens: embeddings, then reranking.
+    requests: [AtomicU64; 2],
+    tokens: [AtomicU64; 2],
+}
+
+/// Counts a request as running, however it ends.
+struct Busy<'a>(&'a AtomicUsize);
+
+impl<'a> Busy<'a> {
+    fn new(own: &'a AtomicUsize) -> Busy<'a> {
+        own.fetch_add(1, Ordering::SeqCst);
+        Busy(own)
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum BesideAsk { Embeddings, OllamaEmbed, Rerank }
 
 impl Shared {
     fn waiting(&self) -> usize { self.running.lock().unwrap().iter().filter(|own| !own.begun.load(Ordering::Relaxed)).count() }
@@ -109,7 +141,9 @@ fn is_same(one: &[u8], other: &[u8]) -> bool {
 /// Takes connections until the program ends.
 #[unconfined]
 pub fn listen(listener: TcpListener, port: u16, speaker: Arc<Speaker>, jobs: Sender<Work>, numbers: Arc<Mutex<Numbers>>, keys: Vec<String>, kept: usize, ending: Arc<AtomicBool>, patience: Duration, prompts: Option<watch::LogFile>) {
-    let shared = Arc::new(Shared { running: Mutex::new(Vec::new()), speaker, numbers, port, open: AtomicUsize::new(0), answers: AtomicUsize::new(0), ending, cuts: AtomicBool::new(false), stored: Store::new(kept), keys, watch: Watch::new(), prompts: prompts.map(Mutex::new) });
+    let (embeds_most, embeds_width) = speaker.embeds.as_ref().map_or((0, 0), |own| { let own = embed::held(own); (own.most(), own.width()) });
+    let ranks_most = speaker.ranks.as_ref().map_or(0, |own| embed::held(own).most());
+    let shared = Arc::new(Shared { running: Mutex::new(Vec::new()), speaker, numbers, port, open: AtomicUsize::new(0), answers: AtomicUsize::new(0), ending, cuts: AtomicBool::new(false), stored: Store::new(kept), keys, watch: Watch::new(), prompts: prompts.map(Mutex::new), embeds_most, embeds_width, ranks_most, beside: Beside::default() });
     let own_shared = shared.clone();
     let _ = std::thread::Builder::new().spawn(move || own_shared.watch.run());
     let (own_shared, own_jobs) = (shared.clone(), jobs.clone());
@@ -150,7 +184,7 @@ pub fn listen(listener: TcpListener, port: u16, speaker: Arc<Speaker>, jobs: Sen
 fn end(shared: &Shared, jobs: &Sender<Work>, patience: Duration) {
     while !shared.ending.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(100)); }
     let since = Instant::now();
-    let left = || shared.running.lock().unwrap().len();
+    let left = || shared.running.lock().unwrap().len() + shared.beside.running.load(Ordering::SeqCst);
     if left() > 0 { watch::info(&format!("ending, once {} running and waiting requests are answered, or after {:.0} s. A second signal ends at once", left(), patience.as_secs_f64())); }
     while left() > 0 && since.elapsed() < patience { std::thread::sleep(Duration::from_millis(50)); }
     shared.cuts.store(true, Ordering::SeqCst);
@@ -273,6 +307,11 @@ fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>)
                 "/apply-template" => Some(Aside::Prompt),
                 _ => None,
             };
+            let beside_ask = match path.as_str() {
+                "/v1/embeddings" => Some(BesideAsk::Embeddings),
+                "/v1/rerank" | "/v2/rerank" | "/rerank" => Some(BesideAsk::Rerank),
+                _ => None,
+            };
             let controls = path == "/v1/chat/completions/control";
             let is_json = head.kind.map_or(false, |mut kind| {
                 let own = bytes_of(&bytes, kind);
@@ -299,7 +338,7 @@ fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>)
                 refuse(403, "only for programs on this computer")
             } else if !may {
                 (401, failure(form.unwrap_or(Form::Chat), "this server needs its API key", false))
-            } else if shared.ending.load(Ordering::SeqCst) && method == "POST" && form.is_some() {
+            } else if shared.ending.load(Ordering::SeqCst) && method == "POST" && (form.is_some() || beside_ask.is_some()) {
                 (503, failure(form.unwrap_or(Form::Chat), "the server is ending", true))
             } else if let Some(own) = path.strip_prefix("/v1/responses/").filter(|_| aside.is_none()) {
                 if head.length > 0 && !receive_body(stream, &mut bytes, &head) { return Ok(()); }
@@ -311,12 +350,13 @@ fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>)
                         let names: Vec<&str> = [&shared.speaker.name].into_iter().chain(&shared.speaker.aliases).map(|name| name.as_str()).collect();
                         (200, ollama::models(&names, architecture(&shared.speaker), shared.speaker.context, unix(), what == "ps"))
                     }
-                    ("POST", "show" | "chat" | "generate") => {
+                    ("POST", "show" | "chat" | "generate" | "embed") => {
                         // Ollama's own clients don't always name the kind of the body. A page of another address is refused above.
                         if !receive_body(stream, &mut bytes, &head) { return Ok(()); }
                         let own = &bytes[head.body..head.body + head.length];
                         if what == "show" { return respond(stream, 200, "application/json", &ollama::show(architecture(&shared.speaker), shared.speaker.context, shared.speaker.tokenizer.len(), shared.speaker.eyes.is_some())); }
                         if shared.ending.load(Ordering::SeqCst) { return respond(stream, 503, "application/json", &ollama::failure("the server is ending")); }
+                        if what == "embed" { return beside(stream, shared, BesideAsk::OllamaEmbed, own); }
                         let generates = what == "generate";
                         let asked = match ollama::turn(own, generates, shared.speaker.context) {
                             Ok(Turned::Ask(form, body)) => understand(form, &body, &shared.speaker, &shared.stored),
@@ -331,7 +371,7 @@ fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>)
                             Err(message) => (400, ollama::failure(&message)),
                         }
                     }
-                    ("POST" | "DELETE" | "HEAD", "pull" | "push" | "create" | "copy" | "delete" | "embed" | "embeddings") => (501, ollama::failure("this server doesn't load, change or delete model files, and has no embeddings")),
+                    ("POST" | "DELETE" | "HEAD", "pull" | "push" | "create" | "copy" | "delete" | "embeddings") => (501, ollama::failure("this server doesn't load, change or delete model files, and gives embeddings only at /api/embed")),
                     _ => (404, ollama::failure("nothing here")),
                 }
             } else if let Some(name) = path.strip_prefix("/chats/").filter(|_| method == "DELETE") {
@@ -359,7 +399,7 @@ fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>)
                         Err(message) => refuse(400, &message),
                     }
                 }
-            } else if form.is_some() || aside.is_some() || controls {
+            } else if form.is_some() || aside.is_some() || beside_ask.is_some() || controls {
                 let form = form.unwrap_or(if aside == Some(Aside::Count) { Form::Messages } else { Form::Chat });
                 if method != "POST" {
                     refuse(405, "use POST here")
@@ -372,6 +412,8 @@ fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>)
                         Ok(body) => (200, body),
                         Err(message) => (400, failure(form, &message, false)),
                     }
+                } else if let Some(kind) = beside_ask {
+                    return beside(stream, shared, kind, &bytes[head.body..head.body + head.length]);
                 } else if let Some(kind) = aside {
                     match crate::api::aside(kind, &bytes[head.body..head.body + head.length], &shared.speaker, &shared.stored) {
                         Ok(body) => (200, body),
@@ -398,12 +440,14 @@ fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>)
                         (200, experts(&own))
                     }
                     "/openapi.json" => (200, String::from(watch::OPENAPI)),
-                    "/metrics" => return respond(stream, 200, "text/plain; version=0.0.4", &(metrics(&shared.numbers) + &shared.watch.metrics())),
+                    "/metrics" => return respond(stream, 200, "text/plain; version=0.0.4", &(metrics(&shared.numbers) + &beside_metrics(shared) + &shared.watch.metrics())),
                     "/v1/models" => {
                         // Clients read how long a text may be from one of the last two: vLLM's name for it, and llama.cpp's.
-                        let most = shared.speaker.context;
-                        let names = [&shared.speaker.name].into_iter().chain(&shared.speaker.aliases);
-                        let all: Vec<String> = names.map(|name| format!("{{\"id\":{},\"object\":\"model\",\"created\":0,\"owned_by\":\"local\",\"max_model_len\":{most},\"meta\":{{\"n_ctx\":{most}}}}}", quoted(name))).collect();
+                        let one = |name: &str, most: usize, more: &str| format!("{{\"id\":{},\"object\":\"model\",\"created\":0,\"owned_by\":\"local\",\"max_model_len\":{most},\"meta\":{{\"n_ctx\":{most}{more}}}}}", quoted(name));
+                        let speaker = &shared.speaker;
+                        let mut all: Vec<String> = [&speaker.name].into_iter().chain(&speaker.aliases).map(|name| one(name, speaker.context, "")).collect();
+                        if speaker.embeds.is_some() { all.push(one(&speaker.embeds_name, shared.embeds_most, &format!(",\"n_embd\":{}", shared.embeds_width))); }
+                        if speaker.ranks.is_some() { all.push(one(&speaker.ranks_name, shared.ranks_most, "")); }
                         (200, format!("{{\"object\":\"list\",\"data\":[{}]}}", all.join(",")))
                     }
                     "/props" => (200, props(shared)),
@@ -538,6 +582,50 @@ fn metrics(numbers: &Arc<Mutex<Numbers>>) -> String {
         }
     }
     out
+}
+
+/// Requests and tokens of the models beside the one that writes.
+fn beside_metrics(shared: &Shared) -> String {
+    let (speaker, own) = (&shared.speaker, &shared.beside);
+    let mut out = String::new();
+    for (at, name, help, is_there) in [(0, "embedding", "embeddings", speaker.embeds.is_some()), (1, "rerank", "reranking", speaker.ranks.is_some())] {
+        if !is_there { continue; }
+        for (what, about, counts) in [("requests", "Requests answered", &own.requests), ("tokens", "Tokens read", &own.tokens)] {
+            let name = format!("rattlenode_{name}_{what}_total");
+            out.push_str(&format!("# HELP {name} {about} by the model for {help}\n# TYPE {name} counter\n{name} {}\n", counts[at].load(Ordering::Relaxed)));
+        }
+    }
+    out
+}
+
+/// Answers a request for embeddings or for reranking on this thread. The model that writes isn't asked.
+#[unconfined]
+fn beside(stream: &mut TcpStream, shared: &Shared, ask: BesideAsk, body: &[u8]) -> std::io::Result<()> {
+    let _busy = Busy::new(&shared.beside.running);
+    let speaker = &shared.speaker;
+    let (id, _) = numbered_as(shared, if ask == BesideAsk::Rerank { "rerank" } else { "embd" });
+    let mut goes_on = || !shared.cuts.load(Ordering::Relaxed) && !has_left(stream);
+    let none = |what: &str, flag: &str| Err(Fault::Asked(format!("this server has no model for {what}. Start it with {flag} FILE")));
+    let made = match (ask, &speaker.embeds, &speaker.ranks) {
+        (BesideAsk::Rerank, _, Some(own)) => embed::rerank(body, own, &speaker.ranks_name, &id, &mut goes_on),
+        (BesideAsk::Rerank, _, None) => none("reranking", "--rerank"),
+        (BesideAsk::Embeddings, Some(own), _) => embed::embeddings(body, own, &speaker.embeds_name, &mut goes_on),
+        (BesideAsk::OllamaEmbed, Some(own), _) => embed::ollama_embed(body, own, &speaker.embeds_name, &mut goes_on),
+        (_, None, _) => none("embeddings", "--embeddings"),
+    };
+    let (status, message) = match made {
+        Ok(told) => {
+            let at = (ask == BesideAsk::Rerank) as usize;
+            shared.beside.requests[at].fetch_add(1, Ordering::Relaxed);
+            shared.beside.tokens[at].fetch_add(told.tokens as u64, Ordering::Relaxed);
+            return respond_as(stream, 200, "application/json", &id, &told.body);
+        }
+        Err(Fault::Asked(message)) => (400, message),
+        Err(Fault::Ours(message)) => (500, message),
+        Err(Fault::Left) => return Ok(()),
+    };
+    let body = if ask == BesideAsk::OllamaEmbed { ollama::failure(&message) } else { failure(Form::Chat, &message, status == 500) };
+    respond_as(stream, status, "application/json", &id, &body)
 }
 
 /// Whether the client has closed the connection. After its request it has nothing more to send, so anything else that comes is ignored.
@@ -1067,9 +1155,13 @@ fn unix() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_defaul
 /// A new id for an answer, and the time.
 #[unconfined]
 fn numbered_now(shared: &Shared, form: Form) -> (String, Duration) {
+    numbered_as(shared, match form { Form::Chat => "chatcmpl", Form::Completion => "cmpl", Form::Messages => "msg", Form::Responses => "resp" })
+}
+
+#[unconfined]
+fn numbered_as(shared: &Shared, kind: &str) -> (String, Duration) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let number = shared.answers.fetch_add(1, Ordering::SeqCst);
-    let kind = match form { Form::Chat => "chatcmpl", Form::Completion => "cmpl", Form::Messages => "msg", Form::Responses => "resp" };
     // Whoever knows the id of a kept answer can read it, so that it must not be guessed from the time.
     let mut chance = [0u8; 8];
     let has_chance = std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut chance)).is_ok();
