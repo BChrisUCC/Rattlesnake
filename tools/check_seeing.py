@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Asks a server with a picture part about drawn pictures whose content is known, in every form of request.
 
-Usage: tools/check_seeing.py RATTLENODE MODEL.gguf MMPROJ.gguf [MORE OPTIONS OF THE SERVER]
+Usage: tools/check_seeing.py RATTLENODE MODEL.gguf MMPROJ.gguf [--thinks] [--no-video] [MORE OPTIONS OF THE SERVER]
+
+--thinks is for a model that always thinks (Muse Glimmer and NemoChonk), --no-video for one that sees only pictures (NemoChonk).
 """
 import base64, json, struct, subprocess, sys, time, urllib.error, urllib.request, zlib
 
@@ -136,7 +138,7 @@ def main():
             "a video's address": [{"type": "video_url", "video_url": {"url": "http://127.0.0.1:1/x.mp4"}}],
             "a web address": [{"type": "image_url", "image_url": {"url": "http://127.0.0.1:1/x.png"}}], "a file": [{"type": "image_url", "image_url": {"url": "file:///etc/hostname"}}],
             "no picture": [picture(b"hello")], "half a picture": [picture(WORDS[:len(WORDS) // 2])], "bad base64": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,@@@"}}],
-            "a strip": [picture(Drawing(3000, 4).png())],
+            **({} if THINKS or NO_VIDEO else {"a strip": [picture(Drawing(3000, 4).png())]}),
         }.items():
             status, text, _ = chat(parts + [words("What is it?")])
             say(status == 400, f"{name} is refused: {text[:150]}")
