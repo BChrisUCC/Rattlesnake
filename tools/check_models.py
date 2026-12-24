@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory() as folder:
             if s != 200: check(f'change {turn + 1}', False, (s, a, log[-5:])); break
             text = a['choices'][0]['message']; now = memory()
             check(f'change {turn + 1} to {name}: {times[-1]:.1f} s with the answer, {swapped()} KiB of it in swap, whole computer {now[1] - before[1]:+.0f} MB', text == first.setdefault(name, text) and loaded()[:1] == [name] and programs() == '1' and swapped() == 0, (text, first[name], loaded(), programs()))
-        s, a = chat('brief'); check('a set of settings', s == 200 and a['usage']['completion_tokens'] <= 5 and a['model'] in ('qwen', 'brief'), a); s, a = chat('first'); check('another name', s == 200 and a['choices'][0]['message'] == first['qwen'], a)
+        s, a = chat('brief', max_tokens=None); check('a set of settings', s == 200 and a['usage']['completion_tokens'] <= 5 and a['model'] in ('qwen', 'brief'), a); s, a = chat('first'); check('another name', s == 200 and a['choices'][0]['message'] == first['qwen'], a)
         s, a = chat('other'); check('refuses an unknown one', s == 404 and 'muse' in a['error']['message'], a)
         # Ollama's form.
         s, a = ask('/api/tags'); check('Ollama: the list', s == 200 and [m['name'] for m in a['models']] == ['qwen', 'first', 'muse', 'brief'], a); check('Ollama: the loaded one', [m['name'] for m in ask('/api/ps')[1]['models']] == ['qwen', 'first', 'brief'] and 'version' in ask('/api/version')[1], ask('/api/ps'))
