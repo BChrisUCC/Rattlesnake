@@ -6,7 +6,7 @@ Ordered by value for the work. Sketches for unbuilt items are **not compiled or 
 | # | Technique | Speeds up | Size of job | Status (2026-12-23) |
 |---|---|---|---|---|
 | 1 | Keep the conversation between requests | Time to first token in chats | Small | **Done** (`71f7efa`, `engine/reuse` + `saved.rt`; TTFT 0.7–0.8 s on 7k–10k chats) |
-| 2 | Draft with Qwen4's own MTP layer | Writing | Large | **Measured, not built** (2026-12-24: it can pay since passes of 2 tokens take 17.2 instead of 21.9 ms, see "What drafting can gain") |
+| 2 | Draft with Qwen4's own MTP layer | Writing | Large | **Done**, on in `run-qwen4.sh` (2026-12-24, 80 → 101 tok/s on average over six questions, section 2) |
 | 3 | Draft by looking up earlier text | Writing that repeats its input | Small, after 2's verify loop | **Done** (`528de3c` + adaptive EWMA/cooldown; Qwen4 58.4 → 91–98 tok/s on code repeats, automatic backoff on free text) |
 | 4 | Integer Tensor Cores for the experts | Reading, on the 3060 Ti | Medium | **Done** (`4a40c68`: `Q4_K` and `Q5_K`, with no measurement of their own; `8853998`: `MXFP4`, 2.5× on card 0, NemoChonk +34–36% prefill). Qwen4's `IQ4_XS` and `Q6_K` experts still use FP32 |
 | 5 | Larger batches | Reading long prompts | A test run | **Done** (`8853998`, default raised to `1024`: Qwen4 615.5 tok/s, NemoChonk 370.7 tok/s at 8k). `2048` tried 2026-12-22: NemoChonk 435 → 507 tok/s at 8k, now its default; Qwen4 loses 7 to 9% at 2,000 to 3,000 tokens, since the cards then take turns, so it stays at `1024` |
@@ -104,6 +104,16 @@ Working references:
 boundaries round differently, so use the tie rule of `tools/ties.py`.
 
 ## 2. Draft with Qwen4's own MTP layer
+
+**Built on 2026-12-24** (`engine/cards/src/qwen4_drafter.rt`, `--draft model`). Numbers in `docs/BENCHMARKS.md`. What differs from the plan below:
+- **No second pass after a wrong token.** A pass of up to 9 tokens leaves the inputs of the recurrent layers, the table's convolution and the indexer's sums on the card (13 MB). To forget tokens, the state goes back to the snapshot and takes the
+  right tokens' inputs again (`Cards::redo`). That needs no products and no experts. `ngram` uses it too.
+- **The drafter's memory** has 8,192 tokens. Of a prompt it reads the last 1,024. When it is full, it forgets the first half. A chat that comes back from RAM or the drive starts with an empty one.
+- **Only common tokens are guessed:** the first quarter of the output matrix has 98% of the tokens in English, German and code, and its scores take 0.4 instead of 1.4 ms. If over 15% of a text's tokens are others, the whole matrix is used.
+- **How many tokens to check** follows from the drafter's chances, corrected by how often it was right lately.
+- A guess takes 1.4 ms, two take 2.7. Of one, attention is 0.34, the scores 0.39, the join of its inputs 0.20 and its experts 0.18 (measured with waits between). Its `Q5_K` products have no kernels of their own; `Q8_0` copies might save 0.3 ms, about 1.5%.
+
+The plan was:
 
 Your GGUF already has it: block 40 and the `blk.40.nextn.*` tensors (`qwen4exp.nextn_predict_layers = 1`).
 `engine/qwen4/src/config.rt` subtracts it from the block count. No download is needed.
@@ -238,6 +248,7 @@ The owner wants drafting for all models in the plan since 2026-12-24. This is th
 | JSON list | 1.95, ×1.15 | 3.27, ×1.24 | 1.54, ×0.81 | 1.74, ×0.57 |
 | German | 1.68, ×0.99 | 2.22, ×0.84 | 1.45, ×0.76 | 1.48, ×0.49 |
 
+- **Qwen4's is built now** (section 2). The measured gain is 6 to 48% with 2 drafted tokens.
 - **NemoChonk:** it would write slower on every question, even with a free drafter. Not worth building unless passes of two tokens get much faster.
 - **Since then (2026-12-24)** passes of 2 tokens take 17.2 ms on Qwen4 and 31.7 on NemoChonk (`docs/KERNEL_PLAN.md`, section 0c). With 1 drafted token and a free drafter that makes ×1.26 for code, ×1.31 for the explanation and ×1.44 for JSON on Qwen4, and about
   ×0.98, ×0.94 and ×1.05 on NemoChonk (calculated). On Qwen4 a drafter would take about 2 ms (a guess), and a wrong token must not cost a second pass, so the state after each token has to be kept on the card.

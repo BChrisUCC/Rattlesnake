@@ -170,14 +170,14 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 ## 7. Guessing tokens ahead
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
-| 7.1 | Guesses from earlier text (n-gram) | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, Basalt | Works |  | `--draft ngram`, on in the run scripts of Qwen4 and Muse Glimmer |
+| 7.1 | Guesses from earlier text (n-gram) | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, Basalt | Works |  | `--draft ngram`, on in the run script of Muse Glimmer |
 | 7.2 | Guess length that adapts | llama.cpp, Strata, Infernix, Basalt | Works |  |  |
 | 7.3 | Guesses from other requests and from saved files | llama.cpp, vLLM | Missing | 11 |  |
 | 7.4 | Guesses while a grammar limits the answer | llama.cpp, vLLM, Frink | Missing | 11 | Paused today |
 | 7.5 | Guesses that keep the same odds when drawing at random | llama.cpp, vLLM, SGLang, Strata | Works |  | A guess counts only if it is what would be drawn |
 | 7.6 | Counts of guesses that were right | llama.cpp, vLLM, SGLang, Basalt | Works |  | In `/metrics` |
 | 7.7 | A small second model | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, LM Studio | Dropped |  |  |
-| 7.8 | The model's own guessing layer (MTP) | llama.cpp, Strata, Basalt, vLLM, SGLang, KTransformers, ik_llama.cpp | Dropped |  |  |
+| 7.8 | The model's own guessing layer (MTP) | llama.cpp, Strata, Basalt, vLLM, SGLang, KTransformers, ik_llama.cpp | Partly |  | Qwen4's, `--draft model`, on in its run script. NemoChonk's would gain nothing |
 | 7.9 | Trained guessing models (EAGLE, DFlash, DSpark, Medusa) | llama.cpp, Strata, Basalt, vLLM, SGLang, TensorRT-LLM, Infernix | Partly |  | Muse Glimmer's `dflash` file, `--draft model`, off by default |
 | 7.10 | Guesses as a tree | vLLM, SGLang, TensorRT-LLM | Dropped |  |  |
 | 7.11 | Training a guessing model | vLLM, SGLang | Dropped |  |  |

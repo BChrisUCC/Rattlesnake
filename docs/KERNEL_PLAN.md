@@ -149,7 +149,7 @@ A pass of 2 tokens took 1.7 times as long as one of 1 on Qwen4 and 1.9 times on 
 | Scores copied while the card makes the others | 18.1 to 17.2 ms | **Kept**, the same bits |
 | Experts grouped as for 64 tokens | 45 ms | **Dropped** |
 
-**What is left** of the 4.5 ms that a second token costs: about 2.1 ms are its experts on the cards, and 1 ms those on the processor.
+**What is left** of the 4.5 ms that a second token costs: about 2.1 ms are its experts on the cards, and 1 ms those on the processor. A wrong draft costs no second pass on Qwen4 since the same day (`docs/SPEEDUPS.md`, section 2).
 
 ## 1. Baseline (measured)
 

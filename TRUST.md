@@ -80,6 +80,9 @@ trust.
 - **`Q8_0` products of 2 to 5 vectors** (`multiply_q80split_few`): the contracts are those of `shim_multiply`. `tools/probe/fewq8probe.cu` finds the bits of one vector at a time on both cards, in six shapes.
 - **Muse Glimmer's drafter** (`shim_draft_*`, `engine/gpu/shim/muse_draft.cu`): the contracts cover devices and sizes. The attention may also overwrite the rest of `out` behind the results.
   There is no kernel test. A wrong draft can only cost time, since the big model checks each token. That it drafts well is measured (about as many right tokens as llama.cpp), not proved.
+- **Qwen4's drafter** (`engine/cards/src/qwen4_drafter.rt`) runs on the kernels of the other blocks and on two new ones, `shim_copy_part` and `shim_pair_up`, whose contracts cover devices and sizes. That the places of a copy don't overlap
+  is only a rule for the caller. As with Muse Glimmer, a wrong draft can only cost time.
+- **Forgetting a wrong draft on Qwen4** (`Cards::redo`, `engine/cards/src/pass.rt`): the recurrent state goes back to the snapshot and takes the right tokens' inputs again. This is tested (`WRONG=3` with `tests/cards:check`), not proved.
 - **Copies that start early** (`shim_early_begin`, `shim_early_copy`, `shim_early_end`, `shim_early_floats`; `Buffer::start_read` and the like):
   the contracts cover the range in the buffer and that the length stays, and the shim refuses a place past the 8, more than 1 MiB, and an end with
   another length than the copy's. That nothing writes to a buffer while it is copied depends on the order of the calls in `engine/cards/src/room.rt`,

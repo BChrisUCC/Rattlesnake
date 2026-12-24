@@ -11,7 +11,7 @@ draft=${DRAFT:-${DRAFT_DEFAULT:-none}}
 draft_k=${DRAFT_K:-${DRAFT_K_DEFAULT:-4}}
 threads=${THREADS:-8}
 drafter=()
-[ "$draft" != model ] || drafter=(--draft-model "$DRAFT_MODEL")
+[ "$draft" != model ] || [ -z "$DRAFT_MODEL" ] || drafter=(--draft-model "$DRAFT_MODEL")
 disk_shown=off
 disk=()
 if [ -n "$CACHE_DISK" ]; then

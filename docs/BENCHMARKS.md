@@ -321,6 +321,25 @@ Qwen4 through the server, `--draft ngram --draft-k 4`, greedy, always the same t
 | Arithmetic, 160 | 80.4 | 62.8 | 67.7 | **80.5** |
 | Code, explanation, story, JSON, German, 160 | 79–83 | 71–80 | 73–78 | 75–84 |
 
+**Qwen4's own drafter (2026-12-24, `--draft model --draft-k 2`, on in `run-qwen4.sh`)**, branch `qwen4-mtp-2026-12-24`, through the server, `--ctx-size 262144`, greedy, 0 bytes in swap. All answers are the same texts with and without:
+
+| Question | Without | With, 1 drafted at most | **2** | 3 | 5 |
+|---|---|---|---|---|---|
+| Code, 160 tokens | 77.4 | 90.4 | **97.7** | 95.7 | 92.2 |
+| Explanation, 160 | 81.5 | 93.0 | **98.7** | 98.1 | 90.0 |
+| Story, 160 | 82.5 | 97.5 | **99.0** | 95.4 | 93.3 |
+| Arithmetic, 160 | 80.3 | 96.0 | **118.7** | 124.5 | 115.7 |
+| JSON, 160 | 81.2 | 105.8 | **108.9** | 110.6 | 105.8 |
+| German, 160 | 79.4 | 87.3 | **84.5** | 81.7 | 79.0 |
+| Code given back with a change, 700 (78.8 without, 119.6 with `ngram`) | 78.8 | | **125.7** | | |
+| Find a mistake in code, 400 | 77.5 | | **103.6** | | |
+| Explain code and quote it, 400 | 78.3 | | **112.8** | | |
+| The six questions after about 4,250 tokens of text | 75–77 | | **81–109** | | |
+
+- The column with 1 was measured before the drafter's chances were corrected by how often it was right.
+- Reading 1,231 to 4,295 tokens is about 2 to 5% slower. The slots for experts stay the same (3,118 and 4,352), and card 1 uses 12.0 GB.
+- With `ngram` alone, which needs only 3 equal tokens again: code 119.6, the six questions 78 to 84.
+
 ## Muse Glimmer 1.5 (30B, `UD-Q6_K_XL`, 24.44 GiB) — 2026-12-21
 
 **Note (2026-12-23):** the run script has used the `UD-Q4_K_XL` file above since 2026-12-22, from the NVMe drive.

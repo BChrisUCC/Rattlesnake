@@ -118,7 +118,7 @@ tools/gpu_profile.sh 21 150 250   # with //tests/cards:write built and a text as
 The kernels alone, on card 0 or 1 (`DEVICE`). `SPLIT` stores Q8_0 as the engine does. `CLOSE` allows that several vectors at once
 round differently (by 1e-6 of the products' sizes), which the 3060 Ti's Tensor Cores, the P100's kernels for many vectors and for Q6_K, and the kernel for one vector and Q4_K need. `RATTLE_TENSOR=0` turns those off, in
 the engine too. `RATTLE_TILES=0` turns the kernels for many vectors off, and `1` uses them for small matrices too, for tests.
-`RATTLE_OVERLAP=0` makes the two cards take turns. `RATTLE_GUESTS=0` leaves each of Muse Glimmer's blocks where it is also while many tokens are read, and with all blocks on the cards `RATTLE_GUESTS=N` lets card 0 do N of card 1's then (9). `RATTLE_PROFILE=1` prints where Muse Glimmer's time goes, also in its drafter. `RATTLE_DRAFTER_CARD=N` puts the drafter on another card than the last, and `RATTLE_DRAFT_WHOLE=1` checks all drafted tokens instead of only the likely ones. `SCORES=FILE` lets `tests/cards:write` save the scores, to compare two runs, and
+`RATTLE_OVERLAP=0` makes the two cards take turns. `RATTLE_GUESTS=0` leaves each of Muse Glimmer's blocks where it is also while many tokens are read, and with all blocks on the cards `RATTLE_GUESTS=N` lets card 0 do N of card 1's then (9). `RATTLE_PROFILE=1` prints where Muse Glimmer's time goes, also in its drafter, and how long each of Qwen4's guesses took. `RATTLE_DRAFTER_CARD=N` puts Muse Glimmer's drafter on another card than the last, and `RATTLE_DRAFT_WHOLE=1` checks all drafted tokens instead of only the likely ones. `SCORES=FILE` lets `tests/cards:write` save the scores, to compare two runs, and
 `BATCH` sets the batch of `tests/cards:check`:
 ```sh
 tools/build.sh //tests/gpu:rows //tests/gpu:experts
@@ -180,7 +180,7 @@ works with the planner's split and a long context, so check it with one, with te
 tools/capped.sh 40G bazel-bin/tests/cards/back MODEL-00001-of-00002.gguf MODEL-00002-of-00002.gguf IDS 1024 65536   # two texts of 8,000 tokens
 CONTEXT=65536 BATCH=1024 tools/capped.sh 40G bazel-bin/tests/cards/check check MODEL-00001-of-00002.gguf MODEL-00002-of-00002.gguf IDS OUT   # reads the slots back
 ```
-With 262,144 instead of 65,536, both cards share their memory between chats and experts. `TIMER=1` prints how long each part of a pass takes (the parts then wait for the cards). `SCORES=only FEED=1` with `tests/cards:check` reads token by token as fast as
+With 262,144 instead of 65,536, both cards share their memory between chats and experts. `TIMER=1` prints how long each part of a pass takes (the parts then wait for the cards). `WRONG=3` ends each pass with 3 wrong tokens that the model has to forget again (Qwen4, Muse Glimmer), with `SCORES=only`. `SCORES=only FEED=1` with `tests/cards:check` reads token by token as fast as
 while writing, and leaves only `top.txt`, whose last column is the logarithm of the next token's probability.
 
 Chats on the disk (`--cache-disk`) with a real model: known after a restart with another context, and the same answer as from reading everything again. The folder
