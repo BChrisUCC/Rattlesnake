@@ -3,6 +3,7 @@
 #pragma once
 #include <cuda_fp16.h>
 #include <stdint.h>
+#include "grids.h"
 
 // Four bytes from any address. It reads the second word only if it holds some of them.
 __device__ __forceinline__ uint32_t word(const uint8_t *at) {
@@ -132,6 +133,150 @@ struct Q80Split {
     }
 };
 
+// The formats that are seldom used, as in engine/kernels/src/groups.rt.
+__device__ __forceinline__ float half_from(uint32_t bits) { return __half2float(__ushort_as_half((uint16_t)bits)); }
+__device__ __forceinline__ uint32_t two_at(const uint8_t *at) { return *(const uint16_t *)at; }
+// Bit j of `bits` as 16 in byte j, for the first four or the last four of eight.
+__device__ __forceinline__ uint32_t top_bits(uint32_t bits, int w) { return (((bits >> (4 * w)) & 15) * 0x00204081u & 0x01010101u) << 4; }
+
+// Q4_0, Q4_1, Q5_0 and Q5_1.
+template <bool FIVE, bool MIN> struct Old {
+    static constexpr int len = 32, HEAD = MIN ? 4 : 2, size = 16 + HEAD + (FIVE ? 4 : 0);
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
+        const uint8_t *block = row + (g >> 2) * size;
+        int in = g & 3;
+        float scale = half_at(block), min = MIN ? half_at(block + 2) : 0.0f;
+        for (int w = 0; w < 2; w++) {
+            uint32_t q = (word(block + HEAD + (FIVE ? 4 : 0) + (in & 1) * 8 + 4 * w) >> (4 * (in >> 1))) & 0x0f0f0f0f;
+            if (FIVE) q |= top_bits(block[HEAD + in], w);
+            for (int j = 0; j < 4; j++) out[4 * w + j] = MIN ? scale * byte_of(q, j) + min : scale * (byte_of(q, j) - (FIVE ? 16 : 8));
+        }
+    }
+};
+
+typedef Old<false, false> Q40;
+typedef Old<false, true> Q41;
+typedef Old<true, false> Q50;
+typedef Old<true, true> Q51;
+
+struct Q2K {
+    static constexpr int len = 256, size = 84;
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
+        const uint8_t *block = row + (g >> 5) * size;
+        int in = g & 31, own = block[in >> 1], shift = 2 * ((in >> 2) & 3);
+        float scale = half_at(block + 80) * (own & 15), min = half_at(block + 82) * (own >> 4);
+        for (int w = 0; w < 2; w++) {
+            uint32_t q = (word(block + 16 + (in >> 4) * 32 + (in & 3) * 8 + 4 * w) >> shift) & 0x03030303;
+            for (int j = 0; j < 4; j++) out[4 * w + j] = scale * byte_of(q, j) - min;
+        }
+    }
+};
+
+struct Q3K {
+    static constexpr int len = 256, size = 110;
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
+        const uint8_t *block = row + (g >> 5) * size;
+        int in = g & 31, run = in >> 1, shift = 2 * ((in >> 2) & 3);
+        int bottom = (block[96 + (run & 7)] >> (run >= 8 ? 4 : 0)) & 15, top = (block[104 + (run & 3)] >> (2 * (run >> 2))) & 3;
+        float scale = half_at(block + 108) * ((bottom | top << 4) - 32);
+        for (int w = 0; w < 2; w++) {
+            uint32_t q = (word(block + 32 + (in >> 4) * 32 + (in & 3) * 8 + 4 * w) >> shift) & 0x03030303;
+            q |= ((word(block + (in & 3) * 8 + 4 * w) >> (in >> 2)) & 0x01010101) << 2;
+            for (int j = 0; j < 4; j++) out[4 * w + j] = scale * (byte_of(q, j) - 4);
+        }
+    }
+};
+
+// Eight sizes with a sign for each.
+__device__ __forceinline__ void signed_sizes(uint64_t sizes, uint32_t signs, float scale, float *out) {
+    for (int j = 0; j < 8; j++) {
+        float own = scale * (float)(uint8_t)(sizes >> (8 * j));
+        out[j] = (signs >> j) & 1 ? -own : own;
+    }
+}
+// The eighth sign makes the number of minuses even.
+__device__ __forceinline__ uint32_t even_signs(uint32_t signs) { signs &= 127; return signs | (__popc(signs) & 1) << 7; }
+
+struct IQ2XXS {
+    static constexpr int len = 256, size = 66;
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
+        const uint8_t *block = row + (g >> 5) * size, *own = block + 2 + ((g & 31) >> 2) * 8;
+        uint32_t more = word(own + 4);
+        signed_sizes(IQ2_XXS_GRID[own[g & 3]], even_signs(more >> (7 * (g & 3))), half_at(block) * 0.125f * (2 * (more >> 28) + 1), out);
+    }
+};
+
+struct IQ2XS {
+    static constexpr int len = 256, size = 74;
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
+        const uint8_t *block = row + (g >> 5) * size;
+        int in = g & 31;
+        uint32_t own = two_at(block + 2 + 2 * in), number = (block[66 + (in >> 2)] >> (in & 2 ? 4 : 0)) & 15;
+        signed_sizes(IQ2_XS_GRID[own & 511], even_signs(own >> 9), half_at(block) * 0.125f * (2 * number + 1), out);
+    }
+};
+
+struct IQ2S {
+    static constexpr int len = 256, size = 82;
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
+        const uint8_t *block = row + (g >> 5) * size;
+        int in = g & 31;
+        uint32_t top = (block[66 + (in >> 2)] >> (2 * (in & 3))) & 3, number = (block[74 + (in >> 2)] >> (in & 2 ? 4 : 0)) & 15;
+        signed_sizes(IQ2_S_GRID[block[2 + in] | top << 8], block[34 + in], half_at(block) * 0.125f * (2 * number + 1), out);
+    }
+};
+
+struct IQ3XXS {
+    static constexpr int len = 256, size = 98;
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
+        const uint8_t *block = row + (g >> 5) * size;
+        int in = g & 31;
+        uint32_t more = word(block + 66 + (in >> 2) * 4);
+        uint64_t sizes = IQ3_XXS_GRID[block[2 + 2 * in]] | (uint64_t)IQ3_XXS_GRID[block[3 + 2 * in]] << 32;
+        signed_sizes(sizes, even_signs(more >> (7 * (in & 3))), half_at(block) * 0.25f * (2 * (more >> 28) + 1), out);
+    }
+};
+
+struct IQ3S {
+    static constexpr int len = 256, size = 110;
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
+        const uint8_t *block = row + (g >> 5) * size;
+        int in = g & 31;
+        uint32_t tops = block[66 + (in >> 2)] >> (2 * (in & 3)), number = (block[106 + (in >> 3)] >> (in & 4 ? 4 : 0)) & 15;
+        uint64_t sizes = IQ3_S_GRID[block[2 + 2 * in] | (tops & 1) << 8] | (uint64_t)IQ3_S_GRID[block[3 + 2 * in] | (tops & 2) << 7] << 32;
+        signed_sizes(sizes, block[74 + in], half_at(block) * (2 * number + 1), out);
+    }
+};
+
+// Eight weights of -1, 0 or 1, all moved up or down by an eighth.
+__device__ __forceinline__ void thirds(uint32_t at, bool down, float scale, uint32_t number, float *out) {
+    uint64_t own = IQ1_GRID[at];
+    scale *= 0.125f * (2 * (number & 7) + 1);
+    for (int j = 0; j < 8; j++) out[j] = scale * (8 * (int8_t)(own >> (8 * j)) + (down ? -1 : 1));
+}
+
+struct IQ1S {
+    static constexpr int len = 256, size = 50;
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
+        const uint8_t *block = row + (g >> 5) * size;
+        int in = g & 31;
+        uint32_t more = two_at(block + 34 + 2 * (in >> 2));
+        thirds(block[2 + in] | ((more >> (3 * (in & 3))) & 7) << 8, more >> 15, half_at(block), more >> 12, out);
+    }
+};
+
+struct IQ1M {
+    static constexpr int len = 256, size = 56;
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
+        const uint8_t *block = row + (g >> 5) * size;
+        int in = g & 31;
+        // The scale's 16 bits are the top 4 of each 2 bytes.
+        uint32_t scale = block[49] >> 4 | (block[51] & 240) | (block[53] >> 4) << 8 | (block[55] & 240) << 8;
+        uint32_t top = (block[32 + (in >> 1)] >> (4 * (in & 1))) & 15, scales = two_at(block + 48 + 2 * (in >> 3)) >> (3 * ((in >> 1) & 3));
+        thirds(block[in] | (top & 7) << 8, top >> 3, half_from(scale), scales, out);
+    }
+};
+
 struct F32 {
     static constexpr int len = 8, size = 32;
     __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
@@ -165,6 +310,19 @@ struct BF16 {
         FORMAT_CASE(20, IQ4NL, block_len, block_size, WITH)                                                    \
         FORMAT_CASE(23, IQ4XS, block_len, block_size, WITH)                                                    \
         FORMAT_CASE(39, MXFP4, block_len, block_size, WITH)                                                    \
+        FORMAT_CASE(2, Q40, block_len, block_size, WITH)                                                       \
+        FORMAT_CASE(3, Q41, block_len, block_size, WITH)                                                       \
+        FORMAT_CASE(6, Q50, block_len, block_size, WITH)                                                       \
+        FORMAT_CASE(7, Q51, block_len, block_size, WITH)                                                       \
+        FORMAT_CASE(10, Q2K, block_len, block_size, WITH)                                                      \
+        FORMAT_CASE(11, Q3K, block_len, block_size, WITH)                                                      \
+        FORMAT_CASE(16, IQ2XXS, block_len, block_size, WITH)                                                   \
+        FORMAT_CASE(17, IQ2XS, block_len, block_size, WITH)                                                    \
+        FORMAT_CASE(18, IQ3XXS, block_len, block_size, WITH)                                                   \
+        FORMAT_CASE(19, IQ1S, block_len, block_size, WITH)                                                     \
+        FORMAT_CASE(22, IQ2S, block_len, block_size, WITH)                                                     \
+        FORMAT_CASE(21, IQ3S, block_len, block_size, WITH)                                                     \
+        FORMAT_CASE(29, IQ1M, block_len, block_size, WITH)                                                     \
     }                                                                                                          \
     return cudaErrorInvalidValue;
 #define FORMAT_CASE(id, Format, block_len, block_size, WITH)                                                   \

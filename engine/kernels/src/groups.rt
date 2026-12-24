@@ -1,0 +1,192 @@
+//! The formats that are seldom used: `NAME(block, g)` gives the 8 weights of a block from number `8 * g` on. Unpacking and products both
+//! use these, so they are simpler and slower than the others in blocks.rt and products.rt.
+
+use crate::blocks::{high, low, times};
+use crate::convert::{eight, half, half_at, small};
+use crate::grids;
+use core::simd::prelude::*;
+
+/// Bit `i` of `bits` for each weight `i`, as 0 or 1.
+#[inline(always)]
+fn each_bit(bits: u32) -> u32x8 {
+    (u32x8::splat(bits) >> u32x8::from_array([0, 1, 2, 3, 4, 5, 6, 7])) & u32x8::splat(1)
+}
+
+/// The low or high halves of 8 bytes.
+#[inline(always)]
+fn halves(bytes: u32x8, upper: bool) -> i32x8 {
+    if upper { high(bytes) } else { low(bytes) }
+}
+
+#[inline(always)]
+fn nibble(byte: u8, upper: bool) -> u32
+    ensures { result < 16 }
+{
+    if upper { (byte >> 4) as u32 } else { (byte & 15) as u32 }
+}
+
+#[inline(always)]
+fn two(bytes: &[u8], at: usize) -> u32
+    requires { at + 2 ≤ length bytes.now }
+{
+    u16::from_le_bytes([bytes[at], bytes[at + 1]]) as u32
+}
+
+#[inline(always)]
+fn four(bytes: &[u8], at: usize) -> u32
+    requires { at + 4 ≤ length bytes.now }
+{
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+pub fn q4_0(block: &[u8; 18], g: usize) -> f32x8
+    requires { g < 4 }
+{
+    half_at(block, 0) * small(halves(eight(block, 2 + (g % 2) * 8), g >= 2) - i32x8::splat(8))
+}
+
+pub fn q4_1(block: &[u8; 20], g: usize) -> f32x8
+    requires { g < 4 }
+{
+    half_at(block, 0) * small(halves(eight(block, 4 + (g % 2) * 8), g >= 2)) + half_at(block, 2)
+}
+
+pub fn q5_0(block: &[u8; 22], g: usize) -> f32x8
+    requires { g < 4 }
+{
+    let top = (each_bit(block[2 + g] as u32) << u32x8::splat(4)).cast_signed();
+    half_at(block, 0) * small((halves(eight(block, 6 + (g % 2) * 8), g >= 2) | top) - i32x8::splat(16))
+}
+
+pub fn q5_1(block: &[u8; 24], g: usize) -> f32x8
+    requires { g < 4 }
+{
+    let top = (each_bit(block[4 + g] as u32) << u32x8::splat(4)).cast_signed();
+    half_at(block, 0) * small(halves(eight(block, 8 + (g % 2) * 8), g >= 2) | top) + half_at(block, 2)
+}
+
+pub fn q2_k(block: &[u8; 84], g: usize) -> f32x8
+    requires { g < 32 }
+{
+    let own = block[g / 2];
+    let shift = u32x8::splat((g / 4 % 4) as u32 * 2);
+    let q = (eight(block, 16 + (g / 16) * 32 + (g % 4) * 8) >> shift) & u32x8::splat(3);
+    times(half_at(block, 80), (own & 15) as i32) * small(q.cast_signed()) - times(half_at(block, 82), (own >> 4) as i32)
+}
+
+pub fn q3_k(block: &[u8; 110], g: usize) -> f32x8
+    requires { g < 32 }
+{
+    let run = g / 2;
+    let top = (block[104 + run % 4] >> ((run / 4) as u32 * 2)) & 3;
+    let scale = (nibble(block[96 + run % 8], run >= 8) | ((top as u32) << 4)) as i32 - 32;
+    let shift = u32x8::splat((g / 4 % 4) as u32 * 2);
+    let q = (eight(block, 32 + (g / 16) * 32 + (g % 4) * 8) >> shift) & u32x8::splat(3);
+    let top = (eight(block, (g % 4) * 8) >> u32x8::splat((g / 4) as u32)) & u32x8::splat(1);
+    let q = (q | (top << u32x8::splat(2))).cast_signed() - i32x8::splat(4);
+    times(half_at(block, 108), scale) * small(q)
+}
+
+/// Eight sizes from a table, with a sign for each. They are scaled by `scale * number`.
+#[inline(always)]
+fn signed_sizes(sizes: u64, signs: u32, scale: f32x8, number: u32) -> f32x8 {
+    let sizes: i32x8 = u8x8::from_array(sizes.to_le_bytes()).cast::<u32>().cast_signed();
+    let minus = i32x8::splat(0) - each_bit(signs).cast_signed();
+    times(scale, (number & 255) as i32) * small((sizes ^ minus) - minus)
+}
+
+/// The eighth sign makes the number of minuses even.
+#[inline(always)]
+fn even(signs: u32) -> u32 {
+    let own = signs & 127;
+    let a = own ^ (own >> 4);
+    let b = a ^ (a >> 2);
+    own | (((b ^ (b >> 1)) & 1) << 7)
+}
+
+#[inline(always)]
+fn wide(table: &[u64], at: u32) -> u64 {
+    match table.get(at as usize) { Some(&own) => own, None => 0 }
+}
+
+#[inline(always)]
+fn pair(table: &[u32], first: u32, second: u32) -> u64 {
+    let a = match table.get(first as usize) { Some(&own) => own, None => 0 };
+    let b = match table.get(second as usize) { Some(&own) => own, None => 0 };
+    a as u64 | ((b as u64) << 32)
+}
+
+/// `scale` divided by 4 or 8, exactly.
+#[inline(always)]
+fn part_of(scale: f32x8, part: f32) -> f32x8 {
+    scale * f32x8::splat(part)
+}
+
+pub fn iq2_xxs(block: &[u8; 66], g: usize) -> f32x8
+    requires { g < 32 }
+{
+    let more = four(block, 6 + (g / 4) * 8);
+    let sizes = wide(&grids::IQ2_XXS, block[2 + (g / 4) * 8 + g % 4] as u32);
+    signed_sizes(sizes, even(more >> ((g % 4) as u32 * 7)), part_of(half_at(block, 0), 0.125), (more >> 28) * 2 + 1)
+}
+
+pub fn iq2_xs(block: &[u8; 74], g: usize) -> f32x8
+    requires { g < 32 }
+{
+    let own = two(block, 2 + g * 2);
+    let number = nibble(block[66 + g / 4], g % 4 >= 2);
+    signed_sizes(wide(&grids::IQ2_XS, own & 511), even(own >> 9), part_of(half_at(block, 0), 0.125), number * 2 + 1)
+}
+
+pub fn iq2_s(block: &[u8; 82], g: usize) -> f32x8
+    requires { g < 32 }
+{
+    let top = (block[66 + g / 4] as u32 >> ((g % 4) as u32 * 2)) & 3;
+    let number = nibble(block[74 + g / 4], g % 4 >= 2);
+    let sizes = wide(&grids::IQ2_S, block[2 + g] as u32 | (top << 8));
+    signed_sizes(sizes, block[34 + g] as u32, part_of(half_at(block, 0), 0.125), number * 2 + 1)
+}
+
+pub fn iq3_xxs(block: &[u8; 98], g: usize) -> f32x8
+    requires { g < 32 }
+{
+    let more = four(block, 66 + (g / 4) * 4);
+    let sizes = pair(&grids::IQ3_XXS, block[2 + g * 2] as u32, block[3 + g * 2] as u32);
+    signed_sizes(sizes, even(more >> ((g % 4) as u32 * 7)), part_of(half_at(block, 0), 0.25), (more >> 28) * 2 + 1)
+}
+
+pub fn iq3_s(block: &[u8; 110], g: usize) -> f32x8
+    requires { g < 32 }
+{
+    let tops = block[66 + g / 4] as u32 >> ((g % 4) as u32 * 2);
+    let first = block[2 + g * 2] as u32 | ((tops & 1) << 8);
+    let second = block[3 + g * 2] as u32 | (((tops >> 1) & 1) << 8);
+    let number = nibble(block[106 + g / 8], g % 8 >= 4);
+    signed_sizes(pair(&grids::IQ3_S, first, second), block[74 + g] as u32, half_at(block, 0), number * 2 + 1)
+}
+
+/// Eight weights of -1, 0 or 1, all moved up or down by an eighth.
+#[inline(always)]
+fn thirds(place: u32, down: bool, scale: f32x8, number: u32) -> f32x8 {
+    let own: i32x8 = u8x8::from_array(wide(&grids::IQ1, place).to_le_bytes()).cast_signed().cast::<i32>();
+    let eighths = own * i32x8::splat(8) + i32x8::splat(if down { -1 } else { 1 });
+    times(part_of(scale, 0.125), ((number & 7) * 2 + 1) as i32) * small(eighths)
+}
+
+pub fn iq1_s(block: &[u8; 50], g: usize) -> f32x8
+    requires { g < 32 }
+{
+    let more = two(block, 34 + (g / 4) * 2);
+    let top = (more >> ((g % 4) as u32 * 3)) & 7;
+    thirds(block[2 + g] as u32 | (top << 8), more >> 15 == 1, half_at(block, 0), more >> 12)
+}
+
+pub fn iq1_m(block: &[u8; 56], g: usize) -> f32x8
+    requires { g < 32 }
+{
+    // The scale's 16 bits are the top 4 of each 2 bytes.
+    let scale = u16::from_le_bytes([(block[49] >> 4) | (block[51] & 240), (block[53] >> 4) | (block[55] & 240)]);
+    let scales = two(block, 48 + (g / 8) * 2) >> ((g % 8 / 2) as u32 * 3);
+    let top = nibble(block[32 + g / 2], g % 2 == 1);
+    thirds(block[g] as u32 | ((top & 7) << 8), top >= 8, half(u16x8::splat(scale)), scales)
+}

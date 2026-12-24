@@ -1,7 +1,10 @@
-"""tools/check_experts.py [--speed]: the experts' kernels on both cards against sums in FP64. The limit is 1e-4 of the sum of the products' sizes."""
+"""tools/check_experts.py [--speed] [FORMAT...]: the experts' kernels on both cards against sums in FP64. The limit is 1e-4 of the sum of the products' sizes."""
 import numpy as np, os, subprocess, sys, tempfile
 KINDS = {'Q4_K': (12, 256, 144, [0, 2]), 'Q5_K': (13, 256, 176, [0, 2]), 'Q6_K': (14, 256, 210, [208]), 'IQ4_XS': (23, 256, 136, [0]),
-         'IQ4_NL': (20, 32, 18, [0]), 'MXFP4': (39, 32, 17, []), 'Q8_0': (8, 32, 34, [0]), 'F16': (1, 1, 2, [0])}
+         'IQ4_NL': (20, 32, 18, [0]), 'MXFP4': (39, 32, 17, []), 'Q8_0': (8, 32, 34, [0]), 'F16': (1, 1, 2, [0]),
+         'Q4_0': (2, 32, 18, [0]), 'Q5_1': (7, 32, 24, [0, 2]), 'Q2_K': (10, 256, 84, [80, 82]), 'Q3_K': (11, 256, 110, [108]), 'IQ2_XXS': (16, 256, 66, [0]),
+         'IQ3_S': (21, 256, 110, [0]), 'IQ1_S': (19, 256, 50, [0])}
+if [own for own in sys.argv[1:] if own[:2] != '--']: KINDS = {own: KINDS[own] for own in sys.argv[1:] if own[:2] != '--'}
 rng = np.random.default_rng(3); tmp = tempfile.mkdtemp(dir='/dev/shm'); failed = 0
 for name, (kind, block, size, scales) in KINDS.items():
     for columns, rows in ((2048, 512), (2560, 256), (256, 256)):

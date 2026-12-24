@@ -41,7 +41,14 @@ FORMATS = {
     'IQ4_NL': (20, 32, 18, lambda b: half(b[:, :2]) * IQ4[nibbles(b[:, 2:]).reshape(-1, 32)]),
     'MXFP4': (39, 32, 17, mx), 'Q4_K': (12, 256, 144, lambda b: q45(b, False)), 'Q5_K': (13, 256, 176, lambda b: q45(b, True)),
     'Q6_K': (14, 256, 210, q6), 'IQ4_XS': (23, 256, 136, xs)}
-SCALES = {'Q8_0': [0], 'IQ4_NL': [0], 'Q4_K': [0, 2], 'Q5_K': [0, 2], 'Q6_K': [208], 'IQ4_XS': [0], 'F16': range(0, 16, 2)}
+# The formats that are seldom used are compared with gguf-py's own reading of them.
+sys.path.insert(0, '/mnt/Stuff/llama.cpp/gguf-py')
+import gguf
+def theirs_of(name): return lambda b: gguf.quants.dequantize(b, gguf.GGMLQuantizationType[name]).reshape(-1)
+for _name in ('Q4_0', 'Q4_1', 'Q5_0', 'Q5_1', 'Q2_K', 'Q3_K', 'IQ2_XXS', 'IQ2_XS', 'IQ3_XXS', 'IQ1_S', 'IQ2_S', 'IQ3_S', 'IQ1_M'):
+    _kind = gguf.GGMLQuantizationType[_name]; FORMATS[_name] = (int(_kind), *gguf.GGML_QUANT_SIZES[_kind], theirs_of(_name))
+SCALES = {'Q4_0': [0], 'Q4_1': [0, 2], 'Q5_0': [0], 'Q5_1': [0, 2], 'Q2_K': [80, 82], 'Q3_K': [108], 'IQ2_XXS': [0], 'IQ2_XS': [0], 'IQ3_XXS': [0],
+    'IQ1_S': [0], 'IQ2_S': [0], 'IQ3_S': [0], 'Q8_0': [0], 'IQ4_NL': [0], 'Q4_K': [0, 2], 'Q5_K': [0, 2], 'Q6_K': [208], 'IQ4_XS': [0], 'F16': range(0, 16, 2)}
 def main():
     program, speed, shards = sys.argv[1], '--speed' in sys.argv, [a for a in sys.argv[2:] if a[:2] != '--']
     eights = '--eights' in sys.argv
@@ -70,6 +77,7 @@ def main():
         row = 2048; raw = rng.integers(0, 256, (512, row // block, size), np.uint8); sane = raw.copy()
         for at in SCALES.get(name, []): sane[..., at+1] = sane[..., at+1] & 0x83 | 0x2c   # scales near 0.3
         if name == 'MXFP4': sane[..., 0] = sane[..., 0] % 16 + 110
+        if name == 'IQ1_M': sane[..., [49, 51, 53, 55]] = sane[..., [49, 51, 53, 55]] & 15 | np.array([0x50, 0xa0, 0xc0, 0x20], np.uint8)
         if name in ('F32', 'BF16'):
             v = rng.standard_normal((512, 2048)).astype(F); sane = v.view(np.uint8) if name == 'F32' else (v.view(np.uint32) >> 16).astype('<u2').view(np.uint8)
         run(name, sane.reshape(-1), row, f'{name}, random blocks')

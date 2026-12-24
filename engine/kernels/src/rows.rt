@@ -1,6 +1,7 @@
 //! Rows of any format.
 
 use crate::blocks;
+use crate::groups;
 use crate::products;
 use core::simd::StdFloat;
 use core::simd::prelude::*;
@@ -69,6 +70,51 @@ macro_rules! multiplier_with_minimums {
                 i += 1;
             }
             Some(sum.reduce_sum())
+        }
+    };
+}
+
+/// Both, for a format whose block is unpacked 8 weights at a time.
+macro_rules! grouped {
+    ($decode:ident $multiply:ident $group:path, $len:literal $size:literal) => {
+        fn $decode(bytes: &[u8], out: &mut [f32]) -> bool {
+            if out.len() % $len != 0 || bytes.len() % $size != 0 || bytes.len() / $size != out.len() / $len {
+                return false;
+            }
+            let count = out.len() / $len;
+            let mut i = 0;
+            while i < count {
+                let Some(block) = bytes[i * $size..i * $size + $size].first_chunk::<$size>() else { return false };
+                let own = chunk_at_mut::<f32, $len>(out, i * $len);
+                let mut g = 0;
+                while g < $len / 8 {
+                    $group(block, g).copy_to_slice(&mut own[g * 8..g * 8 + 8]);
+                    g += 1;
+                }
+                i += 1;
+            }
+            true
+        }
+
+        fn $multiply(bytes: &[u8], x: &[f32]) -> Option<f32> {
+            if x.len() % $len != 0 || bytes.len() % $size != 0 || bytes.len() / $size != x.len() / $len {
+                return None;
+            }
+            let count = x.len() / $len;
+            let (mut even, mut odd) = (f32x8::splat(0.0), f32x8::splat(0.0));
+            let mut i = 0;
+            while i < count {
+                let Some(block) = bytes[i * $size..i * $size + $size].first_chunk::<$size>() else { return None };
+                let Some(own) = x[i * $len..i * $len + $len].first_chunk::<$len>() else { return None };
+                let mut g = 0;
+                while g < $len / 16 {
+                    even = $group(block, 2 * g).mul_add(f32x8::from_slice(&own[g * 16..g * 16 + 8]), even);
+                    odd = $group(block, 2 * g + 1).mul_add(f32x8::from_slice(&own[g * 16 + 8..g * 16 + 16]), odd);
+                    g += 1;
+                }
+                i += 1;
+            }
+            Some((even + odd).reduce_sum())
         }
     };
 }
@@ -175,6 +221,20 @@ multiplier_with_minimums!(multiply_q5_k products::q5_k, 176);
 multiplier!(multiply_q6_k products::q6_k, 256 210);
 multiplier!(multiply_iq4_xs products::iq4_xs, 256 136);
 
+grouped!(decode_q4_0 multiply_q4_0 groups::q4_0, 32 18);
+grouped!(decode_q4_1 multiply_q4_1 groups::q4_1, 32 20);
+grouped!(decode_q5_0 multiply_q5_0 groups::q5_0, 32 22);
+grouped!(decode_q5_1 multiply_q5_1 groups::q5_1, 32 24);
+grouped!(decode_q2_k multiply_q2_k groups::q2_k, 256 84);
+grouped!(decode_q3_k multiply_q3_k groups::q3_k, 256 110);
+grouped!(decode_iq2_xxs multiply_iq2_xxs groups::iq2_xxs, 256 66);
+grouped!(decode_iq2_xs multiply_iq2_xs groups::iq2_xs, 256 74);
+grouped!(decode_iq3_xxs multiply_iq3_xxs groups::iq3_xxs, 256 98);
+grouped!(decode_iq1_s multiply_iq1_s groups::iq1_s, 256 50);
+grouped!(decode_iq2_s multiply_iq2_s groups::iq2_s, 256 82);
+grouped!(decode_iq3_s multiply_iq3_s groups::iq3_s, 256 110);
+grouped!(decode_iq1_m multiply_iq1_m groups::iq1_m, 256 56);
+
 /// Unpacks a row. It returns false, and may have written some of `out`, if the two sizes don't fit together.
 pub fn decode(quant: Quant, bytes: &[u8], out: &mut [f32]) -> bool {
     match quant {
@@ -188,6 +248,19 @@ pub fn decode(quant: Quant, bytes: &[u8], out: &mut [f32]) -> bool {
         Quant::Q5K => decode_q5_k(bytes, out),
         Quant::Q6K => decode_q6_k(bytes, out),
         Quant::Iq4Xs => decode_iq4_xs(bytes, out),
+        Quant::Q4_0 => decode_q4_0(bytes, out),
+        Quant::Q4_1 => decode_q4_1(bytes, out),
+        Quant::Q5_0 => decode_q5_0(bytes, out),
+        Quant::Q5_1 => decode_q5_1(bytes, out),
+        Quant::Q2K => decode_q2_k(bytes, out),
+        Quant::Q3K => decode_q3_k(bytes, out),
+        Quant::Iq2Xxs => decode_iq2_xxs(bytes, out),
+        Quant::Iq2Xs => decode_iq2_xs(bytes, out),
+        Quant::Iq3Xxs => decode_iq3_xxs(bytes, out),
+        Quant::Iq1S => decode_iq1_s(bytes, out),
+        Quant::Iq2S => decode_iq2_s(bytes, out),
+        Quant::Iq3S => decode_iq3_s(bytes, out),
+        Quant::Iq1M => decode_iq1_m(bytes, out),
     }
 }
 
@@ -242,6 +315,19 @@ pub fn multiply(quant: Quant, bytes: &[u8], x: &Factor) -> Option<f32> {
         Quant::Q5K => multiply_q5_k(bytes, x, totals),
         Quant::Q6K => multiply_q6_k(bytes, x),
         Quant::Iq4Xs => multiply_iq4_xs(bytes, x),
+        Quant::Q4_0 => multiply_q4_0(bytes, x),
+        Quant::Q4_1 => multiply_q4_1(bytes, x),
+        Quant::Q5_0 => multiply_q5_0(bytes, x),
+        Quant::Q5_1 => multiply_q5_1(bytes, x),
+        Quant::Q2K => multiply_q2_k(bytes, x),
+        Quant::Q3K => multiply_q3_k(bytes, x),
+        Quant::Iq2Xxs => multiply_iq2_xxs(bytes, x),
+        Quant::Iq2Xs => multiply_iq2_xs(bytes, x),
+        Quant::Iq3Xxs => multiply_iq3_xxs(bytes, x),
+        Quant::Iq1S => multiply_iq1_s(bytes, x),
+        Quant::Iq2S => multiply_iq2_s(bytes, x),
+        Quant::Iq3S => multiply_iq3_s(bytes, x),
+        Quant::Iq1M => multiply_iq1_m(bytes, x),
     }
 }
 
