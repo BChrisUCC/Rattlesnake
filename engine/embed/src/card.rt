@@ -1,0 +1,126 @@
+//! The same on a graphics card. The weights stay in the RAM, and each layer's go to the card when it is their turn, all to the same place, so that
+//! the card only needs room for one layer and for what the texts take.
+
+use crate::{Error, Layer, Model};
+use gguf::Quant;
+use gpu::sight::{Part, gate, norm, text_attend, text_part};
+use gpu::{Buffer, Matrix, Refused, layers, split};
+use std::sync::Arc;
+
+/// So many rows go through the wide middle of a layer at once.
+pub(crate) const STEP: usize = 512;
+/// Matrices start at multiples of this, which some kernels need.
+const EVEN: usize = 256;
+
+/// The weights of one layer, one after another.
+struct Packed {
+    bytes: Vec<u8>,
+    places: [usize; 7],
+    is_split: [bool; 7],
+}
+
+pub(crate) struct Card {
+    device: i32,
+    layers: Vec<Packed>,
+    room: Arc<Buffer>,
+}
+
+pub(crate) fn told(error: Refused) -> Error { Error::Card(format!("{error:?}")) }
+
+fn raw(values: &[f32]) -> Vec<u8> { values.iter().flat_map(|value| value.to_le_bytes()).collect() }
+
+fn put(to: &Buffer, bytes: &[u8]) -> Result<(), Refused> {
+    if to.write(0, bytes).map_err(Refused::Cuda)? { Ok(()) } else { Err(Refused::Place("the embedding model")) }
+}
+
+impl Card {
+    /// Takes the layers' matrices over, so that they aren't in the RAM twice.
+    pub(crate) fn new(device: i32, layers: &mut [Layer]) -> Result<Card, Refused> {
+        let mut packed = Vec::with_capacity(layers.len());
+        for layer in layers.iter_mut() {
+            let mut own = Packed { bytes: Vec::new(), places: [0; 7], is_split: [false; 7] };
+            let mut place = |bytes: &[u8], all: &mut Vec<u8>| {
+                all.resize(all.len().next_multiple_of(EVEN), 0);
+                let at = all.len();
+                all.extend_from_slice(bytes);
+                at
+            };
+            for (number, matrix) in layer.parts.iter_mut().enumerate() {
+                let halves = if matrix.quant() == Quant::Q8_0 && matrix.columns % 128 == 0 { split(matrix.bytes(), matrix.columns / 32) } else { None };
+                own.is_split[number] = halves.is_some();
+                own.places[number] = place(halves.as_deref().unwrap_or(matrix.bytes()), &mut own.bytes);
+                *matrix = Arc::new(compute::Matrix::new(matrix.quant(), matrix.columns, matrix.rows, Vec::new()));
+            }
+            packed.push(own);
+        }
+        let most = packed.iter().map(|own| own.bytes.len()).max().unwrap_or(1);
+        Ok(Card { device, layers: packed, room: Arc::new(Buffer::new(device, most as u64).map_err(Refused::Cuda)?) })
+    }
+}
+
+impl Model {
+    /// Like `run`, but on the card.
+    #[unconfined]
+    pub(crate) fn run_on(&self, start: Vec<f32>, turned: &[f32], sizes: &[usize], see: &mut dyn FnMut(&[f32])) -> Result<Vec<f32>, Refused> {
+        let Some(card) = &self.on else { return Err(Refused::Place("the embedding model")) };
+        let (width, heads, groups, head, inner, epsilon) = (self.width, self.heads, self.groups, self.head, self.inner, self.epsilon);
+        let n = start.len() / width;
+        let floats = |count: usize| -> Result<Buffer, Refused> { Buffer::floats(card.device, count as u64).map_err(Refused::Cuda) };
+        let (x, turns) = (floats(n * width)?, floats(n * head)?);
+        put(&x, &raw(&start))?;
+        put(&turns, &raw(turned))?;
+        drop(start);
+        let mut normed = floats(n * width)?;
+        let (mut wide, mut narrow, mut others) = (floats(n * heads * head)?, floats(n * groups * head)?, floats(n * groups * head)?);
+        let (queries, keys, values) = (floats(n * heads * head)?, floats(n * groups * head)?, floats(n * groups * head)?);
+        let (mut gates, mut middle) = (floats(STEP * inner)?, floats(STEP * inner)?);
+        let none = Buffer::new(card.device, 0).map_err(Refused::Cuda)?;
+        let weights = [floats(width)?, floats(head)?, floats(head)?, floats(width)?];
+        for (layer, packed) in self.layers.iter().zip(&card.layers) {
+            put(&card.room, &packed.bytes)?;
+            for (to, from) in weights.iter().zip([&layer.first, &layer.query_norm, &layer.key_norm, &layer.second]) { put(to, &raw(from))?; }
+            let matrix = |number: usize| -> Result<Matrix, Refused> {
+                let own = &layer.parts[number];
+                let made = Matrix::new(card.room.clone(), packed.places[number] as u64, own.quant(), own.columns as u64, own.rows as u64);
+                made.and_then(|made| if packed.is_split[number] { made.is_split() } else { Some(made) }).ok_or(Refused::Place("the embedding model"))
+            };
+            let all = n as u64;
+            norm(&x, &weights[0], &none, &normed, n as u32, width as u32, epsilon)?;
+            matrix(0)?.multiply(&normed, 0, &mut wide, 0, all)?;
+            matrix(1)?.multiply(&normed, 0, &mut narrow, 0, all)?;
+            matrix(2)?.multiply(&normed, 0, &mut others, 0, all)?;
+            norm(&wide, &weights[1], &none, &wide, (n * heads) as u32, head as u32, epsilon)?;
+            norm(&narrow, &weights[2], &none, &narrow, (n * groups) as u32, head as u32, epsilon)?;
+            text_part(&wide, &turns, &queries, n as u32, heads as u32, head as u32, Part::Queries)?;
+            text_part(&narrow, &turns, &keys, n as u32, groups as u32, head as u32, Part::Keys)?;
+            text_part(&others, &turns, &values, n as u32, groups as u32, head as u32, Part::Values)?;
+            let mut begin = 0;
+            for &size in sizes {
+                text_attend(&queries, &keys, &values, &wide, n as u32, heads as u32, groups as u32, head as u32, begin as u32, size as u32)?;
+                begin += size;
+            }
+            matrix(3)?.multiply(&wide, 0, &mut normed, 0, all)?;
+            layers::add(&x, &normed, (n * width) as u32)?;
+            norm(&x, &weights[3], &none, &normed, n as u32, width as u32, epsilon)?;
+            let (gating, up, down) = (matrix(4)?, matrix(5)?, matrix(6)?);
+            // The way back writes over rows that were already used.
+            for from in (0..n).step_by(STEP) {
+                let some = STEP.min(n - from);
+                gating.multiply(&normed, (from * width) as u64, &mut gates, 0, some as u64)?;
+                up.multiply(&normed, (from * width) as u64, &mut middle, 0, some as u64)?;
+                gate(&middle, &gates, some as u32, inner as u32)?;
+                down.multiply(&middle, 0, &mut normed, (from * width) as u64, some as u64)?;
+            }
+            layers::add(&x, &normed, (n * width) as u32)?;
+            see(&[]);
+        }
+        let mut bytes = vec![0u8; width * 4];
+        let (mut out, mut end) = (Vec::with_capacity(sizes.len() * width), 0);
+        for &size in sizes {
+            end += size;
+            if !x.read(((end - 1) * width * 4) as u64, &mut bytes).map_err(Refused::Cuda)? { return Err(Refused::Place("the embedding model")); }
+            out.extend(bytes.chunks_exact(4).map(|four| f32::from_le_bytes([four[0], four[1], four[2], four[3]])));
+        }
+        Ok(out)
+    }
+}

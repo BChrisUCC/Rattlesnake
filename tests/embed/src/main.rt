@@ -1,0 +1,34 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! vectors MODEL TEXTS OUT [CARD]: TEXTS has texts with a zero byte between them. OUT gets a line for each: its tokens, and then its vector. For a reranker,
+//! the first text is the question, the others are documents, and a line has the score.
+
+use embed::Model;
+use std::time::Instant;
+
+#[unconfined]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let start = Instant::now();
+    let mut model = Model::open(&args[1], args.get(4).map(|card| card.parse().unwrap()), 8).unwrap_or_else(|error| panic!("{error:?}"));
+    let loaded = start.elapsed().as_secs_f64();
+    let all = std::fs::read_to_string(&args[2]).unwrap();
+    let texts: Vec<&str> = all.split('\0').collect();
+    let tokens: Vec<Vec<u32>> = if model.is_reranker() { texts[1..].iter().map(|text| model.ask(None, texts[0], text)).collect() } else { texts.iter().map(|text| model.text(text)).collect() };
+    let asks: Vec<&[u32]> = tokens.iter().map(|own| own.as_slice()).collect();
+    let mut best = f64::INFINITY;
+    let mut out = Vec::new();
+    for _ in 0..3 {
+        let start = Instant::now();
+        out = if model.is_reranker() { model.scores(&asks).unwrap().into_iter().map(|score| vec![score]).collect() } else { model.vectors(&asks, &mut |_| ()).unwrap() };
+        best = best.min(start.elapsed().as_secs_f64());
+    }
+    let one = Instant::now();
+    if model.is_reranker() { model.scores(&asks[..1]).unwrap(); } else { model.vectors(&asks[..1], &mut |_| ()).unwrap(); }
+    println!("loaded in {loaded:.2} s, {} texts with {} tokens in {best:.3} s, the first alone in {:.3} s", asks.len(), tokens.iter().map(|own| own.len()).sum::<usize>(), one.elapsed().as_secs_f64());
+    let line = |(own, values): (&Vec<u32>, &Vec<f32>)| {
+        let words = |list: Vec<String>| list.join(" ");
+        format!("{}\t{}\n", words(own.iter().map(|token| token.to_string()).collect()), words(values.iter().map(|value| format!("{value:e}")).collect()))
+    };
+    std::fs::write(&args[3], tokens.iter().zip(&out).map(line).collect::<String>()).unwrap();
+}

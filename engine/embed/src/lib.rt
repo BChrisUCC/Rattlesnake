@@ -1,0 +1,271 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! Small models of the Qwen3 family that don't write: Qwen3-Embedding turns a text into a vector, and Qwen3-Reranker says how well a document answers a
+//! question. Both are a Qwen3 text model of which only the last row counts.
+
+mod card;
+
+use compute::{Matrix, Workers, factors, product};
+use math::{Rope, add_scaled, l2_normalize, softmax};
+use shards::{Files, LoadError};
+use std::sync::Arc;
+use tokenizer::Tokenizer;
+
+#[derive(Debug)]
+pub enum Error {
+    Load(LoadError),
+    /// What is wrong with the file.
+    Model(&'static str),
+    Card(String),
+}
+
+impl From<LoadError> for Error { fn from(error: LoadError) -> Error { Error::Load(error) } }
+
+struct Layer {
+    first: Vec<f32>,
+    query_norm: Vec<f32>,
+    key_norm: Vec<f32>,
+    second: Vec<f32>,
+    /// The matrices for the queries, keys, values, the end of the attention, the gates, the wide middle and the way back.
+    parts: [Arc<Matrix>; 7],
+}
+
+pub struct Model {
+    files: Files,
+    pub tokenizer: Tokenizer,
+    pub name: String,
+    layers: Vec<Layer>,
+    last: Vec<f32>,
+    /// What a reranker makes of the last row: one number for "yes" and one for "no".
+    judge: Option<Vec<f32>>,
+    pub width: usize,
+    heads: usize,
+    groups: usize,
+    head: usize,
+    inner: usize,
+    epsilon: f32,
+    rope: Rope,
+    /// The most tokens that the model was made for.
+    pub context: usize,
+    known: usize,
+    /// The token that ends a text, if the model wants one.
+    end: Option<u32>,
+    workers: Workers,
+    threads: usize,
+    on: Option<card::Card>,
+}
+
+/// So many tokens go through the model at once, unless a text alone is longer.
+pub const TOGETHER: usize = 2048;
+
+impl Model {
+    /// `device` is the card to calculate on, or None for the processor.
+    #[unconfined]
+    pub fn open(path: &str, device: Option<i32>, threads: usize) -> Result<Model, Error> {
+        let files = Files::open(&[String::from(path)])?;
+        let header = files.header();
+        let text = |key: &[u8]| header.text(key).and_then(|span| header.bytes_if_in(span)).map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+        if text(b"general.architecture").as_deref() != Some("qwen3") { return Err(Error::Model("not a model of the kind qwen3")); }
+        let number = |key: &str| header.number(format!("qwen3.{key}").as_bytes()).filter(|&value| value > 0 && value <= 1 << 20).map(|value| value as usize);
+        let sizes = (|| Some((number("block_count")?, number("embedding_length")?, number("attention.head_count")?, number("attention.head_count_kv")?, number("attention.key_length")?, number("feed_forward_length")?, number("context_length")?)))();
+        let Some((blocks, width, heads, groups, head, inner, context)) = sizes else { return Err(Error::Model("a size is missing")) };
+        if heads > 256 || heads % groups != 0 || head % 2 != 0 || head > 128 || width > 16384 || inner > 65536 || blocks > 256 { return Err(Error::Model("sizes that don't fit")); }
+        // 3 is the last row's vector, and 4 a score from it.
+        let judge = match header.number(b"qwen3.pooling_type") {
+            Some(3) => None,
+            Some(4) => Some(files.numbers("cls.output.weight", width, 2)?),
+            _ => return Err(Error::Model("neither an embedding model that takes the last row nor a reranker")),
+        };
+        let base = header.float(b"qwen3.rope.freq_base").unwrap_or(1_000_000.0) as f64;
+        let epsilon = header.float(b"qwen3.attention.layer_norm_rms_epsilon").unwrap_or(1e-6);
+        let floats = |name: &str, size: usize| files.floats(name, [size as u64, 1, 1, 1]);
+        let mut layers = Vec::with_capacity(blocks);
+        for block in 0..blocks {
+            let name = |part: &str| format!("blk.{block}.{part}.weight");
+            let matrix = |part: &str, columns: usize, rows: usize| files.matrix(&name(part), columns, rows);
+            layers.push(Layer {
+                first: floats(&name("attn_norm"), width)?,
+                query_norm: floats(&name("attn_q_norm"), head)?,
+                key_norm: floats(&name("attn_k_norm"), head)?,
+                second: floats(&name("ffn_norm"), width)?,
+                parts: [
+                    matrix("attn_q", width, heads * head)?, matrix("attn_k", width, groups * head)?, matrix("attn_v", width, groups * head)?,
+                    matrix("attn_output", heads * head, width)?, matrix("ffn_gate", width, inner)?, matrix("ffn_up", width, inner)?, matrix("ffn_down", inner, width)?,
+                ],
+            });
+        }
+        let last = floats("output_norm.weight", width)?;
+        let known = files.rows_of("token_embd.weight")?;
+        let Ok(tokenizer) = Tokenizer::load(header) else { return Err(Error::Model("a tokenizer that isn't known")) };
+        let end = if judge.is_none() && header.flag(b"tokenizer.ggml.add_eos_token") == Some(true) { header.number(b"tokenizer.ggml.eos_token_id").map(|token| token as u32) } else { None };
+        let name = text(b"general.name").unwrap_or_else(|| String::from("embedding-model"));
+        let mut model = Model {
+            tokenizer, name, layers, last, judge, width, heads, groups, head, inner, epsilon, rope: Rope::new(base, head), context, known, end,
+            workers: Workers::new(threads), threads, on: None, files,
+        };
+        if let Some(device) = device { model.on = Some(card::Card::new(device, &mut model.layers).map_err(card::told)?); }
+        Ok(model)
+    }
+
+    pub fn is_reranker(&self) -> bool { self.judge.is_some() }
+
+    pub fn knows(&self, tokens: &[u32]) -> bool { tokens.iter().all(|&token| (token as usize) < self.known) }
+
+    /// The tokens of a text for a vector. Words that look like control tokens stay words.
+    pub fn text(&self, text: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        self.tokenizer.encode(text, false, &mut out);
+        out.extend(self.end);
+        out
+    }
+
+    /// The question to a reranker, as its makers ask it.
+    pub fn ask(&self, instruction: Option<&str>, query: &str, document: &str) -> Vec<u32> {
+        let instruction = instruction.unwrap_or("Given a web search query, retrieve relevant passages that answer the query");
+        let mut out = Vec::new();
+        self.tokenizer.encode("<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n<|im_start|>user\n", true, &mut out);
+        self.tokenizer.encode(&format!("<Instruct>: {instruction}\n<Query>: {query}\n<Document>: {document}"), false, &mut out);
+        self.tokenizer.encode("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", true, &mut out);
+        out
+    }
+
+    /// The last row of each text, normed. `see` gets what each layer gives.
+    #[unconfined]
+    fn last_rows(&mut self, texts: &[&[u32]], see: &mut dyn FnMut(&[f32])) -> Result<Vec<Vec<f32>>, Error> {
+        if texts.iter().any(|text| text.is_empty() || text.len() > self.context || !self.knows(text)) { return Err(Error::Model("an empty text, one that is too long, or an unknown token")); }
+        let mut out = Vec::with_capacity(texts.len());
+        let mut start = 0;
+        while start < texts.len() {
+            let (mut stop, mut count) = (start + 1, texts[start].len());
+            while stop < texts.len() && count + texts[stop].len() <= TOGETHER { count += texts[stop].len(); stop += 1; }
+            let some = &texts[start..stop];
+            let tokens: Vec<u64> = some.iter().flat_map(|text| text.iter().map(|&token| token as u64)).collect();
+            let x = self.files.rows("token_embd.weight", self.width, &tokens)?;
+            let mut turns = Vec::with_capacity(count * self.head);
+            for text in some { for place in 0..text.len() { self.rope.add_turn(place, &mut turns); } }
+            let sizes: Vec<usize> = some.iter().map(|text| text.len()).collect();
+            let rows = if self.on.is_some() { self.run_on(x, &turns, &sizes, see).map_err(card::told)? } else { self.run(x, &turns, &sizes, see) };
+            for row in rows.chunks_exact(self.width) {
+                let mut row = row.to_vec();
+                normalize(&mut row, &self.last, self.epsilon);
+                out.push(row);
+            }
+            start = stop;
+        }
+        Ok(out)
+    }
+
+    /// The vector of each text, with the length 1.
+    #[unconfined]
+    pub fn vectors(&mut self, texts: &[&[u32]], see: &mut dyn FnMut(&[f32])) -> Result<Vec<Vec<f32>>, Error> {
+        let mut rows = self.last_rows(texts, see)?;
+        for row in &mut rows { l2_normalize(row, 1e-12); }
+        Ok(rows)
+    }
+
+    /// How surely the answer to each question of `ask` is "yes".
+    #[unconfined]
+    pub fn scores(&mut self, asks: &[&[u32]]) -> Result<Vec<f32>, Error> {
+        let rows = self.last_rows(asks, &mut |_| ())?;
+        let Some(judge) = &self.judge else { return Err(Error::Model("not a reranker")) };
+        Ok(rows.iter().map(|row| {
+            let mut both = [product(row, &judge[..self.width]), product(row, &judge[self.width..])];
+            softmax(&mut both);
+            both[0]
+        }).collect())
+    }
+
+    /// The last row of each text on the processor.
+    #[unconfined]
+    fn run(&mut self, mut x: Vec<f32>, turns: &[f32], sizes: &[usize], see: &mut dyn FnMut(&[f32])) -> Vec<f32> {
+        let (width, head, groups, epsilon) = (self.width, self.head, self.groups, self.epsilon);
+        let shape = Shape { heads: self.heads, groups, head };
+        for layer in &self.layers {
+            let mut normed = x.clone();
+            normalize(&mut normed, &layer.first, epsilon);
+            let inputs = factors(&normed, width);
+            let mut queries = self.workers.multiply(&layer.parts[0], &inputs).to_vec();
+            let mut keys = self.workers.multiply(&layer.parts[1], &inputs).to_vec();
+            let values = self.workers.multiply(&layer.parts[2], &inputs).to_vec();
+            normalize(&mut queries, &layer.query_norm, epsilon);
+            normalize(&mut keys, &layer.key_norm, epsilon);
+            for (rows, own) in [(&mut queries, self.heads), (&mut keys, groups)] {
+                for (row, turn) in rows.chunks_exact_mut(own * head).zip(turns.chunks_exact(head)) { for part in row.chunks_exact_mut(head) { Rope::apply(part, turn); } }
+            }
+            let seen = attend(&shape, &queries, &keys, &values, sizes, self.threads);
+            add_scaled(&mut x, &self.workers.multiply(&layer.parts[3], &factors(&seen, self.heads * head)), 1.0);
+            let mut normed = x.clone();
+            normalize(&mut normed, &layer.second, epsilon);
+            let inputs = factors(&normed, width);
+            let mut gates = self.workers.multiply(&layer.parts[4], &inputs).to_vec();
+            let middle = self.workers.multiply(&layer.parts[5], &inputs);
+            math::silu(&mut gates);
+            math::multiply_by(&mut gates, &middle);
+            add_scaled(&mut x, &self.workers.multiply(&layer.parts[6], &factors(&gates, self.inner)), 1.0);
+            see(&x);
+        }
+        lasts(&x, width, sizes)
+    }
+}
+
+/// RMSNorm of each row with the same weights.
+fn normalize(x: &mut [f32], weights: &[f32], epsilon: f32) {
+    for row in x.chunks_exact_mut(weights.len()) { math::rms_norm(row, weights, weights.len(), epsilon); }
+}
+
+struct Shape {
+    heads: usize,
+    groups: usize,
+    head: usize,
+}
+
+/// The last row of each text, of rows of `width` numbers.
+fn lasts(x: &[f32], width: usize, sizes: &[usize]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(sizes.len() * width);
+    let mut end = 0;
+    for size in sizes {
+        end += size * width;
+        out.extend_from_slice(&x[end - width..end]);
+    }
+    out
+}
+
+/// Each row sees the rows of its own text up to itself.
+#[unconfined]
+fn attend(shape: &Shape, queries: &[f32], keys: &[f32], values: &[f32], sizes: &[usize], threads: usize) -> Vec<f32> {
+    let (all, kept, head, shared) = (shape.heads * shape.head, shape.groups * shape.head, shape.head, shape.heads / shape.groups);
+    let starts: Vec<usize> = sizes.iter().scan(0, |at, &size| { let own = *at; *at += size; Some(std::iter::repeat_n(own, size)) }).flatten().collect();
+    let mut out = vec![0f32; queries.len()];
+    let scale = 1.0 / (head as f32).sqrt();
+    // Later rows see more, so the threads take turns.
+    let mut turns: Vec<Vec<(usize, &mut [f32])>> = (0..threads.max(1)).map(|_| Vec::new()).collect();
+    let count = turns.len();
+    for (row, own) in out.chunks_exact_mut(all).enumerate() { turns[row % count].push((row, own)); }
+    std::thread::scope(|scope| {
+        for some in turns {
+            let starts = &starts;
+            scope.spawn(move || for (row, own) in some {
+                let mut shares = vec![0f32; row + 1 - starts[row]];
+                for (number, own) in own.chunks_exact_mut(head).enumerate() {
+                    let query = &queries[row * all + number * head..][..head];
+                    let place = |other: usize| (starts[row] + other) * kept + number / shared * head;
+                    for (other, share) in shares.iter_mut().enumerate() { *share = product(query, &keys[place(other)..][..head]) * scale; }
+                    softmax(&mut shares);
+                    for (other, &share) in shares.iter().enumerate() { add_scaled(own, &values[place(other)..][..head], share); }
+                }
+            });
+        }
+    });
+    out
+}
+
+/// The bytes of a card that a model with the header's sizes takes for texts of up to `most` tokens.
+pub fn needs(path: &str, most: usize) -> Option<u64> {
+    let files = Files::open(&[String::from(path)]).ok()?;
+    let header = files.header();
+    let number = |key: &str| header.number(format!("qwen3.{key}").as_bytes());
+    let (width, heads, groups, head, inner) = (number("embedding_length")?, number("attention.head_count")?, number("attention.head_count_kv")?, number("attention.key_length")?, number("feed_forward_length")?);
+    if [width, heads, groups, head, inner].iter().any(|&size| size > 1 << 20) { return None; }
+    let rows = most.max(TOGETHER) as u64;
+    Some(files.size_of(0) + (1 << 16) + 4 * (rows * (2 * width + 2 * heads * head + 4 * groups * head + head) + card::STEP as u64 * (2 * inner + width)) + (16 << 20))
+}

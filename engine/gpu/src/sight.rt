@@ -57,6 +57,27 @@ mod shim {
                 × ((n * (heads * size)) * 4 ≤ out.now.len)
                 × (begin + count ≤ n)
             };
+
+        pub safe fn shim_text_part(x: &Allocation, turns: &Allocation, out: &Allocation, n: u32, heads: u32, size: u32, which: u32) -> u32
+            requires {
+                (turns.now.device ≡ x.now.device) × (out.now.device ≡ x.now.device)
+                × ((n * (heads * size)) * 4 ≤ x.now.len)
+                × ((n * size) * 4 ≤ turns.now.len)
+                × ((n * (heads * size)) * 4 ≤ out.now.len)
+            };
+
+        pub safe fn shim_text_attend(
+            queries: &Allocation, keys: &Allocation, values: &Allocation, out: &Allocation, n: u32, heads: u32, groups: u32, size: u32,
+            begin: u32, count: u32,
+        ) -> u32
+            requires {
+                (keys.now.device ≡ queries.now.device) × (values.now.device ≡ queries.now.device) × (out.now.device ≡ queries.now.device)
+                × ((n * (heads * size)) * 4 ≤ queries.now.len)
+                × ((n * (groups * size)) * 4 ≤ keys.now.len)
+                × ((n * (groups * size)) * 4 ≤ values.now.len)
+                × ((n * (heads * size)) * 4 ≤ out.now.len)
+                × (begin + count ≤ n)
+            };
     }
 }
 
@@ -133,4 +154,39 @@ pub fn attend_some(
         return Err(Refused::Place("sight_attend"));
     }
     started(shim::shim_sight_attend(&queries.it, &keys.it, &values.it, &out.it, n, heads, size, run, begin, count))
+}
+
+/// Which of the three rows of a text model `text_part` gets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Queries,
+    Keys,
+    Values,
+}
+
+/// The rows of each head together, from `n` rows that have the heads one after another. Queries and keys are turned by their place.
+pub fn text_part(x: &Buffer, turns: &Buffer, out: &Buffer, n: u32, heads: u32, size: u32, which: Part) -> Result<(), Refused> {
+    let fits = fits3(&x.it, x.it.device, n as u64, heads as u64, size as u64)
+        && fits2(&turns.it, x.it.device, n as u64, size as u64)
+        && fits3(&out.it, x.it.device, n as u64, heads as u64, size as u64);
+    if !fits {
+        return Err(Refused::Place("text_part"));
+    }
+    let which = match which { Part::Queries => 0, Part::Keys => 1, Part::Values => 2 };
+    started(shim::shim_text_part(&x.it, &turns.it, &out.it, n, heads, size, which))
+}
+
+/// Each of `count` rows from `begin` on sees those from `begin` to itself. The keys and values have `groups` heads, which the heads share evenly.
+pub fn text_attend(
+    queries: &Buffer, keys: &Buffer, values: &Buffer, out: &Buffer, n: u32, heads: u32, groups: u32, size: u32, begin: u32, count: u32,
+) -> Result<(), Refused> {
+    let fits = fits3(&queries.it, queries.it.device, n as u64, heads as u64, size as u64)
+        && fits3(&keys.it, queries.it.device, n as u64, groups as u64, size as u64)
+        && fits3(&values.it, queries.it.device, n as u64, groups as u64, size as u64)
+        && fits3(&out.it, queries.it.device, n as u64, heads as u64, size as u64)
+        && matches!(begin.checked_add(count), Some(end) if end <= n);
+    if !fits {
+        return Err(Refused::Place("text_attend"));
+    }
+    started(shim::shim_text_attend(&queries.it, &keys.it, &values.it, &out.it, n, heads, groups, size, begin, count))
 }
