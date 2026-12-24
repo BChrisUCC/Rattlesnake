@@ -21,12 +21,17 @@ enum Stage {
     NameChoice,
     WatchToolOpen,
     WatchToolName,
+    /// For Muse Glimmer: its words between `<|start|>` and `<|message|>`, until it speaks to a tool. None outside of them.
+    WatchRecipient { header: Option<String> },
     GrammarArgs { idx: usize, cursors: Vec<Cursor> },
     /// Muse Glimmer's words between `<|start|>` and `<|message|>`, until the answer to the user begins. None outside of them.
     WatchAnswer { header: Option<String> },
     /// The whole answer follows `shape`. `begun` says whether anything of it is written.
     Answer { cursors: Vec<Cursor>, begun: bool },
 }
+
+/// How a call of Muse Glimmer begins, up to the tool's name.
+const CALL_HEAD: &[u8] = b"<atem:function_calls>\n<atem:invoke name=\"";
 
 /// So many finished masks are kept for places in a grammar that come again.
 const MASKS: usize = 64;
@@ -51,6 +56,8 @@ struct Limit {
     answer: Vec<u32>,
     /// Somebody wants the answer now.
     now: Arc<AtomicBool>,
+    /// Whether an answer that would end inside its thoughts goes on after them. That happens once.
+    mends: bool,
 }
 
 impl Limit {
@@ -69,7 +76,15 @@ impl Limit {
         if most >= WORDS_FROM && speaker.last_words.len() <= most / 2 { words.extend_from_slice(&speaker.last_words); }
         let left = most - words.len();
         words.extend_from_slice(&close);
-        Limit { speaker: speaker.clone(), left, words, thinking, header, ended: 0, at: 0, close, answer, now }
+        Limit { speaker: speaker.clone(), left, words, thinking, header, ended: 0, at: 0, close, answer, now, mends: false }
+    }
+
+    /// If the model would end its whole answer with this token while it still thinks: the token that closes the thoughts instead.
+    fn mended(&mut self, token: u32) -> Option<u32> {
+        if !self.mends || !self.thinking || self.at > 0 || !self.speaker.ends.contains(&token) { return None; }
+        self.mends = false;
+        self.left = 0;
+        self.forced()
     }
 
     fn marks(&self) -> &[u32] { match self.ended { 0 => &self.words, 1 => &self.close, _ => &self.answer } }
@@ -170,6 +185,12 @@ impl Constraint {
         self.limit = Some(Limit::new(speaker, most, thinking, continues, now));
     }
 
+    /// An answer that would end inside its thoughts goes on after them, once. Only after `limit_thoughts`.
+    pub fn mend(&mut self) { if let Some(limit) = &mut self.limit { limit.mends = true; } }
+
+    /// The token to write in place of one that would end the answer inside its thoughts, if that is wanted.
+    pub fn mended(&mut self, token: u32) -> Option<u32> { self.limit.as_mut().and_then(|limit| limit.mended(token)) }
+
     /// Holds the whole answer to a grammar, from its first word or from the end of the thoughts. In a `raw` text, that is at once.
     /// Without a shape, or if a call is forced, nothing changes.
     pub fn shape_answer(self, speaker: &Arc<Speaker>, shape: Option<Arc<Grammar>>, has_tools: bool, thinking: bool, raw: bool) -> Constraint {
@@ -202,7 +223,7 @@ impl Constraint {
                 if strict_grammars.is_empty() { return Constraint::none(); }
                 // As if a call was demanded, but it only begins once the model wants one.
                 let mut own = Constraint::for_any(speaker, tool_names, strict_grammars, thinking);
-                own.stage = Stage::WatchToolOpen;
+                own.stage = if speaker.family == Family::MuseGlimmer { Stage::WatchRecipient { header: Some(String::new()) } } else { Stage::WatchToolOpen };
                 own
             }
             ToolChoice::Named(name) => Constraint::for_named(speaker, name, strict_grammars, thinking),
@@ -367,6 +388,26 @@ impl Constraint {
         g.is_accepted(cursors) || self.family == Family::Qwen4 && !bytes.contains(&b' ') && g.is_start(cursors)
     }
 
+    /// Where to go on after a call, or where none is written.
+    fn watch_on(&self) -> Stage { if self.family == Family::MuseGlimmer { Stage::WatchRecipient { header: None } } else { Stage::WatchToolOpen } }
+
+    /// After Muse Glimmer's `<|message|>`: a call follows if it speaks to one of the tools. Its other calls stay as they are.
+    fn begin_message(&mut self, header: &str) -> Stage {
+        let to = header.split_once("to=").map_or("", |(_, to)| to.trim());
+        let Some(idx) = self.strict_grammars.iter().position(|(name, _)| name == to) else { return self.watch_on() };
+        let Some(speaker) = self.speaker.clone() else { return Stage::Inactive };
+        let g = &self.strict_grammars[idx].1;
+        let cursors = g.initial_cursors();
+        // The grammar of a tool that isn't strict begins with the whole call, so the model writes it in its own tokens.
+        if !g.advance_bytes(&cursors, CALL_HEAD).is_empty() { return Stage::GrammarArgs { idx, cursors }; }
+        let name = String::from(to);
+        self.prefix.clear();
+        speaker.tokenizer.encode(&format!("{}{name}\">\n", String::from_utf8_lossy(CALL_HEAD)), false, &mut self.prefix);
+        self.targets.clear();
+        self.matched_name = Some(name);
+        Stage::ForcePrefix { pos: 0 }
+    }
+
     /// After the mark that begins a call. If the names are known, only one of them can follow.
     fn open_call(&mut self) -> Stage {
         self.name_buf.clear();
@@ -390,10 +431,15 @@ impl Constraint {
         }
     }
 
-    fn activate_grammar(&self, name: &str, already_opened_brace: bool) -> Stage {
+    fn activate_grammar(&self, name: &str, already_opened_brace: bool, rest: &[u8]) -> Stage {
         if let Some(idx) = self.strict_grammars.iter().position(|(n, _)| n == name) {
             let g = &self.strict_grammars[idx].1;
             let mut cursors = g.initial_cursors();
+            if self.family == Family::MuseGlimmer {
+                // Without `strict`, the grammar begins with the whole call, whose head is written already. `rest` may be its line's end.
+                let whole = g.advance_bytes(&cursors, format!("{}{name}\">", String::from_utf8_lossy(CALL_HEAD)).as_bytes());
+                if !whole.is_empty() { cursors = g.advance_bytes(&whole, rest); }
+            }
             if already_opened_brace && self.family == Family::NemoChonk {
                 cursors = g.advance_bytes(&cursors, b"{");
             }
@@ -401,7 +447,7 @@ impl Constraint {
                 return Stage::GrammarArgs { idx, cursors };
             }
         }
-        if self.strict_grammars.is_empty() { Stage::Inactive } else { Stage::WatchToolOpen }
+        if self.strict_grammars.is_empty() { Stage::Inactive } else { self.watch_on() }
     }
 
     /// Populates `mask` with allowed token IDs when in `NameChoice` or `GrammarArgs`.
@@ -541,7 +587,7 @@ impl Constraint {
                         // With a shape, the line before the answer is forced too, and not only what opens a call.
                         if self.targets.is_empty() || self.shape.is_some() && self.prefix != self.opening {
                             if let Some(name) = self.matched_name.clone() {
-                                self.stage = self.activate_grammar(&name, true);
+                                self.stage = self.activate_grammar(&name, true, b"\n");
                             } else if self.shape.is_some() {
                                 self.stage = self.begin_answer();
                             } else {
@@ -561,7 +607,7 @@ impl Constraint {
                     self.name_buf.clear();
                     if let Some(name) = matched {
                         self.matched_name = Some(name.clone());
-                        self.stage = self.activate_grammar(&name, false);
+                        self.stage = self.activate_grammar(&name, false, b"");
                     }
                     return;
                 }
@@ -576,16 +622,17 @@ impl Constraint {
                     if let Some(name) = found {
                         self.name_buf.clear();
                         self.matched_name = Some(name.clone());
-                        self.stage = self.activate_grammar(&name, false);
+                        self.stage = self.activate_grammar(&name, false, b"");
                         return;
                     }
                 } else if self.family == Family::MuseGlimmer {
                     let found = self.targets.iter().find(|tgt| self.name_buf.len() >= tgt.len() && self.name_buf[..tgt.len()] == tgt[..])
                         .and_then(|tgt| String::from_utf8(tgt[..tgt.len().saturating_sub(2)].to_vec()).ok());
                     if let Some(name) = found {
+                        let rest = self.name_buf[name.len() + 2..].to_vec();
                         self.name_buf.clear();
                         self.matched_name = Some(name.clone());
-                        self.stage = self.activate_grammar(&name, false);
+                        self.stage = self.activate_grammar(&name, false, &rest);
                         return;
                     }
                 }
@@ -603,7 +650,7 @@ impl Constraint {
                     let name = String::from_utf8(self.name_buf.clone()).unwrap_or_default();
                     let name = name.trim();
                     self.name_buf.clear();
-                    self.stage = self.activate_grammar(name, false);
+                    self.stage = self.activate_grammar(name, false, b"");
                     return;
                 }
                 if self.family == Family::Qwen4 && token == self.tool_close {
@@ -623,7 +670,7 @@ impl Constraint {
                                 let name = String::from(after[..gt].trim());
                                 let rest = String::from(&after[gt + 1..]);
                                 self.name_buf.clear();
-                                let mut next_stage = self.activate_grammar(&name, false);
+                                let mut next_stage = self.activate_grammar(&name, false, b"");
                                 if let Stage::GrammarArgs { idx, cursors } = &mut next_stage {
                                     let trimmed = rest.trim_start_matches(|c| c == '\n' || c == '\r');
                                     if !trimmed.is_empty() {
@@ -647,8 +694,8 @@ impl Constraint {
                 let Some(speaker) = &self.speaker else { return };
                 let Some((_, g)) = self.strict_grammars.get(idx) else { return };
                 let accepted = g.is_accepted(&cursors);
-                if accepted && (token == self.tool_close || self.ends.contains(&token)) {
-                    self.stage = Stage::WatchToolOpen;
+                if accepted && (token == self.tool_close || self.ends.contains(&token) || token == self.tool_open && self.family == Family::MuseGlimmer) {
+                    self.stage = self.watch_on();
                     return;
                 }
                 if accepted && token == self.tool_open {
@@ -673,10 +720,20 @@ impl Constraint {
                 }
                 let next_cursors = g.advance_bytes(&cursors, slice);
                 if next_cursors.is_empty() {
-                    self.stage = Stage::WatchToolOpen;
+                    self.stage = self.watch_on();
                 } else {
                     self.stage = Stage::GrammarArgs { idx, cursors: next_cursors };
                 }
+            }
+            Stage::WatchRecipient { header } => {
+                let Some(speaker) = &self.speaker else { return };
+                self.stage = if token == speaker.opens {
+                    Stage::WatchRecipient { header: Some(String::new()) }
+                } else if token == speaker.closes {
+                    match header { Some(header) => self.begin_message(&header), None => Stage::WatchRecipient { header: None } }
+                } else {
+                    Stage::WatchRecipient { header: header.map(|header| header + &String::from_utf8_lossy(speaker.tokenizer.bytes(token))) }
+                };
             }
             Stage::WatchAnswer { header } => {
                 let Some(speaker) = &self.speaker else { return };

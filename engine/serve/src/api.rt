@@ -134,6 +134,8 @@ pub struct Ask {
     pub continues: bool,
     /// The most tokens of thoughts.
     pub thoughts: Option<usize>,
+    /// Whether an answer that would end inside its thoughts goes on after them.
+    pub mends: bool,
     /// Whether the text ends inside the model's thoughts.
     pub thinking: bool,
     pub settings: Settings,
@@ -213,6 +215,9 @@ pub fn truth(body: &Value, name: &str) -> Result<bool, String> {
         _ => Err(format!("`{name}` has to be true or false")),
     }
 }
+
+/// The same, with what counts if the request doesn't say it.
+fn truth_or(body: &Value, name: &str, other: bool) -> Result<bool, String> { if field(body, name).is_none() { Ok(other) } else { truth(body, name) } }
 
 /// A string, or a list of strings.
 pub fn strings(body: &Value, name: &str) -> Result<Vec<String>, String> {
@@ -346,7 +351,7 @@ fn parse_tool_definitions(form: Form, body: &Value, family: Family) -> Result<(V
             if strict {
                 let compiled = strict_grammar(&name, &params, target)?;
                 grammars.push((name.clone(), compiled));
-            } else if let Some(free) = free_grammar(Some(&params), target) {
+            } else if let Some(free) = free_grammar(&name, Some(&params), target) {
                 grammars.push((name.clone(), free));
             }
             let mut fn_obj = Vec::new();
@@ -383,7 +388,7 @@ fn parse_tool_definitions(form: Form, body: &Value, family: Family) -> Result<(V
                 };
                 let compiled = strict_grammar(&name, params, target)?;
                 grammars.push((name.clone(), compiled));
-            } else if let Some(free) = free_grammar(field(function, "parameters"), target) {
+            } else if let Some(free) = free_grammar(&name, field(function, "parameters"), target) {
                 grammars.push((name.clone(), free));
             }
             specs.push(extract_tool_spec(name, strict, field(function, "parameters")));
@@ -394,12 +399,10 @@ fn parse_tool_definitions(form: Form, body: &Value, family: Family) -> Result<(V
 }
 
 /// For a tool that isn't strict: any arguments, as long as they can be read. So no call can be broken.
-fn free_grammar(params: Option<&Value>, target: GrammarTarget) -> Option<Grammar> {
-    // Muse Glimmer writes its calls into the text, where nothing marks their start.
-    if target == GrammarTarget::AtemXml { return None; }
-    if target == GrammarTarget::Qwen4Xml {
-        let names = match params.and_then(|own| field(own, "properties")) { Some(Value::Object(own)) => own.iter().map(|(name, _)| name.clone()).collect(), _ => Vec::new() };
-        return Grammar::any_parameters(&names).ok();
+fn free_grammar(tool: &str, params: Option<&Value>, target: GrammarTarget) -> Option<Grammar> {
+    if target != GrammarTarget::Json {
+        let names: Vec<Vec<u8>> = match params.and_then(|own| field(own, "properties")) { Some(Value::Object(own)) => own.iter().map(|(name, _)| name.clone()).collect(), _ => Vec::new() };
+        return if target == GrammarTarget::Qwen4Xml { Grammar::any_parameters(&names).ok() } else { Grammar::any_call(tool.as_bytes(), &names).ok() };
     }
     Grammar::compile(&Value::Object(vec![(b"type".to_vec(), Value::Text(b"object".to_vec()))]), target).ok()
 }
@@ -585,6 +588,35 @@ fn conversation(body: &Value, speaker: &Speaker, seen: &mut Vec<Seen>) -> Result
         // Thoughts and calls can't be gone on with, and neither can nothing.
         Some(last) if last.role == Role::Assistant && last.calls.is_empty() && last.content.iter().any(|part| !part.trim().is_empty()) => Ok(all),
         _ => Err(String::from("the last message has to be the user's, a tool result, or an answer with text to continue")),
+    }
+}
+
+/// From so many times on, a call that gives the same again gets a note.
+const SAME: usize = 3;
+
+/// Adds a note for the model to each result that a call gave for the third time or more, one after the other, since the last user's message. A note
+/// only depends on what comes before it, so that a longer chat still begins with the same tokens.
+fn note_repeats(messages: &mut [Message]) {
+    let mut calls: Vec<Call> = Vec::new();
+    let mut last: Option<(String, String, Vec<String>)> = None;
+    let (mut count, mut place) = (0, 0);
+    for message in messages {
+        match message.role {
+            Role::Assistant => (calls, place) = (message.calls.clone(), 0),
+            Role::User => last = None,
+            Role::System => {}
+            Role::Tool => {
+                // Without an id, results are in the order of the calls.
+                let call = match &message.call_id { Some(id) => calls.iter().find(|call| call.id.as_ref() == Some(id)), None => calls.get(place) };
+                place += 1;
+                let own = call.filter(|_| message.pictures.is_empty()).map(|call| (call.name.clone(), call.json.clone(), message.content.clone()));
+                count = if own.is_some() && own == last { count + 1 } else { 1 };
+                last = own;
+                if count >= SAME {
+                    message.content.push(format!("\n\n[Note: the same call has now given this same result {count} times in a row. Another one will most likely give it again. Try something else, or answer with what is known.]"));
+                }
+            }
+        }
     }
 }
 
@@ -899,6 +931,7 @@ fn prompt(form: Form, body: &Value, speaker: &Speaker) -> Result<Prompt, String>
         }
         let mut seen = Vec::new();
         let mut messages = conversation(body, speaker, &mut seen)?;
+        if truth_or(body, "note_repeats", speaker.notes)? { note_repeats(&mut messages); }
         let effort = effort(form, body, speaker)?;
         let keeps = keeps_thoughts(body)?;
         if keeps == Some(false) {
@@ -1074,6 +1107,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker, store: &Store) -> 
         copies: copies as usize,
         continues,
         thoughts,
+        mends: truth_or(body, "close_thoughts", speaker.mends)?,
         thinking,
         settings,
         thought_settings,

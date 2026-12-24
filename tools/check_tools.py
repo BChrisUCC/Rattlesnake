@@ -256,6 +256,25 @@ try:
         inp = uses_st[0]['input']
         ok_ast = isinstance(inp.get('city'), str) and inp.get('units') in ('c', 'f') and type(inp.get('days')) is int
     check('anthropic strict:true + forced tool', ok_ast, t)
+    # The same call with the same result, three times. Only a request that asks for it gets a note, and nothing before the third result changes.
+    def again(*results):
+        chat = [dict(role='user', content='Is the server up?')]
+        for k, result in enumerate(results):
+            chat += [dict(role='assistant', content='', tool_calls=[dict(id=f'c{k}', type='function', function=dict(name='get_weather', arguments='{"city": "Rome"}'))]), dict(role='tool', tool_call_id=f'c{k}', content=result)]
+        return chat
+    def text_of(chat, **more): s, t = ask('/apply-template', dict(messages=chat, **more)); return json.loads(t).get('prompt', t) if s == 200 else t
+    same, other = again('no', 'no', 'no'), again('no', 'yes', 'no')
+    plain, noted = text_of(same), text_of(same, note_repeats=True)
+    check('note_repeats: a note after the third same result', 'the same call' not in plain and noted.count('the same call has now given this same result 3 times') == 1, noted)
+    check('note_repeats: the text before it stays', noted.startswith(plain[:plain.rindex('no') + 2]), (plain, noted))
+    check('note_repeats: other chats stay as they are', text_of(other, note_repeats=True) == text_of(other) and text_of(same[:5], note_repeats=True) == text_of(same[:5]) and text_of(same, note_repeats=False) == plain)
+    # A bias makes the model end its answer at once, inside its thoughts.
+    mark = '<|eot|>' if '<|eot|>' in plain else '<|im_end|>'
+    ending = json.loads(ask('/tokenize', dict(content=mark, parse_special=True))[1])['tokens']
+    hasty = dict(messages=[dict(role='user', content='Say hello.')], max_tokens=50, temperature=0, logit_bias={str(ending[0]): 100})
+    ends = [json.loads(ask('/v1/chat/completions', dict(hasty, **more))[1]) for more in ({}, dict(close_thoughts=True))]
+    check('close_thoughts: without it the answer ends in the thoughts', len(ending) == 1 and ends[0]['choices'][0]['finish_reason'] == 'stop', ends[0])
+    check('close_thoughts: with it the thoughts are closed first, once', ends[1]['choices'][0]['finish_reason'] == 'stop' and ends[1]['usage']['completion_tokens'] > ends[0]['usage']['completion_tokens'] and sum('so they are closed' in line for line in log) == 1, (ends, log[-4:]))
 finally:
     server.terminate()
     server.wait()

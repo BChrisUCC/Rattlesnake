@@ -6,7 +6,7 @@ use crate::constrain::Constraint;
 use crate::limits::Limits;
 use crate::line::{Events, Listener};
 use crate::seen::{Looker, Seen};
-use cards::{Busy, CardError, Engine};
+use cards::{Busy, CardError, Engine, Span};
 use compute::Workers;
 use reuse::{Disk, Emptied, Loaded, Memory, Order, Reader, Refusal, Salt, Stored, Wishes};
 use sampling::{Chance, Extra, Nudges, Sampler, Settings, chance};
@@ -535,6 +535,7 @@ pub fn work_with_draft<E: Engine>(
 fn pick_constrained(
     sampler: &mut Sampler, scores: &[f32], text: &[u32], job: &mut Job, allow_mask: &mut [u64],
 ) -> Option<(u32, Option<Box<Chance>>)> {
+    let _span = Span::new("choose a token");
     let Job { constraint, nudges, chances, limits, drawn_chances, .. } = job;
     let mut is_forced = false;
     let token = match constraint.next_forced() {
@@ -560,6 +561,14 @@ fn pick_constrained(
                 if masked { sampler.pick_with_mask(nudged, text, Some(allow_mask)) } else { sampler.pick(nudged, text) }
             }?
         }
+    };
+    let token = match constraint.mended(token) {
+        Some(closing) => {
+            is_forced = true;
+            watch::info("the model would have ended its answer inside its thoughts, so they are closed and it goes on");
+            closing
+        }
+        None => token,
     };
     let chance = match *chances {
         None => None,

@@ -32,7 +32,7 @@ try:
         s, a = ask(path, body); e = json.loads(a)['error']; found = re.fullmatch(r'prompt is too long: (\d+) tokens > (\d+) maximum', e['message'])
         check(f'too long at {path}: {e["message"]}', s == 400 and found and int(found[1]) > int(found[2]) == most - 1 and e['type'] == 'invalid_request_error' and e.get('code') == (None if path.endswith('messages') else 'context_length_exceeded'), a)
     s, a = ask('/v1/chat/completions', dict(messages=[])); check('other mistakes have no code', s == 400 and json.loads(a)['error']['code'] is None, a)
-    s, a = ask('/v1/messages', dict(messages=[dict(role='user', content='What is my cat called? Answer with the name.'), dict(role='system', content='The cat of the user is called Mitzi.')], max_tokens=2000)); check('a system message at the end', s == 200 and 'Mitzi' in json.loads(a)['content'][-1].get('text', ''), a)
+    s, a = ask('/v1/messages', dict(messages=[dict(role='user', content='What is my cat called? Answer with the name.'), dict(role='system', content='The cat of the user is called Mitzi.')], max_tokens=4000, output_config=dict(effort='low'))); check('a system message at the end', s == 200 and 'Mitzi' in json.loads(a)['content'][-1].get('text', ''), a)
     s, a = ask('/v1/messages', dict(messages=[dict(role='system', content='Be kind.')], max_tokens=9)); check('but not alone', s == 400, a)
     if shutil.which('claude') and most >= 65536:
         with tempfile.TemporaryDirectory() as folder:

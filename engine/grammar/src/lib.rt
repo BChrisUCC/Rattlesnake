@@ -272,6 +272,42 @@ impl Grammar {
         Self::checked(nodes, start, Target::Qwen4Xml)
     }
 
+    /// A whole call of the tool `tool` in Muse Glimmer's form, with any parameters, so that it can be read whatever they are:
+    /// `<atem:function_calls>\n<atem:invoke name="TOOL">\n`, then `<atem:parameter name="NAME">TEXT</atem:parameter>\n` for each, then
+    /// `</atem:invoke>\n</atem:function_calls>`. A name is one of `names`, or any other of plain ASCII characters.
+    pub fn any_call(tool: &[u8], names: &[Vec<u8>]) -> Result<Grammar, CompileError> {
+        if names.len() > MAX_BRANCHES {
+            return Err(CompileError::TooManyBranches);
+        }
+        let mut nodes: Vec<Node> = Vec::new();
+        let accept = push_node(&mut nodes, Node::Accept)?;
+        let start = door(&mut nodes)?;
+        let after = push_node(&mut nodes, Node::Lit { bytes: b"</atem:parameter>\n".to_vec(), next: start })?;
+        let text = push_node(&mut nodes, Node::AtemString { next: after })?;
+        let named = push_node(&mut nodes, Node::Lit { bytes: b"\">".to_vec(), next: text })?;
+        let more = door(&mut nodes)?;
+        // From '!' to '~', without '"', '<' and '>'.
+        let letter = push_node(&mut nodes, Node::Byte { set: [0xaffffffa00000000, 0x7fffffffffffffff, 0, 0], next: more })?;
+        let rest = push_node(&mut nodes, Node::Alt { a: letter, b: named })?;
+        lead(&mut nodes, more, rest);
+        let mut all: Vec<usize> = vec![letter];
+        for name in names {
+            if !name.is_empty() {
+                all.push(push_node(&mut nodes, Node::Lit { bytes: name.clone(), next: named })?);
+            }
+        }
+        let name = any(&mut nodes, all)?;
+        let open = push_node(&mut nodes, Node::Lit { bytes: b"<atem:parameter name=\"".to_vec(), next: name })?;
+        let close = push_node(&mut nodes, Node::Lit { bytes: b"</atem:invoke>\n</atem:function_calls>".to_vec(), next: accept })?;
+        let either = push_node(&mut nodes, Node::Alt { a: open, b: close })?;
+        lead(&mut nodes, start, either);
+        let mut head = b"<atem:function_calls>\n<atem:invoke name=\"".to_vec();
+        head.extend_from_slice(tool);
+        head.extend_from_slice(b"\">\n");
+        let first = push_node(&mut nodes, Node::Lit { bytes: head, next: start })?;
+        Self::checked(nodes, first, Target::AtemXml)
+    }
+
     /// One of these texts.
     pub fn choice(texts: &[Vec<u8>]) -> Result<Grammar, CompileError> {
         if texts.is_empty() {
