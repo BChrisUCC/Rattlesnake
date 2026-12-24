@@ -44,6 +44,9 @@
 - **Kept answers of the Responses form** are only in RAM (`--keep-answers`). They are not parted by salt or key: anybody who may use the server and
   knows an id can read, go on from or delete an answer. The ids end with 64 random bits, so they can't be guessed.
   `store: false` keeps nothing.
+- **Embeddings and reranking:** they are there only with `--embeddings` and `--rerank`, with the same rules for `Host`, `Origin`, keys and bodies. A request has at most 2,048 texts or
+  documents, each no longer than the model reads. The model gets 32 at a time, one request after the other, and stops between them once the client has left. Unknown token numbers
+  are refused, and what the model gives is checked for its count and for numbers that aren't finite. `--log-prompts` doesn't have these texts.
 - **Several models (`--models`):** the router starts its own program once for each loaded model, listening on 127.0.0.1 on a port that Linux
   chooses, with a fresh random key of 128 bits that goes in its environment. A client's keys are not passed on. The router checks `Host`, `Origin`
   and keys as the server does, with the same limits on bodies and connections. A program that doesn't end in time is killed with its group. The

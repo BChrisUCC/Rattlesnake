@@ -46,7 +46,7 @@ for path in sorted(paths - set(doc["paths"])): wrong.append(f"{path} is in the c
 for path in sorted(set(doc["paths"]) - paths): wrong.append(f"{path} is in the description and not in the code")
 
 # The fields.
-wishes, api, responses, turned = (code(f"engine/serve/src/{name}.rt") for name in ("wishes", "api", "responses", "ollama"))
+wishes, api, responses, turned, embed = (code(f"engine/serve/src/{name}.rt") for name in ("wishes", "api", "responses", "ollama", "embed"))
 lists = {}
 for name in ("ASKED", "READ", "OPENAI", "OLDER", "HARMLESS"):
     own = re.search(rf'const {name}: &str = "(.*?)";', wishes, re.S)
@@ -69,6 +69,9 @@ wanted["/tokenize"] = found("fields of /tokenize", re.findall(r'field\(body, "([
 wanted["/detokenize"] = found("fields of /detokenize", re.findall(r'field\(body, "([a-z_]+)"', join), 1)
 control = serve[serve.index("fn control("):]
 wanted["/v1/chat/completions/control"] = found("fields of control", re.findall(r'word\("([a-z_]+)"\)', control[:control.index("\n}\n")]), 2)
+for name, own in (("embeddings", ["/v1/embeddings"]), ("ollama_embed", ["/api/embed"]), ("rerank", ["/v1/rerank", "/v2/rerank", "/rerank"])):
+    names = re.search(rf"pub fn {name}\(.*?known\(body, &\[(.*?)\]\)", embed, re.S)
+    for path in own: wanted[path] = found(f"fields of {path}", alternatives(names[1] if names else ""), 5)
 for path, names in wanted.items():
     own = body(path)
     for name in sorted(names - own): wrong.append(f"{path}: the field {name} is in the code and not in the description")
@@ -77,9 +80,9 @@ names = found("options of Ollama", (name for line in re.findall(r'(?m)^         
 for name in sorted(names - set(schemas["OllamaRequest"]["properties"]["options"]["properties"])): wrong.append(f"/api/chat: the option {name} is in the code and not in the description")
 # Fields that the code reads from a body anywhere are described somewhere, and what is described is known to the code.
 described = set().union(*(body(path) for path in doc["paths"]))
-read = found("fields that are read", re.findall(r'(?:field|float|whole|truth|strings|few|reach|tokens)\(&?body, "([a-z_0-9]+)"', wishes + api + responses + turned), 60)
+read = found("fields that are read", re.findall(r'(?:field|float|whole|truth|strings|few|reach|tokens)\(&?body, "([a-z_0-9]+)"', wishes + api + responses + turned + embed), 60)
 for name in sorted(read - described): wrong.append(f"the field {name} is read by the code and not in the description")
-source = wishes + api + responses + turned + serve + router
+source = wishes + api + responses + turned + embed + serve + router
 for name in sorted(name for name in described if not re.search(rf"\b{name}\b", source)): wrong.append(f"the field {name} is in the description and not in the code")
 
 # The description itself.

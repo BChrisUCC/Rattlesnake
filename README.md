@@ -58,6 +58,7 @@ Newer options:
 | `--show-plan`, `--first-blocks N`, `--ctx-size auto` | Where the model's parts would go, without loading it; how many blocks the first of two cards gets; the longest text that the memory allows |
 | `--mmproj FILE`, `--mmproj-device auto\|cpu\|N`, `--image-max-tokens N` (576), `--image FILE` | Pictures (below) |
 | `--chat-template FILE\|own` | Writes chats with a Jinja template instead of the built-in one (below) |
+| `--embeddings FILE`, `--rerank FILE` | With `--serve`: a second model that turns texts into vectors, and one that ranks documents (below) |
 | `RATTLENODE_API_KEY` (in the environment) | A key that clients have to send, beside those of `--api-key-file` |
 
 `--cores all-fast|fast|any` says where the threads may run. `--cache-type-k` and `--cache-type-v` choose how the cards keep
@@ -136,10 +137,12 @@ It listens on `http://127.0.0.1:8080`, only for programs on this computer. With 
 | `POST /v1/messages` | Anthropic's form, also as a stream, with blocks for thoughts, text, `tool_use`, and `tool_result` (`is_error`, `auto`/`none`/`any`/named, `disable_parallel_tool_use`, `strict: true`, incremental SSE) |
 | `POST /v1/messages/count_tokens` | How many tokens a message has, in Anthropic's form |
 | `POST /tokenize`, `/detokenize` | llama.cpp's: `{"content": "text"}` gives `{"tokens": [..]}`, and back |
+| `POST /v1/embeddings` | OpenAI's: texts as vectors (below), with `--embeddings FILE` |
+| `POST /v1/rerank`, `/v2/rerank`, `/rerank` | Cohere's and Jina's: documents in the order of how well they answer a question (below), with `--rerank FILE` |
 | `GET`, `DELETE /v1/responses/ID`, `GET .../input_items`, `POST .../cancel` | For kept answers. A background stream can be read again with `?stream=true&starting_after=N` |
 | `POST /slots/0?action=save`, `restore`, `erase` | llama.cpp's: saved chats (below). `POST /reset_prefix_cache` is vLLM's way to empty |
 | `GET /chats`, `DELETE /chats/NAME` | The saved chats, both with `?cache_salt=` for a client's own |
-| `POST /api/chat`, `/api/generate`, `/api/show`, `GET /api/tags`, `/api/ps`, `/api/version` | Ollama's form (below) |
+| `POST /api/chat`, `/api/generate`, `/api/embed`, `/api/show`, `GET /api/tags`, `/api/ps`, `/api/version` | Ollama's form (below) |
 | `POST /v1/chat/completions/control` | `{"action": "reasoning_end", "id": ID}` ends the thoughts of a running answer |
 | `POST /apply-template`, `GET /props`, `/slots` | The finished prompt, facts about the server, and the running requests |
 | `GET /v1/models`, `/health`, `/metrics` | `/metrics` is in Prometheus' form |
@@ -238,13 +241,24 @@ Only `--host`, `--port`, `--api-key-file`, `--end-with-stdin` and `--unload-afte
 each in a program of its own, so that everything it took is free when it ends. Requests wait in one line, and a change waits until the running answers are finished.
 `GET /models` shows the states, and `POST /models/load` and `/models/unload` (`{"model": "muse"}`) change them.
 
+### Embeddings and reranking
+Further models do this, beside the one that writes. `--embeddings FILE` is for vectors and `--rerank FILE` for ranking. `/v1/models` lists them too.
+```sh
+curl http://127.0.0.1:8080/v1/embeddings -H 'Content-Type: application/json' -d '{"input": ["a cat", "a dog"], "dimensions": 256}'
+curl http://127.0.0.1:8080/v1/rerank -H 'Content-Type: application/json' -d '{"query": "What purrs?", "documents": ["a dog", "a cat"], "top_n": 1, "return_documents": true}'
+```
+`input` is a text, a list of texts, or token numbers, which are taken as they are. All vectors have length 1, also with fewer `dimensions`. `encoding_format` can be `float` or `base64`.
+`documents` are texts, or objects with `text`. The results have `index` and `relevance_score` (0 to 1), the best first, and `instruction` says what to look for.
+A request has at most 2,048 texts or documents. One that is too long for the model is refused, with its count of tokens and the limit. A field that isn't known is refused too.
+
 ### Ollama's form
 For programs that only speak it, with one model or several. Answers are streamed as lines of JSON unless `"stream": false`.
 ```sh
 curl http://127.0.0.1:8080/api/chat -d '{"model": "qwen", "messages": [{"role": "user", "content": "Hello"}], "stream": false}'
 ```
 `format` (`"json"` or a schema), `think`, `tools` and most `options` work. `keep_alive: 0` without a text unloads the model (only with `--models`).
-Model files can't be pulled, made or deleted through it (status 501), and there are no embeddings.
+`/api/embed` gives vectors with `--embeddings FILE`, and cuts texts that are too long unless `"truncate": false`. Its `options` change nothing. The older `/api/embeddings` isn't there.
+Model files can't be pulled, made or deleted through it (status 501).
 
 ### Watching it
 Open `http://127.0.0.1:8080/` in a browser. The page shows what the server does now, the speeds of the last five minutes, waiting requests, memory, load, heat and power of each card, and

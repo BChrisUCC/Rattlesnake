@@ -1,0 +1,282 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! `/v1/embeddings`, `/api/embed` and `/v1/rerank` of a running server, with models that only pretend, so that no card and no file is needed.
+
+use json::Value;
+use serve::{Embeds, Numbers, Ranks, Speaker, listen};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const MOST: usize = 10;
+const END: u32 = 999;
+
+/// A token for each letter, and vectors that tell the count of tokens and the first one. Texts with `!` fail, those with `?` give no numbers.
+struct Letters;
+
+impl Embeds for Letters {
+    fn width(&self) -> usize { 4 }
+    fn most(&self) -> usize { MOST }
+    fn tokens(&self, text: &str) -> Vec<u32> { text.bytes().map(|byte| byte as u32).chain([END]).collect() }
+    fn checks(&self, tokens: &[u32]) -> bool { tokens.iter().all(|&token| token < 1000) }
+    fn embed(&mut self, texts: &[Vec<u32>]) -> Result<Vec<Vec<f32>>, String> {
+        if texts.iter().any(|text| text.contains(&33)) { return Err(String::from("it broke")); }
+        Ok(texts.iter().map(|text| {
+            if text.contains(&63) { return vec![f32::NAN; 4]; }
+            let own = [text.len() as f32, text[0] as f32, *text.last().unwrap() as f32, 1.0];
+            let length = own.iter().map(|x| x * x).sum::<f32>().sqrt();
+            own.iter().map(|x| x / length).collect()
+        }).collect())
+    }
+}
+
+/// The score is a document's first digit in tenths.
+struct Digits;
+
+impl Ranks for Digits {
+    fn most(&self) -> usize { MOST }
+    fn tokens(&self, instruction: Option<&str>, query: &str, document: &str) -> Vec<u32> {
+        document.bytes().chain(query.bytes()).chain(instruction.unwrap_or("").bytes()).map(|byte| byte as u32).collect()
+    }
+    fn rank(&mut self, asks: &[Vec<u32>]) -> Result<Vec<f32>, String> {
+        if asks.iter().any(|ask| ask[0] == 33) { return Err(String::from("it broke")); }
+        Ok(asks.iter().map(|ask| ask[0].saturating_sub(48) as f32 / 10.0).collect())
+    }
+}
+
+fn fail(message: &str) -> ! {
+    eprintln!("FAILED: {}{}", message.chars().take(600).collect::<String>(), if message.len() > 600 { "..." } else { "" });
+    std::process::exit(1)
+}
+
+fn text(out: &mut Vec<u8>, own: &[u8]) {
+    out.extend_from_slice(&(own.len() as u64).to_le_bytes());
+    out.extend_from_slice(own);
+}
+
+/// The head of a model file with nothing but a vocabulary of single bytes and Qwen4's marks.
+fn head() -> Vec<u8> {
+    let marks = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_end|>", "<|endoftext|>", "<|im_start|>"];
+    let mut spare = 256u32;
+    let mut words: Vec<Vec<u8>> = (0..256u32).map(|byte| {
+        let shown = if matches!(byte, 33..=126 | 161..=172 | 174..=255) { byte } else { spare += 1; spare - 1 };
+        char::from_u32(shown).unwrap().to_string().into_bytes()
+    }).collect();
+    words.extend(marks.iter().map(|own| own.as_bytes().to_vec()));
+    let mut out = b"GGUF".to_vec();
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&6u64.to_le_bytes());
+    for (key, own) in [("general.architecture", "qwen4exp"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "qwen4")] {
+        text(&mut out, key.as_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        text(&mut out, own.as_bytes());
+    }
+    let list = |out: &mut Vec<u8>, key: &str, kind: u32, count: usize| {
+        text(out, key.as_bytes());
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&(count as u64).to_le_bytes());
+    };
+    list(&mut out, "tokenizer.ggml.tokens", 8, words.len());
+    for word in &words { text(&mut out, word); }
+    list(&mut out, "tokenizer.ggml.token_type", 5, words.len());
+    for at in 0..words.len() { out.extend_from_slice(&(if at < 256 { 1i32 } else { 3 }).to_le_bytes()); }
+    list(&mut out, "tokenizer.ggml.merges", 8, 0);
+    out.resize(out.len().next_multiple_of(32), 0);
+    out
+}
+
+/// Starts a server on a free port. The other end of its line to the engine is left open, though nobody reads it.
+fn start(has_models: bool, keys: Vec<String>) -> u16 {
+    let head = head();
+    let size = head.len() as u64;
+    let Ok(file) = gguf::parse(head, size) else { fail("the small model file can't be read") };
+    let Some(mut speaker) = Speaker::new(&file, 64) else { fail("the small model file isn't enough") };
+    if has_models {
+        speaker.embeds = Some(Arc::new(Mutex::new(Box::new(Letters))));
+        speaker.ranks = Some(Arc::new(Mutex::new(Box::new(Digits))));
+        (speaker.embeds_name, speaker.ranks_name) = (String::from("letters"), String::from("digits"));
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (jobs, line) = channel();
+    std::mem::forget(line);
+    std::thread::spawn(move || listen(listener, port, Arc::new(speaker), jobs, Arc::new(Mutex::new(Numbers::default())), keys, 0, Arc::new(AtomicBool::new(false)), Duration::from_secs(1), None));
+    port
+}
+
+fn send(port: u16, method: &str, path: &str, more: &str, body: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.write_all(format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n{more}\r\n{body}", body.len()).as_bytes()).unwrap();
+    let mut all = Vec::new();
+    let _ = stream.read_to_end(&mut all);
+    let all = String::from_utf8_lossy(&all).into_owned();
+    let Some((head, body)) = all.split_once("\r\n\r\n") else { fail(&format!("{path} gave no answer to {body}")) };
+    (head.split(' ').nth(1).and_then(|own| own.parse().ok()).unwrap_or(0), String::from(body))
+}
+
+const JSON: &str = "Content-Type: application/json\r\n";
+
+fn good(port: u16, path: &str, body: &str) -> Value {
+    let (status, told) = send(port, "POST", path, JSON, body);
+    if status != 200 { fail(&format!("{path} {body}: {status} {told}")); }
+    json::parse(told.as_bytes()).unwrap_or_else(|| fail(&format!("{path} {body}: no JSON: {told}")))
+}
+
+fn refused(port: u16, path: &str, body: &str, want: u16, word: &str) {
+    let (status, told) = send(port, "POST", path, JSON, body);
+    if status != want || !told.contains(word) || json::parse(told.as_bytes()).is_none() { fail(&format!("{path} {body}: got {status} {told}, want {want} with {word}")); }
+}
+
+fn at<'a>(own: &'a Value, path: &str) -> &'a Value {
+    path.split('.').fold(own, |own, name| match name.parse::<usize>() {
+        Ok(number) => own.list().and_then(|own| own.get(number)),
+        Err(_) => own.get(name.as_bytes()),
+    }.unwrap_or_else(|| fail(&format!("no {path}"))))
+}
+
+fn shown(own: &Value) -> String {
+    let mut out = Vec::new();
+    own.write(&mut out);
+    String::from_utf8(out).unwrap()
+}
+
+fn same(own: &Value, path: &str, want: &str) {
+    let got = shown(at(own, path));
+    if got != want { fail(&format!("{path}: got {got}, want {want}")); }
+}
+
+fn floats(own: &Value) -> Vec<f32> { own.list().unwrap().iter().map(|x| std::str::from_utf8(x.number().unwrap()).unwrap().parse().unwrap()).collect() }
+
+fn is_near(got: &[f32], want: &[f32]) {
+    if got.len() != want.len() || got.iter().zip(want).any(|(a, b)| (a - b).abs() > 1e-6) { fail(&format!("got {got:?}, want {want:?}")); }
+}
+
+fn vector(tokens: &[u32]) -> Vec<f32> { Letters.embed(&[tokens.to_vec()]).unwrap().swap_remove(0) }
+
+fn main() {
+    let port = start(true, Vec::new());
+    let path = "/v1/embeddings";
+
+    // Answers, in each form of `input`.
+    let own = good(port, path, "{\"input\":\"ab\",\"model\":\"any \\\"name\\\"\",\"user\":\"me\",\"dimensions\":null}");
+    for (path, want) in [("object", "\"list\""), ("data.0.object", "\"embedding\""), ("data.0.index", "0"), ("model", "\"any \\\"name\\\"\""), ("usage.prompt_tokens", "3"), ("usage.total_tokens", "3")] { same(&own, path, want); }
+    let ab = vector(&[97, 98, END]);
+    is_near(&floats(at(&own, "data.0.embedding")), &ab);
+    let own = good(port, path, "{\"input\":[\"ab\",\"c\"]}");
+    same(&own, "model", "\"letters\"");
+    same(&own, "data.1.index", "1");
+    same(&own, "usage.prompt_tokens", "5");
+    is_near(&floats(at(&own, "data.1.embedding")), &vector(&[99, END]));
+    // Token numbers are taken as they are.
+    is_near(&floats(at(&good(port, path, "{\"input\":[5,6]}"), "data.0.embedding")), &vector(&[5, 6]));
+    let own = good(port, path, "{\"input\":[[5,6],[7]]}");
+    is_near(&floats(at(&own, "data.1.embedding")), &vector(&[7]));
+    // More than one group for the model, in the right order.
+    let many: Vec<String> = (0..2048).map(|number| format!("[{}]", number % 900 + 100)).collect();
+    let own = good(port, path, &format!("{{\"input\":[{}]}}", many.join(",")));
+    if at(&own, "data").list().unwrap().len() != 2048 { fail("2048 texts gave another count of vectors"); }
+    is_near(&floats(at(&own, "data.1234.embedding")), &vector(&[434]));
+
+    // Fewer dimensions have length 1 again.
+    let length = (ab[0] * ab[0] + ab[1] * ab[1]).sqrt();
+    is_near(&floats(at(&good(port, path, "{\"input\":\"ab\",\"dimensions\":2}"), "data.0.embedding")), &[ab[0] / length, ab[1] / length]);
+    is_near(&floats(at(&good(port, path, "{\"input\":\"ab\",\"dimensions\":4}"), "data.0.embedding")), &ab);
+    // Base64, with one, two and no signs to fill up: 1.0 is 00 00 80 3f.
+    same(&good(port, path, "{\"input\":\"ab\",\"dimensions\":1,\"encoding_format\":\"base64\"}"), "data.0.embedding", "\"AACAPw==\"");
+    for count in 2..=4usize {
+        let own = good(port, path, &format!("{{\"input\":\"ab\",\"dimensions\":{count},\"encoding_format\":\"base64\"}}"));
+        let plain = floats(at(&good(port, path, &format!("{{\"input\":\"ab\",\"dimensions\":{count},\"encoding_format\":\"float\"}}")), "data.0.embedding"));
+        let text = at(&own, "data.0.embedding").text().unwrap();
+        let mut bits = Vec::new();
+        for &sign in text.iter().filter(|&&sign| sign != b'=') {
+            let value = match sign { b'A'..=b'Z' => sign - b'A', b'a'..=b'z' => sign - b'a' + 26, b'0'..=b'9' => sign - b'0' + 52, b'+' => 62, b'/' => 63, _ => fail("a sign that isn't of base64") };
+            bits.extend((0..6).rev().map(|bit| value >> bit & 1));
+        }
+        let bytes: Vec<u8> = bits.chunks_exact(8).map(|bits| bits.iter().fold(0, |all, bit| all << 1 | bit)).collect();
+        let back: Vec<f32> = bytes.chunks_exact(4).map(|own| f32::from_le_bytes([own[0], own[1], own[2], own[3]])).collect();
+        if text.len() % 4 != 0 || back != plain { fail(&format!("base64 of {count} numbers: got {back:?}, want {plain:?}")); }
+    }
+
+    // What is refused.
+    let much = format!("{{\"input\":[{}]}}", vec!["\"a\""; 2049].join(","));
+    for (body, word) in [
+        ("{}", "`input` is missing"), ("{\"input\":null}", "missing"), ("{\"input\":\"\"}", "is empty"), ("{\"input\":[]}", "is empty"), ("{\"input\":[\"a\",\"\"]}", "`input[1]` is empty"), ("{\"input\":[[]]}", "`input[0]` is empty"),
+        ("{\"input\":\"0123456789\"}", "has 11 tokens, and the model for embeddings reads at most 10"), ("{\"input\":[1,1,1,1,1,1,1,1,1,1,1]}", "11 tokens"), ("{\"input\":[\"a\",\"0123456789\"]}", "`input[1]` has 11 tokens"),
+        (&much, "2049 texts"), ("{\"input\":5}", "has to be"), ("{\"input\":true}", "has to be"), ("{\"input\":{\"a\":1}}", "has to be"), ("{\"input\":[1,\"a\"]}", "has to be"), ("{\"input\":[\"a\",1]}", "has to be"), ("{\"input\":[[\"a\"]]}", "has to be"), ("{\"input\":[[[1]]]}", "has to be"),
+        ("{\"input\":[1000]}", "aren't tokens"), ("{\"input\":[-1]}", "aren't tokens"), ("{\"input\":[1.5]}", "aren't tokens"), ("{\"input\":[99999999999999999999]}", "aren't tokens"),
+        ("{\"input\":\"a\",\"dimensions\":0}", "from 1 to 4"), ("{\"input\":\"a\",\"dimensions\":5}", "from 1 to 4"), ("{\"input\":\"a\",\"dimensions\":\"2\"}", "`dimensions`"), ("{\"input\":\"a\",\"dimensions\":1.5}", "`dimensions`"),
+        ("{\"input\":\"a\",\"encoding_format\":\"int8\"}", "float or base64"), ("{\"input\":\"a\",\"encoding_format\":1}", "float or base64"), ("{\"input\":\"a\",\"model\":1}", "`model`"), ("{\"input\":\"a\",\"other\":1}", "`other`"),
+        ("[]", "object"), ("{", "JSON"), ("", "JSON"),
+    ] { refused(port, path, body, 400, word); }
+    refused(port, path, "{\"input\":\"!\"}", 500, "it broke");
+    refused(port, path, "{\"input\":\"?\"}", 500, "can't be right");
+
+    // Ollama's form cuts long texts, but keeps the end token.
+    let own = good(port, "/api/embed", "{\"model\":\"m\",\"input\":[\"0123456789\",\"a\"],\"keep_alive\":\"5m\",\"options\":{}}");
+    is_near(&floats(at(&own, "embeddings.0")), &vector(&[48, 49, 50, 51, 52, 53, 54, 55, 56, END]));
+    same(&own, "prompt_eval_count", "12");
+    same(&own, "model", "\"m\"");
+    refused(port, "/api/embed", "{\"input\":\"0123456789\",\"truncate\":false}", 400, "{\"error\":\"`input` has 11 tokens");
+    refused(port, "/api/embeddings", "{\"prompt\":\"a\"}", 501, "/api/embed");
+
+    // Reranking: the best first, and those with the same score as they came.
+    for path in ["/v1/rerank", "/v2/rerank", "/rerank"] {
+        let own = good(port, path, "{\"model\":\"m\",\"query\":\"q\",\"documents\":[\"3a\",\"7b\",{\"text\":\"3c\",\"title\":\"x\"},\"9\"]}");
+        let order: Vec<String> = at(&own, "results").list().unwrap().iter().map(|one| shown(at(one, "index"))).collect();
+        if order.join(",") != "3,1,0,2" { fail(&format!("{path}: the order is {order:?}")); }
+        same(&own, "results.0", "{\"index\":3,\"relevance_score\":0.9}");
+        same(&own, "model", "\"m\"");
+        same(&own, "usage", "{\"prompt_tokens\":11,\"total_tokens\":11}");
+        if !at(&own, "id").text().unwrap().starts_with(b"rerank_") { fail("no id of a ranking"); }
+    }
+    let own = good(port, "/v1/rerank", "{\"query\":\"q\",\"documents\":[\"3a\",{\"text\":\"7\\\"b\"}],\"top_n\":1,\"return_documents\":true,\"instruction\":\"do\"}");
+    same(&own, "results", "[{\"index\":1,\"relevance_score\":0.7,\"document\":{\"text\":\"7\\\"b\"}}]");
+    same(&own, "usage.total_tokens", "11");
+    same(&own, "model", "\"digits\"");
+    // One group is 32.
+    let many: Vec<String> = (0..70).map(|number| format!("\"{}\"", if number == 65 { 9 } else { number % 9 })).collect();
+    let own = good(port, "/v1/rerank", &format!("{{\"query\":\"q\",\"documents\":[{}],\"top_n\":100}}", many.join(",")));
+    same(&own, "results.0.index", "65");
+    same(&own, "results.1.index", "8");
+    if at(&own, "results").list().unwrap().len() != 70 { fail("a high `top_n` changed the count of results"); }
+    let much = format!("{{\"query\":\"q\",\"documents\":[{}]}}", vec!["\"a\""; 2049].join(","));
+    for (body, word) in [
+        ("{\"documents\":[\"a\"]}", "`query`"), ("{\"query\":\"\",\"documents\":[\"a\"]}", "`query`"), ("{\"query\":1,\"documents\":[\"a\"]}", "`query`"), ("{\"query\":\"q\"}", "`documents`"), ("{\"query\":\"q\",\"documents\":[]}", "`documents`"),
+        ("{\"query\":\"q\",\"documents\":\"a\"}", "`documents`"), ("{\"query\":\"q\",\"documents\":[\"a\",1]}", "`documents[1]`"), ("{\"query\":\"q\",\"documents\":[{\"title\":\"a\"}]}", "`documents[0]`"), (&much, "2049 documents"),
+        ("{\"query\":\"q\",\"documents\":[\"a\",\"0123456789\"]}", "`documents[1]` has 11 tokens with the query, and the model for reranking reads at most 10"),
+        ("{\"query\":\"q\",\"documents\":[\"a\"],\"top_n\":0}", "`top_n`"), ("{\"query\":\"q\",\"documents\":[\"a\"],\"top_n\":-1}", "`top_n`"), ("{\"query\":\"q\",\"documents\":[\"a\"],\"return_documents\":1}", "`return_documents`"),
+        ("{\"query\":\"q\",\"documents\":[\"a\"],\"instruction\":1}", "`instruction`"), ("{\"query\":\"q\",\"documents\":[\"a\"],\"other\":1}", "`other`"), ("[]", "object"),
+    ] { refused(port, "/v1/rerank", body, 400, word); }
+    refused(port, "/v1/rerank", "{\"query\":\"q\",\"documents\":[\"!\"]}", 500, "it broke");
+
+    // The rules of all addresses, the list of models and the counts.
+    let expect = |what: &str, (status, told): (u16, String), want: u16, word: &str| if status != want || !told.contains(word) { fail(&format!("{what}: got {status} {told}, want {want} with {word}")) };
+    expect("GET", send(port, "GET", path, "", ""), 405, "POST");
+    expect("no kind", send(port, "POST", path, "", "{\"input\":\"a\"}"), 415, "Content-Type");
+    expect("another origin", send(port, "POST", path, "Origin: http://example.com\r\nContent-Type: application/json\r\n", "{\"input\":\"a\"}"), 403, "this computer");
+    let (_, models) = send(port, "GET", "/v1/models", "", "");
+    let models = json::parse(models.as_bytes()).unwrap_or_else(|| fail("/v1/models isn't JSON"));
+    same(&models, "data.1.id", "\"letters\"");
+    same(&models, "data.1.meta", "{\"n_ctx\":10,\"n_embd\":4}");
+    same(&models, "data.2.id", "\"digits\"");
+    let (_, metrics) = send(port, "GET", "/metrics", "", "");
+    for line in ["rattlenode_rerank_requests_total 5\n", "rattlenode_embedding_requests_total 15\n"] {
+        if !metrics.contains(line) { fail(&format!("/metrics has no {line}: {}", metrics.lines().filter(|own| own.contains("rerank") || own.contains("embedding")).collect::<Vec<_>>().join("\n"))); }
+    }
+
+    // Keys, and a server without these models.
+    let port = start(false, vec![String::from("secret")]);
+    expect("no key", send(port, "POST", path, JSON, "{\"input\":\"a\"}"), 401, "key");
+    let with_key = "Authorization: Bearer secret\r\nContent-Type: application/json\r\n";
+    expect("no model", send(port, "POST", path, with_key, "{\"input\":\"a\"}"), 400, "--embeddings FILE");
+    expect("no model", send(port, "POST", "/api/embed", with_key, "{\"input\":\"a\"}"), 400, "--embeddings FILE");
+    expect("no model", send(port, "POST", "/v1/rerank", with_key, "{}"), 400, "--rerank FILE");
+    let (_, models) = send(port, "GET", "/v1/models", with_key, "");
+    if json::parse(models.as_bytes()).and_then(|own| at(&own, "data").list().map(|own| own.len())) != Some(1) { fail(&format!("a server without further models lists {models}")); }
+    println!("ok: embeddings and reranking");
+}

@@ -1,0 +1,243 @@
+#![dialect(Rust)]
+//! Texts as vectors, and documents ranked by how well they answer a question. Models of their own do that, beside the one that writes: a request runs on
+//! its connection's thread, one at a time for each model.
+
+use crate::api::{field, numbers, object, quoted, string, truth, whole};
+use json::Value;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// A model that turns texts into vectors.
+pub trait Embeds: Send {
+    /// Numbers of a vector.
+    fn width(&self) -> usize;
+    /// The most tokens of a text.
+    fn most(&self) -> usize;
+    /// With the end token that the model wants.
+    fn tokens(&self, text: &str) -> Vec<u32>;
+    /// Whether the model knows all these tokens.
+    fn checks(&self, tokens: &[u32]) -> bool;
+    /// A vector of length 1 for each text.
+    fn embed(&mut self, texts: &[Vec<u32>]) -> Result<Vec<Vec<f32>>, String>;
+}
+
+/// A model that scores how well documents answer a question.
+pub trait Ranks: Send {
+    fn most(&self) -> usize;
+    fn tokens(&self, instruction: Option<&str>, query: &str, document: &str) -> Vec<u32>;
+    /// From 0 to 1 for each.
+    fn rank(&mut self, asks: &[Vec<u32>]) -> Result<Vec<f32>, String>;
+}
+
+pub type Embedder = Arc<Mutex<Box<dyn Embeds>>>;
+pub type Ranker = Arc<Mutex<Box<dyn Ranks>>>;
+
+/// The most texts or documents of a request.
+const MOST_TEXTS: usize = 2048;
+/// So many go to the model at once. In between, other requests can have it, and a client that left is noticed.
+const GROUP: usize = 32;
+
+/// Why there is no answer.
+pub enum Fault {
+    /// The request is wrong.
+    Asked(String),
+    /// The model failed.
+    Ours(String),
+    /// Nobody waits for it any more.
+    Left,
+}
+
+impl From<String> for Fault {
+    fn from(message: String) -> Fault { Fault::Asked(message) }
+}
+
+/// An answer's body, and how many tokens were read for it.
+pub struct Told {
+    pub body: String,
+    pub tokens: usize,
+}
+
+/// A model that failed badly in one request stays there for the next.
+pub fn held<T>(own: &Mutex<T>) -> MutexGuard<'_, T> { own.lock().unwrap_or_else(|own| own.into_inner()) }
+
+fn known(body: &Value, names: &[&str]) -> Result<(), String> {
+    let Value::Object(fields) = body else { return Ok(()) };
+    match fields.iter().find(|(name, value)| !matches!(value, Value::Null) && !names.iter().any(|own| own.as_bytes() == name.as_slice())) {
+        Some((name, _)) => Err(format!("`{}` isn't known here", String::from_utf8_lossy(name))),
+        None => Ok(()),
+    }
+}
+
+/// The name that the client gave the model, in JSON, else the server's.
+fn named(body: &Value, name: &str) -> Result<String, String> {
+    match field(body, "model") {
+        None => Ok(quoted(name)),
+        Some(own) => string(own).map(|own| quoted(&own)).ok_or_else(|| String::from("`model` has to be a string")),
+    }
+}
+
+/// The tokens of `input`. With `cuts`, a text that is too long loses its end, but not the end token.
+fn inputs(body: &Value, model: &dyn Embeds, cuts: bool) -> Result<Vec<Vec<u32>>, String> {
+    let wrong = || String::from("`input` has to be a string, a list of strings, a list of the model's token numbers, or a list of those");
+    let most = model.most();
+    let one = |value: &Value, name: &str| -> Result<Vec<u32>, String> {
+        let long = |count: usize| format!("{name} has {count} tokens, and the model for embeddings reads at most {most}");
+        let mut tokens = match value {
+            Value::Text(text) if text.is_empty() => return Err(format!("{name} is empty")),
+            Value::Text(_) => model.tokens(&string(value).ok_or_else(wrong)?),
+            Value::List(items) if items.is_empty() => return Err(format!("{name} is empty")),
+            Value::List(items) if items.len() > most && !cuts => return Err(long(items.len())),
+            Value::List(items) => {
+                if !items.iter().all(|item| item.number().is_some()) { return Err(wrong()); }
+                numbers(items, usize::MAX).ok().filter(|tokens| model.checks(tokens)).ok_or_else(|| format!("{name} has numbers that aren't tokens of the model for embeddings"))?
+            }
+            _ => return Err(wrong()),
+        };
+        if tokens.len() > most {
+            if !cuts { return Err(long(tokens.len())); }
+            let last = tokens.last().copied();
+            tokens.truncate(most.saturating_sub(1));
+            tokens.extend(last);
+        }
+        Ok(tokens)
+    };
+    match field(body, "input") {
+        None => Err(String::from("`input` is missing")),
+        Some(Value::List(items)) if matches!(items.first(), Some(Value::Text(_) | Value::List(_))) => {
+            if items.len() > MOST_TEXTS { return Err(format!("`input` has {} texts, and {MOST_TEXTS} are the most", items.len())); }
+            items.iter().enumerate().map(|(at, item)| one(item, &format!("`input[{at}]`"))).collect()
+        }
+        Some(value) => Ok(vec![one(value, "`input`")?]),
+    }
+}
+
+/// How many numbers of each vector the client wants.
+fn dimensions(body: &Value, width: usize) -> Result<usize, String> {
+    match whole(body, "dimensions")? {
+        None => Ok(width),
+        Some(own) if own >= 1 && own <= width as u64 => Ok(own as usize),
+        Some(_) => Err(format!("`dimensions` has to be from 1 to {width}")),
+    }
+}
+
+/// The first numbers of a vector, again with length 1.
+fn cut(mut own: Vec<f32>, count: usize) -> Vec<f32> {
+    if count >= own.len() { return own; }
+    own.truncate(count);
+    let length = own.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
+    if length > 0.0 { for x in &mut own { *x = (*x as f64 / length) as f32; } }
+    own
+}
+
+/// The vectors of all texts, each as `write` writes it.
+fn vectors(texts: &[Vec<u32>], width: usize, count: usize, own: &Embedder, goes_on: &mut dyn FnMut() -> bool, write: &dyn Fn(&[f32]) -> String) -> Result<Vec<String>, Fault> {
+    let mut out = Vec::with_capacity(texts.len());
+    for group in texts.chunks(GROUP) {
+        if !goes_on() { return Err(Fault::Left); }
+        let made = held(own).embed(group).map_err(Fault::Ours)?;
+        // JSON has no way to write what isn't a number.
+        if made.len() != group.len() || made.iter().any(|one| one.len() != width || one.iter().any(|x| !x.is_finite())) {
+            return Err(Fault::Ours(String::from("the model for embeddings gave vectors that can't be right")));
+        }
+        out.extend(made.into_iter().map(|one| write(&cut(one, count))));
+    }
+    Ok(out)
+}
+
+fn listed(own: &[f32]) -> String {
+    let all: Vec<String> = own.iter().map(|x| x.to_string()).collect();
+    format!("[{}]", all.join(","))
+}
+
+/// The numbers' bytes, the lowest first, as a text in base64.
+fn packed(own: &[f32]) -> String {
+    const SIGNS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = own.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4 + 2);
+    out.push('"');
+    for part in bytes.chunks(3) {
+        let all = part.iter().enumerate().fold(0u32, |all, (at, &byte)| all | (byte as u32) << (16 - 8 * at));
+        for at in 0..4 {
+            out.push(if at <= part.len() { SIGNS[(all >> (18 - 6 * at) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// OpenAI's `/v1/embeddings`. `goes_on` says whether somebody still waits for the answer.
+pub fn embeddings(body: &[u8], own: &Embedder, name: &str, goes_on: &mut dyn FnMut() -> bool) -> Result<Told, Fault> {
+    let body = &object(body)?;
+    known(body, &["input", "model", "dimensions", "encoding_format", "user"])?;
+    let name = named(body, name)?;
+    let is_packed = match field(body, "encoding_format").map(string) {
+        None => false,
+        Some(Some(own)) if own == "float" => false,
+        Some(Some(own)) if own == "base64" => true,
+        _ => return Err(Fault::Asked(String::from("`encoding_format` has to be float or base64"))),
+    };
+    let (texts, width) = { let model = held(own); (inputs(body, &**model, false)?, model.width()) };
+    let made = vectors(&texts, width, dimensions(body, width)?, own, goes_on, if is_packed { &packed } else { &listed })?;
+    let data: Vec<String> = made.iter().enumerate().map(|(at, one)| format!("{{\"object\":\"embedding\",\"index\":{at},\"embedding\":{one}}}")).collect();
+    let tokens = texts.iter().map(|own| own.len()).sum();
+    Ok(Told { body: format!("{{\"object\":\"list\",\"data\":[{}],\"model\":{name},\"usage\":{{\"prompt_tokens\":{tokens},\"total_tokens\":{tokens}}}}}", data.join(",")), tokens })
+}
+
+/// Ollama's `/api/embed`. It cuts texts that are too long unless `truncate` is false. `options` and `keep_alive` are about loading and drawing.
+pub fn ollama_embed(body: &[u8], own: &Embedder, name: &str, goes_on: &mut dyn FnMut() -> bool) -> Result<Told, Fault> {
+    let since = std::time::Instant::now();
+    let body = &object(body)?;
+    known(body, &["input", "model", "dimensions", "truncate", "options", "keep_alive"])?;
+    let name = named(body, name)?;
+    let cuts = field(body, "truncate").is_none() || truth(body, "truncate")?;
+    let (texts, width) = { let model = held(own); (inputs(body, &**model, cuts)?, model.width()) };
+    let made = vectors(&texts, width, dimensions(body, width)?, own, goes_on, &listed)?;
+    let tokens = texts.iter().map(|own| own.len()).sum();
+    Ok(Told { body: format!("{{\"model\":{name},\"embeddings\":[{}],\"total_duration\":{},\"load_duration\":0,\"prompt_eval_count\":{tokens}}}", made.join(","), since.elapsed().as_nanos()), tokens })
+}
+
+/// Cohere's and Jina's `/v1/rerank`.
+pub fn rerank(body: &[u8], own: &Ranker, name: &str, id: &str, goes_on: &mut dyn FnMut() -> bool) -> Result<Told, Fault> {
+    let body = &object(body)?;
+    known(body, &["query", "documents", "model", "top_n", "return_documents", "instruction", "user"])?;
+    let name = named(body, name)?;
+    let query = field(body, "query").and_then(string).filter(|own| !own.is_empty()).ok_or_else(|| String::from("`query` has to be a string that isn't empty"))?;
+    let instruction = match field(body, "instruction") {
+        None => None,
+        Some(own) => Some(string(own).ok_or_else(|| String::from("`instruction` has to be a string"))?),
+    };
+    let documents = field(body, "documents").and_then(|own| own.list()).filter(|own| !own.is_empty()).ok_or_else(|| String::from("`documents` has to be a list that isn't empty"))?;
+    if documents.len() > MOST_TEXTS { return Err(Fault::Asked(format!("`documents` has {} documents, and {MOST_TEXTS} are the most", documents.len()))); }
+    let documents = documents.iter().enumerate().map(|(at, own)| {
+        let text = if matches!(own, Value::Object(_)) { field(own, "text").and_then(string) } else { string(own) };
+        text.ok_or_else(|| format!("`documents[{at}]` has to be a string, or an object with a string as `text`"))
+    }).collect::<Result<Vec<String>, String>>()?;
+    let count = match whole(body, "top_n")? {
+        None => documents.len(),
+        Some(0) => return Err(Fault::Asked(String::from("`top_n` has to be 1 or more"))),
+        Some(own) => own.min(documents.len() as u64) as usize,
+    };
+    let returns = truth(body, "return_documents")?;
+    let asks = {
+        let model = held(own);
+        let most = model.most();
+        documents.iter().enumerate().map(|(at, own)| {
+            let tokens = model.tokens(instruction.as_deref(), &query, own);
+            if tokens.len() <= most { Ok(tokens) } else { Err(format!("`documents[{at}]` has {} tokens with the query, and the model for reranking reads at most {most}", tokens.len())) }
+        }).collect::<Result<Vec<Vec<u32>>, String>>()?
+    };
+    let mut scores: Vec<(usize, f32)> = Vec::with_capacity(asks.len());
+    for group in asks.chunks(GROUP) {
+        if !goes_on() { return Err(Fault::Left); }
+        let made = held(own).rank(group).map_err(Fault::Ours)?;
+        if made.len() != group.len() || made.iter().any(|x| !x.is_finite()) { return Err(Fault::Ours(String::from("the model for reranking gave scores that can't be right"))); }
+        for score in made { scores.push((scores.len(), score)); }
+    }
+    // Those with the same score stay in the client's order.
+    scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let results: Vec<String> = scores[..count].iter().map(|&(at, score)| {
+        let document = if returns { format!(",\"document\":{{\"text\":{}}}", quoted(&documents[at])) } else { String::new() };
+        format!("{{\"index\":{at},\"relevance_score\":{score}{document}}}")
+    }).collect();
+    let tokens = asks.iter().map(|own| own.len()).sum();
+    Ok(Told { body: format!("{{\"id\":{},\"object\":\"list\",\"model\":{name},\"results\":[{}],\"usage\":{{\"prompt_tokens\":{tokens},\"total_tokens\":{tokens}}}}}", quoted(id), results.join(",")), tokens })
+}
