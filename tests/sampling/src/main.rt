@@ -3,7 +3,7 @@
 //! Chooses tokens, for tools/check_sampling.py to check.
 //! `choose SCORES BEFORE PENALTY TEMPERATURE TOP_K TOP_P MIN_P [DRAWS SEED]`
 
-use sampling::{Nudges, Sampler, Settings, chance, probabilities};
+use sampling::{Extra, Filter, Nudges, Sampler, Settings, chance, probabilities};
 
 fn self_test() {
     let scores = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0, 4.0, 1.0, 4.0, 4.0, 1.0];
@@ -52,7 +52,98 @@ fn self_test() {
         }).collect();
         assert_eq!(sampler.pick(&scores, &[]), sampler.pick_with_mask(&scores, &[], Some(&[u64::MAX; 3])), "another token of {size}: {scores:?}");
     }
+    // Other settings in the middle of an answer leave the draws and `Extra` as they are.
+    let (warm, hot) = (Settings { temperature: 1.0, ..settings2 }, Settings { repetition_penalty: 1.0, temperature: 5.0, top_k: 0, top_p: 1.0, min_p: 0.0 });
+    for extra in [Extra::default(), Extra { typical_p: 0.9, ..Extra::default() }] {
+        for seed in 0..50 {
+            let mut other = Sampler::new(hot, seed);
+            sampler.reset(warm, seed);
+            other.set_extra(extra.clone());
+            sampler.set_extra(extra.clone());
+            let _ = (sampler.pick(&scores, &[]), other.pick(&scores, &[]));
+            sampler.change(hot);
+            assert_eq!(sampler.pick(&scores, &[]), other.pick(&scores, &[]), "another token after change");
+        }
+    }
+    // A reset turns `Extra` off again, and nothing comes from a list without a number.
+    sampler.set_extra(Extra { top_n_sigma: 1.0, ..Extra::default() });
+    assert_eq!(sampler.pick(&[f32::NAN, f32::NEG_INFINITY], &[]), None);
+    assert_eq!(sampler.pick(&[], &[]), None);
+    sampler.reset(hot, 3);
+    let picks: Vec<Option<u32>> = (0..50).map(|_| sampler.pick(&scores, &[])).collect();
+    let mut fresh = Sampler::new(hot, 3);
+    assert!(picks.iter().all(|&pick| pick == fresh.pick(&scores, &[])), "reset leaves settings behind");
     println!("self_test ok");
+}
+
+/// `--extra SCORES SIZE BEFORE ALLOWED SEED NAME=VALUE..`: picks a token for each SIZE scores and adds it to the text. Prints the tokens,
+/// each with what it was drawn from. ALLOWED is `all` or token numbers.
+fn extra(args: &[String], floats: impl Fn(&str) -> Vec<f32>) {
+    let numbers = |text: &str| -> Vec<u32> { text.split(|c: char| !c.is_ascii_digit()).filter(|word| !word.is_empty()).map(|word| word.parse().unwrap()).collect() };
+    let (scores, size) = (floats(&args[0]), args[1].parse::<usize>().unwrap());
+    let mut text = numbers(&args[2]);
+    let allowed = if args[3] == "all" { None } else {
+        let mut bits = vec![0u64; (size + 63) / 64];
+        for token in numbers(&args[3]) { bits[token as usize / 64] |= 1 << (token % 64); }
+        Some(bits)
+    };
+    let mut settings = Settings { repetition_penalty: 1.0, temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0 };
+    let mut extra = Extra::default();
+    for pair in &args[5..] {
+        let (name, value) = pair.split_once('=').unwrap();
+        let number = || value.parse::<f32>().unwrap();
+        let count = || if value == "-1" { None } else { Some(value.parse::<usize>().unwrap()) };
+        match name {
+            "repetition_penalty" => settings.repetition_penalty = number(),
+            "temperature" => settings.temperature = number(),
+            "top_k" => settings.top_k = value.parse().unwrap(),
+            "top_p" => settings.top_p = number(),
+            "min_p" => settings.min_p = number(),
+            "penalty_last_n" => extra.penalty_last_n = count(),
+            "dry_multiplier" => extra.dry_multiplier = number(),
+            "dry_base" => extra.dry_base = number(),
+            "dry_allowed_length" => extra.dry_allowed_length = value.parse().unwrap(),
+            "dry_penalty_last_n" => extra.dry_penalty_last_n = count(),
+            "dry_breakers" => extra.dry_breakers = value.split(';').map(|breaker| numbers(breaker)).collect(),
+            "xtc_probability" => extra.xtc_probability = number(),
+            "xtc_threshold" => extra.xtc_threshold = number(),
+            "typical_p" => extra.typical_p = number(),
+            "top_n_sigma" => extra.top_n_sigma = number(),
+            "dynatemp_range" => extra.dynatemp_range = number(),
+            "dynatemp_exponent" => extra.dynatemp_exponent = number(),
+            "adaptive_target" => extra.adaptive_target = number(),
+            "adaptive_decay" => extra.adaptive_decay = number(),
+            "mirostat" => extra.mirostat = value.parse().unwrap(),
+            "mirostat_tau" => extra.mirostat_tau = number(),
+            "mirostat_eta" => extra.mirostat_eta = number(),
+            "samplers" => extra.samplers = Some(value.split_terminator(',').map(|name| match name {
+                "penalties" => Filter::Penalties,
+                "dry" => Filter::Dry,
+                "top_n_sigma" => Filter::TopNSigma,
+                "top_k" => Filter::TopK,
+                "typical_p" => Filter::TypicalP,
+                "top_p" => Filter::TopP,
+                "min_p" => Filter::MinP,
+                "xtc" => Filter::Xtc,
+                "temperature" => Filter::Temperature,
+                other => panic!("no filter {other}"),
+            }).collect()),
+            other => panic!("no setting {other}"),
+        }
+    }
+    let mut sampler = Sampler::new(settings, 0);
+    sampler.reset(settings, args[4].parse().unwrap());
+    sampler.set_extra(extra);
+    sampler.reserve(size, text.len() + scores.len() / size);
+    for part in scores.chunks_exact(size) {
+        let Some(token) = sampler.pick_with_mask(part, &text, allowed.as_deref()) else {
+            println!("none");
+            continue;
+        };
+        text.push(token);
+        let from: Vec<String> = sampler.drawn_from().iter().map(|(token, chance)| format!("{token}:{chance:e}")).collect();
+        println!("{token} {}", from.join(" "));
+    }
 }
 
 fn main() {
@@ -62,10 +153,15 @@ fn main() {
         return;
     }
     let floats = |path: &str| -> Vec<f32> { std::fs::read(path).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect() };
-    // --nudge SCORES WRITTEN PRESENCE FREQUENCY TOKEN:MORE,.. OUT: writes the changed scores.
+    if args.get(1).map(|s| s.as_str()) == Some("--extra") {
+        extra(&args[2..], floats);
+        return;
+    }
+    // --nudge SCORES WRITTEN PRESENCE FREQUENCY TOKEN:MORE,.. OUT LAST_N: writes the changed scores. LAST_N is -1 for all.
     if args.get(1).map(|s| s.as_str()) == Some("--nudge") {
         let bias = args[6].split_terminator(',').map(|pair| { let (token, more) = pair.split_once(':').unwrap(); (token.parse().unwrap(), more.parse().unwrap()) }).collect();
         let (scores, mut nudges) = (floats(&args[2]), Nudges::new(args[4].parse().unwrap(), args[5].parse().unwrap(), bias));
+        nudges.last_n = args[8].parse().ok();
         nudges.reserve(scores.len(), 10);
         for word in args[3].split_whitespace() { nudges.wrote(word.parse().unwrap()); }
         let out: Vec<u8> = nudges.apply(&scores).iter().flat_map(|score| score.to_le_bytes()).collect();

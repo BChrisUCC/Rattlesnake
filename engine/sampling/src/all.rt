@@ -1,5 +1,7 @@
 #![dialect(Rust)]
 
+use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::simd::prelude::*;
 
 /// The filters apply in the order of the fields, as in Hugging Face's library.
@@ -322,20 +324,382 @@ fn choose(settings: &Settings, scores: &[f32], before: &[u32], allow_bits: Optio
     }
 }
 
+/// A step that makes tokens less likely or takes them away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter { Penalties, Dry, TopNSigma, TopK, TypicalP, TopP, MinP, Xtc, Temperature }
+
+/// The order without `Extra::samplers`: that of `Settings`, with the new filters where llama.cpp has them.
+pub const DEFAULT_ORDER: [Filter; 9] = [
+    Filter::Penalties, Filter::Dry, Filter::TopNSigma, Filter::Temperature, Filter::TopK, Filter::TypicalP, Filter::TopP, Filter::MinP, Filter::Xtc,
+];
+
+/// llama.cpp's own order. The temperature comes last there, so the filters see the model's own probabilities.
+pub const LLAMA_ORDER: [Filter; 9] = [
+    Filter::Penalties, Filter::Dry, Filter::TopNSigma, Filter::TopK, Filter::TypicalP, Filter::TopP, Filter::MinP, Filter::Xtc, Filter::Temperature,
+];
+
+/// Settings beyond `Settings`, with the meaning of llama.cpp. All are off at first. The numbers must be finite.
+/// The mask, scores that aren't numbers and infinite ones count as without them.
+#[derive(Clone, Debug)]
+pub struct Extra {
+    /// How many of the last tokens the repetition penalty looks at. `None` is the whole text, and 0 turns it off.
+    pub penalty_last_n: Option<usize>,
+    /// DRY: tokens get less likely that would go on with a repeat of earlier text. 0 turns it off.
+    pub dry_multiplier: f32,
+    /// The multiplier times this to the power of (length of the repeat - allowed length) is taken off. Below 1 turns DRY off.
+    pub dry_base: f32,
+    /// Shorter repeats cost nothing.
+    pub dry_allowed_length: usize,
+    /// How many of the last tokens DRY looks at. `None` is the whole text, and 0 turns it off.
+    pub dry_penalty_last_n: Option<usize>,
+    /// Repeats don't reach back over these runs of tokens, and one that is a single token is never made less likely.
+    pub dry_breakers: Vec<Vec<u32>>,
+    /// XTC: how often all likely tokens but the least likely of them are taken away. 0 turns it off.
+    pub xtc_probability: f32,
+    /// The probability that makes a token a likely one. Above 0.5 turns XTC off.
+    pub xtc_threshold: f32,
+    /// The tokens stay that are nearest to the expected surprise and together have more than this probability. 1 keeps all.
+    pub typical_p: f32,
+    /// Tokens stay whose score is at most this many standard deviations below the best one. 0 or less keeps all.
+    pub top_n_sigma: f32,
+    /// The temperature goes from this much below `Settings::temperature` to this much above it, by how unsure the model is. 0 turns that off.
+    pub dynatemp_range: f32,
+    /// Above 1, the temperature stays low for longer.
+    pub dynatemp_exponent: f32,
+    /// Adaptive-p: prefers tokens so that the picked ones have this probability on average. Below 0 turns it off.
+    pub adaptive_target: f32,
+    /// How slowly adaptive-p forgets, from 0 to 0.99.
+    pub adaptive_decay: f32,
+    /// 1 or 2 for that version of Mirostat, and anything else for none. Apart from the temperature, it takes the place of all filters.
+    pub mirostat: u8,
+    /// The surprise that Mirostat aims at, in bits.
+    pub mirostat_tau: f32,
+    /// How fast Mirostat learns.
+    pub mirostat_eta: f32,
+    /// The filters that run, in this order. `None` is `DEFAULT_ORDER`. One that isn't in the list doesn't run.
+    pub samplers: Option<Vec<Filter>>,
+}
+
+impl Default for Extra {
+    fn default() -> Extra {
+        Extra {
+            penalty_last_n: None, dry_multiplier: 0.0, dry_base: 1.75, dry_allowed_length: 2, dry_penalty_last_n: Some(64), dry_breakers: Vec::new(),
+            xtc_probability: 0.0, xtc_threshold: 0.1, typical_p: 1.0, top_n_sigma: -1.0, dynatemp_range: 0.0, dynatemp_exponent: 1.0,
+            adaptive_target: -1.0, adaptive_decay: 0.9, mirostat: 0, mirostat_tau: 5.0, mirostat_eta: 0.1, samplers: None,
+        }
+    }
+}
+
+impl Extra {
+    /// Whether anything is set.
+    pub fn acts(&self) -> bool { self.penalty_last_n.is_some() || self.needs_slow() }
+
+    /// `penalty_last_n` alone only shortens the text that the fast path sees.
+    fn needs_slow(&self) -> bool {
+        self.dry_acts() || self.xtc_acts() || self.typical_p < 1.0 || self.top_n_sigma > 0.0 || self.dynatemp_range > 0.0
+            || self.adaptive_acts() || self.mirostat_acts() || self.samplers.is_some()
+    }
+
+    fn dry_acts(&self) -> bool { self.dry_multiplier.is_finite() && self.dry_multiplier != 0.0 && self.dry_base >= 1.0 && self.dry_penalty_last_n != Some(0) }
+
+    fn xtc_acts(&self) -> bool { self.xtc_probability > 0.0 && self.xtc_threshold <= 0.5 }
+
+    fn adaptive_acts(&self) -> bool { self.adaptive_target >= 0.0 }
+
+    fn mirostat_acts(&self) -> bool { self.mirostat == 1 || self.mirostat == 2 }
+
+    fn decay(&self) -> f64 { self.adaptive_decay.clamp(0.0, 0.99) as f64 }
+
+    /// The temperature for these tokens: the middle one, or one by how even their probabilities are.
+    fn temperature(&self, middle: f64, open: &mut [Open]) -> f64 {
+        let range = self.dynatemp_range as f64;
+        if !(range > 0.0) || open.len() < 2 { return middle; }
+        weigh(open);
+        let evenness = surprise(open) / (open.len() as f64).ln();
+        let least = (middle - range).max(0.0);
+        least + (middle + range - least) * evenness.powf(self.dynatemp_exponent as f64)
+    }
+}
+
+/// What Mirostat and adaptive-p learned from the tokens of an answer.
+#[derive(Default)]
+struct Course {
+    /// The most surprise that Mirostat allows, in bits.
+    mu: f64,
+    /// The probabilities of the picked tokens and how many there were, both fading by the decay.
+    sum: f64,
+    weight: f64,
+}
+
+impl Course {
+    fn new(extra: &Extra) -> Course {
+        let weight = 1.0 / (1.0 - extra.decay());
+        Course { mu: 2.0 * extra.mirostat_tau as f64, sum: extra.adaptive_target as f64 * weight, weight }
+    }
+
+    /// The probability that brings the average back to adaptive-p's target.
+    fn target(&self, extra: &Extra) -> f64 { (2.0 * extra.adaptive_target.min(1.0) as f64 - self.sum / self.weight).clamp(0.0, 1.0) }
+}
+
+/// A token that can still come.
+#[derive(Clone, Copy)]
+struct Open {
+    token: u32,
+    score: f64,
+    /// Its probability, as `weigh` last found it.
+    chance: f64,
+    /// Its place in an order, or for adaptive-p the probability before that changed it.
+    note: f64,
+}
+
+/// Lists of the slow path that are filled again for each token.
+#[derive(Default)]
+struct SlowRoom {
+    open: Vec<Open>,
+    /// One number for each token, 0 between uses.
+    marks: Vec<u32>,
+    same: Vec<usize>,
+}
+
+/// A number from 0 up to 1, from the generator SplitMix64.
+fn draw(state: &mut u64) -> f64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    (z >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// The last tokens of a text, or all of it.
+fn last(text: &[u32], count: Option<usize>) -> &[u32] {
+    match count {
+        Some(count) if count < text.len() => &text[text.len() - count..],
+        _ => text,
+    }
+}
+
+/// The likeliest first, and of equal ones the first token.
+fn by_score(a: &Open, b: &Open) -> Ordering { b.score.total_cmp(&a.score).then(a.token.cmp(&b.token)) }
+
+fn by_note(a: &Open, b: &Open) -> Ordering { a.note.total_cmp(&b.note).then(a.token.cmp(&b.token)) }
+
+fn best_score(open: &[Open]) -> f64 { open.iter().fold(f64::NEG_INFINITY, |best, one| best.max(one.score)) }
+
+/// Gives each token its probability.
+fn weigh(open: &mut [Open]) {
+    let best = best_score(open);
+    let mut total = 0.0;
+    for one in open.iter_mut() {
+        one.chance = (one.score - best).exp();
+        total += one.chance;
+    }
+    for one in open.iter_mut() { one.chance /= total; }
+}
+
+/// The expected surprise, in nats.
+fn surprise(open: &[Open]) -> f64 { open.iter().filter(|one| one.chance > 0.0).map(|one| -one.chance * one.chance.ln()).sum() }
+
+fn penalize(open: &mut [Open], text: &[u32], penalty: f32, marks: &mut [u32]) {
+    if !penalty.is_finite() || penalty <= 0.0 || penalty == 1.0 { return; }
+    for &token in text {
+        if let Some(mark) = marks.get_mut(token as usize) { *mark = 1; }
+    }
+    for one in open.iter_mut() {
+        if marks[one.token as usize] == 0 { continue; }
+        one.score = if one.score < 0.0 { one.score * penalty as f64 } else { one.score / penalty as f64 };
+    }
+    clear_marks(marks, text);
+}
+
+fn clear_marks(marks: &mut [u32], text: &[u32]) {
+    for &token in text {
+        if let Some(mark) = marks.get_mut(token as usize) { *mark = 0; }
+    }
+}
+
+/// The breakers that start with a token. They are sorted, so one that is only this token comes first.
+fn breakers_from(breakers: &[Vec<u32>], token: u32) -> &[Vec<u32>] {
+    let start = breakers.partition_point(|breaker| breaker[0] < token);
+    let count = breakers[start..].partition_point(|breaker| breaker[0] == token);
+    &breakers[start..start + count]
+}
+
+/// How many tokens come after the last breaker.
+fn after_breaker(text: &[u32], breakers: &[Vec<u32>]) -> usize {
+    if breakers.is_empty() { return text.len(); }
+    for start in (0..text.len()).rev() {
+        let found = breakers_from(breakers, text[start]).iter().filter(|breaker| text[start..].starts_with(&breaker[..])).map(|breaker| breaker.len()).max();
+        if let Some(length) = found { return text.len() - start - length; }
+    }
+    text.len()
+}
+
+/// DRY. The end of the text is looked for everywhere before, and the token that came after it there gets less likely.
+fn penalize_repeats(open: &mut [Open], text: &[u32], extra: &Extra, marks: &mut [u32], same: &mut Vec<usize>) {
+    let allowed = extra.dry_allowed_length;
+    if text.len() <= allowed { return; }
+    let most = after_breaker(text, &extra.dry_breakers);
+    if most < allowed { return; }
+    let back = |at: usize| text[text.len() - 1 - at];
+    same.clear();
+    same.resize(text.len(), 0);
+    // The Z algorithm from the end: `same[at]` is how many tokens before `at` equal the last ones. `from..to` is the match that reached furthest.
+    let (mut from, mut to) = (0, 0);
+    for at in 1..text.len() {
+        let mut count = if at < to { same[at - from].min(to - at) } else { 0 };
+        while at + count < text.len() && back(count) == back(at + count) { count += 1; }
+        same[at] = count;
+        if at + count > to {
+            from = at;
+            to = at + count;
+        }
+        let length = count.min(most);
+        if length < allowed { continue; }
+        if let Some(mark) = marks.get_mut(back(at - 1) as usize) { *mark = (*mark).max(length as u32 + 1); }
+    }
+    let base = extra.dry_base as f64;
+    // More would be above the greatest FP32 number.
+    let greatest = if base > 1.000001 { (88.7228391 / base.ln()) as usize } else { 0 };
+    for one in open.iter_mut() {
+        let mark = marks[one.token as usize] as usize;
+        if mark == 0 || breakers_from(&extra.dry_breakers, one.token).first().is_some_and(|breaker| breaker.len() == 1) { continue; }
+        let mut power = mark - 1 - allowed;
+        if greatest > 0 { power = power.min(greatest); }
+        one.score -= extra.dry_multiplier as f64 * base.powf(power as f64);
+    }
+    clear_marks(marks, text);
+}
+
+fn keep_near_best(open: &mut Vec<Open>, deviations: f64) {
+    if open.len() < 2 { return; }
+    let count = open.len() as f64;
+    let mean = open.iter().map(|one| one.score).sum::<f64>() / count;
+    let deviation = (open.iter().map(|one| (one.score - mean) * (one.score - mean)).sum::<f64>() / count).sqrt();
+    let least = best_score(open) - deviations * deviation;
+    open.retain(|one| one.score >= least);
+}
+
+/// Tokens with the same score as the last one stay too, as on the fast path.
+fn keep_top_k(open: &mut Vec<Open>, count: usize) {
+    if count == 0 || count >= open.len() { return; }
+    let (_, last, _) = open.select_nth_unstable_by(count - 1, by_score);
+    let least = last.score;
+    open.retain(|one| one.score >= least);
+}
+
+/// Keeps tokens in the order of their notes until `enough` says so of their probabilities' sum.
+fn keep_share(open: &mut Vec<Open>, enough: impl Fn(f64) -> bool) {
+    // Sorting all takes long, and mostly the first ones are enough.
+    for count in [open.len().min(1024), open.len()] {
+        if count < open.len() { open.select_nth_unstable_by(count, by_note); }
+        open[..count].sort_unstable_by(by_note);
+        let mut sum = 0.0;
+        for at in 0..count {
+            sum += open[at].chance;
+            if enough(sum) {
+                open.truncate(at + 1);
+                return;
+            }
+        }
+    }
+}
+
+fn keep_top_p(open: &mut Vec<Open>, share: f64) {
+    weigh(open);
+    for one in open.iter_mut() { one.note = -one.score; }
+    keep_share(open, |sum| sum >= share);
+}
+
+fn keep_typical(open: &mut Vec<Open>, share: f64) {
+    weigh(open);
+    let expected = surprise(open);
+    for one in open.iter_mut() { one.note = (-one.chance.ln() - expected).abs(); }
+    keep_share(open, |sum| sum > share);
+}
+
+fn keep_min_p(open: &mut Vec<Open>, share: f64) {
+    let best = best_score(open);
+    open.retain(|one| (one.score - best).exp() >= share);
+}
+
+/// XTC. Of the tokens with at least this probability, only the least likely one stays.
+fn drop_likely(open: &mut Vec<Open>, threshold: f64) {
+    weigh(open);
+    let Some(stays) = open.iter().copied().filter(|one| one.chance >= threshold).max_by(by_score) else { return };
+    open.retain(|one| one.chance < threshold || one.token == stays.token);
+}
+
+/// Divides by the temperature. At 0, only the best token stays.
+fn cool(open: &mut Vec<Open>, temperature: f64) {
+    if temperature > 0.0 {
+        for one in open.iter_mut() { one.score /= temperature; }
+    } else if let Some(best) = open.iter().copied().min_by(by_score) {
+        open.clear();
+        open.push(best);
+    }
+}
+
+/// Mirostat 1 guesses from the 100 likeliest tokens how fast the probabilities fall, and from that how many tokens give the surprise.
+fn keep_mirostat_1(open: &mut Vec<Open>, mu: f64, vocabulary: usize) {
+    let sorted = open.len().min(100);
+    if sorted < open.len() { open.select_nth_unstable_by(sorted, by_score); }
+    open[..sorted].sort_unstable_by(by_score);
+    let (mut both, mut squares) = (0.0, 0.0);
+    for at in 1..sorted {
+        let step = ((at + 1) as f64 / at as f64).ln();
+        // The logarithm of how many times likelier the one before is.
+        both += step * (open[at - 1].score - open[at].score);
+        squares += step * step;
+    }
+    let slope = both / squares;
+    let more = slope - 1.0;
+    let count = (more * mu.exp2() / (1.0 - (vocabulary as f64).powf(-more))).powf(1.0 / slope);
+    // Also 1 if it isn't a number.
+    let count = if count >= 1.0 { count.min(open.len() as f64) as usize } else { 1 };
+    if count < open.len() {
+        open.select_nth_unstable_by(count, by_score);
+        open.truncate(count);
+    }
+}
+
+/// Mirostat 2 takes the tokens away that would surprise more than `mu`, but never the best one.
+fn keep_mirostat_2(open: &mut Vec<Open>, mu: f64) {
+    weigh(open);
+    let Some(best) = open.iter().copied().min_by(by_score) else { return };
+    open.retain(|one| one.token == best.token || !(-one.chance.log2() > mu));
+}
+
+/// Adaptive-p. Tokens get likelier the nearer their probability is to the target.
+fn aim(open: &mut [Open], target: f64) {
+    weigh(open);
+    for one in open.iter_mut() {
+        one.note = one.chance;
+        let far = ((one.chance - target) / 0.3).abs();
+        one.score = 5.0 - 10.0 * far * far / (1.0 + far);
+    }
+}
+
 /// Draws tokens. The same seed gives the same draws.
 pub struct Sampler {
     pub settings: Settings,
+    extra: Extra,
+    slow: bool,
+    course: Course,
     state: u64,
     room: Room,
+    slow_room: SlowRoom,
 }
 
 impl Sampler {
     pub fn new(settings: Settings, seed: u64) -> Sampler {
-        Sampler { settings, state: seed, room: Room::default() }
+        Sampler {
+            settings, extra: Extra::default(), slow: false, course: Course::default(), state: seed, room: Room::default(), slow_room: SlowRoom::default(),
+        }
     }
 
     /// Makes room for this many scores and tokens of a text, so that `pick` needs no new memory.
-    pub fn reserve(&mut self, scores: usize, _tokens: usize) {
+    pub fn reserve(&mut self, scores: usize, tokens: usize) {
         self.room.left.reserve(scores);
         self.room.kept.reserve(scores);
         let words = (scores + 63) >> 6;
@@ -343,23 +707,34 @@ impl Sampler {
             self.room.seen_bits.resize(words, 0);
         }
         self.room.seen_touched.reserve(words);
+        if self.slow {
+            self.slow_room.open.reserve(scores);
+            self.slow_room.same.reserve(tokens);
+            if self.slow_room.marks.len() < scores { self.slow_room.marks.resize(scores, 0); }
+        }
     }
 
-    /// Reconfigures this sampler for a new request without freeing its reserved buffers.
+    /// Reconfigures this sampler for a new request without freeing its reserved buffers. `Extra` is off again.
     pub fn reset(&mut self, settings: Settings, seed: u64) {
         self.settings = settings;
         self.state = seed;
+        self.set_extra(Extra::default());
     }
 
-    /// A number from 0 up to 1, from the generator SplitMix64.
-    fn draw(&mut self) -> f64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        (z >> 11) as f64 / (1u64 << 53) as f64
+    /// Sets the settings beyond `Settings` for one answer. Call it after `reset` and before `reserve`.
+    pub fn set_extra(&mut self, mut extra: Extra) {
+        extra.dry_breakers.retain(|breaker| !breaker.is_empty());
+        extra.dry_breakers.sort_unstable();
+        self.slow = extra.needs_slow();
+        self.course = Course::new(&extra);
+        self.extra = extra;
     }
+
+    /// Other settings from the next token on, such as for the answer after the thoughts. The draws and `Extra` go on as they were.
+    pub fn change(&mut self, settings: Settings) { self.settings = settings; }
+
+    /// What the last token was drawn from, with the probabilities. Not set where temperature 0 just took the best token.
+    pub fn drawn_from(&self) -> &[(u32, f64)] { &self.room.kept }
 
     /// The next token, or nothing if no score is a number.
     pub fn pick(&mut self, scores: &[f32], before: &[u32]) -> Option<u32> {
@@ -369,6 +744,8 @@ impl Sampler {
     /// The next token restricted to tokens whose bit is set in `allow_bits` (if provided).
     /// Performs zero heap allocations when `reserve` has been called.
     pub fn pick_with_mask(&mut self, scores: &[f32], before: &[u32], allow_bits: Option<&[u64]>) -> Option<u32> {
+        if self.slow { return self.pick_slowly(scores, before, allow_bits); }
+        let before = last(before, self.extra.penalty_last_n);
         let temp = if self.settings.temperature.is_nan() { 0.0 } else { self.settings.temperature };
         if temp <= 0.0 && self.settings.repetition_penalty == 1.0 {
             if allow_bits.is_none() {
@@ -391,7 +768,7 @@ impl Sampler {
             return best.map(|(token, _)| token);
         }
         choose(&self.settings, scores, before, allow_bits, &mut self.room);
-        let mut rest = self.draw();
+        let mut rest = draw(&mut self.state);
         let left = &self.room.kept;
         for &(token, probability) in left {
             if rest < probability {
@@ -400,6 +777,73 @@ impl Sampler {
             rest -= probability;
         }
         left.last().map(|&(token, _)| token)
+    }
+
+    /// The same with every setting of `Extra`. Mirostat and adaptive-p learn from the token that is picked.
+    fn pick_slowly(&mut self, scores: &[f32], before: &[u32], allow_bits: Option<&[u64]>) -> Option<u32> {
+        let Sampler { settings, extra, course, state, room, slow_room, .. } = self;
+        let SlowRoom { open, marks, same } = slow_room;
+        let kept = &mut room.kept;
+        kept.clear();
+        open.clear();
+        if marks.len() < scores.len() { marks.resize(scores.len(), 0); }
+        for (token, &score) in scores.iter().enumerate() {
+            if allow_bits.is_some_and(|bits| !is_allowed(bits, token)) || score.is_nan() || score == f32::NEG_INFINITY { continue; }
+            // Adding 0 turns -0 into 0, which sorts like it.
+            open.push(Open { token: token as u32, score: score as f64 + 0.0, chance: 0.0, note: 0.0 });
+        }
+        // As on the fast path, only infinite scores count if there are any, and all of them the same.
+        let endless = open.iter().any(|one| one.score == f64::INFINITY);
+        if endless {
+            open.retain(|one| one.score == f64::INFINITY);
+            for one in open.iter_mut() { one.score = 0.0; }
+            if !(settings.temperature > 0.0) { open.truncate(1); }
+        } else if extra.mirostat_acts() {
+            // llama.cpp leaves out all other filters here.
+            cool(open, settings.temperature as f64);
+            if extra.mirostat == 1 { keep_mirostat_1(open, course.mu, scores.len()); } else { keep_mirostat_2(open, course.mu); }
+        } else {
+            for &filter in extra.samplers.as_deref().unwrap_or(&DEFAULT_ORDER) {
+                match filter {
+                    Filter::Penalties => penalize(open, last(before, extra.penalty_last_n), settings.repetition_penalty, marks),
+                    Filter::Dry => if extra.dry_acts() { penalize_repeats(open, last(before, extra.dry_penalty_last_n), extra, marks, same); },
+                    Filter::TopNSigma => if extra.top_n_sigma > 0.0 { keep_near_best(open, extra.top_n_sigma as f64); },
+                    Filter::TopK => keep_top_k(open, settings.top_k),
+                    Filter::TypicalP => if extra.typical_p < 1.0 { keep_typical(open, extra.typical_p as f64); },
+                    Filter::TopP => if settings.top_p < 1.0 { keep_top_p(open, settings.top_p as f64); },
+                    Filter::MinP => if settings.min_p > 0.0 { keep_min_p(open, settings.min_p.min(1.0) as f64); },
+                    Filter::Xtc => {
+                        if extra.xtc_acts() && open.len() > 1 && draw(state) <= extra.xtc_probability as f64 { drop_likely(open, extra.xtc_threshold as f64); }
+                    }
+                    Filter::Temperature => {
+                        let temperature = extra.temperature(settings.temperature as f64, open);
+                        cool(open, temperature);
+                    }
+                }
+            }
+            if extra.adaptive_acts() { aim(open, course.target(extra)); }
+        }
+        weigh(open);
+        kept.extend(open.iter().filter(|one| one.chance > 0.0).map(|one| (one.token, one.chance)));
+        kept.sort_unstable_by_key(|&(token, _)| token);
+        let mut picked = *kept.last()?;
+        let mut rest = draw(state);
+        for &(token, chance) in kept.iter() {
+            if rest < chance {
+                picked = (token, chance);
+                break;
+            }
+            rest -= chance;
+        }
+        if endless { return Some(picked.0); }
+        if extra.mirostat_acts() {
+            course.mu -= extra.mirostat_eta as f64 * (-picked.1.log2() - extra.mirostat_tau as f64);
+        } else if extra.adaptive_acts() {
+            let own = open.iter().find(|one| one.token == picked.0).map_or(0.0, |one| one.note);
+            course.sum = own + extra.decay() * course.sum;
+            course.weight = 1.0 + extra.decay() * course.weight;
+        }
+        Some(picked.0)
     }
 }
 
@@ -413,17 +857,21 @@ pub struct Nudges {
     pub frequency: f32,
     /// Tokens and what is added to their scores.
     pub bias: Vec<(u32, f32)>,
+    /// How many of the last written tokens the two penalties count. `None` is all of them. Set it before the first token.
+    pub last_n: Option<usize>,
     counts: Vec<u32>,
     written: Vec<u32>,
+    /// The last `last_n` written tokens, if that is set.
+    recent: VecDeque<u32>,
     scores: Vec<f32>,
 }
 
 impl Nudges {
     pub fn new(presence: f32, frequency: f32, bias: Vec<(u32, f32)>) -> Nudges {
-        Nudges { presence, frequency, bias, counts: Vec::new(), written: Vec::new(), scores: Vec::new() }
+        Nudges { presence, frequency, bias, ..Nudges::default() }
     }
 
-    fn penalizes(&self) -> bool { self.presence != 0.0 || self.frequency != 0.0 }
+    fn penalizes(&self) -> bool { (self.presence != 0.0 || self.frequency != 0.0) && self.last_n != Some(0) }
 
     /// Whether the scores change at all.
     pub fn acts(&self) -> bool { self.penalizes() || !self.bias.is_empty() }
@@ -434,6 +882,7 @@ impl Nudges {
         if self.penalizes() {
             self.counts.resize(scores, 0);
             self.written.reserve(tokens.min(scores));
+            if let Some(most) = self.last_n { self.recent.reserve(tokens.min(most) + 1); }
         }
     }
 
@@ -444,6 +893,12 @@ impl Nudges {
         if at >= self.counts.len() { self.counts.resize(at + 1, 0); }
         if self.counts[at] == 0 { self.written.push(token); }
         self.counts[at] += 1;
+        let Some(most) = self.last_n else { return };
+        self.recent.push_back(token);
+        if self.recent.len() <= most { return; }
+        let Some(old) = self.recent.pop_front() else { return };
+        self.counts[old as usize] -= 1;
+        if self.counts[old as usize] == 0 { self.written.retain(|&other| other != old); }
     }
 
     /// The scores with the changes.
