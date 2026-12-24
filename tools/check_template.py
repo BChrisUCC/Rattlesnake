@@ -295,6 +295,16 @@ def reference(source):
     own.environment.globals['strftime_now'] = lambda format: now.strftime(format)
     return own
 
+def folds(real, source, variables):
+    """Whether jinja2 fails too when it doesn't calculate items of constants first. That way a constant like `true[1:]` is undefined, though
+    it fails with the same value in a variable."""
+    from jinja2 import nodes
+    def impossible(self, eval_ctx=None): raise nodes.Impossible()
+    kept = nodes.Getitem.as_const; nodes.Getitem.as_const = impossible
+    try: real.environment.from_string(source).render(**variables); return False
+    except Exception: return True
+    finally: nodes.Getitem.as_const = kept
+
 def texts_in(value):
     if isinstance(value, str): yield value
     elif isinstance(value, list):
@@ -352,6 +362,7 @@ def compare(job):
                 if raised and answer['reason'] == 'Raised' and answer['error'].split('): ', 1)[-1] == str(text): counts['raised with the same words'] += 1; continue
                 if isinstance(text, Exception) and not raised and answer['reason'] != 'Raised': counts['failed in both'] += 1; continue
                 if answer['reason'] == 'Unsupported' and kind != 'conversation': counts['unsupported while it runs'] += 1; counts['~' + answer['error'].split(': ', 1)[1]] += 1; continue
+                if kind != 'conversation' and folds(real, source, variables): counts["passed only by jinja2's constant folding"] += 1; continue
                 wrong.append((kind, name, 'only the crate fails: ' + answer['error'], source, variables)); continue
             if isinstance(text, Exception): wrong.append((kind, name, f'only jinja2 fails: {type(text).__name__}: {text}', source, variables)); continue
             if text != answer['text']:
