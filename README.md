@@ -58,7 +58,7 @@ Newer options:
 | `--show-plan`, `--first-blocks N`, `--ctx-size auto` | Where the model's parts would go, without loading it; how many blocks the first of two cards gets; the longest text that the memory allows |
 | `--mmproj FILE`, `--mmproj-device auto\|cpu\|N`, `--image-max-tokens N` (576), `--image FILE` | Pictures (below) |
 | `--chat-template FILE\|own` | Writes chats with a Jinja template instead of the built-in one (below) |
-| `--embeddings FILE`, `--rerank FILE` | With `--serve`: a second model that turns texts into vectors, and one that ranks documents (below) |
+| `--embeddings FILE`, `--rerank FILE`, `--embeddings-max-tokens N` (4096) | With `--serve`: a second model that turns texts into vectors, one that ranks documents, and the longest text for the two (below) |
 | `RATTLENODE_API_KEY` (in the environment) | A key that clients have to send, beside those of `--api-key-file` |
 
 `--cores all-fast|fast|any` says where the threads may run. `--cache-type-k` and `--cache-type-v` choose how the cards keep
@@ -178,8 +178,7 @@ Pictures are PNG or JPEG files inside the request, as `image_url` with a `data:`
 A video comes as its frames, `{"type": "video_url", "video_url": {"url": "data:video/jpeg;base64,FRAME,FRAME,...", "fps": 2}}`. Video files can't be read.
 Qwen4 and Muse Glimmer see videos. They take the frames in pairs, with the time before each pair, and Muse Glimmer gives a pair 144 rows at most. NemoChonk sees only pictures, and a video gets status 400.
 A picture has 64 to 576 tokens, or as many as `--image-max-tokens` allows (4096 at most). A picture's `detail` in OpenAI's chat form (beside the `url`) and Responses form (beside the picture) can ask for less: `low` gives at most 128 tokens, `high`, `original` and `auto` what `--image-max-tokens` allows, and other values get status 400.
-The first card looks at them. Qwen4 takes about 0.2 s for a small one and 1.3 s for 576 tokens.
-On the 3060 Ti NemoChonk takes 1.1 s for 504x308 and 3.7 s for 840x504, and Muse Glimmer 1.8 s for 306 rows and 6.4 s for 1,024.
+The first card looks at them. On the 3060 Ti a picture of 896x896 takes 0.7 s with Qwen4, 2.6 s with Muse Glimmer and 2.7 s with NemoChonk, and on the P100 2.5, 5.9 and 7.4 s.
 `--mmproj-device` chooses another card or the processor. The processor is much slower: NemoChonk and Muse Glimmer need about 30 to 73 s there for a small picture. In the terminal, `--image FILE` goes with `-p`, `-f` or `--chat`, and `/image FILE` adds one to the next message of a chat.
 Muse Glimmer's order of its learned positions isn't proven against the official code for pictures that aren't square (`PROGRESS.md`).
 
@@ -250,6 +249,13 @@ curl http://127.0.0.1:8080/v1/rerank -H 'Content-Type: application/json' -d '{"q
 `input` is a text, a list of texts, or token numbers, which are taken as they are. All vectors have length 1, also with fewer `dimensions`. `encoding_format` can be `float` or `base64`.
 `documents` are texts, or objects with `text`. The results have `index` and `relevance_score` (0 to 1), the best first, and `instruction` says what to look for.
 A request has at most 2,048 texts or documents. One that is too long for the model is refused, with its count of tokens and the limit. A field that isn't known is refused too.
+
+The two models are Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B (Q8_0 files of 639 MB). Their weights stay in RAM and go to the card layer by layer.
+The card is that of `--mmproj-device`, and `cpu` there or `--backend cpu` means the processor. `--embeddings-max-tokens` (4096, 64 to 32768) is the
+longest text, and decides the room on the card. 8 texts with 1,876 tokens took 0.40 s on the 3060 Ti, 0.74 s on the P100 and 13.8 s on the processor,
+and one short text 0.06 s and 0.15 s on the cards (2026-12-24). While Qwen4 writes and vectors are asked for without a pause, it writes about 15
+instead of 80 tokens/s, with the same text. Text isn't brought to the NFC form, so letters written with separate accents get other tokens than in the
+official tokenizer.
 
 ### Ollama's form
 For programs that only speak it, with one model or several. Answers are streamed as lines of JSON unless `"stream": false`.

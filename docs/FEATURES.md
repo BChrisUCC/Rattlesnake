@@ -8,9 +8,9 @@ The rule stays: a field works and has a check, or it is refused with a clear mes
 
 | State | Features | Meaning |
 |---|---|---|
-| Works | 164 | Here |
-| Partly | 15 | A part is here, the note says which |
-| Missing | 121 | Could be built |
+| Works | 167 | Here |
+| Partly | 17 | A part is here, the note says which |
+| Missing | 116 | Could be built |
 | Dropped | 5 | The owner decided against models that guess ahead on 2026-12-22, and asked for them on 2026-12-24. 7.7, 7.8, 7.10 and 7.11 weren't judged again. 4.7 and 6.14 were measured and gain almost nothing |
 | Doesn't fit | 17 | Needs other hardware, several computers or another system than the specification names |
 
@@ -24,7 +24,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 3 | Chats on disk | 3 | Done, but for some | Chats survive a restart since 2026-12-23. The rest is about sharing and choosing files |
 | 4 | Loading and switching models | 11 | Mostly done. Placing single tensors is missing | Three models, and changing between them needed a restart |
 | 5 | Several requests at once | 11 | Not begun | The largest change to the engine. Helps only when several programs ask at once |
-| 6 | Pictures, sound and embeddings | 16 | Pictures work with all three models, video frames with Qwen4 and Muse Glimmer. Embeddings not begun | A new part for each model. Embeddings need a further model |
+| 6 | Pictures, sound and embeddings | 13 | Pictures work with all three models, video frames with Qwen4 and Muse Glimmer. Vectors and reranking work with further models. Sound and making pictures are not begun | A new part for each model |
 | 7 | More models and formats | 23 | 13 more weight formats are read, and chat templates from files. The rest is not begun | One at a time, each with the full accuracy checks |
 | 8 | Watching and running it | 10 | Partly: the live page, logs, crash reports and numbers | Useful once other people or computers use it |
 | 9 | Apps and tools | 16 | Partly: the commands `doctor`, `cards`, `model`, `check`, `setup`, `service` and `completion` | Not part of the engine itself. Other programs already do much of it |
@@ -50,8 +50,8 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 1.11 | Text diffusion models | llama.cpp, mistral.rs | Missing | 7 |  |
 | 1.12 | Models that repeat the same layers | Infernix, Frink | Missing | 7 |  |
 | 1.13 | 1-bit and ternary models | llama.cpp, Frink, ik_llama.cpp | Missing | 7 |  |
-| 1.14 | Embedding models | llama.cpp, vLLM, SGLang, Ollama, LM Studio, Frink | Missing | 6 |  |
-| 1.15 | Reranking, scoring and classifying models | llama.cpp, vLLM, SGLang, Frink | Missing | 6 |  |
+| 1.14 | Embedding models | llama.cpp, vLLM, SGLang, Ollama, LM Studio, Frink | Works |  | Qwen3-Embedding-0.6B, with `--embeddings FILE` |
+| 1.15 | Reranking, scoring and classifying models | llama.cpp, vLLM, SGLang, Frink | Partly | 6 | Reranking with Qwen3-Reranker-0.6B (`--rerank FILE`). No scoring or classifying models |
 | 1.16 | Reward models | vLLM, SGLang | Missing | 6 |  |
 | 1.17 | Fallback to the Transformers library for unknown models | vLLM, SGLang | Doesn't fit |  | Needs Python inside the engine |
 | 1.18 | Models as plug-ins | vLLM, MLX-LM | Missing | 7 |  |
@@ -293,7 +293,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 13.4 | Stored answers (`previous_response_id`, get, delete, cancel, background) | vLLM, SGLang, LM Studio | Works |  | Kept in RAM only (`--keep-answers`) |
 | 13.5 | Anthropic messages and token counts | llama.cpp, vLLM, SGLang, Ollama, LM Studio, Basalt | Works |  |  |
 | 13.6 | Splitting text into tokens and back | llama.cpp, vLLM, SGLang, ExLlamaV3, KoboldCpp | Works |  |  |
-| 13.7 | Ollama's form | Ollama, KoboldCpp, LocalAI | Works |  | `/api/chat`, `generate`, `tags`, `ps`, `show`, `version`. No pulling, making or deleting of models, and no embeddings |
+| 13.7 | Ollama's form | Ollama, KoboldCpp, LocalAI | Works |  | `/api/chat`, `generate`, `tags`, `ps`, `show`, `version`. No pulling, making or deleting of models. `/api/embed` works with `--embeddings` |
 | 13.8 | KoboldAI's form | KoboldCpp, ExLlamaV3 | Missing | 2 |  |
 | 13.9 | Batches in files (`/v1/batches`) | vLLM, LocalAI | Missing | 5 |  |
 | 13.10 | Message batches in Anthropic's form | llama.cpp | Missing | 5 |  |
@@ -322,9 +322,9 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 ## 15. Embeddings and scores
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
-| 15.1 | Embeddings (`/v1/embeddings`) | llama.cpp, vLLM, SGLang, Ollama, LM Studio, Frink | Missing | 6 |  |
-| 15.2 | Kinds of pooling, scaling, shorter vectors | llama.cpp, vLLM | Missing | 6 |  |
-| 15.3 | Reranking (`/v1/rerank`) | llama.cpp, vLLM, SGLang, Frink | Missing | 6 |  |
+| 15.1 | Embeddings (`/v1/embeddings`) | llama.cpp, vLLM, SGLang, Ollama, LM Studio, Frink | Works |  | Also Ollama's `/api/embed`. Text isn't brought to the NFC form |
+| 15.2 | Kinds of pooling, scaling, shorter vectors | llama.cpp, vLLM | Partly | 6 | Shorter vectors (`dimensions`), scaled to length 1, and `base64`. No choice of pooling or scaling |
+| 15.3 | Reranking (`/v1/rerank`) | llama.cpp, vLLM, SGLang, Frink | Works |  | Also `/rerank` and `/v2/rerank` |
 | 15.4 | Scores and classes (`/score`, `/classify`) | vLLM, SGLang, Frink | Missing | 6 |  |
 | 15.5 | Sparse and per-token vectors | vLLM | Missing | 6 |  |
 

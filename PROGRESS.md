@@ -108,6 +108,9 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-24 | 13 more weight formats (Q4_0 to Q5_1, Q2_K, Q3_K, IQ1 to IQ3) | **Done**, branch `features-2026-12-24` | Bit-exact with ggml on the processor, and both cards pass |
 | 2026-12-24 | NemoChonk and Muse Glimmer see pictures, Muse Glimmer also video frames | **Done**, branch `features-2026-12-24` | Rows within 1.7e-5 (NemoChonk) and 1.7e-4 (Muse Glimmer) of the official code |
 | 2026-12-24 | Chat templates from files (`--chat-template`) and a picture's `detail` | **Done**, branch `features-2026-12-24` | `tools/check_layout.py` all ok on all three models |
+| 2026-12-24 | Fast kernels for Q2_K, Q3_K, Q5_K, IQ4_XS and the IQ1 to IQ3 formats | **Done**, branch `features-2026-12-24` | Muse Glimmer in Q3_K_S: 9.8 to 19.7 tokens/s written, 111 to 270 read |
+| 2026-12-24 | Vectors for texts and rerank (`--embeddings`, `--rerank`) | **Done**, branch `features-2026-12-24` | At most 2.9e-7 off the official code on both cards |
+| 2026-12-24 | Faster large pictures | **Done**, branch `features-2026-12-24` | 896x896 on the 3060 Ti: 8.7 to 2.7 s (NemoChonk), 5.9 to 2.6 (Muse Glimmer), 2.1 to 0.7 (Qwen4) |
 
 ## Open issues / blockers (2026-12-24)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -123,7 +126,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-24)
-Rounds 2 to 7 of the feature plan are built on `features-2026-12-24`, with pictures for all three models, 13 more weight formats and chat templates from files. Next: embeddings (the rest of round 9). Several answers at once (round 8) only if waiting times show a need.
+Rounds 2 to 7 of the feature plan are built on `features-2026-12-24`, with pictures for all three models, 13 more weight formats and chat templates from files. Vectors for texts and rerank complete round 9, the small formats have fast kernels, and large pictures take a third of the time on the 3060 Ti. Next: merging into `main`. Several answers at once (round 8) only if waiting times show a need.
 
 Before that day:
 
@@ -958,3 +961,24 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
 - **Trials:** a saved profile of the busy experts and remembered token numbers would gain almost nothing, so neither is built. Numbers in `docs/SPEEDUPS.md`, "Trials of 2026-12-24".
 - **Checks with Qwen4 on both cards:** `check_terminal.py` all ok; `--json-schema` and `--grammar` in the terminal give the asked shape; `check_layout.py` and `check_seeing.py` all ok; `check_planted.sh` 30 bugs refused; `check_ffi.py` 88 of 88.
 - **`check_disk.py`:** it failed first, since the answer after a restart parted from the one without saved chats after 36 tokens. The two tokens there are as good (-1.4113 and -1.4117), and before that the scores differ by 0.005 at most, because other experts are on the cards. The check now compares the scores, and allows the answers to part only at such a tie. All fine.
+
+### Fast kernels for the small formats (2026-12-24)
+- **Cause of the slowness:** every format but Q4_K, Q6_K and split Q8_0 went through one general kernel that converts each weight on its own. `tests/gpu:rows speed` with rows of 6,656: one vector in Q3_K 346 billion products/s on the 3060 Ti and 198 on the P100, against 953 and 698 in Q4_K.
+- **Built:** `engine/gpu/shim/lanes.h` for 1 to 16 vectors, and `tensor_runs` in `tensor.cu` from 5 vectors on (Tensor Cores; the weights with their small scales are whole numbers of 8 bits, so nothing is lost). Q3_K's products with their scales are stored times -1, since -32 times -4 is 128.
+- **Result, one vector (3060 Ti, P100):** Q2_K 1,008 and 739, Q3_K 765 and 513, Q5_K 756 and 507. With 64 vectors on the 3060 Ti: Q2_K 9,381, Q3_K 8,776, against 3,240 and 2,952 before. All in `docs/BENCHMARKS.md`.
+- **Whole model:** Muse Glimmer, files made with `llama-quantize --allow-requantize`, 3,851 tokens read and 300 written: Q3_K_S 111.2 to 269.8 tokens/s read, 9.8 to 19.7 written. Q2_K 258.2 and 24.0.
+- **Tried, not kept:** Q3_K with loads of 8 bytes only: the P100 14% faster for one vector but 29% slower for four, the 3060 Ti 8% slower.
+- **Check:** `DEVICE=0|1 SPLIT=1 CLOSE=1 tools/check_kernels.py bazel-bin/tests/gpu/rows --eights`: 84 ok on each card.
+
+### Vectors for texts, and rerank (2026-12-24)
+- **Built:** `engine/embed` (Qwen3 text model), `engine/serve/src/embed.rt`, the flags `--embeddings`, `--rerank` and `--embeddings-max-tokens`, and the tokenizer's pattern `qwen2`. The weights stay in the RAM and go to the card layer by layer.
+- **Files:** `Qwen3-Embedding-0.6B-Q8_0.gguf` (sha256 `06507c7b...`) and `qwen3-reranker-0.6b-q8_0.gguf` from ggml-org (sha256 `22c9979c...`), 639 MB each.
+- **Against the official code** (`tools/check_embed.py`, same weights): vectors off by at most 2.9e-7 on both cards and 2.5e-7 on the processor, scores by at most 6e-9.
+- **Server** (`tools/check_beside.py` with Qwen4): all ok. With one request after another for vectors, 200 tokens took 12.9 s instead of 2.5, and the text was the same.
+- **Tokenizer** (`tools/check_tokenizer.py`): of 57,396 texts, 1,076 differ from the official tokenizer. The same number differ between it and tiktoken, which like ours doesn't bring text to the NFC form first. Ordinary text isn't affected.
+
+### Faster large pictures (2026-12-24)
+- **Where the time went** (nvprof, NemoChonk, 896x896 on the P100): attention 59%, matrix products 27%, copies 12%.
+- **Built:** `sight_attend` again: 32 queries of a head share 32 keys at a time. `tensor_halves` in `tensor.cu`: BF16 and F16 on Tensor Cores, 4.4 against 2.1 thousand billion products/s. An input is the sum of three BF16 or two F16 numbers.
+- **Result** (3060 Ti, P100): NemoChonk 8.7 to 2.7 s and 8.9 to 7.4; Muse Glimmer 5.9 to 2.6 and 8.0 to 5.9; Qwen4 2.1 to 0.7 and 3.1 to 2.5. On the P100, attention still takes about half.
+- **Against the official code:** `check_sight.py`, `check_sight_nemochonk.py` and `check_sight_muse_glimmer.py` all ok on both cards. After the last change (32 instead of 64 keys at a time) only `check_sight.py` ran again, on both cards.

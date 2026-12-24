@@ -270,6 +270,50 @@ With 65,536 tokens the plan, the slots and so the speeds are those of before.
 
 A schema costs about nothing, and drafting goes on under it.
 
+## 2026-12-24: kernels for the small formats
+
+One vector times a matrix, billion products/s (before: one general kernel for all these formats):
+
+| Format | 3060 Ti before | 3060 Ti after | P100 before | P100 after |
+|---|---|---|---|---|
+| Q3_K | 346 | 765 | 198 | 513 |
+| Q2_K | 464 | 1,008 | 269 | 739 |
+| Q5_K | 455 | 756 | 200 | 507 |
+| IQ4_XS | 314 | 576 | 229 | 382 |
+| IQ3_XXS | 517 | 584 | 234 | 344 |
+| IQ3_S | 477 | 496 | 200 | 313 |
+| Q4_K, for comparison | | 953 | | 698 |
+
+64 vectors on the 3060 Ti: Q3_K 2,952 to 8,776, Q2_K 3,240 to 9,381, Q5_K 2,769 to 7,601, IQ4_XS 3,195 to 7,381 (Q4_K: 7,544).
+
+Whole Muse Glimmer, 3,851 tokens read and 300 written:
+
+| File | Read, tokens/s | Written, tokens/s |
+|---|---|---|
+| Q3_K_S before | 111.2 | 9.8 |
+| Q3_K_S after | 269.8 | 19.7 |
+| Q2_K after | 258.2 | 24.0 |
+| The usual `UD-Q4_K_XL` | 287.5 | 23.9 |
+
+## 2026-12-24: large pictures
+
+A picture of 896x896, seconds:
+
+| Card | | NemoChonk | Muse Glimmer | Qwen4 |
+|---|---|---|---|---|
+| 3060 Ti | before | 8.7 | 5.9 | 2.1 |
+| 3060 Ti | after | 2.7 | 2.6 | 0.7 |
+| P100 | before | 8.9 | 8.0 | 3.1 |
+| P100 | after | 7.4 | 5.9 | 2.5 |
+
+Matrices in BF16 or F16 on the 3060 Ti's Tensor Cores (`tensor_halves`): 4.4 against 2.1 thousand billion products/s with FP32 tiles.
+
+## 2026-12-24: vectors and reranking
+
+Qwen3-Embedding-0.6B (Q8_0). 8 texts with 1,876 tokens: 0.40 s on the 3060 Ti, 0.74 s on the P100, 13.8 s on the processor. One short text: 0.06 s on
+the 3060 Ti, 0.15 s on the P100. While Qwen4 writes and vectors are asked for without a pause, it writes about 15 instead of 80 tokens/s, with the
+same text.
+
 ## Muse Glimmer 1.5 (30B, `UD-Q4_K_XL`, 14.61 GiB) — 2026-12-22 and 2026-12-23
 
 `tools/speed.sh muse` with the run script's settings (`--ctx-size 32768 --batch-size 512 --threads 16`), greedy, no drafts, `f32` KV, nothing else running,

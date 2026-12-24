@@ -151,6 +151,27 @@ A pass of 2 tokens took 1.7 times as long as one of 1 on Qwen4 and 1.9 times on 
 
 **What is left** of the 4.5 ms that a second token costs: about 2.1 ms are its experts on the cards, and 1 ms those on the processor. A wrong draft costs no second pass on Qwen4 since the same day (`docs/SPEEDUPS.md`, section 2).
 
+## 0d. Kernels for the small formats (2026-12-24, measured)
+
+Every format but Q4_K, Q6_K and Q8_0 used one general kernel. Speeds before and after: `docs/BENCHMARKS.md`.
+
+| Tried | Result | |
+|---|---|---|
+| Kernels for 1 to 16 vectors for Q2_K, Q3_K, Q5_K, IQ4_XS, IQ1_S, IQ1_M and IQ2_XXS to IQ3_S (`gpu/shim/lanes.h`, `tensor_runs`) | one vector with Q3_K 346 to 765 billion products/s on the 3060 Ti, 198 to 513 on the P100 | **Kept** |
+| Tensor Cores from 5 vectors on for all of these but IQ1_M, IQ2_XS and IQ2_S, with exact whole-number products | 64 vectors on the 3060 Ti: Q3_K 2,952 to 8,776 | **Kept** |
+| Q3_K read with fewer 8-byte loads | P100 14% more for one vector, the 3060 Ti 8% slower, the P100 29% slower for four | **Dropped** |
+
+## 0e. Large pictures (2026-12-24, measured)
+
+A picture of 896x896 took 8.7 s with NemoChonk and 5.9 s with Muse Glimmer on the 3060 Ti.
+
+| Found | Changed | |
+|---|---|---|
+| About half to two thirds of the time was attention with one read of the keys for 16 queries | 32 queries share the keys in shared memory (`sight_attend`, `gpu/shim/sight.cu`) | **Kept** |
+| Most of the rest was FP32 tiles for BF16 and F16 matrices | `tensor_halves` (`gpu/shim/tensor.cu`) uses the Tensor Cores: an input is the sum of three BF16 or two F16 numbers, so nothing of it is lost. 4.4 against 2.1 thousand billion products/s | **Kept** |
+
+After both, on the 3060 Ti: NemoChonk 2.7 s, Muse Glimmer 2.6, Qwen4 0.7 (from 2.1). On the P100: 7.4, 5.9 and 2.5 s (from 8.9, 8.0 and 3.1).
+
 ## 1. Baseline (measured)
 
 - Commit `17a4850`, program `logs/resume/final` in `Engine-speed`. Speeds without recording, from `docs/BENCHMARKS.md`:

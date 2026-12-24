@@ -72,12 +72,13 @@ __global__ void text_part(const float *__restrict__ x, const float *__restrict__
 
 // Each row sees all rows of its run, or with `causal` only those up to itself. `shared` heads after another have the same keys and values. The runs are
 // those of the rows from `begin` to `stop`, and the last can be shorter. A block has ASKS queries of a head and takes KEYS keys at a time. Its 128 threads
-// are 8 groups of 16 for 4 queries each. A thread first matches its queries with 4 keys, and then adds up COLUMNS numbers of the values for them. All
+// are 8 groups of 16 for 4 queries each. A thread first matches its queries with 2 keys, and then adds up COLUMNS numbers of the values for them. All
 // that threads use together is in the shared memory, so the card's memory is read once for all queries. The highest score so far is taken off
 // before `expf`, and what was added up before shrinks when it grows.
-static constexpr int ASKS = 32;
+// 32 keys at a time were as fast as 64 or up to a fifth faster, on both cards (2026-12-24).
+static constexpr int ASKS = 32, KEYS = 32;
 
-template <int COLUMNS, int KEYS>
+template <int COLUMNS>
 __global__ void sight_attend(const float *__restrict__ queries, const float *__restrict__ keys, const float *__restrict__ values, float *__restrict__ out,
                              int n, int heads, int size, int run, int begin, int stop, int shared, bool causal) {
     static constexpr int WIDE = 16 * COLUMNS;
@@ -176,8 +177,8 @@ __global__ void sight_attend(const float *__restrict__ queries, const float *__r
 static uint32_t start_attend(const Allocation *queries, const Allocation *keys, const Allocation *values, const Allocation *out, uint32_t n, uint32_t heads,
                              uint32_t size, uint32_t run, uint32_t begin, uint32_t count, uint32_t shared, bool causal) {
     const dim3 grid((count + run - 1) / run * ((run + ASKS - 1) / ASKS), heads);
-#define RUN(COLUMNS, KEYS) sight_attend<COLUMNS, KEYS><<<grid, 128>>>(F(queries), F(keys), F(values), F(out), n, heads, size, run, begin, begin + count, shared, causal)
-    if (size <= 64) RUN(4, 64); else if (size <= 80) RUN(5, 64); else if (size <= 96) RUN(6, 64); else RUN(8, 32);
+#define RUN(COLUMNS) sight_attend<COLUMNS><<<grid, 128>>>(F(queries), F(keys), F(values), F(out), n, heads, size, run, begin, begin + count, shared, causal)
+    if (size <= 64) RUN(4); else if (size <= 80) RUN(5); else if (size <= 96) RUN(6); else RUN(8);
 #undef RUN
     return cudaGetLastError();
 }

@@ -58,7 +58,7 @@ echo hello | /mnt/Stuff/Engine/ref/bin/bazel run --distdir=/mnt/Stuff/Engine/ref
 tools/build.sh //engine/... //tests/...          # proves the crates and builds the test programs, exit 0 is the verdict
 tools/dev.sh //engine/kernels:kernels            # a quick proof trial of one crate, with no verdict
 tools/check_planted.sh                           # 19 planted bugs have to be refused (incl. 3 in engine/grammar). With a crate's name, only that crate's
-python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 77 Rattle/CUDA FFI calls
+python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 90 Rattle/CUDA FFI calls
 python3 tools/check_docs.py                      # crate-table completeness, PROGRESS.md chronology, and cross-file markdown sync
 python3 tools/features_page.py OUT.html          # a page to search and filter from the tables of docs/FEATURES.md
 bazel-bin/tests/grammar/check                    # engine/grammar unit + negative/positive fuzz suite
@@ -220,7 +220,7 @@ tools/capped.sh 36G python3 tools/check_tools.py bazel-bin/app/rattlenode "$MODE
 tools/capped.sh 36G python3 tools/check_server.py bazel-bin/app/rattlenode "$MODEL"
 ```
 
-## Fixed shapes, settings, chats, several models and pictures (2026-12-24)
+## Fixed shapes, settings, chats, several models, pictures and vectors (2026-12-24)
 Each script starts its own server, except where noted. `MODEL` is the first file of a model; further options of the program can follow.
 ```sh
 tools/build.sh //app:rattlenode
@@ -237,6 +237,8 @@ tools/build.sh //tests/sight:see_muse_glimmer && tools/capped.sh 16G ref/.venv/b
 tools/capped.sh 58G python3 tools/check_seeing.py bazel-bin/app/rattlenode QWEN4_SHARD1 MMPROJ   # questions about drawn pictures and videos
 # For NemoChonk add --thinks --no-video after MMPROJ, for Muse Glimmer --thinks.
 tools/capped.sh 58G ref/.venv/bin/python tools/check_layout.py bazel-bin/app/rattlenode MODEL [MMPROJ]   # --chat-template and a picture's detail; prompts compared with transformers'
+tools/build.sh //tests/embed:vectors && tools/capped.sh 16G ref/.venv/bin/python tools/check_embed.py bazel-bin/tests/embed/vectors MODEL TOKENIZER.json [CARD...]   # engine/embed against the official code
+tools/capped.sh 45G python3 tools/check_beside.py bazel-bin/app/rattlenode MODEL EMBEDDING_MODEL RERANKER   # vectors and reranking of a whole server, also while the large model writes
 ```
 
 ## Other checks and tools

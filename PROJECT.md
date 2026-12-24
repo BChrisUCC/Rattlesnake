@@ -78,17 +78,18 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Small settings | llama.cpp's and vLLM's further request fields: samplers, limits, what comes back, and the pages about the server. Unknown fields are refused |
 | Chats and answers | Chats saved under a name, `cache_salt`, `cache_control`, kept and background answers of the Responses form, a clean ending |
 | Several models | `--models FILE`: one model at a time, each in a program of its own. Checked with Qwen4 and Muse Glimmer (`tools/check_models.py`) |
-| Pictures | All three models see PNG and JPEG pictures, and Qwen4 and Muse Glimmer also the frames of videos, each with the picture part that belongs to it (`--mmproj`). Qwen4 takes 0.19 s for 91 tokens of a picture on the 3060 Ti. OpenAI's `detail` `low` gives at most 128 tokens |
+| Pictures | All three models see PNG and JPEG pictures, and Qwen4 and Muse Glimmer also the frames of videos, each with the picture part that belongs to it (`--mmproj`). Qwen4 takes 0.19 s for 91 tokens of a picture on the 3060 Ti, and a picture of 896x896 takes 0.7 s with Qwen4, 2.6 s with Muse Glimmer and 2.7 s with NemoChonk (before: 2.1, 5.9 and 8.7). OpenAI's `detail` `low` gives at most 128 tokens |
 | Chat templates | `--chat-template FILE\|own` writes chats with a Jinja template instead of the built-in one, for the three model families. Only the template's own marks become control tokens |
-| Weight formats | 13 more: Q4_0 to Q5_1, Q2_K, Q3_K and IQ1 to IQ3, on the processor and the cards (`docs/FORMATS.md`) |
+| Weight formats | 13 more: Q4_0 to Q5_1, Q2_K, Q3_K and IQ1 to IQ3, on the processor and the cards (`docs/FORMATS.md`). Q2_K, Q3_K, Q5_K, IQ4_XS and IQ1 to IQ3 have kernels of their own: Muse Glimmer in Q3_K_S writes 19.7 instead of 9.8 tokens/s |
+| Vectors and ranking | `/v1/embeddings`, `/api/embed` and `/v1/rerank` with Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B (`--embeddings`, `--rerank`), matching the official code. 8 texts with 1,876 tokens take 0.40 s on the 3060 Ti |
 | Loading | `--show-plan`, `--first-blocks`, `--ctx-size auto` |
 | Watching | A live page at `/`, `/numbers`, `/experts`, `/openapi.json`, logs and crash reports |
 | Commands | `rattlenode doctor`, `cards`, `model`, `check`, `setup`, `service`, `completion` |
 
 ## Still to do
 **Optional next, not decided**
-- `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 164 are here, 15 partly, and 123 are missing and could be built, in 11 groups with a proposed order.
-- Planned, see `docs/FEATURES.md`: several answers written at once and embeddings.
+- `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 167 are here, 17 partly, and 116 are missing and could be built, in 11 groups with a proposed order.
+- Planned, see `docs/FEATURES.md`: several answers written at once.
 - A license for the public repository.
 - Run updated `tools/check_unsloth.py` against Unsloth Studio's Python environment (`check_server.py` passes 44 of 44 on all three models with the run scripts' contexts, 2026-12-23).
 - Draft models for all three models: the owner wants them in the plan since 2026-12-24 (before, on 2026-12-22, they were ruled out). Qwen4's and Muse Glimmer's are built. NemoChonk's would gain nothing (calculated, `docs/SPEEDUPS.md`).
@@ -129,6 +130,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | The log, the report of a crash, the live page and the description of the server | `watch` (C code in `watch/shim` writes the report) |
 | Several models behind one port, one loaded at a time | `router` (C code in `router/shim` starts their programs) |
 | Pictures: reading PNG and JPEG and resizing, and the model's picture part | `pictures`, `sight` |
+| Texts as vectors and ranking of documents, with models of their own | `embed` |
 | Chat templates from a model's file or an own file (`--chat-template`) | `template` |
 | The commands for daily use, such as `doctor` and `check` | `aids` |
 

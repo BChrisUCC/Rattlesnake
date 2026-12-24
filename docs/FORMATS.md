@@ -51,7 +51,8 @@ All numbers are little-endian. `half` is a 16-bit float. Every product is rounde
   - IQ1_S: each 16-bit word is for 32 weights. It has 3 top place bits for each 8, then `n` (3 bits), then whether it is down.
   - IQ1_M: 4 bits for each 8 weights give 3 top place bits and, in the top one, down. `n` has 3 bits for each 16 weights, in
     4 words of 16 bits. The top 4 bits of those words together are `d`.
-- The formats from Q4_0 on are seldom used. Their products unpack 8 weights and then multiply, so they are simpler and slower
-  than the others: 1.6 to 10.5 billion weights a second on the processor. Their tables and card kernels made the program grow
-  from 24.4 to 32.2 MB.
+- The formats from Q4_0 on are seldom used. On the processor they unpack 8 weights and then multiply, so they are simpler and slower
+  than the others: 1.6 to 10.5 billion weights a second. Their tables and card kernels made the program grow from 24.4 to 32.2 MB.
+- On the cards Q2_K, Q3_K and IQ1 to IQ3 have kernels of their own since 2026-12-24, as Q5_K and IQ4_XS do (`engine/gpu/shim/lanes.h`
+  and `tensor.cu`, speeds in `docs/BENCHMARKS.md`). Q4_0 to Q5_1 still use the general one.
 - Unpacking is bit-exact. A product with a vector applies a run's scale to the run's sum, so it rounds differently.
