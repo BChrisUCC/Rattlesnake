@@ -1,0 +1,121 @@
+#![dialect(Rust)]
+//! What to put where, so that a coding program uses this server. It is only printed. The forms are those of the programs'
+//! own documents as of December 2026.
+
+/// The tools that `setup` knows.
+pub const TOOLS: [&str; 7] = ["claude-code", "codex", "opencode", "continue", "aider", "cline", "openai"];
+
+const KEY: &str = "RATTLENODE_API_KEY";
+
+/// Text that means the same, unquoted or quoted, to a shell and in JSON, TOML and YAML.
+fn plain(text: &str, more: &str) -> bool {
+    !text.is_empty() && !text.starts_with('-') && text.chars().all(|one| one.is_ascii_alphanumeric() || more.contains(one))
+}
+
+/// The server's address without a path: `127.0.0.1:8080`, with or without `http://` and `/v1`.
+fn root(address: &str) -> Result<String, String> {
+    let (scheme, rest) = address.split_once("://").unwrap_or(("http", address));
+    let rest = rest.trim_end_matches('/');
+    let host = rest.strip_suffix("/v1").unwrap_or(rest);
+    if (scheme != "http" && scheme != "https") || !plain(host, ".:-[]") {
+        return Err(format!("`{address}` isn't the address of a server, such as 127.0.0.1:8080"));
+    }
+    Ok(format!("{scheme}://{host}"))
+}
+
+fn claude_code(root: &str, model: &str, has_key: bool) -> String {
+    // Claude Code asks for a login without a token, so there is one also where the server wants none.
+    let token = if has_key { format!("\"${KEY}\"") } else { String::from("none") };
+    let mut out = String::from("# In the shell before `claude`, or as \"env\" in ~/.claude/settings.json (there write the key itself).\n");
+    out.push_str(&format!("export ANTHROPIC_BASE_URL={root}\nexport ANTHROPIC_AUTH_TOKEN={token}\n"));
+    // Also the small and the background tasks ask for a model by name.
+    for name in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"] {
+        out.push_str(&format!("export {name}={model}\n"));
+    }
+    out.push_str("export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\n# Leaves out fields that only Anthropic's own service takes.\nexport CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1\n");
+    out
+}
+
+fn codex(root: &str, model: &str, has_key: bool) -> String {
+    let mut out = format!(
+        "# ~/.codex/config.toml. The first lines belong above the first [table] of the file.\n\
+         model = \"{model}\"\nmodel_provider = \"rattlenode\"\n\
+         # Set this to the server's --ctx-size.\n# model_context_window = 262144\n\
+         # The server only takes tools of the type `function`.\nweb_search = \"disabled\"\n\n\
+         [model_providers.rattlenode]\nname = \"Rattlesnake\"\nbase_url = \"{root}/v1\"\nwire_api = \"responses\"\n\
+         # A long text takes a while before the first word.\nstream_idle_timeout_ms = 1800000\n"
+    );
+    if has_key {
+        out.push_str(&format!("env_key = \"{KEY}\"\n"));
+    }
+    out
+}
+
+fn opencode(root: &str, model: &str, has_key: bool) -> String {
+    let key = if has_key { format!(",\n        \"apiKey\": \"{{env:{KEY}}}\"") } else { String::new() };
+    format!(
+        "// ~/.config/opencode/opencode.json, or opencode.json in a project. This is the form of version 1, which version 2 also reads.\n\
+         {{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"model\": \"rattlenode/{model}\",\n  \"provider\": {{\n    \"rattlenode\": {{\n      \
+         \"npm\": \"@ai-sdk/openai-compatible\",\n      \"name\": \"Rattlesnake\",\n      \"options\": {{\n        \
+         \"baseURL\": \"{root}/v1\"{key}\n      }},\n      \"models\": {{\n        \"{model}\": {{}}\n      }}\n    }}\n  }}\n}}\n"
+    )
+}
+
+fn continue_dev(root: &str, model: &str, has_key: bool) -> String {
+    let key = if has_key { format!("${{{{ secrets.{KEY} }}}}") } else { String::from("none") };
+    let mut out = String::new();
+    if has_key {
+        out.push_str(&format!("# The key goes into ~/.continue/.env as {KEY}=...\n"));
+    }
+    out.push_str(&format!(
+        "# ~/.continue/config.yaml\nname: Rattlesnake\nversion: 0.0.1\nschema: v1\nmodels:\n  - name: Rattlesnake\n    provider: openai\n    \
+         model: \"{model}\"\n    apiBase: {root}/v1\n    apiKey: {key}\n    roles:\n      - chat\n      - edit\n      - apply\n    \
+         capabilities:\n      - tool_use\n"
+    ));
+    out
+}
+
+fn aider(root: &str, model: &str, has_key: bool) -> String {
+    let key = if has_key { format!("\"${KEY}\"") } else { String::from("none") };
+    format!("# In the shell, in the project's folder.\nexport OPENAI_API_BASE={root}/v1\nexport OPENAI_API_KEY={key}\naider --model openai/{model}\n")
+}
+
+fn cline(root: &str, model: &str, has_key: bool) -> String {
+    let key = if has_key { format!("the key in {KEY}") } else { String::from("none (any text)") };
+    let shell = if has_key { format!("\"${KEY}\"") } else { String::from("none") };
+    format!(
+        "In the editor, Cline's settings:\n  API Provider  OpenAI Compatible\n  Base URL      {root}/v1\n  API Key       {key}\n  \
+         Model ID      {model}\n  Under Model Configuration, set the context window to the server's --ctx-size.\n\n\
+         The command line version:\n  cline auth -p openai -k {shell} -m {model} -b {root}/v1\n"
+    )
+}
+
+fn openai(root: &str, model: &str, has_key: bool) -> String {
+    let key = if has_key { format!("os.environ[\"{KEY}\"]") } else { String::from("\"none\"") };
+    let header = if has_key { format!(" -H \"Authorization: Bearer ${KEY}\"") } else { String::new() };
+    format!(
+        "# Python with the package `openai`.\nimport os\nfrom openai import OpenAI\n\nclient = OpenAI(base_url=\"{root}/v1\", api_key={key})\n\
+         answer = client.chat.completions.create(model=\"{model}\", messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}])\n\
+         print(answer.choices[0].message.content)\n\n# Or without a package:\n# curl {root}/v1/chat/completions{header} -H 'Content-Type: application/json' \\\n\
+         #   -d '{{\"model\": \"{model}\", \"messages\": [{{\"role\": \"user\", \"content\": \"Hello\"}}]}}'\n"
+    )
+}
+
+/// The text for one of `TOOLS`. `has_key` says that the server asks for a key, which the text never holds itself.
+pub fn setup(tool: &str, address: &str, model: &str, has_key: bool) -> Result<String, String> {
+    let root = root(address)?;
+    if !plain(model, "._:/@+-") {
+        return Err(format!("the model's name `{model}` has characters that need quoting. Give the server an --alias without them"));
+    }
+    let text = match tool {
+        "claude-code" => claude_code,
+        "codex" => codex,
+        "opencode" => opencode,
+        "continue" => continue_dev,
+        "aider" => aider,
+        "cline" => cline,
+        "openai" => openai,
+        other => return Err(format!("`{other}` isn't a program that this knows: {}", TOOLS.join(", "))),
+    };
+    Ok(text(&root, model, has_key))
+}

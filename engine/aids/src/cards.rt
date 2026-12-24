@@ -1,0 +1,96 @@
+#![dialect(Rust)]
+//! The graphics cards, and what the engine would do with each.
+
+use gpu::Card;
+use std::fs;
+
+/// The most cards that the engine puts a model on. `cards::arrange` stops there.
+const MOST_USED: usize = 2;
+
+/// The names as the driver has them. Its order is by place in the computer, and CUDA's is by speed, so they are matched by
+/// what each model can do, below.
+fn driver_names() -> Vec<String> {
+    let Ok(folders) = fs::read_dir("/proc/driver/nvidia/gpus") else { return Vec::new() };
+    let mut paths: Vec<_> = folders.filter_map(|one| one.ok()).map(|one| one.path().join("information")).collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .filter_map(|path| fs::read_to_string(path).ok())
+        .filter_map(|text| text.lines().find_map(|line| line.strip_prefix("Model:")).map(|name| String::from(name.trim())))
+        .collect()
+}
+
+/// The compute capability of the cards with such a name, where it is sure enough to tell names apart.
+fn capability_of(name: &str) -> Option<u64> {
+    let words: Vec<&str> = name.split([' ', '-']).collect();
+    let after = |series: &str| words.windows(2).find(|pair| pair[0] == series).map(|pair| pair[1]);
+    let number = |word: Option<&str>| word.and_then(|word| word.parse::<u32>().ok());
+    if words.contains(&"P100") {
+        return Some(60);
+    }
+    if words.contains(&"P40") || words.contains(&"P4") {
+        return Some(61);
+    }
+    if words.contains(&"V100") {
+        return Some(70);
+    }
+    match (number(after("RTX")), number(after("GTX"))) {
+        (Some(2000..=2999), _) | (_, Some(1600..=1699)) => Some(75),
+        (Some(3000..=3999), _) => Some(86),
+        (Some(4060..=4099), _) => Some(89),
+        (Some(5050..=5099), _) => Some(120),
+        (_, Some(1000..=1099)) => Some(61),
+        _ => None,
+    }
+}
+
+/// The kernels are built for 6.0 and 8.6, and built code runs on the same first number from that one on.
+pub(crate) fn runs(capability: u64) -> bool {
+    (60..70).contains(&capability) || (86..90).contains(&capability)
+}
+
+/// What `cards` prints for these. Apart from it so that it can be tried without cards.
+pub fn describe(cards: &[Card], names: &[String]) -> String {
+    let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    let mut out = String::from("card  name                        total      free  what the engine would use it for\n");
+    let mut used = 0;
+    for card in cards {
+        let mut matching: Vec<&String> = names.iter().filter(|name| capability_of(name) == Some(card.capability)).collect();
+        matching.dedup();
+        let name = match matching.as_slice() {
+            [name] => name.as_str(),
+            _ if cards.len() == 1 && names.len() == 1 => names[0].as_str(),
+            _ => "(name not known)",
+        };
+        let what = if !runs(card.capability) {
+            format!("nothing: the kernels aren't built for compute capability {}", capability_text(card.capability))
+        } else if used == MOST_USED {
+            String::from("nothing: the engine takes two cards. --gpu chooses one")
+        } else {
+            used += 1;
+            if card.capability >= 80 {
+                String::from("blocks and experts, with INT8 tensor cores; counted as the faster one")
+            } else {
+                String::from("blocks and experts")
+            }
+        };
+        out.push_str(&format!("{:>4}  {name:<24} {:>5.1} GiB {:>5.1} GiB  {what}\n", card.device, gib(card.total), gib(card.free)));
+    }
+    if cards.len() > 1 && !names.is_empty() {
+        out.push_str(&format!("The driver names, by their place in the computer: {}\n", names.join(", ")));
+    }
+    out
+}
+
+fn capability_text(capability: u64) -> String {
+    format!("{}.{}", capability / 10, capability % 10)
+}
+
+/// The graphics cards: number, name, memory and use.
+pub fn cards() -> String {
+    match gpu::cards() {
+        Ok(cards) if !cards.is_empty() => describe(&cards, &driver_names()),
+        Ok(_) => String::from("No card was found. The engine runs on the processor, which is much slower.\n"),
+        Err(error) => format!("No card can be used (CUDA error {}). The engine runs on the processor, which is much slower.\n", error.0),
+    }
+}

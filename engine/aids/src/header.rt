@@ -1,0 +1,292 @@
+#![dialect(Rust)]
+//! A header reader of its own, beside `engine/gguf`: that one refuses a whole file for one tensor type that it doesn't know,
+//! and here such a file has to be shown and its other tensors checked. Every number from a file is checked before use.
+
+use files::read_exact_at;
+use std::fs::File;
+
+/// The files of a model, from the name of the first, as the program finds them.
+pub fn shards(first: &str) -> Vec<String> {
+    if let Some((start, end)) = first.rsplit_once("-00001-of-") {
+        if let Some(count) = end.strip_suffix(".gguf").and_then(|count| count.parse::<usize>().ok()) {
+            if count >= 1 && count <= 999 {
+                return (1..=count).map(|number| format!("{start}-{number:05}-of-{end}")).collect();
+            }
+        }
+    }
+    vec![String::from(first)]
+}
+
+/// A tensor type of ggml: its name, the weights in a block and the bytes of a block. None for a number that isn't known here.
+pub(crate) fn kind_of(id: u32) -> Option<(&'static str, u64, u64)> {
+    Some(match id {
+        0 => ("F32", 1, 4),
+        1 => ("F16", 1, 2),
+        2 => ("Q4_0", 32, 18),
+        3 => ("Q4_1", 32, 20),
+        6 => ("Q5_0", 32, 22),
+        7 => ("Q5_1", 32, 24),
+        8 => ("Q8_0", 32, 34),
+        9 => ("Q8_1", 32, 36),
+        10 => ("Q2_K", 256, 84),
+        11 => ("Q3_K", 256, 110),
+        12 => ("Q4_K", 256, 144),
+        13 => ("Q5_K", 256, 176),
+        14 => ("Q6_K", 256, 210),
+        15 => ("Q8_K", 256, 292),
+        20 => ("IQ4_NL", 32, 18),
+        23 => ("IQ4_XS", 256, 136),
+        24 => ("I8", 1, 1),
+        25 => ("I16", 1, 2),
+        26 => ("I32", 1, 4),
+        27 => ("I64", 1, 8),
+        28 => ("F64", 1, 8),
+        30 => ("BF16", 1, 2),
+        39 => ("MXFP4", 32, 17),
+        _ => return None,
+    })
+}
+
+pub(crate) fn kind_name(id: u32) -> String {
+    match kind_of(id) {
+        Some((name, _, _)) => String::from(name),
+        None => format!("type {id}"),
+    }
+}
+
+pub(crate) struct Tensor {
+    pub name: String,
+    pub shape: Vec<u64>,
+    pub kind: u32,
+    /// From the start of the file.
+    pub start: u64,
+    /// For a type that isn't known: what lies before the next tensor, with the padding.
+    pub size: u64,
+}
+
+pub(crate) struct Header {
+    pub version: u32,
+    /// Each key with its value as text. Long lists are cut.
+    pub pairs: Vec<(String, String)>,
+    pub tensors: Vec<Tensor>,
+    pub file_size: u64,
+    pub data_start: u64,
+}
+
+impl Header {
+    pub fn value(&self, key: &str) -> Option<&str> {
+        self.pairs.iter().find(|pair| pair.0 == key).map(|pair| pair.1.as_str())
+    }
+}
+
+enum Stop {
+    /// The header goes on past what was read.
+    Short,
+    Bad(String),
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, len: u64) -> Result<&'a [u8], Stop> {
+        if len > (self.bytes.len() - self.at) as u64 {
+            return Err(Stop::Short);
+        }
+        let part = &self.bytes[self.at..self.at + len as usize];
+        self.at += len as usize;
+        Ok(part)
+    }
+
+    fn number(&mut self, len: u64) -> Result<u64, Stop> {
+        let mut out = 0u64;
+        for (place, &byte) in self.take(len)?.iter().enumerate() {
+            out |= (byte as u64) << (8 * place);
+        }
+        Ok(out)
+    }
+
+    fn text(&mut self) -> Result<&'a [u8], Stop> {
+        let len = self.number(8)?;
+        self.take(len)
+    }
+}
+
+/// How many entries of a list are shown, and how many characters of a text.
+const SHOWN: u64 = 4;
+const LONG: usize = 200;
+
+/// Text of a file on a terminal: control characters could move the cursor or change colours.
+pub(crate) fn clean(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::new();
+    for (place, one) in text.chars().enumerate() {
+        if place == LONG {
+            out.push_str("...");
+            break;
+        }
+        match one {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            one if one.is_control() => out.push('?'),
+            one => out.push(one),
+        }
+    }
+    out
+}
+
+fn value(cursor: &mut Cursor<'_>, kind: u64, depth: u32) -> Result<String, Stop> {
+    Ok(match kind {
+        0 => cursor.number(1)?.to_string(),
+        1 => (cursor.number(1)? as u8 as i8).to_string(),
+        2 => cursor.number(2)?.to_string(),
+        3 => (cursor.number(2)? as u16 as i16).to_string(),
+        4 => cursor.number(4)?.to_string(),
+        5 => (cursor.number(4)? as u32 as i32).to_string(),
+        6 => f32::from_bits(cursor.number(4)? as u32).to_string(),
+        7 => String::from(if cursor.number(1)? != 0 { "true" } else { "false" }),
+        8 => clean(cursor.text()?),
+        10 => cursor.number(8)?.to_string(),
+        11 => (cursor.number(8)? as i64).to_string(),
+        12 => f64::from_bits(cursor.number(8)?).to_string(),
+        9 if depth < 3 => {
+            let element = cursor.number(4)?;
+            let count = cursor.number(8)?;
+            // Each entry takes a byte or more, so a count beyond what is left can't be right.
+            if count > cursor.bytes.len() as u64 {
+                return Err(Stop::Short);
+            }
+            let mut out = String::from("[");
+            for place in 0..count {
+                let one = value(cursor, element, depth + 1)?;
+                if place < SHOWN {
+                    if place > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&one);
+                }
+            }
+            if count > SHOWN {
+                out.push_str(", ...");
+            }
+            out.push_str(&format!("] ({count} values)"));
+            out
+        }
+        other => return Err(Stop::Bad(format!("the header has a value of the unknown type {other}"))),
+    })
+}
+
+/// The most of each, far above what real files have, so that a bad one can't take all memory.
+const MOST_PAIRS: u64 = 16384;
+const MOST_TENSORS: u64 = 65536;
+const MOST_HEADER: u64 = 64 << 20;
+
+fn parse(bytes: &[u8], file_size: u64) -> Result<Header, Stop> {
+    let mut cursor = Cursor { bytes, at: 0 };
+    if cursor.take(4)? != b"GGUF" {
+        return Err(Stop::Bad(String::from("this isn't a GGUF file")));
+    }
+    let version = cursor.number(4)? as u32;
+    if version != 2 && version != 3 {
+        return Err(Stop::Bad(format!("GGUF version {version} can't be read")));
+    }
+    let tensor_count = cursor.number(8)?;
+    let pair_count = cursor.number(8)?;
+    if tensor_count > MOST_TENSORS || pair_count > MOST_PAIRS {
+        return Err(Stop::Bad(format!("the header says {tensor_count} tensors and {pair_count} values, which is too many")));
+    }
+    let mut pairs = Vec::new();
+    let mut alignment = 32u64;
+    for _ in 0..pair_count {
+        let key = clean(cursor.text()?);
+        let kind = cursor.number(4)?;
+        let text = value(&mut cursor, kind, 0)?;
+        if key == "general.alignment" {
+            alignment = match text.parse::<u64>() {
+                Ok(own) if own > 0 && own <= 65536 && own & (own - 1) == 0 => own,
+                _ => return Err(Stop::Bad(format!("the alignment {text} can't be used"))),
+            };
+        }
+        pairs.push((key, text));
+    }
+    let mut tensors = Vec::new();
+    for _ in 0..tensor_count {
+        let name = clean(cursor.text()?);
+        let dimensions = cursor.number(4)?;
+        if dimensions == 0 || dimensions > 4 {
+            return Err(Stop::Bad(format!("{name} has {dimensions} dimensions")));
+        }
+        let mut shape = Vec::new();
+        for _ in 0..dimensions {
+            shape.push(cursor.number(8)?);
+        }
+        let kind = cursor.number(4)? as u32;
+        let offset = cursor.number(8)?;
+        tensors.push(Tensor { name, shape, kind, start: offset, size: 0 });
+    }
+    let data_start = (cursor.at as u64).next_multiple_of(alignment);
+    // Where each tensor starts, in order, for the sizes of those whose type isn't known.
+    let mut starts: Vec<u64> = tensors.iter().map(|tensor| tensor.start).collect();
+    starts.sort_unstable();
+    for tensor in &mut tensors {
+        let past = || Stop::Bad(format!("{} ends past the end of the file, which may be cut off", tensor.name));
+        let Some(start) = data_start.checked_add(tensor.start) else { return Err(past()) };
+        let size = match kind_of(tensor.kind) {
+            Some((_, block, bytes)) => {
+                if tensor.shape[0] % block != 0 {
+                    return Err(Stop::Bad(format!("{} has a row that isn't whole blocks", tensor.name)));
+                }
+                let mut size = Some(bytes);
+                for (axis, &length) in tensor.shape.iter().enumerate() {
+                    let length = if axis == 0 { length / block } else { length };
+                    size = size.and_then(|size| size.checked_mul(length));
+                }
+                let Some(size) = size else { return Err(past()) };
+                size
+            }
+            None => {
+                let next = starts.iter().find(|&&other| other > tensor.start);
+                match next {
+                    Some(&next) => next - tensor.start,
+                    None => file_size.saturating_sub(start),
+                }
+            }
+        };
+        if start > file_size || size > file_size - start {
+            return Err(past());
+        }
+        tensor.start = start;
+        tensor.size = size;
+    }
+    Ok(Header { version, pairs, tensors, file_size, data_start })
+}
+
+/// Opens a file and reads its header.
+pub(crate) fn open(path: &str) -> Result<(File, Header), String> {
+    let file = File::open(path).map_err(|error| format!("{path} can't be opened: {error}"))?;
+    let metadata = file.metadata().map_err(|error| format!("{path} can't be read: {error}"))?;
+    if !metadata.is_file() {
+        return Err(format!("{path} isn't a file"));
+    }
+    let size = metadata.len();
+    let mut want = 1u64 << 20;
+    loop {
+        let len = want.min(size);
+        let mut bytes = vec![0u8; len as usize];
+        if read_exact_at(&file, &mut bytes, 0).is_err() {
+            return Err(format!("{path} can't be read"));
+        }
+        match parse(&bytes, size) {
+            Ok(header) => return Ok((file, header)),
+            Err(Stop::Bad(why)) => return Err(format!("{path}: {why}")),
+            Err(Stop::Short) => {
+                if len == size || want >= MOST_HEADER {
+                    return Err(format!("{path}: the header ends early or is longer than {} MiB", MOST_HEADER >> 20));
+                }
+                want *= 4;
+            }
+        }
+    }
+}

@@ -1,0 +1,262 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! `trial DIR` checks each aid with files that it writes into DIR, and ends with 0 if all is right. `trial DIR weights FILE`
+//! checks the weights of a model, and `trial DIR show TOPIC [WORDS]` prints what an aid says.
+
+use aids::{cards, check_weights, completion, describe, doctor, model, service, setup, shards, TOOLS};
+use gpu::Card;
+
+/// A tensor of a made file: its name, its type, the numbers in its one row, and its bytes.
+struct Made {
+    name: &'static str,
+    kind: u32,
+    numbers: u64,
+    data: Vec<u8>,
+}
+
+fn text(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(&(text.len() as u64).to_le_bytes());
+    out.extend_from_slice(text.as_bytes());
+}
+
+/// A GGUF file with one value of each sort that the header reader treats in its own way.
+fn gguf(tensors: &[Made]) -> Vec<u8> {
+    let mut out = b"GGUF".to_vec();
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&2u64.to_le_bytes());
+    text(&mut out, "general.architecture");
+    out.extend_from_slice(&8u32.to_le_bytes());
+    text(&mut out, "made-up");
+    text(&mut out, "made.list");
+    out.extend_from_slice(&9u32.to_le_bytes());
+    out.extend_from_slice(&4u32.to_le_bytes());
+    out.extend_from_slice(&100u64.to_le_bytes());
+    for number in 0..100u32 {
+        out.extend_from_slice(&number.to_le_bytes());
+    }
+    let mut offset = 0u64;
+    for tensor in tensors {
+        text(&mut out, tensor.name);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&tensor.numbers.to_le_bytes());
+        out.extend_from_slice(&tensor.kind.to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset += (tensor.data.len() as u64).next_multiple_of(32);
+    }
+    out.resize(out.len().next_multiple_of(32), 0);
+    for tensor in tensors {
+        out.extend_from_slice(&tensor.data);
+        out.resize(out.len().next_multiple_of(32), 0);
+    }
+    out
+}
+
+/// Each checked type: name, number, weights and bytes of a block, the places of its float fields, and a 16 or 32-bit NaN.
+const CHECKED: [(&str, u32, u64, usize, &[(usize, u32)]); 9] = [
+    ("f32", 0, 1, 4, &[(0, 0x7fc00000)]),
+    ("f16", 1, 1, 2, &[(0, 0x7e00)]),
+    ("bf16", 30, 1, 2, &[(0, 0x7fc0)]),
+    ("q8_0", 8, 32, 34, &[(0, 0x7e00)]),
+    ("q4_k", 12, 256, 144, &[(0, 0x7e00), (2, 0xfc00)]),
+    ("q5_k", 13, 256, 176, &[(0, 0x7c00), (2, 0x7e00)]),
+    ("q6_k", 14, 256, 210, &[(208, 0x7e00)]),
+    ("iq4_nl", 20, 32, 18, &[(0, 0x7e00)]),
+    ("iq4_xs", 23, 256, 136, &[(0, 0x7e00)]),
+];
+
+/// Enough blocks for more than one part of 4 MiB, so that a find in a later part is placed right.
+fn made(name: &'static str, kind: u32, weights: u64, size: usize) -> Made {
+    let blocks = (5 << 20) / size;
+    Made { name, kind, numbers: blocks as u64 * weights, data: vec![0x11; blocks * size] }
+}
+
+fn write(path: &str, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn weights_of(path: &str) -> Result<String, String> {
+    check_weights(&[String::from(path)], |line| eprintln!("{line}"))
+}
+
+fn weights(dir: &str) {
+    let clean: Vec<Made> = CHECKED.iter().map(|one| made(one.0, one.1, one.2, one.3)).collect();
+    let path = format!("{dir}/clean.gguf");
+    write(&path, &gguf(&clean));
+    let said = weights_of(&path).expect("a clean file passes");
+    assert!(said.starts_with("ok  9 tensors"), "{said}");
+
+    for (number, &(name, kind, weights, size, fields)) in CHECKED.iter().enumerate() {
+        for &(field, nan) in fields {
+            let mut tensors: Vec<Made> = CHECKED.iter().map(|one| made(one.0, one.1, one.2, one.3)).collect();
+            let blocks = tensors[number].data.len() / size;
+            let width = if kind == 0 { 4 } else { 2 };
+            // One in the last part and one before the end of the file's tensor: the first of the two is named.
+            for block in [blocks - 2, blocks - 1] {
+                let at = block * size + field;
+                tensors[number].data[at..at + width].copy_from_slice(&nan.to_le_bytes()[..width]);
+            }
+            let path = format!("{dir}/bad.gguf");
+            write(&path, &gguf(&tensors));
+            let said = weights_of(&path).expect_err("a planted NaN is found");
+            let place = blocks - 2;
+            assert!(said.contains(&format!("bad  {name} (")), "{said}");
+            assert!(said.contains(": 2 broken numbers"), "{said}");
+            assert!(said.contains(&format!(" {place}, at byte ")), "{weights} {said}");
+            assert!(said.contains(", 1 with NaN or infinity"), "{said}");
+        }
+    }
+
+    let other = [made("strange", 2, 32, 18), Made { name: "stranger", kind: 77, numbers: 8, data: vec![0; 64] }];
+    let path = format!("{dir}/other.gguf");
+    write(&path, &gguf(&other));
+    let said = weights_of(&path).expect("unknown types aren't broken");
+    assert!(said.contains("1 tensor of Q4_0 weren't") && said.contains("1 tensor of type 77 weren't"), "{said}");
+
+    let whole = gguf(&clean);
+    let path = format!("{dir}/cut.gguf");
+    write(&path, &whole[..whole.len() - 1000]);
+    assert!(weights_of(&path).expect_err("a cut file").contains("cut off"));
+    write(&path, &whole[..40]);
+    assert!(weights_of(&path).expect_err("a cut header").contains("ends early"));
+    write(&path, b"nothing");
+    assert!(weights_of(&path).is_err());
+    println!("check_weights: ok");
+}
+
+fn models(dir: &str) {
+    let tensors = [made("blk.0.a.weight", 0, 1, 4), made("blk.1.a.weight", 0, 1, 4), made("output", 77, 1, 4)];
+    let path = format!("{dir}/model.gguf");
+    write(&path, &gguf(&tensors));
+    let said = model(&[path.clone()]).unwrap();
+    assert!(said.contains("architecture  made-up") && said.contains("made.list = [0, 1, 2, 3, ...] (100 values)"), "{said}");
+    assert!(said.contains("2 blocks from 0 to 1") && said.contains("type 77") && said.contains("not supported"), "{said}");
+    write(&path, &gguf(&tensors[..2]));
+    let said = model(&[path.clone()]).unwrap();
+    assert!(said.contains("not supported: the engine doesn't know the architecture `made-up`"), "{said}");
+    println!("model: ok");
+}
+
+/// The program's help as its source has it: a `\` at the end of a line joins it to the next one, and `\\` is one.
+fn help(source: &str) -> String {
+    let text = std::fs::read_to_string(source).unwrap();
+    let start = text.find("const HELP: &str = \"").unwrap();
+    let text = &text[start..];
+    let text = &text[text.find('\n').unwrap() + 1..];
+    text[..text.find("\n\";").unwrap() + 1].replace("\\\\", "\\")
+}
+
+/// The scripts are made here and checked by the shells themselves, which the caller runs on the files.
+fn completions(dir: &str, source: &str) {
+    let help = help(source);
+    for shell in ["bash", "zsh", "fish"] {
+        let script = completion(shell, &help).unwrap();
+        // Each flag that the help names at the start of a line is in the script.
+        for line in help.lines().filter(|line| line.trim_start().starts_with('-') && line.len() - line.trim_start().len() < 10) {
+            for word in line.trim_start().split("  ").next().unwrap().split_whitespace() {
+                let flag = word.trim_end_matches(',');
+                if let Some(long) = flag.strip_prefix("--") {
+                    let written = if shell == "fish" { format!("-l {long}") } else { String::from(flag) };
+                    assert!(script.contains(&written), "{shell} lacks {flag}");
+                }
+            }
+        }
+        write(&format!("{dir}/completion.{shell}"), script.as_bytes());
+    }
+    let script = completion("bash", &help).unwrap();
+    for words in ["'none ngram model'", "'auto cuda cpu'", "'off low medium high max'", "'f32 f16 q8_0'", "'unused fewest'", "'all-fast fast any'", "'127.0.0.1 ::1 localhost'"] {
+        assert!(script.contains(words), "no {words}");
+    }
+    let cases = |kind: &str| script.split("case $prev in").nth(1).unwrap().split(&format!("compgen {kind} --")).next().unwrap().to_string();
+    assert!(cases("-f").contains("|--prompt-cache|") && cases("-d").contains("--save-chats|--cache-disk)"), "files and folders");
+    assert!(script.matches("-p|--prompt").count() == 1 && !script.contains(" -p --cache-disk"), "a flag in a text isn't one");
+    assert!(completion("tcsh", &help).is_err());
+    println!("completion: ok");
+}
+
+/// The cards are made up here, so that none is touched.
+fn computer(dir: &str) {
+    let card = |device, capability, free: u64| Card { device, free: free << 30, total: 8 << 30, capability };
+    let names = [String::from("NVIDIA GeForce RTX 3060 Ti"), String::from("Tesla P100-PCIE-12GB")];
+    let said = describe(&[card(0, 86, 7), card(1, 60, 6), card(2, 75, 5)], &names);
+    let line = |number: usize| said.lines().nth(number).unwrap();
+    assert!(line(1).contains("3060 Ti") && line(1).contains("7.0 GiB") && line(1).contains("tensor cores"), "{said}");
+    assert!(line(2).contains("P100") && line(2).contains("blocks and experts"), "{said}");
+    assert!(line(3).contains("name not known") && line(3).contains("7.5"), "{said}");
+    // The tests run with no card to be seen.
+    assert!(!cards().is_empty());
+
+    let path = format!("{dir}/doctor-00001-of-00002.gguf");
+    for (model, wanted) in [(None, "port 8080"), (Some(path.as_str()), "Get the file again")] {
+        let said = doctor(model);
+        assert!(said.lines().all(|line| line.starts_with("ok    ") || line.starts_with("note  ") || line.starts_with("bad   ")), "{said}");
+        assert!(said.contains(wanted) && said.contains("of RAM are free") && said.contains("saved chats"), "{said}");
+    }
+    println!("cards and doctor: ok");
+}
+
+fn unit(dir: &str) {
+    // The program has to be there for systemd's check, so a system one stands for it.
+    let words: Vec<String> = ["--serve", "-m", "/models/a b 100% \"q\" $HOME \\ x.gguf", "--end-after", "100"].map(String::from).to_vec();
+    let said = service("/usr/bin/true", &words).unwrap();
+    assert!(said.contains(r#"ExecStart=:"/usr/bin/true" "--serve" "-m" "/models/a b 100%% \"q\" $HOME \\ x.gguf" "--end-after" "100""#), "{said}");
+    assert!(said.contains("TimeoutStopSec=130\n") && said.contains("LimitMEMLOCK=infinity"), "{said}");
+    assert!(service("rattlenode", &words).is_err() && service("/usr/bin/true", &[]).is_err());
+    assert!(service("/usr/bin/true", &[String::from("--serve"), String::from("a\u{1}")]).is_err());
+    write(&format!("{dir}/x.service"), said.as_bytes());
+    println!("service: ok");
+}
+
+/// The JSON, TOML, YAML, shell and Python texts are written out for the caller to read with programs that know them.
+fn programs(dir: &str) {
+    for tool in TOOLS {
+        for has_key in [false, true] {
+            let said = setup(tool, "http://127.0.0.1:8080/v1/", "Qwen4-35B-A3B", has_key).unwrap();
+            assert!(said.contains("http://127.0.0.1:8080") && said.contains("Qwen4-35B-A3B") && !said.contains("/v1/v1"), "{said}");
+            assert!(said.contains("RATTLENODE_API_KEY") == has_key, "{tool}: {said}");
+            write(&format!("{dir}/setup-{tool}-{has_key}"), said.as_bytes());
+        }
+    }
+    assert!(setup("vi", "127.0.0.1:8080", "m", false).is_err());
+    assert!(setup("codex", "127.0.0.1:8080", "a\"b", false).is_err());
+    assert!(setup("codex", "ftp://x", "m", false).is_err());
+    println!("setup: ok");
+}
+
+fn main() {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let dir = words.first().expect("trial DIR");
+    match words.get(1).map(|word| word.as_str()) {
+        Some("weights") => {
+            let paths: Vec<String> = words[2..].iter().flat_map(|path| shards(path)).collect();
+            match check_weights(&paths, |line| eprintln!("{line}")) {
+                Ok(said) => print!("{said}"),
+                Err(said) => {
+                    print!("{said}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("show") if words.get(2).map(|word| word.as_str()) == Some("model") => {
+            let paths: Vec<String> = words[3..].iter().flat_map(|path| shards(path)).collect();
+            print!("{}", model(&paths).unwrap_or_else(|why| why));
+        }
+        Some("show") if words.get(2).map(|word| word.as_str()) == Some("doctor") => {
+            print!("{}", doctor(words.get(3).map(|word| word.as_str())));
+        }
+        Some("show") if words.get(2).map(|word| word.as_str()) == Some("setup") => {
+            print!("{}", setup(&words[3], "127.0.0.1:8080", "Qwen4-35B-A3B", true).unwrap());
+        }
+        Some("show") if words.get(2).map(|word| word.as_str()) == Some("completion") => {
+            print!("{}", completion(&words[3], &help(&words[4])).unwrap());
+        }
+        _ => {
+            completions(dir, words.get(1).expect("trial DIR app/src/main.rt"));
+            weights(dir);
+            models(dir);
+            computer(dir);
+            unit(dir);
+            programs(dir);
+        }
+    }
+}

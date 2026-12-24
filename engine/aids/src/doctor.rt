@@ -1,0 +1,208 @@
+#![dialect(Rust)]
+//! Checks of the computer before a model is loaded, each with a line and what to do. Nothing is changed.
+
+use crate::cards::runs;
+use crate::header::{open, shards};
+use crate::model::{size, support};
+use std::fs;
+use std::net::TcpListener;
+use std::os::fd::AsRawFd;
+use std::os::linux;
+
+const GIB: u64 = 1 << 30;
+/// What the program leaves free beside what it takes (`--ram-gib`'s default).
+const LEFT: u64 = 4;
+/// RAM in GiB that each model takes with its run script, from docs/BENCHMARKS.md: what was measured while running with the
+/// script's context, and its room for earlier chats (8, 2 and 2 GiB).
+const NEEDS: [(&str, &str, u64); 3] = [("qwen4exp", "Qwen4", 28), ("nemochonk", "NemoChonk", 48), ("muse-glimmer", "Muse Glimmer", 6)];
+/// The default of --cache-disk-gib and --save-chats-gib.
+const CHATS: u64 = 20;
+
+struct Report(String);
+
+impl Report {
+    fn line(&mut self, mark: &str, text: String) {
+        self.0.push_str(&format!("{mark:<4}  {text}\n"));
+    }
+    fn ok(&mut self, text: String) {
+        self.line("ok", text);
+    }
+    fn note(&mut self, text: String) {
+        self.line("note", text);
+    }
+    fn bad(&mut self, text: String) {
+        self.line("bad", text);
+    }
+}
+
+fn read(path: &str) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+fn check_cards(out: &mut Report) {
+    let version = read("/proc/driver/nvidia/version");
+    let driver = version.lines().next().and_then(|line| line.split_ascii_whitespace().find(|word| word.contains('.') && word.starts_with(|one: char| one.is_ascii_digit())));
+    match driver {
+        Some(driver) => out.ok(format!("NVIDIA driver {driver} is loaded")),
+        None => out.bad(String::from("no NVIDIA driver is loaded. Install it (580 is the last for the P100), or use --backend cpu")),
+    }
+    match gpu::cards() {
+        Ok(cards) if !cards.is_empty() => {
+            for card in cards {
+                if !runs(card.capability) {
+                    out.bad(format!("card {} has compute capability {}, for which the kernels aren't built. Leave it out with --gpu", card.device, card.capability));
+                } else if card.total.saturating_sub(card.free) > GIB {
+                    out.note(format!("card {}: only {} of {} are free. Close what else uses it", card.device, size(card.free), size(card.total)));
+                } else {
+                    out.ok(format!("card {}: {} of {} are free", card.device, size(card.free), size(card.total)));
+                }
+            }
+        }
+        Ok(_) => out.bad(String::from("CUDA finds no card. Check CUDA_VISIBLE_DEVICES, or use --backend cpu")),
+        Err(error) => out.bad(format!("CUDA can't be used (error {}). Check the driver and CUDA_VISIBLE_DEVICES, or use --backend cpu", error.0)),
+    }
+}
+
+/// `architecture` of the model that was given, if one was.
+fn check_memory(out: &mut Report, architecture: Option<&str>) {
+    let Some(free) = cpu::available_memory() else { return out.note(String::from("the free RAM can't be read from /proc/meminfo")) };
+    let wanted: Vec<&(&str, &str, u64)> = NEEDS.iter().filter(|one| architecture.map_or(true, |own| own == one.0)).collect();
+    if wanted.is_empty() {
+        return out.note(format!("{} of RAM are free. What this model needs isn't known", size(free)));
+    }
+    let list = |those: &[&(&str, &str, u64)]| those.iter().map(|one| format!("{} {} GiB", one.1, one.2 + LEFT)).collect::<Vec<_>>().join(", ");
+    let (fit, short): (Vec<_>, Vec<_>) = wanted.into_iter().partition(|one| free >= (one.2 + LEFT) * GIB);
+    let free = size(free);
+    if short.is_empty() {
+        out.ok(format!("{free} of RAM are free, enough for {} (with the {LEFT} GiB that stay free)", list(&fit)));
+    } else if fit.is_empty() {
+        out.bad(format!("{free} of RAM are free, too little for {}. Close programs, or use smaller --ctx-size and --cache-gib", list(&short)));
+    } else {
+        out.note(format!("{free} of RAM are free: enough for {}, not for {}. Close programs for those", list(&fit), list(&short)));
+    }
+}
+
+fn check_locking(out: &mut Report) {
+    let limits = read("/proc/self/limits");
+    let soft = limits.lines().find_map(|line| line.strip_prefix("Max locked memory")).and_then(|rest| rest.split_ascii_whitespace().next());
+    match soft {
+        Some("unlimited") => out.ok(String::from("memory can be locked without limit (ulimit -l)")),
+        Some(bytes) => out.note(format!(
+            "at most {} KiB of memory can be locked (ulimit -l), so the model could go to swap. Allow `memlock unlimited` in /etc/security/limits.d/ and log in again",
+            bytes.parse::<u64>().unwrap_or(0) / 1024
+        )),
+        None => out.note(String::from("the limit for locked memory can't be read")),
+    }
+}
+
+fn check_swap(out: &mut Report) {
+    let info = read("/proc/meminfo");
+    match (cpu::kib_of(&info, "SwapTotal"), cpu::kib_of(&info, "SwapFree")) {
+        (Some(total), Some(free)) => {
+            let used = total.saturating_sub(free).saturating_mul(1024);
+            if used < GIB / 4 {
+                out.ok(format!("{} of swap are in use", size(used)));
+            } else {
+                out.note(format!("{} of swap are in use, so RAM was short. Close programs that aren't needed before a model is loaded", size(used)));
+            }
+        }
+        _ => out.note(String::from("the use of swap can't be read")),
+    }
+}
+
+fn check_processor(out: &mut Report) {
+    let Some(cpus) = cpu::detect() else { return out.note(String::from("the processor's cores can't be read")) };
+    let cores = format!("{} fast cores and {} others", cpus.performance.len(), cpus.efficient.len());
+    if cpus.has_v3 {
+        out.ok(format!("the processor has AVX2, FMA and BMI2, with {cores}"));
+    } else {
+        out.bad(String::from("the processor lacks AVX2, FMA or BMI2, which the engine is built for. It won't run here"));
+    }
+    let Some(&first) = cpus.performance.first() else { return };
+    let folder = format!("/sys/devices/system/cpu/cpu{first}/cpufreq");
+    let governor = read(&format!("{folder}/scaling_governor"));
+    let (governor, driver) = (governor.trim(), read(&format!("{folder}/scaling_driver")));
+    // With these drivers `powersave` still goes to full speed under load.
+    let adapts = driver.starts_with("intel_pstate") || driver.starts_with("amd-pstate");
+    if governor.is_empty() {
+        out.note(String::from("the processor's frequency governor isn't shown"));
+    } else if governor == "powersave" && !adapts {
+        out.note(format!("the governor is `{governor}`, which holds the clock low. Use `schedutil` or `performance`"));
+    } else {
+        out.ok(format!("the processor's frequency governor is `{governor}`"));
+    }
+}
+
+/// Bytes that a program may still write to the file system of this folder.
+#[unconfined]
+fn free_at(folder: &str) -> Option<u64> {
+    // `fstatfs` needs no path with an end mark, which `statfs` would.
+    let Ok(open) = fs::File::open(folder) else { return None };
+    let mut answer = [0u8; 120];
+    if linux::fstatfs(open.as_raw_fd().cast_unsigned(), &mut answer) < 0 {
+        return None;
+    }
+    // `struct statfs` of x86-64: its fifth number is the free blocks for users, and its tenth the size of those.
+    let a = &answer;
+    let blocks = u64::from_le_bytes([a[32], a[33], a[34], a[35], a[36], a[37], a[38], a[39]]);
+    let size = u64::from_le_bytes([a[72], a[73], a[74], a[75], a[76], a[77], a[78], a[79]]);
+    blocks.checked_mul(size)
+}
+
+fn check_disk(out: &mut Report) {
+    let folder = std::env::var("HOME").unwrap_or_else(|_| String::from("."));
+    match free_at(&folder) {
+        Some(free) if free >= CHATS * GIB => out.ok(format!("{} are free for saved chats on the disk of {folder}", size(free))),
+        Some(free) => out.note(format!(
+            "only {} are free on the disk of {folder}, and saved chats may take {CHATS} GiB. Set --cache-disk-gib lower, or put them elsewhere",
+            size(free)
+        )),
+        None => out.note(format!("the free space of {folder} can't be read")),
+    }
+}
+
+fn check_port(out: &mut Report) {
+    match TcpListener::bind(("127.0.0.1", 8080)) {
+        Ok(_) => out.ok(String::from("port 8080 is free")),
+        Err(_) => out.note(String::from("port 8080 is taken, maybe by a running server. Stop it, or start with --port")),
+    }
+}
+
+/// The architecture, if the files are there and can be read.
+fn check_model(out: &mut Report, first: &str) -> Option<String> {
+    let paths = shards(first);
+    let mut architecture = None;
+    let mut all = true;
+    for (number, path) in paths.iter().enumerate() {
+        match open(path) {
+            Ok((_, header)) => if number == 0 {
+                architecture = header.value("general.architecture").map(String::from);
+            },
+            Err(why) => {
+                out.bad(format!("{why}. Get the file again"));
+                all = false;
+            }
+        }
+    }
+    if all {
+        match support(&paths, architecture.as_deref().unwrap_or("")) {
+            Ok(what) => out.ok(format!("the model's {} file(s) are there and their headers can be read: {what}", paths.len())),
+            Err(why) => out.bad(format!("{why}")),
+        }
+    }
+    architecture
+}
+
+/// Checks the computer, and the model's files if its first one is given.
+pub fn doctor(model: Option<&str>) -> String {
+    let mut out = Report(String::new());
+    check_cards(&mut out);
+    let architecture = model.and_then(|first| check_model(&mut out, first));
+    check_memory(&mut out, architecture.as_deref());
+    check_locking(&mut out);
+    check_swap(&mut out);
+    check_processor(&mut out);
+    check_disk(&mut out);
+    check_port(&mut out);
+    out.0
+}
