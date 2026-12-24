@@ -1,0 +1,227 @@
+//! Resizing with a filter that widens when the picture shrinks, in the same whole numbers as PIL's `Image.resize`.
+
+use core::simd::prelude::*;
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+use crate::{Picture, pixels};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Filter {
+    Bilinear,
+    /// Keys' cubic with a = -0.5.
+    Bicubic,
+}
+
+type Real = MaybeNan<f64>;
+
+/// A whole number as the nearest `f64`.
+fn real(value: usize) -> Real {
+    value.cast()
+}
+
+impl Filter {
+    /// How far from its middle the filter isn't zero.
+    fn reach(self) -> Real {
+        match self { Filter::Bilinear => 1.0, Filter::Bicubic => 2.0 }
+    }
+
+    fn at(self, x: Real) -> Real {
+        let x = if x < 0.0 { -x } else { x };
+        let (one, a): (Real, Real) = (1.0, -0.5);
+        match self {
+            Filter::Bilinear => if x < one { one - x } else { 0.0 },
+            Filter::Bicubic => {
+                if x < one {
+                    (x * 1.5 - 2.5) * x * x + one
+                } else if x < 2.0 {
+                    (((x - 5.0) * x + 8.0) * x - 4.0) * a
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+}
+
+/// The bits after the point in a weight.
+const POINT: i32 = 22;
+
+/// The samples that one new sample is made of, and where their weights are.
+#[derive(Clone, Copy)]
+struct Window {
+    start: usize,
+    count: usize,
+    weights: usize,
+}
+
+#[derive(Drop)]
+struct Plan {
+    windows: Vec<Window>,
+    weights: Vec<i32>,
+}
+
+/// The weights for bringing a row of `from` samples to `to`.
+fn plan(from: usize, to: usize, filter: Filter) -> Plan {
+    let mut own = Plan { windows: Vec::with_capacity(to), weights: Vec::new() };
+    let scale = real(from) / real(to);
+    let one: Real = 1.0;
+    let half: Real = 0.5;
+    let widening = if scale < one { one } else { scale };
+    let reach = filter.reach() * widening;
+    let step = one / widening;
+    let mut row: Vec<Real> = Vec::new();
+    for i in 0..to {
+        let middle = (real(i) + half) * scale;
+        let start: i64 = (middle - reach + half).cast();
+        let start = if start < 0 { 0 } else { start.cast_unsigned() as usize };
+        let end: i64 = (middle + reach + half).cast();
+        let end = if end < 0 { 0 } else { end.cast_unsigned() as usize };
+        let end = if end > from { from } else { end };
+        row.clear();
+        let mut sum: Real = 0.0;
+        for place in start..end {
+            let weight = filter.at((real(place) - middle + half) * step);
+            row.push(weight);
+            sum += weight;
+        }
+        own.windows.push(Window { start, count: row.len(), weights: own.weights.len() });
+        for weight in &row {
+            let weight = if sum != 0.0 { *weight / sum } else { *weight };
+            let whole = weight * 4194304.0;
+            own.weights.push((if weight < 0.0 { whole - half } else { whole + half }).cast());
+        }
+    }
+    own
+}
+
+/// The nearest byte to a sum of weighted samples.
+#[inline(always)]
+fn byte(sum: i32) -> u8 {
+    let value = sum >> POINT;
+    if value < 0 { 0 } else if value > 255 { 255 } else { (value & 255) as u8 }
+}
+
+/// Brings one row to the width of `out`.
+fn across(row: &[u8], plan: &Plan, out: &mut [u8]) {
+    let (pixels, _) = row.as_chunks::<3>();
+    for (own, window) in out.as_chunks_mut::<3>().0.iter_mut().zip(&plan.windows) {
+        let near = pixels.get(window.start..window.start.saturating_add(window.count)).unwrap_or(&[]);
+        let weights = plan.weights.get(window.weights..).unwrap_or(&[]);
+        let half = 1 << (POINT - 1);
+        let (mut r, mut g, mut b) = (half, half, half);
+        for (&[a, c, d], &weight) in near.iter().zip(weights) {
+            r = weight.wrapping_mul(a as i32).wrapping_add(r);
+            g = weight.wrapping_mul(c as i32).wrapping_add(g);
+            b = weight.wrapping_mul(d as i32).wrapping_add(b);
+        }
+        *own = [byte(r), byte(g), byte(b)];
+    }
+}
+
+/// Adds a row's samples, each times `weight`.
+fn add(sums: &mut [i32], row: &[u8], weight: i32) {
+    let (wide_sums, rest_sums) = sums.as_chunks_mut::<8>();
+    let (wide, rest) = row.as_chunks::<8>();
+    let by = i32x8::splat(weight);
+    for (own, samples) in wide_sums.iter_mut().zip(wide) {
+        *own = (i32x8::from_array(*own) + u8x8::from_array(*samples).cast::<i32>() * by).to_array();
+    }
+    for (own, &sample) in rest_sums.iter_mut().zip(rest) {
+        *own = weight.wrapping_mul(sample as i32).wrapping_add(*own);
+    }
+}
+
+/// Whether PIL brings the columns to their height before the rows to their width. Pillow 13 does so where this holds, and older
+/// ones never do. The two orders round differently, by a unit or a few.
+fn is_down_first(old: &Picture, width: u32, height: u32) -> bool {
+    let lost_rows = (old.height as i64).wrapping_sub(height as i64);
+    let lost_columns = (old.width as i64).wrapping_sub(width as i64);
+    lost_rows > 0 && lost_rows > lost_columns.wrapping_mul(2)
+}
+
+/// Brings `rgb` to `rows`, each of which sums up in `sums`, and then each to `columns`.
+fn down_first(old: &[u8], old_row: usize, columns: &Plan, rows: &Plan, rgb: &mut [u8], new_row: usize) {
+    let mut sums: Vec<i32> = vec![0; old_row];
+    let mut line = Vec::<u8>::zeroed(old_row);
+    for (out, window) in rgb.chunks_mut(new_row.max(1)).zip(&rows.windows) {
+        for own in &mut sums {
+            *own = 1 << (POINT - 1);
+        }
+        let near = old.get(window.start.saturating_mul(old_row)..).unwrap_or(&[]);
+        let weights = rows.weights.get(window.weights..).unwrap_or(&[]);
+        for ((row, &weight), _) in near.chunks(old_row.max(1)).zip(weights).zip(0..window.count) {
+            add(&mut sums, row, weight);
+        }
+        for (own, &sum) in line.iter_mut().zip(&sums) {
+            *own = byte(sum);
+        }
+        across(&line, columns, out);
+    }
+}
+
+/// Brings `rgb` to `rows`, once each old row is brought to `columns`, if there are any, and added to the new rows that need it.
+fn across_first(old: &[u8], old_row: usize, columns: Option<&Plan>, rows: &Plan, rgb: &mut [u8], new_row: usize) {
+    let mut line = Vec::<u8>::zeroed(new_row);
+    let mut sums: Vec<i32> = vec![1 << (POINT - 1); rgb.len()];
+    // The new rows before this one have all that they need.
+    let mut first = 0usize;
+    let mut y = 0usize;
+    for row in old.chunks(old_row.max(1)) {
+        let row = match columns {
+            Some(columns) => {
+                across(row, columns, &mut line);
+                &line[..]
+            }
+            None => row,
+        };
+        let mut is_first = true;
+        for (own, window) in sums.chunks_mut(new_row.max(1)).zip(&rows.windows).skip(first) {
+            if window.start > y {
+                break;
+            }
+            let at = y - window.start;
+            if at < window.count {
+                is_first = false;
+                if let Some(&weight) = rows.weights.get(window.weights.saturating_add(at)) {
+                    add(own, row, weight);
+                }
+            } else if is_first {
+                first = first.saturating_add(1);
+            }
+        }
+        y = y.saturating_add(1);
+    }
+    for (own, &sum) in rgb.iter_mut().zip(&sums) {
+        *own = byte(sum);
+    }
+}
+
+/// The picture in another size, with the same bytes as PIL gives. `None` if a size is 0 or too great, or `rgb` hasn't the
+/// length that it needs.
+pub fn resize(picture: &Picture, width: u32, height: u32, filter: Filter) -> Option<Picture> {
+    let old = pixels(picture.width, picture.height)?.checked_mul(3)?;
+    let new = pixels(width, height)?.checked_mul(3)?;
+    if old == 0 || new == 0 || picture.rgb.len() != old {
+        return None;
+    }
+    let (old_row, new_row) = ((picture.width as usize).checked_mul(3)?, (width as usize).checked_mul(3)?);
+    if width == picture.width && height == picture.height {
+        return Some(picture.clone());
+    }
+    let columns = plan(picture.width as usize, width as usize, filter);
+    let mut rgb = Vec::<u8>::zeroed(new);
+    if height == picture.height {
+        for (row, out) in picture.rgb.chunks(old_row.max(1)).zip(rgb.chunks_mut(new_row.max(1))) {
+            across(row, &columns, out);
+        }
+    } else {
+        let rows = plan(picture.height as usize, height as usize, filter);
+        if width != picture.width && is_down_first(picture, width, height) {
+            down_first(&picture.rgb, old_row, &columns, &rows, &mut rgb, new_row);
+        } else {
+            let columns = if width == picture.width { None } else { Some(&columns) };
+            across_first(&picture.rgb, old_row, columns, &rows, &mut rgb, new_row);
+        }
+    }
+    Some(Picture { width, height, rgb })
+}

@@ -1,0 +1,384 @@
+//! JPEG files: their segments, and the way from scans to pixels.
+
+use crate::codes::{Tables, marker};
+use crate::colour::{Colours, Stretch, convert, way};
+use crate::scans::{Channel, Groups, Part, Scan, draw_all, read_progressive, read_whole};
+use crate::{Picture, Refused, room};
+
+/// More scans than this only waste time: a usual file has about ten.
+const MOST_SCANS: usize = 100;
+
+/// The picture's size and channels, from its frame header.
+#[derive(Drop)]
+struct Frame {
+    width: u32,
+    height: u32,
+    is_progressive: bool,
+    channels: Vec<Channel>,
+    groups: Groups,
+    most_across: usize,
+    most_down: usize,
+}
+
+/// What the segments have said so far.
+#[derive(Drop)]
+struct Said {
+    frame: Option<Frame>,
+    tables: Tables,
+    restart: usize,
+    /// How to turn the picture, from 1 to 8 as in EXIF.
+    turn: u8,
+    has_jfif: bool,
+    /// Adobe's number for the kind of colours.
+    adobe: Option<u8>,
+}
+
+/// Two bytes as a number.
+fn pair(bytes: &[u8], at: usize) -> Option<usize> {
+    let &[a, b] = bytes.get(at..)?.first_chunk::<2>()?;
+    Some((a as usize) << 8 | b as usize)
+}
+
+/// Why a picture with this kind of frame isn't read.
+fn refused(frame: u8) -> Refused {
+    match frame {
+        0xc3 => Refused::Lossless,
+        0xc5 | 0xc6 | 0xc7 => Refused::Hierarchical,
+        _ => Refused::Arithmetic,
+    }
+}
+
+/// Reads a frame header. It allocates nothing for the pixels yet.
+fn frame(kind: u8, segment: &[u8]) -> Result<Frame, Refused> {
+    let Some((&[depth, h0, h1, w0, w1, count], rest)) = segment.split_first_chunk::<6>() else {
+        return Err(Refused::Damaged);
+    };
+    if depth != 8 {
+        return Err(Refused::Precision);
+    }
+    let width = u16::from_be_bytes([w0, w1]) as u32;
+    let height = u16::from_be_bytes([h0, h1]) as u32;
+    if height == 0 {
+        return Err(Refused::LateHeight);
+    }
+    if width == 0 {
+        return Err(Refused::NoPixels);
+    }
+    if count != 1 && count != 3 && count != 4 {
+        return Err(Refused::Components);
+    }
+    let (own, _) = rest.as_chunks::<3>();
+    if own.len() != count as usize {
+        return Err(Refused::Damaged);
+    }
+    let (mut most_across, mut most_down) = (1usize, 1usize);
+    for &[_, factors, _] in own {
+        let (across, down) = ((factors >> 4) as usize, (factors & 15) as usize);
+        if across == 0 || across > 4 || down == 0 || down > 4 {
+            return Err(Refused::Damaged);
+        }
+        most_across = most_across.max(across);
+        most_down = most_down.max(down);
+    }
+    let groups = Groups {
+        across: (width as usize).div_ceil(8 * most_across),
+        down: (height as usize).div_ceil(8 * most_down),
+    };
+    let mut channels = Vec::new();
+    for &[id, factors, table] in own {
+        let (across, down) = ((factors >> 4) as usize, (factors & 15) as usize);
+        channels.push(Channel {
+            id,
+            across,
+            down,
+            table,
+            steps: None,
+            width: (width as usize * across).div_ceil(most_across),
+            height: (height as usize * down).div_ceil(most_down),
+            wide: groups.across * across,
+            high: groups.down * down,
+            samples: Vec::new(),
+            blocks: Vec::new(),
+        });
+    }
+    Ok(Frame { width, height, is_progressive: kind == 0xc2, channels, groups, most_across, most_down })
+}
+
+/// How EXIF data says to turn the picture. Data that makes no sense is passed over.
+fn turn(exif: &[u8]) -> Option<u8> {
+    let tiff = exif.strip_prefix(b"Exif\0\0")?;
+    let is_little = tiff.starts_with(b"II");
+    if !is_little && !tiff.starts_with(b"MM") {
+        return None;
+    }
+    let short = |at: usize| {
+        let &[a, b] = tiff.get(at..)?.first_chunk::<2>()?;
+        Some(if is_little { u16::from_le_bytes([a, b]) } else { u16::from_be_bytes([a, b]) })
+    };
+    let (high, low) = if is_little { (short(6)?, short(4)?) } else { (short(4)?, short(6)?) };
+    let list = (high as usize) << 16 | low as usize;
+    let count = short(list)? as usize;
+    for i in 0..count {
+        let at = list + 2 + i * 12;
+        if short(at)? == 0x0112 {
+            let value = match short(at + 2)? {
+                3 => short(at + 8)?,
+                4 => short(if is_little { at + 8 } else { at + 10 })?,
+                _ => return None,
+            };
+            return if value >= 1 && value <= 8 { Some((value & 15) as u8) } else { None };
+        }
+    }
+    None
+}
+
+/// Reads segments from `from` up to the next scan's header, and gives its place. `None` is the end of the picture.
+fn segments(bytes: &[u8], from: usize, said: &mut Said) -> Result<Option<usize>, Refused> {
+    let mut at = from;
+    for _ in 0..bytes.len() {
+        let Some((kind, start)) = marker(bytes, at) else { return Err(Refused::Short) };
+        at = start;
+        if kind == 0xd9 {
+            return Ok(None);
+        }
+        // These have no segment.
+        if kind == 0x01 || kind >= 0xd0 && kind <= 0xd8 {
+            continue;
+        }
+        if kind == 0xda {
+            return Ok(Some(start));
+        }
+        let Some(len) = pair(bytes, start) else { return Err(Refused::Short) };
+        if len < 2 {
+            return Err(Refused::Damaged);
+        }
+        let end = start.saturating_add(len);
+        let Some(segment) = bytes.get(start.saturating_add(2)..end) else { return Err(Refused::Short) };
+        at = end;
+        match kind {
+            0xc0 | 0xc1 | 0xc2 => {
+                if said.frame.is_some() {
+                    return Err(Refused::Damaged);
+                }
+                said.frame = Some(frame(kind, segment)?);
+            }
+            0xc4 => said.tables.take_codes(segment)?,
+            0xc3 | 0xc5..=0xcf => return Err(refused(kind)),
+            0xdb => said.tables.take_steps(segment)?,
+            0xdd => match pair(segment, 0) {
+                Some(every) => said.restart = every,
+                None => return Err(Refused::Damaged),
+            },
+            0xde | 0xdf => return Err(Refused::Hierarchical),
+            0xe0 => said.has_jfif |= segment.starts_with(b"JFIF\0"),
+            0xe1 => {
+                if let Some(turn) = turn(segment) {
+                    said.turn = turn;
+                }
+            }
+            0xee => {
+                if segment.starts_with(b"Adobe") {
+                    if let Some(&number) = segment.get(11) {
+                        said.adobe = Some(number);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(Refused::Short)
+}
+
+fn begin(bytes: &[u8]) -> Result<(Said, usize), Refused> {
+    let mut said =
+        Said { frame: None, tables: Tables::new(), restart: 0, turn: 1, has_jfif: false, adobe: None };
+    match segments(bytes, 2, &mut said)? {
+        Some(at) => Ok((said, at)),
+        None => Err(Refused::Short),
+    }
+}
+
+/// The size after the picture is turned.
+fn turned_size(width: u32, height: u32, turn: u8) -> (u32, u32) {
+    if turn >= 5 { (height, width) } else { (width, height) }
+}
+
+pub fn size(bytes: &[u8]) -> Result<(u32, u32), Refused> {
+    let (said, _) = begin(bytes)?;
+    match &said.frame {
+        Some(frame) => Ok(turned_size(frame.width, frame.height, said.turn)),
+        None => Err(Refused::Damaged),
+    }
+}
+
+/// Reads a scan's header, and gives the place after it.
+fn scan(bytes: &[u8], from: usize, said: &Said, frame: &mut Frame) -> Result<(Scan, usize), Refused> {
+    let Some(len) = pair(bytes, from) else { return Err(Refused::Short) };
+    let end = from.saturating_add(len);
+    let Some(segment) = bytes.get(from.saturating_add(2)..end) else { return Err(Refused::Short) };
+    let Some((&count, rest)) = segment.split_first() else { return Err(Refused::Damaged) };
+    let count = count as usize;
+    if count == 0 || count > 4 || rest.len() != count * 2 + 3 {
+        return Err(Refused::Damaged);
+    }
+    let mut parts: [Option<Part>; 4] = [None; 4];
+    let (named, last) = rest.split_at(count * 2);
+    let mut used = [false; 4];
+    for (part, &[id, codes]) in parts.iter_mut().zip(named.as_chunks::<2>().0) {
+        let mut found = None;
+        let mut i = 0usize;
+        for channel in &mut frame.channels {
+            if channel.id == id && found.is_none() && !used[i & 3] {
+                found = Some(i);
+                used[i & 3] = true;
+                // A channel keeps the table that it had in its first scan.
+                if channel.steps.is_none() {
+                    channel.steps = match said.tables.steps.get(channel.table as usize) {
+                        Some(steps) => *steps,
+                        None => None,
+                    };
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+        let Some(channel) = found else { return Err(Refused::Damaged) };
+        *part = Some(Part {
+            channel,
+            first_code: (codes >> 4) as usize & 3,
+            other_code: (codes & 3) as usize + 4,
+        });
+    }
+    let &[start, stop, bits] = last else { return Err(Refused::Damaged) };
+    let mut own = Scan {
+        parts,
+        start: start as usize,
+        end: stop as usize,
+        low: (bits & 15) as u32,
+        high: (bits >> 4) as u32,
+        restart: said.restart,
+    };
+    if !frame.is_progressive {
+        own.start = 0;
+        own.end = 63;
+    } else if own.start > own.end || own.end > 63 || own.start == 0 && own.end != 0 || own.start > 0 && count != 1
+        || own.low > 13 || own.high != 0 && own.high != own.low + 1
+    {
+        return Err(Refused::Damaged);
+    }
+    Ok((own, end))
+}
+
+/// What the channels stand for, by libjpeg's rules.
+fn colours(said: &Said, frame: &Frame) -> Colours {
+    match (&frame.channels[..], said.adobe) {
+        ([_], _) => Colours::Grey,
+        ([_, _, _, _], Some(number)) if number != 0 => Colours::Ycck,
+        ([_, _, _, _], _) => Colours::Cmyk,
+        ([_, _, _], _) if said.has_jfif => Colours::Ycc,
+        ([_, _, _], Some(number)) => if number == 0 { Colours::Rgb } else { Colours::Ycc },
+        ([a, b, c], None) if a.id == b'R' && b.id == b'G' && c.id == b'B' => Colours::Rgb,
+        _ => Colours::Ycc,
+    }
+}
+
+/// All pixels from the channels' samples.
+fn draw(frame: &Frame, colours: Colours, rgb: &mut [u8]) {
+    let width = frame.width as usize;
+    let mut stretches: Vec<Stretch> = Vec::new();
+    for channel in &frame.channels {
+        stretches.push(Stretch::new(way(channel, frame.most_across, frame.most_down), channel, width));
+    }
+    let mut row = 0usize;
+    for out in rgb.chunks_mut((width * 3).max(1)) {
+        let mut rows: [&[u8]; 4] = [&[]; 4];
+        for ((own, stretch), channel) in rows.iter_mut().zip(&mut stretches).zip(&frame.channels) {
+            *own = stretch.row(channel, row);
+        }
+        convert(colours, rows, out);
+        row = row.wrapping_add(1);
+    }
+}
+
+pub fn read(bytes: &[u8], most_pixels: usize) -> Result<Picture, Refused> {
+    let (mut said, first) = begin(bytes)?;
+    let Some(mut frame) = said.frame.take() else { return Err(Refused::Damaged) };
+    let room = room(frame.width, frame.height, most_pixels)?;
+    for channel in &mut frame.channels {
+        let Some(blocks) = channel.wide.checked_mul(channel.high) else { return Err(Refused::TooLarge) };
+        let Some(samples) = blocks.checked_mul(64) else { return Err(Refused::TooLarge) };
+        channel.samples = Vec::zeroed(samples);
+        if frame.is_progressive {
+            channel.blocks = vec![[0; 64]; blocks];
+        }
+    }
+    let mut next = Some(first);
+    for _ in 0..MOST_SCANS {
+        let Some(at) = next else { break };
+        let (own, from) = scan(bytes, at, &said, &mut frame)?;
+        let end = if frame.is_progressive {
+            read_progressive(bytes, from, &own, frame.groups, &said.tables, &mut frame.channels)?
+        } else {
+            read_whole(bytes, from, &own, frame.groups, &said.tables, &mut frame.channels)?
+        };
+        next = match segments(bytes, end, &mut said) {
+            Ok(next) => next,
+            // The end marker may be missing.
+            Err(Refused::Short) => None,
+            Err(why) => return Err(why),
+        };
+        if said.frame.is_some() {
+            return Err(Refused::Damaged);
+        }
+    }
+    if next.is_some() {
+        return Err(Refused::ManyScans);
+    }
+    for channel in &mut frame.channels {
+        if channel.steps.is_none() {
+            return Err(Refused::Short);
+        }
+        if frame.is_progressive {
+            draw_all(channel)?;
+            channel.blocks = Vec::new();
+        }
+    }
+    let mut rgb = Vec::<u8>::zeroed(room);
+    draw(&frame, colours(&said, &frame), &mut rgb);
+    let (width, height) = turned_size(frame.width, frame.height, said.turn);
+    if said.turn > 1 {
+        rgb = turned(&rgb, frame.width as usize, frame.height as usize, said.turn);
+    }
+    Ok(Picture { width, height, rgb })
+}
+
+/// The pixels turned as EXIF says.
+fn turned(rgb: &[u8], width: usize, height: usize, turn: u8) -> Vec<u8> {
+    let mut out = Vec::<u8>::zeroed(rgb.len());
+    let (pixels, _) = rgb.as_chunks::<3>();
+    let across = if turn >= 5 { height } else { width };
+    // The place of the first pixel, and the steps from a pixel to those on its right and below it.
+    let (right, below) = (width.saturating_sub(1), height.saturating_sub(1).wrapping_mul(width));
+    let back = |step: usize| step.wrapping_neg();
+    let (first, step, line) = match turn {
+        2 => (right, back(1), width),
+        3 => (below.wrapping_add(right), back(1), back(width)),
+        4 => (below, 1, back(width)),
+        5 => (0, width, 1),
+        6 => (below, back(width), 1),
+        7 => (below.wrapping_add(right), back(width), back(1)),
+        8 => (right, width, back(1)),
+        _ => (0, 1, width),
+    };
+    let mut start = first;
+    for row in out.chunks_mut(across.saturating_mul(3).max(1)) {
+        let mut at = start;
+        for pixel in row.as_chunks_mut::<3>().0 {
+            if let Some(own) = pixels.get(at) {
+                *pixel = *own;
+            }
+            at = at.wrapping_add(step);
+        }
+        start = start.wrapping_add(line);
+    }
+    out
+}

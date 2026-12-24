@@ -1,0 +1,457 @@
+//! PNG files.
+
+use crate::inflate::inflate;
+use crate::sums::Crc;
+use core::simd::prelude::*;
+use crate::{Picture, Refused, room};
+
+pub const START: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+
+/// What one pixel is made of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Colour {
+    Grey,
+    Rgb,
+    Palette,
+    GreyAlpha,
+    RgbAlpha,
+}
+
+#[derive(Clone, Copy)]
+struct Header {
+    width: u32,
+    height: u32,
+    colour: Colour,
+    /// Bits for each sample.
+    depth: u8,
+    interlaced: bool,
+}
+
+impl Header {
+    /// Bits for each pixel, up to 64.
+    fn bits(&self) -> usize
+        ensures { result ≤ 1020 }
+    {
+        let samples = match self.colour {
+            Colour::Grey | Colour::Palette => 1,
+            Colour::GreyAlpha => 2,
+            Colour::Rgb => 3,
+            Colour::RgbAlpha => 4,
+        };
+        samples * self.depth as usize
+    }
+
+    /// The bytes that a row of so many pixels takes, without the one before it that names its filter.
+    fn row(&self, width: usize) -> usize {
+        width.saturating_mul(self.bits()).saturating_add(7) / 8
+    }
+}
+
+/// Four bytes as a number.
+fn number(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(*bytes.get(at..)?.first_chunk::<4>()?))
+}
+
+/// A part of the file, and the place after it.
+#[derive(Clone, Copy)]
+struct Chunk<'a> {
+    name: [u8; 4],
+    body: &'a [u8],
+    next: usize,
+}
+
+/// The part that starts here, once its checksum is found to be right.
+fn chunk<'a>(bytes: &'a [u8], at: usize, crc: &Crc) -> Result<Chunk<'a>, Refused> {
+    let Some(len) = number(bytes, at) else { return Err(Refused::Short) };
+    if len > 0x7fff_ffff {
+        return Err(Refused::Damaged);
+    }
+    let start = at.saturating_add(4);
+    let end = start.saturating_add(4).saturating_add(len as usize);
+    let (Some(named), Some(sum)) = (bytes.get(start..end), number(bytes, end)) else { return Err(Refused::Short) };
+    let Some((name, body)) = named.split_first_chunk::<4>() else { return Err(Refused::Short) };
+    if crc.of(named) != sum {
+        return Err(Refused::Checksum);
+    }
+    Ok(Chunk { name: *name, body, next: end.saturating_add(4) })
+}
+
+/// The header, and the place after it.
+fn header(bytes: &[u8], crc: &Crc) -> Result<(Header, usize), Refused> {
+    let first = chunk(bytes, START.len(), crc)?;
+    if first.name != *b"IHDR" {
+        return Err(Refused::Damaged);
+    }
+    let &[w0, w1, w2, w3, h0, h1, h2, h3, depth, colour, method, filter, interlace] = first.body else {
+        return Err(Refused::Damaged);
+    };
+    let colour = match (colour, depth) {
+        (0, 1 | 2 | 4 | 8 | 16) => Colour::Grey,
+        (2, 8 | 16) => Colour::Rgb,
+        (3, 1 | 2 | 4 | 8) => Colour::Palette,
+        (4, 8 | 16) => Colour::GreyAlpha,
+        (6, 8 | 16) => Colour::RgbAlpha,
+        _ => return Err(Refused::PngKind),
+    };
+    if method != 0 || filter != 0 || interlace > 1 {
+        return Err(Refused::PngKind);
+    }
+    let width = u32::from_be_bytes([w0, w1, w2, w3]);
+    let height = u32::from_be_bytes([h0, h1, h2, h3]);
+    if width == 0 || height == 0 {
+        return Err(Refused::NoPixels);
+    }
+    if width > 0x7fff_ffff || height > 0x7fff_ffff {
+        return Err(Refused::Damaged);
+    }
+    Ok((Header { width, height, colour, depth, interlaced: interlace == 1 }, first.next))
+}
+
+pub fn size(bytes: &[u8]) -> Result<(u32, u32), Refused> {
+    let (own, _) = header(bytes, &Crc::new())?;
+    Ok((own.width, own.height))
+}
+
+/// How samples become colours.
+#[derive(Drop)]
+struct Look {
+    header: Header,
+    /// The colours of a palette, on white if they are transparent.
+    palette: Vec<[u8; 3]>,
+    /// The one colour that is transparent.
+    key: Option<[u16; 3]>,
+}
+
+/// This much of a colour, and the rest white.
+#[inline(always)]
+fn on_white(sample: u8, alpha: u8) -> u8 {
+    if alpha == 255 {
+        return sample;
+    }
+    let sum = (sample as u32).wrapping_mul(alpha as u32).wrapping_add(255u32.wrapping_mul(255 - alpha as u32));
+    // This is the nearest to a 255th.
+    let sum = sum.wrapping_add(128);
+    ((sum.wrapping_add(sum >> 8) >> 8) & 255) as u8
+}
+
+/// A sample of fewer than 8 bits.
+#[inline(always)]
+fn packed(line: &[u8], index: usize, depth: u8) -> u8 {
+    match depth {
+        1 => (line.get(index / 8).copied().unwrap_or(0) >> (7 - index % 8) as u32) & 1,
+        2 => (line.get(index / 4).copied().unwrap_or(0) >> (6 - index % 4 * 2) as u32) & 3,
+        4 => (line.get(index / 2).copied().unwrap_or(0) >> (4 - index % 2 * 4) as u32) & 15,
+        _ => line.get(index).copied().unwrap_or(0),
+    }
+}
+
+const WHITE: [u8; 3] = [255; 3];
+
+/// One row's pixels.
+fn pixels(look: &Look, line: &[u8], out: &mut [[u8; 3]]) {
+    let depth = look.header.depth;
+    match look.header.colour {
+        Colour::Palette => {
+            let mut index = 0usize;
+            for pixel in out {
+                let place = packed(line, index, depth) as usize;
+                // A colour that the palette lacks is black, as in libpng.
+                *pixel = look.palette.get(place).copied().unwrap_or([0; 3]);
+                index = index.wrapping_add(1);
+            }
+        }
+        Colour::Grey if depth < 16 => {
+            // One step of the shade, so that the last one is white.
+            let step = match depth { 1 => 255, 2 => 85, 4 => 17, _ => 1u8 };
+            let key = look.key.map(|key| key[0]);
+            let mut index = 0usize;
+            for pixel in out {
+                let sample = packed(line, index, depth);
+                *pixel = if key == Some(sample as u16) { WHITE } else { [sample.wrapping_mul(step); 3] };
+                index = index.wrapping_add(1);
+            }
+        }
+        Colour::Grey => {
+            let key = look.key.map(|key| key[0]);
+            for (pixel, &pair) in out.iter_mut().zip(line.as_chunks::<2>().0) {
+                *pixel = if key == Some(u16::from_be_bytes(pair)) { WHITE } else { [pair[0]; 3] };
+            }
+        }
+        Colour::Rgb if depth == 8 => match look.key {
+            None => {
+                for (pixel, own) in out.iter_mut().zip(line.as_chunks::<3>().0) {
+                    *pixel = *own;
+                }
+            }
+            Some(key) => {
+                for (pixel, own) in out.iter_mut().zip(line.as_chunks::<3>().0) {
+                    let is_key = own[0] as u16 == key[0] && own[1] as u16 == key[1] && own[2] as u16 == key[2];
+                    *pixel = if is_key { WHITE } else { *own };
+                }
+            }
+        },
+        Colour::Rgb => {
+            for (pixel, &[r, r1, g, g1, b, b1]) in out.iter_mut().zip(line.as_chunks::<6>().0) {
+                let whole = [u16::from_be_bytes([r, r1]), u16::from_be_bytes([g, g1]), u16::from_be_bytes([b, b1])];
+                *pixel = if look.key == Some(whole) { WHITE } else { [r, g, b] };
+            }
+        }
+        Colour::GreyAlpha if depth == 8 => {
+            for (pixel, &[grey, alpha]) in out.iter_mut().zip(line.as_chunks::<2>().0) {
+                *pixel = [on_white(grey, alpha); 3];
+            }
+        }
+        Colour::GreyAlpha => {
+            for (pixel, &[grey, _, alpha, _]) in out.iter_mut().zip(line.as_chunks::<4>().0) {
+                *pixel = [on_white(grey, alpha); 3];
+            }
+        }
+        Colour::RgbAlpha if depth == 8 => {
+            for (pixel, &[r, g, b, alpha]) in out.iter_mut().zip(line.as_chunks::<4>().0) {
+                *pixel = [on_white(r, alpha), on_white(g, alpha), on_white(b, alpha)];
+            }
+        }
+        Colour::RgbAlpha => {
+            for (pixel, &[r, _, g, _, b, _, alpha, _]) in out.iter_mut().zip(line.as_chunks::<8>().0) {
+                *pixel = [on_white(r, alpha), on_white(g, alpha), on_white(b, alpha)];
+            }
+        }
+    }
+}
+
+/// Undoes a row's filter, where each pixel, or each run of smaller ones, has `N` bytes.
+fn undo<const N: usize>(filter: u8, above: &[u8], line: &mut [u8])
+    requires { 0 < N }
+{
+    let (pixels, _) = line.as_chunks_mut::<N>();
+    let (above, _) = above.as_chunks::<N>();
+    let mut left = [0u8; N];
+    match filter {
+        1 => {
+            for own in pixels {
+                for i in 0..N {
+                    own[i] = own[i].wrapping_add(left[i]);
+                }
+                left = *own;
+            }
+        }
+        3 => {
+            for (own, up) in pixels.iter_mut().zip(above) {
+                for i in 0..N {
+                    let half = (left[i] & up[i]).wrapping_add((left[i] ^ up[i]) >> 1);
+                    own[i] = own[i].wrapping_add(half);
+                }
+                left = *own;
+            }
+        }
+        _ => {
+            let mut corner = [0u8; N];
+            for (own, up) in pixels.iter_mut().zip(above) {
+                for i in 0..N {
+                    own[i] = own[i].wrapping_add(nearest(left[i], up[i], corner[i]));
+                }
+                left = *own;
+                corner = *up;
+            }
+        }
+    }
+}
+
+/// Paeth's choice between the bytes to the left, above, and above that to the left.
+#[inline(always)]
+fn nearest(left: u8, up: u8, corner: u8) -> u8 {
+    let (a, b, c) = (left as i32, up as i32, corner as i32);
+    let (to_left, to_up) = ((b - c).unsigned_abs(), (a - c).unsigned_abs());
+    let to_corner = (a + b - 2 * c).unsigned_abs();
+    if to_left <= to_up && to_left <= to_corner {
+        left
+    } else if to_up <= to_corner {
+        up
+    } else {
+        corner
+    }
+}
+
+fn undo_up(above: &[u8], line: &mut [u8]) {
+    let (wide, rest) = line.as_chunks_mut::<32>();
+    let (wide_above, rest_above) = above.as_chunks::<32>();
+    for (own, up) in wide.iter_mut().zip(wide_above) {
+        *own = (u8x32::from_array(*own) + u8x32::from_array(*up)).to_array();
+    }
+    for (own, &up) in rest.iter_mut().zip(rest_above) {
+        *own = own.wrapping_add(up);
+    }
+}
+
+/// Undoes a row's filter. It is false if there is none of this number.
+fn undo_any(filter: u8, bytes: usize, above: &[u8], line: &mut [u8]) -> bool {
+    match (filter, bytes) {
+        (0, _) => {}
+        (2, _) => undo_up(above, line),
+        (1 | 3 | 4, 1) => undo::<1>(filter, above, line),
+        (1 | 3 | 4, 2) => undo::<2>(filter, above, line),
+        (1 | 3 | 4, 3) => undo::<3>(filter, above, line),
+        (1 | 3 | 4, 4) => undo::<4>(filter, above, line),
+        (1 | 3 | 4, 6) => undo::<6>(filter, above, line),
+        (1 | 3 | 4, 8) => undo::<8>(filter, above, line),
+        _ => return false,
+    }
+    true
+}
+
+/// The pixels of one pass over the picture: the first column and row, and the steps between them.
+#[derive(Clone, Copy)]
+struct Pass {
+    column: usize,
+    row: usize,
+    across: usize,
+    down: usize,
+}
+
+/// What a picture that isn't interlaced has.
+static ONE: [Pass; 1] = [Pass { column: 0, row: 0, across: 1, down: 1 }];
+
+static SEVEN: [Pass; 7] = [
+    Pass { column: 0, row: 0, across: 8, down: 8 },
+    Pass { column: 4, row: 0, across: 8, down: 8 },
+    Pass { column: 0, row: 4, across: 4, down: 8 },
+    Pass { column: 2, row: 0, across: 4, down: 4 },
+    Pass { column: 0, row: 2, across: 2, down: 4 },
+    Pass { column: 1, row: 0, across: 2, down: 2 },
+    Pass { column: 0, row: 1, across: 1, down: 2 },
+];
+
+/// How many of `len` places are at `first` or a multiple of `step` after it.
+fn places(len: usize, first: usize, step: usize) -> usize {
+    if step == 0 || len <= first { 0 } else { (len - first - 1) / step + 1 }
+}
+
+/// The length of all rows of a pass, each after its filter.
+fn pass_size(header: &Header, pass: Pass) -> usize {
+    let columns = places(header.width as usize, pass.column, pass.across);
+    let rows = places(header.height as usize, pass.row, pass.down);
+    if columns == 0 { 0 } else { header.row(columns).saturating_add(1).saturating_mul(rows) }
+}
+
+/// Undoes the filters of one pass, and puts its pixels in their places.
+fn draw(look: &Look, pass: Pass, raw: &mut [u8], rgb: &mut [u8]) -> bool {
+    let header = look.header;
+    let width = header.width as usize;
+    let columns = places(width, pass.column, pass.across);
+    let row = header.row(columns);
+    let bytes = (header.bits() + 7) / 8;
+    let first = vec![0u8; row];
+    let mut above: &[u8] = &first;
+    let (all, _) = rgb.as_chunks_mut::<3>();
+    let mut own_row: Vec<[u8; 3]> = vec![[0; 3]; columns];
+    let mut at = pass.row;
+    for line in raw.chunks_mut(row.saturating_add(1).max(1)) {
+        let Some((filter, line)) = line.split_first_mut() else { return false };
+        if line.len() != row || !undo_any(*filter, bytes, above, line) {
+            return false;
+        }
+        let start = at.saturating_mul(width);
+        let Some(target) = all.get_mut(start..start.saturating_add(width)) else { return false };
+        if pass.across == 1 {
+            pixels(look, line, target);
+        } else {
+            pixels(look, line, &mut own_row);
+            let mut column = pass.column;
+            for pixel in &own_row {
+                if let Some(place) = target.get_mut(column) {
+                    *place = *pixel;
+                }
+                column = column.saturating_add(pass.across);
+            }
+        }
+        above = line;
+        at = at.saturating_add(pass.down);
+    }
+    true
+}
+
+/// A picture's colours and data, from the parts after its header.
+fn parts(bytes: &[u8], header: Header, from: usize, crc: &Crc) -> Result<(Look, Vec<u8>), Refused> {
+    let mut look = Look { header, palette: Vec::new(), key: None };
+    let mut data: Vec<u8> = Vec::new();
+    let mut at = from;
+    let mut has_data = false;
+    for _ in 0..bytes.len() {
+        // What comes after the data doesn't matter, so it may also be missing.
+        let own = match chunk(bytes, at, crc) {
+            Ok(own) => own,
+            Err(why) => return if has_data && at >= bytes.len() { Ok((look, data)) } else { Err(why) },
+        };
+        if own.name == *b"IDAT" {
+            has_data = true;
+            data.extend_from_slice(own.body);
+        } else if has_data {
+            return Ok((look, data));
+        } else if own.name == *b"PLTE" {
+            look.palette = own.body.as_chunks::<3>().0.to_vec();
+        } else if own.name == *b"tRNS" {
+            see_through(&mut look, own.body);
+        } else if own.name == *b"IEND" {
+            return Err(Refused::Short);
+        } else if own.name[0] & 32 == 0 {
+            return Err(Refused::UnknownPart);
+        }
+        at = own.next;
+    }
+    Err(Refused::Short)
+}
+
+/// Takes in which colours are transparent.
+fn see_through(look: &mut Look, body: &[u8]) {
+    let mask = if look.header.depth >= 16 { 0xffff } else { (1u16 << (look.header.depth & 15)).wrapping_sub(1) };
+    match (look.header.colour, body) {
+        (Colour::Palette, _) => {
+            for (own, &alpha) in look.palette.iter_mut().zip(body) {
+                *own = [on_white(own[0], alpha), on_white(own[1], alpha), on_white(own[2], alpha)];
+            }
+        }
+        (Colour::Grey, &[a, b, ..]) => {
+            look.key = Some([u16::from_be_bytes([a, b]) & mask; 3]);
+        }
+        (Colour::Rgb, &[a, b, c, d, e, f, ..]) => {
+            look.key = Some([
+                u16::from_be_bytes([a, b]) & mask,
+                u16::from_be_bytes([c, d]) & mask,
+                u16::from_be_bytes([e, f]) & mask,
+            ]);
+        }
+        _ => {}
+    }
+}
+
+pub fn read(bytes: &[u8], most_pixels: usize) -> Result<Picture, Refused> {
+    let crc = Crc::new();
+    let (header, from) = header(bytes, &crc)?;
+    let room = room(header.width, header.height, most_pixels)?;
+    let (look, data) = parts(bytes, header, from, &crc)?;
+    if header.colour == Colour::Palette && look.palette.is_empty() {
+        return Err(Refused::NoPalette);
+    }
+    let passes: &[Pass] = if header.interlaced { &SEVEN } else { &ONE };
+    let mut total = 0usize;
+    for pass in passes {
+        total = total.saturating_add(pass_size(&header, *pass));
+    }
+    // A byte of deflate's gives 1032 at most, so this is refused before there is room for it.
+    if total / 1040 > data.len() {
+        return Err(Refused::Short);
+    }
+    let mut raw = Vec::<u8>::zeroed(total);
+    inflate(&data, &mut raw)?;
+    let mut rgb = Vec::<u8>::zeroed(room);
+    let mut at = 0usize;
+    for pass in passes {
+        let end = at.saturating_add(pass_size(&header, *pass));
+        let Some(own) = raw.get_mut(at..end) else { return Err(Refused::Damaged) };
+        if !draw(&look, *pass, own, &mut rgb) {
+            return Err(Refused::Damaged);
+        }
+        at = end;
+    }
+    Ok(Picture { width: header.width, height: header.height, rgb })
+}

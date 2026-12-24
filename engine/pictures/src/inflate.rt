@@ -1,0 +1,406 @@
+//! Zlib streams (RFC 1950 and 1951), read into a buffer whose length is known.
+
+use crate::Refused;
+use crate::sums::adler;
+use core::slice::{chunk_at_mut, copy_chunk_at};
+
+/// Codes of up to so many bits are found with one look.
+const FAST: usize = 10;
+
+/// The bits that are still to come, lowest first. The word may hold more of them than `count` says.
+#[derive(Clone, Copy)]
+struct Bits<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    word: u64,
+    count: u32,
+}
+
+impl<'a> Bits<'a> {
+    /// Gets at least 56 bits, or all that are left.
+    #[inline(always)]
+    fn fill(&mut self) {
+        let held = self.count & 63;
+        match self.bytes.get(self.at..) {
+            Some(rest) => match rest.first_chunk::<8>() {
+                Some(next) => {
+                    self.word |= u64::from_le_bytes(*next) << held;
+                    self.at = self.at.wrapping_add(((63 - held) >> 3) as usize);
+                    self.count = held | 56;
+                }
+                None => self.fill_at_end(),
+            },
+            None => {}
+        }
+    }
+
+    #[inline(never)]
+    fn fill_at_end(&mut self) {
+        for _ in 0..8 {
+            let held = self.count & 63;
+            if held >= 56 {
+                return;
+            }
+            let Some(&byte) = self.bytes.get(self.at) else { return };
+            self.word |= (byte as u64) << held;
+            self.at = self.at.wrapping_add(1);
+            self.count = held + 8;
+        }
+    }
+
+    /// Passes this many bits, up to 31. It is false if there are fewer.
+    #[inline(always)]
+    fn skip(&mut self, count: u32) -> bool {
+        self.word >>= count & 31;
+        match self.count.checked_sub(count) {
+            Some(left) => {
+                self.count = left;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Takes this many bits, up to 16.
+    #[inline(always)]
+    fn take(&mut self, count: u32) -> Option<usize> {
+        let mask = (1u64 << (count & 31)).wrapping_sub(1);
+        let value = (self.word & mask & 0xffff) as usize;
+        if self.skip(count) { Some(value) } else { None }
+    }
+}
+
+/// A Huffman code. Each entry of `fast` has a symbol above four bits for its length, or is 0.
+#[derive(Drop)]
+struct Code {
+    fast: [u16; 1 << FAST],
+    /// For each length, where the codes of up to that length end, as 16 bits.
+    ends: [u32; 16],
+    /// What to add to a code of each length to get its place in `symbols`.
+    shifts: [u32; 16],
+    symbols: [u16; 288],
+}
+
+impl Code {
+    fn new() -> Code {
+        Code { fast: [0; 1 << FAST], ends: [0; 16], shifts: [0; 16], symbols: [0; 288] }
+    }
+
+    /// Makes the code in which each symbol has the length that is given. It is false if there are too many short ones.
+    fn set(&mut self, lengths: &[u8]) -> bool {
+        let mut counts = [0u32; 16];
+        for &len in lengths {
+            let at = (len & 15) as usize;
+            counts[at] = counts[at].wrapping_add(1);
+        }
+        let mut nexts = [0u32; 16];
+        let (mut code, mut place) = (0u32, 0u32);
+        for len in 1..16usize {
+            code = code.wrapping_mul(2);
+            nexts[len] = code;
+            self.shifts[len] = place.wrapping_sub(code);
+            place = place.wrapping_add(counts[len]);
+            code = code.wrapping_add(counts[len]);
+            if code > 1 << len {
+                return false;
+            }
+            self.ends[len] = code << (16 - len);
+        }
+        self.fast = [0; 1 << FAST];
+        let mut symbol = 0u16;
+        for &len in lengths {
+            let len = (len & 15) as usize;
+            if len > 0 {
+                let code = nexts[len];
+                nexts[len] = code.wrapping_add(1);
+                if let Some(place) = self.symbols.get_mut(code.wrapping_add(self.shifts[len]) as usize) {
+                    *place = symbol;
+                }
+                if len <= FAST {
+                    let first = (((code & 0xffff) as u16).reverse_bits() >> (16 - len)) as usize;
+                    let entry = symbol << 4 | (len & 15) as u16;
+                    for i in 0..(1usize << FAST) >> len {
+                        self.fast[(first | i << len) & ((1 << FAST) - 1)] = entry;
+                    }
+                }
+            }
+            symbol = symbol.wrapping_add(1);
+        }
+        true
+    }
+
+    /// The symbol that the lowest bits start with, and its length, which is 0 if there is none.
+    #[inline(always)]
+    fn find(&self, word: u64) -> (usize, u32) {
+        let entry = self.fast[(word & ((1 << FAST) - 1)) as usize];
+        if entry != 0 { ((entry >> 4) as usize, (entry & 15) as u32) } else { self.find_long(word) }
+    }
+
+    #[inline(never)]
+    fn find_long(&self, word: u64) -> (usize, u32) {
+        let code = ((word & 0xffff) as u16).reverse_bits() as u32;
+        for len in FAST + 1..16 {
+            if code < self.ends[len] {
+                let place = (code >> (16 - len)).wrapping_add(self.shifts[len]) as usize;
+                return match self.symbols.get(place) {
+                    Some(&symbol) => (symbol as usize, len as u32),
+                    None => (0, 0),
+                };
+            }
+        }
+        (0, 0)
+    }
+}
+
+/// The least length of a copy, and how many bits are added to it, for the symbols from 257 on.
+static LENGTHS: [(u16, u8); 29] = [
+    (3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (9, 0), (10, 0), (11, 1), (13, 1), (15, 1), (17, 1), (19, 2), (23, 2),
+    (27, 2), (31, 2), (35, 3), (43, 3), (51, 3), (59, 3), (67, 4), (83, 4), (99, 4), (115, 4), (131, 5), (163, 5),
+    (195, 5), (227, 5), (258, 0),
+];
+
+/// The same for distances.
+static DISTANCES: [(u16, u8); 30] = [
+    (1, 0), (2, 0), (3, 0), (4, 0), (5, 1), (7, 1), (9, 2), (13, 2), (17, 3), (25, 3), (33, 4), (49, 4), (65, 5), (97, 5),
+    (129, 6), (193, 6), (257, 7), (385, 7), (513, 8), (769, 8), (1025, 9), (1537, 9), (2049, 10), (3073, 10),
+    (4097, 11), (6145, 11), (8193, 12), (12289, 12), (16385, 13), (24577, 13),
+];
+
+/// Repeats `count` bytes from `distance` before `at`. It is false if they aren't there or don't fit.
+#[inline(always)]
+fn copy(out: &mut [u8], at: usize, distance: usize, count: usize) -> bool {
+    if at > out.len() || count > out.len() - at || distance > at || distance == 0 {
+        return false;
+    }
+    if distance >= 16 && out.len() - at >= 272 && count <= 258 {
+        copy_wide(out, at, distance, count);
+    } else {
+        copy_bytes(out, at, distance, count);
+    }
+    true
+}
+
+/// It writes whole runs of 16. What it writes after the copy's end is written again later.
+#[inline(always)]
+fn copy_wide(out: &mut [u8], at: usize, distance: usize, count: usize)
+    requires { (at + 272 ≤ length out.old) × (16 ≤ distance) × (distance ≤ at) × (count ≤ 258) }
+    ensures { length out.new ≡ length out.old }
+{
+    let mut done = 0;
+    while done < count {
+        let run: [u8; 16] = copy_chunk_at(out, at - distance + done);
+        *chunk_at_mut::<u8, 16>(out, at + done) = run;
+        done += 16;
+    }
+}
+
+fn copy_bytes(out: &mut [u8], at: usize, distance: usize, count: usize)
+    requires { (at + count ≤ length out.old) × (0 < distance) × (distance ≤ at) }
+    ensures { length out.new ≡ length out.old }
+{
+    for i in at..at + count {
+        out[i] = out[i - distance];
+    }
+}
+
+/// The data of a block whose codes are known. It gives the place after its last byte.
+fn symbols(bits: &mut Bits<'_>, main: &Code, back: &Code, out: &mut [u8], start: usize) -> Result<usize, Refused> {
+    let mut at = start;
+    // Each symbol but the last writes something, so this is often enough.
+    for _ in 0..=out.len() {
+        bits.fill();
+        let (symbol, len) = main.find(bits.word);
+        if len == 0 {
+            return Err(Refused::Damaged);
+        }
+        if !bits.skip(len) {
+            return Err(Refused::Short);
+        }
+        if symbol < 256 {
+            match out.get_mut(at) {
+                Some(place) => *place = symbol as u8,
+                None => return Err(Refused::TooMuchData),
+            }
+            at = at.wrapping_add(1);
+            continue;
+        }
+        if symbol == 256 {
+            return Ok(at);
+        }
+        let Some(&(least, extra)) = LENGTHS.get(symbol - 257) else { return Err(Refused::Damaged) };
+        let Some(more) = bits.take(extra as u32) else { return Err(Refused::Short) };
+        let count = (least as usize).wrapping_add(more);
+        let (symbol, len) = back.find(bits.word);
+        if len == 0 {
+            return Err(Refused::Damaged);
+        }
+        if !bits.skip(len) {
+            return Err(Refused::Short);
+        }
+        let Some(&(least, extra)) = DISTANCES.get(symbol) else { return Err(Refused::Damaged) };
+        let Some(more) = bits.take(extra as u32) else { return Err(Refused::Short) };
+        let distance = (least as usize).wrapping_add(more);
+        if !copy(out, at, distance, count) {
+            return Err(if distance > at { Refused::Damaged } else { Refused::TooMuchData });
+        }
+        at = at.wrapping_add(count);
+    }
+    Err(Refused::Damaged)
+}
+
+/// A block of plain bytes.
+fn stored(bits: &mut Bits<'_>, out: &mut [u8], at: usize) -> Result<usize, Refused> {
+    let odd = bits.count & 7;
+    let (Some(_), Some(len), Some(check)) = (bits.take(odd), bits.take(16), bits.take(16)) else {
+        return Err(Refused::Short);
+    };
+    if len ^ check != 0xffff {
+        return Err(Refused::Damaged);
+    }
+    // Whole bytes that the word holds are read again.
+    let start = bits.at.saturating_sub((bits.count >> 3) as usize);
+    let end = start.saturating_add(len);
+    let Some(source) = bits.bytes.get(start..end) else { return Err(Refused::Short) };
+    let next = at.saturating_add(len);
+    let Some(target) = out.get_mut(at..next) else { return Err(Refused::TooMuchData) };
+    if target.len() != source.len() {
+        return Err(Refused::Damaged);
+    }
+    target.copy_from_slice(source);
+    bits.at = end;
+    bits.word = 0;
+    bits.count = 0;
+    Ok(next)
+}
+
+/// The order in which the lengths of the code for lengths come.
+static ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+/// Reads a block's own codes.
+fn codes(bits: &mut Bits<'_>, main: &mut Code, back: &mut Code) -> Result<(), Refused> {
+    bits.fill();
+    let (Some(literals), Some(distances), Some(count)) = (bits.take(5), bits.take(5), bits.take(4)) else {
+        return Err(Refused::Short);
+    };
+    let (literals, distances, count) = (literals.wrapping_add(257), distances.wrapping_add(1), count.wrapping_add(4));
+    if literals > 286 || distances > 30 {
+        return Err(Refused::Damaged);
+    }
+    let mut first = [0u8; 19];
+    for &place in ORDER.iter().take(count) {
+        bits.fill();
+        let Some(len) = bits.take(3) else { return Err(Refused::Short) };
+        if let Some(at) = first.get_mut(place as usize) {
+            *at = (len & 7) as u8;
+        }
+    }
+    if !main.set(&first) {
+        return Err(Refused::Damaged);
+    }
+    let mut lengths = [0u8; 320];
+    let total = literals + distances;
+    let mut at = 0usize;
+    let mut last = 0u8;
+    // Each symbol gives at least one length.
+    for _ in 0..total {
+        if at >= total {
+            break;
+        }
+        bits.fill();
+        let (symbol, len) = main.find(bits.word);
+        if len == 0 {
+            return Err(Refused::Damaged);
+        }
+        if !bits.skip(len) {
+            return Err(Refused::Short);
+        }
+        let (extra, least) = match symbol {
+            16 => (2, 3),
+            17 => (3, 3),
+            18 => (7, 11),
+            _ => (0, 1),
+        };
+        let Some(more) = bits.take(extra) else { return Err(Refused::Short) };
+        if symbol < 16 {
+            last = (symbol & 15) as u8;
+        } else if symbol > 16 {
+            last = 0;
+        } else if at == 0 {
+            return Err(Refused::Damaged);
+        }
+        let end = at.saturating_add(more).saturating_add(least);
+        if end > total {
+            return Err(Refused::Damaged);
+        }
+        let Some(run) = lengths.get_mut(at..end) else { return Err(Refused::Damaged) };
+        for len in run {
+            *len = last;
+        }
+        at = end;
+    }
+    let (Some(first), Some(second)) = (lengths.get(..literals), lengths.get(literals..total)) else {
+        return Err(Refused::Damaged);
+    };
+    if main.set(first) && back.set(second) { Ok(()) } else { Err(Refused::Damaged) }
+}
+
+/// The codes of blocks that bring none.
+fn fixed(main: &mut Code, back: &mut Code) {
+    let mut lengths = [8u8; 288];
+    for i in 144..256usize {
+        lengths[i] = 9;
+    }
+    for i in 256..280usize {
+        lengths[i] = 7;
+    }
+    main.set(&lengths);
+    back.set(&[5; 30]);
+}
+
+/// Fills `out` with what a zlib stream holds. It has to hold just as much.
+pub fn inflate(bytes: &[u8], out: &mut [u8]) -> Result<(), Refused> {
+    let Some(&[method, flags]) = bytes.first_chunk::<2>() else { return Err(Refused::Short) };
+    if method & 15 != 8 || method > 0x7f || flags & 32 != 0 || ((method as u32) << 8 | flags as u32) % 31 != 0 {
+        return Err(Refused::Damaged);
+    }
+    let mut bits = Bits { bytes, at: 2, word: 0, count: 0 };
+    let (mut main, mut back) = (Code::new(), Code::new());
+    let mut at = 0;
+    // A block takes at least three bits.
+    for _ in 0..bytes.len().saturating_mul(3) {
+        bits.fill();
+        let (Some(last), Some(kind)) = (bits.take(1), bits.take(2)) else { return Err(Refused::Short) };
+        at = match kind {
+            0 => stored(&mut bits, out, at)?,
+            1 => {
+                fixed(&mut main, &mut back);
+                symbols(&mut bits, &main, &back, out, at)?
+            }
+            2 => {
+                codes(&mut bits, &mut main, &mut back)?;
+                symbols(&mut bits, &main, &back, out, at)?
+            }
+            _ => return Err(Refused::Damaged),
+        };
+        if last == 1 {
+            if at != out.len() {
+                return Err(Refused::Short);
+            }
+            return end(&mut bits, out);
+        }
+    }
+    Err(Refused::Short)
+}
+
+/// The checksum after the last block.
+fn end(bits: &mut Bits<'_>, out: &[u8]) -> Result<(), Refused> {
+    let odd = bits.count & 7;
+    let _ = bits.take(odd);
+    bits.fill();
+    let mut sum = 0u32;
+    for _ in 0..4 {
+        let Some(byte) = bits.take(8) else { return Err(Refused::Short) };
+        sum = sum << 8 | (byte & 255) as u32;
+    }
+    if sum == adler(out) { Ok(()) } else { Err(Refused::Checksum) }
+}
