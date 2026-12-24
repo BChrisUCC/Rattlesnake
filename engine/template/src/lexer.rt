@@ -1,0 +1,579 @@
+//! Cuts a template into tokens, as jinja2 does with `trim_blocks` and `lstrip_blocks`.
+
+use crate::chars;
+use crate::numbers::{Whole, read_float, whole_of};
+use crate::tree::Span;
+use crate::trouble::{MOST_NAMES, MOST_PARTS, MOST_SOURCE, Out, Reason, TemplateError, syntax, unsupported};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Token {
+    /// Text outside of tags.
+    Data(Span),
+    ShowStart,
+    ShowEnd,
+    BlockStart,
+    BlockEnd,
+    /// A number in the list of names.
+    Name(usize),
+    Text(Span),
+    Int(i64),
+    Big(Span),
+    /// Its bits.
+    Float(u64),
+    /// An operator. One of two characters has the first one in the high byte.
+    Sign(u32),
+    End,
+}
+
+/// The sign of these two characters, or of one if the first is 0.
+pub const fn sign(first: u8, second: u8) -> u32 {
+    first as u32 * 256 + second as u32
+}
+
+/// The names that the parser knows, by their numbers.
+pub const WORDS: [&str; 45] = [
+    "if", "elif", "else", "endif", "for", "endfor", "in", "recursive", "set", "endset", "macro", "endmacro", "call", "endcall",
+    "filter", "endfilter", "with", "endwith", "generation", "endgeneration", "break", "continue", "not", "and", "or", "is",
+    "true", "false", "none", "True", "False", "None", "loop", "caller", "varargs", "kwargs", "print", "block", "extends",
+    "include", "import", "from", "autoescape", "self", "lipsum",
+];
+
+#[derive(Drop)]
+pub struct Lexer {
+    source: Vec<u8>,
+    pool: Vec<u8>,
+    names: Vec<Span>,
+    /// The names by their hashes.
+    buckets: Vec<Vec<usize>>,
+    /// Each token with its line.
+    tokens: Vec<(Token, u32)>,
+    line: u32,
+    /// Up to where the lines are counted.
+    counted: usize,
+}
+
+const BUCKETS: usize = 256;
+
+fn bucket_of(name: &[u8]) -> usize {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &byte in name {
+        hash = (hash ^ byte as u32).wrapping_mul(0x0100_0193);
+    }
+    (hash >> 24) as usize
+}
+
+/// The text with `\n` at each line's end and without the last one, as jinja2 takes it.
+fn with_plain_lines(text: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut follows_return = false;
+    for &byte in text {
+        if byte == b'\r' {
+            out.push(b'\n');
+        } else if byte != b'\n' || !follows_return {
+            out.push(byte);
+        }
+        follows_return = byte == b'\r';
+    }
+    if out.last() == Some(&b'\n') {
+        out.pop();
+    }
+    out
+}
+
+fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// The value of a hexadecimal digit.
+fn hex(byte: u8) -> Option<u32> {
+    match byte {
+        b'0'..=b'9' => Some((byte - b'0') as u32),
+        b'a'..=b'f' => Some((byte - b'a') as u32 + 10),
+        b'A'..=b'F' => Some((byte - b'A') as u32 + 10),
+        _ => None,
+    }
+}
+
+/// The digits of this base from here on, which may have single underscores between them, and the place after them.
+fn digits(source: &[u8], from: usize, base: u32) -> (Vec<u8>, usize) {
+    let mut own: Vec<u8> = Vec::new();
+    let (mut at, mut end) = (from, from);
+    while at < source.len() {
+        let Some(&byte) = source.get(at) else { break };
+        at += 1;
+        match hex(byte) {
+            Some(digit) if digit < base => {
+                own.push(byte);
+                end = at;
+            }
+            _ => if byte != b'_' || end.saturating_add(1) != at || own.is_empty() { break },
+        }
+    }
+    (own, end)
+}
+
+impl Lexer {
+    /// The tokens of a whole template.
+    pub fn read(text: &[u8]) -> Out<Lexer> {
+        if text.len() > MOST_SOURCE {
+            return Err(TemplateError::new(Reason::TooLarge, b""));
+        }
+        if core::str::from_utf8(text).is_err() {
+            return Err(TemplateError::new(Reason::NotUtf8, b"the template"));
+        }
+        let mut lexer = Lexer {
+            source: with_plain_lines(text), pool: Vec::new(), names: Vec::new(), buckets: vec![Vec::new(); BUCKETS], tokens: Vec::new(),
+            line: 1, counted: 0,
+        };
+        for word in &WORDS {
+            lexer.name(word.as_bytes())?;
+        }
+        match lexer.run() {
+            Ok(()) => Ok(lexer),
+            Err(trouble) => Err(trouble.at(lexer.line)),
+        }
+    }
+
+    /// The texts, the names and the tokens.
+    pub fn taken(self) -> (Vec<u8>, Vec<Span>, Vec<(Token, u32)>) {
+        (self.pool, self.names, self.tokens)
+    }
+
+    /// The number of a name.
+    fn name(&mut self, name: &[u8]) -> Out<usize> {
+        let bucket = bucket_of(name);
+        if let Some(own) = self.buckets.get(bucket) {
+            for &number in own {
+                if let Some(&span) = self.names.get(number) {
+                    if let Some(known) = self.pool.get(span.start..span.end) {
+                        if *known == *name {
+                            return Ok(number);
+                        }
+                    }
+                }
+            }
+        }
+        let number = self.names.len();
+        if number >= MOST_NAMES {
+            return Err(TemplateError::new(Reason::TooLarge, b"it has too many names"));
+        }
+        let span = self.keep(name);
+        self.names.push(span);
+        if let Some(own) = self.buckets.get_mut(bucket) {
+            own.push(number);
+        }
+        Ok(number)
+    }
+
+    pub fn keep(&mut self, text: &[u8]) -> Span {
+        let start = self.pool.len();
+        self.pool.extend_from_slice(text);
+        Span { start, end: self.pool.len() }
+    }
+
+    /// Adds a token that starts at this place.
+    fn push(&mut self, token: Token, at: usize) -> Out<()> {
+        while self.counted < at {
+            if self.source.get(self.counted) == Some(&b'\n') {
+                self.line = self.line.wrapping_add(1);
+            }
+            self.counted += 1;
+        }
+        if self.tokens.len() >= MOST_PARTS {
+            return Err(TemplateError::new(Reason::TooLarge, b"it has too many parts"));
+        }
+        self.tokens.push((token, self.line));
+        Ok(())
+    }
+
+    fn byte(&self, at: usize) -> u8 {
+        match self.source.get(at) { Some(&byte) => byte, None => 0 }
+    }
+
+    fn has(&self, at: usize, what: &[u8]) -> bool {
+        self.source.get(at..at.saturating_add(what.len())) == Some(what)
+    }
+
+    fn skip_space(&self, from: usize) -> usize {
+        if from > self.source.len() { from } else { chars::skip_space(&self.source, from) }
+    }
+
+    fn run(&mut self) -> Out<()> {
+        let mut at: usize = 0;
+        while at < self.source.len() {
+            let mut open = at;
+            while open < self.source.len() {
+                if self.byte(open) == b'{' && matches!(self.byte(open.wrapping_add(1)), b'{' | b'%' | b'#') {
+                    break;
+                }
+                open += 1;
+            }
+            if open >= self.source.len() {
+                self.data(at, open)?;
+                break;
+            }
+            let kind = self.byte(open.wrapping_add(1));
+            let mut inside = open.saturating_add(2);
+            let control = self.byte(inside);
+            if control == b'-' || control == b'+' {
+                inside = inside.saturating_add(1);
+            }
+            let end = self.end_of_data(at, open, control, kind == b'{');
+            self.data(at, end)?;
+            at = match kind {
+                b'{' => {
+                    self.push(Token::ShowStart, open)?;
+                    self.tag(inside, b'}')?
+                }
+                b'%' => match self.end_of_raw_start(inside) {
+                    Some(start) => self.raw(start)?,
+                    None => {
+                        self.push(Token::BlockStart, open)?;
+                        self.tag(inside, b'%')?
+                    }
+                },
+                _ => self.comment(inside)?,
+            };
+        }
+        self.push(Token::End, self.source.len())
+    }
+
+    fn data(&mut self, start: usize, end: usize) -> Out<()> {
+        let text: Vec<u8> = match self.source.get(start..end) { Some(text) => text.to_vec(), None => return Ok(()) };
+        if text.is_empty() {
+            return Ok(());
+        }
+        let span = self.keep(&text);
+        self.push(Token::Data(span), start)
+    }
+
+    /// Where the text before a tag ends, without the white space that the tag takes away.
+    fn end_of_data(&self, start: usize, open: usize, control: u8, is_shown: bool) -> usize {
+        let Some(text) = self.source.get(start..open) else { return open };
+        if control == b'-' {
+            return start.saturating_add(chars::end_without_space(text));
+        }
+        if control == b'+' || is_shown {
+            return open;
+        }
+        let mut line: usize = 0;
+        let mut at: usize = 0;
+        for &byte in text {
+            at = at.wrapping_add(1);
+            if byte == b'\n' {
+                line = at;
+            }
+        }
+        let starts_line = line > 0 || start == 0 || self.byte(start.wrapping_sub(1)) == b'\n';
+        if starts_line && self.skip_space(start.saturating_add(line)) >= open { start.saturating_add(line) } else { open }
+    }
+
+    /// The place after a tag's end, if it ends here. `closing` is the end's first character.
+    fn end_of_tag(&self, at: usize, closing: u8) -> Option<usize> {
+        let end = [closing, b'}'];
+        if self.has(at, &end) {
+            let next = at.saturating_add(2);
+            return Some(if closing != b'}' && self.byte(next) == b'\n' { next.saturating_add(1) } else { next });
+        }
+        let second = at.saturating_add(1);
+        if self.byte(at) == b'-' && self.has(second, &end) {
+            return Some(self.skip_space(second.saturating_add(2)));
+        }
+        if closing != b'}' && self.byte(at) == b'+' && self.has(second, &end) {
+            return Some(second.saturating_add(2));
+        }
+        None
+    }
+
+    fn comment(&self, from: usize) -> Out<usize> {
+        let mut at = from;
+        if from >= self.source.len() {
+            // jinja2 only misses the end of a comment that has begun.
+            return Ok(from);
+        }
+        while at < self.source.len() {
+            if let Some(next) = self.end_of_tag(at, b'#') {
+                return Ok(next);
+            }
+            at += 1;
+        }
+        syntax(b"a comment has no end")
+    }
+
+    /// The place after `raw %}`, if that follows.
+    fn end_of_raw_start(&self, from: usize) -> Option<usize> {
+        let at = self.skip_space(from);
+        if !self.has(at, b"raw") {
+            return None;
+        }
+        let end = self.skip_space(at.saturating_add(3));
+        if self.has(end, b"%}") {
+            return Some(end.saturating_add(2));
+        }
+        if self.has(end, b"-%}") { Some(self.skip_space(end.saturating_add(3))) } else { None }
+    }
+
+    /// The text up to `{% endraw %}`.
+    fn raw(&mut self, from: usize) -> Out<usize> {
+        let mut at = from;
+        if from >= self.source.len() {
+            return Ok(from);
+        }
+        while at < self.source.len() {
+            if self.has(at, b"{%") {
+                let mut inside = at.saturating_add(2);
+                let control = self.byte(inside);
+                if control == b'-' || control == b'+' {
+                    inside = inside.saturating_add(1);
+                }
+                let word = self.skip_space(inside);
+                if self.has(word, b"endraw") {
+                    if let Some(next) = self.end_of_tag(self.skip_space(word.saturating_add(6)), b'%') {
+                        let end = self.end_of_data(from, at, control, false);
+                        self.data(from, end)?;
+                        return Ok(next);
+                    }
+                }
+            }
+            at += 1;
+        }
+        syntax(b"a raw block has no end")
+    }
+
+    /// The tokens inside a tag, up to and with its end.
+    fn tag(&mut self, from: usize, closing: u8) -> Out<usize> {
+        let mut at = from;
+        let mut brackets: Vec<u8> = Vec::new();
+        while at < self.source.len() {
+            if brackets.is_empty() {
+                if let Some(next) = self.end_of_tag(at, closing) {
+                    self.push(if closing == b'%' { Token::BlockEnd } else { Token::ShowEnd }, at)?;
+                    return Ok(next);
+                }
+            }
+            let byte = self.byte(at);
+            let after_space = self.skip_space(at);
+            if after_space > at {
+                at = after_space;
+            } else if byte.is_ascii_digit() {
+                at = self.number(at)?;
+            } else if is_name_byte(byte) {
+                let mut end = at;
+                while end < self.source.len() && is_name_byte(self.byte(end)) {
+                    end += 1;
+                }
+                if self.byte(end) >= 0x80 && self.skip_space(end) == end {
+                    return unsupported(b"a name with letters outside of ASCII");
+                }
+                let own: Vec<u8> = match self.source.get(at..end) { Some(own) => own.to_vec(), None => Vec::new() };
+                let name = self.name(&own)?;
+                self.push(Token::Name(name), at)?;
+                at = end;
+            } else if byte == b'"' || byte == b'\'' {
+                at = self.quoted(at, byte)?;
+            } else {
+                at = self.operator(at, &mut brackets)?;
+            }
+        }
+        // The parser finds that the template ends inside a tag.
+        Ok(at)
+    }
+
+    fn operator(&mut self, at: usize, brackets: &mut Vec<u8>) -> Out<usize> {
+        let (first, second) = (self.byte(at), self.byte(at.wrapping_add(1)));
+        match (first, second) {
+            (b'/', b'/') | (b'*', b'*') | (b'=', b'=') | (b'!', b'=') | (b'<', b'=') | (b'>', b'=') => {
+                self.push(Token::Sign(sign(first, second)), at)?;
+                return Ok(at.saturating_add(2));
+            }
+            _ => {}
+        }
+        match first {
+            b'(' => brackets.push(b')'),
+            b'[' => brackets.push(b']'),
+            b'{' => brackets.push(b'}'),
+            b')' | b']' | b'}' => if brackets.pop() != Some(first) {
+                return syntax(b"a bracket closes what isn't open");
+            },
+            b'+' | b'-' | b'/' | b'*' | b'%' | b'~' | b'>' | b'<' | b'=' | b'.' | b':' | b'|' | b',' | b';' => {}
+            _ => return if first >= 0x80 { unsupported(b"a name with letters outside of ASCII") } else { syntax(b"an unexpected character") },
+        }
+        self.push(Token::Sign(sign(0, first)), at)?;
+        Ok(at.saturating_add(1))
+    }
+
+    fn number(&mut self, at: usize) -> Out<usize> {
+        let (whole, end) = digits(&self.source, at, 10);
+        // A float has a fraction, a power of ten or both, and doesn't follow a point.
+        if at == 0 || self.byte(at.wrapping_sub(1)) != b'.' {
+            let mut own = whole.clone();
+            let mut last = end;
+            if self.byte(end) == b'.' {
+                let (fraction, next) = digits(&self.source, end.saturating_add(1), 10);
+                if !fraction.is_empty() {
+                    own.push(b'.');
+                    own.extend_from_slice(&fraction);
+                    last = next;
+                }
+            }
+            if matches!(self.byte(last), b'e' | b'E') {
+                let mut power = last.saturating_add(1);
+                let control = self.byte(power);
+                if control == b'-' || control == b'+' {
+                    power = power.saturating_add(1);
+                }
+                let (digits, next) = digits(&self.source, power, 10);
+                if !digits.is_empty() {
+                    own.push(b'e');
+                    if control == b'-' {
+                        own.push(b'-');
+                    }
+                    own.extend_from_slice(&digits);
+                    last = next;
+                }
+            }
+            if last > end {
+                let Some(bits) = read_float(&own) else { return syntax(b"a number") };
+                if bits == 0x7ff0_0000_0000_0000 {
+                    return unsupported(b"a number that is too large");
+                }
+                self.push(Token::Float(bits), at)?;
+                return Ok(last);
+            }
+        }
+        let base = if self.byte(at) != b'0' { 10 } else {
+            match self.byte(at.wrapping_add(1)) { b'x' | b'X' => 16, b'o' | b'O' => 8, b'b' | b'B' => 2, _ => 1 }
+        };
+        if base == 10 {
+            let token = match whole_of(false, &whole) {
+                Whole::Small(number) => Token::Int(number),
+                Whole::Big(digits) => Token::Big(self.keep(&digits)),
+                Whole::Not => return syntax(b"a number that is too long"),
+            };
+            self.push(token, at)?;
+            return Ok(end);
+        }
+        if base > 1 {
+            let mut start = at.saturating_add(2);
+            if self.byte(start) == b'_' {
+                start = start.saturating_add(1);
+            }
+            let (own, next) = digits(&self.source, start, base);
+            if !own.is_empty() {
+                let mut number: i64 = 0;
+                for &byte in &own {
+                    let digit = match hex(byte) { Some(digit) => digit as i64, None => 0 };
+                    let grown = match number.checked_mul(base as i64) { Some(more) => more.checked_add(digit), None => None };
+                    let Some(grown) = grown else { return unsupported(b"a number that is too large") };
+                    number = grown;
+                }
+                self.push(Token::Int(number), at)?;
+                return Ok(next);
+            }
+        }
+        // Zeros, and what follows is a token of its own.
+        let (_, next) = digits(&self.source, at, 1);
+        self.push(Token::Int(0), at)?;
+        Ok(next)
+    }
+
+    /// A text in quotes, with Python's escapes.
+    fn quoted(&mut self, from: usize, quote: u8) -> Out<usize> {
+        let mut own: Vec<u8> = Vec::new();
+        let mut at = from.saturating_add(1);
+        while at < self.source.len() {
+            let byte = self.byte(at);
+            if byte == quote {
+                let span = self.keep(&own);
+                self.push(Token::Text(span), from)?;
+                return Ok(at.saturating_add(1));
+            }
+            if byte == b'\\' {
+                at = self.escape(at.saturating_add(1), &mut own)?;
+            } else {
+                own.push(byte);
+                at += 1;
+            }
+        }
+        syntax(b"a text has no closing quote")
+    }
+
+    /// What follows a backslash.
+    fn escape(&self, at: usize, own: &mut Vec<u8>) -> Out<usize> {
+        let byte = self.byte(at);
+        let next = at.saturating_add(1);
+        let plain = match byte {
+            b'\n' => return Ok(next),
+            b'\\' | b'\'' | b'"' => byte,
+            b'a' => 7,
+            b'b' => 8,
+            b't' => 9,
+            b'n' => 10,
+            b'v' => 11,
+            b'f' => 12,
+            b'r' => 13,
+            b'0'..=b'7' => return Ok(self.octal(at, own)),
+            b'x' => return self.coded(next, 2, own),
+            b'u' => return self.coded(next, 4, own),
+            b'U' => return self.coded(next, 8, own),
+            b'N' => return unsupported(b"a character by its name (\\N)"),
+            _ => {
+                own.push(b'\\');
+                if byte < 0x80 {
+                    if at < self.source.len() {
+                        own.push(byte);
+                    }
+                    return Ok(next);
+                }
+                // Python writes the character as an escape first, and then takes its backslash for an escaped one.
+                let Some((code, next)) = chars::decode(&self.source, at) else { return Ok(next) };
+                let (letter, digits) = if code < 0x100 { (b'x', 2u32) } else if code < 0x10000 { (b'u', 4) } else { (b'U', 8) };
+                own.push(letter);
+                for i in 0..digits {
+                    let digit = code >> ((digits - 1 - i) * 4) & 15;
+                    own.push(if digit < 10 { b'0' + digit as u8 } else { b'a' + (digit - 10) as u8 });
+                }
+                return Ok(next);
+            }
+        };
+        own.push(plain);
+        Ok(next)
+    }
+
+    fn octal(&self, from: usize, own: &mut Vec<u8>) -> usize {
+        let mut at = from;
+        let mut code: u32 = 0;
+        for _ in 0..3u32 {
+            let byte = self.byte(at);
+            if byte < b'0' || byte > b'7' {
+                break;
+            }
+            code = code.wrapping_mul(8).wrapping_add((byte - b'0') as u32);
+            at = at.saturating_add(1);
+        }
+        chars::encode(code, own);
+        at
+    }
+
+    /// A character by this many hexadecimal digits.
+    fn coded(&self, from: usize, digits: u32, own: &mut Vec<u8>) -> Out<usize> {
+        let mut at = from;
+        let mut code: u32 = 0;
+        for _ in 0..digits {
+            let Some(digit) = hex(self.byte(at)) else { return syntax(b"an escape is cut short") };
+            if code > 0x10ffff {
+                return syntax(b"an escape is no character");
+            }
+            code = code.wrapping_mul(16).wrapping_add(digit);
+            at = at.saturating_add(1);
+        }
+        if code > 0x10ffff {
+            return syntax(b"an escape is no character");
+        }
+        if code >= 0xd800 && code < 0xe000 {
+            return unsupported(b"half of a character pair (\\ud800 to \\udfff)");
+        }
+        chars::encode(code, own);
+        Ok(at)
+    }
+}

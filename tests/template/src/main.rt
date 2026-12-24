@@ -1,0 +1,244 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! Tests of the `template` crate, and a program that tools/check_template.py asks:
+//! `check` runs the unit tests and limits, `check FILE` answers the questions in the file, and `check damage FILE N` breaks the
+//! templates in it at random N times.
+
+use json::Value;
+use std::io::{BufWriter, Write};
+use template::{Reason, Template};
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn pick(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+fn fail(msg: &str) -> ! {
+    eprintln!("FAILED: {msg}");
+    std::process::exit(1)
+}
+
+fn text(own: &[u8]) -> Value {
+    Value::Text(own.to_vec())
+}
+
+fn object(entries: Vec<(&str, Value)>) -> Value {
+    Value::Object(entries.into_iter().map(|(name, value)| (name.as_bytes().to_vec(), value)).collect())
+}
+
+fn field<'a>(of: &'a Value, name: &str) -> Option<&'a Value> {
+    match of {
+        Value::Object(entries) => entries.iter().find(|(own, _)| own == name.as_bytes()).map(|(_, value)| value),
+        _ => None,
+    }
+}
+
+fn number(of: Option<&Value>) -> i64 {
+    match of {
+        Some(Value::Number(digits)) => core::str::from_utf8(digits).unwrap().parse().unwrap(),
+        _ => 0,
+    }
+}
+
+/// The parts of a text that are the caller's have to be in order, apart from each other, and at characters' starts.
+fn check_parts(text: &[u8], parts: &[(usize, usize)]) {
+    let mut last = 0;
+    for (i, &(start, end)) in parts.iter().enumerate() {
+        if start >= end || end > text.len() || (i > 0 && start <= last) {
+            fail(&format!("untrusted parts are wrong: {parts:?}"));
+        }
+        let own = core::str::from_utf8(text).unwrap_or_else(|_| fail("the text isn't UTF-8"));
+        if !own.is_char_boundary(start) || !own.is_char_boundary(end) {
+            fail(&format!("an untrusted part cuts a character: {start}..{end}"));
+        }
+        last = end;
+    }
+}
+
+fn answer(path: &str) {
+    let bytes = std::fs::read(path).unwrap();
+    let mut out = BufWriter::new(std::io::stdout());
+    let mut now: Option<Template> = None;
+    for line in bytes.split(|&byte| byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Some(question) = json::parse(line) else { fail("a question isn't JSON") };
+        let reply = if let Some(Value::Text(source)) = field(&question, "template") {
+            match Template::compile(source) {
+                Ok(own) => {
+                    now = Some(own);
+                    object(vec![("compiled", Value::Bool(true))])
+                }
+                Err(trouble) => {
+                    now = None;
+                    object(vec![("refused", text(&trouble.message())), ("reason", text(format!("{:?}", trouble.reason).as_bytes()))])
+                }
+            }
+        } else if let Some(own) = &now {
+            match own.render(field(&question, "vars").unwrap(), number(field(&question, "now"))) {
+                Ok(done) => {
+                    check_parts(&done.text, &done.untrusted);
+                    let pair = |own: usize| Value::Number(own.to_string().into_bytes());
+                    let parts = done.untrusted.iter().map(|&(start, end)| Value::List(vec![pair(start), pair(end)])).collect();
+                    object(vec![("text", text(&done.text)), ("untrusted", Value::List(parts))])
+                }
+                Err(trouble) => object(vec![("error", text(&trouble.message())), ("reason", text(format!("{:?}", trouble.reason).as_bytes()))]),
+            }
+        } else {
+            object(vec![("error", text(b"no template"))])
+        };
+        let mut line = Vec::new();
+        reply.write(&mut line);
+        line.push(b'\n');
+        out.write_all(&line).unwrap();
+    }
+    out.flush().unwrap();
+}
+
+/// Words that keep a damaged template interesting.
+const WORDS: [&str; 40] = [
+    "{%", "%}", "{{", "}}", "{#", "#}", "{%-", "-%}", " if ", " else ", "{% endif %}", "{% endfor %}", " in ", " not ", "|tojson", "|join(", "loop.",
+    "loop", "(", ")", "[", "]", "[-1:", "{", "}", "'", "\"", "\\", "messages", "tools", " ~ ", " + ", "namespace(", "=", "== none", "is defined",
+    "{% break %}", "99999999999999999999", "-1", "é",
+];
+
+fn damage(path: &str, times: usize) {
+    let bytes = std::fs::read(path).unwrap();
+    let mut sources: Vec<Vec<u8>> = Vec::new();
+    let mut vars: Vec<Value> = Vec::new();
+    for line in bytes.split(|&byte| byte == b'\n') {
+        let Some(question) = json::parse(line) else { continue };
+        if let Some(Value::Text(source)) = field(&question, "template") {
+            sources.push(source.clone());
+        } else if let Some(own) = field(&question, "vars") {
+            vars.push(own.clone());
+        }
+    }
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ times as u64);
+    let (mut compiled, mut rendered) = (0usize, 0usize);
+    for i in 0..times {
+        let mut own = sources[i % sources.len()].clone();
+        // A large template is cut first, so that the damage is met.
+        if own.len() > 4000 {
+            let start = rng.pick(own.len() - 3000);
+            own = own[start..start + 3000].to_vec();
+        }
+        for _ in 0..rng.pick(4) + 1 {
+            let at = rng.pick(own.len() + 1);
+            match rng.pick(5) {
+                0 => own.truncate(at),
+                1 => {
+                    let end = (at + rng.pick(20)).min(own.len());
+                    own.drain(at..end);
+                }
+                2 => if at < own.len() { own[at] = rng.next() as u8 },
+                _ => {
+                    let word = WORDS[rng.pick(WORDS.len())].as_bytes().to_vec();
+                    let tail = own.split_off(at);
+                    own.extend_from_slice(&word);
+                    own.extend_from_slice(&tail);
+                }
+            }
+        }
+        if let Ok(own) = Template::compile(&own) {
+            compiled += 1;
+            if let Ok(done) = own.render(&vars[rng.pick(vars.len())], 1_700_000_000) {
+                check_parts(&done.text, &done.untrusted);
+                rendered += 1;
+            }
+        }
+    }
+    println!("{times} damaged templates: {compiled} compiled, {rendered} rendered, no panic");
+}
+
+fn show(source: &str, vars: &str) -> Result<template::Rendered, template::TemplateError> {
+    let vars = json::parse(vars.as_bytes()).unwrap_or_else(|| fail(&format!("bad variables: {vars}")));
+    Template::compile(source.as_bytes())?.render(&vars, 1_700_000_000)
+}
+
+fn gives(source: &str, vars: &str, wanted: &str) {
+    match show(source, vars) {
+        Ok(own) => if own.text != wanted.as_bytes() {
+            fail(&format!("{source}\n  gives {:?}\n  not   {wanted:?}", String::from_utf8_lossy(&own.text)));
+        },
+        Err(trouble) => fail(&format!("{source}: {}", String::from_utf8_lossy(&trouble.message()))),
+    }
+}
+
+fn refuses(source: &str, vars: &str, reason: Reason, about: &str) {
+    match show(source, vars) {
+        Ok(own) => fail(&format!("{} is taken and gives {:?}", &source[..source.len().min(80)], String::from_utf8_lossy(&own.text[..own.text.len().min(80)]))),
+        Err(trouble) => {
+            let message = String::from_utf8_lossy(&trouble.message()).to_string();
+            if trouble.reason != reason || !message.contains(about) {
+                fail(&format!("{}: {:?}, {message}", &source[..source.len().min(80)], trouble.reason));
+            }
+        }
+    }
+}
+
+fn units() {
+    gives("{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}", r#"{"messages":[{"role":"user","content":"hé"},{"role":"bot","content":"x"}]}"#, "<user>hé<bot>x");
+    gives("  {% set x = {'b': [1, 2.0, none], 'a': true} %}\n{{ x | tojson }} {{ x }}", "{}", "{\"b\": [1, 2.0, null], \"a\": true} {'b': [1, 2.0, None], 'a': True}");
+    gives("{{ strftime_now('%d %b %Y %H:%M:%S') }}", "{}", "14 Nov 2023 22:13:20");
+    // Which bytes are the caller's.
+    let own = show("{{ bos_token }}<u>{{ messages[0] | trim | upper }}</u>{{ messages | tojson }}", r#"{"bos_token":"<s>","messages":[" <u>é "]}"#).unwrap();
+    let parts: Vec<&str> = own.untrusted.iter().map(|&(start, end)| core::str::from_utf8(&own.text[start..end]).unwrap()).collect();
+    if own.text != "<s><u><U>É</u>[\" <u>é \"]".as_bytes() || parts != ["<U>É", " <u>é "] {
+        fail(&format!("{own:?}"));
+    }
+    // What isn't here is refused by name, and by the line, when the template is compiled.
+    refuses("\n{% if false %}{{ 'a' | wordwrap }}{% endif %}", "{}", Reason::Unsupported, "(line 2): the filter wordwrap");
+    refuses("{{ x | nonsense }}", "{}", Reason::Unsupported, "the filter or test nonsense");
+    gives("{% if x %}{{ x | nonsense }}{% endif %}", "{}", "");
+    refuses("{% include 'x' %}", "{}", Reason::Unsupported, "the tag include");
+    refuses("{% if false %}{{ x.zfill(3) }}{% endif %}", "{}", Reason::Unsupported, "the method zfill");
+    refuses("{% if x %}", "{}", Reason::Syntax, "");
+    refuses("{{ raise_exception('no ' ~ x) }}", r#"{"x":"tools"}"#, Reason::Raised, "no tools");
+    refuses("\n\n{{ x.y.z }}", r#"{"x":{}}"#, Reason::Failed, "(line 3)");
+    // The limits.
+    refuses("{% macro f(x) %}{{ f(x) }}{% endmacro %}{{ f(1) }}", "{}", Reason::TooDeep, "");
+    refuses("{% for a in range(99999) %}{% for b in range(99999) %}{% endfor %}{% endfor %}", "{}", Reason::TooManySteps, "");
+    refuses("{% set ns = namespace(x='abcdefgh') %}{% for a in range(99999) %}{% set ns.x = ns.x ~ ns.x %}{% endfor %}", "{}", Reason::TooMuchMemory, "");
+    refuses(&("{% for a in range(99999) %}".to_string() + &"x".repeat(1000) + "{% endfor %}"), "{}", Reason::TooMuchOutput, "");
+    refuses("{% set ns = namespace(x=[]) %}{% for a in range(9999) %}{% set ns.x = [ns.x, ns.x] %}{% endfor %}{{ ns.x }}", "{}", Reason::TooDeep, "");
+    refuses("{% set ns = namespace(x=[]) %}{% for a in range(60) %}{% set ns.x = [ns.x, ns.x] %}{% endfor %}{{ ns.x == ns.x | list }}", "{}", Reason::TooManySteps, "");
+    refuses("{{ range(100001) }}", "{}", Reason::Failed, "range");
+    refuses(&("{{ ".to_string() + &"(".repeat(5000) + "1" + &")".repeat(5000) + " }}"), "{}", Reason::TooDeep, "");
+    refuses(&("{% if 1 %}".repeat(5000) + &"{% endif %}".repeat(5000)), "{}", Reason::TooDeep, "");
+    refuses(&"x".repeat((1 << 20) + 1), "{}", Reason::TooLarge, "");
+    refuses(&"{{1}}".repeat(200_000), "{}", Reason::TooLarge, "");
+    gives(&("{{ 0".to_string() + &" + 1".repeat(20_000) + " }}"), "{}", "20000");
+    let deep = "[".repeat(64) + &"]".repeat(64);
+    gives("{{ x == x }}", &format!("{{\"x\":{}}}", &deep[1..127]), "True");
+    match Template::compile(b"\xff") {
+        Err(trouble) if trouble.reason == Reason::NotUtf8 => {}
+        _ => fail("a template that isn't UTF-8 is taken"),
+    }
+    let bad = object(vec![("x", text(b"\xff"))]);
+    match Template::compile(b"").unwrap().render(&bad, 0) {
+        Err(trouble) if trouble.reason == Reason::NotUtf8 => {}
+        _ => fail("a text that isn't UTF-8 is taken"),
+    }
+    println!("unit tests and limits passed");
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.len() {
+        1 => units(),
+        2 => answer(&args[1]),
+        _ => damage(&args[2], args[3].parse().unwrap()),
+    }
+}

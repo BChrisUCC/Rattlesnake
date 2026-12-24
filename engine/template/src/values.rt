@@ -1,0 +1,938 @@
+//! The values that a template works with while it is rendered. Texts, lists and dicts lie in one place and values name them by
+//! number, so that a value is small and can be copied. Nothing is given back before the rendering ends, and `room` limits it.
+
+use crate::chars;
+use crate::known::{Kind, Known, Method, attribute};
+use crate::numbers::{Whole, read_float, signed, unsigned, whole_of};
+use crate::trouble::{MOST_KEPT, MOST_STEPS, MOST_VALUE_DEEP, Out, Reason, TemplateError, failed, unsupported};
+use json::Value;
+
+/// A part of one of the texts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub struct Piece {
+    pub buffer: usize,
+    pub start: usize,
+    pub end: usize,
+    /// Python's `Markup`: joined to another text, that one is escaped first.
+    pub safe: bool,
+}
+
+pub const EMPTY: Piece = Piece { buffer: 0, start: 0, end: 0, safe: false };
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Part {
+    Items,
+    Keys,
+    Values,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Global {
+    Range,
+    Dict,
+    Namespace,
+    RaiseException,
+    StrftimeNow,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Val {
+    /// A name that nothing is assigned to yet, or an argument that isn't given.
+    Missing,
+    Undefined,
+    None,
+    Bool(bool),
+    Int(i64),
+    /// The digits of a whole number that has no room in 64 bits. It can be written and compared, and that is all.
+    Big(Piece),
+    /// The bits of a float.
+    Float(u64),
+    Text(Piece),
+    List(usize),
+    Tuple(usize),
+    Dict(usize),
+    Range { start: i64, stop: i64, step: i64 },
+    /// What `items()` and the like give.
+    View(usize, Part),
+    /// Items that can be taken once, as Python's generators.
+    Stream(usize),
+    /// A namespace, by the number of the dict with its attributes.
+    Space(usize),
+    Macro(usize),
+    Loop(usize),
+    Global(Global),
+    Method(usize),
+}
+
+/// Text that grows, and of each byte whether it comes from the caller's variables.
+#[derive(Clone, PartialEq, Eq, Debug, Drop)]
+pub struct Ink {
+    pub bytes: Vec<u8>,
+    pub user: Vec<bool>,
+}
+
+impl Ink {
+    pub fn new() -> Ink {
+        Ink { bytes: Vec::new(), user: Vec::new() }
+    }
+
+    pub fn push(&mut self, byte: u8, is_user: bool) {
+        self.bytes.push(byte);
+        self.user.push(is_user);
+    }
+
+    pub fn add(&mut self, text: &[u8], is_user: bool) {
+        self.bytes.extend_from_slice(text);
+        self.user.resize(self.bytes.len(), is_user);
+    }
+
+    /// Adds a part of another text.
+    pub fn copy(&mut self, from: &Ink, start: usize, end: usize) {
+        if let (Some(bytes), Some(user)) = (from.bytes.get(start..end), from.user.get(start..end)) {
+            self.bytes.extend_from_slice(bytes);
+            self.user.extend_from_slice(user);
+        }
+    }
+
+    pub fn is_user(&self, at: usize) -> bool {
+        match self.user.get(at) { Some(&is_user) => is_user, None => false }
+    }
+}
+
+#[derive(Drop)]
+pub struct Stream {
+    pub items: Vec<Val>,
+    pub at: usize,
+    /// What is wrong with the item after the last one.
+    pub trouble: Option<TemplateError>,
+}
+
+/// A place in what is iterated over.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub struct Walk {
+    pub of: Val,
+    pub at: usize,
+}
+
+/// A number that can be calculated with.
+#[derive(Clone, Copy, Drop)]
+pub enum Number {
+    Whole(i64),
+    Real(crate::numbers::Real),
+}
+
+#[derive(Drop)]
+pub struct Heap {
+    pub buffers: Vec<Ink>,
+    pub lists: Vec<Vec<Val>>,
+    pub dicts: Vec<Vec<(Val, Val)>>,
+    pub streams: Vec<Stream>,
+    /// Methods with the value that they were read from.
+    pub methods: Vec<(Val, Method)>,
+    steps: usize,
+    room: usize,
+}
+
+/// How many numbers a range has.
+pub fn range_count(start: i64, stop: i64, step: i64) -> usize {
+    let (from, to, by) = if step > 0 { (start, stop, step.unsigned_abs()) } else { (stop, start, step.unsigned_abs()) };
+    if from >= to || by == 0 {
+        return 0;
+    }
+    // The difference of two signed numbers fits in 64 unsigned bits.
+    let distance = to.cast_unsigned().wrapping_sub(from.cast_unsigned());
+    distance.wrapping_sub(1).checked_div(by).unwrap_or(0).saturating_add(1) as usize
+}
+
+pub fn range_item(start: i64, step: i64, at: usize) -> i64 {
+    start.wrapping_add(step.wrapping_mul(signed(at)))
+}
+
+impl Heap {
+    /// The first text is the template's own.
+    pub fn new(pool: &[u8]) -> Heap {
+        let mut first = Ink::new();
+        first.add(pool, false);
+        let mut buffers: Vec<Ink> = Vec::new();
+        buffers.push(first);
+        buffers.push(Ink::new());
+        Heap { buffers, lists: Vec::new(), dicts: Vec::new(), streams: Vec::new(), methods: Vec::new(), steps: MOST_STEPS, room: MOST_KEPT }
+    }
+
+    /// Counts steps.
+    pub fn charge(&mut self, steps: usize) -> Out<()> {
+        if self.steps < steps {
+            return Err(TemplateError::new(Reason::TooManySteps, b""));
+        }
+        self.steps -= steps;
+        Ok(())
+    }
+
+    /// Counts the steps of reading this many bytes.
+    pub fn read(&mut self, bytes: usize) -> Out<()> {
+        self.charge(bytes / 16)
+    }
+
+    /// Counts bytes that are kept.
+    pub fn take(&mut self, bytes: usize) -> Out<()> {
+        if self.room < bytes {
+            return Err(TemplateError::new(Reason::TooMuchMemory, b""));
+        }
+        self.room -= bytes;
+        self.read(bytes)
+    }
+
+    // ---- Texts
+
+    pub fn bytes(&self, piece: Piece) -> &[u8] {
+        if let Some(ink) = self.buffers.get(piece.buffer) {
+            if let Some(bytes) = ink.bytes.get(piece.start..piece.end) {
+                return bytes;
+            }
+        }
+        &[]
+    }
+
+    /// Whether the byte at this place of a text comes from the caller.
+    pub fn is_user(&self, piece: Piece, at: usize) -> bool {
+        match self.buffers.get(piece.buffer) { Some(ink) => ink.is_user(piece.start.saturating_add(at)), None => false }
+    }
+
+    /// Adds a text to another one that isn't kept yet.
+    pub fn put(&mut self, piece: Piece, out: &mut Ink) -> Out<()> {
+        self.take(piece.end.saturating_sub(piece.start).saturating_mul(2).saturating_add(1))?;
+        if let Some(ink) = self.buffers.get(piece.buffer) {
+            out.copy(ink, piece.start, piece.end);
+        }
+        Ok(())
+    }
+
+    /// The part of a text between these places in it.
+    pub fn within(&self, piece: Piece, start: usize, end: usize) -> Piece {
+        Piece { buffer: piece.buffer, start: piece.start.saturating_add(start), end: piece.start.saturating_add(end), safe: piece.safe }
+    }
+
+    pub fn keep(&mut self, ink: Ink) -> Out<Piece> {
+        let end = ink.bytes.len();
+        self.take(64)?;
+        self.buffers.push(ink);
+        Ok(Piece { buffer: self.buffers.len() - 1, start: 0, end, safe: false })
+    }
+
+    /// A text of the renderer itself.
+    pub fn own(&mut self, text: &[u8]) -> Out<Val> {
+        let mut ink = Ink::new();
+        ink.add(text, false);
+        Ok(Val::Text(self.keep(ink)?))
+    }
+
+    /// The two texts together. If the first is the last one of its buffer, the second is written behind it.
+    pub fn joined(&mut self, left: Piece, right: Piece) -> Out<Piece> {
+        let ends_buffer = match self.buffers.get(left.buffer) { Some(ink) => left.buffer > 1 && left.end == ink.bytes.len(), None => false };
+        if !ends_buffer {
+            let mut ink = Ink::new();
+            self.put(left, &mut ink)?;
+            self.put(right, &mut ink)?;
+            return self.keep(ink);
+        }
+        let mut added = Ink::new();
+        self.put(right, &mut added)?;
+        if let Some(ink) = self.buffers.get_mut(left.buffer) {
+            ink.bytes.extend_from_slice(&added.bytes);
+            ink.user.extend_from_slice(&added.user);
+            return Ok(Piece { buffer: left.buffer, start: left.start, end: ink.bytes.len(), safe: false });
+        }
+        Ok(left)
+    }
+
+    // ---- Lists and dicts
+
+    pub fn list(&mut self, items: Vec<Val>) -> Out<Val> {
+        self.take(items.len().saturating_mul(32).saturating_add(64))?;
+        self.lists.push(items);
+        Ok(Val::List(self.lists.len() - 1))
+    }
+
+    pub fn tuple(&mut self, items: Vec<Val>) -> Out<Val> {
+        match self.list(items)? { Val::List(own) => Ok(Val::Tuple(own)), other => Ok(other) }
+    }
+
+    pub fn pair(&mut self, first: Val, second: Val) -> Out<Val> {
+        let mut items: Vec<Val> = Vec::new();
+        items.push(first);
+        items.push(second);
+        self.tuple(items)
+    }
+
+    pub fn dict(&mut self, entries: Vec<(Val, Val)>) -> Out<usize> {
+        self.take(entries.len().saturating_mul(64).saturating_add(64))?;
+        self.dicts.push(entries);
+        Ok(self.dicts.len() - 1)
+    }
+
+    pub fn stream(&mut self, items: Vec<Val>, trouble: Option<TemplateError>) -> Out<Val> {
+        self.take(items.len().saturating_mul(32).saturating_add(64))?;
+        self.streams.push(Stream { items, at: 0, trouble });
+        Ok(Val::Stream(self.streams.len() - 1))
+    }
+
+    pub fn items(&self, list: usize) -> &[Val] {
+        match self.lists.get(list) { Some(items) => items, None => &[] }
+    }
+
+    pub fn entries(&self, dict: usize) -> &[(Val, Val)] {
+        match self.dicts.get(dict) { Some(entries) => entries, None => &[] }
+    }
+
+    fn check_key(&self, key: Val, deep: usize) -> Out<()> {
+        match key {
+            Val::List(_) | Val::Dict(_) => return failed(b"a list or dict can't be a key"),
+            Val::Tuple(own) => {
+                if deep >= MOST_VALUE_DEEP {
+                    return Err(TemplateError::new(Reason::TooDeep, b""));
+                }
+                for &item in self.items(own) {
+                    self.check_key(item, deep + 1)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The place of a key among a dict's entries.
+    pub fn place(&mut self, dict: usize, key: Val) -> Out<Option<usize>> {
+        self.check_key(key, 0)?;
+        let count = self.entries(dict).len();
+        self.charge(count)?;
+        if let Val::Text(name) = key {
+            let name = self.bytes(name);
+            for (i, &(own, _)) in self.entries(dict).iter().enumerate() {
+                if let Val::Text(own) = own {
+                    if own.end.wrapping_sub(own.start) == name.len() && *self.bytes(own) == *name {
+                        return Ok(Some(i));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        for i in 0..count {
+            let Some(&(own, _)) = self.entries(dict).get(i) else { break };
+            if self.same(own, key, 0)? {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn value(&mut self, dict: usize, key: Val) -> Out<Option<Val>> {
+        let Some(at) = self.place(dict, key)? else { return Ok(None) };
+        match self.entries(dict).get(at) { Some(&(_, value)) => Ok(Some(value)), None => Ok(None) }
+    }
+
+    /// The value under a name that isn't a value itself.
+    pub fn named(&self, dict: usize, name: &[u8]) -> Option<Val> {
+        for &(own, value) in self.entries(dict) {
+            if let Val::Text(own) = own {
+                if *self.bytes(own) == *name {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn insert(&mut self, dict: usize, key: Val, value: Val) -> Out<()> {
+        let at = self.place(dict, key)?;
+        self.take(64)?;
+        if let Some(entries) = self.dicts.get_mut(dict) {
+            match at {
+                Some(at) => if let Some(entry) = entries.get_mut(at) { entry.1 = value },
+                None => entries.push((key, value)),
+            }
+        }
+        Ok(())
+    }
+
+    // ---- What the caller gives
+
+    /// Takes over a value. The bytes of its texts count as the caller's unless it is `trusted`.
+    pub fn take_over(&mut self, value: &Value, trusted: bool, deep: usize) -> Out<Val> {
+        if deep >= MOST_VALUE_DEEP {
+            return Err(TemplateError::new(Reason::TooDeep, b"the variables"));
+        }
+        self.charge(1)?;
+        match value {
+            Value::Null => Ok(Val::None),
+            Value::Bool(own) => Ok(Val::Bool(*own)),
+            Value::Number(digits) => self.number(digits),
+            Value::Text(text) => Ok(Val::Text(self.text_over(text, trusted)?)),
+            Value::List(items) => {
+                let mut own: Vec<Val> = Vec::new();
+                for item in items {
+                    own.push(self.take_over(item, false, deep + 1)?);
+                }
+                self.list(own)
+            }
+            Value::Object(entries) => {
+                let mut own: Vec<(Val, Val)> = Vec::new();
+                for (name, item) in entries {
+                    let key = Val::Text(self.text_over(name, false)?);
+                    let is_token = deep == 0 && is_trusted(name);
+                    let value = self.take_over(item, is_token, deep + 1)?;
+                    own.push((key, value));
+                }
+                let own = self.without_doubles(own)?;
+                Ok(Val::Dict(self.dict(own)?))
+            }
+        }
+    }
+
+    fn text_over(&mut self, text: &[u8], trusted: bool) -> Out<Piece> {
+        if core::str::from_utf8(text).is_err() {
+            return Err(TemplateError::new(Reason::NotUtf8, b"a text in the variables"));
+        }
+        self.take(text.len().saturating_mul(2))?;
+        let Some(ink) = self.buffers.get_mut(1) else { return Ok(EMPTY) };
+        let start = ink.bytes.len();
+        ink.add(text, !trusted);
+        Ok(Piece { buffer: 1, start, end: ink.bytes.len(), safe: false })
+    }
+
+    fn number(&mut self, digits: &[u8]) -> Out<Val> {
+        for &byte in digits {
+            if matches!(byte, b'.' | b'e' | b'E') {
+                return match read_float(digits) { Some(bits) => Ok(Val::Float(bits)), None => failed(b"a number in the variables") };
+            }
+        }
+        let is_negative = digits.first() == Some(&b'-');
+        let own = if is_negative { digits.get(1..digits.len()) } else { Some(digits) };
+        match whole_of(is_negative, own.unwrap_or(&[])) {
+            Whole::Small(number) => Ok(Val::Int(number)),
+            Whole::Big(digits) => {
+                let mut ink = Ink::new();
+                ink.add(&digits, false);
+                Ok(Val::Big(self.keep(ink)?))
+            }
+            Whole::Not => failed(b"a number in the variables"),
+        }
+    }
+
+    /// As Python reads an object: a name that comes again gets the last value and keeps the first place.
+    fn without_doubles(&mut self, entries: Vec<(Val, Val)>) -> Out<Vec<(Val, Val)>> {
+        let mut keys: Vec<Val> = Vec::new();
+        for &(key, _) in &entries {
+            keys.push(key);
+        }
+        let order = self.sorted(&keys, false)?;
+        let mut last: Vec<usize> = Vec::new();
+        last.resize(entries.len(), usize::MAX);
+        let mut has_doubles = false;
+        for i in 1..order.len() {
+            let (Some(&one), Some(&two)) = (order.get(i.wrapping_sub(1)), order.get(i)) else { continue };
+            let (Some(&Val::Text(a)), Some(&Val::Text(b))) = (keys.get(one), keys.get(two)) else { continue };
+            // Doubles lie side by side in the order that they came in.
+            if *self.bytes(a) == *self.bytes(b) {
+                has_doubles = true;
+                if let Some(slot) = last.get_mut(two) {
+                    *slot = one;
+                }
+            }
+        }
+        if !has_doubles {
+            return Ok(entries);
+        }
+        let mut own: Vec<(Val, Val)> = Vec::new();
+        let mut places: Vec<usize> = Vec::new();
+        for (i, &(key, value)) in entries.iter().enumerate() {
+            let before = match last.get(i) { Some(&before) => before, None => usize::MAX };
+            if before == usize::MAX {
+                places.push(own.len());
+                own.push((key, value));
+            } else {
+                let place = match places.get(before) { Some(&place) => place, None => usize::MAX };
+                places.push(place);
+                if let Some(entry) = own.get_mut(place) {
+                    entry.1 = value;
+                }
+            }
+        }
+        Ok(own)
+    }
+
+    // ---- Questions about values
+
+    pub fn truth(&self, val: Val) -> bool {
+        match val {
+            Val::Missing | Val::Undefined | Val::None => false,
+            Val::Bool(own) => own,
+            Val::Int(own) => own != 0,
+            Val::Float(bits) => bits << 1 != 0,
+            Val::Text(piece) => piece.start < piece.end,
+            Val::List(own) | Val::Tuple(own) => !self.items(own).is_empty(),
+            Val::Dict(own) | Val::View(own, _) => !self.entries(own).is_empty(),
+            Val::Range { start, stop, step } => range_count(start, stop, step) > 0,
+            _ => true,
+        }
+    }
+
+    /// Python's `len`.
+    pub fn length(&mut self, val: Val) -> Out<usize> {
+        match val {
+            Val::Missing | Val::Undefined => Ok(0),
+            Val::Text(piece) => {
+                self.read(piece.end.saturating_sub(piece.start))?;
+                Ok(chars::count(self.bytes(piece)))
+            }
+            Val::List(own) | Val::Tuple(own) => Ok(self.items(own).len()),
+            Val::Dict(own) | Val::View(own, _) => Ok(self.entries(own).len()),
+            Val::Range { start, stop, step } => Ok(range_count(start, stop, step)),
+            _ => failed(b"a value without a length"),
+        }
+    }
+
+    /// The next item of what is iterated over.
+    pub fn next(&mut self, walk: &mut Walk) -> Out<Option<Val>> {
+        self.charge(1)?;
+        let at = walk.at;
+        walk.at = at.saturating_add(1);
+        match walk.of {
+            Val::Missing | Val::Undefined => Ok(None),
+            Val::Text(piece) => {
+                let Some((_, next)) = chars::decode(self.bytes(piece), at) else { return Ok(None) };
+                walk.at = next;
+                let own = self.within(piece, at, next);
+                Ok(Some(Val::Text(Piece { buffer: own.buffer, start: own.start, end: own.end, safe: false })))
+            }
+            Val::List(own) | Val::Tuple(own) => match self.items(own).get(at) { Some(&item) => Ok(Some(item)), None => Ok(None) },
+            Val::Dict(own) | Val::View(own, Part::Keys) => match self.entries(own).get(at) { Some(&(key, _)) => Ok(Some(key)), None => Ok(None) },
+            Val::View(own, Part::Values) => match self.entries(own).get(at) { Some(&(_, value)) => Ok(Some(value)), None => Ok(None) },
+            Val::View(own, Part::Items) => match self.entries(own).get(at) {
+                Some(&(key, value)) => Ok(Some(self.pair(key, value)?)),
+                None => Ok(None),
+            },
+            Val::Range { start, stop, step } =>
+                if at < range_count(start, stop, step) { Ok(Some(Val::Int(range_item(start, step, at)))) } else { Ok(None) },
+            Val::Stream(own) => {
+                let Some(stream) = self.streams.get_mut(own) else { return Ok(None) };
+                if let Some(&item) = stream.items.get(stream.at) {
+                    stream.at = stream.at.saturating_add(1);
+                    return Ok(Some(item));
+                }
+                match stream.trouble.take() { Some(trouble) => Err(trouble), None => Ok(None) }
+            }
+            _ => failed(b"a value that has no items"),
+        }
+    }
+
+    /// Every item.
+    pub fn all(&mut self, of: Val) -> Out<Vec<Val>> {
+        let mut own: Vec<Val> = Vec::new();
+        let mut walk = Walk { of, at: 0 };
+        while let Some(item) = self.next(&mut walk)? {
+            self.take(32)?;
+            own.push(item);
+        }
+        Ok(own)
+    }
+
+    pub fn as_number(&self, val: Val) -> Out<Option<Number>> {
+        match val {
+            Val::Bool(own) => Ok(Some(Number::Whole(own as i64))),
+            Val::Int(own) => Ok(Some(Number::Whole(own))),
+            Val::Float(bits) => Ok(Some(Number::Real(crate::numbers::real(bits)))),
+            Val::Big(_) => unsupported(b"calculating with a number that is too large"),
+            _ => Ok(None),
+        }
+    }
+
+    /// How two numbers compare, or `None` for one that isn't a number.
+    fn compare_numbers(&self, a: Val, b: Val) -> Option<Ways> {
+        let (one, two) = match (a, b) {
+            (Val::Big(a), Val::Big(b)) => return Some(big_against(self.bytes(a), self.bytes(b))),
+            (Val::Big(a), Val::Float(b)) => {
+                let Some(own) = read_float(self.bytes(a)) else { return None };
+                (Number::Real(crate::numbers::real(own)), Number::Real(crate::numbers::real(b)))
+            }
+            (Val::Float(a), Val::Big(b)) => {
+                let Some(own) = read_float(self.bytes(b)) else { return None };
+                (Number::Real(crate::numbers::real(a)), Number::Real(crate::numbers::real(own)))
+            }
+            (Val::Big(a), Val::Bool(_) | Val::Int(_)) => return Some(if self.bytes(a).first() == Some(&b'-') { Ways::Less } else { Ways::More }),
+            (Val::Bool(_) | Val::Int(_), Val::Big(b)) => return Some(if self.bytes(b).first() == Some(&b'-') { Ways::More } else { Ways::Less }),
+            _ => match (self.as_number(a), self.as_number(b)) {
+                (Ok(Some(one)), Ok(Some(two))) => (one, two),
+                _ => return None,
+            },
+        };
+        Some(match (one, two) {
+            (Number::Whole(a), Number::Whole(b)) => if a < b { Ways::Less } else if a > b { Ways::More } else { Ways::Same },
+            (Number::Real(a), Number::Real(b)) => if a < b { Ways::Less } else if a > b { Ways::More } else if a == b { Ways::Same } else { Ways::None },
+            (Number::Whole(a), Number::Real(b)) => whole_against(a, b),
+            (Number::Real(a), Number::Whole(b)) => match whole_against(b, a) { Ways::Less => Ways::More, Ways::More => Ways::Less, other => other },
+        })
+    }
+
+    fn is_number(&self, val: Val) -> bool {
+        matches!(val, Val::Bool(_) | Val::Int(_) | Val::Float(_) | Val::Big(_))
+    }
+
+    /// Python's `==`.
+    pub fn same(&mut self, a: Val, b: Val, deep: usize) -> Out<bool> {
+        if deep >= MOST_VALUE_DEEP {
+            return Err(TemplateError::new(Reason::TooDeep, b"a value"));
+        }
+        self.charge(1)?;
+        if self.is_number(a) && self.is_number(b) {
+            return Ok(self.compare_numbers(a, b) == Some(Ways::Same));
+        }
+        match (a, b) {
+            (Val::Text(a), Val::Text(b)) => {
+                if a.end.wrapping_sub(a.start) != b.end.wrapping_sub(b.start) {
+                    return Ok(false);
+                }
+                self.read(a.end.saturating_sub(a.start))?;
+                return Ok(*self.bytes(a) == *self.bytes(b));
+            }
+            (Val::List(a), Val::List(b)) | (Val::Tuple(a), Val::Tuple(b)) => {
+                let count = self.items(a).len();
+                if count != self.items(b).len() {
+                    return Ok(false);
+                }
+                for i in 0..count {
+                    let (Some(&one), Some(&two)) = (self.items(a).get(i), self.items(b).get(i)) else { break };
+                    if !self.same(one, two, deep + 1)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            (Val::Dict(a), Val::Dict(b)) => {
+                let count = self.entries(a).len();
+                if count != self.entries(b).len() {
+                    return Ok(false);
+                }
+                for i in 0..count {
+                    let Some(&(key, value)) = self.entries(a).get(i) else { break };
+                    let Some(other) = self.value(b, key)? else { return Ok(false) };
+                    if !self.same(value, other, deep + 1)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            (Val::Range { start: a, stop: b, step: c }, Val::Range { start: d, stop: e, step: f }) => {
+                let count = range_count(a, b, c);
+                return Ok(count == range_count(d, e, f) && (count == 0 || a == d) && (count < 2 || c == f));
+            }
+            (Val::View(_, _), Val::View(_, _)) => return unsupported(b"comparing what items(), keys() or values() give"),
+            (Val::Missing | Val::Undefined, Val::Missing | Val::Undefined) => return Ok(true),
+            _ => {}
+        }
+        Ok(a == b)
+    }
+
+    /// Python's `<`.
+    pub fn less(&mut self, a: Val, b: Val, deep: usize) -> Out<bool> {
+        Ok(self.order(a, b, deep)? == Ways::Less)
+    }
+
+    /// Which of two values comes first. Those that have no order fail.
+    pub fn order(&mut self, a: Val, b: Val, deep: usize) -> Out<Ways> {
+        if deep >= MOST_VALUE_DEEP {
+            return Err(TemplateError::new(Reason::TooDeep, b"a value"));
+        }
+        self.charge(1)?;
+        if self.is_number(a) && self.is_number(b) {
+            return Ok(self.compare_numbers(a, b).unwrap_or(Ways::None));
+        }
+        match (a, b) {
+            (Val::Text(a), Val::Text(b)) => {
+                self.read(a.end.saturating_sub(a.start))?;
+                let (one, two) = (self.bytes(a), self.bytes(b));
+                Ok(if *one < *two { Ways::Less } else if *one == *two { Ways::Same } else { Ways::More })
+            }
+            (Val::List(a), Val::List(b)) | (Val::Tuple(a), Val::Tuple(b)) => {
+                let (first, second) = (self.items(a).len(), self.items(b).len());
+                let mut i: usize = 0;
+                while i < first && i < second {
+                    let (Some(&one), Some(&two)) = (self.items(a).get(i), self.items(b).get(i)) else { break };
+                    if !self.same(one, two, deep + 1)? {
+                        return self.order(one, two, deep + 1);
+                    }
+                    i += 1;
+                }
+                Ok(if first < second { Ways::Less } else if first == second { Ways::Same } else { Ways::More })
+            }
+            _ => failed(b"values that have no order"),
+        }
+    }
+
+    /// The places of these keys in order. Equal ones stay as they are.
+    pub fn sorted(&mut self, keys: &[Val], is_reversed: bool) -> Out<Vec<usize>> {
+        let count = keys.len();
+        let mut order: Vec<usize> = Vec::new();
+        for i in 0..count {
+            order.push(i);
+        }
+        self.take(count.saturating_mul(16))?;
+        let mut width: usize = 1;
+        while width < count {
+            let mut next: Vec<usize> = Vec::new();
+            let mut start: usize = 0;
+            while start < count {
+                let middle = start.saturating_add(width).min(count);
+                let end = middle.saturating_add(width).min(count);
+                let (mut a, mut b) = (start, middle);
+                while a < middle || b < end {
+                    let (left, right) = (order.get(a).copied().unwrap_or(0), order.get(b).copied().unwrap_or(0));
+                    let mut takes_right = a >= middle;
+                    if a < middle && b < end {
+                        if let (Some(&one), Some(&two)) = (keys.get(left), keys.get(right)) {
+                            takes_right = if is_reversed { self.less(one, two, 0)? } else { self.less(two, one, 0)? };
+                        }
+                    }
+                    if takes_right {
+                        next.push(right);
+                        b = b.saturating_add(1);
+                    } else {
+                        next.push(left);
+                        a = a.saturating_add(1);
+                    }
+                }
+                if end <= start {
+                    break;
+                }
+                start = end;
+            }
+            order = next;
+            width = width.saturating_mul(2);
+        }
+        Ok(order)
+    }
+
+    /// Python's `in`.
+    pub fn contains(&mut self, container: Val, item: Val) -> Out<bool> {
+        match container {
+            Val::Text(own) => {
+                let Val::Text(what) = item else { return failed(b"only a text can be in a text") };
+                self.read(own.end.saturating_sub(own.start).saturating_mul(2))?;
+                Ok(chars::find(self.bytes(own), 0, self.bytes(what)).is_some())
+            }
+            Val::Dict(own) | Val::View(own, Part::Keys) => Ok(self.place(own, item)?.is_some()),
+            _ => {
+                let mut walk = Walk { of: container, at: 0 };
+                while let Some(own) = self.next(&mut walk)? {
+                    if self.same(own, item, 0)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    // ---- Parts of values
+
+    /// An index as Python counts it, from the end if it is negative.
+    fn from_end(index: i64, count: usize) -> Option<usize> {
+        if index >= 0 {
+            let at = index as usize;
+            return if at < count { Some(at) } else { None };
+        }
+        let back = index.unsigned_abs() as usize;
+        if back <= count { Some(count.wrapping_sub(back)) } else { None }
+    }
+
+    /// `of[at]`. What isn't there is undefined.
+    pub fn item(&mut self, of: Val, at: Val) -> Out<Val> {
+        let index = match at { Val::Int(own) => Some(own), Val::Bool(own) => Some(own as i64), _ => None };
+        match of {
+            Val::Missing | Val::Undefined => return failed(b"an item of an undefined value"),
+            Val::Dict(own) => if !matches!(at, Val::List(_) | Val::Dict(_)) {
+                if let Some(value) = self.value(own, at)? {
+                    return Ok(value);
+                }
+            },
+            Val::List(own) | Val::Tuple(own) => if let Some(index) = index {
+                let items = self.items(own);
+                return Ok(match Heap::from_end(index, items.len()) { Some(at) => items.get(at).copied().unwrap_or(Val::Undefined), None => Val::Undefined });
+            },
+            Val::Text(own) => if let Some(index) = index {
+                let count = self.length(of)?;
+                let Some(at) = Heap::from_end(index, count) else { return Ok(Val::Undefined) };
+                let bytes = self.bytes(own);
+                let (start, end) = (chars::place(bytes, at), chars::place(bytes, at.saturating_add(1)));
+                return Ok(Val::Text(self.within(own, start, end)));
+            },
+            Val::Range { start, stop, step } => if let Some(index) = index {
+                return Ok(match Heap::from_end(index, range_count(start, stop, step)) { Some(at) => Val::Int(range_item(start, step, at)), None => Val::Undefined });
+            },
+            _ => {}
+        }
+        if let Val::Text(name) = at {
+            let name = self.bytes(name).to_vec();
+            return Ok(self.attribute(of, &name)?.unwrap_or(Val::Undefined));
+        }
+        Ok(Val::Undefined)
+    }
+
+    /// What Python's `getattr` finds. The attributes of loops are the renderer's.
+    pub fn attribute(&mut self, of: Val, name: &[u8]) -> Out<Option<Val>> {
+        self.charge(1)?;
+        let kind = match of {
+            Val::Missing | Val::Undefined => return failed(b"a field of an undefined value"),
+            Val::Text(_) => Kind::Text,
+            Val::Dict(_) => Kind::Dict,
+            Val::List(_) => Kind::List,
+            Val::Tuple(_) => Kind::Tuple,
+            Val::Bool(_) | Val::Int(_) | Val::Float(_) | Val::Big(_) => Kind::Number,
+            Val::Space(own) => return Ok(self.named(own, name)),
+            Val::Range { .. } | Val::View(_, _) | Val::Macro(_) => return unsupported(b"a field of a range, a macro or a dict's items"),
+            _ => return Ok(None),
+        };
+        match attribute(kind, name) {
+            Known::Here(method) => {
+                self.take(64)?;
+                self.methods.push((of, method));
+                Ok(Some(Val::Method(self.methods.len() - 1)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `of.name`.
+    pub fn field(&mut self, of: Val, name: &[u8]) -> Out<Val> {
+        if let Some(own) = self.attribute(of, name)? {
+            return Ok(own);
+        }
+        if let Val::Dict(own) = of {
+            self.charge(self.entries(own).len())?;
+            return Ok(self.named(own, name).unwrap_or(Val::Undefined));
+        }
+        Ok(Val::Undefined)
+    }
+
+    /// `of[from:to:step]`.
+    pub fn cut(&mut self, of: Val, from: Val, to: Val, step: Val) -> Out<Val> {
+        let Some(step) = bound(step)? else { return self.cut_by(of, from, to, 1) };
+        self.cut_by(of, from, to, step)
+    }
+
+    fn cut_by(&mut self, of: Val, from: Val, to: Val, step: i64) -> Out<Val> {
+        if !matches!(of, Val::Text(_) | Val::List(_) | Val::Tuple(_) | Val::Range { .. }) {
+            return failed(b"a slice of a value that has none");
+        }
+        if step == 0 {
+            return failed(b"a slice with the step 0");
+        }
+        let count = signed(self.length(of)?);
+        // Python's rules: counted from the end if negative, and then held inside.
+        let (low, high) = if step > 0 { (0, count) } else { (-1, count.saturating_sub(1)) };
+        let start = match bound(from)? { Some(own) => held(own, count, low, high), None => if step > 0 { low } else { high } };
+        let stop = match bound(to)? { Some(own) => held(own, count, low, high), None => if step > 0 { high } else { low } };
+        let chosen = range_count(start, stop, step);
+        match of {
+            Val::Text(own) => {
+                self.read(own.end.saturating_sub(own.start))?;
+                if step == 1 {
+                    let bytes = self.bytes(own);
+                    let first = chars::place(bytes, unsigned(start));
+                    let last = if stop >= count { bytes.len() } else { chars::place(bytes, unsigned(stop)) };
+                    return Ok(Val::Text(if first < last { self.within(own, first, last) } else { self.within(own, 0, 0) }));
+                }
+                let mut places: Vec<usize> = Vec::new();
+                let mut at: usize = 0;
+                while let Some((_, next)) = chars::decode(self.bytes(own), at) {
+                    places.push(at);
+                    at = next;
+                }
+                places.push(at);
+                self.take(places.len().saturating_mul(8))?;
+                let mut ink = Ink::new();
+                for i in 0..chosen {
+                    let at = unsigned(range_item(start, step, i));
+                    if let (Some(&first), Some(&last)) = (places.get(at), places.get(at.saturating_add(1))) {
+                        let part = self.within(own, first, last);
+                        self.put(part, &mut ink)?;
+                    }
+                }
+                let kept = self.keep(ink)?;
+                Ok(Val::Text(Piece { buffer: kept.buffer, start: kept.start, end: kept.end, safe: own.safe }))
+            }
+            Val::Range { start: first, stop: _, step: by } => {
+                let Some(step) = by.checked_mul(step) else { return unsupported(b"a number that is too large") };
+                Ok(Val::Range { start: first.wrapping_add(by.wrapping_mul(start)), stop: first.wrapping_add(by.wrapping_mul(stop)), step })
+            }
+            Val::List(own) | Val::Tuple(own) => {
+                let mut items: Vec<Val> = Vec::new();
+                self.charge(chosen)?;
+                for i in 0..chosen {
+                    if let Some(&item) = self.items(own).get(unsigned(range_item(start, step, i))) {
+                        items.push(item);
+                    }
+                }
+                if let Val::List(_) = of { self.list(items) } else { self.tuple(items) }
+            }
+            _ => Ok(Val::Undefined),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Ways {
+    Less,
+    Same,
+    More,
+    /// One of them isn't a number.
+    None,
+}
+
+/// The names of variables whose text isn't the messages' but the model file's: `bos_token` and the like.
+pub fn is_trusted(name: &[u8]) -> bool {
+    name.ends_with(b"_token")
+}
+
+fn bound(val: Val) -> Out<Option<i64>> {
+    match val {
+        Val::None => Ok(None),
+        Val::Int(own) => Ok(Some(own)),
+        Val::Bool(own) => Ok(Some(own as i64)),
+        _ => failed(b"a slice whose ends aren't whole numbers"),
+    }
+}
+
+fn held(index: i64, count: i64, low: i64, high: i64) -> i64 {
+    let own = if index < 0 { index.saturating_add(count) } else { index };
+    own.max(low).min(high)
+}
+
+fn big_against(a: &[u8], b: &[u8]) -> Ways {
+    let (minus_a, minus_b) = (a.first() == Some(&b'-'), b.first() == Some(&b'-'));
+    if minus_a != minus_b {
+        return if minus_a { Ways::Less } else { Ways::More };
+    }
+    let is_less = if a.len() != b.len() { a.len() < b.len() } else { *a < *b };
+    if *a == *b { Ways::Same } else if is_less != minus_a { Ways::Less } else { Ways::More }
+}
+
+/// A whole number and a float, without rounding.
+fn whole_against(a: i64, b: crate::numbers::Real) -> Ways {
+    if b.is_nan() {
+        return Ways::None;
+    }
+    let limit = crate::numbers::real(0x43e0_0000_0000_0000);
+    if b >= limit {
+        return Ways::Less;
+    }
+    if b < -limit {
+        return Ways::More;
+    }
+    let whole: i64 = core::num::casts::FloatCast::cast(b.trunc());
+    if a != whole {
+        return if a < whole { Ways::Less } else { Ways::More };
+    }
+    let rest = b - b.trunc();
+    let zero = crate::numbers::real(0);
+    if rest > zero { Ways::Less } else if rest < zero { Ways::More } else { Ways::Same }
+}

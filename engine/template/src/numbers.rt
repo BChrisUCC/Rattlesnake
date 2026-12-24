@@ -1,0 +1,326 @@
+//! Reading and writing numbers as Python does.
+
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+use core::str::print_float::{ONES, f64_digits};
+
+pub type Real = MaybeNan<f64>;
+
+/// The most digits that Python reads as one whole number.
+pub const MOST_DIGITS: usize = 4300;
+
+const TENS: [u64; 20] = [
+    1, 10, 100, 1000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000, 100_000_000_000,
+    1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000, 1_000_000_000_000_000, 10_000_000_000_000_000,
+    100_000_000_000_000_000, 1_000_000_000_000_000_000, 10_000_000_000_000_000_000,
+];
+
+pub fn write_unsigned(number: u64, out: &mut Vec<u8>) {
+    let mut has_begun = false;
+    for i in 0..20usize {
+        let Some(&ten) = TENS.get(19 - i) else { return };
+        if ten == 0 {
+            return;
+        }
+        let digit = number / ten % 10;
+        if digit > 0 || has_begun || i == 19 {
+            has_begun = true;
+            out.push(b'0' + digit as u8);
+        }
+    }
+}
+
+pub fn write_signed(number: i64, out: &mut Vec<u8>) {
+    if number < 0 {
+        out.push(b'-');
+    }
+    write_unsigned(number.unsigned_abs(), out);
+}
+
+/// Writes a number with at least this many digits.
+pub fn write_padded(number: u64, digits: usize, out: &mut Vec<u8>) {
+    let mut own: Vec<u8> = Vec::new();
+    write_unsigned(number, &mut own);
+    let mut count = own.len();
+    while count < digits {
+        out.push(b'0');
+        count += 1;
+    }
+    out.extend_from_slice(&own);
+}
+
+/// Python's `repr` of a float: the fewest digits that are read back as the same number.
+pub fn write_float(bits: u64, out: &mut Vec<u8>) {
+    let value = f64::from_bits(bits);
+    if value.is_nan() {
+        out.extend_from_slice(b"nan");
+        return;
+    }
+    if bits >> 63 == 1 {
+        out.push(b'-');
+    }
+    let Some((digits, last)) = f64_digits(value) else {
+        out.extend_from_slice(b"inf");
+        return;
+    };
+    let mut own: Vec<u8> = Vec::new();
+    write_unsigned(digits, &mut own);
+    let mut zeros: usize = 0;
+    while own.len() > 1 && own.last() == Some(&b'0') {
+        own.pop();
+        zeros = zeros.wrapping_add(1);
+    }
+    if digits == 0 {
+        out.extend_from_slice(b"0.0");
+        return;
+    }
+    // The number is `own` with its point after `point - 1000` digits.
+    let point = (1000 + ONES).saturating_add(own.len()).saturating_add(zeros).saturating_sub(last);
+    if point > 1016 || point < 997 {
+        let first = match own.first() { Some(&first) => first, None => b'0' };
+        out.push(first);
+        let rest = match own.get(1..own.len()) { Some(rest) => rest, None => &[] };
+        if !rest.is_empty() {
+            out.push(b'.');
+            out.extend_from_slice(rest);
+        }
+        out.push(b'e');
+        if point > 1000 {
+            out.push(b'+');
+            write_padded(point.saturating_sub(1001) as u64, 2, out);
+        } else {
+            out.push(b'-');
+            write_padded(1001usize.saturating_sub(point) as u64, 2, out);
+        }
+    } else if point <= 1000 {
+        out.extend_from_slice(b"0.");
+        for _ in point..1000 {
+            out.push(b'0');
+        }
+        out.extend_from_slice(&own);
+    } else {
+        let whole = point - 1000;
+        if whole >= own.len() {
+            out.extend_from_slice(&own);
+            for _ in own.len()..whole {
+                out.push(b'0');
+            }
+            out.extend_from_slice(b".0");
+        } else {
+            let (before, after) = own.split_at(whole);
+            out.extend_from_slice(before);
+            out.push(b'.');
+            out.extend_from_slice(after);
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Drop)]
+pub enum Whole {
+    Small(i64),
+    /// The sign and the digits, without zeros in front.
+    Big(Vec<u8>),
+    /// It isn't a number.
+    Not,
+}
+
+/// The digits from here on, which may have single underscores between them, and the place after them.
+fn digits(text: &[u8], from: usize, out: &mut Vec<u8>) -> Option<usize>
+    requires { from ≤ length text.now }
+    ensures { (next : ℕ) → result ≡ Some next → (from < next) × (next ≤ length text.now) }
+{
+    let mut at = from;
+    let mut needs_digit = true;
+    while at < text.len() {
+        match text.get(at) {
+            Some(&byte) if byte >= b'0' && byte <= b'9' => {
+                out.push(byte);
+                needs_digit = false;
+            }
+            Some(&b'_') if !needs_digit => needs_digit = true,
+            _ => break,
+        }
+        at += 1;
+    }
+    if needs_digit || at == from { None } else { Some(at) }
+}
+
+/// A whole number of this sign.
+pub fn whole_of(is_negative: bool, digits: &[u8]) -> Whole {
+    let mut start: usize = 0;
+    while start < digits.len() && digits.get(start) == Some(&b'0') {
+        start += 1;
+    }
+    let digits = &digits[start..];
+    if digits.len() > MOST_DIGITS {
+        return Whole::Not;
+    }
+    let mut number: i64 = 0;
+    let mut fits = true;
+    for &digit in digits {
+        let step = digit.wrapping_sub(b'0') as i64;
+        let next = match number.checked_mul(10) {
+            Some(ten) => if is_negative { ten.checked_sub(step) } else { ten.checked_add(step) },
+            None => None,
+        };
+        match next {
+            Some(next) => number = next,
+            None => fits = false,
+        }
+    }
+    if fits {
+        return Whole::Small(number);
+    }
+    let mut own: Vec<u8> = Vec::new();
+    if is_negative {
+        own.push(b'-');
+    }
+    own.extend_from_slice(digits);
+    Whole::Big(own)
+}
+
+fn sign(text: &[u8], from: usize) -> (bool, usize)
+    requires { from ≤ length text.now }
+    ensures { (from ≤ result.1) × (result.1 ≤ length text.now) }
+{
+    match text.get(from) {
+        Some(&b'-') => (true, from + 1),
+        Some(&b'+') => (false, from + 1),
+        _ => (false, from),
+    }
+}
+
+/// Python's `int` of a text, in base 10.
+pub fn read_whole(text: &[u8]) -> Whole {
+    let start = crate::chars::skip_space(text, 0);
+    let (is_negative, first) = sign(text, start);
+    let mut own: Vec<u8> = Vec::new();
+    let Some(next) = digits(text, first, &mut own) else { return Whole::Not };
+    if crate::chars::skip_space(text, next) != text.len() {
+        return Whole::Not;
+    }
+    whole_of(is_negative, &own)
+}
+
+fn is_word(text: &[u8], word: &[u8]) -> bool {
+    text.eq_ignore_ascii_case(word)
+}
+
+/// Python's `float` of a text, as its bits.
+pub fn read_float(text: &[u8]) -> Option<u64> {
+    let start = crate::chars::skip_space(text, 0);
+    let (is_negative, first) = sign(text, start);
+    let end = crate::chars::end_without_space(text);
+    let Some(body) = text.get(first..end) else { return None };
+    let top: u64 = if is_negative { 1 << 63 } else { 0 };
+    if is_word(body, b"inf") || is_word(body, b"infinity") {
+        return Some(top | 0x7ff0_0000_0000_0000);
+    }
+    if is_word(body, b"nan") {
+        return Some(top | 0x7ff8_0000_0000_0000);
+    }
+    let mut own: Vec<u8> = Vec::new();
+    let mut at: usize = 0;
+    let mut has_digits = false;
+    if let Some(next) = digits(body, 0, &mut own) {
+        at = next;
+        has_digits = true;
+    }
+    if body.get(at) == Some(&b'.') {
+        own.push(b'.');
+        at = at.saturating_add(1);
+        if at <= body.len() {
+            if let Some(next) = digits(body, at, &mut own) {
+                at = next;
+                has_digits = true;
+            }
+        }
+    }
+    if !has_digits {
+        return None;
+    }
+    if body.get(at) == Some(&b'e') || body.get(at) == Some(&b'E') {
+        own.push(b'e');
+        at = at.saturating_add(1);
+        if at > body.len() {
+            return None;
+        }
+        let (is_small, first) = sign(body, at);
+        if is_small {
+            own.push(b'-');
+        }
+        let Some(next) = digits(body, first, &mut own) else { return None };
+        at = next;
+    }
+    if at != body.len() {
+        return None;
+    }
+    let Ok(plain) = core::str::from_utf8(&own) else { return None };
+    match plain.parse::<f64>() {
+        Ok(value) => Some(top | value.to_bits()),
+        Err(_) => None,
+    }
+}
+
+pub fn real(bits: u64) -> Real {
+    MaybeNan::new(f64::from_bits(bits))
+}
+
+/// The nearest float to a whole number.
+pub fn nearest(number: i64) -> Real {
+    number.cast()
+}
+
+/// A count as a signed number. None here comes near its end.
+pub fn signed(count: usize) -> i64 {
+    if count < 1 << 62 { count as i64 } else { 1 << 62 }
+}
+
+/// The count that a signed number stands for, or 0 below that.
+pub fn unsigned(number: i64) -> usize {
+    if number > 0 { number as usize } else { 0 }
+}
+
+/// The same number as a float, if it has no more bits than a float.
+pub fn real_of(number: i64) -> Option<Real> {
+    if number.unsigned_abs() > 1 << 53 {
+        return None;
+    }
+    Some(nearest(number))
+}
+
+/// 0 with the sign of this number.
+fn zero_like(value: Real) -> Real {
+    real(value.to_bits() >> 63 << 63)
+}
+
+/// Python's `//` and `%` of floats. The divisor isn't 0.
+pub fn divide_down(a: Real, b: Real) -> (Real, Real) {
+    let zero = MaybeNan::new(0.0);
+    let mut rest = a % b;
+    let mut quotient = (a - rest) / b;
+    if rest != zero {
+        if (b < zero) != (rest < zero) {
+            rest = rest + b;
+            quotient = quotient - MaybeNan::new(1.0);
+        }
+    } else {
+        rest = zero_like(b);
+    }
+    let mut down;
+    if quotient != zero {
+        down = quotient.floor();
+        if quotient - down > MaybeNan::new(0.5) {
+            down = down + MaybeNan::new(1.0);
+        }
+    } else {
+        down = zero_like(a / b);
+    }
+    (down, rest)
+}
+
+/// The whole part of a float, if it fits.
+pub fn cut(value: Real) -> Option<i64> {
+    let limit = MaybeNan::new(9.2e18);
+    if value < limit && value > -limit { Some(value.trunc().cast()) } else { None }
+}

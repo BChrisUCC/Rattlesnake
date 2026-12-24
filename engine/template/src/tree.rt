@@ -1,0 +1,287 @@
+//! A template once it is read: lists of expressions and statements that name each other by their places.
+
+/// A place that stands for nothing, such as an argument that isn't given.
+pub const NOTHING: usize = usize::MAX;
+
+/// A part of the template's own texts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Neighbors in one of the template's lists.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub struct Kids {
+    pub start: usize,
+    pub count: usize,
+}
+
+pub const NO_KIDS: Kids = Kids { start: 0, count: 0 };
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Math {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    DivideDown,
+    Rest,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Order {
+    Same,
+    Other,
+    Less,
+    LessOrSame,
+    More,
+    MoreOrSame,
+    In,
+    NotIn,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Filter {
+    Absolute,
+    Capitalize,
+    Default,
+    DictSort,
+    Escape,
+    First,
+    Float,
+    Indent,
+    Int,
+    Items,
+    Join,
+    Last,
+    Length,
+    List,
+    Lower,
+    Max,
+    Min,
+    Replace,
+    Reverse,
+    Safe,
+    Sort,
+    String,
+    Sum,
+    Title,
+    ToJson,
+    Trim,
+    Unique,
+    Upper,
+    // These four take another filter or a test, so they are `Expr::Each`.
+    Map,
+    Select,
+    Reject,
+    SelectAttr,
+    RejectAttr,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Test {
+    Boolean,
+    Callable,
+    Compare(Order),
+    Defined,
+    DivisibleBy,
+    Escaped,
+    Even,
+    False,
+    Float,
+    Integer,
+    Iterable,
+    Lower,
+    Mapping,
+    None,
+    Number,
+    Odd,
+    SameAs,
+    Sequence,
+    String,
+    True,
+    Undefined,
+    Upper,
+    /// Not a test: whether the value itself counts as true.
+    Truth,
+}
+
+/// What `map`, `select` and the like do to each item.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Each {
+    /// The arguments are the filter's own.
+    Filtered(Filter),
+    /// The arguments are the attribute and what stands in for a missing one.
+    Attribute,
+    /// Keeps the items for which the test gives this. The first argument is an attribute or nothing, and the test's follow.
+    Kept(Test, bool),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Expr {
+    None,
+    Bool(bool),
+    Int(i64),
+    /// The digits of a whole number that has no room in 64 bits.
+    Big(Span),
+    /// The bits of a float.
+    Float(u64),
+    Text(Span),
+    /// `up` functions out, in this slot. Until the names are resolved, both are `NOTHING`.
+    Name { name: usize, up: usize, slot: usize },
+    /// The text of the block that a filter is for.
+    Held,
+    List(Kids),
+    Tuple(Kids),
+    /// A key and its value by turns.
+    Dict(Kids),
+    Attr { of: usize, name: usize },
+    Item { of: usize, at: usize },
+    /// Three places: from, to and step.
+    Cut { of: usize, parts: Kids },
+    /// `named` has a name and a value by turns.
+    Call { of: usize, plain: Kids, named: Kids },
+    Filter { of: usize, which: Filter, args: Kids },
+    Test { of: usize, which: Test, args: Kids },
+    Each { of: usize, how: Each, args: Kids },
+    /// A filter or a test that jinja2 doesn't know either, but that stands in an `if`, so it only fails when it is reached.
+    Unknown(usize),
+    Not(usize),
+    Minus(usize),
+    Plus(usize),
+    And(usize, usize),
+    Or(usize, usize),
+    /// `rest` has the number of an order and what stands on its right by turns.
+    Compare { first: usize, rest: Kids },
+    Math { how: Math, left: usize, right: usize },
+    Join(Kids),
+    If { test: usize, then: usize, otherwise: usize },
+}
+
+/// How a scope finds the first value of one of its slots.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Load {
+    Missing,
+    /// It is given, as a parameter or a loop's variable.
+    Given,
+    /// The variable or global function with this name.
+    Global(usize),
+    /// What the name means outside.
+    Outer { up: usize, slot: usize },
+}
+
+/// What something is assigned to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Target {
+    Name { name: usize, slot: usize },
+    Field { space: usize, up: usize, slot: usize, name: usize },
+    /// Places in the list of targets.
+    Tuple(Kids),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Stmt {
+    Text(Span),
+    Show(usize),
+    /// `arms` has a test and the place of its body by turns.
+    If { arms: Kids, otherwise: Kids },
+    For(usize),
+    Set { target: usize, value: usize },
+    /// `filter` is `NOTHING` or an expression over `Held`.
+    SetBlock { target: usize, filter: usize, body: Kids, scope: Kids },
+    /// `sets` has a target and its value by turns.
+    With { sets: Kids, body: Kids, scope: Kids },
+    FilterBlock { filter: usize, body: Kids, scope: Kids },
+    /// Stores this macro in a slot.
+    Macro { slot: usize, which: usize },
+    /// The call gets this macro as its `caller`.
+    CallBlock { call: usize, which: usize },
+    /// Shows what this macro without parameters gives.
+    Generation(usize),
+    Break,
+    Continue,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub struct For {
+    pub target: usize,
+    pub items: usize,
+    pub body: Kids,
+    pub otherwise: Kids,
+    pub has_otherwise: bool,
+    /// `NOTHING` if every item counts.
+    pub test: usize,
+    /// The same target for the test, whose names are its own.
+    pub test_target: usize,
+    pub is_recursive: bool,
+    /// Where the `loop` variable is, or `NOTHING`.
+    pub loop_slot: usize,
+    pub scope: Kids,
+    pub test_scope: Kids,
+    pub otherwise_scope: Kids,
+    /// How many slots its function has, if it is recursive.
+    pub slots: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub struct Macro {
+    pub name: usize,
+    /// A name, its default or `NOTHING`, and its slot, for each parameter.
+    pub parameters: Kids,
+    pub body: Kids,
+    pub scope: Kids,
+    /// The slots of the special names, or `NOTHING`.
+    pub caller: usize,
+    pub named: usize,
+    pub rest: usize,
+    pub slots: usize,
+}
+
+/// A template that is ready to be rendered.
+#[derive(Clone, PartialEq, Eq, Debug, Drop)]
+pub struct Tree {
+    /// Every text and name.
+    pub pool: Vec<u8>,
+    pub names: Vec<Span>,
+    pub exprs: Vec<Expr>,
+    pub stmts: Vec<Stmt>,
+    /// Each statement's line.
+    pub lines: Vec<u32>,
+    pub kids: Vec<usize>,
+    pub bodies: Vec<Kids>,
+    pub targets: Vec<Target>,
+    pub fors: Vec<For>,
+    pub macros: Vec<Macro>,
+    /// The slot and the load of each scope's names.
+    pub loads: Vec<(usize, Load)>,
+    pub body: Kids,
+    pub scope: Kids,
+    pub slots: usize,
+}
+
+impl Tree {
+    pub fn text(&self, span: Span) -> &[u8] {
+        match self.pool.get(span.start..span.end) {
+            Some(text) => text,
+            None => &[],
+        }
+    }
+
+    pub fn name(&self, name: usize) -> &[u8] {
+        match self.names.get(name) {
+            Some(&span) => self.text(span),
+            None => &[],
+        }
+    }
+
+    pub fn kid(&self, kids: Kids, at: usize) -> usize {
+        if at >= kids.count {
+            return NOTHING;
+        }
+        match self.kids.get(kids.start.saturating_add(at)) {
+            Some(&kid) => kid,
+            None => NOTHING,
+        }
+    }
+}

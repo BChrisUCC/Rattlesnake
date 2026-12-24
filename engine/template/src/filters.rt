@@ -1,0 +1,709 @@
+//! The filters and tests, and calculating with values.
+
+use crate::chars;
+use crate::numbers::{Real, Whole, cut, divide_down, nearest, read_float, read_whole, real, real_of, signed, unsigned};
+use crate::texts::{self, Case, Sort, in_case, is_all, lines, places, strip};
+use crate::tree::{Filter, Math, Order, Test};
+use crate::trouble::{Out, failed, unsupported};
+use crate::values::{Heap, Ink, Number, Piece, Val, Walk, Ways};
+use crate::written::Json;
+
+pub fn argument(args: &[Val], at: usize) -> Val {
+    args.get(at).copied().unwrap_or(Val::Missing)
+}
+
+/// An argument that isn't given is this.
+fn or(val: Val, other: Val) -> Val {
+    if val == Val::Missing { other } else { val }
+}
+
+fn with_safe(piece: Piece, safe: bool) -> Piece {
+    Piece { buffer: piece.buffer, start: piece.start, end: piece.end, safe }
+}
+
+fn too_large<T>() -> Out<T> {
+    unsupported(b"a number that is too large")
+}
+
+impl Heap {
+    // ---- Calculating
+
+    fn numbers(&self, a: Val, b: Val) -> Out<Option<(Number, Number)>> {
+        match (self.as_number(a)?, self.as_number(b)?) {
+            (Some(a), Some(b)) => Ok(Some((a, b))),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn calculate(&mut self, how: Math, a: Val, b: Val) -> Out<Val> {
+        self.charge(1)?;
+        if let Some((one, two)) = self.numbers(a, b)? {
+            return match (one, two) {
+                (Number::Whole(one), Number::Whole(two)) => wholes(how, one, two),
+                (Number::Real(one), Number::Real(two)) => reals(how, one, two),
+                (Number::Whole(one), Number::Real(two)) => reals(how, nearest(one), two),
+                (Number::Real(one), Number::Whole(two)) => reals(how, one, nearest(two)),
+            };
+        }
+        match (how, a, b) {
+            (Math::Add, Val::Text(a), Val::Text(b)) => {
+                if a.safe || b.safe {
+                    let one = self.escaped(a)?;
+                    let two = self.escaped(b)?;
+                    return Ok(Val::Text(with_safe(self.joined(one, two)?, true)));
+                }
+                Ok(Val::Text(self.joined(a, b)?))
+            }
+            (Math::Add, Val::List(a), Val::List(b)) => {
+                let items = self.both(a, b)?;
+                self.list(items)
+            }
+            (Math::Add, Val::Tuple(a), Val::Tuple(b)) => {
+                let items = self.both(a, b)?;
+                self.tuple(items)
+            }
+            (Math::Multiply, Val::Text(_) | Val::List(_) | Val::Tuple(_), Val::Int(_) | Val::Bool(_)) => self.repeated(a, b),
+            (Math::Multiply, Val::Int(_) | Val::Bool(_), Val::Text(_) | Val::List(_) | Val::Tuple(_)) => self.repeated(b, a),
+            (Math::Rest, Val::Text(_), _) => unsupported(b"the operator % on a text"),
+            (_, Val::Missing | Val::Undefined, _) | (_, _, Val::Missing | Val::Undefined) => failed(b"calculating with an undefined value"),
+            _ => failed(b"an operator between values that don't have it"),
+        }
+    }
+
+    fn both(&mut self, a: usize, b: usize) -> Out<Vec<Val>> {
+        let mut own = self.items(a).to_vec();
+        own.extend_from_slice(self.items(b));
+        self.charge(own.len())?;
+        Ok(own)
+    }
+
+    fn repeated(&mut self, of: Val, by: Val) -> Out<Val> {
+        let count = match by { Val::Int(own) => unsigned(own), Val::Bool(own) => own as usize, _ => 0 };
+        match of {
+            Val::Text(piece) => {
+                let mut ink = Ink::new();
+                if piece.start < piece.end {
+                    for _ in 0..count {
+                        self.put(piece, &mut ink)?;
+                    }
+                }
+                Ok(Val::Text(with_safe(self.keep(ink)?, piece.safe)))
+            }
+            Val::List(own) | Val::Tuple(own) => {
+                let items = self.items(own).to_vec();
+                self.take(items.len().saturating_mul(count).saturating_mul(32))?;
+                let mut all: Vec<Val> = Vec::new();
+                if !items.is_empty() {
+                    for _ in 0..count {
+                        all.extend_from_slice(&items);
+                    }
+                }
+                if let Val::List(_) = of { self.list(all) } else { self.tuple(all) }
+            }
+            _ => Ok(Val::Undefined),
+        }
+    }
+
+    pub fn negated(&mut self, of: Val, is_minus: bool) -> Out<Val> {
+        match self.as_number(of)? {
+            Some(Number::Whole(own)) => if !is_minus { Ok(Val::Int(own)) } else {
+                match own.checked_neg() { Some(own) => Ok(Val::Int(own)), None => too_large() }
+            },
+            Some(Number::Real(own)) => Ok(Val::Float(if is_minus { own.to_bits() ^ 1 << 63 } else { own.to_bits() })),
+            None => failed(b"the sign of a value that isn't a number"),
+        }
+    }
+
+    pub fn compare(&mut self, order: Order, a: Val, b: Val) -> Out<bool> {
+        match order {
+            Order::Same => return self.same(a, b, 0),
+            Order::Other => return Ok(!self.same(a, b, 0)?),
+            Order::In => return self.contains(b, a),
+            Order::NotIn => return Ok(!self.contains(b, a)?),
+            _ => {}
+        }
+        let ways = self.order(a, b, 0)?;
+        Ok(match order {
+            Order::Less => ways == Ways::Less,
+            Order::LessOrSame => ways == Ways::Less || ways == Ways::Same,
+            Order::More => ways == Ways::More,
+            _ => ways == Ways::More || ways == Ways::Same,
+        })
+    }
+
+    // ---- Texts
+
+    /// The text with HTML's characters written as names, unless it is Python's `Markup` already.
+    pub fn escaped(&mut self, piece: Piece) -> Out<Piece> {
+        if piece.safe {
+            return Ok(piece);
+        }
+        let mut ink = Ink::new();
+        self.take(piece.end.saturating_sub(piece.start).saturating_mul(2))?;
+        for (i, &byte) in self.bytes(piece).iter().enumerate() {
+            let is_user = self.is_user(piece, i);
+            match byte {
+                b'&' => ink.add(b"&amp;", is_user),
+                b'<' => ink.add(b"&lt;", is_user),
+                b'>' => ink.add(b"&gt;", is_user),
+                b'\'' => ink.add(b"&#39;", is_user),
+                b'"' => ink.add(b"&#34;", is_user),
+                _ => ink.push(byte, is_user),
+            }
+        }
+        Ok(with_safe(self.keep(ink)?, true))
+    }
+
+    pub fn in_case(&mut self, piece: Piece, case: Case) -> Out<Val> {
+        self.take(piece.end.saturating_sub(piece.start).saturating_mul(8))?;
+        let ink = match self.buffers.get(piece.buffer) { Some(from) => in_case(from, piece.start, piece.end, case), None => Ink::new() };
+        Ok(Val::Text(with_safe(self.keep(ink)?, piece.safe)))
+    }
+
+    /// Counts the steps of looking for a text in another one.
+    pub fn search(&mut self, text: Piece, what: Piece) -> Out<()> {
+        let (length, other) = (text.end.saturating_sub(text.start), what.end.saturating_sub(what.start));
+        self.read(length.saturating_mul((other / 64).saturating_add(1)))
+    }
+
+    pub fn replaced(&mut self, text: Piece, old: Piece, new: Piece, most: usize) -> Out<Piece> {
+        self.search(text, old)?;
+        let found = places(self.bytes(text), self.bytes(old), most);
+        if found.is_empty() {
+            return Ok(text);
+        }
+        self.take(found.len().saturating_mul(8))?;
+        let mut ink = Ink::new();
+        let mut at: usize = 0;
+        for &place in &found {
+            self.put(self.within(text, at, place), &mut ink)?;
+            self.put(new, &mut ink)?;
+            at = place.saturating_add(old.end.saturating_sub(old.start));
+        }
+        self.put(self.within(text, at, text.end.saturating_sub(text.start)), &mut ink)?;
+        self.keep(ink)
+    }
+
+    pub fn stripped(&mut self, text: Piece, which: Val, left: bool, right: bool) -> Out<Val> {
+        self.read(text.end.saturating_sub(text.start))?;
+        let (start, end) = match which {
+            Val::Missing | Val::None => strip(self.bytes(text), None, left, right),
+            Val::Text(which) => {
+                self.search(text, which)?;
+                strip(self.bytes(text), Some(self.bytes(which)), left, right)
+            }
+            _ => return failed(b"stripping what isn't a text"),
+        };
+        Ok(Val::Text(self.within(text, start, end)))
+    }
+
+    /// The items as texts with another one between them.
+    pub fn join(&mut self, between: Piece, items: Val) -> Out<Piece> {
+        let mut ink = Ink::new();
+        let mut walk = Walk { of: items, at: 0 };
+        let mut is_first = true;
+        while let Some(item) = self.next(&mut walk)? {
+            if !is_first {
+                self.put(between, &mut ink)?;
+            }
+            is_first = false;
+            self.show(item, &mut ink)?;
+        }
+        self.keep(ink)
+    }
+
+    fn indented(&mut self, val: Val, args: &[Val]) -> Out<Val> {
+        let Val::Text(text) = val else { return failed(b"indenting a value that isn't a text") };
+        let indent = match or(argument(args, 0), Val::Int(4)) {
+            Val::Text(own) => own,
+            width => {
+                let Val::Text(space) = self.own(b" ")? else { return Ok(val) };
+                if !matches!(width, Val::Int(_) | Val::Bool(_)) {
+                    return failed(b"the width of indent");
+                }
+                let Val::Text(own) = self.repeated(Val::Text(space), width)? else { return Ok(val) };
+                own
+            }
+        };
+        let (is_first, is_blank) = (self.truth(argument(args, 1)), self.truth(argument(args, 2)));
+        let Val::Text(line) = self.own(b"\n")? else { return Ok(val) };
+        let whole = self.joined(text, line)?;
+        let parts = lines(self.bytes(whole), false);
+        self.take(parts.len().saturating_mul(16))?;
+        let mut ink = Ink::new();
+        if is_first {
+            self.put(indent, &mut ink)?;
+        }
+        for (i, &(start, end)) in parts.iter().enumerate() {
+            if i > 0 {
+                self.put(line, &mut ink)?;
+                if is_blank || start < end {
+                    self.put(indent, &mut ink)?;
+                }
+            }
+            self.put(self.within(whole, start, end), &mut ink)?;
+        }
+        Ok(Val::Text(with_safe(self.keep(ink)?, text.safe)))
+    }
+
+    // ---- Items by an attribute
+
+    /// The parts of an attribute's name, such as `function.name`.
+    pub fn path(&mut self, attribute: Val) -> Out<Vec<Val>> {
+        let mut own: Vec<Val> = Vec::new();
+        match attribute {
+            Val::Missing | Val::None => {}
+            Val::Text(piece) => for (start, end) in texts::split(self.bytes(piece), b".", usize::MAX, false) {
+                let part = self.within(piece, start, end);
+                let bytes = self.bytes(part);
+                let mut is_index = !bytes.is_empty();
+                for &byte in bytes {
+                    if !byte.is_ascii_digit() {
+                        is_index = false;
+                    }
+                }
+                own.push(match read_whole(if is_index { bytes } else { b"" }) { Whole::Small(index) => Val::Int(index), _ => Val::Text(part) });
+            },
+            _ => own.push(attribute),
+        }
+        Ok(own)
+    }
+
+    pub fn follow(&mut self, item: Val, path: &[Val], default: Val) -> Out<Val> {
+        let mut own = item;
+        for &part in path {
+            own = self.item(own, part)?;
+            if own == Val::Undefined && default != Val::None && default != Val::Missing {
+                own = default;
+            }
+        }
+        Ok(own)
+    }
+
+    fn sort_key(&mut self, item: Val, path: &[Val], is_exact: bool) -> Out<Val> {
+        let own = self.follow(item, path, Val::None)?;
+        match own { Val::Text(piece) if !is_exact => self.in_case(piece, Case::Lower), _ => Ok(own) }
+    }
+
+    fn sort(&mut self, val: Val, args: &[Val]) -> Out<Val> {
+        let (is_reversed, is_exact) = (self.truth(argument(args, 0)), self.truth(argument(args, 1)));
+        let mut paths: Vec<Vec<Val>> = Vec::new();
+        match argument(args, 2) {
+            Val::Text(piece) => for (start, end) in texts::split(self.bytes(piece), b",", usize::MAX, false) {
+                let path = self.path(Val::Text(self.within(piece, start, end)))?;
+                paths.push(path);
+            },
+            other => {
+                let path = self.path(other)?;
+                paths.push(path);
+            }
+        }
+        let items = self.all(val)?;
+        let mut keys: Vec<Val> = Vec::new();
+        for &item in &items {
+            let mut parts: Vec<Val> = Vec::new();
+            for path in &paths {
+                parts.push(self.sort_key(item, path, is_exact)?);
+            }
+            keys.push(self.list(parts)?);
+        }
+        let order = self.sorted(&keys, is_reversed)?;
+        self.picked(&items, &order)
+    }
+
+    fn picked(&mut self, items: &[Val], order: &[usize]) -> Out<Val> {
+        let mut own: Vec<Val> = Vec::new();
+        for &place in order {
+            own.push(argument(items, place));
+        }
+        self.list(own)
+    }
+
+    fn dict_sorted(&mut self, val: Val, args: &[Val]) -> Out<Val> {
+        let is_exact = self.truth(argument(args, 0));
+        let by_value = match argument(args, 1) {
+            Val::Missing => false,
+            Val::Text(by) if *self.bytes(by) == *b"key" => false,
+            Val::Text(by) if *self.bytes(by) == *b"value" => true,
+            _ => return failed(b"dictsort goes by key or value"),
+        };
+        let is_reversed = self.truth(argument(args, 2));
+        let Val::Dict(dict) = val else { return failed(b"dictsort of a value that isn't a dict") };
+        let mut items: Vec<Val> = Vec::new();
+        let mut keys: Vec<Val> = Vec::new();
+        for (key, value) in self.entries(dict).to_vec() {
+            keys.push(self.sort_key(if by_value { value } else { key }, &[], is_exact)?);
+            items.push(self.pair(key, value)?);
+        }
+        let order = self.sorted(&keys, is_reversed)?;
+        self.picked(&items, &order)
+    }
+
+    fn extreme(&mut self, val: Val, args: &[Val], is_max: bool) -> Out<Val> {
+        let is_exact = self.truth(argument(args, 0));
+        let path = self.path(argument(args, 1))?;
+        let items = self.all(val)?;
+        let Some(&first) = items.first() else { return Ok(Val::Undefined) };
+        let mut best = first;
+        let mut key = self.sort_key(first, &path, is_exact)?;
+        for i in 1..items.len() {
+            let item = argument(&items, i);
+            let own = self.sort_key(item, &path, is_exact)?;
+            let ways = if is_max { self.less(key, own, 0)? } else { self.less(own, key, 0)? };
+            if ways {
+                best = item;
+                key = own;
+            }
+        }
+        Ok(best)
+    }
+
+    fn unique(&mut self, val: Val, args: &[Val]) -> Out<Val> {
+        let is_exact = self.truth(argument(args, 0));
+        let path = self.path(argument(args, 1))?;
+        let seen = self.dict(Vec::new())?;
+        let mut own: Vec<Val> = Vec::new();
+        for item in self.all(val)? {
+            let key = self.sort_key(item, &path, is_exact)?;
+            if self.place(seen, key)?.is_none() {
+                self.insert(seen, key, Val::None)?;
+                own.push(item);
+            }
+        }
+        self.stream(own, None)
+    }
+
+    /// Python's `sum`, which keeps what floats lose.
+    fn sum(&mut self, val: Val, args: &[Val]) -> Out<Val> {
+        let path = self.path(argument(args, 0))?;
+        let mut total = or(argument(args, 1), Val::Int(0));
+        if let Val::Text(_) = total {
+            return failed(b"sum of texts");
+        }
+        let zero = real(0);
+        let mut lost: Real = zero;
+        let mut walk = Walk { of: val, at: 0 };
+        while let Some(item) = self.next(&mut walk)? {
+            let item = self.follow(item, &path, Val::None)?;
+            if let (Val::Float(sum), Val::Float(next)) = (total, item) {
+                let (sum, next) = (real(sum), real(next));
+                let both = sum + next;
+                lost = lost + if sum.abs() >= next.abs() { (sum - both) + next } else { (next - both) + sum };
+                total = Val::Float(both.to_bits());
+                continue;
+            }
+            if !matches!((total, item), (Val::Float(_), Val::Int(_) | Val::Bool(_))) {
+                total = with_lost(total, lost);
+                lost = zero;
+            }
+            total = self.calculate(Math::Add, total, item)?;
+        }
+        Ok(with_lost(total, lost))
+    }
+
+    fn reversed(&mut self, val: Val) -> Out<Val> {
+        if let Val::Text(_) = val {
+            return self.cut(val, Val::None, Val::None, Val::Int(-1));
+        }
+        let mut items = self.all(val)?;
+        items.reverse();
+        if let Val::Stream(_) = val { self.list(items) } else { self.stream(items, None) }
+    }
+
+    fn last(&mut self, val: Val) -> Out<Val> {
+        match val {
+            Val::Stream(_) => failed(b"the last item of what can only be taken from the front"),
+            Val::Text(_) | Val::List(_) | Val::Tuple(_) | Val::Range { .. } => self.item(val, Val::Int(-1)),
+            _ => Ok(self.all(val)?.last().copied().unwrap_or(Val::Undefined)),
+        }
+    }
+
+    fn to_int(&mut self, val: Val, default: Val) -> Out<Val> {
+        match val {
+            Val::Bool(own) => Ok(Val::Int(own as i64)),
+            Val::Int(_) | Val::Big(_) => Ok(val),
+            Val::Float(bits) => {
+                if bits << 1 == 0xffe0_0000_0000_0000 {
+                    return failed(b"int of an infinite number");
+                }
+                self.whole_part(bits, default)
+            }
+            Val::Text(piece) => {
+                self.read(piece.end.saturating_sub(piece.start))?;
+                match read_whole(self.bytes(piece)) {
+                    Whole::Small(own) => return Ok(Val::Int(own)),
+                    Whole::Big(digits) => {
+                        let mut ink = Ink::new();
+                        ink.add(&digits, false);
+                        return Ok(Val::Big(self.keep(ink)?));
+                    }
+                    Whole::Not => {}
+                }
+                match read_float(self.bytes(piece)) { Some(bits) => self.whole_part(bits, default), None => Ok(default) }
+            }
+            Val::Missing | Val::Undefined => failed(b"int of an undefined value"),
+            _ => Ok(default),
+        }
+    }
+
+    fn whole_part(&self, bits: u64, default: Val) -> Out<Val> {
+        // Numbers that aren't finite have every bit of the power.
+        if bits >> 52 & 0x7ff == 0x7ff {
+            return Ok(default);
+        }
+        match cut(real(bits)) { Some(own) => Ok(Val::Int(own)), None => too_large() }
+    }
+
+    fn to_float(&mut self, val: Val, default: Val) -> Out<Val> {
+        match val {
+            Val::Bool(own) => Ok(Val::Float(nearest(own as i64).to_bits())),
+            Val::Int(own) => Ok(Val::Float(nearest(own).to_bits())),
+            Val::Float(_) => Ok(val),
+            Val::Big(piece) | Val::Text(piece) => {
+                self.read(piece.end.saturating_sub(piece.start))?;
+                Ok(match read_float(self.bytes(piece)) { Some(bits) => Val::Float(bits), None => default })
+            }
+            Val::Missing | Val::Undefined => failed(b"float of an undefined value"),
+            _ => Ok(default),
+        }
+    }
+
+    fn to_json(&mut self, val: Val, args: &[Val]) -> Out<Val> {
+        let indent = match argument(args, 1) {
+            Val::Missing | Val::None => None,
+            Val::Text(own) => Some(own),
+            width => {
+                let Val::Int(_) | Val::Bool(_) = width else { return failed(b"the indent of tojson") };
+                let space = self.own(b" ")?;
+                match self.repeated(space, width)? { Val::Text(own) => Some(own), _ => None }
+            }
+        };
+        let (mut comma, mut colon) = (self.own(if indent.is_some() { b"," } else { b", " })?, self.own(b": ")?);
+        if !matches!(argument(args, 2), Val::Missing | Val::None) {
+            let parts = self.all(argument(args, 2))?;
+            if parts.len() != 2 {
+                return failed(b"the separators of tojson");
+            }
+            comma = argument(&parts, 0);
+            colon = argument(&parts, 1);
+        }
+        let (Val::Text(comma), Val::Text(colon)) = (comma, colon) else { return failed(b"the separators of tojson") };
+        let how = Json { only_ascii: self.truth(argument(args, 0)), indent, comma, colon, sorts: self.truth(argument(args, 3)) };
+        let mut ink = Ink::new();
+        self.json(val, how, &mut ink, 0)?;
+        Ok(Val::Text(self.keep(ink)?))
+    }
+
+    /// A filter with its arguments in the order of its parameters. Those that aren't given are `Missing`.
+    pub fn filter(&mut self, which: Filter, val: Val, args: &[Val]) -> Out<Val> {
+        self.charge(1)?;
+        let val = or(val, Val::Undefined);
+        match which {
+            Filter::Absolute => return match self.as_number(val)? {
+                Some(Number::Whole(own)) => match own.checked_abs() { Some(own) => Ok(Val::Int(own)), None => too_large() },
+                Some(Number::Real(own)) => Ok(Val::Float(own.to_bits() & !(1 << 63))),
+                None => failed(b"abs of a value that isn't a number"),
+            },
+            Filter::Capitalize | Filter::Lower | Filter::Title | Filter::Upper => {
+                let text = self.soft_text(val)?;
+                let case = match which {
+                    Filter::Capitalize => Case::Capitalize, Filter::Lower => Case::Lower, Filter::Title => Case::TitleFilter, _ => Case::Upper,
+                };
+                let own = self.in_case(text, case)?;
+                let Val::Text(piece) = own else { return Ok(own) };
+                return Ok(Val::Text(with_safe(piece, piece.safe && which != Filter::Title)));
+            }
+            Filter::Default => {
+                let is_default = val == Val::Undefined || self.truth(argument(args, 1)) && !self.truth(val);
+                if !is_default {
+                    return Ok(val);
+                }
+                return Ok(match argument(args, 0) { Val::Missing => Val::Text(crate::values::EMPTY), own => own });
+            }
+            Filter::DictSort => return self.dict_sorted(val, args),
+            Filter::Escape => {
+                let text = self.soft_text(val)?;
+                return Ok(Val::Text(self.escaped(text)?));
+            }
+            Filter::Safe => {
+                let text = self.text(val)?;
+                return Ok(Val::Text(with_safe(text, true)));
+            }
+            Filter::String => return Ok(Val::Text(self.soft_text(val)?)),
+            Filter::First => {
+                let mut walk = Walk { of: val, at: 0 };
+                return Ok(self.next(&mut walk)?.unwrap_or(Val::Undefined));
+            }
+            Filter::Last => return self.last(val),
+            Filter::Length => return Ok(Val::Int(signed(self.length(val)?))),
+            Filter::Float => return self.to_float(val, or(argument(args, 0), Val::Float(0))),
+            Filter::Int => return self.to_int(val, or(argument(args, 0), Val::Int(0))),
+            _ => {}
+        }
+        match which {
+            Filter::Indent => return self.indented(val, args),
+            Filter::Items => {
+                if val == Val::Undefined {
+                    return self.stream(Vec::new(), None);
+                }
+                let Val::Dict(own) = val else {
+                    let trouble = crate::trouble::TemplateError::new(crate::trouble::Reason::Failed, b"items of a value that isn't a dict");
+                    return self.stream(Vec::new(), Some(trouble));
+                };
+                let items = self.all(Val::View(own, crate::values::Part::Items))?;
+                return self.stream(items, None);
+            }
+            Filter::Join => {
+                let between = self.text(or(argument(args, 0), Val::Text(crate::values::EMPTY)))?;
+                let attribute = argument(args, 1);
+                if matches!(attribute, Val::Missing | Val::None) {
+                    return Ok(Val::Text(self.join(between, val)?));
+                }
+                let path = self.path(attribute)?;
+                let mut items: Vec<Val> = Vec::new();
+                for item in self.all(val)? {
+                    items.push(self.follow(item, &path, Val::None)?);
+                }
+                let items = self.list(items)?;
+                return Ok(Val::Text(self.join(between, items)?));
+            }
+            Filter::List => {
+                let items = self.all(val)?;
+                return self.list(items);
+            }
+            Filter::Max => return self.extreme(val, args, true),
+            Filter::Min => return self.extreme(val, args, false),
+            Filter::Replace => {
+                let text = self.text(val)?;
+                let old = self.text(argument(args, 0))?;
+                let new = self.text(argument(args, 1))?;
+                let most = match argument(args, 2) {
+                    Val::Missing | Val::None => usize::MAX,
+                    Val::Int(own) => if own < 0 { usize::MAX } else { unsigned(own) },
+                    Val::Bool(own) => own as usize,
+                    _ => return failed(b"the count of replace"),
+                };
+                return Ok(Val::Text(self.replaced(text, old, new, most)?));
+            }
+            Filter::Reverse => return self.reversed(val),
+            Filter::Sort => return self.sort(val, args),
+            Filter::Sum => return self.sum(val, args),
+            Filter::ToJson => return self.to_json(val, args),
+            Filter::Trim => {
+                let text = self.soft_text(val)?;
+                return self.stripped(text, argument(args, 0), true, true);
+            }
+            Filter::Unique => return self.unique(val, args),
+            _ => unsupported(b"this filter in this place"),
+        }
+    }
+
+    pub fn test(&mut self, which: Test, val: Val, args: &[Val]) -> Out<bool> {
+        self.charge(1)?;
+        let val = or(val, Val::Undefined);
+        Ok(match which {
+            Test::Truth => self.truth(val),
+            Test::Defined => val != Val::Undefined,
+            Test::Undefined => val == Val::Undefined,
+            Test::None => val == Val::None,
+            Test::Boolean => matches!(val, Val::Bool(_)),
+            Test::True => val == Val::Bool(true),
+            Test::False => val == Val::Bool(false),
+            Test::Integer => matches!(val, Val::Int(_) | Val::Big(_)),
+            Test::Float => matches!(val, Val::Float(_)),
+            Test::Number => matches!(val, Val::Bool(_) | Val::Int(_) | Val::Big(_) | Val::Float(_)),
+            Test::String => matches!(val, Val::Text(_)),
+            Test::Mapping => matches!(val, Val::Dict(_)),
+            Test::Sequence => matches!(val, Val::Undefined | Val::Text(_) | Val::List(_) | Val::Tuple(_) | Val::Dict(_) | Val::Range { .. }),
+            Test::Iterable => matches!(
+                val,
+                Val::Undefined | Val::Text(_) | Val::List(_) | Val::Tuple(_) | Val::Dict(_) | Val::Range { .. } | Val::View(_, _) | Val::Stream(_) | Val::Loop(_)
+            ),
+            Test::Callable => matches!(val, Val::Undefined | Val::Macro(_) | Val::Loop(_) | Val::Global(_) | Val::Method(_)),
+            Test::Escaped => matches!(val, Val::Text(Piece { safe: true, .. })),
+            Test::Odd | Test::Even => {
+                let rest = self.calculate(Math::Rest, val, Val::Int(2))?;
+                self.same(rest, Val::Int(if which == Test::Odd { 1 } else { 0 }), 0)?
+            }
+            Test::DivisibleBy => {
+                let rest = self.calculate(Math::Rest, val, argument(args, 0))?;
+                self.same(rest, Val::Int(0), 0)?
+            }
+            Test::SameAs => return self.is_same(val, argument(args, 0)),
+            Test::Compare(order) => return self.compare(order, val, argument(args, 0)),
+            Test::Lower | Test::Upper => {
+                let text = self.text(val)?;
+                self.read(text.end.saturating_sub(text.start))?;
+                is_all(self.bytes(text), if which == Test::Lower { Sort::Lower } else { Sort::Upper })
+            }
+        })
+    }
+
+    /// Python's `is`, where the language says what it gives.
+    fn is_same(&self, a: Val, b: Val) -> Out<bool> {
+        match (a, b) {
+            (Val::Int(a), Val::Int(b)) if a == b && (a < -5 || a > 256) => unsupported(b"sameas of large numbers"),
+            (Val::Text(_), Val::Text(_)) | (Val::Float(_), Val::Float(_)) | (Val::Big(_), Val::Big(_)) => unsupported(b"sameas of texts or floats"),
+            _ => Ok(a == b),
+        }
+    }
+}
+
+fn with_lost(total: Val, lost: Real) -> Val {
+    let Val::Float(sum) = total else { return total };
+    // Only what is finite and isn't 0 is added.
+    if lost == real(0) || lost.to_bits() >> 52 & 0x7ff == 0x7ff { total } else { Val::Float((real(sum) + lost).to_bits()) }
+}
+
+fn wholes(how: Math, a: i64, b: i64) -> Out<Val> {
+    if b == 0 && matches!(how, Math::Divide | Math::DivideDown | Math::Rest) {
+        return failed(b"division by zero");
+    }
+    let result = match how {
+        Math::Add => a.checked_add(b),
+        Math::Subtract => a.checked_sub(b),
+        Math::Multiply => a.checked_mul(b),
+        Math::Divide => {
+            let (Some(a), Some(b)) = (real_of(a), real_of(b)) else { return too_large() };
+            return Ok(Val::Float((a / b).to_bits()));
+        }
+        Math::DivideDown | Math::Rest => {
+            let (Some(quotient), Some(rest)) = (a.checked_div(b), a.checked_rem(b)) else { return too_large() };
+            // Python rounds down, so that the rest has the sign of the divisor.
+            let is_down = rest != 0 && (rest < 0) != (b < 0);
+            Some(match (how == Math::Rest, is_down) {
+                (true, true) => rest.wrapping_add(b),
+                (true, false) => rest,
+                (false, true) => quotient.wrapping_sub(1),
+                (false, false) => quotient,
+            })
+        }
+    };
+    match result { Some(own) => Ok(Val::Int(own)), None => too_large() }
+}
+
+fn reals(how: Math, a: Real, b: Real) -> Out<Val> {
+    if b == real(0) && matches!(how, Math::Divide | Math::DivideDown | Math::Rest) {
+        return failed(b"division by zero");
+    }
+    let own = match how {
+        Math::Add => a + b,
+        Math::Subtract => a - b,
+        Math::Multiply => a * b,
+        Math::Divide => a / b,
+        Math::DivideDown => {
+            let (down, _) = divide_down(a, b);
+            down
+        }
+        Math::Rest => {
+            let (_, rest) = divide_down(a, b);
+            rest
+        }
+    };
+    Ok(Val::Float(own.to_bits()))
+}
+
+/// How many characters a text has in front of a place.
+pub fn index_of(text: &[u8], place: usize) -> usize {
+    match text.get(0..place) { Some(before) => chars::count(before), None => 0 }
+}

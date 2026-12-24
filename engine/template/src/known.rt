@@ -1,0 +1,221 @@
+//! The filters, tests and methods that are here, by name, and those that Jinja has but that aren't.
+
+use crate::tree::{Filter, Order, Test};
+
+const FILTERS: [(&str, Filter); 36] = [
+    ("abs", Filter::Absolute), ("capitalize", Filter::Capitalize), ("count", Filter::Length), ("d", Filter::Default),
+    ("default", Filter::Default), ("dictsort", Filter::DictSort), ("e", Filter::Escape), ("escape", Filter::Escape),
+    ("first", Filter::First), ("float", Filter::Float), ("indent", Filter::Indent), ("int", Filter::Int), ("items", Filter::Items),
+    ("join", Filter::Join), ("last", Filter::Last), ("length", Filter::Length), ("list", Filter::List), ("lower", Filter::Lower),
+    ("map", Filter::Map), ("max", Filter::Max), ("min", Filter::Min), ("reject", Filter::Reject), ("rejectattr", Filter::RejectAttr),
+    ("replace", Filter::Replace), ("reverse", Filter::Reverse), ("safe", Filter::Safe), ("select", Filter::Select),
+    ("selectattr", Filter::SelectAttr), ("sort", Filter::Sort), ("string", Filter::String), ("sum", Filter::Sum),
+    ("title", Filter::Title), ("tojson", Filter::ToJson), ("trim", Filter::Trim), ("unique", Filter::Unique), ("upper", Filter::Upper),
+];
+
+/// Filters of jinja2 that aren't here. A template with one is refused.
+const OTHER_FILTERS: [&str; 19] = [
+    "attr", "batch", "center", "filesizeformat", "forceescape", "format", "groupby", "pprint", "random", "round", "slice",
+    "striptags", "truncate", "urlencode", "urlize", "wordcount", "wordwrap", "xmlattr", "_",
+];
+
+const TESTS: [(&str, Test); 38] = [
+    ("boolean", Test::Boolean), ("callable", Test::Callable), ("defined", Test::Defined), ("divisibleby", Test::DivisibleBy),
+    ("escaped", Test::Escaped), ("even", Test::Even), ("false", Test::False), ("float", Test::Float), ("integer", Test::Integer),
+    ("iterable", Test::Iterable), ("lower", Test::Lower), ("mapping", Test::Mapping), ("none", Test::None),
+    ("number", Test::Number), ("odd", Test::Odd), ("sameas", Test::SameAs), ("sequence", Test::Sequence), ("string", Test::String),
+    ("true", Test::True), ("undefined", Test::Undefined), ("upper", Test::Upper), ("in", Test::Compare(Order::In)),
+    ("==", Test::Compare(Order::Same)), ("eq", Test::Compare(Order::Same)), ("equalto", Test::Compare(Order::Same)),
+    ("!=", Test::Compare(Order::Other)), ("ne", Test::Compare(Order::Other)), (">", Test::Compare(Order::More)),
+    ("gt", Test::Compare(Order::More)), ("greaterthan", Test::Compare(Order::More)), (">=", Test::Compare(Order::MoreOrSame)),
+    ("ge", Test::Compare(Order::MoreOrSame)), ("<", Test::Compare(Order::Less)), ("lt", Test::Compare(Order::Less)),
+    ("lessthan", Test::Compare(Order::Less)), ("<=", Test::Compare(Order::LessOrSame)), ("le", Test::Compare(Order::LessOrSame)),
+    ("", Test::Truth),
+];
+
+const OTHER_TESTS: [&str; 2] = ["filter", "test"];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Known<T> {
+    Here(T),
+    /// Jinja has it, but it isn't here.
+    Refused,
+    Unknown,
+}
+
+pub fn filter(name: &[u8]) -> Known<Filter> {
+    for &(own, which) in &FILTERS {
+        if *own.as_bytes() == *name {
+            return Known::Here(which);
+        }
+    }
+    if is_in(&OTHER_FILTERS, name) { Known::Refused } else { Known::Unknown }
+}
+
+pub fn test(name: &[u8]) -> Known<Test> {
+    for &(own, which) in &TESTS {
+        if *own.as_bytes() == *name && !name.is_empty() {
+            return Known::Here(which);
+        }
+    }
+    if is_in(&OTHER_TESTS, name) { Known::Refused } else { Known::Unknown }
+}
+
+pub fn is_in(names: &[&str], name: &[u8]) -> bool {
+    for &own in names {
+        if *own.as_bytes() == *name {
+            return true;
+        }
+    }
+    false
+}
+
+/// The names of a filter's parameters after the value itself, in order. The first ones that `needed` counts must be given.
+pub fn filter_parameters(which: Filter) -> (&'static [&'static str], usize) {
+    match which {
+        Filter::Default => return (&["default_value", "boolean"], 0),
+        Filter::DictSort => return (&["case_sensitive", "by", "reverse"], 0),
+        Filter::Float => return (&["default"], 0),
+        Filter::Indent => return (&["width", "first", "blank"], 0),
+        Filter::Int => return (&["default"], 0),
+        Filter::Join => return (&["d", "attribute"], 0),
+        Filter::Max | Filter::Min | Filter::Unique => return (&["case_sensitive", "attribute"], 0),
+        Filter::Replace => return (&["old", "new", "count"], 2),
+        Filter::Sort => return (&["reverse", "case_sensitive", "attribute"], 0),
+        Filter::Sum => return (&["attribute", "start"], 0),
+        Filter::ToJson => return (&["ensure_ascii", "indent", "separators", "sort_keys"], 0),
+        Filter::Trim => return (&["chars"], 0),
+        _ => return (&[], 0),
+    }
+}
+
+/// How many arguments a test takes after the value itself.
+pub fn test_parameters(which: Test) -> usize {
+    match which {
+        Test::Compare(_) | Test::DivisibleBy | Test::SameAs => 1,
+        _ => 0,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Method {
+    // Of texts.
+    Capitalize,
+    Count,
+    EndsWith,
+    Find,
+    Format,
+    IsDigit,
+    IsLower,
+    IsSpace,
+    IsUpper,
+    Join,
+    Lower,
+    LeftStrip,
+    Partition,
+    RemovePrefix,
+    RemoveSuffix,
+    Replace,
+    RightFind,
+    RightPartition,
+    RightSplit,
+    RightStrip,
+    Split,
+    SplitLines,
+    StartsWith,
+    Strip,
+    Title,
+    Upper,
+    // Of dicts.
+    Copy,
+    Get,
+    Items,
+    Keys,
+    Values,
+    // Of lists and tuples, and `Count`.
+    Index,
+    // Of loops.
+    Changed,
+    Cycle,
+    /// Python has it, but it isn't here.
+    Refused,
+}
+
+const OF_TEXTS: [(&str, Method); 26] = [
+    ("capitalize", Method::Capitalize), ("count", Method::Count), ("endswith", Method::EndsWith), ("find", Method::Find),
+    ("format", Method::Format), ("isdigit", Method::IsDigit),
+    ("islower", Method::IsLower), ("isspace", Method::IsSpace), ("isupper", Method::IsUpper), ("join", Method::Join),
+    ("lower", Method::Lower), ("lstrip", Method::LeftStrip), ("partition", Method::Partition),
+    ("removeprefix", Method::RemovePrefix), ("removesuffix", Method::RemoveSuffix), ("replace", Method::Replace),
+    ("rfind", Method::RightFind), ("rpartition", Method::RightPartition), ("rsplit", Method::RightSplit),
+    ("rstrip", Method::RightStrip), ("split", Method::Split), ("splitlines", Method::SplitLines),
+    ("startswith", Method::StartsWith), ("strip", Method::Strip), ("title", Method::Title), ("upper", Method::Upper),
+];
+
+const OTHERS_OF_TEXTS: [&str; 21] = [
+    "casefold", "center", "encode", "expandtabs", "format_map", "index", "isalnum", "isalpha", "isascii", "isdecimal", "isidentifier", "isnumeric",
+    "isprintable", "istitle", "ljust", "maketrans", "rindex", "rjust", "swapcase", "translate", "zfill",
+];
+
+const OF_DICTS: [(&str, Method); 5] =
+    [("copy", Method::Copy), ("get", Method::Get), ("items", Method::Items), ("keys", Method::Keys), ("values", Method::Values)];
+
+/// Attributes that would change a dict, so that the sandbox hides them.
+const CHANGES_DICTS: [&str; 5] = ["clear", "pop", "popitem", "setdefault", "update"];
+
+const OF_LISTS: [(&str, Method); 3] = [("copy", Method::Copy), ("count", Method::Count), ("index", Method::Index)];
+
+const CHANGES_LISTS: [&str; 8] = ["append", "clear", "extend", "insert", "pop", "remove", "reverse", "sort"];
+
+/// Attributes of numbers. None is here.
+const OF_NUMBERS: [&str; 13] = [
+    "as_integer_ratio", "bit_count", "bit_length", "conjugate", "denominator", "from_bytes", "fromhex", "hex", "imag", "is_integer",
+    "numerator", "real", "to_bytes",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Kind {
+    Text,
+    Dict,
+    List,
+    Tuple,
+    Number,
+}
+
+/// What Python finds under this name in a value of this kind, or `Unknown` if there is no such attribute. A hidden one is `Refused`.
+pub fn attribute(kind: Kind, name: &[u8]) -> Known<Method> {
+    match kind {
+        Kind::Text => {
+            for &(own, method) in &OF_TEXTS {
+                if *own.as_bytes() == *name {
+                    return Known::Here(method);
+                }
+            }
+            if is_in(&OTHERS_OF_TEXTS, name) { return Known::Here(Method::Refused) }
+        }
+        Kind::Dict => {
+            for &(own, method) in &OF_DICTS {
+                if *own.as_bytes() == *name {
+                    return Known::Here(method);
+                }
+            }
+            if is_in(&CHANGES_DICTS, name) { return Known::Refused }
+            if *name == *b"fromkeys" { return Known::Here(Method::Refused) }
+        }
+        Kind::List | Kind::Tuple => {
+            for &(own, method) in &OF_LISTS {
+                if *own.as_bytes() == *name && (kind == Kind::List || method != Method::Copy) {
+                    return Known::Here(method);
+                }
+            }
+            if kind == Kind::List && is_in(&CHANGES_LISTS, name) { return Known::Refused }
+        }
+        Kind::Number => if is_in(&OF_NUMBERS, name) { return Known::Here(Method::Refused) },
+    }
+    Known::Unknown
+}
+
+/// Whether a call of a method with this name can only be one that Python has and that isn't here.
+pub fn is_refused_method(name: &[u8]) -> bool {
+    is_in(&OTHERS_OF_TEXTS, name) && *name != *b"index" || *name == *b"fromkeys" || is_in(&OF_NUMBERS, name)
+}

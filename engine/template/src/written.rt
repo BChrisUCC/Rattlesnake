@@ -1,0 +1,327 @@
+//! Values as text: Python's `str` and `repr`, and the JSON of `tojson`.
+
+use crate::chars;
+use crate::numbers::{write_float, write_signed};
+use crate::trouble::{MOST_VALUE_DEEP, Out, Reason, TemplateError, failed, unsupported};
+use crate::values::{EMPTY, Heap, Ink, Part, Piece, Val, range_count};
+
+/// How `tojson` writes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub struct Json {
+    pub only_ascii: bool,
+    /// What each level is moved in by, if the items get their own lines.
+    pub indent: Option<Piece>,
+    pub comma: Piece,
+    pub colon: Piece,
+    pub sorts: bool,
+}
+
+const HEX: [u8; 16] = *b"0123456789abcdef";
+
+fn write_hex(code: u32, digits: u32, is_user: bool, out: &mut Ink) {
+    for i in 0..digits {
+        let shift = (digits - 1 - i).saturating_mul(4);
+        let digit = code.checked_shr(shift).unwrap_or(0) & 15;
+        out.push(HEX[digit as usize], is_user);
+    }
+}
+
+impl Heap {
+    /// Adds `str` of a value.
+    pub fn show(&mut self, val: Val, out: &mut Ink) -> Out<()> {
+        match val {
+            Val::Missing | Val::Undefined => Ok(()),
+            Val::Text(piece) => self.put(piece, out),
+            _ => self.repr(val, out, 0),
+        }
+    }
+
+    /// `str` of a value.
+    pub fn text(&mut self, val: Val) -> Out<Piece> {
+        match val {
+            Val::Missing | Val::Undefined => Ok(EMPTY),
+            Val::Text(own) => Ok(Piece { buffer: own.buffer, start: own.start, end: own.end, safe: false }),
+            _ => {
+                let mut ink = Ink::new();
+                self.repr(val, &mut ink, 0)?;
+                self.keep(ink)
+            }
+        }
+    }
+
+    /// The same, but Python's `Markup` stays what it is.
+    pub fn soft_text(&mut self, val: Val) -> Out<Piece> {
+        match val { Val::Text(own) => Ok(own), _ => self.text(val) }
+    }
+
+    fn enter(&mut self, deep: usize) -> Out<()> {
+        if deep >= MOST_VALUE_DEEP {
+            return Err(TemplateError::new(Reason::TooDeep, b"a value"));
+        }
+        self.take(64)
+    }
+
+    fn repr(&mut self, val: Val, out: &mut Ink, deep: usize) -> Out<()> {
+        self.enter(deep)?;
+        match val {
+            Val::Missing | Val::Undefined => out.add(b"Undefined", false),
+            Val::None => out.add(b"None", false),
+            Val::Bool(own) => out.add(if own { b"True" } else { b"False" }, false),
+            Val::Int(own) => {
+                let mut digits: Vec<u8> = Vec::new();
+                write_signed(own, &mut digits);
+                out.add(&digits, false);
+            }
+            Val::Float(bits) => {
+                let mut digits: Vec<u8> = Vec::new();
+                write_float(bits, &mut digits);
+                out.add(&digits, false);
+            }
+            Val::Big(piece) => return self.put(piece, out),
+            Val::Text(piece) => return self.quoted(piece, out),
+            Val::List(own) => return self.repr_list(own, b"[", b"]", out, deep),
+            Val::Tuple(own) => {
+                let end: &[u8] = if self.items(own).len() == 1 { b",)" } else { b")" };
+                return self.repr_list(own, b"(", end, out, deep);
+            }
+            Val::Dict(own) => return self.repr_dict(own, out, deep),
+            Val::Space(own) => {
+                out.add(b"<Namespace ", false);
+                self.repr_dict(own, out, deep)?;
+                out.push(b'>', false);
+            }
+            Val::Range { start, stop, step } => {
+                let mut digits: Vec<u8> = Vec::new();
+                digits.extend_from_slice(b"range(");
+                write_signed(start, &mut digits);
+                digits.extend_from_slice(b", ");
+                write_signed(stop, &mut digits);
+                if step != 1 {
+                    digits.extend_from_slice(b", ");
+                    write_signed(step, &mut digits);
+                }
+                digits.push(b')');
+                out.add(&digits, false);
+            }
+            Val::View(_, part) => {
+                out.add(match part { Part::Items => b"dict_items(", Part::Keys => b"dict_keys(", Part::Values => b"dict_values(" }, false);
+                let items = self.all(val)?;
+                let Val::List(list) = self.list(items)? else { return Ok(()) };
+                self.repr_list(list, b"[", b"])", out, deep)?;
+            }
+            _ => return unsupported(b"the text of a function, a loop or a filter's items"),
+        }
+        Ok(())
+    }
+
+    fn repr_list(&mut self, list: usize, start: &[u8], end: &[u8], out: &mut Ink, deep: usize) -> Out<()> {
+        out.add(start, false);
+        for i in 0..self.items(list).len() {
+            if i > 0 {
+                out.add(b", ", false);
+            }
+            let Some(&item) = self.items(list).get(i) else { break };
+            self.repr(item, out, deep.saturating_add(1))?;
+        }
+        out.add(end, false);
+        Ok(())
+    }
+
+    fn repr_dict(&mut self, dict: usize, out: &mut Ink, deep: usize) -> Out<()> {
+        out.push(b'{', false);
+        for i in 0..self.entries(dict).len() {
+            if i > 0 {
+                out.add(b", ", false);
+            }
+            let Some(&(key, value)) = self.entries(dict).get(i) else { break };
+            self.repr(key, out, deep.saturating_add(1))?;
+            out.add(b": ", false);
+            self.repr(value, out, deep.saturating_add(1))?;
+        }
+        out.push(b'}', false);
+        Ok(())
+    }
+
+    /// A text in Python's quotes.
+    fn quoted(&mut self, piece: Piece, out: &mut Ink) -> Out<()> {
+        // At most 6 bytes for one, or 10 for 4.
+        self.take(piece.end.saturating_sub(piece.start).saturating_mul(4))?;
+        let bytes = self.bytes(piece);
+        let quote = if bytes.contains(&b'\'') && !bytes.contains(&b'"') { b'"' } else { b'\'' };
+        if piece.safe {
+            out.add(b"Markup(", false);
+        }
+        out.push(quote, false);
+        let mut at: usize = 0;
+        while let Some((code, next)) = chars::decode(bytes, at) {
+            let is_user = self.is_user(piece, at);
+            if code == quote as u32 || code == '\\' as u32 {
+                out.push(b'\\', is_user);
+                out.push(code as u8, is_user);
+            } else if code == 10 {
+                out.add(b"\\n", is_user);
+            } else if code == 13 {
+                out.add(b"\\r", is_user);
+            } else if code == 9 {
+                out.add(b"\\t", is_user);
+            } else if code >= 32 && code < 127 {
+                out.push(code as u8, is_user);
+            } else if chars::is_printable(code) {
+                if let Some(own) = bytes.get(at..next) {
+                    out.add(own, is_user);
+                }
+            } else if code < 0x100 {
+                out.add(b"\\x", is_user);
+                write_hex(code, 2, is_user, out);
+            } else if code < 0x10000 {
+                out.add(b"\\u", is_user);
+                write_hex(code, 4, is_user, out);
+            } else {
+                out.add(b"\\U", is_user);
+                write_hex(code, 8, is_user, out);
+            }
+            at = next;
+        }
+        out.push(quote, false);
+        if piece.safe {
+            out.push(b')', false);
+        }
+        Ok(())
+    }
+
+    // ---- JSON
+
+    /// Adds a value's JSON, as Python's `json.dumps` writes it.
+    pub fn json(&mut self, val: Val, how: Json, out: &mut Ink, deep: usize) -> Out<()> {
+        self.enter(deep)?;
+        match val {
+            Val::None => out.add(b"null", false),
+            Val::Bool(own) => out.add(if own { b"true" } else { b"false" }, false),
+            Val::Int(_) | Val::Big(_) => return self.repr(val, out, deep),
+            Val::Float(bits) => self.json_float(bits, out),
+            Val::Text(piece) => return self.json_text(piece, how.only_ascii, out),
+            Val::List(own) | Val::Tuple(own) => {
+                let count = self.items(own).len();
+                out.push(b'[', false);
+                for i in 0..count {
+                    if i > 0 {
+                        self.put(how.comma, out)?;
+                    }
+                    self.new_line(how, deep.saturating_add(1), out)?;
+                    let Some(&item) = self.items(own).get(i) else { break };
+                    self.json(item, how, out, deep.saturating_add(1))?;
+                }
+                if count > 0 {
+                    self.new_line(how, deep, out)?;
+                }
+                out.push(b']', false);
+            }
+            Val::Dict(own) => {
+                let count = self.entries(own).len();
+                let mut order: Vec<usize> = Vec::new();
+                if how.sorts {
+                    let mut keys: Vec<Val> = Vec::new();
+                    for &(key, _) in self.entries(own) {
+                        keys.push(key);
+                    }
+                    order = self.sorted(&keys, false)?;
+                } else {
+                    for i in 0..count {
+                        order.push(i);
+                    }
+                }
+                out.push(b'{', false);
+                let mut is_first = true;
+                for &i in &order {
+                    if !is_first {
+                        self.put(how.comma, out)?;
+                    }
+                    is_first = false;
+                    self.new_line(how, deep.saturating_add(1), out)?;
+                    let Some(&(key, value)) = self.entries(own).get(i) else { break };
+                    match key {
+                        Val::Text(name) => self.json_text(name, how.only_ascii, out)?,
+                        Val::None | Val::Bool(_) | Val::Int(_) | Val::Big(_) | Val::Float(_) => {
+                            out.push(b'"', false);
+                            self.json(key, how, out, deep.saturating_add(1))?;
+                            out.push(b'"', false);
+                        }
+                        _ => return failed(b"a key that JSON doesn't have"),
+                    }
+                    self.put(how.colon, out)?;
+                    self.json(value, how, out, deep.saturating_add(1))?;
+                }
+                if count > 0 {
+                    self.new_line(how, deep, out)?;
+                }
+                out.push(b'}', false);
+            }
+            _ => return failed(b"a value that JSON doesn't have"),
+        }
+        Ok(())
+    }
+
+    fn new_line(&mut self, how: Json, deep: usize, out: &mut Ink) -> Out<()> {
+        if let Some(indent) = how.indent {
+            out.push(b'\n', false);
+            for _ in 0..deep {
+                self.put(indent, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn json_float(&self, bits: u64, out: &mut Ink) {
+        let value = f64::from_bits(bits);
+        if value.is_nan() {
+            out.add(b"NaN", false);
+        } else if bits << 1 == 0xffe0_0000_0000_0000 {
+            out.add(if bits >> 63 == 1 { b"-Infinity" } else { b"Infinity" }, false);
+        } else {
+            let mut digits: Vec<u8> = Vec::new();
+            write_float(bits, &mut digits);
+            out.add(&digits, false);
+        }
+    }
+
+    fn json_text(&mut self, piece: Piece, only_ascii: bool, out: &mut Ink) -> Out<()> {
+        // At most 6 bytes for one, or 10 for 4.
+        self.take(piece.end.saturating_sub(piece.start).saturating_mul(4))?;
+        let bytes = self.bytes(piece);
+        out.push(b'"', false);
+        let mut at: usize = 0;
+        while let Some((code, next)) = chars::decode(bytes, at) {
+            let is_user = self.is_user(piece, at);
+            let short = match code { 8 => b'b', 9 => b't', 10 => b'n', 12 => b'f', 13 => b'r', 34 => b'"', 92 => b'\\', _ => 0 };
+            if short != 0 {
+                out.push(b'\\', is_user);
+                out.push(short, is_user);
+            } else if code < 32 || only_ascii && code >= 127 && code < 0x10000 {
+                out.add(b"\\u", is_user);
+                write_hex(code, 4, is_user, out);
+            } else if only_ascii && code >= 0x10000 {
+                let high = code.wrapping_sub(0x10000);
+                out.add(b"\\u", is_user);
+                write_hex(0xd800 | high >> 10 & 0x3ff, 4, is_user, out);
+                out.add(b"\\u", is_user);
+                write_hex(0xdc00 | high & 0x3ff, 4, is_user, out);
+            } else if let Some(own) = bytes.get(at..next) {
+                out.add(own, is_user);
+            }
+            at = next;
+        }
+        out.push(b'"', false);
+        Ok(())
+    }
+}
+
+/// How many numbers there are, or a refusal above the limit of jinja2's sandbox.
+pub fn checked_range(start: i64, stop: i64, step: i64) -> Out<Val> {
+    if step == 0 {
+        return failed(b"a range with the step 0");
+    }
+    if range_count(start, stop, step) > crate::trouble::MOST_RANGE {
+        return failed(b"a range over 100000 numbers");
+    }
+    Ok(Val::Range { start, stop, step })
+}

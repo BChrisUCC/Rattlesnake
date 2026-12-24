@@ -1,0 +1,278 @@
+//! What Python's methods do to a text. Everything here gives places in the text, or a new text that keeps which byte is the
+//! caller's.
+
+use crate::chars;
+use crate::values::Ink;
+
+/// The places of a text's parts.
+pub type Parts = Vec<(usize, usize)>;
+
+/// Python's `split` or `rsplit` at a text that isn't empty. At most `most` cuts are made.
+pub fn split(text: &[u8], at: &[u8], most: usize, from_right: bool) -> Parts {
+    let mut parts: Parts = Vec::new();
+    if at.is_empty() {
+        return parts;
+    }
+    if from_right {
+        let mut end = text.len();
+        let mut cuts: usize = 0;
+        while cuts < most {
+            let Some(found) = find_last(text, end, at) else { break };
+            parts.push((found.saturating_add(at.len()), end));
+            end = found;
+            cuts += 1;
+        }
+        parts.push((0, end));
+        parts.reverse();
+        return parts;
+    }
+    let mut start: usize = 0;
+    let mut cuts: usize = 0;
+    while cuts < most {
+        let Some(found) = chars::find(text, start, at) else { break };
+        parts.push((start, found));
+        start = found.saturating_add(at.len());
+        cuts += 1;
+    }
+    parts.push((start, text.len()));
+    parts
+}
+
+/// Where a text comes last in front of `end`.
+pub fn find_last(text: &[u8], end: usize, what: &[u8]) -> Option<usize> {
+    let mut left = end.min(text.len()).checked_sub(what.len())?;
+    while text.get(left..left.saturating_add(what.len())) != Some(what) {
+        left = left.checked_sub(1)?;
+    }
+    Some(left)
+}
+
+/// Python's `split` or `rsplit` at white space.
+pub fn split_space(text: &[u8], most: usize, from_right: bool) -> Parts {
+    let mut words: Parts = Vec::new();
+    let mut at = chars::skip_space(text, 0);
+    while at < text.len() {
+        let start = at;
+        while let Some((code, next)) = chars::decode(text, at) {
+            if chars::is_space(code) {
+                break;
+            }
+            at = next;
+        }
+        words.push((start, at));
+        if at > text.len() {
+            break;
+        }
+        let next = chars::skip_space(text, at);
+        if next <= start {
+            break;
+        }
+        at = next;
+    }
+    if words.len() <= most {
+        return words;
+    }
+    // One part has the words that aren't cut apart.
+    let mut parts: Parts = Vec::new();
+    let end = chars::end_without_space(text);
+    if from_right {
+        let kept = words.len().saturating_sub(most);
+        for (i, &(start, stop)) in words.iter().enumerate() {
+            if i.saturating_add(1) == kept {
+                parts.push((chars::skip_space(text, 0), stop));
+            } else if i >= kept {
+                parts.push((start, stop));
+            }
+        }
+        return parts;
+    }
+    for (i, &(start, stop)) in words.iter().enumerate() {
+        if i < most {
+            parts.push((start, stop));
+        } else if i == most {
+            parts.push((start, end));
+        }
+    }
+    parts
+}
+
+/// Whether Python's `splitlines` cuts at this character.
+fn ends_line(code: u32) -> bool {
+    matches!(code, 10..=13 | 28..=30 | 0x85 | 0x2028 | 0x2029)
+}
+
+pub fn lines(text: &[u8], keeps_ends: bool) -> Parts {
+    let mut parts: Parts = Vec::new();
+    let mut start: usize = 0;
+    let mut at: usize = 0;
+    while let Some((code, next)) = chars::decode(text, at) {
+        let end = at;
+        at = next;
+        if !ends_line(code) {
+            continue;
+        }
+        if code == 13 && text.get(at) == Some(&b'\n') {
+            at = at.saturating_add(1);
+        }
+        parts.push((start, if keeps_ends { at } else { end }));
+        start = at;
+    }
+    if start < text.len() {
+        parts.push((start, text.len()));
+    }
+    parts
+}
+
+/// The place of a text without these characters at its ends, or without white space.
+pub fn strip(text: &[u8], which: Option<&[u8]>, left: bool, right: bool) -> (usize, usize) {
+    let mut start: usize = 0;
+    let mut end = text.len();
+    match which {
+        None => {
+            if left {
+                start = chars::skip_space(text, 0);
+            }
+            if right {
+                end = chars::end_without_space(text);
+            }
+        }
+        Some(which) => {
+            if left {
+                while let Some((code, next)) = chars::decode(text, start) {
+                    if !has(which, code) {
+                        break;
+                    }
+                    start = next;
+                }
+            }
+            if right {
+                let mut kept: usize = 0;
+                let mut at: usize = 0;
+                while let Some((code, next)) = chars::decode(text, at) {
+                    if !has(which, code) {
+                        kept = next;
+                    }
+                    at = next;
+                }
+                end = kept;
+            }
+        }
+    }
+    if start < end { (start, end) } else { (0, 0) }
+}
+
+fn has(chars: &[u8], code: u32) -> bool {
+    let mut at: usize = 0;
+    while let Some((own, next)) = chars::decode(chars, at) {
+        if own == code {
+            return true;
+        }
+        at = next;
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Case {
+    Lower,
+    Upper,
+    /// The first letter large, the others small.
+    Capitalize,
+    /// The first letter of each word large, as Python's method `title` has it.
+    Title,
+    /// The same with the words of Jinja's filter `title`.
+    TitleFilter,
+}
+
+/// The text in another case.
+pub fn in_case(from: &Ink, start: usize, end: usize, case: Case) -> Ink {
+    let mut out = Ink::new();
+    let Some(text) = from.bytes.get(start..end) else { return out };
+    let mut at: usize = 0;
+    let mut begins = true;
+    // Behind the first letter of the word.
+    let mut word: usize = 0;
+    let mut own: Vec<u8> = Vec::new();
+    while let Some((code, next)) = chars::decode(text, at) {
+        own.clear();
+        let is_split = matches!(code, 0x2d | 0x28 | 0x7b | 0x5b | 0x3c) || chars::is_space(code);
+        match case {
+            Case::Upper => chars::in_uppercase(code, &mut own),
+            Case::Lower => lower(text, at, code, &mut own),
+            Case::Capitalize => if begins { chars::in_title(code, &mut own) } else { lower(text, at, code, &mut own) },
+            Case::Title => if begins { chars::in_title(code, &mut own) } else { lower(text, at, code, &mut own) },
+            Case::TitleFilter => if begins {
+                chars::in_uppercase(code, &mut own);
+                word = next;
+            } else {
+                // Jinja changes the rest of a word on its own.
+                lower(text.get(word..text.len()).unwrap_or(&[]), at.saturating_sub(word), code, &mut own)
+            },
+        }
+        begins = match case {
+            Case::Title => chars::case_of(code).is_none(),
+            Case::TitleFilter => is_split,
+            _ => false,
+        };
+        out.add(&own, from.is_user(start.saturating_add(at)));
+        at = next;
+    }
+    out
+}
+
+fn lower(text: &[u8], at: usize, code: u32, out: &mut Vec<u8>) {
+    // A capital sigma at a word's end has its own small letter.
+    if code == 0x3a3 && chars::is_last_sigma(text, at) { chars::encode(0x3c2, out) } else { chars::in_lowercase(code, out) }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Sort {
+    Digits,
+    Space,
+    /// Small letters, and none that is large.
+    Lower,
+    Upper,
+}
+
+/// Python's `isspace` and the like.
+pub fn is_all(text: &[u8], sort: Sort) -> bool {
+    let mut at: usize = 0;
+    let mut has_cased = false;
+    while let Some((code, next)) = chars::decode(text, at) {
+        let Some(own) = char::from_u32(code) else { return false };
+        let fits = match sort {
+            Sort::Digits => own.is_ascii_digit(),
+            Sort::Space => chars::is_space(code),
+            Sort::Lower | Sort::Upper => match chars::case_of(code) {
+                Some(is_upper) => {
+                    has_cased = true;
+                    is_upper == (sort == Sort::Upper)
+                }
+                None => true,
+            },
+        };
+        if !fits {
+            return false;
+        }
+        at = next;
+    }
+    if matches!(sort, Sort::Lower | Sort::Upper) { has_cased } else { !text.is_empty() }
+}
+
+/// Where the parts that Python's `replace` changes begin. An empty `old` is found between all characters.
+pub fn places(text: &[u8], old: &[u8], most: usize) -> Vec<usize> {
+    let mut own: Vec<usize> = Vec::new();
+    let mut at: usize = 0;
+    while own.len() < most {
+        if old.is_empty() {
+            own.push(at);
+            let Some((_, next)) = chars::decode(text, at) else { break };
+            at = next;
+        } else {
+            let Some(found) = chars::find(text, at, old) else { break };
+            own.push(found);
+            at = found.saturating_add(old.len());
+        }
+    }
+    own
+}
