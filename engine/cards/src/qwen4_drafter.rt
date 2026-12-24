@@ -1,0 +1,317 @@
+#![dialect(Rust)]
+//! Qwen4's own drafter: one more block, which the model's files have after the others. From what the last block made of a token and from the
+//! token after it, it guesses the one after that. It has its own keys and values, so it has to read a text too, but its last part is enough.
+
+use crate::block::{Attention, CardError, Loader, Mixer, REDO, State};
+use crate::muse_drafter::likeliest;
+use crate::room::{Room, add_scores, put_floats, send};
+use crate::scratch::Scratch;
+use gpu::layers::Kept;
+use gpu::{Buffer, Experts, Matrix, layers};
+use math::Rope;
+use qwen4::{Config, Files};
+
+/// Of a longer text that is read at once, the drafter reads so many of the last tokens.
+pub const LEARNS: usize = 1024;
+/// It reads so many at once.
+const AT_A_TIME: usize = 64;
+/// So many tokens can wait until the drafter guesses again.
+const WAITING: usize = 16;
+/// How many tokens it remembers at most. When it has so many, it forgets the first half.
+const REMEMBERS: usize = 8192;
+/// How many of the likeliest tokens say how sure it is.
+const CHOICES: usize = 16;
+/// It guesses no further token if all of them being right is less likely.
+const LEAST: f32 = 0.4;
+
+
+/// How many tokens it remembers of a text.
+fn remembers(config: &Config, context: usize) -> usize { REMEMBERS.min(context) / config.group * config.group }
+
+/// Bytes on its card, with what one text needs. `weights` are those of its tensors.
+pub fn needs(config: &Config, weights: u64, context: usize, kept: [Kept; 2]) -> u64 {
+    let floats = (LEARNS + WAITING + 1) * config.hidden * config.streams + AT_A_TIME * config.streams * 2 * config.hidden;
+    // CUDA hands out small buffers in pieces of 2 MiB.
+    weights + State::bytes(config, false, remembers(config, context), kept) + floats as u64 * 4 + (16 << 20)
+}
+
+/// What the drafter remembers of a text. The tokens that it has read have numbers without gaps: the one at place `at` of the text, after the last
+/// gap in what it has read, is number `at - first`. A gap comes after a whole group.
+pub struct Past {
+    first: usize,
+    /// The first token of the text after the last gap.
+    gap: usize,
+    /// The next token that it reads.
+    next: usize,
+    /// What the last block made of the tokens from the one before `next` on, and the tokens from `next` on that wait. That is one fewer.
+    hidden: Buffer,
+    rows: usize,
+    tokens: Vec<u32>,
+    /// Whether the unfinished group's sums are wrong, so that there has to be a gap.
+    broken: bool,
+    state: State,
+    /// The sums before a guess that builds on another guess.
+    sums: Buffer,
+}
+
+impl Past {
+    /// The text has only `tokens` tokens now, the same as before.
+    pub fn cut(&mut self, tokens: usize) {
+        let next = tokens + 1;
+        if next < self.next {
+            if next < self.gap || next < self.first { return self.forget(); }
+            self.next = next;
+            self.rows = 0;
+            self.tokens.clear();
+            self.broken = true;
+        } else if next - self.next < self.rows {
+            self.rows = next - self.next;
+            self.tokens.truncate(self.rows.saturating_sub(1));
+        }
+    }
+
+    /// For another text.
+    pub fn forget(&mut self) {
+        self.next = self.first;
+        self.rows = 0;
+        self.tokens.clear();
+        self.broken = true;
+    }
+
+    /// Goes on with the token at this place, after a gap. The groups before stay, but not the last one if it isn't whole.
+    fn jump(&mut self, to: usize, group: usize) -> Result<(), CardError> {
+        let whole = (self.next - self.first) / group * group;
+        // All that it has read comes before this place, unless the text is another one.
+        self.first = to.checked_sub(whole).unwrap_or(to);
+        (self.gap, self.next, self.rows, self.broken) = (to, to, 0, false);
+        self.tokens.clear();
+        let State::Attention { sums, .. } = &self.state else { return Err(CardError::Place("the drafter's state")) };
+        Ok(sums.zero()?)
+    }
+}
+
+/// The big model's parts that the drafter uses when no pass runs.
+pub struct Shared<'a> {
+    pub config: &'a Config,
+    pub files: &'a Files,
+    pub rope: &'a Rope,
+    pub s: &'a mut Scratch,
+    pub room: &'a mut Room,
+}
+
+pub struct Drafter {
+    token_norm: Buffer,
+    hidden_norm: Buffer,
+    join: Matrix,
+    before_attention: Mixer,
+    attention: Attention,
+    before_experts: Mixer,
+    router: Matrix,
+    shared_gate: Matrix,
+    shared: Experts,
+    experts: Experts,
+    /// Each expert's slot is its number.
+    map: Buffer,
+    last: Mixer,
+    pairs: Buffer,
+    kept: [Kept; 2],
+    remembers: usize,
+    at_a_time: usize,
+    guessed: Vec<f32>,
+    best: Vec<(u32, f32)>,
+}
+
+impl Drafter {
+    #[unconfined]
+    pub fn load(files: &Files, config: &Config, device: i32, batch: usize, context: usize, kept: [Kept; 2]) -> Result<Drafter, CardError> {
+        let number = config.blocks;
+        let loader = Loader::new(files, device, &format!("blk.{number}."))?;
+        let name = |part: &str| format!("blk.{number}.{part}");
+        let mixer = |part: &str| [name(&format!("{part}_norm.weight")), name(&format!("{part}_down_inject.weight")), name(&format!("{part}_up.weight"))];
+        let (hidden, wide) = (config.hidden, config.hidden * config.streams);
+        let at_a_time = AT_A_TIME.min(batch).max(WAITING + 1);
+        if at_a_time > batch { return Err(CardError::Place("the drafter, which needs a batch of 17 tokens")); }
+        let all: Vec<usize> = (0..config.experts).collect();
+        let mut map = Buffer::floats(device, config.experts as u64)?;
+        send(&mut map, 0..config.experts as u32, &mut Vec::new())?;
+        Ok(Drafter {
+            token_norm: loader.numbers(&name("nextn.enorm.weight"), hidden, 1)?,
+            hidden_norm: loader.numbers(&name("nextn.hnorm.weight"), wide, 1)?,
+            join: loader.matrix(&name("nextn.eh_proj.weight"), 2 * hidden, hidden)?,
+            before_attention: Mixer::read(config, &loader, mixer("hc_attn"), config.streams)?,
+            attention: Attention::read(config, &loader, &name)?,
+            before_experts: Mixer::read(config, &loader, mixer("hc_ffn"), config.streams)?,
+            router: loader.matrix(&name("ffn_gate_inp.weight"), hidden, config.experts)?,
+            shared_gate: loader.matrix(&name("ffn_gate_inp_shexp.weight"), hidden, 1)?,
+            shared: loader.experts(config, [name("ffn_gate_shexp.weight"), name("ffn_up_shexp.weight"), name("ffn_down_shexp.weight")], 1, &[0])?,
+            experts: loader.experts(config, [name("ffn_gate_exps.weight"), name("ffn_up_exps.weight"), name("ffn_down_exps.weight")], config.experts, &all)?,
+            map,
+            last: Mixer::read(config, &loader, [name("nextn.hc_head_norm.weight"), name("nextn.hc_head_down.weight"), name("nextn.hc_head_up.weight")], 0)?,
+            pairs: Buffer::floats(device, (at_a_time * config.streams * 2 * hidden) as u64)?,
+            kept,
+            remembers: remembers(config, context),
+            at_a_time,
+            guessed: Vec::new(),
+            best: Vec::with_capacity(CHOICES),
+        })
+    }
+
+    pub fn past(&self, config: &Config) -> Result<Past, CardError> {
+        let device = self.map.device();
+        Ok(Past {
+            // The first token has none before it, so the drafter doesn't read it.
+            first: 1, gap: 1, next: 1, rows: 0, broken: true,
+            tokens: Vec::with_capacity(LEARNS + WAITING + 1),
+            hidden: Buffer::floats(device, ((LEARNS + WAITING + 1) * config.hidden * config.streams) as u64)?,
+            state: State::new(config, device, false, self.remembers, self.kept, false)?,
+            sums: Buffer::floats(device, config.indexer_size as u64)?,
+        })
+    }
+
+    /// Keeps what the last block made of `tokens`, which come after `before` others and are still in the streams. It lets those go that come before
+    /// the place `from`, which is at most `LEARNS` tokens before the end of what the big model reads. Where many wait, it reads them.
+    #[unconfined]
+    pub fn see(&mut self, past: &mut Past, with: &mut Shared, tokens: &[u32], before: usize, from: usize) -> Result<(), CardError> {
+        let (n, wide, group) = (tokens.len(), with.config.hidden * with.config.streams, with.config.group);
+        let mut skipped = from.saturating_sub(before).min(n);
+        let goes_on = !past.broken && past.next - 1 + past.rows == before;
+        if skipped > 0 || !goes_on {
+            // The first token that it can read is the one after the first row.
+            skipped = skipped.max(1);
+            past.jump(before + skipped, group)?;
+            past.tokens.extend_from_slice(&tokens[skipped..]);
+        } else {
+            // Without a row, `next` is the token after the first of these.
+            past.tokens.extend_from_slice(&tokens[if past.rows == 0 { 1 } else { 0 }..]);
+        }
+        let first = skipped.saturating_sub(1);
+        layers::copy_part(&with.s.streams, (first * wide) as u64, &past.hidden, (past.rows * wide) as u64, ((n - first) * wide) as u64)?;
+        past.rows += n - first;
+        if past.rows > WAITING {
+            let many = past.rows - 1;
+            self.catch_up(past, with, many)?;
+            layers::copy_part(&past.hidden, (many * wide) as u64, &past.hidden, 0, wide as u64)?;
+            past.rows = 1;
+        }
+        Ok(())
+    }
+
+    /// Reads the first `many` tokens that wait.
+    #[unconfined]
+    fn catch_up(&mut self, past: &mut Past, with: &mut Shared, many: usize) -> Result<(), CardError> {
+        let mut done = 0;
+        while done < many {
+            let n = (many - done).min(self.at_a_time);
+            // A guess has room after them.
+            if past.next - past.first + n + REDO > self.remembers { self.forget_half(past, with)?; }
+            let (number, at) = (past.next - past.first, past.next);
+            self.run(&past.state, &past.hidden, done, &past.tokens[done..done + n], number, at, with)?;
+            past.next += n;
+            done += n;
+        }
+        past.tokens.drain(..many);
+        Ok(())
+    }
+
+    #[unconfined]
+    fn forget_half(&self, past: &mut Past, with: &mut Shared) -> Result<(), CardError> {
+        let (all, group) = (past.next - past.first, with.config.group);
+        let half = (self.remembers / 2).next_multiple_of(group).min(all / group * group);
+        let (mut fixed, mut rows) = (Vec::new(), Vec::new());
+        past.state.pieces(with.config, self.kept, &mut fixed, &mut rows);
+        let bytes = &mut with.room.bytes;
+        for rows in &rows {
+            let (from, end) = (half / rows.group * rows.bytes, all / rows.group * rows.bytes);
+            bytes.clear();
+            bytes.resize(end - from, 0);
+            for head in 0..rows.heads {
+                let start = head * rows.stride();
+                if !rows.buffer.read((start + from) as u64, bytes)? || !rows.buffer.write(start as u64, bytes)? { return Err(CardError::Place("the drafter's memory")); }
+            }
+        }
+        past.first += half;
+        Ok(())
+    }
+
+    /// Reads tokens of which `hidden` has the rows from `row` on, and leaves the block's streams. The first one is number `number` of those that the
+    /// drafter remembers, and at place `at` of the text.
+    #[unconfined]
+    fn run(&self, state: &State, hidden: &Buffer, row: usize, tokens: &[u32], number: usize, at: usize, with: &mut Shared) -> Result<(), CardError> {
+        let Shared { config, files, rope, s, room } = with;
+        let (n, wide) = (tokens.len(), config.hidden * config.streams);
+        let (many, streams, size, used) = (n as u32, config.streams as u32, config.hidden as u32, config.experts_used as u32);
+        room.rows.clear();
+        room.rows.extend(tokens.iter().map(|&token| token as u64));
+        room.x.clear();
+        files.add_rows("token_embd.weight", config.hidden, &room.rows, &mut room.bytes, &mut room.x)?;
+        put_floats(&mut s.y, &room.x, &mut room.bytes)?;
+        room.turns.clear();
+        room.group_turns.clear();
+        for i in 0..n {
+            rope.add_turn(at + i, &mut room.turns);
+            if (number + i + 1) % config.group == 0 { rope.add_turn(at + i + 1 - config.group, &mut room.group_turns); }
+        }
+        put_floats(&mut s.turns, &room.turns, &mut room.bytes)?;
+        if !room.group_turns.is_empty() { put_floats(&mut s.group_turns, &room.group_turns, &mut room.bytes)?; }
+
+        layers::norm(&s.y, &self.token_norm, &s.x, many, 1, size, config.epsilon)?;
+        layers::copy_part(hidden, (row * wide) as u64, &s.gates, 0, (n * wide) as u64)?;
+        layers::norm(&s.gates, &self.hidden_norm, &s.normed, many, 1, wide as u32, config.epsilon)?;
+        layers::pair_up(&s.x, &s.normed, &self.pairs, many, streams, size)?;
+        self.join.multiply(&self.pairs, 0, &mut s.streams, 0, (n * config.streams) as u64)?;
+
+        self.before_attention.run(config, s, n, false)?;
+        let State::Attention { keys, values, groups, sums, .. } = state else { return Err(CardError::Place("the drafter's state")) };
+        self.attention.run(config, s, [keys, values, groups, sums], None, self.kept, self.remembers, n, number)?;
+        self.before_experts.inject(config, s, n)?;
+        self.before_experts.run(config, s, n, true)?;
+        self.router.multiply(&s.x, 0, &mut s.router, 0, n as u64)?;
+        layers::route(&s.router, &self.map, &s.experts, &s.slots, &s.expert_shares, many, config.experts as u32, used)?;
+        self.shared_gate.multiply(&s.x, 0, &mut s.shared_scores, 0, n as u64)?;
+        layers::gate_share(&s.shared_scores, &s.shared_shares, many)?;
+        self.shared.run(&s.zeros, &s.shared_shares, &s.x, &s.inner, &s.y, many, 1, false)?;
+        self.experts.run(&s.slots, &s.expert_shares, &s.x, &s.inner, &s.y, many, used, true)?;
+        layers::inject(&s.streams, &s.y, &s.shares, many, streams, size)?;
+        Ok(())
+    }
+
+    /// Guesses up to `most` tokens after `last`, which comes after the `tokens` that the big model has read, and how likely each is if those before
+    /// are right. Nothing if it hasn't seen the text.
+    #[unconfined]
+    pub fn guess(
+        &mut self, past: &mut Past, with: &mut Shared, output: &Matrix, scores: &mut Buffer, vocabulary: usize, last: u32, tokens: usize, most: usize,
+        out: &mut Vec<u32>, chances: &mut Vec<f32>,
+    ) -> Result<(), CardError> {
+        if past.broken || past.rows == 0 || past.next - 1 + past.rows != tokens { return Ok(()); }
+        let wide = with.config.hidden * with.config.streams;
+        past.tokens.push(last);
+        let n = past.rows;
+        self.catch_up(past, with, n)?;
+        past.rows = 0;
+        if n > 1 { layers::copy_part(&with.s.streams, ((n - 1) * wide) as u64, &with.s.streams, 0, wide as u64)?; }
+        let State::Attention { sums, .. } = &past.state else { return Err(CardError::Place("the drafter's state")) };
+        let mut right = 1.0f32;
+        for step in 0..most.min(REDO - 1) {
+            if step > 0 {
+                // It goes on from its own guess, and forgets it later.
+                if step == 1 { past.sums.copy_from(sums)?; }
+                layers::copy_part(&with.s.streams, 0, &past.hidden, 0, wide as u64)?;
+                let number = past.next - past.first + step - 1;
+                self.run(&past.state, &past.hidden, 0, &out[step - 1..], number, past.next + step - 1, with)?;
+            }
+            self.last.run(with.config, with.s, 1, false)?;
+            self.guessed.clear();
+            add_scores(output, &with.s.x, 1, 1, with.config.hidden, vocabulary, scores, &mut self.guessed, &mut with.room.bytes)?;
+            likeliest(&self.guessed, CHOICES, &mut self.best);
+            let Some(&(token, top)) = self.best.iter().max_by(|a, b| a.1.total_cmp(&b.1)) else { break };
+            if !top.is_finite() { break; }
+            let chance = 1.0 / self.best.iter().map(|&(_, score)| (score - top).exp()).sum::<f32>();
+            out.push(token);
+            chances.push(chance);
+            right *= chance;
+            if right < LEAST { break; }
+        }
+        if out.len() > 1 { sums.copy_from(&past.sums)?; }
+        Ok(())
+    }
+}

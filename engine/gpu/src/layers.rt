@@ -192,6 +192,24 @@ mod shim {
                 × ((n * hidden) * 4 ≤ values.now.len)
                 × ((n * (streams * hidden)) * 4 ≤ gated.now.len)
             };
+        pub safe fn shim_copy_part(
+            from: &Allocation, from_first: u64, to: &Allocation, to_first: u64, count: u64,
+        ) -> u32
+            requires {
+                (to.now.device ≡ from.now.device)
+                × ((from_first + count * 1) * 4 ≤ from.now.len)
+                × ((to_first + count * 1) * 4 ≤ to.now.len)
+            };
+        pub safe fn shim_pair_up(
+            own: &Allocation, streams: &Allocation, out: &Allocation, n: u32, count: u32, size: u32,
+        ) -> u32
+            requires {
+                (streams.now.device ≡ own.now.device)
+                × (out.now.device ≡ own.now.device)
+                × ((n * size) * 4 ≤ own.now.len)
+                × ((n * (count * size)) * 4 ≤ streams.now.len)
+                × ((n * (count * (2 * size))) * 4 ≤ out.now.len)
+            };
         pub safe fn shim_add(
             to: &Allocation, from: &Allocation, count: u32,
         ) -> u32
@@ -516,6 +534,33 @@ pub fn table_gate(
         return Err(Refused::Place("table_gate"));
     }
     started(shim::shim_table_gate(&keys.it, &queries.it, &values.it, &gated.it, n, streams, hidden))
+}
+
+/// Copies `count` floats from one place on a card to another. The places must not overlap.
+pub fn copy_part(
+    from: &Buffer, from_first: u64, to: &Buffer, to_first: u64, count: u64,
+) -> Result<(), Refused> {
+    let fits = to.it.device == from.it.device
+        && ends_by(from_first, count, 1, 4, from.it.len)
+        && ends_by(to_first, count, 1, 4, to.it.len);
+    if !fits {
+        return Err(Refused::Place("copy_part"));
+    }
+    if count == 0 { return Ok(()); }
+    started(shim::shim_copy_part(&from.it, from_first, &to.it, to_first, count))
+}
+
+/// For each of `count` streams of each token, the token's own `size` floats and then the stream's.
+pub fn pair_up(
+    own: &Buffer, streams: &Buffer, out: &Buffer, n: u32, count: u32, size: u32,
+) -> Result<(), Refused> {
+    let fits = fits2(&own.it, own.it.device, n as u64, size as u64)
+        && fits3(&streams.it, own.it.device, n as u64, count as u64, size as u64)
+        && fits3(&out.it, own.it.device, n as u64, count as u64, 2*size as u64);
+    if !fits {
+        return Err(Refused::Place("pair_up"));
+    }
+    started(shim::shim_pair_up(&own.it, &streams.it, &out.it, n, count, size))
 }
 
 /// Adds `from` to `to`.

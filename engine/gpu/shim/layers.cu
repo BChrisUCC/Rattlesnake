@@ -606,6 +606,19 @@ __global__ void add(float *to, const float *from, uint64_t count) {
     for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < count; i += (uint64_t)gridDim.x * blockDim.x) to[i] += from[i];
 }
 
+__global__ void copy_part(const float *from, float *to, uint64_t count) {
+    for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < count; i += (uint64_t)gridDim.x * blockDim.x) to[i] = from[i];
+}
+
+// For each stream of each token, the token's own `size` floats and then the stream's.
+__global__ void pair_up(const float *own, const float *streams, float *out, int count, int size) {
+    size_t row = (size_t)blockIdx.y * count + blockIdx.x;
+    for (int i = threadIdx.x; i < size; i += blockDim.x) {
+        out[row * 2 * size + i] = own[(size_t)blockIdx.y * size + i];
+        out[(row * 2 + 1) * size + i] = streams[row * size + i];
+    }
+}
+
 extern "C" {
 
 uint32_t shim_norm(const Allocation *x, const Allocation *weights, const Allocation *out, uint32_t n, uint32_t groups, uint32_t size, float epsilon) {
@@ -817,6 +830,18 @@ uint32_t shim_table_gate(const Allocation *keys, const Allocation *queries, cons
                          uint32_t streams, uint32_t hidden) {
     START(keys)
     table_gate<<<dim3(streams, n), 256>>>(F(keys), F(queries), F(values), F(gated), streams, hidden);
+    return cudaGetLastError();
+}
+
+uint32_t shim_copy_part(const Allocation *from, uint64_t from_first, const Allocation *to, uint64_t to_first, uint64_t count) {
+    START(from)
+    copy_part<<<(count + 255) / 256 < 4096 ? (count + 255) / 256 : 4096, 256>>>(F(from) + from_first, F(to) + to_first, count);
+    return cudaGetLastError();
+}
+
+uint32_t shim_pair_up(const Allocation *own, const Allocation *streams, const Allocation *out, uint32_t n, uint32_t count, uint32_t size) {
+    START(own)
+    pair_up<<<dim3(count, n), 256>>>(F(own), F(streams), F(out), count, size);
     return cudaGetLastError();
 }
 

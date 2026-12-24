@@ -7,6 +7,7 @@ use crate::cached::{Cached, Source};
 use crate::elastic::{self, Elastic, Stretch};
 use crate::grouped::{FEW_TOKENS, FROM, moves};
 use crate::engine::{Counts, Engine, LOADERS, Place, Split, crossings, cut, load_order, overlapping, reserve_experts, stays};
+use crate::qwen4_drafter::{self, Drafter, LEARNS, Past, Shared};
 use crate::room::{Room, Sizes, add_scores, end_choices, get_floats, get_numbers, put_floats, rest_of_choices, send, start_choices};
 use crate::saved::{self, Copy, Mark, Rows, Snap};
 use crate::scratch::Scratch;
@@ -21,6 +22,9 @@ use std::sync::{Arc, Mutex};
 
 /// The lookup table is only read into Linux's file cache if so much memory stays free for other programs.
 const SPARE_RAM: u64 = 4 << 30;
+
+/// See `Engine::costs`. Measured without the drafter: 12.7, 17.2, 21.5 and 26.0 ms for 1 to 4 tokens (2026-12-24).
+const COSTS: [f32; 9] = [1.12, 1.47, 1.93, 2.4, 2.9, 3.4, 3.9, 4.4, 4.9];
 
 /// A block's experts in this computer's memory.
 struct Pool<'a>(&'a Config, &'a QwenPool);
@@ -75,6 +79,8 @@ pub struct Cards {
     kept: [Kept; 2],
     /// The cards on which keys and values share a stock of memory with the slots.
     elastic: Elastic,
+    /// It lies on the last block's card.
+    drafter: Option<Drafter>,
 }
 
 /// One text, and what each block remembers of it.
@@ -87,6 +93,7 @@ pub struct CardSequence {
     /// What the last short pass changed `recent` with, and that pass's tokens.
     inputs: Buffer,
     last: Vec<u32>,
+    past: Option<Past>,
     /// For how many tokens there is memory on the elastic cards.
     held: usize,
 }
@@ -267,6 +274,7 @@ impl Cards {
             sizes,
             kept,
             elastic,
+            drafter: None,
         })
     }
 
@@ -318,6 +326,7 @@ impl Cards {
             recent: Buffer::floats(table_device, (frames * config.hidden * config.streams) as u64)?,
             inputs: Buffer::floats(table_device, (REDO * config.hidden * config.streams) as u64)?,
             last: Vec::with_capacity(REDO),
+            past: match &self.drafter { Some(drafter) => Some(drafter.past(config)?), None => None },
             held: 0,
         })
     }
@@ -370,6 +379,7 @@ impl Cards {
             // A single token's few rows are faster without the hint's own calls.
             expect(&self.config, &model.files, &sequence.before, tokens)?;
         }
+        let from = end.saturating_sub(LEARNS);
         let parts = tokens.chunks(self.batch).count();
         let wanted = |number: usize, part: &[u32]| if all { part.len() } else if number + 1 == parts { 1 } else { 0 };
         let mut done = 0;
@@ -378,12 +388,12 @@ impl Cards {
             done = overlapping(tokens.len(), self.batch);
             if done > 0 {
                 let parts: Vec<(&[u32], usize)> = tokens.chunks(self.batch).take(done).enumerate().map(|(number, part)| (part, wanted(number, part))).collect();
-                self.overlap(model, sequence, &parts, cut, &|| trace.stops())?;
+                self.overlap(model, sequence, &parts, cut, from, &|| trace.stops())?;
             }
         }
         for (number, part) in tokens.chunks(self.batch).enumerate().skip(done) {
             if trace.stops() { return Err(CardError::Stopped); }
-            self.batch(model, workers, sequence, part, wanted(number, part), trace)?;
+            self.batch(model, workers, sequence, part, wanted(number, part), from, trace)?;
         }
         Ok(())
     }
@@ -391,7 +401,7 @@ impl Cards {
     /// Up to a batch of tokens, and the scores of the last `wanted`.
     #[unconfined]
     fn batch(
-        &mut self, model: &mut Model, workers: &mut Workers, sequence: &mut CardSequence, tokens: &[u32], wanted: usize, trace: &mut impl Trace,
+        &mut self, model: &mut Model, workers: &mut Workers, sequence: &mut CardSequence, tokens: &[u32], wanted: usize, from: usize, trace: &mut impl Trace,
     ) -> Result<(), CardError> {
         let config = &self.config;
         let counts = &mut self.counts;
@@ -419,20 +429,21 @@ impl Cards {
         sequence.tokens += n;
         sequence.last.clear();
         if n <= REDO { sequence.last.extend_from_slice(tokens); }
-        if wanted == 0 {
-            return Ok(());
-        }
         let s = &mut self.scratch[card];
+        if wanted == 0 {
+            return see(&mut self.drafter, &mut sequence.past, model, config, s, room, tokens, before, from);
+        }
         self.last.run(config, s, n, is_normed)?;
         if trace.watches() { trace.see(0, config.blocks, "final", &get(&s.x, n * config.hidden)?); }
         add_scores(&self.output, &s.x, n, wanted, config.hidden, self.vocabulary, &mut self.scores, &mut self.made, &mut room.bytes)?;
-        counts.tick(0, "a output")
+        counts.tick(0, "a output")?;
+        see(&mut self.drafter, &mut sequence.past, model, config, s, room, tokens, before, from)
     }
 
     /// Reads several batches, with the scores of the last so many tokens of each. While the first card works on a batch, the second
     /// one works on the batch before. The blocks from `cut` on are on the second card. A thread drives each card.
     #[unconfined]
-    fn overlap(&mut self, model: &mut Model, sequence: &mut CardSequence, parts: &[(&[u32], usize)], cut: usize, stops: &dyn Fn() -> bool) -> Result<(), CardError> {
+    fn overlap(&mut self, model: &mut Model, sequence: &mut CardSequence, parts: &[(&[u32], usize)], cut: usize, from: usize, stops: &dyn Fn() -> bool) -> Result<(), CardError> {
         let model = &*model;
         let config = &self.config;
         let wide = config.hidden * config.streams;
@@ -447,6 +458,7 @@ impl Cards {
         let (near_room, far_room) = (&mut low[0], &mut high[0]);
         let (last, output, scores, made, vocabulary) = (&self.last, &self.output, &mut self.scores, &mut self.made, self.vocabulary);
         let (recent, earlier) = ([&sequence.recent, &sequence.inputs], &mut sequence.before);
+        let (drafter, past) = (&mut self.drafter, &mut sequence.past);
         let (mut near_counts, mut far_counts) = (Counts::default(), Counts::default());
         let start = sequence.tokens;
         let mut before = start;
@@ -477,7 +489,7 @@ impl Cards {
                         last.run(config, far_scratch, n, is_normed)?;
                         add_scores(output, &far_scratch.x, n, wanted, config.hidden, vocabulary, scores, made, &mut far_room.bytes)?;
                     }
-                    Ok(())
+                    see(drafter, past, model, config, far_scratch, far_room, tokens, far_before, from)
                 },
             );
             first?;
@@ -494,6 +506,15 @@ impl Cards {
         self.counts.add(far_counts);
         Ok(())
     }
+}
+
+/// Shows the drafter, if there is one, what the last block made of some tokens.
+#[unconfined]
+fn see(
+    drafter: &mut Option<Drafter>, past: &mut Option<Past>, model: &Model, config: &Config, s: &mut Scratch, room: &mut Room, tokens: &[u32], before: usize, from: usize,
+) -> Result<(), CardError> {
+    let (Some(drafter), Some(past)) = (drafter, past) else { return Ok(()) };
+    drafter.see(past, &mut Shared { config, files: &model.files, rope: &model.rope, s, room }, tokens, before, from)
 }
 
 /// What all blocks share.
@@ -586,7 +607,7 @@ fn run(
         match (&block.memory, &mut states[at]) {
             (Memory::Recurrent(layer), State::Recurrent { recent, memory, inputs, rates }) => layer.run(config, s, [recent, memory], inputs, rates, n)?,
             (Memory::Attention(layer), State::Attention { keys, values, groups, sums, news }) => {
-                layer.run(config, s, [keys, values, groups, sums], news, fixed.kept, fixed.context, n, before)?
+                layer.run(config, s, [keys, values, groups, sums], Some(news), fixed.kept, fixed.context, n, before)?
             }
             _ => panic!("a block has another kind of state"),
         }
@@ -720,6 +741,7 @@ impl Engine for Qwen4 {
     fn go_back(&self, sequence: &mut CardSequence, mark: &Mark) -> Result<(), CardError> {
         saved::go_back(&sequence.pieces(&self.cards.config, self.cards.kept).0, mark)?;
         sequence.tokens = mark.tokens;
+        if let Some(past) = &mut sequence.past { past.cut(mark.tokens); }
         sequence.last.clear();
         sequence.before.clear();
         sequence.before.extend_from_slice(&mark.before);
@@ -735,6 +757,7 @@ impl Engine for Qwen4 {
     fn snap_restore(&self, sequence: &mut CardSequence, snap: &Snap) -> Result<(), CardError> {
         saved::snap_restore(snap, &sequence.pieces(&self.cards.config, self.cards.kept).0)?;
         sequence.tokens = snap.tokens;
+        if let Some(past) = &mut sequence.past { past.cut(snap.tokens); }
         sequence.last.clear();
         sequence.before.clear();
         sequence.before.extend_from_slice(&snap.before);
@@ -749,7 +772,12 @@ impl Engine for Qwen4 {
         if tokens == 0 || tokens > sequence.last.len() || snap.tokens + sequence.last.len() != sequence.tokens { return Ok(false); }
         if tokens == sequence.last.len() { return Ok(true); }
         let kept: Vec<u32> = sequence.last[..tokens].to_vec();
-        self.snap_restore(sequence, snap)?;
+        saved::snap_restore(snap, &sequence.pieces(&self.cards.config, self.cards.kept).0)?;
+        sequence.tokens = snap.tokens;
+        sequence.before.clear();
+        sequence.before.extend_from_slice(&snap.before);
+        sequence.last.clear();
+        if let Some(past) = &mut sequence.past { past.cut(snap.tokens + tokens); }
         self.cards.redo(&self.model, sequence, &kept)?;
         Ok(true)
     }
@@ -765,6 +793,7 @@ impl Engine for Qwen4 {
     #[unconfined]
     fn put_back(&mut self, sequence: &mut CardSequence, copy: &Copy) -> Result<(), CardError> {
         self.cards.fit(sequence, copy.tokens)?;
+        if let Some(past) = &mut sequence.past { past.forget(); }
         saved::put_back(&sequence.pieces(&self.cards.config, self.cards.kept).1, copy)
     }
 
@@ -775,13 +804,27 @@ impl Engine for Qwen4 {
 
     #[unconfined]
     fn open(paths: &[String], split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64) -> Result<(Qwen4, Option<Plan>), CardError> {
+        Qwen4::open_drafting(paths, None, split, batch, context, kept, ram)
+    }
+
+    #[unconfined]
+    fn open_drafting(
+        paths: &[String], drafter: Option<&str>, split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64,
+    ) -> Result<(Qwen4, Option<Plan>), CardError> {
         let mut model = Model::open(paths)?;
+        if drafter.is_some_and(|file| !file.is_empty()) { return Err(CardError::Place("another file's drafter: this model has its own")); }
+        if drafter.is_some() && !model.files.has(&format!("blk.{}.nextn.eh_proj.weight", model.config.blocks)) {
+            return Err(CardError::Place("the drafter in this model's files"));
+        }
         let Some(needs) = needs(&model.files.headers(), context as u64) else { return Err(CardError::Place("a plan for this model")) };
         let mut budget = Budget::new(ram as usize);
         if !budget.reserve(needs.embedding as usize) {
             return Err(CardError::Load(LoadError::TooLarge { block: 0, needs: needs.embedding, left: budget.left() as u64 }));
         }
         let config = &model.config;
+        // The planner puts the last block on the last card, and the drafter goes there too.
+        let drafts_on = match split.only() { Some(only) => only, None => gpu::cards()?.iter().take(2).last().map_or(0, |card| card.device) };
+        let drafter_needs = if drafter.is_some() { qwen4_drafter::needs(config, needs.skipped, context, kept) } else { 0 };
         let mut elastic = Elastic::default();
         let (places, plan) = match split.by_hand(config.blocks, |_| true) {
             Some(places) => (places, None),
@@ -789,14 +832,22 @@ impl Engine for Qwen4 {
                 let states: Vec<u64> = config.is_recurrent.iter().map(|&recurrent| State::bytes(config, recurrent, context, kept)).collect();
                 let scores = (AT_ONCE as usize * model.vocabulary() * 4) as u64;
                 let (mut places, plan) =
-                    arrange(&model.files.headers(), &states, context, scores, ram, split.only(), |device| Scratch::new(config, device, batch, context, true))?;
+                    arrange(&model.files.headers(), &states, context, scores, ram, split.only(), |device| {
+                        let own = Buffer::new(device, if device == drafts_on { drafter_needs } else { 0 })?;
+                        Ok((Scratch::new(config, device, batch, context, true)?, own))
+                    })?;
                 let rows: Vec<u64> = states.iter().zip(&config.is_recurrent).map(|(&state, &recurrent)| if recurrent { 0 } else { state }).collect();
                 elastic = elastic::prepare(&model.files.headers(), &mut places, &rows, config.experts)?;
                 (places, Some(plan))
             }
         };
         reserve_experts(&needs, &places, elastic, &mut budget)?;
-        let cards = Cards::load(&mut model, &places, batch, context, kept, elastic)?;
+        let own = drafter.map(|_| {
+            let (files, config, device) = (model.files.clone(), model.config.clone(), places[places.len() - 1].device);
+            std::thread::spawn(move || Drafter::load(&files, &config, device, batch, context, kept))
+        });
+        let mut cards = Cards::load(&mut model, &places, batch, context, kept, elastic)?;
+        if let Some(own) = own { cards.drafter = Some(own.join().map_err(|_| CardError::Place("the drafter's thread"))??); }
         // Rows from the drive take about 20 us each, and a token needs 16 of them (measured 2026-12-23).
         let room = needs.table.saturating_add(SPARE_RAM);
         if std::env::var("RATTLE_TABLE_AHEAD").map_or(true, |text| text != "0") && cpu::available_memory().map_or(false, |free| free >= room) {
@@ -807,6 +858,27 @@ impl Engine for Qwen4 {
             });
         }
         Ok((Qwen4 { model, cards, places }, plan))
+    }
+
+    fn has_drafter(&self) -> bool { self.cards.drafter.is_some() }
+    fn costs(&self) -> &'static [f32; 9] { &COSTS }
+
+    #[unconfined]
+    fn draft(
+        &mut self, _: &mut Workers, sequence: &mut CardSequence, last: u32, most: usize, out: &mut Vec<u32>, chances: &mut Vec<f32>,
+    ) -> Result<(), CardError> {
+        out.clear();
+        chances.clear();
+        let cards = &mut self.cards;
+        let card = cards.blocks[cards.blocks.len() - 1].card;
+        let (Some(drafter), Some(past)) = (&mut cards.drafter, &mut sequence.past) else { return Ok(()) };
+        let most = most.min(cards.context.saturating_sub(sequence.tokens + 1));
+        if most == 0 { return Ok(()); }
+        let began = std::time::Instant::now();
+        let mut with = Shared { config: &cards.config, files: &self.model.files, rope: &self.model.rope, s: &mut cards.scratch[card], room: &mut cards.rooms[0] };
+        drafter.guess(past, &mut with, &cards.output, &mut cards.scores, cards.vocabulary, last, sequence.tokens, most, out, chances)?;
+        if std::env::var_os("RATTLE_PROFILE").is_some() { eprintln!("[profile draft n={}] {:.2} ms, {chances:?}", out.len(), began.elapsed().as_secs_f64() * 1e3); }
+        Ok(())
     }
 
     fn places(&self) -> &[Place] { &self.places }
