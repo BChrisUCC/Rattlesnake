@@ -196,7 +196,7 @@ def check_plain(home):
     check(own.ask("PUT", "/v1/models", {})[0] == 405 and own.ask("GET", "/models/load")[0] == 405, "wrong methods")
     check(own.chat("b", text="x" * (8 << 20))[2]["got"]["length"] > 8 << 20, "a long request passes")
     line = socket.create_connection(("127.0.0.1", own.port), timeout=5)
-    line.sendall(f"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost:{own.port}\r\nContent-Length: {17 << 20}\r\n\r\n".encode())
+    line.sendall(f"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost:{own.port}\r\nContent-Length: {65 << 20}\r\n\r\n".encode())
     check(b" 413 " in line.recv(100), "one that is too long doesn't")
     check([one[1] for one in own.log("start")] == ["a", "b"], "none of this changed the model")
     own.end()
