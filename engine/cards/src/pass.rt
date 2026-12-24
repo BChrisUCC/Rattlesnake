@@ -16,7 +16,7 @@ use gpu::layers::{AT_ONCE, Kept};
 use gpu::{Buffer, Experts, Matrix, layers};
 use memory::Budget;
 use planner::{Plan, needs};
-use qwen4::{Config, LoadError, Model, Pool as QwenPool, TABLE, Trace, expect, look_up_into};
+use qwen4::{Config, LoadError, Model, Pool as QwenPool, Sight, Sights, TABLE, Trace, expect, look_up_into, plain};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -408,7 +408,7 @@ impl Cards {
         counts.restart();
         let room = &mut self.rooms[0];
         let (n, before) = (tokens.len(), sequence.tokens);
-        look_up(config, model, &mut sequence.before, tokens, room)?;
+        look_up(config, model, before, &mut sequence.before, tokens, room)?;
         counts.tick(0, "0 read the token's rows from disk")?;
         let fixed = Fixed { config, last: &self.last, kept: self.kept, context: self.context };
         let mut first = 0;
@@ -469,7 +469,7 @@ impl Cards {
                 || -> Result<(), CardError> {
                     let Some(&(tokens, wanted)) = parts.get(step) else { return Ok(()) };
                     let n = tokens.len();
-                    look_up(config, model, earlier, tokens, near_room)?;
+                    look_up(config, model, near_before, earlier, tokens, near_room)?;
                     set_turns(config, model, near_before, n, near_scratch, near_room)?;
                     run(&fixed, near_blocks, 0, near_states, recent, near_scratch, near_room, &mut near_counts, None,
                         &mut Blind, n, near_before, wanted > 0)?;
@@ -514,7 +514,7 @@ fn see(
     drafter: &mut Option<Drafter>, past: &mut Option<Past>, model: &Model, config: &Config, s: &mut Scratch, room: &mut Room, tokens: &[u32], before: usize, from: usize,
 ) -> Result<(), CardError> {
     let (Some(drafter), Some(past)) = (drafter, past) else { return Ok(()) };
-    drafter.see(past, &mut Shared { config, files: &model.files, rope: &model.rope, s, room }, tokens, before, from)
+    drafter.see(past, &mut Shared { config, files: &model.files, rope: &model.rope, sights: &model.sights, s, room }, tokens, before, from)
 }
 
 /// What all blocks share.
@@ -536,11 +536,12 @@ impl Trace for Blind {
 
 /// The streams of some tokens before the first block, and their rows of the table.
 #[unconfined]
-fn look_up(config: &Config, model: &Model, earlier: &mut Vec<u32>, tokens: &[u32], room: &mut Room) -> Result<(), CardError> {
+fn look_up(config: &Config, model: &Model, before: usize, earlier: &mut Vec<u32>, tokens: &[u32], room: &mut Room) -> Result<(), CardError> {
     room.rows.clear();
-    room.rows.extend(tokens.iter().map(|&token| token as u64));
+    room.rows.extend(tokens.iter().map(|&token| plain(token) as u64));
     room.x.clear();
     model.files.add_rows("token_embd.weight", config.hidden, &room.rows, &mut room.bytes, &mut room.x)?;
+    model.sights.put(before, config.hidden, &mut room.x);
     room.streams.clear();
     for token in room.x.chunks_exact(config.hidden) {
         for _ in 0..config.streams {
@@ -556,9 +557,9 @@ fn set_turns(config: &Config, model: &Model, before: usize, n: usize, scratch: &
     room.turns.clear();
     room.group_turns.clear();
     for position in before..before + n {
-        model.rope.add_turn(position, &mut room.turns);
+        model.sights.add_turn(&model.rope, position, &mut room.turns);
         if (position + 1) % config.group == 0 {
-            model.rope.add_turn(position + 1 - config.group, &mut room.group_turns);
+            model.sights.add_turn(&model.rope, position + 1 - config.group, &mut room.group_turns);
         }
     }
     put_floats(&mut scratch.turns, &room.turns, &mut room.bytes)?;
@@ -880,6 +881,12 @@ impl Engine for Qwen4 {
         Ok((Qwen4 { model, cards, places }, plan))
     }
 
+    fn show(&mut self, sights: Vec<Sight>) -> bool {
+        let Some(own) = Sights::new(sights, self.model.config.hidden) else { return false };
+        self.model.sights = own;
+        true
+    }
+
     fn has_drafter(&self) -> bool { self.cards.drafter.is_some() }
     fn costs(&self) -> &'static [f32; 9] { &COSTS }
 
@@ -895,7 +902,7 @@ impl Engine for Qwen4 {
         let most = most.min(cards.context.saturating_sub(sequence.tokens + 1));
         if most == 0 { return Ok(()); }
         let began = std::time::Instant::now();
-        let mut with = Shared { config: &cards.config, files: &self.model.files, rope: &self.model.rope, s: &mut cards.scratch[card], room: &mut cards.rooms[0] };
+        let mut with = Shared { config: &cards.config, files: &self.model.files, rope: &self.model.rope, sights: &self.model.sights, s: &mut cards.scratch[card], room: &mut cards.rooms[0] };
         drafter.guess(past, &mut with, &cards.output, &mut cards.scores, cards.vocabulary, last, sequence.tokens, most, out, chances)?;
         if std::env::var_os("RATTLE_PROFILE").is_some() { eprintln!("[profile draft n={}] {:.2} ms, {chances:?}", out.len(), began.elapsed().as_secs_f64() * 1e3); }
         Ok(())

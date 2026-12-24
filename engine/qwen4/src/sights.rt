@@ -1,0 +1,83 @@
+#![dialect(Rust)]
+//! The pictures of a text: rows that stand in the place of embeddings, and the places that their tokens have.
+//!
+//! In the text, the rows of a picture are tokens past the vocabulary, so that texts with different pictures are different texts.
+
+use math::Rope;
+use std::sync::Arc;
+
+/// The token that the model knows for a picture's row. Its table of short sequences has rows for it.
+pub const PAD: u32 = 248056;
+/// Tokens from here on are rows of pictures.
+pub const PICTURES: u32 = 1 << 31;
+
+/// A picture, whose rows go line by line.
+#[derive(Clone)]
+pub struct Sight {
+    /// Which token of the text is its first row.
+    pub start: usize,
+    pub high: usize,
+    pub wide: usize,
+    pub rows: Arc<Vec<f32>>,
+}
+
+/// The pictures of the text that is read, in its order.
+#[derive(Clone, Default)]
+pub struct Sights {
+    all: Vec<Sight>,
+}
+
+/// The token for the table of short sequences.
+pub fn plain(token: u32) -> u32 { if token >= PICTURES { PAD } else { token } }
+
+impl Sights {
+    /// None if they overlap or a size is wrong.
+    pub fn new(all: Vec<Sight>, hidden: usize) -> Option<Sights> {
+        let mut end = 0;
+        for own in &all {
+            let count = own.high.checked_mul(own.wide)?;
+            if count == 0 || own.start < end || own.rows.len() != count.checked_mul(hidden)? { return None; }
+            end = own.start.checked_add(count)?;
+        }
+        Some(Sights { all })
+    }
+
+    /// The row in the place of the embedding of this token of the text.
+    pub fn row(&self, at: usize, hidden: usize) -> Option<&[f32]> {
+        let own = self.all.iter().find(|own| at >= own.start && at < own.start + own.high * own.wide)?;
+        own.rows.get((at - own.start) * hidden..(at - own.start + 1) * hidden)
+    }
+
+    /// Time, line and column of a token. A picture takes as many places as its longer side has rows.
+    fn place(&self, at: usize) -> [usize; 3] {
+        let mut less = 0;
+        for own in &self.all {
+            let count = own.high * own.wide;
+            if at < own.start { break; }
+            let first = own.start - less;
+            if at < own.start + count {
+                let row = at - own.start;
+                return [first, first + row / own.wide, first + row % own.wide];
+            }
+            less += count - own.high.max(own.wide);
+        }
+        [at - less; 3]
+    }
+
+    /// Adds the cosines and then the sines for a token. The angles go by time, line and column in turn.
+    pub fn add_turn(&self, rope: &Rope, at: usize, turn: &mut Vec<f32>) {
+        let place = self.place(at);
+        if place[1] == place[0] && place[2] == place[0] { return rope.add_turn(place[0], turn); }
+        let axes = [rope.turn(place[0]), rope.turn(place[1]), rope.turn(place[2])];
+        let pairs = axes[0].len() / 2;
+        for i in 0..2 * pairs { turn.push(axes[i % pairs % 3][i]); }
+    }
+
+    /// Puts the pictures' rows over the embeddings of the tokens from `before` on.
+    pub fn put(&self, before: usize, hidden: usize, x: &mut [f32]) {
+        if self.all.is_empty() { return; }
+        for (i, own) in x.chunks_exact_mut(hidden).enumerate() {
+            if let Some(row) = self.row(before + i, hidden) { own.copy_from_slice(row); }
+        }
+    }
+}

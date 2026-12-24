@@ -476,13 +476,15 @@ fn choose_context<E: Engine>(options: &Options, paths: &[String]) -> usize {
             Err(_) => start /= 2,
         }
     };
+    // The estimate takes all experts for equally busy. In truth a few do most of the work, and losing their slots costs more than it says.
+    let held = |plan: &Plan| plan.on_gpu.iter().map(|own| own[2]).sum::<u64>();
     let (mut best, most) = (start, trained(paths));
     // On the processor alone, nothing says what a longer one costs.
     if first.0.is_empty() { return best; }
     while best * 2 <= most {
         let Ok(next) = planned::<E>(options, paths, best * 2) else { break };
         let fits = match (&first.1, &next.1) {
-            (Some(old), Some(new)) => new.seconds <= old.seconds * 1.1 && (new.pool == old.pool || new.disk <= old.disk),
+            (Some(old), Some(new)) => new.seconds <= old.seconds * 1.1 && held(new) * 100 >= held(old) * 85 && (new.pool == old.pool || new.disk <= old.disk),
             _ => on_host(&next.0) <= on_host(&first.0),
         };
         if !fits { break; }

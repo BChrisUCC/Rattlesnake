@@ -9,7 +9,7 @@ use crate::scratch::Scratch;
 use gpu::layers::Kept;
 use gpu::{Buffer, Experts, Matrix, layers};
 use math::Rope;
-use qwen4::{Config, Files};
+use qwen4::{Config, Files, Sights, plain};
 
 /// Of a longer text that is read at once, the drafter reads so many of the last tokens.
 pub const LEARNS: usize = 1024;
@@ -99,6 +99,7 @@ pub struct Shared<'a> {
     pub config: &'a Config,
     pub files: &'a Files,
     pub rope: &'a Rope,
+    pub sights: &'a Sights,
     pub s: &'a mut Scratch,
     pub room: &'a mut Room,
 }
@@ -244,19 +245,20 @@ impl Drafter {
     /// drafter remembers, and at place `at` of the text.
     #[unconfined]
     fn run(&self, state: &State, hidden: &Buffer, row: usize, tokens: &[u32], number: usize, at: usize, with: &mut Shared) -> Result<(), CardError> {
-        let Shared { config, files, rope, s, room } = with;
+        let Shared { config, files, rope, sights, s, room } = with;
         let (n, wide) = (tokens.len(), config.hidden * config.streams);
         let (many, streams, size, used) = (n as u32, config.streams as u32, config.hidden as u32, config.experts_used as u32);
         room.rows.clear();
-        room.rows.extend(tokens.iter().map(|&token| token as u64));
+        room.rows.extend(tokens.iter().map(|&token| plain(token) as u64));
         room.x.clear();
         files.add_rows("token_embd.weight", config.hidden, &room.rows, &mut room.bytes, &mut room.x)?;
+        sights.put(at, config.hidden, &mut room.x);
         put_floats(&mut s.y, &room.x, &mut room.bytes)?;
         room.turns.clear();
         room.group_turns.clear();
         for i in 0..n {
-            rope.add_turn(at + i, &mut room.turns);
-            if (number + i + 1) % config.group == 0 { rope.add_turn(at + i + 1 - config.group, &mut room.group_turns); }
+            sights.add_turn(rope, at + i, &mut room.turns);
+            if (number + i + 1) % config.group == 0 { sights.add_turn(rope, at + i + 1 - config.group, &mut room.group_turns); }
         }
         put_floats(&mut s.turns, &room.turns, &mut room.bytes)?;
         if !room.group_turns.is_empty() { put_floats(&mut s.group_turns, &room.group_turns, &mut room.bytes)?; }
