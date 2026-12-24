@@ -1,0 +1,200 @@
+#![dialect(Rust)]
+//! Reads the settings file: which models there are, with which flags, and under which names.
+
+use json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+const MOST_FILE: usize = 1 << 20;
+const MOST_NAME: usize = 128;
+/// Flags that the router gives itself.
+const OWN: [&str; 5] = ["serve", "host", "port", "api-key-file", "end-with-stdin"];
+
+pub struct Settings {
+    pub models: Vec<Model>,
+    pub sets: Vec<Set>,
+    /// The number of the model that is loaded at the start.
+    pub on_start: Option<usize>,
+}
+
+pub struct Model {
+    pub name: String,
+    pub path: String,
+    pub aliases: Vec<String>,
+    /// Names without dashes, and values. Those for all models come first.
+    pub flags: Vec<(String, String)>,
+}
+
+/// Another name for a model, with fields that requests get if they don't have them.
+pub struct Set {
+    pub name: String,
+    /// The number of its model.
+    pub base: usize,
+    pub fields: Vec<(String, Value)>,
+}
+
+struct Line {
+    number: usize,
+    key: String,
+    value: String,
+}
+
+struct Section {
+    number: usize,
+    name: String,
+    lines: Vec<Line>,
+}
+
+impl Section {
+    fn line(&self, key: &str) -> Option<&Line> { self.lines.iter().find(|line| line.key == key) }
+}
+
+fn wrong<T>(number: usize, what: &str) -> Result<T, String> { Err(format!("line {number}: {what}")) }
+
+/// A name that can stand in a list, in a message and in JSON.
+fn check_name(number: usize, name: &str) -> Result<(), String> {
+    if name.is_empty() { return wrong(number, "a name is missing"); }
+    if name.len() > MOST_NAME { return wrong(number, &format!("a name can have at most {MOST_NAME} bytes")); }
+    if name.chars().any(|own| own.is_control() || matches!(own, '"' | '\'' | '[' | ']')) {
+        return wrong(number, "a name can't have quotes, brackets or invisible characters");
+    }
+    Ok(())
+}
+
+/// Notes a name, which only one model or set can have.
+fn take_name(names: &mut BTreeMap<String, usize>, number: usize, name: &str) -> Result<(), String> {
+    check_name(number, name)?;
+    match names.insert(String::from(name), number) {
+        Some(other) => wrong(number, &format!("the name `{name}` is already taken in line {other}")),
+        None => Ok(()),
+    }
+}
+
+/// A flag for a model's program.
+fn flag(line: &Line) -> Result<(String, String), String> {
+    let Line { number, key, value } = line;
+    if OWN.contains(&key.as_str()) { return wrong(*number, &format!("`{key}` can't be set here, since the router chooses it for each model")); }
+    // A flag with the comment as a part of its value would be refused much later, and less clearly.
+    if value.contains(" #") || value.contains(" ;") || value.contains("\t#") || value.contains("\t;") { return wrong(*number, "a comment needs a line of its own"); }
+    Ok((key.clone(), value.clone()))
+}
+
+/// The lines of the file, in sections. What comes before the first one is given beside them.
+fn sections(text: &str) -> Result<(Vec<Line>, Vec<Section>), String> {
+    let (mut common, mut all): (Vec<Line>, Vec<Section>) = (Vec::new(), Vec::new());
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (at, line) in text.lines().enumerate() {
+        let (number, line) = (at + 1, line.trim());
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') { continue; }
+        if line.chars().any(|own| own.is_control() && own != '\t') { return wrong(number, "an invisible character"); }
+        if let Some(rest) = line.strip_prefix('[') {
+            let Some(name) = rest.strip_suffix(']') else { return wrong(number, "the name of a section ends with `]`, and nothing follows it") };
+            all.push(Section { number, name: String::from(name.trim()), lines: Vec::new() });
+            seen = BTreeSet::new();
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { return wrong(number, "this is neither `key = value` nor `[NAME]`") };
+        let (key, value) = (key.trim(), value.trim());
+        if key.starts_with('-') { return wrong(number, &format!("write `{key}` without the dashes before it")); }
+        if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')) { return wrong(number, "a key has only letters, digits, `-`, `_` and `.`"); }
+        if value.is_empty() { return wrong(number, &format!("`{key}` has no value")); }
+        if !seen.insert(String::from(key)) { return wrong(number, &format!("`{key}` is there twice")); }
+        let line = Line { number, key: String::from(key), value: String::from(value) };
+        match all.last_mut() { Some(section) => section.lines.push(line), None => common.push(line) }
+    }
+    Ok((common, all))
+}
+
+/// Understands a settings file, or tells what is wrong with it and in which line.
+pub fn settings(text: &str) -> Result<Settings, String> {
+    if text.len() > MOST_FILE { return Err(String::from("the settings file is longer than 1 MiB")); }
+    let (common, sections) = sections(text.strip_prefix('\u{feff}').unwrap_or(text))?;
+    let mut shared = Vec::new();
+    for line in &common {
+        if ["model", "alias", "base", "load-on-start"].contains(&line.key.as_str()) { return wrong(line.number, &format!("`{}` belongs to a model, so it comes after a `[NAME]`", line.key)); }
+        shared.push(flag(line)?);
+    }
+    let mut names: BTreeMap<String, usize> = BTreeMap::new();
+    let mut out = Settings { models: Vec::new(), sets: Vec::new(), on_start: None };
+    // The names of the models, with their numbers. A set may come before its model.
+    let mut models: BTreeMap<String, usize> = BTreeMap::new();
+    for section in &sections {
+        take_name(&mut names, section.number, &section.name)?;
+        if section.line("base").is_some() { continue; }
+        let Some(path) = section.line("model") else {
+            return wrong(section.number, &format!("[{}] is neither a model, which has `model = FILE`, nor a set, which has `base = NAME`", section.name));
+        };
+        let (path, number) = (flag(path)?.1, out.models.len());
+        models.insert(section.name.clone(), number);
+        let (mut aliases, mut own): (Vec<String>, Vec<(String, String)>) = (Vec::new(), Vec::new());
+        for line in &section.lines {
+            match line.key.as_str() {
+                "model" => {}
+                "alias" => for name in line.value.split(',') {
+                    let name = name.trim();
+                    take_name(&mut names, line.number, name)?;
+                    models.insert(String::from(name), number);
+                    aliases.push(String::from(name));
+                }
+                "load-on-start" => match line.value.as_str() {
+                    "true" if out.on_start.is_some() => return wrong(line.number, "only one model can be loaded at the start"),
+                    "true" => out.on_start = Some(number),
+                    "false" => {}
+                    _ => return wrong(line.number, "`load-on-start` is true or false"),
+                },
+                _ => own.push(flag(line)?),
+            }
+        }
+        // What a model says itself counts more.
+        let mut flags: Vec<(String, String)> = shared.iter().filter(|(key, _)| section.line(key).is_none()).cloned().collect();
+        flags.append(&mut own);
+        out.models.push(Model { name: section.name.clone(), path, aliases, flags });
+    }
+    for section in &sections {
+        let Some(base) = section.line("base") else { continue };
+        let Some(&number) = models.get(&base.value) else {
+            let is_set = sections.iter().any(|other| other.name == base.value);
+            return wrong(base.number, &if is_set { format!("`{}` is a set itself. The base has to be a model", base.value) } else { format!("there is no model `{}`", base.value) });
+        };
+        let mut fields = Vec::new();
+        for line in &section.lines {
+            let key = line.key.as_str();
+            if key == "base" { continue; }
+            if key == "model" || OWN.contains(&key) { return wrong(line.number, &format!("`{key}` can't be in a set, which only has fields for requests")); }
+            let Some(value) = json::parse(line.value.as_bytes()) else {
+                return wrong(line.number, &format!("the value of `{key}` has to be JSON, such as 0.7, true or \"low\" with its quotes"));
+            };
+            fields.push((line.key.clone(), value));
+        }
+        out.sets.push(Set { name: section.name.clone(), base: number, fields });
+    }
+    if out.models.is_empty() { return Err(String::from("the settings file has no model. Each one is a section: [NAME] and then model = FILE")); }
+    Ok(out)
+}
+
+impl Settings {
+    /// The model with this name, and the set if the name is one.
+    pub fn find(&self, name: &str) -> Option<(usize, Option<&Set>)> {
+        if let Some(set) = self.sets.iter().find(|set| set.name == name) { return Some((set.base, Some(set))); }
+        self.models.iter().position(|model| model.name == name || model.aliases.iter().any(|alias| alias == name)).map(|number| (number, None))
+    }
+}
+
+impl Model {
+    /// What its program is started with.
+    pub fn arguments(&self) -> Vec<String> {
+        let mut out: Vec<String> = ["--serve", "--host", "127.0.0.1", "--port", "0", "--end-with-stdin", "-m", self.path.as_str()].iter().map(|word| String::from(*word)).collect();
+        for name in std::iter::once(&self.name).chain(&self.aliases) {
+            out.push(String::from("--alias"));
+            out.push(name.clone());
+        }
+        for (key, value) in &self.flags {
+            if value == "false" { continue; }
+            out.push(format!("--{key}"));
+            if value != "true" { out.push(value.clone()); }
+        }
+        out
+    }
+
+    /// The most tokens in a text, if the settings say it.
+    pub fn context(&self) -> Option<u64> { self.flags.iter().find(|(key, _)| key == "ctx-size").and_then(|(_, value)| value.parse().ok()) }
+}

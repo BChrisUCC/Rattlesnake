@@ -1,0 +1,360 @@
+#![dialect(Rust)]
+//! Keeps one model at most, and decides whose turn it is.
+//!
+//! Requests stand in one line. The first one goes ahead if its model is loaded, so requests for the same model run at the same time. If it
+//! needs another model, it waits until all that run have ended, and so does everybody behind it: nobody can pass, so everybody gets a turn.
+//! One thread alone starts and ends the models' programs. The lock is never held while it waits for one of them.
+
+use crate::child::{Child, Start};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// How often to look whether a client is still there, or whether all shall end, in milliseconds.
+const LOOKS: u64 = 500;
+/// How many seconds a program may take to finish its answer and to save its chats.
+const MOST_END: u64 = 60;
+/// One that is still loading has nothing to save.
+const MOST_END_LOADING: u64 = 5;
+
+pub fn looks() -> Duration { Duration::from_millis(LOOKS) }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Order {
+    /// A client waits, and its own thread takes it off the line.
+    Answer,
+    Load,
+    Unload,
+}
+
+struct Waiting {
+    ticket: u64,
+    order: Order,
+    /// The number of the model. None if any will do.
+    model: Option<usize>,
+}
+
+enum Phase {
+    Empty,
+    Loading(usize),
+    Loaded(usize, Arc<Child>, u16),
+    /// It is told to end, and its memory isn't free yet.
+    Ending(usize),
+}
+
+struct State {
+    phase: Phase,
+    /// Requests that the loaded model answers, and when the last one ended.
+    running: usize,
+    since: Instant,
+    line: VecDeque<Waiting>,
+    /// For clients whose model can't be loaded: their tickets, and why.
+    failures: Vec<(u64, String)>,
+    tickets: u64,
+    /// Set if the model that is loading isn't wanted any more.
+    gives_up: bool,
+    ends: bool,
+    /// For each model, the status of its program if it ended before it was ready the last time.
+    failed: Vec<Option<i32>>,
+}
+
+/// What each model's program is started with.
+pub struct Launch {
+    pub name: String,
+    pub arguments: Vec<String>,
+}
+
+pub struct Keeper {
+    state: Mutex<State>,
+    news: Condvar,
+    program: String,
+    models: Vec<Launch>,
+    /// The model for requests that name none while none is loaded.
+    first: usize,
+    idle: Option<Duration>,
+    /// Set from outside once all shall end.
+    ending: Arc<AtomicBool>,
+}
+
+/// Lets one request use the loaded model until it is dropped.
+pub struct Permit {
+    keeper: Arc<Keeper>,
+    pub child: Arc<Child>,
+    pub port: u16,
+}
+
+pub enum Refused {
+    /// The client has gone.
+    Left,
+    Failed(String),
+}
+
+/// What the keeper's thread has to do, without the lock.
+enum Step {
+    Load(usize, Option<Arc<Child>>),
+    Unload(Arc<Child>),
+    End(Option<Arc<Child>>),
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut state = self.keeper.state.lock().unwrap();
+        // If that program is gone, its requests aren't counted any more.
+        let is_there = matches!(&state.phase, Phase::Loaded(_, child, _) if Arc::ptr_eq(child, &self.child));
+        if is_there {
+            state.running = state.running.saturating_sub(1);
+            state.since = Instant::now();
+            drop(state);
+            self.keeper.news.notify_all();
+        }
+    }
+}
+
+impl State {
+    /// The loaded model, unless its program has ended.
+    fn loaded(&self) -> Option<(usize, &Arc<Child>, u16)> {
+        match &self.phase { Phase::Loaded(model, child, port) if !child.has_ended() => Some((*model, child, *port)), _ => None }
+    }
+
+    /// Takes the loaded model away, if there is one, so that nobody gets it any more.
+    fn take(&mut self) -> Option<Arc<Child>> {
+        let old = match &self.phase { Phase::Loaded(model, child, _) => (*model, child.clone()), _ => return None };
+        self.phase = Phase::Ending(old.0);
+        self.running = 0;
+        Some(old.1)
+    }
+
+    fn push(&mut self, order: Order, model: Option<usize>) -> u64 {
+        self.tickets += 1;
+        self.line.push_back(Waiting { ticket: self.tickets, order, model });
+        self.tickets
+    }
+
+    fn has(&self, order: Order, model: usize) -> bool { self.line.iter().any(|other| other.order == order && other.model == Some(model)) }
+}
+
+impl Keeper {
+    pub fn new(program: String, models: Vec<Launch>, first: usize, idle: Option<Duration>, ending: Arc<AtomicBool>) -> Keeper {
+        let state = State {
+            phase: Phase::Empty, running: 0, since: Instant::now(), line: VecDeque::new(), failures: Vec::new(), tickets: 0, gives_up: false, ends: false,
+            failed: models.iter().map(|_| None).collect(),
+        };
+        Keeper { state: Mutex::new(state), news: Condvar::new(), program, models, first, idle, ending }
+    }
+
+    /// Starts and ends the models' programs until all shall end. None is left then.
+    #[unconfined]
+    pub fn run(&self) {
+        loop {
+            match self.next() {
+                Step::Load(model, old) => {
+                    if let Some(old) = old { old.stop(Duration::from_secs(MOST_END)); }
+                    self.load(model);
+                }
+                Step::Unload(old) => {
+                    old.stop(Duration::from_secs(MOST_END));
+                    self.set_empty();
+                }
+                Step::End(old) => {
+                    if let Some(old) = old { old.stop(Duration::from_secs(MOST_END)); }
+                    self.set_empty();
+                    return;
+                }
+            }
+        }
+    }
+
+    fn set_empty(&self) {
+        self.state.lock().unwrap().phase = Phase::Empty;
+        self.news.notify_all();
+    }
+
+    /// Waits until there is something to do.
+    #[unconfined]
+    fn next(&self) -> Step {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if matches!(&state.phase, Phase::Loaded(..)) && state.loaded().is_none() {
+                // It ended by itself. The next request loads it again.
+                state.phase = Phase::Empty;
+                state.running = 0;
+                self.news.notify_all();
+            }
+            if self.ending.load(Ordering::SeqCst) {
+                state.ends = true;
+                self.news.notify_all();
+                return Step::End(state.take());
+            }
+            let loaded = state.loaded().map(|own| own.0);
+            let front = state.line.front().map(|own| (own.order, own.model.or(loaded).unwrap_or(self.first)));
+            let is_there = front.is_some_and(|(_, model)| loaded == Some(model));
+            let mut time = looks();
+            match front {
+                // Nothing to do for it.
+                Some((Order::Load, _)) if is_there => {
+                    state.line.pop_front();
+                    self.news.notify_all();
+                    continue;
+                }
+                Some((Order::Unload, _)) if !is_there => {
+                    state.line.pop_front();
+                    self.news.notify_all();
+                    continue;
+                }
+                Some((Order::Unload, _)) if state.running == 0 => {
+                    state.line.pop_front();
+                    if let Some(old) = state.take() { return Step::Unload(old); }
+                }
+                Some((Order::Load | Order::Answer, model)) if !is_there && state.running == 0 => return Step::Load(model, state.take()),
+                None if loaded.is_some() && state.running == 0 => {
+                    if let Some(idle) = self.idle {
+                        match idle.checked_sub(state.since.elapsed()) {
+                            Some(left) if !left.is_zero() => time = time.min(left),
+                            _ => if let Some(old) = state.take() { return Step::Unload(old); },
+                        }
+                    }
+                }
+                _ => {}
+            }
+            (state, _) = self.news.wait_timeout(state, time).unwrap();
+        }
+    }
+
+    #[unconfined]
+    fn load(&self, model: usize) {
+        let own = &self.models[model];
+        let mut state = self.state.lock().unwrap();
+        state.phase = Phase::Loading(model);
+        state.gives_up = false;
+        drop(state);
+        self.news.notify_all();
+        let started = if self.ending.load(Ordering::SeqCst) { Err(String::from("the server is ending")) } else { Child::start(&self.program, &own.arguments) };
+        let outcome = match started {
+            Err(why) => Err((-1, why)),
+            Ok(child) => loop {
+                match child.wait_start(Duration::from_millis(200)) {
+                    Start::Ready(port) => break Ok((child, port)),
+                    Start::Ended => break Err(child.story()),
+                    Start::NotYet => {
+                        let gives_up = self.state.lock().unwrap().gives_up;
+                        if gives_up || self.ending.load(Ordering::SeqCst) {
+                            child.stop(Duration::from_secs(MOST_END_LOADING));
+                            break Err((0, String::from("it was unloaded before it was ready")));
+                        }
+                    }
+                }
+            },
+        };
+        let mut state = self.state.lock().unwrap();
+        match outcome {
+            Ok((child, port)) => {
+                state.phase = Phase::Loaded(model, child, port);
+                state.running = 0;
+                state.since = Instant::now();
+                state.failed[model] = None;
+            }
+            Err((status, why)) => {
+                let why = format!("the model `{}` can't be loaded: {why}", own.name);
+                state.phase = Phase::Empty;
+                state.failed[model] = if state.gives_up { None } else { Some(status) };
+                // All that wait for it are told, instead of one long try for each. Later requests try again.
+                let line = std::mem::take(&mut state.line);
+                for own in line {
+                    if own.order == Order::Unload || own.model.unwrap_or(self.first) != model {
+                        state.line.push_back(own);
+                    } else if own.order == Order::Answer {
+                        state.failures.push((own.ticket, why.clone()));
+                    }
+                }
+                drop(state);
+                eprintln!("{why}");
+            }
+        }
+        self.news.notify_all();
+    }
+
+    /// Waits until it is this request's turn and its model is loaded. `has_left` tells whether its client is gone.
+    #[unconfined]
+    pub fn enter(self: &Arc<Keeper>, model: Option<usize>, mut has_left: impl FnMut() -> bool) -> Result<Permit, Refused> {
+        let mut looked = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        let ticket = state.push(Order::Answer, model);
+        self.news.notify_all();
+        loop {
+            if let Some(at) = state.failures.iter().position(|own| own.0 == ticket) { return Err(Refused::Failed(state.failures.swap_remove(at).1)); }
+            if state.ends {
+                state.line.retain(|own| own.ticket != ticket);
+                return Err(Refused::Failed(String::from("the server is ending")));
+            }
+            if state.line.front().is_some_and(|own| own.ticket == ticket) {
+                let own = state.loaded().filter(|own| model.is_none() || model == Some(own.0)).map(|(_, child, port)| (child.clone(), port));
+                if let Some((child, port)) = own {
+                    state.line.pop_front();
+                    state.running += 1;
+                    drop(state);
+                    // The next one may go too.
+                    self.news.notify_all();
+                    return Ok(Permit { keeper: self.clone(), child, port });
+                }
+            }
+            if looked.elapsed() >= looks() {
+                drop(state);
+                let is_gone = has_left();
+                looked = Instant::now();
+                state = self.state.lock().unwrap();
+                if is_gone {
+                    state.line.retain(|own| own.ticket != ticket);
+                    state.failures.retain(|own| own.0 != ticket);
+                    drop(state);
+                    self.news.notify_all();
+                    return Err(Refused::Left);
+                }
+                // Something may have come in between.
+                continue;
+            }
+            (state, _) = self.news.wait_timeout(state, looks()).unwrap();
+        }
+    }
+
+    /// The loaded model's program and its port, for requests that don't stand in the line.
+    pub fn now(&self) -> Option<(Arc<Child>, u16)> { self.state.lock().unwrap().loaded().map(|(_, child, port)| (child.clone(), port)) }
+
+    /// Orders a model to be loaded when its turn comes. False if it is there or on its way.
+    pub fn order_load(&self, model: usize) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.loaded().is_some_and(|own| own.0 == model) || matches!(&state.phase, Phase::Loading(own) if *own == model) || state.has(Order::Load, model) { return false; }
+        state.push(Order::Load, Some(model));
+        drop(state);
+        self.news.notify_all();
+        true
+    }
+
+    /// Orders a model to be unloaded, or the one that is loaded, once the requests before this have ended. False if it isn't loaded.
+    pub fn order_unload(&self, model: Option<usize>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let there = match &state.phase { Phase::Loading(own) | Phase::Ending(own) => Some(*own), _ => state.loaded().map(|own| own.0) };
+        let Some(own) = there.filter(|own| model.is_none() || model == Some(*own)) else { return false };
+        if matches!(&state.phase, Phase::Loading(_)) { state.gives_up = true; }
+        if state.loaded().is_some() && !state.has(Order::Unload, own) { state.push(Order::Unload, Some(own)); }
+        drop(state);
+        self.news.notify_all();
+        true
+    }
+
+    /// llama.cpp's word for the state of each model, and the status if it failed to start.
+    pub fn states(&self) -> Vec<(&'static str, Option<i32>)> {
+        let state = self.state.lock().unwrap();
+        (0..self.models.len()).map(|model| {
+            let word = match &state.phase {
+                Phase::Loading(own) if *own == model => "loading",
+                Phase::Loaded(own, child, _) if *own == model && !child.has_ended() => "loaded",
+                // Its memory isn't free yet.
+                Phase::Ending(own) if *own == model => "loaded",
+                _ if state.has(Order::Load, model) => "loading",
+                _ => "unloaded",
+            };
+            (word, state.failed[model])
+        }).collect()
+    }
+}
