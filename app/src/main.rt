@@ -24,6 +24,13 @@ rattlenode -m MODEL.gguf -p PROMPT [options]     answers one prompt
 rattlenode -m MODEL.gguf --chat [options]        talks with you in the terminal
 rattlenode -m MODEL.gguf --serve [options]       serves on this computer
 rattlenode --models FILE [options]               serves several models, one at a time
+rattlenode doctor [MODEL.gguf]                   checks whether this computer is ready
+rattlenode cards                                 lists the graphics cards
+rattlenode model MODEL.gguf                      describes a model file
+rattlenode check MODEL.gguf                      reads all weights and looks for broken numbers
+rattlenode setup PROGRAM [ADDRESS [NAME]]        prints the settings with which a coding program uses the server
+rattlenode service [options]                     prints a systemd unit that runs the server with these options
+rattlenode completion bash|zsh|fish              prints a script that completes the options in a shell
 
   -m, --model FILE        the first file of the model. The others are found by their numbers
   -p, --prompt TEXT       the user's message
@@ -413,7 +420,40 @@ fn broken(reason: &str) -> ! {
     stop(reason)
 }
 
+/// The words that can stand first. They print something and need no model in memory.
+#[unconfined]
+fn aid(words: &[String]) {
+    let Some(first) = words.first() else { return };
+    let one = |what: &str| match words { [_, own] => own.clone(), _ => stop(&format!("`{first}` needs {what}")) };
+    let made = match first.as_str() {
+        "doctor" if words.len() <= 2 => Ok(aids::doctor(words.get(1).map(|own| own.as_str()))),
+        "cards" if words.len() == 1 => Ok(aids::cards()),
+        "model" => aids::model(&aids::shards(&one("a model file"))),
+        "check" => aids::check_weights(&aids::shards(&one("a model file")), |line| eprintln!("{line}")),
+        "completion" => aids::completion(&one("bash, zsh or fish"), HELP),
+        "setup" if (2..=4).contains(&words.len()) => {
+            let address = words.get(2).map_or("127.0.0.1:8080", |own| own.as_str());
+            aids::setup(&words[1], address, words.get(3).map_or("default", |own| own.as_str()), std::env::var("RATTLENODE_API_KEY").is_ok())
+        }
+        "setup" => Err(format!("`setup` needs a program: {}", aids::TOOLS.join(", "))),
+        "service" => match std::env::current_exe() {
+            Ok(program) => aids::service(&program.to_string_lossy(), &words[1..]),
+            Err(error) => Err(format!("the program's own path isn't known: {error}")),
+        },
+        "doctor" | "cards" => Err(format!("`{first}` doesn't take that. See --help")),
+        _ => return,
+    };
+    match made {
+        Ok(text) => {
+            print!("{}{}", text, if text.ends_with('\n') { "" } else { "\n" });
+            std::process::exit(0)
+        }
+        Err(error) => stop(&error),
+    }
+}
+
 fn main() {
+    aid(&std::env::args().skip(1).collect::<Vec<_>>());
     let options = options();
     watch_over(&options);
     if let Some(path) = &options.models { return serve_models(&options, path); }

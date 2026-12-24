@@ -34,7 +34,7 @@ def body(path): return fields(doc["paths"].get(path, {}).get("post", {}).get("re
 
 # The paths.
 serve, router = code("engine/serve/src/server.rt"), code("engine/router/src/server.rt")
-paths = {own for own in re.findall(r'"(/[a-z0-9_/.-]*)"', serve + router) if not own.startswith("/proc") and (own == "/" or not own.endswith("/"))}
+paths = {own for own in re.findall(r'"(/[a-z0-9_/.-]*)"', serve + router) if not own.startswith(("/proc", "/dev/")) and (own == "/" or not own.endswith("/"))}
 ollama = found("words behind /api/", (word for line in re.findall(r'\("(?:GET|POST)", ("[a-z" |]+)\) =>', serve) for word in alternatives(line)), 6)
 paths |= {f"/api/{word}" for word in ollama}
 kept = re.search(r'matches!\(what, ([^)]*)\)', serve)
