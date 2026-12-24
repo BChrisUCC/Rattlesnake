@@ -1,0 +1,59 @@
+#![dialect(Rust)]
+//! How long requests wait for their turn, and when one that is refused may come back.
+
+use std::collections::VecDeque;
+
+/// The seconds of the last answers.
+#[derive(Default)]
+pub struct Lasts(VecDeque<f64>);
+
+impl Lasts {
+    pub fn note(&mut self, seconds: f64) {
+        if self.0.len() >= 16 { self.0.pop_front(); }
+        self.0.push_back(seconds);
+    }
+
+    pub fn mean(&self) -> f64 { if self.0.is_empty() { 0.0 } else { self.0.iter().sum::<f64>() / self.0.len() as f64 } }
+}
+
+/// The seconds after which a refused client may try again: what those before it take, between 1 and 600.
+pub fn retry_after(mean: f64, waiting: usize) -> u64 {
+    let all = (mean * waiting as f64).ceil();
+    if all >= 600.0 { 600 } else if all >= 1.0 { all as u64 } else { 1 }
+}
+
+/// How long requests waited until the model began with them.
+#[derive(Clone, Copy, Default)]
+pub struct Waits {
+    pub count: u64,
+    pub sum: f64,
+    pub highest: f64,
+    /// Those that waited no longer than each time in `UNTIL`.
+    pub within: [u64; 5],
+}
+
+impl Waits {
+    /// Seconds.
+    pub const UNTIL: [&'static str; 5] = ["0.1", "1", "5", "15", "60"];
+
+    pub fn note(&mut self, seconds: f64) {
+        self.count += 1;
+        self.sum += seconds;
+        self.highest = self.highest.max(seconds);
+        for (within, until) in self.within.iter_mut().zip([0.1, 1.0, 5.0, 15.0, 60.0]) {
+            if seconds <= until { *within += 1; }
+        }
+    }
+
+    /// The share that waited for more than a second.
+    pub fn long_share(&self) -> f64 { if self.count == 0 { 0.0 } else { (self.count - self.within[1]) as f64 / self.count as f64 } }
+
+    /// As Prometheus reads it.
+    pub fn metrics(&self) -> String {
+        let mut out = String::from("# HELP rattlenode_wait_seconds How long requests waited for their turn\n# TYPE rattlenode_wait_seconds histogram\n");
+        for (within, until) in self.within.iter().zip(Waits::UNTIL) { out.push_str(&format!("rattlenode_wait_seconds_bucket{{le=\"{until}\"}} {within}\n")); }
+        out.push_str(&format!("rattlenode_wait_seconds_bucket{{le=\"+Inf\"}} {}\nrattlenode_wait_seconds_sum {:.6}\nrattlenode_wait_seconds_count {}\n", self.count, self.sum, self.count));
+        out.push_str(&format!("# HELP rattlenode_wait_seconds_highest The longest of these times\n# TYPE rattlenode_wait_seconds_highest gauge\nrattlenode_wait_seconds_highest {:.6}\n", self.highest));
+        out
+    }
+}

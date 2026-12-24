@@ -1,0 +1,100 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! `parts check FOLDER`: the pieces that need no model. `parts cards`: what the driver tells of the cards. `parts crash FOLDER KIND`: ends in one of
+//! the ways that leave a report.
+
+use serve::{History, Noted, Numbers, Watch};
+use std::time::Duration;
+use watch::{Lasts, Level, LogFile, Waits};
+
+fn is(right: bool, what: &str) {
+    if !right {
+        println!("WRONG: {what}");
+        std::process::exit(1);
+    }
+}
+
+fn check(folder: &str) {
+    is(watch::stamp(Duration::from_millis(0)) == "1970-01-01T00:00:00.000Z", "the first moment");
+    is(watch::stamp(Duration::from_millis(951782399_007)) == "2000-02-28T23:59:59.007Z", "the day before a leap day");
+    is(watch::stamp(Duration::from_secs(951782400)) == "2000-02-29T00:00:00.000Z", "a leap day");
+    is(watch::stamp(Duration::from_secs(1798761599)) == "2026-12-31T23:59:59.000Z", "the end of a year");
+    is(watch::retry_after(0.0, 0) == 1 && watch::retry_after(2.5, 3) == 8 && watch::retry_after(100.0, 7) == 600 && watch::retry_after(f64::MAX, 2) == 600, "when to come back");
+    let mut lasts = Lasts::default();
+    is(lasts.mean() == 0.0, "no answer yet");
+    for number in 0..20 { lasts.note(number as f64); }
+    is(lasts.mean() == 11.5, "only the last 16 answers count");
+    let mut waits = Waits::default();
+    is(waits.long_share() == 0.0, "nobody waited");
+    for seconds in [0.05, 0.1, 0.5, 3.0, 100.0] { waits.note(seconds); }
+    is(waits.count == 5 && waits.highest == 100.0 && waits.within == [2, 3, 4, 4, 4] && waits.long_share() == 0.4, "the waiting times");
+    let told = waits.metrics();
+    is(told.contains("rattlenode_wait_seconds_bucket{le=\"5\"} 4\n") && told.contains("le=\"+Inf\"} 5\n") && told.contains("rattlenode_wait_seconds_count 5\n"), "their buckets");
+
+    let words: Vec<String> = ["-m", "a.gguf", "-p", "a secret", "--system", "-p", "--stop", "x", "--port", "80"].iter().map(|word| String::from(*word)).collect();
+    is(watch::clean(&words) == "-m a.gguf -p (left out) --system (left out) --stop (left out) --port 80", "the flags without what the user says");
+
+    let noted = Noted { form: "chat", prompts: vec![String::from("a \"quote\" and KEY-1\n")], answers: vec![(vec![1, 2], "stop")], read: 7, known: 3 };
+    let line = noted.line("T", "id_1", &[String::from("KEY-1"), String::new()], |tokens| format!("{tokens:?} KEY-1"));
+    is(line == "{\"time\":\"T\",\"id\":\"id_1\",\"form\":\"chat\",\"prompt\":\"a \\\"quote\\\" and (key)\\n\",\"answer\":\"[1, 2] (key)\",\"prompt_tokens\":7,\"known_tokens\":3,\"answer_tokens\":2,\"end\":\"stop\"}\n", &line);
+    let several = Noted { form: "completion", prompts: vec![String::from("a"), String::from("b")], answers: vec![(vec![1], "stop"), (Vec::new(), "left")], read: 2, known: 0 };
+    let line = several.line("T", "id_2", &[], |tokens| tokens.len().to_string());
+    is(line.contains("\"prompt\":[\"a\",\"b\"],\"answer\":[\"1\",\"0\"]") && line.contains("\"end\":[\"stop\",\"left\"]"), &line);
+
+    let mut history = History::default();
+    for number in 0..400 { history.note(number as f32, 1.0); }
+    // The numbers of a server that has done nothing. The script reads them as JSON.
+    println!("{}", Watch::new().json(&Numbers::default(), "a \"name\"", 128, None, 0));
+
+    // The log's file. The script looks at the modes and at what is in it.
+    let path = format!("{folder}/log");
+    let mut file = LogFile::open(&path, 200).unwrap();
+    for number in 0..5 { is(file.write(Duration::from_secs(number), Level::Warn, &format!("line {number}\nits second\u{1b}[2J line")).is_ok(), "writing"); }
+    is(LogFile::open(&format!("{folder}/not/there"), 200).is_err(), "a folder that isn't there");
+    watch::set_file(LogFile::open(&format!("{folder}/told"), 1 << 20).unwrap());
+    watch::set_level(Level::Warn);
+    watch::info("not told");
+    watch::warn("told");
+    watch::always("always told");
+    watch::set_level(Level::Debug);
+    watch::debug("a detail");
+    println!("all right");
+}
+
+fn crash(folder: &str, kind: &str) {
+    is(watch::prepare(folder, "version: a test\nflags: none"), "Linux refuses");
+    watch::set_cards("card 0 a card: 5% load");
+    for number in 0..60 { watch::info(&format!("line {number}")); }
+    let list = vec![1u8, 2, 3];
+    // Not known before the program runs, so that no compiler can refuse it.
+    let at = std::env::args().count() + 10;
+    match kind {
+        "message" => panic!("this went wrong: {at}"),
+        "index" => println!("{}", list[at]),
+        "result" => {
+            let failed: Result<u8, String> = Err(String::from("SECRET"));
+            println!("{}", failed.unwrap());
+        }
+        "option" => println!("{}", list.get(at).unwrap()),
+        "thread" => {
+            let _ = std::thread::spawn(move || println!("{}", list[at])).join();
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        "card" => match watch::crashed("the model's thread ended: Cuda(CudaError(700))") {
+            Some(path) => println!("{path}"),
+            None => is(false, "no report"),
+        },
+        _ => is(false, "which kind?"),
+    }
+}
+
+fn main() {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let words: Vec<&str> = words.iter().map(|word| word.as_str()).collect();
+    match words[..] {
+        ["check", folder] => check(folder),
+        ["cards"] => println!("{}", serve::told(&serve::cards())),
+        ["crash", folder, kind] => crash(folder, kind),
+        _ => is(false, "parts check FOLDER, parts cards or parts crash FOLDER KIND"),
+    }
+}

@@ -1,0 +1,28 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! What the programs tell about themselves: the log, the report of a crash, and the texts of the live page and of the server's description.
+
+mod crash;
+mod log;
+mod turns;
+
+pub use crash::{clean, crashed, prepare, set_cards};
+pub use log::{Level, LogFile, always, debug, error, info, is_on, pass, set_file, set_level, stamp, warn};
+pub use turns::{Lasts, Waits, retry_after};
+
+/// The live page. `NONCE` stands where the number of the answer goes, which its styles and its program need to be let through.
+pub const PAGE: &str = include_str!("page.html");
+/// What the servers for one and for several models take and give, as OpenAPI 3.1 has it. tools/check_openapi.py compares it with the code.
+pub const OPENAPI: &str = include_str!("openapi.json");
+
+/// The live page with the headers that go with it: nothing from another address, no program but its own, and in no frame.
+#[unconfined]
+pub fn page() -> std::io::Result<(String, String)> {
+    let mut bytes = [0u8; 16];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut bytes)?;
+    let nonce: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let policy = format!(
+        "Content-Security-Policy: default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n"
+    );
+    Ok((policy, PAGE.replace("NONCE", &nonce)))
+}
