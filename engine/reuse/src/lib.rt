@@ -6,14 +6,23 @@
 //! backwards. Marks are set at the end of each prompt, and within long ones. If another text comes and marks would be lost,
 //! the old text is copied first. All of that stays below a limit of bytes, and the texts that weren't used for the longest
 //! time go first. With a `Disk`, they go there.
+//!
+//! A request can have `Wishes`: a salt that parts its texts from those of others, and how long and how much its text is worth keeping.
+//! Texts can also be saved to files with names that the caller gives (`named`).
 
 mod disk;
+mod named;
+mod salt;
 
 pub use disk::{Disk, Out, Saved};
+pub use named::{Loaded, Refusal, Stored};
+pub use salt::Salt;
 use disk::{WORTH, Wanted};
 use memory::Budget;
+use named::Files;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// Marks within a long prompt are about so many tokens apart.
 const APART: usize = 8192;
@@ -62,6 +71,67 @@ pub trait Reader {
     fn mark_lengths(&self, _start: &Self::Mark, _tokens: usize, _numbers: &[u64]) -> Option<Vec<usize>> { None }
 }
 
+/// What a request wants besides the text. The default is a request without any wishes.
+#[derive(Clone, Copy)]
+pub struct Wishes {
+    /// Whether earlier texts may be used.
+    pub reuses: bool,
+    /// Only texts with the same one are used, and the text of this request is only for others with the same one.
+    pub salt: Salt,
+    /// For so many seconds from now, the text goes only after all that aren't marked like this. The limits hold for it too.
+    pub keep: Option<u64>,
+    /// Texts with a lower number go first. A text has the highest one of the requests that went on with it.
+    pub priority: i32,
+}
+
+impl Default for Wishes {
+    fn default() -> Wishes { Wishes { reuses: true, salt: Salt::none(), keep: None, priority: 0 } }
+}
+
+/// Which text goes first when room is short, of those that aren't marked to be kept and have the same priority.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    /// The one that wasn't used for the longest time.
+    LongestUnused,
+    /// The one that the fewest prompts went on with, and of those the one that wasn't used for the longest time.
+    LeastUsed,
+}
+
+/// What `empty` and `empty_disk` removed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Emptied {
+    pub texts: usize,
+    pub bytes: u64,
+}
+
+/// What is known of a text besides its tokens.
+#[derive(Clone, Copy)]
+struct About {
+    salt: Salt,
+    /// It is marked to be kept until then.
+    until: Option<Instant>,
+    priority: i32,
+    /// How many prompts went on with it.
+    uses: u64,
+}
+
+impl About {
+    fn new(salt: Salt) -> About { About { salt, until: None, priority: 0, uses: 0 } }
+
+    /// After a request that goes on with this text, or begins it if nobody has used it yet.
+    #[unconfined]
+    fn asked(self, wishes: &Wishes) -> About {
+        let until = wishes.keep.and_then(|seconds| Instant::now().checked_add(Duration::from_secs(seconds.min(u32::MAX as u64))));
+        About {
+            salt: wishes.salt, until: self.until.max(until), uses: self.uses.saturating_add(1),
+            priority: if self.uses == 0 { wishes.priority } else { self.priority.max(wishes.priority) },
+        }
+    }
+
+    /// Those with a lower one go first.
+    fn rank(&self, now: Instant) -> (bool, i32) { (self.until.is_some_and(|until| until > now), self.priority) }
+}
+
 struct Place<M> {
     tokens: usize,
     mark: M,
@@ -77,6 +147,7 @@ struct Text<R: Reader> {
     places: Vec<Arc<Place<R::Mark>>>,
     copy: Arc<R::Copy>,
     bytes: usize,
+    about: About,
 }
 
 impl<R: Reader> Text<R> {
@@ -90,10 +161,15 @@ pub struct Memory<R: Reader> {
     /// What the model has read of the present text, and its marks in their order.
     tokens: Vec<u32>,
     places: Vec<Arc<Place<R::Mark>>>,
+    about: About,
     /// The one that was used last is at the end.
     texts: Vec<Text<R>>,
+    /// The most tokens of a text.
+    room: usize,
     limit: usize,
+    order: Order,
     disk: Option<Disk>,
+    files: Option<Files>,
 }
 
 /// What a prompt found.
@@ -112,6 +188,20 @@ pub fn common(a: &[u32], b: &[u32]) -> usize {
 /// Whether a prompt can go on from a place. At its end, the scores have to be there.
 fn can_go_on(tokens: usize, has_scores: bool, common: usize, prompt: usize) -> bool { tokens <= common && (tokens < prompt || has_scores) }
 
+/// Leaves one mark out if there can't be another one, at `end`: the one that leaves the smallest gap.
+fn thin<M>(places: &mut Vec<Arc<Place<M>>>, end: usize) {
+    if places.len() < MOST { return; }
+    let gap = |at: usize| {
+        let before = if at == 0 { 0 } else { places[at - 1].tokens };
+        (if at + 1 < places.len() { places[at + 1].tokens } else { end }) - before
+    };
+    let mut least = 0;
+    for at in 1..places.len() {
+        if gap(at) < gap(least) { least = at; }
+    }
+    places.remove(least);
+}
+
 /// The last place from which the prompt can go on.
 fn last<M>(places: &[Arc<Place<M>>], common: usize, prompt: usize) -> Option<usize> {
     places.iter().rposition(|place| can_go_on(place.tokens, !place.scores.is_empty(), common, prompt))
@@ -121,7 +211,16 @@ impl<R: Reader> Memory<R> {
     /// For a model that hasn't read anything yet. `room` is how many tokens a text may have, and `limit` the bytes for marks and copies.
     #[unconfined]
     pub fn new(reader: &R, room: usize, limit: usize) -> Result<Memory<R>, R::Error> {
-        Ok(Memory { start: reader.mark()?, tokens: Vec::with_capacity(room), places: Vec::with_capacity(MOST + 1), texts: Vec::new(), limit, disk: None })
+        Ok(Memory {
+            start: reader.mark()?, tokens: Vec::with_capacity(room), places: Vec::with_capacity(MOST + 1), about: About::new(Salt::none()), texts: Vec::new(),
+            room, limit, order: Order::LongestUnused, disk: None, files: None,
+        })
+    }
+
+    /// For RAM and the disk. At first it is `LongestUnused`.
+    pub fn set_order(&mut self, order: Order) {
+        self.order = order;
+        if let Some(disk) = &self.disk { disk.set_order(order); }
     }
 
     /// Has texts written to the disk when RAM drops them or `save` is called, and looks for them there. False if this model's can't be.
@@ -129,9 +228,24 @@ impl<R: Reader> Memory<R> {
     #[unconfined]
     pub fn save_to(&mut self, reader: &R, disk: Disk, room: usize) -> bool {
         if !disk.begin(reader, &self.start, room) { return false; }
+        disk.set_order(self.order);
         self.disk = Some(disk);
         true
     }
+
+    /// Forgets all texts in RAM, also the present one, and writes none of them to the disk.
+    #[unconfined]
+    pub fn empty(&mut self, reader: &mut R) -> Result<Emptied, R::Error> {
+        let out = Emptied { texts: self.texts.len() + (!self.tokens.is_empty()) as usize, bytes: self.used() as u64 };
+        self.texts.clear();
+        self.forget(reader)?;
+        Ok(out)
+    }
+
+    /// Deletes all files that `save_to` and `save` made, also those of other models. Texts that still wait to be written, or are being
+    /// written, don't get there any more. What is in RAM stays, and only goes to the disk again if RAM drops it or it is asked for.
+    #[unconfined]
+    pub fn empty_disk(&mut self) -> Result<Emptied, Refusal> { self.disk.as_ref().ok_or(Refusal::Off)?.empty() }
 
     /// Starts to write a text that isn't on the disk yet, also the present one up to its last mark. For when nobody waits for an answer.
     /// True if it should be called again soon.
@@ -141,21 +255,21 @@ impl<R: Reader> Memory<R> {
         for text in &self.texts {
             let Some(end) = text.places.last() else { continue };
             if end.offered.load(Ordering::Relaxed) { continue; }
-            let wanted = disk.wants(&text.tokens, text.all_bytes());
+            let wanted = disk.wants(&text.tokens, &text.about.salt, text.all_bytes());
             if wanted == Wanted::Later { return Ok(true); }
             end.offered.store(true, Ordering::Relaxed);
             if wanted == Wanted::Yes {
-                disk.write(&text.tokens, &text.places, text.copy.clone(), text.all_bytes());
+                disk.write(&text.tokens, &text.places, text.copy.clone(), text.all_bytes(), text.about);
                 return Ok(true);
             }
         }
         if let Some(end) = self.places.last() {
             if !end.offered.load(Ordering::Relaxed) {
                 let (tokens, bytes) = (&self.tokens[..end.tokens], reader.copy_bytes(end.tokens) + self.places.iter().map(|place| place.bytes).sum::<usize>());
-                let wanted = disk.wants(tokens, bytes);
+                let wanted = disk.wants(tokens, &self.about.salt, bytes);
                 if wanted == Wanted::Later { return Ok(true); }
                 end.offered.store(true, Ordering::Relaxed);
-                if wanted == Wanted::Yes { disk.write(tokens, &self.places, Arc::new(reader.copy(end.tokens)?), bytes); }
+                if wanted == Wanted::Yes { disk.write(tokens, &self.places, Arc::new(reader.copy(end.tokens)?), bytes, self.about); }
             }
         }
         Ok(disk.is_writing())
@@ -175,8 +289,8 @@ impl<R: Reader> Memory<R> {
     fn let_go(&self, text: Text<R>) {
         let Some(disk) = &self.disk else { return };
         let bytes = text.all_bytes();
-        match disk.wants(&text.tokens, bytes) {
-            Wanted::Yes => disk.write(&text.tokens, &text.places, text.copy, bytes),
+        match disk.wants(&text.tokens, &text.about.salt, bytes) {
+            Wanted::Yes => disk.write(&text.tokens, &text.places, text.copy, bytes, text.about),
             Wanted::Later => eprintln!("a text of {} tokens isn't written to the disk, which is still busy with others", text.tokens.len()),
             Wanted::No => {}
         }
@@ -184,10 +298,10 @@ impl<R: Reader> Memory<R> {
 
     /// Reads a text from the disk to RAM if that saves enough of the prompt.
     #[unconfined]
-    fn fetch(&mut self, prompt: &[u32]) {
+    fn fetch(&mut self, prompt: &[u32], salt: &Salt) {
         loop {
-            let known = self.best(prompt).0;
-            let Some(found) = self.disk.as_ref().and_then(|disk| disk.best(prompt, known + WORTH)) else { return };
+            let known = self.best(prompt, salt).0;
+            let Some(found) = self.disk.as_ref().and_then(|disk| disk.best(prompt, salt, known + WORTH)) else { return };
             if found.bytes > self.limit {
                 eprintln!("a text on the disk isn't used, since it needs {} MB of RAM and --cache-gib allows less", found.bytes / 1000000);
                 return;
@@ -196,7 +310,7 @@ impl<R: Reader> Memory<R> {
             self.make_room(found.bytes);
             let Some((tokens, places, copy)) = self.disk.as_ref().and_then(|disk| disk.load(&found)) else { continue };
             let bytes = found.bytes - places.iter().map(|place: &Arc<Place<R::Mark>>| place.bytes).sum::<usize>();
-            self.texts.push(Text { tokens, places, copy: Arc::new(copy), bytes });
+            self.texts.push(Text { tokens, places, copy: Arc::new(copy), bytes, about: found.about });
             return;
         }
     }
@@ -210,6 +324,29 @@ impl<R: Reader> Memory<R> {
     /// Other texts than the present one.
     pub fn others(&self) -> usize { self.texts.len() }
 
+    /// The number of the text that goes first.
+    #[unconfined]
+    fn first_to_go(&self) -> Option<usize> {
+        let now = Instant::now();
+        let mut first: Option<(usize, (bool, i32), u64)> = None;
+        for (number, Text { about, .. }) in self.texts.iter().enumerate() {
+            let (rank, uses) = (about.rank(now), if self.order == Order::LeastUsed { about.uses } else { 0 });
+            if first.is_none_or(|(_, other, least)| (rank, uses) < (other, least)) { first = Some((number, rank, uses)); }
+        }
+        first.map(|(number, ..)| number)
+    }
+
+    /// Room for a copy of a text that isn't in use. Texts that are marked to be kept, or have a higher priority, don't go for one without.
+    #[unconfined]
+    fn make_room_for(&mut self, bytes: usize, about: &About) -> bool {
+        if self.texts.iter().any(|text| text.about.until.is_some() || text.about.priority > about.priority) {
+            let now = Instant::now();
+            let lower: usize = self.texts.iter().filter(|text| text.about.rank(now) <= about.rank(now)).map(|text| text.all_bytes()).sum();
+            if (self.used() - lower).saturating_add(bytes) > self.limit { return false; }
+        }
+        self.make_room(bytes)
+    }
+
     /// Lets old texts go until there is room for `bytes` more. False if there can't be.
     #[unconfined]
     fn make_room(&mut self, bytes: usize) -> bool {
@@ -218,10 +355,8 @@ impl<R: Reader> Memory<R> {
             if budget.reserve(self.used()) && budget.reserve(bytes) {
                 return true;
             }
-            if self.texts.is_empty() {
-                return false;
-            }
-            let text = self.texts.remove(0);
+            let Some(number) = self.first_to_go() else { return false };
+            let text = self.texts.remove(number);
             self.let_go(text);
         }
     }
@@ -231,6 +366,7 @@ impl<R: Reader> Memory<R> {
     fn forget(&mut self, reader: &mut R) -> Result<(), R::Error> {
         self.tokens.clear();
         self.places.clear();
+        self.about = About::new(Salt::none());
         reader.go_back(&self.start)
     }
 
@@ -238,12 +374,20 @@ impl<R: Reader> Memory<R> {
     #[unconfined]
     fn keep(&mut self, reader: &R) -> Result<(), R::Error> {
         let Some(end) = self.places.last().map(|place| place.tokens) else { return Ok(()) };
+        if end < SHORT { return Ok(()); }
         let bytes = reader.copy_bytes(end);
+        let about = self.about;
         // Its marks are counted already.
-        if end >= SHORT && self.make_room(bytes) {
+        if self.make_room_for(bytes, &about) {
             let copy = reader.copy(end)?;
-            self.texts.push(Text { tokens: self.tokens[..end].to_vec(), places: self.places.clone(), copy: Arc::new(copy), bytes });
+            self.texts.push(Text { tokens: self.tokens[..end].to_vec(), places: self.places.clone(), copy: Arc::new(copy), bytes, about });
             self.places.clear();
+            self.about = About::new(about.salt);
+        } else if !self.texts.is_empty() {
+            // Those that are kept leave no room for it in RAM.
+            let Some(disk) = &self.disk else { return Ok(()) };
+            let (tokens, all) = (&self.tokens[..end], bytes + self.places.iter().map(|place| place.bytes).sum::<usize>());
+            if disk.wants(tokens, &about.salt, all) == Wanted::Yes { disk.write(tokens, &self.places, Arc::new(reader.copy(end)?), all, about); }
         }
         Ok(())
     }
@@ -255,18 +399,7 @@ impl<R: Reader> Memory<R> {
         if self.places.last().map_or(false, |place| place.tokens == tokens) {
             return Ok(());
         }
-        if self.places.len() >= MOST {
-            // The one goes that leaves the smallest gap.
-            let gap = |at: usize| {
-                let before = if at == 0 { 0 } else { self.places[at - 1].tokens };
-                (if at + 1 < self.places.len() { self.places[at + 1].tokens } else { tokens }) - before
-            };
-            let mut least = 0;
-            for at in 1..self.places.len() {
-                if gap(at) < gap(least) { least = at; }
-            }
-            self.places.remove(least);
-        }
+        thin(&mut self.places, tokens);
         let score_bytes = if has_scores { reader.scores().len() * 4 } else { 0 };
         let bytes = reader.mark_bytes() + score_bytes;
         if self.make_room(bytes) {
@@ -276,18 +409,22 @@ impl<R: Reader> Memory<R> {
         Ok(())
     }
 
+    /// How many tokens a prompt with this salt has in common with the present text.
+    fn same(&self, prompt: &[u32], salt: &Salt) -> usize { if self.about.salt == *salt { common(&self.tokens, prompt) } else { 0 } }
+
     /// How many tokens at its start a prompt has in common with the text that has the most of them.
-    fn most_common(&self, prompt: &[u32]) -> usize {
-        self.texts.iter().map(|text| common(&text.tokens, prompt)).fold(common(&self.tokens, prompt), |most, other| most.max(other))
+    fn most_common(&self, prompt: &[u32], salt: &Salt) -> usize {
+        self.texts.iter().filter(|text| text.about.salt == *salt).map(|text| common(&text.tokens, prompt)).fold(self.same(prompt, salt), |most, other| most.max(other))
     }
 
     /// How many tokens of a prompt are known, and by which other text and place, if not by the present one.
-    fn best(&self, prompt: &[u32]) -> (usize, Option<(usize, usize)>) {
-        let same = common(&self.tokens, prompt);
+    fn best(&self, prompt: &[u32], salt: &Salt) -> (usize, Option<(usize, usize)>) {
+        let same = self.same(prompt, salt);
         let goes_on = same == self.tokens.len() && same < prompt.len();
         let own = if goes_on { same } else { last(&self.places, same, prompt.len()).map_or(0, |at| self.places[at].tokens) };
         let mut best = (own, None);
         for (number, text) in self.texts.iter().enumerate() {
+            if text.about.salt != *salt { continue; }
             if let Some(at) = last(&text.places, common(&text.tokens, prompt), prompt.len()) {
                 if text.places[at].tokens > best.0 { best = (text.places[at].tokens, Some((number, at))); }
             }
@@ -297,12 +434,12 @@ impl<R: Reader> Memory<R> {
 
     /// Goes to the place from which a prompt can go on, and gives its number of tokens.
     #[unconfined]
-    fn find(&mut self, reader: &mut R, prompt: &[u32]) -> Result<usize, R::Error> {
-        self.fetch(prompt);
-        let best = self.best(prompt);
+    fn find(&mut self, reader: &mut R, prompt: &[u32], salt: &Salt) -> Result<usize, R::Error> {
+        self.fetch(prompt, salt);
+        let best = self.best(prompt, salt);
         if let (_, Some((number, at))) = best {
             // Taken out first, so that the present text's copy can't push it out.
-            let text = self.texts.remove(number);
+            let mut text = self.texts.remove(number);
             self.keep(reader)?;
             self.tokens.clear();
             self.places.clear();
@@ -310,14 +447,22 @@ impl<R: Reader> Memory<R> {
             reader.go_back(&text.places[at].mark)?;
             self.tokens.extend_from_slice(&text.tokens[..best.0]);
             self.places.extend(text.places[..=at].iter().cloned());
+            self.about = text.about;
             // Where the texts part, the old one stays too.
-            if at + 1 < text.places.len() && self.make_room(text.bytes + text.places.iter().map(|place| place.bytes).sum::<usize>()) {
-                self.texts.push(text);
+            if at + 1 < text.places.len() {
+                if self.make_room_for(text.all_bytes(), &text.about) {
+                    text.about.uses = text.about.uses.saturating_add(1);
+                    self.about = About::new(*salt);
+                    self.texts.push(text);
+                } else if !self.texts.is_empty() {
+                    // Those that are kept leave no room for it.
+                    self.let_go(text);
+                }
             }
             self.make_room(0);
             return Ok(best.0);
         }
-        let same = common(&self.tokens, prompt);
+        let same = self.same(prompt, salt);
         if same == self.tokens.len() && same < prompt.len() {
             return Ok(same);
         }
@@ -334,7 +479,10 @@ impl<R: Reader> Memory<R> {
                 self.tokens.truncate(own);
                 // `keep` may have moved them to the copy.
                 if self.places.is_empty() {
-                    if let Some(text) = self.texts.last() { self.places.extend(text.places[..kept].iter().cloned()); }
+                    if let Some(text) = self.texts.last_mut() {
+                        text.about.uses = text.about.uses.saturating_add(1);
+                        self.places.extend(text.places[..kept].iter().cloned());
+                    }
                 }
                 self.places.truncate(kept);
             }
@@ -358,24 +506,39 @@ impl<R: Reader> Memory<R> {
     /// was only stopped.
     #[unconfined]
     pub fn read(&mut self, reader: &mut R, prompt: &[u32], reuses: bool) -> Result<Found, R::Error> {
-        let done = self.try_read(reader, prompt, reuses);
-        if let Err(error) = &done {
-            if !reader.was_stopped(error) || self.retreat(reader).is_err() {
-                let _ = self.forget(reader);
-            }
+        self.read_with(reader, prompt, &Wishes { reuses, ..Wishes::default() })
+    }
+
+    /// The same for a request with wishes.
+    #[unconfined]
+    pub fn read_with(&mut self, reader: &mut R, prompt: &[u32], wishes: &Wishes) -> Result<Found, R::Error> {
+        let done = self.try_read(reader, prompt, wishes);
+        if let Err(error) = &done { self.recover(reader, error); }
+        // The disk may have the text from before.
+        if wishes.keep.is_some() || wishes.priority != 0 {
+            if let (Some(disk), Some(end)) = (&self.disk, self.places.last()) { disk.raise(&self.tokens[..end.tokens], &self.about); }
         }
         done
     }
 
     #[unconfined]
-    fn try_read(&mut self, reader: &mut R, prompt: &[u32], reuses: bool) -> Result<Found, R::Error> {
+    fn recover(&mut self, reader: &mut R, error: &R::Error) {
+        if !reader.was_stopped(error) || self.retreat(reader).is_err() {
+            let _ = self.forget(reader);
+        }
+    }
+
+    #[unconfined]
+    fn try_read(&mut self, reader: &mut R, prompt: &[u32], wishes: &Wishes) -> Result<Found, R::Error> {
+        let Wishes { reuses, salt, .. } = wishes;
         // Before `find`, which can let texts go.
-        let parts = if reuses && self.limit > 0 { self.most_common(prompt) / STEPS * STEPS } else { 0 };
-        let reused = if reuses { self.find(reader, prompt)? } else {
+        let parts = if *reuses && self.limit > 0 { self.most_common(prompt, salt) / STEPS * STEPS } else { 0 };
+        let reused = if *reuses { self.find(reader, prompt, salt)? } else {
             self.keep(reader)?;
             self.forget(reader)?;
             0
         };
+        self.about = self.about.asked(wishes);
         if reused == prompt.len() {
             let scores = self.places.last().map(|place| place.scores.clone());
             return Ok(Found { reused, scores });

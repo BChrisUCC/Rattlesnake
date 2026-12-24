@@ -1,0 +1,333 @@
+//! Texts in files that the caller names: by a name in a folder that has a limit of its own, or by a whole path. They have the format and
+//! the checks of `disk`, but are written and read while the caller waits, and never deleted by themselves.
+
+use crate::disk::{Candidate, Entry, MAGIC, Writing, form_of, look, read_data, take_folder};
+use crate::{About, Emptied, Memory, Place, Reader, Salt, Text, Wishes, common, thin};
+use std::fmt::{self, Debug, Display, Formatter};
+use std::fs::{File, Metadata, symlink_metadata};
+use std::io::{ErrorKind, Read};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const LONGEST_NAME: usize = 128;
+/// A folder has `NAME.chat`, and `.NAME.part` until the file is whole. No name starts with a dot.
+const WHOLE: &str = ".chat";
+const PARTIAL: &str = ".part";
+
+/// Why a request about files wasn't done.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Refusal {
+    /// The caller hasn't allowed it, or this model's texts can't be saved.
+    Off,
+    Name,
+    Path,
+    /// There is no such file.
+    Missing,
+    /// Nothing is known of these tokens.
+    Unknown,
+    /// The files may take only so many bytes more.
+    Full { needs: u64, left: u64 },
+    /// RAM for texts has a lower limit.
+    Ram { needs: usize, most: usize },
+    /// The text was saved with another salt, or with none, or without one.
+    Salt,
+    /// Of another model, version or setting, or longer than the context.
+    Other,
+    Damaged(String),
+    /// Not one of our files. It is left alone.
+    Foreign,
+    /// Reading or writing failed.
+    Disk(String),
+    /// The model couldn't give or take the text.
+    Model(String),
+}
+
+impl Display for Refusal {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Refusal::Off => write!(f, "saving texts is off, or this model's can't be saved"),
+            Refusal::Name => write!(f, "a name has 1 to {LONGEST_NAME} of the characters A-Z, a-z, 0-9, '.', '_' and '-', and doesn't start with '.'"),
+            Refusal::Path => write!(f, "the path has to start with '/' and name a file"),
+            Refusal::Missing => write!(f, "there is no such saved text"),
+            Refusal::Unknown => write!(f, "nothing is known of this text"),
+            Refusal::Full { needs, left } => write!(f, "the text needs {} MB, and saved texts may only take {} MB more", needs.div_ceil(1000000), left / 1000000),
+            Refusal::Ram { needs, most } => write!(f, "the text needs {} MB of RAM, and texts may only take {} MB", needs.div_ceil(1000000), most / 1000000),
+            Refusal::Salt => write!(f, "the text was saved with another salt"),
+            Refusal::Other => write!(f, "the text is of another model or other settings, or too long"),
+            Refusal::Damaged(reason) => write!(f, "the file is damaged: {reason}"),
+            Refusal::Foreign => write!(f, "the file is no text of ours, and is left alone"),
+            Refusal::Disk(reason) => write!(f, "the file can't be used: {reason}"),
+            Refusal::Model(reason) => write!(f, "the model failed: {reason}"),
+        }
+    }
+}
+
+/// A text in a file.
+#[derive(Clone, Debug)]
+pub struct Stored {
+    /// Its name, or its path if it has none.
+    pub name: String,
+    /// How many tokens it has, or 0 if that can't be found out.
+    pub tokens: usize,
+    /// Of the file.
+    pub bytes: u64,
+    /// When it was saved.
+    pub time: SystemTime,
+    pub salt: Salt,
+    /// False if the file is damaged, or of another model or other settings.
+    pub usable: bool,
+}
+
+/// A text that is in RAM now.
+pub struct Loaded {
+    pub tokens: Vec<u32>,
+    /// Of RAM.
+    pub bytes: usize,
+}
+
+/// What `allow_files` was told, and the folder for names.
+pub(crate) struct Files {
+    form: Vec<u8>,
+    holds: usize,
+    names: Option<Names>,
+}
+
+struct Names {
+    folder: String,
+    most: u64,
+    /// By name.
+    all: Vec<Stored>,
+    _lock: File,
+}
+
+fn check_name(name: &str) -> Result<(), Refusal> {
+    let fits = (1..=LONGEST_NAME).contains(&name.len()) && !name.starts_with('.')
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if fits { Ok(()) } else { Err(Refusal::Name) }
+}
+
+fn failed(error: std::io::Error) -> Refusal { if error.kind() == ErrorKind::NotFound { Refusal::Missing } else { Refusal::Disk(error.to_string()) } }
+
+impl Names {
+    fn path(&self, name: &str) -> String { format!("{}/{name}{WHOLE}", self.folder) }
+
+    fn find(&self, name: &str) -> Option<usize> { self.all.iter().position(|text| text.name == name) }
+
+    /// The text of that name, if a request with this salt may have it. One that is damaged is of no use to anybody, so all may replace it.
+    fn of(&self, name: &str, salt: &Salt) -> Result<usize, Refusal> {
+        check_name(name)?;
+        let at = self.find(name).ok_or(Refusal::Missing)?;
+        let Stored { salt: own, usable, tokens, .. } = &self.all[at];
+        if own == salt || !usable && *tokens == 0 { Ok(at) } else { Err(Refusal::Salt) }
+    }
+
+    fn add(&mut self, text: Stored) {
+        if let Some(at) = self.find(&text.name) { self.all.remove(at); }
+        let at = self.all.iter().take_while(|other| other.name < text.name).count();
+        self.all.insert(at, text);
+    }
+}
+
+fn entry_of(name: String, status: &Metadata) -> Entry { Entry::new(name, status.len(), status.modified().unwrap_or(UNIX_EPOCH)) }
+
+impl<R: Reader> Memory<R> {
+    /// Lets texts go to files that the caller names. `identity` is the same as for `Disk::open`. `holds` is how much RAM a text may take
+    /// while it is written, beyond the limit and together with those that the disk's thread writes. If that isn't enough, other texts go.
+    /// False if this model's texts can't be saved.
+    #[unconfined]
+    pub fn allow_files(&mut self, reader: &R, identity: &str, holds: usize) -> bool {
+        let Some(form) = form_of(reader, &self.start) else { return false };
+        self.files = Some(Files { form: [identity, &form].concat().into_bytes(), holds, names: None });
+        true
+    }
+
+    /// Reads which named texts there are in a folder, which is made if it isn't there. It can't be that of the `Disk`. `most` is for the
+    /// bytes of all its files. None is ever deleted to make room. `allow_files` comes before this.
+    #[unconfined]
+    pub fn open_names(&mut self, reader: &R, folder: &str, most: u64) -> Result<(), Refusal> {
+        let Some(files) = &mut self.files else { return Err(Refusal::Off) };
+        // So that the lock is free if it is the same folder.
+        files.names = None;
+        let name_in = |file: &str| file.strip_suffix(WHOLE).filter(|name| check_name(name).is_ok()).map(String::from);
+        let unfinished = |file: &str| file.strip_prefix('.').and_then(|file| file.strip_suffix(PARTIAL)).is_some_and(|name| check_name(name).is_ok());
+        let lock = take_folder(folder, unfinished).map_err(Refusal::Disk)?;
+        let mut names = Names { folder: String::from(folder), most, all: Vec::new(), _lock: lock };
+        for file in std::fs::read_dir(folder).map_err(failed)? {
+            let file = file.map_err(failed)?;
+            let Some(name) = name_in(&file.file_name().to_string_lossy()) else { continue };
+            let status = file.metadata().map_err(failed)?;
+            if !status.is_file() { continue; }
+            let mut entry = entry_of(name, &status);
+            let state = look(&names.path(&entry.name), &mut entry, &files.form, reader, &self.start, self.room);
+            // An empty one can be left when the power fails.
+            if matches!(state, Err(Refusal::Foreign | Refusal::Disk(_))) && entry.bytes > 0 { continue; }
+            names.add(Stored { tokens: entry.tokens, bytes: entry.bytes, time: entry.used, salt: entry.about.salt, usable: state.is_ok(), name: entry.name });
+        }
+        files.names = Some(names);
+        Ok(())
+    }
+
+    /// All named texts by name, also those with a salt and those that can't be used. They count for the limit.
+    pub fn names(&self) -> &[Stored] { self.files.as_ref().and_then(|files| files.names.as_ref()).map_or(&[], |names| &names.all[..]) }
+
+    /// Saves what is known of the text of these tokens under a name, in place of an earlier text of that name and salt. That can be fewer tokens
+    /// than given, as the result says: all that were read if the model still has the text, and else up to the last mark.
+    #[unconfined]
+    pub fn save_name(&mut self, reader: &mut R, tokens: &[u32], salt: &Salt, name: &str) -> Result<Stored, Refusal> where R::Error: Debug {
+        let names = self.files.as_ref().and_then(|files| files.names.as_ref()).ok_or(Refusal::Off)?;
+        let (path, partial) = (names.path(name), format!("{}/.{name}{PARTIAL}", names.folder));
+        let old = match names.of(name, salt) {
+            Ok(at) => names.all[at].bytes,
+            Err(Refusal::Missing) => {
+                if symlink_metadata(&path).is_ok() { return Err(Refusal::Foreign); }
+                0
+            }
+            Err(refusal) => return Err(refusal),
+        };
+        let left = names.most.saturating_sub(names.all.iter().map(|text| text.bytes).sum::<u64>() - old);
+        let text = self.known(reader, tokens, salt)?;
+        let files = self.files.as_mut().ok_or(Refusal::Off)?;
+        let entry = text.write_to(&files.form, salt, left, &partial, &path)?;
+        let stored = stored(entry, name);
+        if let Some(names) = &mut files.names { names.add(stored.clone()); }
+        Ok(stored)
+    }
+
+    /// Reads a named text to RAM, where the next `read_with` of a prompt that starts with it, and with the same salt, finds it. What else `wishes`
+    /// asks for goes for the text too. Other texts go if there is no room.
+    #[unconfined]
+    pub fn load_name(&mut self, reader: &R, name: &str, wishes: &Wishes) -> Result<Loaded, Refusal> {
+        let names = self.files.as_ref().and_then(|files| files.names.as_ref()).ok_or(Refusal::Off)?;
+        names.of(name, &wishes.salt)?;
+        let path = names.path(name);
+        let status = symlink_metadata(&path).map_err(failed)?;
+        self.take_in(reader, &path, &status, wishes)
+    }
+
+    /// Deletes a named text. What is known of it in RAM or by the disk stays.
+    #[unconfined]
+    pub fn delete_name(&mut self, name: &str, salt: &Salt) -> Result<Emptied, Refusal> {
+        let names = self.files.as_mut().and_then(|files| files.names.as_mut()).ok_or(Refusal::Off)?;
+        let at = names.of(name, salt)?;
+        let done = std::fs::remove_file(&names.path(name)).map_err(failed);
+        let bytes = names.all[at].bytes;
+        if matches!(done, Ok(()) | Err(Refusal::Missing)) { names.all.remove(at); }
+        done.map(|_| Emptied { texts: 1, bytes })
+    }
+
+    /// Like `save_name`, but to a file with this whole path, whose folder has to be there. An earlier text there is replaced, whatever its salt,
+    /// but a file that isn't ours never is. No limit counts it. `allow_files` comes before this.
+    #[unconfined]
+    pub fn save_file(&mut self, reader: &mut R, tokens: &[u32], salt: &Salt, path: &str) -> Result<Stored, Refusal> where R::Error: Debug {
+        if self.files.is_none() { return Err(Refusal::Off); }
+        check_path(path)?;
+        match std::fs::metadata(path) {
+            Ok(status) => if !status.is_file() || status.len() > 0 && !is_ours(path) { return Err(Refusal::Foreign); },
+            Err(error) => match failed(error) { Refusal::Missing => {}, refusal => return Err(refusal) },
+        }
+        let text = self.known(reader, tokens, salt)?;
+        let number = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos());
+        let partial = format!("{path}.{}-{number}{PARTIAL}", std::process::id());
+        let files = self.files.as_ref().ok_or(Refusal::Off)?;
+        Ok(stored(text.write_to(&files.form, salt, u64::MAX, &partial, path)?, path))
+    }
+
+    /// Like `load_name`, from a file with this whole path.
+    #[unconfined]
+    pub fn load_file(&mut self, reader: &R, path: &str, wishes: &Wishes) -> Result<Loaded, Refusal> {
+        check_path(path)?;
+        let status = std::fs::metadata(path).map_err(failed)?;
+        self.take_in(reader, path, &status, wishes)
+    }
+
+    #[unconfined]
+    fn take_in(&mut self, reader: &R, path: &str, status: &Metadata, wishes: &Wishes) -> Result<Loaded, Refusal> {
+        let files = self.files.as_ref().ok_or(Refusal::Off)?;
+        // Else opening a pipe could wait for ever.
+        if !status.is_file() { return Err(Refusal::Foreign); }
+        let mut entry = entry_of(String::from(path), status);
+        look(path, &mut entry, &files.form, reader, &self.start, self.room)?;
+        if entry.about.salt != wishes.salt { return Err(Refusal::Salt); }
+        let found: Candidate = entry.candidate().ok_or(Refusal::Other)?;
+        if found.bytes > self.limit { return Err(Refusal::Ram { needs: found.bytes, most: self.limit }); }
+        let tokens = found.tokens().to_vec();
+        if let Some(at) = self.texts.iter().position(|text| text.about.salt == wishes.salt && text.tokens == tokens) {
+            // It is there already.
+            let mut text = self.texts.remove(at);
+            text.about = text.about.asked(wishes);
+            let bytes = text.all_bytes();
+            self.texts.push(text);
+            return Ok(Loaded { tokens, bytes });
+        }
+        while !self.make_room(found.bytes) {
+            // Only the present text's marks are left.
+            if self.places.is_empty() { return Err(Refusal::Ram { needs: found.bytes, most: self.limit }); }
+            self.places.remove(0);
+        }
+        let (places, copy) = read_data(path, &found, false).map_err(Refusal::Damaged)?;
+        let bytes = found.bytes - places.iter().map(|place: &Arc<Place<R::Mark>>| place.bytes).sum::<usize>();
+        self.texts.push(Text { tokens: tokens.clone(), places, copy: Arc::new(copy), bytes, about: About::new(wishes.salt).asked(wishes) });
+        Ok(Loaded { tokens, bytes: found.bytes })
+    }
+
+    /// What is known of the text of these tokens, with a copy.
+    #[unconfined]
+    fn known(&mut self, reader: &mut R, tokens: &[u32], salt: &Salt) -> Result<Writing<R::Mark, R::Copy>, Refusal> where R::Error: Debug {
+        self.fetch(tokens, salt);
+        let last_in = |places: &[Arc<Place<R::Mark>>], same: usize| places.iter().rposition(|place| place.tokens <= same);
+        let mut end = self.same(tokens, salt);
+        // The model is there now, so it can be marked.
+        let goes_on = end == self.tokens.len();
+        if !goes_on { end = last_in(&self.places, end).map_or(0, |at| self.places[at].tokens); }
+        let mut other = None;
+        let mut most = end;
+        for (number, text) in self.texts.iter().enumerate() {
+            if text.about.salt != *salt { continue; }
+            if let Some(at) = last_in(&text.places, common(&text.tokens, tokens)) {
+                if text.places[at].tokens > most { (most, other) = (text.places[at].tokens, Some((number, at))); }
+            }
+        }
+        if most == 0 { return Err(Refusal::Unknown); }
+        if let Some((number, at)) = other {
+            let text = &self.texts[number];
+            if at + 1 == text.places.len() { return Ok(Writing { tokens: text.tokens.clone(), places: text.places.clone(), copy: text.copy.clone() }); }
+            // Only the model can cut a copy.
+            match self.find(reader, tokens, salt) {
+                Ok(found) => end = found,
+                Err(error) => {
+                    self.recover(reader, &error);
+                    return Err(Refusal::Model(format!("{error:?}")));
+                }
+            }
+            if end == 0 { return Err(Refusal::Unknown); }
+        }
+        let mut places: Vec<Arc<Place<R::Mark>>> = self.places.iter().filter(|place| place.tokens <= end).cloned().collect();
+        let marked = places.last().is_some_and(|place| place.tokens == end);
+        let needs = reader.copy_bytes(end) + if marked { 0 } else { reader.mark_bytes() };
+        let holds = self.files.as_ref().map_or(0, |files| files.holds).saturating_sub(self.disk.as_ref().map_or(0, |disk| disk.held()));
+        if self.used().saturating_add(needs) > self.limit && needs > holds && (needs > self.limit || !self.make_room(needs)) {
+            return Err(Refusal::Ram { needs, most: self.limit.max(holds) });
+        }
+        let model = |error: R::Error| Refusal::Model(format!("{error:?}"));
+        if !marked {
+            thin(&mut places, end);
+            // Without the scores, since the model may have others by now.
+            let mark = reader.mark().map_err(model)?;
+            places.push(Arc::new(Place { tokens: end, mark, scores: Vec::new(), bytes: reader.mark_bytes(), offered: AtomicBool::new(true) }));
+        }
+        Ok(Writing { tokens: self.tokens[..end].to_vec(), places, copy: Arc::new(reader.copy(end).map_err(model)?) })
+    }
+}
+
+fn check_path(path: &str) -> Result<(), Refusal> { if path.starts_with('/') && !path.ends_with('/') { Ok(()) } else { Err(Refusal::Path) } }
+
+#[unconfined]
+fn is_ours(path: &str) -> bool {
+    let mut start = [0u8; 8];
+    File::open(path).and_then(|mut file| file.read_exact(&mut start)).is_ok() && start == *MAGIC
+}
+
+fn stored(entry: Entry, name: &str) -> Stored {
+    Stored { name: String::from(name), tokens: entry.tokens, bytes: entry.bytes, time: entry.used, salt: entry.about.salt, usable: true }
+}

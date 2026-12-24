@@ -4,7 +4,9 @@
 //! row for each token, which later texts overwrite, and a state that can't go back. The scores always have to be those of the
 //! whole text, the bytes have to stay below the limit, and the usual ways to go on with a chat have to find their place.
 
-use reuse::{Disk, Memory, Out, Reader, Saved};
+mod managed;
+
+use reuse::{Disk, Memory, Out, Reader, Saved, Wishes};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::time::Duration;
 
@@ -20,6 +22,8 @@ struct Model {
     fails: usize,
     /// Whether that is because nobody waits any more.
     stops: bool,
+    /// Whether marks and copies can't be made.
+    refuses: bool,
 }
 
 fn mix(state: u64, token: u32) -> u64 { (state ^ token as u64).wrapping_mul(0x9E3779B97F4A7C15).rotate_left(23).wrapping_add(1) }
@@ -83,7 +87,7 @@ impl Reader for Model {
         Ok(())
     }
     fn scores(&self) -> &[f32] { &self.scores }
-    fn mark(&self) -> Result<State, &'static str> { Ok(State(self.tokens, self.state)) }
+    fn mark(&self) -> Result<State, &'static str> { if self.refuses { Err("no mark") } else { Ok(State(self.tokens, self.state)) } }
     fn go_back(&mut self, mark: &State) -> Result<(), &'static str> {
         (self.tokens, self.state) = (mark.0, mark.1);
         self.scores = vec![-1.0];
@@ -91,6 +95,7 @@ impl Reader for Model {
     }
     fn copy(&self, tokens: usize) -> Result<Rows, &'static str> {
         assert!(tokens <= self.tokens);
+        if self.refuses { return Err("no copy"); }
         Ok(Rows(self.rows[..tokens].to_vec()))
     }
     fn put_back(&mut self, copy: &Rows) -> Result<(), &'static str> {
@@ -120,14 +125,17 @@ struct Run { model: Model, memory: Memory<Model>, limit: usize }
 
 impl Run {
     fn new(limit: usize) -> Run {
-        let model = Model { rows: vec![0; ROOM], tokens: 0, state: 7, scores: Vec::new(), read: 0, fails: 0, stops: false };
+        let model = Model { rows: vec![0; ROOM], tokens: 0, state: 7, scores: Vec::new(), read: 0, fails: 0, stops: false, refuses: false };
         let memory = Memory::new(&model, ROOM, limit).unwrap();
         Run { model, memory, limit }
     }
     /// Reads a prompt and writes an answer. Gives how many tokens were found.
-    fn ask(&mut self, prompt: &[u32], answer: &[u32], reuses: bool) -> Option<usize> {
+    fn ask(&mut self, prompt: &[u32], answer: &[u32], reuses: bool) -> Option<usize> { self.ask_with(prompt, answer, None, reuses) }
+    /// The same, with wishes if there are any.
+    fn ask_with(&mut self, prompt: &[u32], answer: &[u32], wishes: Option<&Wishes>, reuses: bool) -> Option<usize> {
         let before = self.model.read;
-        let Ok(found) = self.memory.read(&mut self.model, prompt, reuses) else { return None };
+        let found = match wishes { Some(wishes) => self.memory.read_with(&mut self.model, prompt, wishes), None => self.memory.read(&mut self.model, prompt, reuses) };
+        let Ok(found) = found else { return None };
         let scores = found.scores.unwrap_or_else(|| self.model.scores.clone());
         assert!(scores == expected(prompt), "wrong scores after {} tokens, {} of them found", prompt.len(), found.reused);
         assert!(self.model.read - before == prompt.len() - found.reused);
@@ -305,6 +313,7 @@ fn disk_tests(random: &mut Random, folder: &str) {
 
 fn main() {
     let folder = format!("{}/rattlenode-test-{}", std::env::temp_dir().display(), std::process::id());
+    managed::tests(&folder);
     disk_tests(&mut Random(2), &folder);
     std::fs::remove_dir_all(&folder).unwrap();
     let mut random = Random(1);

@@ -4,7 +4,7 @@
 //! checksum. A thread of its own writes them, under another name until they are whole. The files are untrusted input: every length is
 //! compared with the file's size and with what the model expects before any memory is taken for it.
 
-use crate::{MOST, Place, Reader, can_go_on, common};
+use crate::{About, Emptied, MOST, Order, Place, Reader, Refusal, Salt, can_go_on, common};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const MAGIC: &[u8; 8] = b"rattchat";
+pub(crate) const MAGIC: &[u8; 8] = b"rattchat";
 const VERSION: u32 = 1;
 /// Magic, version, the length of the head's body, and its checksum.
 const START: usize = 24;
@@ -145,7 +145,7 @@ struct Spot {
     lengths: Vec<usize>,
 }
 
-struct Head {
+pub(crate) struct Head {
     tokens: Vec<u32>,
     spots: Vec<Spot>,
     copy: Vec<usize>,
@@ -181,11 +181,13 @@ fn put_all(out: &mut Vec<u8>, numbers: &[usize]) {
 }
 
 impl Head {
-    /// The head's body. `form` is the identity of the model and of all settings that change the data.
-    fn body(&self, form: &[u8]) -> Vec<u8> {
+    /// The head's body. `form` is the identity of the model and of all settings that change the data. A salt's hash is a part of it.
+    fn body(&self, form: &[u8], salt: &Salt) -> Vec<u8> {
         let mut out = Vec::with_capacity(form.len() + self.tokens.len() * 4 + 4096);
-        put(&mut out, form.len());
+        let ending = salt.ending();
+        put(&mut out, form.len() + ending.len());
         out.extend_from_slice(form);
+        out.extend_from_slice(&ending);
         put(&mut out, self.tokens.len());
         out.extend(self.tokens.iter().flat_map(|token| token.to_le_bytes()));
         put(&mut out, self.spots.len());
@@ -237,35 +239,69 @@ impl Head {
 }
 
 /// A file of ours.
-struct Entry {
-    name: String,
-    bytes: u64,
-    used: SystemTime,
+pub(crate) struct Entry {
+    pub name: String,
+    pub bytes: u64,
+    pub used: SystemTime,
     /// Where the data starts, and the checksum of the head.
     data: u64,
     sum: u64,
+    /// How many there are, also if this model can't use the file, but 0 if that can't be found out.
+    pub tokens: usize,
+    pub about: About,
     /// Nothing if this model can't use the file. It still counts, and goes when its turn comes.
     head: Option<Arc<Head>>,
+}
+
+impl Entry {
+    pub fn new(name: String, bytes: u64, used: SystemTime) -> Entry {
+        Entry { name, bytes, used, data: 0, sum: 0, tokens: 0, about: About::new(Salt::none()), head: None }
+    }
+
+    pub fn candidate(&self) -> Option<Candidate> {
+        let head = self.head.as_ref()?;
+        Some(Candidate { name: self.name.clone(), file_bytes: self.bytes, data: self.data, sum: self.sum, head: head.clone(), bytes: head.data()?, about: self.about })
+    }
+
+    /// Whether the text can go on from its end by this file.
+    fn knows(&self, tokens: &[u32], salt: &Salt) -> bool {
+        self.about.salt == *salt && self.head.as_ref()
+            .is_some_and(|head| head.tokens.starts_with(tokens) && head.spots.iter().any(|spot| spot.tokens == tokens.len()))
+    }
+}
+
+/// A text that waits or is being written, with the bytes in RAM that it holds.
+struct Waiting {
+    tokens: Vec<u32>,
+    bytes: usize,
+    about: About,
+    /// How often the folder had been emptied.
+    emptied: u64,
 }
 
 struct Shelf {
     folder: String,
     /// The most bytes of all files.
     most: u64,
+    order: Order,
     form: Vec<u8>,
     entries: Vec<Entry>,
-    /// The texts that wait or are being written, with the bytes in RAM that they hold.
-    writing: Vec<(Vec<u32>, usize)>,
+    writing: Vec<Waiting>,
     loaded: u64,
+    /// How often. What was to be written before then isn't wanted any more.
+    emptied: u64,
 }
 
 impl Shelf {
     fn path(&self, name: &str) -> String { format!("{}/{name}", self.folder) }
 
+    /// The bytes in RAM that wait to be written.
+    fn held(&self) -> usize { self.writing.iter().map(|text| text.bytes).sum() }
+
     /// Whether the text can go on from its end by a file that is there or comes.
-    fn knows(&self, tokens: &[u32]) -> bool {
-        self.writing.iter().any(|(text, _)| text == tokens) || self.entries.iter().filter_map(|entry| entry.head.as_ref())
-            .any(|head| head.tokens.starts_with(tokens) && head.spots.iter().any(|spot| spot.tokens == tokens.len()))
+    fn knows(&self, tokens: &[u32], salt: &Salt) -> bool {
+        self.writing.iter().any(|text| text.emptied == self.emptied && text.about.salt == *salt && text.tokens == tokens)
+            || self.entries.iter().any(|entry| entry.knows(tokens, salt))
     }
 
     #[unconfined]
@@ -274,19 +310,31 @@ impl Shelf {
         if let Err(error) = std::fs::remove_file(self.path(&entry.name)) { eprintln!("can't delete {}: {error}", self.path(&entry.name)); }
     }
 
-    /// Deletes the files that weren't used for the longest time until `bytes` more fit. Those that the text `tokens` replaces don't count.
+    /// Deletes files in their order until `bytes` more fit. Those that the text `tokens` replaces don't count, and those that are marked
+    /// to be kept or have a higher priority don't go for a text without. False if there can't be room.
     #[unconfined]
-    fn make_room(&mut self, bytes: u64, tokens: &[u32]) -> bool {
+    fn make_room(&mut self, bytes: u64, tokens: &[u32], about: &About) -> bool {
         if bytes > self.most { return false; }
+        let now = Instant::now();
+        let others: Vec<usize> = (0..self.entries.len()).filter(|&at| !self.is_replaced(at, tokens, about, now)).collect();
+        let higher = others.iter().filter(|&&at| self.entries[at].about.rank(now) > about.rank(now)).map(|&at| self.entries[at].bytes).sum::<u64>();
+        if higher.saturating_add(bytes) > self.most { return false; }
         loop {
-            let others: Vec<usize> = (0..self.entries.len()).filter(|&at| !self.is_start(at, tokens)).collect();
+            let others: Vec<usize> = (0..self.entries.len()).filter(|&at| !self.is_replaced(at, tokens, about, now)).collect();
             if others.iter().map(|&at| self.entries[at].bytes).sum::<u64>() + bytes <= self.most { return true; }
-            let Some(&oldest) = others.iter().min_by_key(|&&at| self.entries[at].used) else { return true };
-            self.remove(oldest);
+            let uses = |entry: &Entry| if self.order == Order::LeastUsed { entry.about.uses } else { 0 };
+            let first = others.iter().min_by_key(|&&at| (self.entries[at].about.rank(now), uses(&self.entries[at]), self.entries[at].used));
+            let Some(&first) = first else { return true };
+            self.remove(first);
         }
     }
 
-    fn is_start(&self, at: usize, tokens: &[u32]) -> bool { self.entries[at].head.as_ref().is_some_and(|head| tokens.starts_with(&head.tokens)) }
+    /// Whether the file has a start of this text. One that is worth more than the text stays beside it.
+    fn is_replaced(&self, at: usize, tokens: &[u32], about: &About, now: Instant) -> bool {
+        let Entry { about: own, head, .. } = &self.entries[at];
+        head.as_ref().is_some_and(|head| tokens.starts_with(&head.tokens)) && own.salt == about.salt
+            && own.priority <= about.priority && own.until.filter(|&until| until > now) <= about.until
+    }
 }
 
 /// What the thread does.
@@ -295,27 +343,58 @@ trait Task: Send {
     fn run(&self, shelf: &Mutex<Shelf>);
 }
 
-struct Writing<M, C> {
-    tokens: Vec<u32>,
-    places: Vec<Arc<Place<M>>>,
-    copy: Arc<C>,
+/// The text of a file that will be written.
+pub(crate) struct Writing<M, C> {
+    pub tokens: Vec<u32>,
+    pub places: Vec<Arc<Place<M>>>,
+    pub copy: Arc<C>,
 }
 
+const EMPTIED: &str = "the folder was emptied before it was there";
+
 impl<M: Saved, C: Saved> Writing<M, C> {
-    #[unconfined]
-    fn write(&self, shelf: &Mutex<Shelf>) -> Result<u64, String> {
-        let head = Head {
+    fn head(&self) -> Head {
+        Head {
             tokens: self.tokens.clone(),
             spots: self.places.iter().map(|place| Spot {
                 tokens: place.tokens, scores: place.scores.len(), numbers: place.mark.numbers(), lengths: place.mark.lengths(),
             }).collect(),
             copy: self.copy.lengths(),
-        };
+        }
+    }
+
+    /// Writes a file that somebody asked for, of at most `room` bytes. `partial` is its name until it is whole.
+    #[unconfined]
+    pub fn write_to(&self, form: &[u8], salt: &Salt, room: u64, partial: &str, whole: &str) -> Result<Entry, Refusal> {
+        let head = self.head();
+        let body = head.body(form, salt);
+        let bytes = (START + 8 + body.len()) as u64 + head.data().ok_or(Refusal::Disk(String::from("the text is too large")))? as u64;
+        if body.len() > LARGEST_HEAD { return Err(Refusal::Disk(String::from("the text has too many tokens"))); }
+        if bytes > room { return Err(Refusal::Full { needs: bytes, left: room }); }
+        let mut sum = Sum(0);
+        sum.add(&body);
+        if let Err(error) = self.fill(partial, &body, sum.0).and_then(|_| std::fs::rename(partial, whole)) {
+            let _ = std::fs::remove_file(partial);
+            return Err(Refusal::Disk(error.to_string()));
+        }
+        let mut entry = Entry::new(String::from(whole), bytes, SystemTime::now());
+        entry.tokens = self.tokens.len();
+        entry.about.salt = *salt;
+        Ok(entry)
+    }
+
+    /// Writes the first text that waits, which this is.
+    #[unconfined]
+    fn write(&self, shelf: &Mutex<Shelf>) -> Result<u64, String> {
+        let head = self.head();
         let mut own = shelf.lock().unwrap();
-        let body = head.body(&own.form);
+        let (about, emptied) = (own.writing[0].about, own.writing[0].emptied);
+        if own.emptied != emptied { return Err(String::from(EMPTIED)); }
+        let body = head.body(&own.form, &about.salt);
         let Some(data) = head.data() else { return Err(String::from("too large")) };
         let bytes = (START + body.len() + data + 8) as u64;
-        if body.len() > LARGEST_HEAD || !own.make_room(bytes, &self.tokens) { return Err(format!("{} MB are more than --cache-disk-gib allows", bytes / 1000000)); }
+        if body.len() > LARGEST_HEAD || bytes > own.most { return Err(format!("{} MB are more than --cache-disk-gib allows", bytes / 1000000)); }
+        if !own.make_room(bytes, &self.tokens, &about) { return Err(format!("texts that are kept leave no room for {} MB", bytes / 1000000)); }
         let mut number = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos() as u64);
         while own.entries.iter().any(|entry| entry.name == name_of(number)) { number += 1; }
         let name = name_of(number);
@@ -324,16 +403,21 @@ impl<M: Saved, C: Saved> Writing<M, C> {
         let mut sum = Sum(0);
         sum.add(&body);
         let sum = sum.0;
-        let done = self.fill(&path, &body, sum).and_then(|_| std::fs::rename(&path, &whole));
-        if let Err(error) = done {
-            let _ = std::fs::remove_file(&path);
-            return Err(error.to_string());
-        }
+        let done = self.fill(&path, &body, sum);
         let mut own = shelf.lock().unwrap();
-        for at in (0..own.entries.len()).rev() {
-            if own.is_start(at, &self.tokens) { own.remove(at); }
+        let wanted = own.emptied == emptied;
+        let done = if wanted { done.and_then(|_| std::fs::rename(&path, &whole)) } else { done };
+        if done.is_err() || !wanted {
+            let _ = std::fs::remove_file(&path);
+            return Err(done.map_or_else(|error| error.to_string(), |_| String::from(EMPTIED)));
         }
-        own.entries.push(Entry { name, bytes, used: SystemTime::now(), data: (START + body.len()) as u64, sum, head: Some(Arc::new(head)) });
+        // A request may have asked to keep it meanwhile.
+        let (about, now) = (own.writing[0].about, Instant::now());
+        for at in (0..own.entries.len()).rev() {
+            if own.is_replaced(at, &self.tokens, &about, now) { own.remove(at); }
+        }
+        let head = Some(Arc::new(head));
+        own.entries.push(Entry { name, bytes, used: SystemTime::now(), data: (START + body.len()) as u64, sum, tokens: self.tokens.len(), about, head });
         Ok(bytes)
     }
 
@@ -389,6 +473,11 @@ pub(crate) struct Candidate {
     head: Arc<Head>,
     /// What it takes in RAM.
     pub bytes: usize,
+    pub about: About,
+}
+
+impl Candidate {
+    pub fn tokens(&self) -> &[u32] { &self.head.tokens }
 }
 
 /// Whether a text goes to the disk.
@@ -417,23 +506,10 @@ impl Disk {
     /// `identity` for the model and what else decides whether a file can be used. The thread runs on the cores that the caller has now.
     #[unconfined]
     pub fn open(folder: &str, most: u64, identity: &str) -> Result<Disk, String> {
-        let failed = |error: io::Error| format!("can't use the folder {folder}: {error}");
-        DirBuilder::new().recursive(true).mode(0o700).create(folder).map_err(failed)?;
-        let status = std::fs::metadata(folder).map_err(failed)?;
-        if status.mode() & 0o77 != 0 {
-            return Err(format!("others could look into the folder {folder}, and chats are private. Use a new one, or: chmod 700 {folder}"));
-        }
-        let lock = OpenOptions::new().write(true).create(true).mode(0o600).open(format!("{folder}/rattlenode.lock")).map_err(failed)?;
-        if lock.try_lock().is_err() { return Err(format!("another rattlenode uses the folder {folder}")); }
-        for entry in std::fs::read_dir(folder).map_err(failed)? {
-            let entry = entry.map_err(failed)?;
-            let name = entry.file_name().to_string_lossy().to_string();
-            if is_name(&name, PARTIAL) && entry.file_type().map_err(failed)?.is_file() {
-                std::fs::remove_file(entry.path()).map_err(failed)?;
-            }
-        }
+        let lock = take_folder(folder, |name| is_name(name, PARTIAL))?;
         let shelf = Arc::new(Mutex::new(Shelf {
-            folder: String::from(folder), most, form: identity.as_bytes().to_vec(), entries: Vec::new(), writing: Vec::new(), loaded: 0,
+            folder: String::from(folder), most, order: Order::LongestUnused, form: identity.as_bytes().to_vec(), entries: Vec::new(), writing: Vec::new(),
+            loaded: 0, emptied: 0,
         }));
         let (tasks, waiting) = channel::<Box<dyn Task>>();
         let own = shelf.clone();
@@ -451,12 +527,13 @@ impl Disk {
     /// How much RAM texts may hold until they are written, beyond what the memory for texts may take.
     pub fn hold(&mut self, bytes: usize) { self.holds = bytes; }
 
+    pub(crate) fn set_order(&self, order: Order) { self.shelf.lock().unwrap().order = order; }
+
     /// Reads the heads of all files. False if this model's texts can't be saved.
     #[unconfined]
     pub(crate) fn begin<R: Reader>(&self, reader: &R, start: &R::Mark, room: usize) -> bool {
-        let Some(lengths) = reader.copy_lengths(WORTH) else { return false };
+        let Some(form) = form_of(reader, start) else { return false };
         let mut shelf = self.shelf.lock().unwrap();
-        let form = format!("\n{:?}\n{lengths:?}", start.lengths());
         shelf.form.extend_from_slice(form.as_bytes());
         let mut others = 0;
         for entry in std::fs::read_dir(&shelf.folder).into_iter().flatten() {
@@ -465,19 +542,19 @@ impl Disk {
             let Ok(status) = entry.metadata() else { continue };
             if !is_name(&name, WHOLE) || !status.is_file() { continue; }
             let path = shelf.path(&name);
-            let mut own = Entry { name, bytes: status.len(), used: status.modified().unwrap_or(UNIX_EPOCH), data: 0, sum: 0, head: None };
-            match read_head(&path, &mut own, &shelf.form) {
-                Ok(Some(head)) if head.suits(reader, start, room) => own.head = Some(Arc::new(head)),
-                Ok(_) => others += 1,
-                Err(Damage::Foreign) => {
+            let mut own = Entry::new(name, status.len(), status.modified().unwrap_or(UNIX_EPOCH));
+            match look(&path, &mut own, &shelf.form, reader, start, room) {
+                Ok(()) => {}
+                Err(Refusal::Other) => others += 1,
+                Err(Refusal::Damaged(_)) => eprintln!("{path} is damaged, and isn't used"),
+                Err(_) => {
                     eprintln!("{path} is no text of ours, and is left alone");
                     continue;
                 }
-                Err(Damage::Broken) => eprintln!("{path} is damaged, and isn't used"),
             }
             shelf.entries.push(own);
         }
-        shelf.make_room(0, &[]);
+        shelf.make_room(0, &[], &About::new(Salt::none()));
         let bytes: u64 = shelf.entries.iter().map(|entry| entry.bytes).sum();
         eprintln!(
             "{} texts on the disk in {}, {} MB of at most {}. {others} of them are of other models or settings, or too long. Up to {} MB of RAM for writing",
@@ -487,17 +564,17 @@ impl Disk {
     }
 
     /// The file that saves the most tokens of a prompt, if it is at least `least`.
-    pub(crate) fn best(&self, prompt: &[u32], least: usize) -> Option<Candidate> {
+    pub(crate) fn best(&self, prompt: &[u32], salt: &Salt, least: usize) -> Option<Candidate> {
         let shelf = self.shelf.lock().unwrap();
         let mut best = (least.saturating_sub(1), None);
         for entry in &shelf.entries {
             let Some(head) = &entry.head else { continue };
+            if entry.about.salt != *salt { continue; }
             let same = common(&head.tokens, prompt);
             let spot = head.spots.iter().rev().find(|spot| can_go_on(spot.tokens, spot.scores > 0, same, prompt.len()));
-            if let Some(spot) = spot { if spot.tokens > best.0 { best = (spot.tokens, Some((entry, head))); } }
+            if let Some(spot) = spot { if spot.tokens > best.0 { best = (spot.tokens, Some(entry)); } }
         }
-        let (entry, head) = best.1?;
-        Some(Candidate { name: entry.name.clone(), file_bytes: entry.bytes, data: entry.data, sum: entry.sum, head: head.clone(), bytes: head.data()? })
+        best.1?.candidate()
     }
 
     /// Reads a text. If the file is damaged, it isn't used again.
@@ -505,13 +582,16 @@ impl Disk {
     pub(crate) fn load<M: Saved, C: Saved>(&self, found: &Candidate) -> Option<(Vec<u32>, Vec<Arc<Place<M>>>, C)> {
         let start = Instant::now();
         let path = self.shelf.lock().unwrap().path(&found.name);
-        let read = read_data(&path, found);
+        let read = read_data(&path, found, true);
         let mut shelf = self.shelf.lock().unwrap();
         // The thread may have replaced it meanwhile.
         let entry = shelf.entries.iter_mut().find(|entry| entry.name == found.name);
         match read {
             Ok((places, copy)) => {
-                if let Some(entry) = entry { entry.used = SystemTime::now(); }
+                if let Some(entry) = entry {
+                    entry.used = SystemTime::now();
+                    entry.about.uses = entry.about.uses.saturating_add(1);
+                }
                 shelf.loaded += 1;
                 eprintln!("read a text of {} tokens from the disk: {} MB in {:.2} s", found.head.tokens.len(), found.file_bytes / 1000000, start.elapsed().as_secs_f64());
                 Some((found.head.tokens.clone(), places, copy))
@@ -526,23 +606,65 @@ impl Disk {
 
     /// Whether a text of so many bytes in RAM shall be written now.
     #[unconfined]
-    pub(crate) fn wants(&self, tokens: &[u32], bytes: usize) -> Wanted {
+    pub(crate) fn wants(&self, tokens: &[u32], salt: &Salt, bytes: usize) -> Wanted {
         if tokens.len() < WORTH { return Wanted::No; }
         let shelf = self.shelf.lock().unwrap();
-        if shelf.knows(tokens) { return Wanted::No; }
+        if shelf.knows(tokens, salt) { return Wanted::No; }
         if bytes > self.holds {
             eprintln!("a text of {} tokens isn't written to the disk: too little RAM is free to hold {} MB meanwhile", tokens.len(), bytes / 1000000);
             return Wanted::No;
         }
-        let held: usize = shelf.writing.iter().map(|(_, bytes)| *bytes).sum();
+        let held = shelf.held();
         if shelf.writing.len() >= WAITING || held > self.holds - bytes { Wanted::Later } else { Wanted::Yes }
     }
 
     /// Has the thread write a text that is wanted.
-    pub(crate) fn write<M: Saved, C: Saved>(&self, tokens: &[u32], places: &[Arc<Place<M>>], copy: Arc<C>, bytes: usize) {
-        self.shelf.lock().unwrap().writing.push((tokens.to_vec(), bytes));
+    pub(crate) fn write<M: Saved, C: Saved>(&self, tokens: &[u32], places: &[Arc<Place<M>>], copy: Arc<C>, bytes: usize, about: About) {
+        let mut shelf = self.shelf.lock().unwrap();
+        let emptied = shelf.emptied;
+        shelf.writing.push(Waiting { tokens: tokens.to_vec(), bytes, about, emptied });
+        drop(shelf);
         let _ = self.tasks.send(Box::new(Writing { tokens: tokens.to_vec(), places: places.to_vec(), copy }));
     }
+
+    /// The files from which a text can go on from its end, or that come, are now to be kept as long as it, and have its priority if theirs is lower.
+    pub(crate) fn raise(&self, tokens: &[u32], about: &About) {
+        let mut shelf = self.shelf.lock().unwrap();
+        let raise = |own: &mut About| {
+            own.until = own.until.max(about.until);
+            own.priority = own.priority.max(about.priority);
+        };
+        for entry in &mut shelf.entries {
+            if entry.knows(tokens, &about.salt) { raise(&mut entry.about); }
+        }
+        for text in &mut shelf.writing {
+            if text.about.salt == about.salt && text.tokens == tokens { raise(&mut text.about); }
+        }
+    }
+
+    /// Deletes all files, and has those that aren't whole yet never come.
+    #[unconfined]
+    pub(crate) fn empty(&self) -> Result<Emptied, Refusal> {
+        let mut shelf = self.shelf.lock().unwrap();
+        shelf.emptied += 1;
+        let (mut out, mut left, mut failed) = (Emptied { texts: 0, bytes: 0 }, Vec::new(), None);
+        for entry in std::mem::take(&mut shelf.entries) {
+            let path = shelf.path(&entry.name);
+            match std::fs::remove_file(&path) {
+                Ok(()) => out = Emptied { texts: out.texts + 1, bytes: out.bytes + entry.bytes },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    failed = Some(format!("can't delete {path}: {error}"));
+                    left.push(entry);
+                }
+            }
+        }
+        shelf.entries = left;
+        failed.map_or(Ok(out), |reason| Err(Refusal::Disk(reason)))
+    }
+
+    /// The bytes in RAM that wait to be written.
+    pub(crate) fn held(&self) -> usize { self.shelf.lock().unwrap().held() }
 
     pub(crate) fn is_writing(&self) -> bool { !self.shelf.lock().unwrap().writing.is_empty() }
 
@@ -561,58 +683,97 @@ impl Disk {
     }
 }
 
-enum Damage {
-    /// It isn't ours, though it has such a name.
-    Foreign,
-    Broken,
+/// Makes the folder if it isn't there, and deletes files that were never finished. Others can't use it as long as the file is held.
+#[unconfined]
+pub(crate) fn take_folder(folder: &str, unfinished: impl Fn(&str) -> bool) -> Result<File, String> {
+    let failed = |error: io::Error| format!("can't use the folder {folder}: {error}");
+    DirBuilder::new().recursive(true).mode(0o700).create(folder).map_err(failed)?;
+    let status = std::fs::metadata(folder).map_err(failed)?;
+    if status.mode() & 0o77 != 0 {
+        return Err(format!("others could look into the folder {folder}, and chats are private. Use a new one, or: chmod 700 {folder}"));
+    }
+    let lock = OpenOptions::new().write(true).create(true).mode(0o600).open(format!("{folder}/rattlenode.lock")).map_err(failed)?;
+    if lock.try_lock().is_err() { return Err(format!("another rattlenode uses the folder {folder}")); }
+    for entry in std::fs::read_dir(folder).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if unfinished(&name) && entry.file_type().map_err(failed)?.is_file() {
+            std::fs::remove_file(entry.path()).map_err(failed)?;
+        }
+    }
+    Ok(lock)
 }
 
-/// Nothing if the text is of another version, model or setting.
+/// What a model's texts look like, after its identity. Nothing if they can't be saved.
 #[unconfined]
-fn read_head(path: &str, entry: &mut Entry, form: &[u8]) -> Result<Option<Head>, Damage> {
-    let mut file = File::open(path).map_err(|_| Damage::Foreign)?;
+pub(crate) fn form_of<R: Reader>(reader: &R, start: &R::Mark) -> Option<String> {
+    let lengths = reader.copy_lengths(WORTH)?;
+    Some(format!("\n{:?}\n{lengths:?}", start.lengths()))
+}
+
+/// Reads the head of a file, whose name and size the entry has. The entry then has what could be found out, also if the text can't be used.
+#[unconfined]
+pub(crate) fn look<R: Reader>(path: &str, entry: &mut Entry, form: &[u8], reader: &R, start: &R::Mark, room: usize) -> Result<(), Refusal> {
+    let head = read_head(path, entry, form)?;
+    if !head.suits(reader, start, room) { return Err(Refusal::Other); }
+    entry.head = Some(Arc::new(head));
+    Ok(())
+}
+
+#[unconfined]
+fn read_head(path: &str, entry: &mut Entry, form: &[u8]) -> Result<Head, Refusal> {
+    let broken = || Refusal::Damaged(String::from("its head is wrong"));
+    let mut file = File::open(path).map_err(|error| Refusal::Disk(error.to_string()))?;
     let mut start = [0u8; START];
-    file.read_exact(&mut start).map_err(|_| Damage::Foreign)?;
-    if start[..8] != MAGIC[..] { return Err(Damage::Foreign); }
-    if word_of(&start[8..12]) != VERSION as u64 { return Ok(None); }
+    file.read_exact(&mut start).map_err(|_| Refusal::Foreign)?;
+    if start[..8] != MAGIC[..] { return Err(Refusal::Foreign); }
+    if word_of(&start[8..12]) != VERSION as u64 { return Err(Refusal::Other); }
     let len = word_of(&start[12..16]) as usize;
     entry.data = (START + len) as u64;
     entry.sum = word_of(&start[16..24]);
-    if len > LARGEST_HEAD || entry.data > entry.bytes { return Err(Damage::Broken); }
+    if len > LARGEST_HEAD || entry.data > entry.bytes { return Err(broken()); }
     let mut body = vec![0; len];
-    file.read_exact(&mut body).map_err(|_| Damage::Broken)?;
+    file.read_exact(&mut body).map_err(|_| broken())?;
     let mut sum = Sum(0);
     sum.add(&body);
-    if sum.0 != entry.sum { return Err(Damage::Broken); }
+    if sum.0 != entry.sum { return Err(broken()); }
     let mut numbers = Numbers(&body);
-    let own = numbers.size().and_then(|len| numbers.bytes(len)).ok_or(Damage::Broken)?;
-    if own != form { return Ok(None); }
-    let head = Head::parse(numbers).ok_or(Damage::Broken)?;
+    let whole = numbers.size().and_then(|len| numbers.bytes(len)).ok_or_else(broken)?;
+    let (own, salt) = if whole == form { (whole, Salt::none()) } else { Salt::split(whole) };
+    entry.about.salt = salt;
+    // Of another model too, for lists.
+    entry.tokens = Numbers(numbers.0).size().filter(|&count| count <= numbers.0.len() / 4).unwrap_or(0);
+    if own != form { return Err(Refusal::Other); }
+    let head = Head::parse(numbers).ok_or_else(broken)?;
     let whole = head.data().and_then(|data| data.checked_add(8)).and_then(|data| (data as u64).checked_add(entry.data));
-    if whole == Some(entry.bytes) { Ok(Some(head)) } else { Err(Damage::Broken) }
+    if whole == Some(entry.bytes) { Ok(head) } else { Err(broken()) }
 }
 
+/// Nothing is made of the data before all of it is there and its checksum is right. `counts` is for files that go by their last use.
 #[unconfined]
-fn read_data<M: Saved, C: Saved>(path: &str, found: &Candidate) -> Result<(Vec<Arc<Place<M>>>, C), String> {
+pub(crate) fn read_data<M: Saved, C: Saved>(path: &str, found: &Candidate, counts: bool) -> Result<(Vec<Arc<Place<M>>>, C), String> {
     let failed = |error: io::Error| error.to_string();
     let mut file = File::open(path).map_err(failed)?;
     if file.metadata().map_err(failed)?.len() != found.file_bytes { return Err(String::from("its size has changed")); }
     file.seek(SeekFrom::Start(found.data)).map_err(failed)?;
     let mut data = In { file, buffer: Vec::with_capacity(STEP), at: 0, left: found.bytes as u64, sum: Sum(found.sum) };
-    let mut places = Vec::with_capacity(MOST + 1);
+    let mut marks = Vec::with_capacity(MOST);
     for spot in &found.head.spots {
         let scores: Vec<f32> = data.part(spot.scores * 4).map_err(failed)?.chunks_exact(4).map(|part| f32::from_le_bytes([part[0], part[1], part[2], part[3]])).collect();
-        let parts = data.parts(&spot.lengths).map_err(failed)?;
-        let bytes = spot.scores * 4 + spot.lengths.iter().sum::<usize>();
-        let Some(mark) = M::rebuild(spot.tokens, &spot.numbers, parts) else { return Err(String::from("a mark in it is wrong")) };
-        places.push(Arc::new(Place { tokens: spot.tokens, mark, scores, bytes, offered: AtomicBool::new(true) }));
+        marks.push((spot, scores, data.parts(&spot.lengths).map_err(failed)?));
     }
     let parts = data.parts(&found.head.copy).map_err(failed)?;
     let mut sum = [0u8; 8];
     data.file.read_exact(&mut sum).map_err(failed)?;
     if word_of(&sum) != data.sum.0 { return Err(String::from("its checksum is wrong")); }
+    let mut places = Vec::with_capacity(MOST + 1);
+    for (spot, scores, parts) in marks {
+        let bytes = spot.scores * 4 + spot.lengths.iter().sum::<usize>();
+        let Some(mark) = M::rebuild(spot.tokens, &spot.numbers, parts) else { return Err(String::from("a mark in it is wrong")) };
+        places.push(Arc::new(Place { tokens: spot.tokens, mark, scores, bytes, offered: AtomicBool::new(true) }));
+    }
     let Some(copy) = C::rebuild(found.head.tokens.len(), &[], parts) else { return Err(String::from("the copy in it is wrong")) };
     // For the order in which files go. It doesn't matter if that fails.
-    let _ = data.file.set_modified(SystemTime::now());
+    if counts { let _ = data.file.set_modified(SystemTime::now()); }
     Ok((places, copy))
 }
