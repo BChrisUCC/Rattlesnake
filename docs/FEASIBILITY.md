@@ -1,6 +1,6 @@
 # Feasibility, Milestone 0
 
-**What came of it (2026-12-23):** the engine writes 72 to 80 tok/s with Qwen4 and 44 to 48 with NemoChonk with a context of 262,144 tokens, and 79 to 83 and 48 to 54 with 65,536 (`docs/BENCHMARKS.md`). NemoChonk is above the bound of 36 below, since the
+**What came of it (2026-12-23):** the engine writes 78 to 82 tok/s with Qwen4 and 47 to 54 with NemoChonk with a context of 262,144 tokens (since the night to 2026-12-24), and 79 to 83 and 48 to 54 with 65,536 (`docs/BENCHMARKS.md`). NemoChonk is above the bound of 36 below, since the
 bound assumes that experts are used evenly, and the cache holds the busy ones. The text below is the estimate of 2026-12-18, unchanged. Muse Glimmer came later and isn't in it.
 
 Made by `tools/probe/feasibility.py` from the two GGUF inventories. **These are upper bounds, not predictions.**

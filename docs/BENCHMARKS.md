@@ -4,7 +4,7 @@ The sections are in the order of their dates, but for Muse Glimmer's two at the 
 Since the evening of 2026-12-23 the run scripts have a context of 262,144 tokens, and 163,840 for Muse Glimmer. In all sections but "what a context of 262,144 tokens costs",
 "the run scripts' settings" are those of before: 65,536, and 32,768 for Muse Glimmer.
 
-- **Qwen4 and NemoChonk with the scripts of today:** "what a context of 262,144 tokens costs".
+- **Qwen4 and NemoChonk with the scripts of today:** "flexible memory on both cards". What the long context cost before that is under "what a context of 262,144 tokens costs".
 - **The same with 65,536 tokens:** that section too. For writing, "second round" and "memory for long chats holds experts" have more runs, and for reading, "Qwen4 and NemoChonk read faster".
 - **Muse Glimmer:** the section on its `UD-Q4_K_XL` file, measured with 32,768. Its writing speed with larger contexts is under "what a context of 262,144 tokens costs".
 
@@ -230,6 +230,32 @@ The third answer is the same as with `"cache_prompt": false`, which reads the wh
 
 The P100 no longer has room for all experts of its blocks then, so RAM holds them too. Muse Glimmer has no experts to give up: it writes 24.8 tok/s with 65,536, 24.5 with 131,072, 24.4 with 163,840, 24.3 with 180,224,
 16.6 with 196,608 and 11.3 with 262,144, where some blocks go to the processor. It reads a text of 300 tokens at 239 tok/s with 65,536, 224 with 131,072 and 217 with 163,840. `run-muse-glimmer.sh` uses 163,840, the other two 262,144.
+
+## 2026-12-24: flexible memory on both cards
+
+With a context of 262,144 tokens. `main` (`7c23773`) against the branch `advanced-2026-12-23`, 192 tokens written after each text, otherwise as in the section above.
+Two loads of `main` and one of the branch as it is now, in the order `main`, new, `main`. One value for each text; after 300 tokens the second of four, since the first ones start with cold caches.
+
+| tok/s | Qwen4 before | after | NemoChonk before | after |
+|---|---|---|---|---|
+| Reading 2,048 tokens | 487–499 | **617–629** | 347–365 | **369–396** |
+| Reading 8,000 tokens | 527–537 | **707** | 506–510 | **534–551** |
+| Writing after 300 | 74.8, 78.0 | **82.0** | 47.3, 48.4 | 49.4 |
+| Writing after 2,048 | 71.4–74.7 | **79.2–79.5** | 53.2–53.8 | 53.5–53.8 |
+| Writing after 8,000 | 72.0–75.7 | **78.4–78.9** | 46.1–47.3 | 46.9–47.4 |
+| Experts with a slot on the P100 | 2,246 | 4,352 (all) | 2,061 | 2,660 |
+
+LONGROW
+With 65,536 tokens the plan, the slots and so the speeds are those of before.
+
+## 2026-12-24: experts on the cards preferred, and chats on the drive
+
+- **`--prefer-loaded`, NemoChonk, context 262,144,** 768 tokens written after 2 × 300 and 2 × 8,000: 47.5 tok/s with 0, 49.1 with 0.02, 52.2 with 0.05 and 53.5 with 0.1. The share of experts on the cards goes from 74–76% to 90%.
+  Perplexity of 2,498 tokens, read one at a time (`SCORES=only FEED=1`, `tests/cards:check`): 4.6090 with 0, 4.5966 with 0.05 (-0.27%, standard error 0.36%), 4.6131 with 0.1 (+0.09%, 0.53%). The likeliest token is the same at 96.5% and 94.9%.
+- **`--cache-disk`** (`tools/check_disk.py`, the next question in a chat after a restart with a smaller context, 80 tokens written, seconds with and without the file):
+  Qwen4 1.40 and 8.23 (4,995 tokens, 263 MiB; 48 tokens written), NemoChonk 1.88 and 9.87 (4,723, 123 MiB), Muse Glimmer 3.85 and 18.53 (4,784, 285 MiB). The answers are the same.
+- **`--think-end`,** Qwen4, 24 questions with numbers as answers, at most 384 tokens of thoughts: 21 right with the closing sentence and 21 without. Without it, 3 of 11 answers whose thoughts were cut
+  went on until the limit of the answer, with it none of 12. Tokens written: 16,339 against 17,777. That is a small sample.
 
 ## Muse Glimmer 1.5 (30B, `UD-Q4_K_XL`, 14.61 GiB) — 2026-12-22 and 2026-12-23
 

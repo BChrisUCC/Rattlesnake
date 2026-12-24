@@ -14,14 +14,14 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 ## Where it stands
 **Version 1.0 is complete and tagged (`v1.0`).** Qwen4, NemoChonk and, since then, Muse Glimmer run from the command line and as a server (including for Unsloth, with OpenAI and Anthropic tool calling), loaded from NVMe with `MXFP4` INT8 Tensor Cores on the 3060 Ti, default `--batch-size 1024`, and suffix-lookup speculative decoding (`--draft ngram`, which the run scripts of Qwen4 and Muse Glimmer switch on). The speed, kernel and memory work of 2026-12-22 and 2026-12-23 is in `main`.
 
-The run scripts have a context of 262,144 tokens (Muse Glimmer 163,840) since 2026-12-23. Where a row has two values, the first is with 262,144 and the second with 65,536, both of 2026-12-23 (`docs/BENCHMARKS.md`).
+The run scripts have a context of 262,144 tokens (Muse Glimmer 163,840) since 2026-12-23. Where a row has two values, the first is with 262,144 and the second with 65,536, of 2026-12-23 and 24 (`docs/BENCHMARKS.md`).
 
 | Both cards (NVMe, `batch=1024`, NemoChonk `2048`) | Qwen4 | NemoChonk |
 |---|---|---|
 | Cold load time (parallel single-pass) | **5.9–6.2 s** (was 20.7 s) | **12.0–12.1 s** (was 23.2 s) |
-| Reading a prompt of 2,048 tokens | **423** / 638 tokens/s | **326** / 456 tokens/s |
-| Reading a prompt of 8,000 tokens | **535** / 764 tokens/s | **504** / 524 tokens/s |
-| Writing (`--draft none`, after 300 to 8,000 tokens) | **72–80** / 79–83 tokens/s | **44–48** / 48–54 tokens/s |
+| Reading a prompt of 2,048 tokens | **617–629** / 638 tokens/s | **369–396** / 456 tokens/s |
+| Reading a prompt of 8,000 tokens | **707** / 764 tokens/s | **534–551** / 524 tokens/s |
+| Writing (`--draft none`, after 300 to 8,000 tokens) | **78–82** / 79–83 tokens/s | **47–54** / 48–54 tokens/s |
 | RAM while running, without earlier chats | **19.6** / 11.5 GiB | **46.2** / 37.9 GiB |
 | Writing (verbatim code repeat, `--draft ngram --draft-k 4`, 2026-12-20 and 21) | 91–98 tokens/s (adaptive) | 37.8 tokens/s |
 | First word of the next answer in a long chat | 0.7 s (10,000 tokens) | 0.8 s (7,300 tokens) |
@@ -63,13 +63,14 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Memory for long chats holds experts until a chat needs it (2026-12-23) | The 3060 Ti has room for 3,103 instead of 2,240 of Qwen4's experts and 1,054 instead of 762 of NemoChonk's while a chat is short. Writing is 5 to 6% faster after 300 tokens on both. `docs/MEMORY_INSTRUCTIONS.md` has the rules for more work on memory |
 | Memory, second round (2026-12-23) | Qwen4 reads its lookup table into free memory after the start, and writes new text at 81 instead of 71 tokens/s. NemoChonk gets experts while the P100 works: 46.9 → 48.6 tokens/s. Experts of blocks that lie on the P100 as a whole leave RAM: 8 GiB less for each model with a context of 65,536, nothing with 262,144. New chats with a known system prompt don't read it again |
 | Run scripts with long contexts (2026-12-23) | 262,144 tokens for Qwen4 and NemoChonk, 163,840 for Muse Glimmer. The accuracy check on 24 prompts passes for the first two at that size. It costs 8 GiB of RAM each and some speed, see the table above |
+| Advanced techniques (2026-12-23 and 24, branch `advanced-2026-12-23`) | With the long contexts, short chats also use the P100's reserved memory for experts: Qwen4 reads 33% faster and writes 6% faster. Chats can be kept on the drive over a restart (`--cache-disk`, off by default). A closing sentence at the limit on thoughts (`--think-end`). NemoChonk can prefer experts on the cards (`--prefer-loaded`, off by default, writes 13% faster) |
 
 ## Still to do
 **Optional next, not decided**
-- `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 80 are here, 8 partly, and 212 are missing and could be built, in 11 groups with a proposed order. What `PROMPT.md` leaves out needs the owner's yes.
+- `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 82 are here, 9 partly, and 209 are missing and could be built, in 11 groups with a proposed order. What `PROMPT.md` leaves out needs the owner's yes.
 - A license for the public repository.
 - Run updated `tools/check_unsloth.py` against Unsloth Studio's Python environment (`check_server.py` passes 44 of 44 on all three models with the run scripts' contexts, 2026-12-23).
-- Draft models (`dflash`, Qwen4's MTP layer) won't be built (owner, 2026-12-22).
+- Draft models for all three models: the owner wants them in the plan since 2026-12-24 (before, on 2026-12-22, they were ruled out). First comes a measurement of what they can gain.
 - NemoChonk CPU-only 10,000-token perplexity (~18 min; CPU 24-prompt gates, CPU 24/24 greedy, and dual-GPU 10k perplexity all pass).
 - Thermal / run-to-run variance investigation (CPU reached 99–100 °C under load on 2026-12-18).
 

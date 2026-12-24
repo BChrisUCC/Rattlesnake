@@ -89,6 +89,8 @@ So the same byte costs about 1 unit in card 0's memory, 1.3 in card 1's, 15 in R
 - **Qwen4:** 94 to 97% of the experts that a token uses are on the cards. More room can give at most about 2 tok/s more. Its time is now in the cards' kernels.
 - **NemoChonk:** 59 to 61% (54 to 57% before experts came during card 1's turn), and more after some prompts. With far more room it wrote 49.9 instead of 46.0 tok/s, and elastic memory gives a good part of that.
   The rest is the processor reading experts from RAM. Smaller experts or faster RAM would help, not more copying.
+- **Both cards are flexible since the night of 2026-12-23** (`engine/cards/src/elastic.rt`). With a context of 262,144 a short chat has all experts of the P100's 17 blocks there with Qwen4, and
+  2,660 instead of 2,061 with NemoChonk. With 65,536 nothing changes for Qwen4, since they had room before.
 - **Muse Glimmer:** wholly on the cards, up to a context of about 180,000 tokens. Memory management has nothing to give there.
 - **Open:** a saved list of the busiest experts would only speed up the first answers after a start.
 - **Qwen4's lookup table:** after loading, a thread on the slow cores reads it once, so that Linux keeps it in free memory (`RATTLE_TABLE_AHEAD=0` turns it
@@ -106,5 +108,5 @@ So the same byte costs about 1 unit in card 0's memory, 1.3 in card 1's, 15 in R
 ## 7. Already tried
 
 Look in `docs/PERFORMANCE_PLAN.md`, `docs/SPEEDUPS.md` and `docs/KERNEL_PLAN.md` before you start. Dropped with numbers, among others: copying the next
-block's experts early, 6 or 16 threads instead of 8, other kinds of pinned memory, uneven slots between blocks, direct reads from the drive, and prefetching
+block's experts early, 6 or 16 threads instead of 8, other kinds of pinned memory, uneven slots between blocks, more blocks on the P100 because all of their experts fit there, direct reads from the drive, and prefetching
 in the processor's read loops (38.2 GB/s without, 36.5 to 39.4 with, at 8 distances). The owner ruled out draft models and Vulkan.

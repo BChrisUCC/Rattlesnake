@@ -125,15 +125,18 @@ In CLI mode, `--tools FILE --tool-choice auto|none|required|<name>` enables tool
 NemoChonk and Muse Glimmer can't stop thinking. A request to turn it off is refused with status 400, except for `enable_thinking`, which they ignore.
 
 ## Speed
-Both cards, without drafts, measured on 2026-12-23. Tokens a second, with the run scripts' context for Qwen4 and NemoChonk, and with a shorter one:
+Both cards, without drafts, measured on 2026-12-23 and 24. Tokens a second, with the run scripts' context for Qwen4 and NemoChonk, and with a shorter one:
 
 | After a prompt of | Qwen4, 262,144 | 65,536 | NemoChonk, 262,144 | 65,536 | Muse Glimmer, 32,768 |
 |---|---|---|---|---|---|
-| 300 tokens, writing | 80 | 83 | 48 | 49 | 25 |
-| 2,048 tokens, writing | 72 | 79 | 44 | 54 | 25 |
-| 8,000 tokens, writing | 73 | 79 | 45 | 48 | 24 |
-| 2,048 tokens, reading | 423 | 638 | 326 | 456 | 343 |
-| 8,000 tokens, reading | 535 | 764 | 504 | 524 | 287 |
+| 300 tokens, writing | 82 | 83 | 49 | 49 | 25 |
+| 2,048 tokens, writing | 79 | 79 | 54 | 54 | 25 |
+| 8,000 tokens, writing | 79 | 79 | 47 | 48 | 24 |
+| 2,048 tokens, reading | 617–629 | 638 | 369–396 | 456 | 343 |
+| 8,000 tokens, reading | 707 | 764 | 534–551 | 524 | 287 |
+
+`--prefer-loaded 0.1` lets NemoChonk write about 13% faster: experts that lie on the cards count more in its choice. Its answers differ then, also from one time to the next, and
+2,498 tokens of text were as likely as before (perplexity +0.09%, give or take 0.53%). It is off unless you ask for it.
 
 With its script's 163,840 tokens, Muse Glimmer writes 24.4 after 300 tokens and reads them at 217 instead of 256. The longer prompts weren't measured with that.
 

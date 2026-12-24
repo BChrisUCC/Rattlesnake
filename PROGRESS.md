@@ -20,7 +20,7 @@ The project and its repository are called **Rattlesnake** (owner, 2026-12-20). T
 - **Models (2026-12-18): Unsloth GGUFs of NemoChonk-Nano-95B-A7B-Preview and Qwen4-35B-A3B**, from `/mnt/Stuff/Models/hub/` (owner: "Use Unsloth Qwen4 and NemoChonk"). Qwen4 replaces DeepSeek-V4.1 in v1; DeepSeek (with Engram sidecar and SSD expert streaming) and NemoChonk-Flash-422B are deferred to v2. Previous versions: `PROMPT.md.bak-deepseek`, `PROGRESS.md.bak-deepseek`.
 - SSD streaming is not a v1 requirement: bounded `pread64` overflow only if Milestone 3 shows a model exceeds the VRAM + RAM cap. Qwen4's lookup table may live in RAM or on disk.
 - Models are on `/mnt/Models/hub/` (NVMe, verified by SHA-256 on 2026-12-20). The 4 backing blobs under `/mnt/Stuff/Models/hub/blobs/` were replaced with symlinks to `/mnt/Models/hub/` (freed 83 GiB on `/mnt/Stuff`, 124G free then, 16G on 2026-12-23).
-- **No draft models (owner, 2026-12-22):** neither `dflash` nor Qwen4's MTP layer. Drafts from earlier text (`--draft ngram`) stay, and are on in the run scripts of Qwen4 and Muse Glimmer.
+- **Draft models (owner, 2026-12-24):** wanted in the feature plan for all three models. This replaces "no draft models" of 2026-12-22. What they can gain is measured before anything is built. Drafts from earlier text (`--draft ngram`) stay, and are on in the run scripts of Qwen4 and Muse Glimmer.
 - **Context of the run scripts (owner, 2026-12-23):** 262,144 tokens for Qwen4 and NemoChonk. Muse Glimmer has 163,840, since it doesn't fit on the cards with more than about 180,000.
 - **Muse Glimmer runs from `UD-Q4_K_XL` (owner, 2026-12-22)** instead of `UD-Q6_K_XL`. NVFP4 isn't wanted for now.
 - **Mismatch report accepted (owner, 2026-12-18)**, see `docs/MISMATCH.md`:
@@ -97,6 +97,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-23 | Memory for long chats holds experts until a chat needs it | **Done**, merged into `main` 2026-12-23 | Writing after 300 tokens: Qwen4 77.7 → 82.0 tok/s, NemoChonk 44.4 → 47.2. Accuracy gates of both pass with a context of 65,536. New: `docs/MEMORY_INSTRUCTIONS.md` |
 | 2026-12-23 | Memory, second round | **Done**, merged into `main` 2026-12-23 | Qwen4 writes new text at 81 instead of 71 tok/s with an empty file cache. NemoChonk 46.9 → 48.6 tok/s after 300 tokens. 8 GiB less RAM for each with a context of 65,536. Chats with the same system prompt go on from it |
 | 2026-12-23 | Run scripts with a context of 262,144 tokens (Muse Glimmer 163,840) | **Done**, in `main` | After 300 to 8,000 tokens Qwen4 writes 72–80 and NemoChonk 44–48 tok/s, against 79–83 and 48–54 with 65,536. 8 GiB more RAM for each. The accuracy check on 24 prompts and the server check pass |
+| 2026-12-24 | Advanced techniques: flexible memory on both cards, `--cache-disk`, `--think-end`, `--prefer-loaded` | **Done** on branch `advanced-2026-12-23`, not merged | With 262,144 tokens Qwen4 reads 8,000 tokens at 707 instead of 532 tok/s and writes 6% faster; NemoChonk reads 7% faster. Accuracy gates and 44 of 44 server checks pass on both |
 
 ## Open issues / blockers (2026-12-23)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -110,7 +111,9 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
   The accepted ways around this are in `docs/MISMATCH.md`, part A.
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
-## Next step (2026-12-23)
+## Next step (2026-12-24)
+The branch `advanced-2026-12-23` waits for the owner's yes to be merged and pushed. Then drafting, which starts with a measurement.
+
 All three models pass the model gates. The speed, kernel and memory branches are merged into `main`, which was pushed to GitHub on 2026-12-23. The owner asked for a list of every feature of all inference engines, to work from: `docs/FEATURES.md`, with a proposed order in 11 groups. Open, for the owner to decide:
 1. Whether to add the first groups to `PROMPT.md`, which leaves them out today, and build them: fixed answer shapes (JSON), small request settings, chats on disk.
 2. A license.
@@ -826,3 +829,14 @@ The runs of 2026-12-22 wrote more slowly than those of 2026-12-20 (Qwen4 43 to 4
 - **Checks:** `tools/check_docs.py` OK, `tools/check_ffi.py` 72 of 72.
 - **Not checked:** numbers of tests and times of builds (nothing was run again), what `docs/FEATURES.md` says about other engines, and most of its rows for missing features, which were only searched for in the code.
 - **Seen in the code, not changed:** `tools/build.sh`, `tools/dev.sh` and `tools/speed.sh` fail in a new checkout, since they don't make `logs/` and `logs/speed/`. The server ignores unknown fields of a request without a word, though the rule in `docs/FEATURES.md` is to refuse what isn't supported. The comment above `Allocation` in `engine/gpu/src/lib.rt` says that every address has allocated memory behind it, which isn't so for `Buffer::reserved`.
+
+### Advanced techniques (2026-12-24)
+- **Asked for by the owner**, with a list of 25 techniques. Most are other engines, need other hardware, or were here already. Chosen: memory that changes hands on both cards, chats on the drive, a closing sentence for cut thoughts, and experts on the cards preferred. Branch `advanced-2026-12-23`, from `331e095`, not merged.
+- **Flexible memory on both cards:** `engine/cards/src/elastic.rt` had one card, now it has either or both. `Cached` skips its bookkeeping while a block has all experts (`Cache::is_full`), and empty slots take experts that nobody used yet, if there is room for all. Numbers in `docs/BENCHMARKS.md`. `RATTLE_ELASTIC=0` turns it off on both.
+- **A mistake on the way:** `fit` resized the experts of both cards for each card, which ended in `Place("the card's stock of memory")` on both models. It only takes those of its card now.
+- **Tried and taken out:** the planner dividing the blocks for a text of 16,384 tokens instead of the whole context. It gave Qwen4's P100 18 blocks. With a context of 65,536, 8,000 tokens were read at 681–683 tok/s, against 762 with 16 blocks, 794 with 14 and 751 with 12; with 262,144 at 680 with 18 blocks and 707 with 17. A hit rate that rises like the fourth root of the slots made it worse (21 blocks on the P100 for NemoChonk). The planner is as before.
+- **`--cache-disk`:** `engine/reuse/src/disk.rt`. The format has a version and a list of parts, so a drafter's own state can be added as further parts. Nothing is written by default.
+- **`--think-end`:** Qwen's own sentence, used if the limit is at least 128 tokens. 24 questions: as many right answers, but none that went on until the end. Only tried with Qwen4.
+- **`--prefer-loaded`:** a sum in `route_biased` for experts with a slot, only for passes of one token. Off by default.
+- **Checks:** `tests/cache:hits`, `tests/reuse:chats`, `tests/serve:tools`, `tools/check_plan.py` (336 plans, 0 failed), `tests/cards:back` with 262,144 tokens on Qwen4 and NemoChonk (with 18 blocks on Qwen4's P100, before the planner went back), `tools/check_disk.py` on all three models. With the final build and a context of 262,144: Qwen4 top token 3,540 of 3,559, perplexity +0.0809%; NemoChonk 3,306 of 3,306, +0.0062%; 7,415 and 3,801 slots read back, 0 wrong; `check_server.py` 44 of 44 on both; 0 bytes in swap.
+- **Not run:** `tools/check_features.py`, `tools/check_tools.py`, a text near the full 262,144 tokens, a full drive, and Muse Glimmer's accuracy gates (its pass on the cards didn't change, only the lengths of its copies for the files are new).
