@@ -407,7 +407,7 @@ fn run(
 /// Where the parts go.
 #[unconfined]
 fn place(
-    config: &Config, files: &Files, vocabulary: usize, split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64,
+    config: &Config, files: &Files, vocabulary: usize, split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64, loads: bool,
 ) -> Result<(Vec<Place>, Option<Plan>, Elastic), CardError> {
     let wish = split.wish();
     let mut elastic = Elastic::default();
@@ -419,8 +419,8 @@ fn place(
             let (mut places, plan) =
                 arrange(&files.headers(), &states, context, scores, ram, wish, |device| Scratch::new(config, device, batch, context))?;
             let rows: Vec<u64> = states.iter().zip(&config.is_recurrent).map(|(&state, &recurrent)| if recurrent { 0 } else { state }).collect();
-            // With a limit for the slots, none come from the memory for long texts.
-            if wish.slots.is_none() { elastic = elastic::prepare(&files.headers(), &mut places, &rows, config.experts)?; }
+            // With a limit for the slots, none come from the memory for long texts. A mere plan mustn't take that memory.
+            if loads && wish.slots.is_none() { elastic = elastic::prepare(&files.headers(), &mut places, &rows, config.experts)?; }
             (places, Some(plan))
         }
     };
@@ -481,7 +481,7 @@ impl Engine for NemoChonk {
         paths: &[String], _drafter: Option<&str>, split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64,
     ) -> Result<(Vec<Place>, Option<Plan>), CardError> {
         let model = Model::open(paths)?;
-        let (places, plan, _) = place(&model.config, &model.files, model.vocabulary(), split, batch, context, kept, ram)?;
+        let (places, plan, _) = place(&model.config, &model.files, model.vocabulary(), split, batch, context, kept, ram, false)?;
         Ok((places, plan))
     }
 
@@ -492,7 +492,7 @@ impl Engine for NemoChonk {
         let (config, files, vocabulary) = (Config::clone(&model.config), model.files.clone(), model.vocabulary());
         let Some(needs) = needs(&files.headers(), context as u64) else { return Err(CardError::Place("a plan for this model")) };
         let mut budget = Budget::new(ram as usize);
-        let (places, plan, elastic) = place(&config, &files, vocabulary, split, batch, context, kept, ram)?;
+        let (places, plan, elastic) = place(&config, &files, vocabulary, split, batch, context, kept, ram, true)?;
         reserve_experts(&needs, &places, elastic, &mut budget)?;
         let mut devices: Vec<i32> = Vec::new();
         for place in &places {

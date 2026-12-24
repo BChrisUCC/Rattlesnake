@@ -729,7 +729,7 @@ pub struct Qwen4 {
 /// Where the parts go. `skipped` has the bytes of the drafter's own weights in the model's files.
 #[unconfined]
 fn place(
-    model: &Model, drafts: bool, split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64, skipped: u64,
+    model: &Model, drafts: bool, split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64, skipped: u64, loads: bool,
 ) -> Result<(Vec<Place>, Option<Plan>, Elastic), CardError> {
     let (config, wish) = (&model.config, split.wish());
     // The planner puts the last block on the last card, and the drafter goes there too.
@@ -747,8 +747,8 @@ fn place(
                     Ok((Scratch::new(config, device, batch, context, true)?, own))
                 })?;
             let rows: Vec<u64> = states.iter().zip(&config.is_recurrent).map(|(&state, &recurrent)| if recurrent { 0 } else { state }).collect();
-            // With a limit for the slots, none come from the memory for long texts.
-            if wish.slots.is_none() { elastic = elastic::prepare(&model.files.headers(), &mut places, &rows, config.experts)?; }
+            // With a limit for the slots, none come from the memory for long texts. A mere plan mustn't take that memory.
+            if loads && wish.slots.is_none() { elastic = elastic::prepare(&model.files.headers(), &mut places, &rows, config.experts)?; }
             (places, Some(plan))
         }
     };
@@ -842,7 +842,7 @@ impl Engine for Qwen4 {
     ) -> Result<(Vec<Place>, Option<Plan>), CardError> {
         let model = Model::open(paths)?;
         let Some(needs) = needs(&model.files.headers(), context as u64) else { return Err(CardError::Place("a plan for this model")) };
-        let (places, plan, _) = place(&model, drafter.is_some(), split, batch, context, kept, ram, needs.skipped)?;
+        let (places, plan, _) = place(&model, drafter.is_some(), split, batch, context, kept, ram, needs.skipped, false)?;
         Ok((places, plan))
     }
 
@@ -860,7 +860,7 @@ impl Engine for Qwen4 {
         if !budget.reserve(needs.embedding as usize) {
             return Err(CardError::Load(LoadError::TooLarge { block: 0, needs: needs.embedding, left: budget.left() as u64 }));
         }
-        let (places, plan, elastic) = place(&model, drafter.is_some(), split, batch, context, kept, ram, needs.skipped)?;
+        let (places, plan, elastic) = place(&model, drafter.is_some(), split, batch, context, kept, ram, needs.skipped, true)?;
         reserve_experts(&needs, &places, elastic, &mut budget)?;
         let own = drafter.map(|_| {
             let (files, config, device) = (model.files.clone(), model.config.clone(), places[places.len() - 1].device);
