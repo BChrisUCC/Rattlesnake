@@ -5,7 +5,7 @@
 //! The model has one text at a time, and can only go back to places that were marked, since its recurrent blocks can't run
 //! backwards. Marks are set at the end of each prompt, and within long ones. If another text comes and marks would be lost,
 //! the old text is copied first. All of that stays below a limit of bytes, and the texts that weren't used for the longest
-//! time go first. With a `Disk`, they go there.
+//! time go first. With a `Disk`, they go there. With `watch_free`, texts also go when the computer itself gets short of RAM.
 //!
 //! A request can have `Wishes`: a salt that parts its texts from those of others, and how long and how much its text is worth keeping.
 //! Texts can also be saved to files with names that the caller gives (`named`).
@@ -106,6 +106,12 @@ pub struct Emptied {
     pub bytes: u64,
 }
 
+/// How much RAM of the whole computer shall stay free, and what tells how much is.
+struct Free {
+    least: u64,
+    now: Box<dyn Fn() -> Option<u64>>,
+}
+
 /// What is known of a text besides its tokens.
 #[derive(Clone, Copy)]
 struct About {
@@ -172,6 +178,9 @@ pub struct Memory<R: Reader> {
     order: Order,
     disk: Option<Disk>,
     files: Option<Files>,
+    free: Option<Free>,
+    /// What went since `relieved` was last called.
+    relieved: Emptied,
 }
 
 /// What a prompt found.
@@ -215,7 +224,7 @@ impl<R: Reader> Memory<R> {
     pub fn new(reader: &R, room: usize, limit: usize) -> Result<Memory<R>, R::Error> {
         Ok(Memory {
             start: reader.mark()?, tokens: Vec::with_capacity(room), places: Vec::with_capacity(MOST + 1), about: About::new(Salt::none()), texts: Vec::new(),
-            room, limit, order: Order::LongestUnused, disk: None, files: None,
+            room, limit, order: Order::LongestUnused, disk: None, files: None, free: None, relieved: Emptied { texts: 0, bytes: 0 },
         })
     }
 
@@ -223,6 +232,52 @@ impl<R: Reader> Memory<R> {
     pub fn set_order(&mut self, order: Order) {
         self.order = order;
         if let Some(disk) = &self.disk { disk.set_order(order); }
+    }
+
+    /// From now on, texts go when less than `least` bytes of the computer's RAM are free, which `now` tells: before one is added, and when
+    /// `relieve` is called. The present text stays.
+    pub fn watch_free(&mut self, least: u64, now: Box<dyn Fn() -> Option<u64>>) { self.free = Some(Free { least, now }); }
+
+    /// Lets texts go until enough of the computer's RAM is free, in the usual order.
+    #[unconfined]
+    pub fn relieve(&mut self) { self.relieve_for(0, None); }
+
+    /// What went for that since the last call, if anything did.
+    pub fn relieved(&mut self) -> Option<Emptied> {
+        let own = std::mem::replace(&mut self.relieved, Emptied { texts: 0, bytes: 0 });
+        if own.texts > 0 { Some(own) } else { None }
+    }
+
+    /// The same, so that `more` bytes can be taken after it. False if that can't be. For the copy of a text, given as `about`, only texts go
+    /// that don't stand above it, and none goes if that isn't enough.
+    #[unconfined]
+    fn relieve_for(&mut self, more: usize, about: Option<&About>) -> bool {
+        let Some(own) = &self.free else { return true };
+        let wanted = own.least.saturating_add(more as u64);
+        // Without a number from Linux, nothing is known to be short.
+        let lack = || (own.now)().map_or(0, |free| wanted.saturating_sub(free));
+        let mut left = lack();
+        if left == 0 { return true; }
+        if self.texts.is_empty() { return false; }
+        // What was freed before may still be held for later.
+        std::alloc::release_kept();
+        left = lack();
+        let now = Instant::now();
+        let highest = about.map_or((true, i32::MAX), |about| about.rank(now));
+        if about.is_some() && self.texts.iter().filter(|text| text.about.rank(now) <= highest).map(|text| text.all_bytes() as u64).sum::<u64>() < left { return false; }
+        let before = self.relieved.texts;
+        while left > 0 {
+            let Some(number) = self.first_to_go() else { break };
+            if self.texts[number].about.rank(now) > highest { break; }
+            let text = self.texts.remove(number);
+            // By its size, since a text that goes to the disk is only free once it is written.
+            left = left.saturating_sub(text.all_bytes() as u64);
+            self.relieved.texts += 1;
+            self.relieved.bytes += text.all_bytes() as u64;
+            self.let_go(text);
+        }
+        if self.relieved.texts > before { std::alloc::release_kept(); }
+        left == 0
     }
 
     /// Has texts written to the disk when RAM drops them or `save` is called, and looks for them there. False if this model's can't be.
@@ -310,6 +365,7 @@ impl<R: Reader> Memory<R> {
             }
             // The present text's marks may have to go too, but only after its copy is made.
             self.make_room(found.bytes);
+            self.relieve_for(found.bytes, None);
             let Some((tokens, places, copy)) = self.disk.as_ref().and_then(|disk| disk.load(&found)) else { continue };
             let bytes = found.bytes - places.iter().map(|place: &Arc<Place<R::Mark>>| place.bytes).sum::<usize>();
             self.texts.push(Text { tokens, places, copy: Arc::new(copy), bytes, about: found.about });
@@ -383,7 +439,7 @@ impl<R: Reader> Memory<R> {
         let bytes = reader.copy_bytes(end);
         let about = self.about;
         // Its marks are counted already.
-        if self.make_room_for(bytes, &about) {
+        if self.make_room_for(bytes, &about) && self.relieve_for(bytes, Some(&about)) {
             let copy = reader.copy(end)?;
             self.texts.push(Text { tokens: self.tokens[..end].to_vec(), places: self.places.clone(), copy: Arc::new(copy), bytes, about });
             self.places.clear();
@@ -407,6 +463,7 @@ impl<R: Reader> Memory<R> {
         thin(&mut self.places, tokens);
         let score_bytes = if has_scores { reader.scores().len() * 4 } else { 0 };
         let bytes = reader.mark_bytes() + score_bytes;
+        self.relieve_for(bytes, None);
         if self.make_room(bytes) {
             let scores = if has_scores { reader.scores().to_vec() } else { Vec::new() };
             self.places.push(Arc::new(Place { tokens, mark: reader.mark()?, scores, bytes, offered: AtomicBool::new(false) }));
