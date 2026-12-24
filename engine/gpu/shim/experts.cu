@@ -475,8 +475,8 @@ void start_inner(const Allocation *weights, const Packed *gates, const Packed *u
     }
     // On the 3060 Ti (sm_86) this was no faster than `inner`.
     if constexpr (std::is_same_v<Format, Q80> && GATED) {
-        if (n == 1 && used == 1 && ups->blocks % 4 == 0 && gates->blocks == ups->blocks && !has_tensor(weights->device)) {
-            inner_q80<1, 2><<<(ups->rows + 1) / 2, 64>>>(gate, up, U(slots), F(x), F(out), ups->blocks, ups->rows, used, room);
+        if (n <= 8 && used == 1 && ups->blocks % 4 == 0 && gates->blocks == ups->blocks && !has_tensor(weights->device)) {
+            inner_q80<1, 2><<<dim3((ups->rows + 1) / 2, n), 64>>>(gate, up, U(slots), F(x), F(out), ups->blocks, ups->rows, used, room);
             return;
         }
     }
@@ -503,8 +503,8 @@ void start_outer(const Allocation *weights, const Packed *downs, uint32_t room, 
         }
     }
     if constexpr (std::is_same_v<Format, Q80>) {
-        if (n == 1 && used == 1 && downs->blocks % 4 == 0) {
-            outer_q80<2, 1><<<(downs->rows + 7) / 8, 128>>>(down, U(slots), F(shares), F(x), F(out), downs->blocks, downs->rows, room, adds);
+        if (n <= 8 && used == 1 && downs->blocks % 4 == 0) {
+            outer_q80<2, 1><<<dim3((downs->rows + 7) / 8, n), 128>>>(down, U(slots), F(shares), F(x), F(out), downs->blocks, downs->rows, room, adds);
             return;
         }
     }

@@ -5,7 +5,7 @@ use crate::arrange::arrange;
 use crate::block::{Attention, CardError, Loader, Mixer, Recurrent, State, Table, get};
 use crate::cached::{Cached, Source};
 use crate::elastic::{self, Elastic, Stretch};
-use crate::grouped::{FROM, moves};
+use crate::grouped::{FEW_TOKENS, FROM, moves};
 use crate::engine::{Counts, Engine, LOADERS, Place, Split, crossings, cut, load_order, overlapping, reserve_experts, stays};
 use crate::room::{Room, Sizes, add_scores, end_choices, get_floats, get_numbers, put_floats, rest_of_choices, send, start_choices};
 use crate::saved::{self, Copy, Mark, Rows, Snap};
@@ -555,8 +555,8 @@ fn run(
         }
         counts.tick(device, if config.is_recurrent[number] { "4 recurrent" } else { "5 attention" })?;
         if watches { trace.see(0, number, "mixer/out", &get(&s.y, n * config.hidden)?); }
-        if n == 1 { block.before_experts.inject(config, s)?; } else { layers::inject(&s.streams, &s.y, &s.shares, n as u32, s4, h)?; }
-        block.before_experts.run(config, s, n, n == 1)?;
+        if n <= FEW_TOKENS { block.before_experts.inject(config, s, n)?; } else { layers::inject(&s.streams, &s.y, &s.shares, n as u32, s4, h)?; }
+        block.before_experts.run(config, s, n, n <= FEW_TOKENS)?;
         counts.tick(device, "3 mixers")?;
         if watches {
             trace.see(0, number, "hc_ffn/out", &get(&s.x, n * config.hidden)?);
@@ -577,8 +577,8 @@ fn run(
         }
         counts.tick(device, "6 router")?;
         // The choices go to the computer while the shared expert runs, which writes neither them nor `s.x`.
-        let early = n == 1 && !watches && !block.experts.is_whole();
-        if early { start_choices(&s.experts, &s.expert_shares, &s.x, used, config.hidden)?; }
+        let early = n <= FEW_TOKENS && !watches && !block.experts.is_whole();
+        if early { start_choices(&s.experts, &s.expert_shares, &s.x, n * used, n * config.hidden)?; }
         block.shared.run(&s.zeros, &s.shared_shares, &s.x, &s.inner, &s.y, n as u32, 1, false)?;
         counts.tick(device, "7 shared expert")?;
         let pool = Pool(config, &block.pool);
@@ -587,20 +587,20 @@ fn run(
         // on stream 0 would otherwise wait for `experts.run` to finish and serialize GPU experts with CPU misses!
         let (mut misses, mut fetched) = (false, false);
         if !block.experts.is_whole() || watches || many {
-            if early { end_choices(&s.experts, used, &mut room.chosen, &mut room.bytes)?; } else { get_numbers(&s.experts, n * used, &mut room.chosen, &mut room.bytes)?; }
+            if early { end_choices(&s.experts, n * used, &mut room.chosen, &mut room.bytes)?; } else { get_numbers(&s.experts, n * used, &mut room.chosen, &mut room.bytes)?; }
             trace.chose(0, number, &room.chosen);
             let gaps = block.experts.note(&room.chosen, used, counts);
             if many { block.experts.divide(&room.chosen, workers.is_some()); }
             if gaps && block.experts.needs_help(&room.chosen, many) {
                 if early {
-                    rest_of_choices(&s.expert_shares, &s.x, used, config.hidden, &mut room.shares, &mut room.x)?;
+                    rest_of_choices(&s.expert_shares, &s.x, n * used, n * config.hidden, &mut room.shares, &mut room.x)?;
                 } else {
                     get_floats(&s.expert_shares, n * used, &mut room.shares, &mut room.bytes)?;
                     get_floats(&s.x, n * config.hidden, &mut room.x, &mut room.bytes)?;
                 }
                 block.experts.missing(&room.chosen, &room.shares, used, many, &mut room.uses);
                 misses = true;
-                fetched = n == 1 && block.experts.fetch(&room.chosen, &pool, &mut room.uses, &mut room.fetched, counts, &mut room.bytes)?;
+                fetched = n <= FEW_TOKENS && block.experts.fetch(&room.chosen, &pool, &mut room.uses, &mut room.fetched, counts, &mut room.bytes)?;
             }
         }
         counts.tick(device, "8 choices sent back")?;
@@ -650,8 +650,8 @@ fn run(
         };
         is_normed = false;
         match next {
-            Some(next) if n == 1 => {
-                next.inject(config, s)?;
+            Some(next) if n <= FEW_TOKENS => {
+                next.inject(config, s, n)?;
                 is_normed = true;
             }
             _ => layers::inject(&s.streams, &s.y, &s.shares, n as u32, s4, h)?,

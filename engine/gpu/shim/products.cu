@@ -475,6 +475,58 @@ __global__ void multiply_q80split_rows(const uint8_t *__restrict__ weights, int 
         }
 }
 
+// `multiply_q80split_one` for 2 to 5 vectors at once, with the same bits as one at a time. The weights are loaded and unpacked once for all vectors.
+template <int ROWS, int AHEAD, int VECTORS>
+__global__ void multiply_q80split_few(const uint8_t *__restrict__ weights, int blocks, int rows, const float *__restrict__ x, float *__restrict__ y) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x & 31, row = (blockIdx.x * 4 + warp) * ROWS;
+    if (row >= rows) return;
+    const int groups = blocks * 4, many = min(rows - row, ROWS);
+    const size_t size = (size_t)blocks * 34;
+    const uint8_t *own = weights + row * size;
+    float sums[ROWS][VECTORS] = {};
+    for (int g = lane; g < groups; g += 32 * AHEAD) {
+        float4 a[AHEAD][VECTORS], b[AHEAD][VECTORS];
+        uint2 q[ROWS][AHEAD];
+        float scale[ROWS][AHEAD];
+        #pragma unroll
+        for (int u = 0; u < AHEAD; u++) if (g + 32 * u < groups)
+            #pragma unroll
+            for (int i = 0; i < VECTORS; i++) {
+                const float4 *in = (const float4 *)(x + (size_t)i * blocks * 32) + 2 * (g + 32 * u);
+                a[u][i] = in[0];
+                b[u][i] = in[1];
+            }
+        #pragma unroll
+        for (int k = 0; k < ROWS; k++) if (k < many)
+            #pragma unroll
+            for (int u = 0; u < AHEAD; u++) if (g + 32 * u < groups) {
+                q[k][u] = ((const uint2 *)(own + k * size))[g + 32 * u];
+                scale[k][u] = half_at(own + k * size + blocks * 32 + ((g + 32 * u) >> 2) * 2);
+            }
+        #pragma unroll
+        for (int k = 0; k < ROWS; k++) if (k < many)
+            #pragma unroll
+            for (int u = 0; u < AHEAD; u++) if (g + 32 * u < groups) {
+                const uint2 w = q[k][u];
+                const float w0 = (float)(int8_t)w.x, w1 = (float)(int8_t)(w.x >> 8), w2 = (float)(int8_t)(w.x >> 16), w3 = (float)(int8_t)(w.x >> 24);
+                const float w4 = (float)(int8_t)w.y, w5 = (float)(int8_t)(w.y >> 8), w6 = (float)(int8_t)(w.y >> 16), w7 = (float)(int8_t)(w.y >> 24);
+                #pragma unroll
+                for (int i = 0; i < VECTORS; i++) {
+                    const float d0 = fmaf(w3, a[u][i].w, fmaf(w2, a[u][i].z, fmaf(w1, a[u][i].y, w0 * a[u][i].x)));
+                    const float d1 = fmaf(w7, b[u][i].w, fmaf(w6, b[u][i].z, fmaf(w5, b[u][i].y, w4 * b[u][i].x)));
+                    sums[k][i] = fmaf(scale[k][u], d0 + d1, sums[k][i]);
+                }
+            }
+    }
+    #pragma unroll
+    for (int k = 0; k < ROWS; k++) if (k < many)
+        #pragma unroll
+        for (int i = 0; i < VECTORS; i++) {
+            for (int far = 16; far; far >>= 1) sums[k][i] += __shfl_xor_sync(0xffffffffu, sums[k][i], far);
+            if (!lane) y[(size_t)i * rows + row + k] = sums[k][i];
+        }
+}
+
 template <typename Format> __global__ void unpack(const uint8_t *weights, int blocks, float *out) {
     int row = blockIdx.x, columns = blocks * Format::len;
     for (int g = threadIdx.x; g < columns / 8; g += 32)
@@ -488,6 +540,21 @@ cudaError_t tensor_multiply(const uint8_t *weights, uint64_t blocks, uint64_t ro
 bool fits_tiles(const Packed *it);
 uint32_t tile_multiply(const uint8_t *weights, const Packed *it, const float *x, float *y, uint64_t count);
 cudaError_t tensor_multiply_q4k(const uint8_t *weights, uint64_t blocks, uint64_t rows, const float *x, float *y, uint64_t count);
+
+template <int ROWS> static cudaError_t few_q80_of(const uint8_t *w, int blocks, int rows, const float *in, float *out, uint64_t count) {
+    const int across = (rows + 4 * ROWS - 1) / (4 * ROWS);
+    switch (count) {
+        case 2: multiply_q80split_few<ROWS, 1, 2><<<across, 128>>>(w, blocks, rows, in, out); break;
+        case 3: multiply_q80split_few<ROWS, 1, 3><<<across, 128>>>(w, blocks, rows, in, out); break;
+        case 4: multiply_q80split_few<ROWS, 1, 4><<<across, 128>>>(w, blocks, rows, in, out); break;
+        default: multiply_q80split_few<ROWS, 1, 5><<<across, 128>>>(w, blocks, rows, in, out);
+    }
+    return cudaGetLastError();
+}
+
+static cudaError_t few_q80(const uint8_t *w, int blocks, int rows, const float *in, float *out, uint64_t count, bool tensor) {
+    return tensor && count < 4 ? few_q80_of<2>(w, blocks, rows, in, out, count) : few_q80_of<4>(w, blocks, rows, in, out, count);
+}
 
 extern "C" {
 
@@ -526,6 +593,9 @@ uint32_t shim_multiply(const Allocation *weights, const Packed *it, const Alloca
     static const char *tiles = getenv("RATTLE_TILES");
     if (count >= 16 && ((count > 16 && it->rows * count >= 65536) || (tiles && *tiles == '1')) && fits_tiles(it) && !(it->format == 108 && tensor_pays(it->rows, count) && has_tensor(weights->device)) && !(tiles && *tiles == '0'))
         return tile_multiply(w, it, in, out, count);
+    // The best sizes by tools/probe/fewq8probe.cu (2026-12-24). Two vectors take hardly longer than one.
+    if (it->format == 108 && it->block_len == 32 && it->block_size == 34 && it->blocks && count > 1 && count <= 5 && it->rows > 1024)
+        return few_q80(w, it->blocks, it->rows, in, out, count, has_tensor(weights->device));
     if (it->format == 108 && it->block_len == 32 && it->block_size == 34 && it->blocks && tensor_pays(it->rows, count) && has_tensor(weights->device))
         return tensor_multiply(w, it->blocks, it->rows, in, out, count);
     // A few vectors and many rows: the best of the sizes tried on each card with Muse Glimmer (2026-12-22).

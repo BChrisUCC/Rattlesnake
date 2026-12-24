@@ -31,6 +31,9 @@ __global__ void mix_down(const uint8_t *__restrict__ weights, int blocks, const 
     int warp = threadIdx.x / 32, lane = threadIdx.x & 31, first = blockIdx.x * ROWS;
     size_t size = (size_t)blocks * 34;
     const uint8_t *own = weights + first * size;
+    x += (size_t)blockIdx.y * blocks * 32;
+    low += (size_t)blockIdx.y * rank;
+    if (shares) shares += (size_t)blockIdx.y * streams;
     float sum[ROWS] = {};
     for (int g = threadIdx.x; g < blocks * 4; g += 256) {
         float4 a = ((const float4 *)x)[2 * g], b = ((const float4 *)x)[2 * g + 1];
@@ -82,6 +85,9 @@ __global__ void mix_up(const uint8_t *__restrict__ weights, int blocks, const fl
     if (i >= hidden) return;
     size_t size = (size_t)blocks * 34;
     float sums[STREAMS] = {}, others[STREAMS];
+    low += (size_t)blockIdx.y * blocks * 32;
+    normed += (size_t)blockIdx.y * STREAMS * hidden;
+    out += (size_t)blockIdx.y * hidden;
     #pragma unroll
     for (int s = 0; s < STREAMS; s++) others[s] = lane ? 0.0f : normed[s * hidden + i];
     for (int g = lane; g < blocks * 4; g += LANES) {
@@ -115,10 +121,14 @@ __global__ void inject(float *streams_of, const float *results, const float *sha
     for (int i = blockIdx.z * blockDim.x + threadIdx.x; i < hidden; i += gridDim.z * blockDim.x) to[i] = fmaf(results[(size_t)blockIdx.y * hidden + i], share, to[i]);
 }
 
-// `inject` and then `norm` of the streams in one kernel, for one token, with the same bits: a block has as many threads as for `norm`.
+// `inject` and then `norm` of the streams in one kernel, with the same bits: a block has as many threads as for `norm`.
 __global__ void inject_norm(float *streams_of, const float *results, const float *shares, const float *weights, float *out, int size, float epsilon) {
     __shared__ float share[16];
     size_t at = (size_t)blockIdx.x * size;
+    results += (size_t)blockIdx.y * size;
+    shares += (size_t)blockIdx.y * gridDim.x;
+    streams_of += (size_t)blockIdx.y * gridDim.x * size;
+    out += (size_t)blockIdx.y * gridDim.x * size;
     float part = shares[blockIdx.x], sum = 0;
     for (int i = threadIdx.x; i < size; i += blockDim.x) {
         float v = fmaf(results[i], part, streams_of[at + i]);
@@ -134,6 +144,10 @@ template <int AHEAD>
 __global__ void inject_norm_ahead(float *streams_of, const float *results, const float *shares, const float *weights, float *out, int size, float epsilon) {
     __shared__ float share[16];
     size_t at = (size_t)blockIdx.x * size;
+    results += (size_t)blockIdx.y * size;
+    shares += (size_t)blockIdx.y * gridDim.x;
+    streams_of += (size_t)blockIdx.y * gridDim.x * size;
+    out += (size_t)blockIdx.y * gridDim.x * size;
     float part = shares[blockIdx.x], sum = 0, v[AHEAD], r[AHEAD], w[AHEAD];
     #pragma unroll
     for (int u = 0; u < AHEAD; u++) {
@@ -614,24 +628,24 @@ uint32_t shim_mix_low_last(const Allocation *both, const Allocation *low, uint32
     return cudaGetLastError();
 }
 
-// For one vector and a wide matrix of split Q8_0. All its rows are `rank`, and then `streams` if there are shares.
+// For a few vectors and a wide matrix of split Q8_0. All its rows are `rank`, and then `streams` if there are shares.
 static uint32_t start_mix_down(const Allocation *weights, const Packed *it, const Allocation *x, const Allocation *low, float *shares,
-                               uint32_t rank, uint32_t streams) {
+                               uint32_t n, uint32_t rank, uint32_t streams) {
     REFUSE_IF(it->format != 108 || it->block_len != 32 || it->block_size != 34 || it->blocks < 64 || it->rows > 1024 || !it->rows || !streams)
     START(weights)
-    mix_down<<<(it->rows + 1) / 2, 256>>>(place<uint8_t>(weights, it->at), it->blocks, F(x), F(low), shares, it->rows, rank, streams);
+    mix_down<<<dim3((it->rows + 1) / 2, n), 256>>>(place<uint8_t>(weights, it->at), it->blocks, F(x), F(low), shares, it->rows, rank, streams);
     return cudaGetLastError();
 }
 
 uint32_t shim_mix_down(const Allocation *weights, const Packed *it, const Allocation *x, const Allocation *low, const Allocation *shares,
-                       uint32_t rank, uint32_t streams) {
+                       uint32_t n, uint32_t rank, uint32_t streams) {
     REFUSE_IF(it->rows != (uint64_t)rank + streams)
-    return start_mix_down(weights, it, x, low, F(shares), rank, streams);
+    return start_mix_down(weights, it, x, low, F(shares), n, rank, streams);
 }
 
-uint32_t shim_mix_down_last(const Allocation *weights, const Packed *it, const Allocation *x, const Allocation *low, uint32_t rank, uint32_t streams) {
+uint32_t shim_mix_down_last(const Allocation *weights, const Packed *it, const Allocation *x, const Allocation *low, uint32_t n, uint32_t rank, uint32_t streams) {
     REFUSE_IF(it->rows != rank)
-    return start_mix_down(weights, it, x, low, nullptr, rank, streams);
+    return start_mix_down(weights, it, x, low, nullptr, n, rank, streams);
 }
 
 uint32_t shim_mix_sum(const Allocation *gates, const Allocation *normed, const Allocation *out, uint32_t n, uint32_t streams, uint32_t hidden) {
@@ -640,12 +654,12 @@ uint32_t shim_mix_sum(const Allocation *gates, const Allocation *normed, const A
     return cudaGetLastError();
 }
 
-// For one vector and 4 streams. The matrix has a row for each number of each stream.
+// For a few vectors and 4 streams. The matrix has a row for each number of each stream.
 uint32_t shim_mix_up(const Allocation *weights, const Packed *it, const Allocation *low, const Allocation *normed, const Allocation *out,
-                     uint32_t streams, uint32_t hidden) {
+                     uint32_t n, uint32_t streams, uint32_t hidden) {
     REFUSE_IF(it->format != 108 || it->block_len != 32 || it->block_size != 34 || !it->blocks || streams != 4 || it->rows != (uint64_t)streams * hidden)
     START(weights)
-    mix_up<4><<<(hidden + 7) / 8, 256>>>(place<uint8_t>(weights, it->at), it->blocks, F(low), F(normed), F(out), hidden);
+    mix_up<4><<<dim3((hidden + 7) / 8, n), 256>>>(place<uint8_t>(weights, it->at), it->blocks, F(low), F(normed), F(out), hidden);
     return cudaGetLastError();
 }
 
@@ -656,10 +670,10 @@ uint32_t shim_inject(const Allocation *to, const Allocation *results, const Allo
 }
 
 uint32_t shim_inject_norm(const Allocation *to, const Allocation *results, const Allocation *shares, const Allocation *weights,
-                          const Allocation *out, uint32_t streams, uint32_t hidden, float epsilon) {
+                          const Allocation *out, uint32_t n, uint32_t streams, uint32_t hidden, float epsilon) {
     START(to)
-    if (hidden <= 2048) inject_norm_ahead<4><<<streams, 512>>>(F(to), F(results), F(shares), F(weights), F(out), hidden, epsilon);
-    else inject_norm<<<streams, 512>>>(F(to), F(results), F(shares), F(weights), F(out), hidden, epsilon);
+    if (hidden <= 2048) inject_norm_ahead<4><<<dim3(streams, n), 512>>>(F(to), F(results), F(shares), F(weights), F(out), hidden, epsilon);
+    else inject_norm<<<dim3(streams, n), 512>>>(F(to), F(results), F(shares), F(weights), F(out), hidden, epsilon);
     return cudaGetLastError();
 }
 
@@ -749,6 +763,8 @@ uint32_t shim_attend(const Allocation *queries, const Allocation *keys, const Al
     REFUSE_IF(key_words != kv_words(key_kind, size) || value_words != kv_words(value_kind, size))
     REFUSE_IF(!at_once)
     START(queries)
+    // A few tokens one after another are faster with the kernels for one.
+    if (n <= 3 && (shared == 8 || shared == 16)) at_once = 1;
     uint32_t heads = kv_heads * shared, room = chunks * KEYS, count = (before + n + KEYS - 1) / KEYS;
     if (count > chunks) count = chunks;
     // `weights` and `parts` only have room for `at_once` tokens, so the tokens come in groups. Each group waits for the one before.

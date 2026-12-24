@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 //! The weights of one block on a card, and the kernels that each part of it needs.
 
+use crate::grouped::FEW_TOKENS;
 use crate::scratch::{Scratch, most_and_chunks};
 use gguf::Quant;
 use crate::saved::Rows;
@@ -167,9 +168,9 @@ impl Mixer {
     }
 
     /// Adds one token's `y` to the streams, and starts this mixer with the norm of what they are then, in one kernel.
-    pub fn inject(&self, config: &Config, s: &Scratch) -> Result<(), CardError> {
+    pub fn inject(&self, config: &Config, s: &Scratch, n: usize) -> Result<(), CardError> {
         let (streams, hidden) = (config.streams as u32, config.hidden as u32);
-        layers::inject_norm(&s.streams, &s.y, &s.shares, &self.norm, &s.normed, streams, hidden, config.epsilon)?;
+        layers::inject_norm(&s.streams, &s.y, &s.shares, &self.norm, &s.normed, n as u32, streams, hidden, config.epsilon)?;
         Ok(())
     }
 
@@ -181,12 +182,12 @@ impl Mixer {
         }
         // The last mixer makes no shares, but its low rank's scale is still the number of streams.
         let is_last = self.streams == 0;
-        if n == 1 && self.down.can_mix_down() {
+        if n <= FEW_TOKENS && self.down.can_mix_down() {
             // One kernel instead of two, with the same bits.
             if is_last {
-                self.down.mix_down_last(&s.normed, &s.low, rank, streams)?;
+                self.down.mix_down_last(&s.normed, &s.low, tokens, rank, streams)?;
             } else {
-                self.down.mix_down(&s.normed, &s.low, &s.shares, rank, streams)?;
+                self.down.mix_down(&s.normed, &s.low, &s.shares, tokens, rank, streams)?;
             }
         } else {
             self.down.multiply(&s.normed, 0, &mut s.both, 0, n as u64)?;
@@ -196,8 +197,8 @@ impl Mixer {
                 layers::mix_low(&s.both, &s.low, &s.shares, tokens, rank, streams)?;
             }
         }
-        if n == 1 && self.up.can_mix_up(streams) {
-            self.up.mix_up(&s.low, &s.normed, &s.x, streams, hidden)?;
+        if n <= FEW_TOKENS && self.up.can_mix_up(streams) {
+            self.up.mix_up(&s.low, &s.normed, &s.x, tokens, streams, hidden)?;
         } else {
             self.up.multiply(&s.low, 0, &mut s.gates, 0, n as u64)?;
             layers::mix_sum(&s.gates, &s.normed, &s.x, tokens, streams, hidden)?;

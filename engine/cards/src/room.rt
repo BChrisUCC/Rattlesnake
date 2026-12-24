@@ -136,19 +136,31 @@ pub fn add_scores(
     output: &Matrix, x: &Buffer, n: usize, wanted: usize, width: usize, vocabulary: usize, scores: &mut Buffer, made: &mut Vec<f32>, bytes: &mut Vec<u8>,
 ) -> Result<(), CardError> {
     let mut token = n - wanted;
-    // For one token, the first scores go to the computer while the card makes the others. A part of 1,024 rows or fewer could take another
+    // For a few tokens, the first scores go to the computer while the card makes the others. A part of 1,024 rows or fewer could take another
     // kernel than the whole matrix, which adds in another order.
     let part = vocabulary / PLACES;
-    if wanted == 1 && vocabulary % (64 * PLACES) == 0 && part > 1024 && part * 4 <= 1 << 20 {
+    if wanted <= 5.min(AT_ONCE as usize) && vocabulary % (64 * PLACES) == 0 && part > 1024 && wanted * part * 4 <= 1 << 20 {
         for place in 0..PLACES {
-            output.multiply_rows(x, (token * width) as u64, scores, (place * part) as u64, part as u64)?;
+            let at = place * wanted * part;
+            output.multiply_rows(x, (token * width) as u64, scores, at as u64, (place * part) as u64, part as u64, wanted as u64)?;
             scores.begin_reads()?;
-            if !scores.start_read((place * part * 4) as u64, (part * 4) as u64, place as u32)? { return Err(CardError::Place("scores")); }
+            if !scores.start_read((at * 4) as u64, (wanted * part * 4) as u64, place as u32)? { return Err(CardError::Place("scores")); }
         }
         let first = made.len();
-        made.resize(first + vocabulary, 0.0);
-        for (place, floats) in made[first..].chunks_exact_mut(part).enumerate() {
-            scores.end_floats(place as u32, floats)?;
+        made.resize(first + wanted * vocabulary, 0.0);
+        if wanted == 1 {
+            for (place, floats) in made[first..].chunks_exact_mut(part).enumerate() {
+                scores.end_floats(place as u32, floats)?;
+            }
+            return Ok(());
+        }
+        let mut some = vec![0.0; wanted * part];
+        for place in 0..PLACES {
+            scores.end_floats(place as u32, &mut some)?;
+            for (own, floats) in some.chunks_exact(part).enumerate() {
+                let to = first + own * vocabulary + place * part;
+                made[to..to + part].copy_from_slice(floats);
+            }
         }
         return Ok(());
     }
