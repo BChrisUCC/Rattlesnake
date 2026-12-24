@@ -97,10 +97,10 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-23 | Memory for long chats holds experts until a chat needs it | **Done**, merged into `main` 2026-12-23 | Writing after 300 tokens: Qwen4 77.7 → 82.0 tok/s, NemoChonk 44.4 → 47.2. Accuracy gates of both pass with a context of 65,536. New: `docs/MEMORY_INSTRUCTIONS.md` |
 | 2026-12-23 | Memory, second round | **Done**, merged into `main` 2026-12-23 | Qwen4 writes new text at 81 instead of 71 tok/s with an empty file cache. NemoChonk 46.9 → 48.6 tok/s after 300 tokens. 8 GiB less RAM for each with a context of 65,536. Chats with the same system prompt go on from it |
 | 2026-12-23 | Run scripts with a context of 262,144 tokens (Muse Glimmer 163,840) | **Done**, in `main` | After 300 to 8,000 tokens Qwen4 writes 72–80 and NemoChonk 44–48 tok/s, against 79–83 and 48–54 with 65,536. 8 GiB more RAM for each. The accuracy check on 24 prompts and the server check pass |
-| 2026-12-24 | Advanced techniques: flexible memory on both cards, `--cache-disk`, `--think-end`, `--prefer-loaded` | **Done** on branch `advanced-2026-12-23`, not merged | With 262,144 tokens Qwen4 reads 8,000 tokens at 707 instead of 532 tok/s and writes 6% faster; NemoChonk reads 7% faster. Accuracy gates and 44 of 44 server checks pass on both |
-| 2026-12-24 | Muse Glimmer drafts with its `dflash` model (`--draft model`, off by default) | **Done** on branch `drafting-2026-12-24`, not merged | Six questions at 28 to 35 instead of 25 tok/s, the same answers. Chats up to 98,304 tokens |
-| 2026-12-24 | Faster passes of 2 to 5 tokens for Qwen4 and NemoChonk | **Done** on branch `qwen4-short-2026-12-24`, not merged | 2 tokens 21.9 → 17.2 ms and 40.9 → 31.7. Qwen4 gives back changed code at 119 instead of 89 tok/s. Accuracy gates pass |
-| 2026-12-24 | Qwen4 drafts with its own extra layer (`--draft model`, on in `run-qwen4.sh`) | **Done** on branch `qwen4-mtp-2026-12-24`, not merged | Six questions at 101 instead of 80 tok/s on average, the same answers, the whole context |
+| 2026-12-24 | Advanced techniques: flexible memory on both cards, `--cache-disk`, `--think-end`, `--prefer-loaded` | **Done** merged into `main` 2026-12-24 | With 262,144 tokens Qwen4 reads 8,000 tokens at 707 instead of 532 tok/s and writes 6% faster; NemoChonk reads 7% faster. Accuracy gates and 44 of 44 server checks pass on both |
+| 2026-12-24 | Muse Glimmer drafts with its `dflash` model (`--draft model`, off by default) | **Done** merged into `main` 2026-12-24 | Six questions at 28 to 35 instead of 25 tok/s, the same answers. Chats up to 98,304 tokens |
+| 2026-12-24 | Faster passes of 2 to 5 tokens for Qwen4 and NemoChonk | **Done** merged into `main` 2026-12-24 | 2 tokens 21.9 → 17.2 ms and 40.9 → 31.7. Qwen4 gives back changed code at 119 instead of 89 tok/s. Accuracy gates pass |
+| 2026-12-24 | Qwen4 drafts with its own extra layer (`--draft model`, on in `run-qwen4.sh`) | **Done** merged into `main` 2026-12-24 | Six questions at 101 instead of 80 tok/s on average, the same answers, the whole context |
 
 ## Open issues / blockers (2026-12-23)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -115,7 +115,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-24)
-The branches `advanced-2026-12-23`, `drafting-2026-12-24`, `qwen4-short-2026-12-24` and `qwen4-mtp-2026-12-24`, each on top of the one before, wait for the owner's yes to be merged and pushed.
+The four branches of 2026-12-23 and 24 (advanced techniques, drafting, short passes, Qwen4's own drafter) were merged into `main` on 2026-12-24 (owner). Next: rounds 2 to 9 of the feature plan, see `docs/FEATURES.md`.
 
 All three models pass the model gates. The speed, kernel and memory branches are merged into `main`, which was pushed to GitHub on 2026-12-23. The owner asked for a list of every feature of all inference engines, to work from: `docs/FEATURES.md`, with a proposed order in 11 groups. Open, for the owner to decide:
 1. Whether to add the first groups to `PROMPT.md`, which leaves them out today, and build them: fixed answer shapes (JSON), small request settings, chats on disk.
