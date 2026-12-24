@@ -1,0 +1,225 @@
+#![dialect(Rust)]
+//! The numbers of the live page and of `/metrics`: what the server does now, how fast it was in the last minutes, and what the cards are doing.
+//! A thread of its own collects them. The one that runs the model neither waits for it nor hears of it.
+
+use crate::api::quoted;
+use crate::run::Numbers;
+use gpu::CardState;
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use watch::{Lasts, Waits};
+
+/// For so many seconds, the speeds of each second are kept.
+const HISTORY: usize = 300;
+/// While somebody looks, the cards are asked each second, and else only now and then, for the report of a crash.
+const LOOKED: u64 = 30;
+const SELDOM: u64 = 10;
+
+/// Tokens a second, for each of the last seconds.
+#[derive(Default)]
+pub struct History {
+    read: VecDeque<f32>,
+    written: VecDeque<f32>,
+}
+
+impl History {
+    pub fn note(&mut self, read: f32, written: f32) {
+        for (list, new) in [(&mut self.read, read), (&mut self.written, written)] {
+            if list.len() >= HISTORY { list.pop_front(); }
+            list.push_back(new);
+        }
+    }
+
+    /// The mean of the last three seconds. A batch of a prompt takes longer than one.
+    fn now(list: &VecDeque<f32>) -> f32 {
+        let count = list.len().min(3);
+        if count == 0 { 0.0 } else { list.iter().rev().take(count).sum::<f32>() / count as f32 }
+    }
+
+    fn json(&self) -> String {
+        let all = |list: &VecDeque<f32>| list.iter().map(|own| format!("{own:.1}")).collect::<Vec<String>>().join(",");
+        format!(
+            "\"now\":{{\"read\":{:.1},\"written\":{:.1}}},\"history\":{{\"seconds\":1,\"read\":[{}],\"written\":[{}]}}",
+            History::now(&self.read), History::now(&self.written), all(&self.read), all(&self.written),
+        )
+    }
+}
+
+/// A card with its name.
+#[derive(Clone)]
+pub struct Known {
+    pub device: i32,
+    pub name: String,
+    pub state: CardState,
+}
+
+/// All cards that the driver tells something about.
+pub fn cards() -> Vec<Known> {
+    (0..gpu::count()).filter_map(|device| {
+        let state = gpu::card_state(device)?;
+        let name = gpu::card_name(device).map_or(String::new(), |name| String::from_utf8_lossy(&name).into_owned());
+        Some(Known { device, name, state })
+    }).collect()
+}
+
+/// The same as lines for people, with the driver's version.
+pub fn told(cards: &[Known]) -> String {
+    let number = |value: Option<u64>, by: u64| value.map_or(String::from("?"), |value| (value / by).to_string());
+    let mut out = String::new();
+    for Known { device, name, state } in cards {
+        out.push_str(&format!(
+            "card {device} {name}: {}% load, {} C, {} of {} W, {} of {} MiB in use\n", number(state.load, 1), number(state.heat, 1), number(state.power, 1000), number(state.limit, 1000),
+            number(state.used, 1 << 20), number(state.total, 1 << 20),
+        ));
+    }
+    if let Some(version) = gpu::card_name(-1) { out.push_str(&format!("driver {}", String::from_utf8_lossy(&version))); }
+    if out.is_empty() { String::from("none is known") } else { out }
+}
+
+/// What the threads of the connections count.
+pub struct Watch {
+    begun: Instant,
+    /// Tokens since the start.
+    pub read: AtomicU64,
+    pub written: AtomicU64,
+    pub waits: Mutex<Waits>,
+    pub lasts: Mutex<Lasts>,
+    history: Mutex<History>,
+    cards: Mutex<Vec<Known>>,
+    /// The second since the start when somebody last asked for the numbers.
+    asked: AtomicU64,
+}
+
+/// What the request at the front is doing.
+pub struct Doing {
+    pub writes: bool,
+    pub prompt: usize,
+    pub done: usize,
+    pub known: usize,
+    pub written: usize,
+}
+
+impl Watch {
+    #[unconfined]
+    pub fn new() -> Watch {
+        Watch {
+            begun: Instant::now(), read: AtomicU64::new(0), written: AtomicU64::new(0), waits: Mutex::new(Waits::default()), lasts: Mutex::new(Lasts::default()),
+            history: Mutex::new(History::default()), cards: Mutex::new(Vec::new()), asked: AtomicU64::new(0),
+        }
+    }
+
+    /// Collects until the program ends.
+    #[unconfined]
+    pub fn run(&self) {
+        let (mut before, mut since, mut second) = ([0u64; 2], Instant::now(), 0u64);
+        loop {
+            if second % SELDOM == 0 || self.begun.elapsed().as_secs() < self.asked.load(Ordering::Relaxed) + LOOKED {
+                let now = cards();
+                watch::set_cards(&told(&now));
+                *self.cards.lock().unwrap() = now;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            second += 1;
+            let (now, seconds) = ([self.read.load(Ordering::Relaxed), self.written.load(Ordering::Relaxed)], since.elapsed().as_secs_f32().max(0.001));
+            since = Instant::now();
+            self.history.lock().unwrap().note((now[0] - before[0]) as f32 / seconds, (now[1] - before[1]) as f32 / seconds);
+            before = now;
+        }
+    }
+
+    /// The seconds after which a client that is refused may come back.
+    #[unconfined]
+    pub fn retry(&self, waiting: usize) -> u64 { watch::retry_after(self.lasts.lock().unwrap().mean(), waiting.max(1)) }
+
+    /// The numbers of the live page. No text of a request is in them.
+    #[unconfined]
+    pub fn json(&self, own: &Numbers, name: &str, context: usize, doing: Option<Doing>, waiting: usize) -> String {
+        self.asked.store(self.begun.elapsed().as_secs(), Ordering::Relaxed);
+        let (state, progress) = match &doing {
+            None => ("idle", String::from("null")),
+            Some(own) => (
+                if own.writes { "writing" } else { "reading" },
+                format!("{{\"prompt\":{},\"done\":{},\"known\":{},\"written\":{}}}", own.prompt, own.done, own.known, own.written),
+            ),
+        };
+        let waits = *self.waits.lock().unwrap();
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let kib = |name: &str| cpu::kib_of(&status, name).unwrap_or(0) * 1024;
+        let ratio = |part: u64, all: u64| if all > 0 { format!("{:.4}", part as f64 / all as f64) } else { String::from("null") };
+        let hits = own.uses.saturating_sub(own.misses);
+        let known = |value: Option<u64>| value.map_or(String::from("null"), |value| value.to_string());
+        let watts = |value: Option<u64>| value.map_or(String::from("null"), |value| format!("{:.1}", value as f64 / 1e3));
+        let cards: Vec<String> = self.cards.lock().unwrap().iter().map(|Known { device, name, state }| format!(
+            "{{\"card\":{device},\"name\":{},\"load\":{},\"heat\":{},\"power\":{},\"power_limit\":{},\"used\":{},\"total\":{}}}",
+            quoted(name), known(state.load), known(state.heat), watts(state.power), watts(state.limit), known(state.used), known(state.total),
+        )).collect();
+        let [disk_texts, disk_bytes, _] = own.on_disk;
+        format!(
+            "{{\"model\":{},\"context\":{context},\"uptime\":{:.0},\"state\":\"{state}\",\"progress\":{progress},{},\
+            \"tokens\":{{\"read\":{},\"known\":{},\"written\":{}}},\"last\":{{\"first_token\":{:.3},\"read\":{:.1},\"written\":{:.1}}},\
+            \"requests\":{{\"answered\":{},\"failed\":{},\"waiting\":{waiting},\"waited\":{},\"waited_long\":{:.4},\"wait_mean\":{:.3},\"wait_highest\":{:.3}}},\
+            \"chats\":{{\"ram\":{},\"ram_bytes\":{},\"disk\":{disk_texts},\"disk_bytes\":{disk_bytes}}},\
+            \"memory\":{{\"ram\":{},\"ram_highest\":{},\"swap\":{}}},\"cards\":[{}],\"experts\":{{\"hits\":{},\"copies\":{}}},\"drafts\":{{\"tried\":{},\"accepted\":{},\"share\":{}}}}}",
+            quoted(name), self.begun.elapsed().as_secs_f64(), self.history.lock().unwrap().json(),
+            self.read.load(Ordering::Relaxed), own.known, self.written.load(Ordering::Relaxed), own.first, own.read_speed, own.write_speed,
+            own.requests, own.failed, waits.count, waits.long_share(), waits.sum / waits.count.max(1) as f64, waits.highest,
+            own.kept_texts, own.kept_bytes, kib("VmRSS"), kib("VmHWM"), kib("VmSwap"), cards.join(","), ratio(hits, own.uses), own.copies,
+            own.draft_attempted, own.draft_accepted, ratio(own.draft_accepted, own.draft_attempted),
+        )
+    }
+
+    /// What `/metrics` tells beside the counters of the engine.
+    #[unconfined]
+    pub fn metrics(&self) -> String {
+        self.asked.store(self.begun.elapsed().as_secs(), Ordering::Relaxed);
+        let mut out = self.waits.lock().unwrap().metrics();
+        let cards = self.cards.lock().unwrap().clone();
+        let parts: [(&str, &str, fn(&CardState) -> Option<f64>); 4] = [
+            ("card_load_ratio", "The share of the time in which the card worked", |own| own.load.map(|own| own as f64 / 100.0)),
+            ("card_heat_celsius", "How hot the card is", |own| own.heat.map(|own| own as f64)),
+            ("card_power_watts", "The power that the card takes", |own| own.power.map(|own| own as f64 / 1e3)),
+            ("card_power_limit_watts", "The most power that the card may take", |own| own.limit.map(|own| own as f64 / 1e3)),
+        ];
+        for (name, help, value) in parts {
+            let lines: Vec<String> = cards.iter().filter_map(|card| Some(format!("rattlenode_{name}{{gpu=\"{}\"}} {}\n", card.device, value(&card.state)?))).collect();
+            if !lines.is_empty() { out.push_str(&format!("# HELP rattlenode_{name} {help}\n# TYPE rattlenode_{name} gauge\n{}", lines.concat())); }
+        }
+        out
+    }
+}
+
+/// How busy the experts of each block were.
+pub fn experts(own: &Numbers) -> String {
+    let all: Vec<String> = own.blocks.iter().map(|block| {
+        // While all have a slot, nobody counts, and each use hits.
+        let (uses, hits) = if block.uses == 0 { (String::from("null"), if block.slots == block.experts { String::from("1.0000") } else { String::from("null") }) }
+            else { (block.uses.to_string(), format!("{:.4}", (block.uses - block.misses) as f64 / block.uses as f64)) };
+        format!("{{\"block\":{},\"card\":{},\"experts\":{},\"slots\":{},\"uses\":{uses},\"hits\":{hits}}}", block.block, block.device, block.experts, block.slots)
+    }).collect();
+    format!("{{\"blocks\":[{}]}}", all.join(","))
+}
+
+/// What the log of prompts gets of a request.
+pub struct Noted {
+    pub form: &'static str,
+    pub prompts: Vec<String>,
+    /// For each answer, its tokens and how it ended. One that no end came for was left by its client.
+    pub answers: Vec<(Vec<u32>, &'static str)>,
+    pub read: usize,
+    pub known: usize,
+}
+
+impl Noted {
+    /// A line of JSON. With several prompts or answers, those are lists. The server's keys are taken out, if a text has one.
+    pub fn line(&self, time: &str, id: &str, keys: &[String], text: impl Fn(&[u32]) -> String) -> String {
+        let clean = |own: &str| quoted(&keys.iter().filter(|key| !key.is_empty()).fold(String::from(own), |own, key| own.replace(key.as_str(), "(key)")));
+        let list = |own: Vec<String>| if own.len() == 1 { own.concat() } else { format!("[{}]", own.join(",")) };
+        format!(
+            "{{\"time\":\"{time}\",\"id\":{},\"form\":\"{}\",\"prompt\":{},\"answer\":{},\"prompt_tokens\":{},\"known_tokens\":{},\"answer_tokens\":{},\"end\":{}}}\n",
+            quoted(id), self.form, list(self.prompts.iter().map(|own| clean(own)).collect()), list(self.answers.iter().map(|own| clean(&text(&own.0))).collect()), self.read, self.known,
+            self.answers.iter().map(|own| own.0.len()).sum::<usize>(), list(self.answers.iter().map(|own| format!("\"{}\"", own.1)).collect()),
+        )
+    }
+}

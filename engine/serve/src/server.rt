@@ -11,6 +11,7 @@ use crate::stored::{Entry, MOST_BACKGROUND, Store, page};
 use crate::run::{End, Event, Job, Numbers, Scored, TextsAsk, Times, Work};
 use crate::responses::Story;
 use crate::speaker::{Family, Speaker};
+use crate::watching::{Doing, Noted, Watch, experts};
 use sampling::Chance;
 use http::{Head, Read as Request, bytes_of, is_local, is_word, read};
 use std::collections::VecDeque;
@@ -33,6 +34,8 @@ struct Running {
     id: String,
     since: Instant,
     prompt: usize,
+    /// How long it waited for its turn, in milliseconds.
+    waited: AtomicUsize,
     /// Tokens of the prompt that are read, those of them that were known, and tokens written.
     done: AtomicUsize,
     known: AtomicUsize,
@@ -44,11 +47,31 @@ struct Running {
     now: Arc<AtomicBool>,
 }
 
+impl Running {
+    /// Notes that the model works on it. Only the first time counts.
+    #[unconfined]
+    fn begin(&self, shared: &Shared) {
+        if self.begun.swap(true, Ordering::Relaxed) { return; }
+        let waited = self.since.elapsed();
+        self.waited.store(waited.as_millis() as usize, Ordering::Relaxed);
+        shared.watch.waits.lock().unwrap().note(waited.as_secs_f64());
+    }
+}
+
 /// Takes the request off the list, however it ends.
 struct Listed<'a>(&'a Shared, Arc<Running>);
 
 impl Drop for Listed<'_> {
-    fn drop(&mut self) { self.0.running.lock().unwrap().retain(|other| !Arc::ptr_eq(other, &self.1)); }
+    #[unconfined]
+    fn drop(&mut self) {
+        let Listed(shared, own) = self;
+        shared.running.lock().unwrap().retain(|other| !Arc::ptr_eq(other, own));
+        if own.begun.load(Ordering::Relaxed) {
+            let all = own.since.elapsed().as_secs_f64();
+            shared.watch.lasts.lock().unwrap().note((all - own.waited.load(Ordering::Relaxed) as f64 / 1e3).max(0.0));
+        }
+        watch::debug(&format!("request {} is over after {:.1} s, {} tokens written", own.id, own.since.elapsed().as_secs_f64(), own.written.load(Ordering::Relaxed)));
+    }
 }
 
 struct Shared {
@@ -65,6 +88,17 @@ struct Shared {
     stored: Store,
     /// Keys that a client needs one of. Without any, all programs on this computer may ask.
     keys: Vec<String>,
+    watch: Watch,
+    /// Where each request is written down with its prompt and its answer, if the user wants that.
+    prompts: Option<Mutex<watch::LogFile>>,
+}
+
+impl Shared {
+    fn waiting(&self) -> usize { self.running.lock().unwrap().iter().filter(|own| !own.begun.load(Ordering::Relaxed)).count() }
+
+    /// The header for a client that is refused since too many wait.
+    #[unconfined]
+    fn retry(&self) -> String { format!("Retry-After: {}\r\n", self.watch.retry(self.waiting())) }
 }
 
 /// Whether two texts are the same. The time it takes doesn't tell where they differ.
@@ -74,8 +108,10 @@ fn is_same(one: &[u8], other: &[u8]) -> bool {
 
 /// Takes connections until the program ends.
 #[unconfined]
-pub fn listen(listener: TcpListener, port: u16, speaker: Arc<Speaker>, jobs: Sender<Work>, numbers: Arc<Mutex<Numbers>>, keys: Vec<String>, kept: usize, ending: Arc<AtomicBool>, patience: Duration) {
-    let shared = Arc::new(Shared { running: Mutex::new(Vec::new()), speaker, numbers, port, open: AtomicUsize::new(0), answers: AtomicUsize::new(0), ending, cuts: AtomicBool::new(false), stored: Store::new(kept), keys });
+pub fn listen(listener: TcpListener, port: u16, speaker: Arc<Speaker>, jobs: Sender<Work>, numbers: Arc<Mutex<Numbers>>, keys: Vec<String>, kept: usize, ending: Arc<AtomicBool>, patience: Duration, prompts: Option<watch::LogFile>) {
+    let shared = Arc::new(Shared { running: Mutex::new(Vec::new()), speaker, numbers, port, open: AtomicUsize::new(0), answers: AtomicUsize::new(0), ending, cuts: AtomicBool::new(false), stored: Store::new(kept), keys, watch: Watch::new(), prompts: prompts.map(Mutex::new) });
+    let own_shared = shared.clone();
+    let _ = std::thread::Builder::new().spawn(move || own_shared.watch.run());
     let (own_shared, own_jobs) = (shared.clone(), jobs.clone());
     let _ = std::thread::Builder::new().spawn(move || end(&own_shared, &own_jobs, patience));
     loop {
@@ -89,7 +125,7 @@ pub fn listen(listener: TcpListener, port: u16, speaker: Arc<Speaker>, jobs: Sen
         if shared.open.fetch_add(1, Ordering::SeqCst) >= MOST_CONNECTIONS {
             // Never stall the accept thread on a slow client when overloaded.
             let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-            let _ = respond(&mut stream, 503, "application/json", &failure(Form::Chat, "too many connections", true));
+            let _ = respond_with(&mut stream, 503, "application/json", "", &shared.retry(), &failure(Form::Chat, "too many connections", true));
             shared.open.fetch_sub(1, Ordering::SeqCst);
             continue;
         }
@@ -115,7 +151,7 @@ fn end(shared: &Shared, jobs: &Sender<Work>, patience: Duration) {
     while !shared.ending.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(100)); }
     let since = Instant::now();
     let left = || shared.running.lock().unwrap().len();
-    if left() > 0 { eprintln!("ending, once {} running and waiting requests are answered, or after {:.0} s. A second signal ends at once", left(), patience.as_secs_f64()); }
+    if left() > 0 { watch::info(&format!("ending, once {} running and waiting requests are answered, or after {:.0} s. A second signal ends at once", left(), patience.as_secs_f64())); }
     while left() > 0 && since.elapsed() < patience { std::thread::sleep(Duration::from_millis(50)); }
     shared.cuts.store(true, Ordering::SeqCst);
     while left() > 0 && since.elapsed() < patience + Duration::from_secs(10) { std::thread::sleep(Duration::from_millis(50)); }
@@ -129,7 +165,11 @@ fn respond(stream: &mut TcpStream, status: u16, kind: &str, body: &str) -> std::
 fn numbered(id: &str) -> String { if id.is_empty() { String::new() } else { format!("X-Request-Id: {id}\r\nRequest-Id: {id}\r\n") } }
 
 #[unconfined]
-fn respond_as(stream: &mut TcpStream, status: u16, kind: &str, id: &str, body: &str) -> std::io::Result<()> {
+fn respond_as(stream: &mut TcpStream, status: u16, kind: &str, id: &str, body: &str) -> std::io::Result<()> { respond_with(stream, status, kind, id, "", body) }
+
+/// `more` are whole headers, each with its line's end.
+#[unconfined]
+fn respond_with(stream: &mut TcpStream, status: u16, kind: &str, id: &str, more: &str, body: &str) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -146,7 +186,7 @@ fn respond_as(stream: &mut TcpStream, status: u16, kind: &str, id: &str, body: &
         _ => "Error",
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\n{}Connection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\n{}{more}Connection: close\r\n\r\n",
         body.len(), numbered(id),
     );
     stream.write_all(head.as_bytes())?;
@@ -252,7 +292,9 @@ fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>)
                 }
                 _ => None,
             };
-            let may = shared.keys.is_empty() || path == "/health" || given.is_some_and(|given| shared.keys.iter().fold(false, |found, key| found | is_same(key.as_bytes(), given)));
+            // The live page has nothing private. It asks the user for the key and sends it with what it asks for.
+            let is_page = method == "GET" && matches!(path.as_str(), "/" | "/page");
+            let may = shared.keys.is_empty() || path == "/health" || is_page || given.is_some_and(|given| shared.keys.iter().fold(false, |found, key| found | is_same(key.as_bytes(), given)));
             if !host || !origin {
                 refuse(403, "only for programs on this computer")
             } else if !may {
@@ -342,11 +384,21 @@ fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>)
                     }
                 }
             } else if method != "GET" {
-                refuse(if matches!(path.as_str(), "/health" | "/metrics" | "/v1/models" | "/props" | "/slots") { 405 } else { 404 }, "nothing here for this method")
+                refuse(if matches!(path.as_str(), "/health" | "/metrics" | "/v1/models" | "/props" | "/slots" | "/" | "/page" | "/numbers" | "/experts" | "/openapi.json") { 405 } else { 404 }, "nothing here for this method")
             } else {
                 match path.as_str() {
                     "/health" => (200, String::from("{\"status\":\"ok\"}")),
-                    "/metrics" => return respond(stream, 200, "text/plain; version=0.0.4", &metrics(&shared.numbers)),
+                    "/" | "/page" => return match watch::page() {
+                        Ok((headers, body)) => respond_with(stream, 200, "text/html; charset=utf-8", "", &headers, &body),
+                        Err(_) => respond(stream, 500, "application/json", &failure(Form::Chat, "Linux gives no random numbers", true)),
+                    },
+                    "/numbers" => (200, live(shared)),
+                    "/experts" => {
+                        let own = shared.numbers.lock().unwrap().clone();
+                        (200, experts(&own))
+                    }
+                    "/openapi.json" => (200, String::from(watch::OPENAPI)),
+                    "/metrics" => return respond(stream, 200, "text/plain; version=0.0.4", &(metrics(&shared.numbers) + &shared.watch.metrics())),
                     "/v1/models" => {
                         // Clients read how long a text may be from one of the last two: vLLM's name for it, and llama.cpp's.
                         let most = shared.speaker.context;
@@ -384,6 +436,17 @@ fn props(shared: &Shared) -> String {
         architecture(speaker),
         speaker.tokenizer.len(), speaker.eyes.is_some(), speaker.family == Family::Qwen4,
     )
+}
+
+/// The numbers of the live page.
+#[unconfined]
+fn live(shared: &Shared) -> String {
+    let count = |number: &AtomicUsize| number.load(Ordering::Relaxed);
+    let doing = shared.running.lock().unwrap().iter().find(|own| own.begun.load(Ordering::Relaxed)).map(|own| Doing {
+        writes: own.writes.load(Ordering::Relaxed), prompt: own.prompt, done: count(&own.done), known: count(&own.known), written: count(&own.written),
+    });
+    let own = shared.numbers.lock().unwrap().clone();
+    shared.watch.json(&own, &shared.speaker.name, shared.speaker.context, doing, shared.waiting())
 }
 
 /// The one place where requests are answered, as llama.cpp shows it, and those that wait for it. No text of any request is told.
@@ -723,6 +786,8 @@ struct Teller<'a> {
     /// Whether each chunk has the speeds so far, which are these.
     shows_speeds: bool,
     times: Times,
+    /// For the log of prompts.
+    noted: Option<&'a mut Noted>,
 }
 
 impl Teller<'_> {
@@ -1017,7 +1082,7 @@ fn answer(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>, ask
     let (id, now) = numbered_now(shared, ask.form);
     if !ask.keeps.background { return write(Goes::Client(stream), shared, jobs, ask, id, now); }
     if shared.stored.counts().1 >= MOST_BACKGROUND {
-        return respond(stream, 503, "application/json", &failure(ask.form, &format!("{MOST_BACKGROUND} answers are being written in the background already"), true));
+        return respond_with(stream, 503, "application/json", "", &shared.retry(), &failure(ask.form, &format!("{MOST_BACKGROUND} answers are being written in the background already"), true));
     }
     let body = Story::new(&id, now.as_secs(), &quoted(&shared.speaker.name), &ask.repeats).whole("queued", "null", "null");
     let streams = ask.streams;
@@ -1031,14 +1096,28 @@ fn answer(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>, ask
     if streams { follow(stream, &entry, 0) } else { respond_as(stream, 200, "application/json", &id, &body) }
 }
 
-/// Has the model write all that a request asked for.
+/// Has the model write all that a request asked for, and writes it down if the user wants that.
 #[unconfined]
 fn write(stream: Goes, shared: &Shared, jobs: &Sender<Work>, ask: Ask, id: String, now: Duration) -> std::io::Result<()> {
+    watch::debug(&format!("request {id}: {}, {} tokens to read, at most {} to write", form_name(ask.form), ask.prompts.iter().map(|own| own.0.len()).sum::<usize>(), ask.prompts.iter().map(|own| own.1).sum::<usize>()));
+    let Some(file) = &shared.prompts else { return write_noted(stream, shared, jobs, ask, id, now, None) };
+    let prompts = ask.prompts.iter().map(|(tokens, _)| text_of(&shared.speaker, tokens, &[])).collect();
+    let mut noted = Noted { form: form_name(ask.form), prompts, answers: Vec::new(), read: ask.prompts.iter().map(|own| own.0.len()).sum(), known: 0 };
+    let result = write_noted(stream, shared, jobs, ask, id.clone(), now, Some(&mut noted));
+    let line = noted.line(&watch::stamp(now), &id, &shared.keys, |tokens| text_of(&shared.speaker, tokens, &[]));
+    if let Err(error) = file.lock().unwrap().add(&line) { watch::error(&format!("the log of prompts can't be written: {error}")); }
+    result
+}
+
+fn form_name(form: Form) -> &'static str { match form { Form::Chat => "chat", Form::Completion => "completion", Form::Messages => "messages", Form::Responses => "responses" } }
+
+#[unconfined]
+fn write_noted(stream: Goes, shared: &Shared, jobs: &Sender<Work>, ask: Ask, id: String, now: Duration, noted: Option<&mut Noted>) -> std::io::Result<()> {
     let name = quoted(&shared.speaker.name);
     let kept = match &stream { Goes::Kept(entry) => Some(*entry), _ => None };
     let read = ask.prompts.iter().map(|(tokens, _)| tokens.len()).sum();
     let running = Arc::new(Running {
-        id: id.clone(), since: Instant::now(), prompt: read, done: AtomicUsize::new(0), known: AtomicUsize::new(0), written: AtomicUsize::new(0),
+        id: id.clone(), since: Instant::now(), prompt: read, waited: AtomicUsize::new(0), done: AtomicUsize::new(0), known: AtomicUsize::new(0), written: AtomicUsize::new(0),
         begun: AtomicBool::new(false), writes: AtomicBool::new(false), now: Arc::new(AtomicBool::new(false)),
     });
     shared.running.lock().unwrap().push(running.clone());
@@ -1046,7 +1125,7 @@ fn write(stream: Goes, shared: &Shared, jobs: &Sender<Work>, ask: Ask, id: Strin
     let mut teller = Teller {
         story: Story::new(&id, now.as_secs(), &name, &ask.repeats), streams: ask.streams, form: ask.form, id, name, created: now.as_secs(), stream, failed: None, choice: 0,
         read, known: 0, blocks: 0, open: None, tool_block_open: false, has_tools: !ask.tool_specs.is_empty(), tokens: if ask.shows_tokens { Some(Vec::new()) } else { None },
-        prompt: if ask.shows_tokens && ask.form == Form::Chat { Some(ask.prompts[0].0.clone()) } else { None }, shows_speeds: ask.shows_speeds, times: Times::default(),
+        prompt: if ask.shows_tokens && ask.form == Form::Chat { Some(ask.prompts[0].0.clone()) } else { None }, shows_speeds: ask.shows_speeds, times: Times::default(), noted,
     };
     let seed = ask.seed.unwrap_or(now.as_nanos() as u64);
     if ask.streams {
@@ -1132,6 +1211,9 @@ fn one(
         ..Job::new(tokens.to_vec(), ask.settings, seed, most, ends, events)
     };
     running.writes.store(false, Ordering::Relaxed);
+    if let Some(noted) = &mut teller.noted { noted.answers.push((Vec::with_capacity(most.min(4096)), "left")); }
+    // Tokens of this prompt that are counted as read.
+    let mut counted = 0;
     if jobs.send(Work::Answer(job)).is_err() {
         let text = failure(ask.form, "the engine has stopped", true);
         teller.failed = Some(String::from("the engine has stopped"));
@@ -1181,7 +1263,9 @@ fn one(
         let new = match event {
             Event::Reading { done, known, seconds } => {
                 if let (Goes::Kept(entry), false) = (&teller.stream, running.begun.load(Ordering::Relaxed)) { entry.set(teller.story.whole("in_progress", "null", "null")); }
-                running.begun.store(true, Ordering::Relaxed);
+                running.begin(shared);
+                shared.watch.read.fetch_add((done.saturating_sub(known).saturating_sub(counted)) as u64, Ordering::Relaxed);
+                counted = counted.max(done.saturating_sub(known));
                 running.done.store(done, Ordering::Relaxed);
                 running.known.store(known, Ordering::Relaxed);
                 if ask.streams && ask.shows_progress && is_first {
@@ -1195,7 +1279,9 @@ fn one(
                 continue;
             }
             Event::Known(known) => {
-                running.begun.store(true, Ordering::Relaxed);
+                running.begin(shared);
+                // The last batch isn't told as read by itself.
+                shared.watch.read.fetch_add(tokens.len().saturating_sub(known).saturating_sub(counted) as u64, Ordering::Relaxed);
                 running.writes.store(true, Ordering::Relaxed);
                 begun = Instant::now();
                 teller.times.known += known;
@@ -1203,6 +1289,7 @@ fn one(
                 // Its other answers find the whole prompt known, which says nothing about the request.
                 if is_first {
                     teller.known += known;
+                    if let Some(noted) = &mut teller.noted { noted.known += known; }
                 }
                 if ask.streams {
                     teller.start()?;
@@ -1214,6 +1301,8 @@ fn one(
             Event::Token(token, chance) => {
                 written += 1;
                 running.written.store(written, Ordering::Relaxed);
+                shared.watch.written.fetch_add(1, Ordering::Relaxed);
+                if let Some((tokens, _)) = teller.noted.as_mut().and_then(|noted| noted.answers.last_mut()) { tokens.push(token); }
                 if let Some(all) = &mut teller.tokens { all.push(token); }
                 if ask.shows_tokens && !ask.streams { own_tokens.push(token); }
                 if let Some(chance) = &chance { worth += chance.own.max(-9999.0); }
@@ -1241,6 +1330,7 @@ fn one(
             Event::Failed(message) => {
                 let text = failure(ask.form, &message, true);
                 teller.failed = Some(message.clone());
+                if let Some((_, end)) = teller.noted.as_mut().and_then(|noted| noted.answers.last_mut()) { *end = "failed"; }
                 if matches!(teller.stream, Goes::Kept(_)) { return Ok(None); }
                 if ask.streams && ask.form == Form::Responses {
                     let events = teller.story.finish("failed", "null", &format!("{{\"code\":\"server_error\",\"message\":{}}}", quoted(&message)));
@@ -1304,6 +1394,7 @@ fn one(
         (_, _, _, _, End::Finished | End::Token(_)) => "stop",
         _ => "length",
     };
+    if let Some((_, end)) = teller.noted.as_mut().and_then(|noted| noted.answers.last_mut()) { *end = reason; }
     // vLLM's field for what the reason doesn't tell.
     let why = match (output.stopped.is_some(), end) {
         (true, _) => format!(",\"stop_reason\":{stop}"),

@@ -6,7 +6,7 @@ use crate::constrain::Constraint;
 use crate::limits::Limits;
 use crate::line::{Events, Listener};
 use crate::seen::{Looker, Seen};
-use cards::{CardError, Engine};
+use cards::{Busy, CardError, Engine};
 use compute::Workers;
 use reuse::{Disk, Emptied, Loaded, Memory, Order, Reader, Refusal, Salt, Stored, Wishes};
 use sampling::{Chance, Extra, Nudges, Sampler, Settings, chance};
@@ -210,6 +210,8 @@ pub struct Numbers {
     pub threads: u64,
     pub draft_attempted: u64,
     pub draft_accepted: u64,
+    /// The blocks with experts on the cards, after the last answer.
+    pub blocks: Vec<Busy>,
 }
 
 /// Where memory is used, and the share of the computing time of threads that were last seen on fast cores.
@@ -403,7 +405,7 @@ fn next<'a, E: Engine>(present: &Present<'a, E>, memory: &mut Memory<Present<'a,
             Err(RecvTimeoutError::Timeout) => {}
         }
         let goes_on = memory.save(present).unwrap_or_else(|error| {
-            eprintln!("a text can't be copied for the disk: {error:?}");
+            watch::warn(&format!("a text can't be copied for the disk: {error:?}"));
             false
         });
         numbers.lock().unwrap().on_disk = memory.on_disk();
@@ -472,18 +474,19 @@ pub fn work_with_draft<E: Engine>(
     let mut memory = Memory::new(&present, room, keeping.limit)?;
     memory.set_order(keeping.order);
     if let Some((identity, holds, folder)) = &keeping.files {
-        if !memory.allow_files(&present, identity, *holds) { eprintln!("this model's texts can't go to files"); }
+        if !memory.allow_files(&present, identity, *holds) { watch::warn(&format!("this model's texts can't go to files")); }
         else if let Some((folder, most)) = folder {
-            if let Err(refusal) = memory.open_names(&present, folder, *most) { eprintln!("the folder for saved chats can't be used: {refusal}"); }
+            if let Err(refusal) = memory.open_names(&present, folder, *most) { watch::warn(&format!("the folder for saved chats can't be used: {refusal}")); }
         }
     }
     let mut looker = keeping.looker;
     let mut saves = false;
     if let Some(disk) = keeping.disk {
         saves = memory.save_to(&present, disk, room);
-        if !saves { eprintln!("this model's texts can't go to the disk"); }
+        if !saves { watch::warn(&format!("this model's texts can't go to the disk")); }
         numbers.lock().unwrap().on_disk = memory.on_disk();
     }
+    numbers.lock().unwrap().blocks = present.engine.busy();
     let mut sampler = Sampler::new(Settings { repetition_penalty: 1.0, temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 }, 0);
     let vocab = present.engine.vocabulary();
     sampler.reserve(vocab, room);
@@ -506,7 +509,7 @@ pub fn work_with_draft<E: Engine>(
         let failed = match answer(&mut present, &mut memory, &mut sampler, &mut looker, &mut job, &numbers, draft, &mut snap, &mut draft_buf, &mut verify_buf, &mut allow_mask) {
             Ok(()) => 0,
             Err(reason) => {
-                eprintln!("a request failed: {reason}");
+                watch::error(&format!("a request failed: {reason}"));
                 // It can have failed between what the model read and what the memory was told of it.
                 memory.reset_after_error(&mut present);
                 let _ = job.events.send(Event::Failed(reason));
@@ -514,8 +517,10 @@ pub fn work_with_draft<E: Engine>(
             }
         };
         if job.quiet { continue; }
+        let blocks = present.engine.busy();
         let counts = present.engine.counts();
         let mut numbers = numbers.lock().unwrap();
+        numbers.blocks = blocks;
         numbers.requests += 1;
         numbers.failed += failed;
         (numbers.uses, numbers.misses, numbers.copies) = (counts.uses as u64, counts.misses as u64, counts.copies as u64);
@@ -680,7 +685,7 @@ fn answer<'a, E: Engine>(
             return Ok(());
         }
         Err(CardError::Stopped) => {
-            eprintln!("nobody waited any more for a prompt of {} tokens, stopped after {:.1} s", job.tokens.len(), start.elapsed().as_secs_f64());
+            watch::info(&format!("nobody waited any more for a prompt of {} tokens, stopped after {:.1} s", job.tokens.len(), start.elapsed().as_secs_f64()));
             return Ok(());
         }
         Err(error) => return Err(format!("{error:?}")),
@@ -905,9 +910,9 @@ fn answer<'a, E: Engine>(
     let mut active_devices: Vec<i32> = present.engine.places().iter().map(|place| place.device).collect();
     active_devices.sort_unstable();
     active_devices.dedup();
-    eprintln!(
+    watch::info(&format!(
         "read {} tokens at {:.1}/s, {} more were known, first token after {:.2} s, wrote {} at {:.1}/s{hits}{spec}, {} bytes in swap; {}{}", read,
         if read > 0 { numbers.read_speed } else { 0.0 }, reused, first, text.len() - job.tokens.len(), numbers.write_speed, cpu::own_swap().unwrap_or(0), disk(before, shards::rows_read()), memory_used(&active_devices),
-    );
+    ));
     Ok(())
 }

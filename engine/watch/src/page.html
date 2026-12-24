@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rattlenode</title>
+<style nonce="NONCE">
+:root { color-scheme: light dark; --page: #f6f6f6; --surface: #fff; --ink: #191919; --soft: #666; --line: #e2e2e2; --own: #257de0; --track: #cce3fd; --bad: #dc3c3d;
+  --h0: #cce3fd; --h1: #9dc8f7; --h2: #6aabf1; --h3: #1b64be; --h4: #0e3d7e; }
+@media (prefers-color-scheme: dark) { :root { --page: #101010; --surface: #191919; --ink: #efefef; --soft: #9c9c9c; --line: #333; --own: #338ced; --track: #0e3d7e; --bad: #eb6263;
+  --h0: #12304f; --h1: #0f4a96; --h2: #1b64be; --h3: #6aabf1; --h4: #b6d5f8; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.45 system-ui, sans-serif; }
+.all { display: grid; gap: 12px; }
+main { max-width: 1080px; margin: 0 auto; padding: 16px; display: grid; gap: 12px; }
+header { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; }
+h1 { font-size: 20px; margin: 0; overflow-wrap: anywhere; }
+h2 { font-size: 13px; font-weight: 600; margin: 0 0 8px; color: var(--soft); }
+.soft { color: var(--soft); }
+.box { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; min-width: 0; }
+.row { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); }
+.tiles { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.big { font-size: 22px; font-weight: 600; overflow-wrap: anywhere; }
+.note { font-size: 13px; color: var(--soft); }
+progress { width: 100%; height: 8px; appearance: none; border: 0; border-radius: 4px; background: var(--track); overflow: hidden; display: block; margin: 6px 0; }
+progress::-webkit-progress-bar { background: var(--track); }
+progress::-webkit-progress-value { background: var(--own); border-radius: 4px; }
+progress::-moz-progress-bar { background: var(--own); border-radius: 4px; }
+svg { display: block; width: 100%; height: 110px; overflow: visible; touch-action: pan-y; }
+svg .curve { fill: none; stroke: var(--own); stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+svg .rule { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-stroke; }
+svg .hair { stroke: var(--soft); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.ends { display: flex; justify-content: space-between; font-size: 12px; color: var(--soft); font-variant-numeric: tabular-nums; }
+.blocks { display: grid; gap: 2px; grid-template-columns: repeat(auto-fill, minmax(58px, 1fr)); }
+.blocks div { border-radius: 4px; padding: 3px 5px; font-size: 12px; line-height: 1.3; background: var(--line); font-variant-numeric: tabular-nums; }
+.blocks b { display: block; font-size: 13px; }
+.blocks .h0 { background: var(--h0); } .blocks .h1 { background: var(--h1); } .blocks .h2 { background: var(--h2); color: #101010; }
+.blocks .h3 { background: var(--h3); color: var(--surface); } .blocks .h4 { background: var(--h4); color: var(--surface); }
+@media (prefers-color-scheme: dark) { .blocks .h2 { color: #fff; } }
+form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+input, button { font: inherit; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--page); color: var(--ink); }
+input { flex: 1 1 200px; min-width: 0; }
+.bad { color: var(--bad); }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+<header><h1 id="model">rattlenode</h1><span class="soft" id="about"></span></header>
+<section class="box" id="lock" hidden>
+<form id="ask"><label for="key">This server needs its API key</label><input id="key" type="password" autocomplete="off" spellcheck="false"><button>Show</button></form>
+<p class="note" id="wrong">The key stays in this page and is gone once you close or reload it.</p>
+</section>
+<p class="bad" id="gone" role="status" hidden></p>
+<div id="all" class="all" hidden>
+<section class="box"><h2>Now</h2><div class="big" id="state"></div><progress id="bar" max="1" value="0"></progress><div class="note" id="doing"></div></section>
+<div class="row" id="charts"></div>
+<div class="tiles" id="tiles"></div>
+<div class="row" id="cards"></div>
+<section class="box" id="experts" hidden><h2>Experts: the share of uses that found theirs on a card, for each block</h2><div class="blocks" id="blocks"></div><p class="note">Under each share: the block, and how many of its experts are on the card. Changes after each answer.</p></section>
+</div>
+</main>
+<script nonce="NONCE">
+'use strict';
+const at = id => document.getElementById(id);
+const make = (kind, name, text) => { const own = document.createElement(kind); if (name) own.className = name; if (text !== undefined) own.textContent = text; return own; };
+const draw = (kind, name) => { const own = document.createElementNS('http://www.w3.org/2000/svg', kind); if (name) own.setAttribute('class', name); return own; };
+const count = own => own == null ? '–' : Math.round(own).toLocaleString('en');
+const size = own => own == null ? '–' : own >= 2 ** 30 ? (own / 2 ** 30).toFixed(1) + ' GiB' : (own / 2 ** 20).toFixed(0) + ' MiB';
+const share = own => own == null ? '–' : (own * 100).toFixed(1) + '%';
+const speed = own => own == null ? '–' : own.toFixed(own < 100 ? 1 : 0);
+const span = own => { const s = Math.floor(own); return s < 60 ? s + ' s' : s < 3600 ? Math.floor(s / 60) + ' min' : s < 86400 ? Math.floor(s / 3600) + ' h ' + Math.floor(s % 3600 / 60) + ' min' : Math.floor(s / 86400) + ' d ' + Math.floor(s % 86400 / 3600) + ' h'; };
+// Only here, so that nothing else in the browser gets it.
+let key = '', round = 0, timer = 0;
+
+function chart(title) {
+  const box = make('section', 'box'), svg = draw('svg'), rule = draw('line', 'rule'), curve = draw('path', 'curve'), hair = draw('line', 'hair'), ends = make('div', 'ends'), left = make('span'), right = make('span');
+  const own = { list: [], place: null };
+  svg.setAttribute('viewBox', '0 0 300 100'); svg.setAttribute('preserveAspectRatio', 'none'); svg.setAttribute('role', 'img');
+  for (const [name, value] of [['x1', 0], ['x2', 300], ['y1', 100], ['y2', 100]]) rule.setAttribute(name, value);
+  hair.setAttribute('y1', 0); hair.setAttribute('y2', 100); hair.setAttribute('visibility', 'hidden');
+  svg.append(rule, curve, hair); ends.append(left, right);
+  const head = make('h2', '', title), big = make('div', 'big');
+  box.append(head, big, svg, ends); at('charts').append(box);
+  const words = () => {
+    const { list, place } = own, most = Math.max(...list, 0);
+    left.textContent = place == null ? '5 min ago' : (list.length - 1 - place) + ' s ago: ' + speed(list[place]) + ' tokens/s';
+    right.textContent = place == null ? 'highest ' + speed(most) : '';
+    hair.setAttribute('visibility', place == null ? 'hidden' : 'visible');
+    if (place != null) { const x = 300 - (list.length - 1 - place) * 300 / 299; hair.setAttribute('x1', x); hair.setAttribute('x2', x); }
+  };
+  svg.addEventListener('pointermove', event => {
+    const edge = svg.getBoundingClientRect(), back = Math.round((1 - (event.clientX - edge.left) / edge.width) * 299), place = own.list.length - 1 - back;
+    own.place = place >= 0 && place < own.list.length ? place : null; words();
+  });
+  svg.addEventListener('pointerleave', () => { own.place = null; words(); });
+  own.show = (now, list) => {
+    own.list = list; if (own.place >= list.length) own.place = null;
+    const most = Math.max(...list, 1);
+    big.textContent = speed(now) + ' tokens/s';
+    svg.setAttribute('aria-label', title + ', the last ' + list.length + ' seconds. Now ' + speed(now) + ', highest ' + speed(Math.max(...list, 0)));
+    curve.setAttribute('d', list.map((value, i) => (i ? 'L' : 'M') + (300 - (list.length - 1 - i) * 300 / 299).toFixed(2) + ' ' + (100 - value / most * 98).toFixed(2)).join(''));
+    words();
+  };
+  return own;
+}
+const reads = chart('Reading'), writes = chart('Writing');
+
+function tiles(own) {
+  const { tokens, requests, chats, memory, experts, drafts, last } = own;
+  const all = [
+    ['Tokens read', count(tokens.read), count(tokens.known) + ' more were known'],
+    ['Tokens written', count(tokens.written), 'last answer ' + speed(last.written) + '/s'],
+    ['Requests waiting', count(requests.waiting), share(requests.waited_long) + ' of ' + count(requests.waited) + ' waited over 1 s, the longest ' + requests.wait_highest.toFixed(1) + ' s'],
+    ['Answers', count(requests.answered), count(requests.failed) + ' failed'],
+    ['Chats in RAM', count(chats.ram), size(chats.ram_bytes)],
+    ['Chats on disk', count(chats.disk), size(chats.disk_bytes)],
+    ['RAM', size(memory.ram), 'highest ' + size(memory.ram_highest)],
+    ['Swap', size(memory.swap), 'of this program'],
+  ];
+  if (experts.hits != null) all.push(['Experts on a card', share(experts.hits), count(experts.copies) + ' copied']);
+  if (drafts.tried > 0) all.push(['Drafts accepted', share(drafts.share), count(drafts.accepted) + ' of ' + count(drafts.tried) + ' tokens']);
+  at('tiles').replaceChildren(...all.map(([name, value, note]) => { const box = make('section', 'box'); box.append(make('h2', '', name), make('div', 'big', value), make('div', 'note', note)); return box; }));
+}
+
+function meter(name, value, most, words) {
+  const box = make('div'), bar = make('progress');
+  box.append(make('div', 'note', name + ': ' + words));
+  if (value != null && most) { bar.max = most; bar.value = value; bar.setAttribute('aria-label', name); box.append(bar); }
+  return box;
+}
+
+function cards(list) {
+  at('cards').replaceChildren(...list.map(own => {
+    const box = make('section', 'box');
+    box.append(make('h2', '', 'Card ' + own.card + ', ' + own.name),
+      meter('Memory', own.used, own.total, size(own.used) + ' of ' + size(own.total)),
+      meter('Load', own.load, 100, own.load == null ? '–' : own.load + '%'),
+      meter('Power', own.power, own.power_limit, (own.power == null ? '–' : Math.round(own.power)) + ' of ' + (own.power_limit == null ? '–' : Math.round(own.power_limit)) + ' W'),
+      make('div', 'note', 'Heat: ' + (own.heat == null ? '–' : own.heat + ' °C')));
+    return box;
+  }));
+}
+
+function blocks(list) {
+  at('experts').hidden = !list.length;
+  at('blocks').replaceChildren(...list.map(own => {
+    const box = make('div', own.hits == null ? '' : 'h' + Math.min(4, Math.floor(own.hits * 5)));
+    box.append(make('b', '', own.hits == null ? '–' : Math.round(own.hits * 100) + '%'), 'b' + own.block + ' ' + own.slots);
+    box.title = 'Block ' + own.block + ' on card ' + own.card + ': ' + own.slots + ' of ' + own.experts + ' experts have a slot, ' + (own.uses == null ? 'uses are not counted' : count(own.uses) + ' uses');
+    return box;
+  }));
+}
+
+function show(own) {
+  const { state, progress } = own, empty = state === 'empty' || state === 'loading';
+  at('all').hidden = false;
+  at('model').textContent = own.model || 'rattlenode';
+  document.title = state + ' · ' + (own.model || 'rattlenode');
+  at('state').textContent = { empty: 'No model is loaded', loading: 'Loading', idle: 'Idle', reading: 'Reading', writing: 'Writing' }[state] || state;
+  at('about').textContent = empty ? '' : 'at most ' + count(own.context) + ' tokens in a text, up for ' + span(own.uptime);
+  const bar = at('bar'); bar.hidden = state !== 'reading'; at('doing').textContent = '';
+  if (progress) {
+    bar.max = Math.max(progress.prompt, 1); bar.value = progress.done;
+    at('doing').textContent = state === 'reading' ? count(progress.done) + ' of ' + count(progress.prompt) + ' tokens, ' + count(progress.known) + ' of them known' : count(progress.written) + ' tokens so far, after a prompt of ' + count(progress.prompt);
+  }
+  for (const id of ['charts', 'tiles', 'cards']) at(id).hidden = empty;
+  if (empty) { at('experts').hidden = true; return; }
+  reads.show(own.now.read, own.history.read); writes.show(own.now.written, own.history.written);
+  tiles(own); cards(own.cards);
+}
+
+const ask = path => fetch(path, { headers: key ? { Authorization: 'Bearer ' + key } : {}, cache: 'no-store', credentials: 'omit' });
+
+async function look() {
+  clearTimeout(timer);
+  try {
+    const answer = await ask('/numbers');
+    if (answer.status === 401) {
+      at('lock').hidden = false; at('all').hidden = true; at('gone').hidden = true;
+      if (key) at('wrong').textContent = 'That is not the key.';
+      key = ''; at('key').focus(); return;
+    }
+    if (!answer.ok) throw new Error('status ' + answer.status);
+    show(await answer.json());
+    at('lock').hidden = true; at('gone').hidden = true;
+    if (round++ % 7 === 0) { const more = await ask('/experts'); if (more.ok) blocks((await more.json()).blocks); }
+  } catch (error) { at('gone').textContent = 'The server does not answer. The numbers below are old.'; at('gone').hidden = false; }
+  timer = setTimeout(look, document.hidden ? 15000 : 1500);
+}
+at('ask').addEventListener('submit', event => { event.preventDefault(); key = at('key').value.trim(); at('key').value = ''; round = 0; look(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && at('lock').hidden) look(); });
+look();
+</script>
+</body>
+</html>

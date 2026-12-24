@@ -8,9 +8,9 @@ The rule stays: a field works and has a check, or it is refused with a clear mes
 
 | State | Features | Meaning |
 |---|---|---|
-| Works | 139 | Here |
-| Partly | 14 | A part is here, the note says which |
-| Missing | 149 | Could be built |
+| Works | 147 | Here |
+| Partly | 12 | A part is here, the note says which |
+| Missing | 143 | Could be built |
 | Dropped | 3 | The owner decided against models that guess ahead on 2026-12-22, and asked for them on 2026-12-24. 7.7, 7.8, 7.10 and 7.11 weren't judged again |
 | Doesn't fit | 17 | Needs other hardware, several computers or another system than the specification names |
 
@@ -302,7 +302,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 13.13 | Conversation that stays open (WebSocket, realtime) | vLLM, LocalAI | Missing | 6 |  |
 | 13.14 | gRPC | vLLM, SGLang, Dynamo | Missing | 8 |  |
 | 13.15 | Prompts as vectors (`prompt_embeds`) | vLLM, SGLang | Missing | 11 |  |
-| 13.16 | Machine-readable description of the server (OpenAPI) | vLLM, SGLang, TensorRT-LLM | Missing | 8 |  |
+| 13.16 | Machine-readable description of the server (OpenAPI) | vLLM, SGLang, TensorRT-LLM | Works |  | `GET /openapi.json`, compared with the code by `tools/check_openapi.py` |
 | 13.17 | Several answers and several prompts | llama.cpp, vLLM, SGLang | Works |  |  |
 
 ## 14. Several requests
@@ -314,7 +314,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 14.4 | Pausing a request when memory is short | vLLM, SGLang, TensorRT-LLM | Missing | 5 |  |
 | 14.5 | Fair turns | Strata, vLLM, SGLang, Basalt | Missing | 5 |  |
 | 14.6 | Priorities | vLLM, SGLang, TensorRT-LLM, Infernix | Missing | 5 |  |
-| 14.7 | Limit on waiting requests, with a retry time | vLLM, SGLang, TensorRT-LLM, Basalt | Partly | 8 | 32 connections, without a retry time |
+| 14.7 | Limit on waiting requests, with a retry time | vLLM, SGLang, TensorRT-LLM, Basalt | Works |  | 32 connections. `Retry-After` comes from how long the last answers took and how many wait |
 | 14.8 | Time limit for a request | llama.cpp, vLLM, TensorRT-LLM | Works |  | `t_max_predict_ms`, `max_time` |
 | 14.9 | Slot chosen by the nearest earlier prompt | llama.cpp | Works |  | The longest known start is used |
 | 14.10 | Short decisions from token odds, before other work | Infernix, llama.cpp, Ollama | Missing | 5 |  |
@@ -387,7 +387,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 20.1 | One prompt from the terminal, a file or a pipe | llama.cpp, Ollama, Strata | Works |  |  |
 | 20.2 | Chat in the terminal | llama.cpp, Ollama, Strata, Basalt | Works |  |  |
 | 20.3 | Chat page in the browser | llama.cpp, KoboldCpp, Ollama, LM Studio, TextGen, Basalt | Missing | 9 |  |
-| 20.4 | Page with live numbers | llama.cpp, Basalt, oMLX, Infernix | Missing | 9 |  |
+| 20.4 | Page with live numbers | llama.cpp, Basalt, oMLX, Infernix | Works |  | At `/` |
 | 20.5 | Desktop app | LM Studio, Ollama, KoboldCpp, oMLX | Missing | 9 |  |
 | 20.6 | Guided first start | Strata, Ollama, FastLLM | Missing | 9 | The three run scripts have the settings |
 | 20.7 | Check of the computer with advice (`doctor`) | Strata, LocalAI | Missing | 9 |  |
@@ -407,13 +407,13 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 21.1 | Numbers for Prometheus | llama.cpp, vLLM, SGLang, TensorRT-LLM, Basalt | Works |  |  |
 | 21.2 | Health check | llama.cpp, vLLM, SGLang | Works |  |  |
 | 21.3 | Speeds in the terminal after an answer | llama.cpp, Strata, Basalt | Works |  |  |
-| 21.4 | Card load, heat and power | Basalt, Strata | Missing | 8 |  |
-| 21.5 | Log levels and log files | llama.cpp, vLLM, SGLang | Missing | 8 |  |
-| 21.6 | Log of prompts and answers | llama.cpp, vLLM, TextGen | Missing | 8 |  |
+| 21.4 | Card load, heat and power | Basalt, Strata | Works |  | On the page, in `/numbers` and `/metrics`, and in the report of a crash |
+| 21.5 | Log levels and log files | llama.cpp, vLLM, SGLang | Works |  | `--log-level`, `--log-file` |
+| 21.6 | Log of prompts and answers | llama.cpp, vLLM, TextGen | Works |  | `--log-prompts`, off by default |
 | 21.7 | Tracing (OpenTelemetry) | vLLM, SGLang, TensorRT-LLM, Dynamo | Missing | 8 |  |
 | 21.8 | Timeline of each step for a viewer | Basalt, vLLM, TensorRT-LLM | Missing | 8 |  |
-| 21.9 | Map of busy experts | Strata, Basalt | Partly | 8 | Only the hit rates |
-| 21.10 | Report when it crashes | vLLM, Basalt | Missing | 8 |  |
+| 21.9 | Map of busy experts | Strata, Basalt | Works |  | `/experts`, and on the page. Blocks whose experts all lie on a card tell no uses |
+| 21.10 | Report when it crashes | vLLM, Basalt | Works |  | `--crash-folder` |
 
 ## 22. Safety and running it
 | Nr. | Feature | Seen in | Here | Group | Note |

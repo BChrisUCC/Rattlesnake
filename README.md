@@ -118,7 +118,7 @@ in between. Nothing has to be switched on. Without `--cache-disk` it stays in RA
 
 ## Server
 It listens on `http://127.0.0.1:8080`, only for programs on this computer. With `--api-key-file F`, clients also have to send one of the keys in that file (one a line), as
-`Authorization: Bearer KEY` or `X-Api-Key: KEY`. Only `/health` stays open. The key in `RATTLENODE_API_KEY` counts too.
+`Authorization: Bearer KEY` or `X-Api-Key: KEY`. Only `/health` and the live page stay open, and the page shows nothing without the key. The key in `RATTLENODE_API_KEY` counts too.
 
 | Path | |
 |---|---|
@@ -135,6 +135,9 @@ It listens on `http://127.0.0.1:8080`, only for programs on this computer. With 
 | `POST /v1/chat/completions/control` | `{"action": "reasoning_end", "id": ID}` ends the thoughts of a running answer |
 | `POST /apply-template`, `GET /props`, `/slots` | The finished prompt, facts about the server, and the running requests |
 | `GET /v1/models`, `/health`, `/metrics` | `/metrics` is in Prometheus' form |
+| `GET /` | A page to look at in a browser, see below |
+| `GET /numbers`, `/experts` | What that page shows, as JSON |
+| `GET /openapi.json` | All paths and the fields of requests, in OpenAPI's form |
 
 It understands `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `seed`, `max_tokens`, `stop` (or
 `stop_sequences`), `reasoning_effort`, and Anthropic's `thinking` switch. From llama.cpp it also knows `repeat_penalty` and
@@ -214,6 +217,16 @@ curl http://127.0.0.1:8080/api/chat -d '{"model": "qwen", "messages": [{"role": 
 ```
 `format` (`"json"` or a schema), `think`, `tools` and most `options` work. `keep_alive: 0` without a text unloads the model (only with `--models`).
 Model files can't be pulled, made or deleted through it (status 501), and there are no embeddings.
+
+### Watching it
+Open `http://127.0.0.1:8080/` in a browser. The page shows what the server does now, the speeds of the last five minutes, waiting requests, memory, load, heat and power of each card, and
+how often each block found its experts on a card. It never shows prompts or answers. If the server has a key, the page asks for it and forgets it when you close it.
+- `--log-level error|warn|info|debug` chooses what is told (default `info`). `--log-file FILE` writes the same lines to a file, with the time. After 16 MiB it is renamed to `FILE.1`.
+- `--log-prompts FILE` writes each request's prompt and answer to a file, as a line of JSON. It is off unless you ask for it, grows without a limit, and **isn't encrypted**.
+- If the program crashes, it writes a report without prompts and answers into `~/.local/state/rattlenode` (`--crash-folder DIR` for another one) and tells its path.
+- If more than 32 connections are open, the server answers with status 503 and `Retry-After`, the seconds until another try makes sense.
+
+With `--models`, `--log-level`, `--log-file` and `--crash-folder` are for the program that starts the others. As lines in the settings file they are for a model.
 
 ## Speed
 Both cards, without drafts, measured on 2026-12-23 and 24. Tokens a second, with the run scripts' context for Qwen4 and NemoChonk, and with a shorter one:

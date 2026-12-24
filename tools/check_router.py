@@ -307,6 +307,34 @@ def check_crashes(home):
     line.close()
 
 
+def check_watching(home):
+    own = Router(home, key="secret")
+    bearer = {"Authorization": "Bearer secret"}
+    def page(path, heads={}):
+        line = http.client.HTTPConnection("127.0.0.1", own.port, timeout=5)
+        line.request("GET", path, headers=heads)
+        answer = line.getresponse()
+        return answer.status, answer.headers, answer.read().decode()
+    for path in ("/", "/page"):
+        status, heads, text = page(path)
+        nonce = heads["Content-Security-Policy"].split("'nonce-")[1].split("'")[0]
+        check(status == 200 and text.startswith("<!DOCTYPE html>") and text.count(f'nonce="{nonce}"') == 2 and "NONCE" not in text, "the live page opens without a key")
+    check(page("/")[1]["Content-Security-Policy"] != heads["Content-Security-Policy"], "each page has its own nonce")
+    check(page("/", {"Host": "evil.example"})[0] == 403 and page("/", {"Origin": "http://evil.example"})[0] == 403, "the page is only for this computer too")
+    check(all(own.ask("GET", path)[0] == 401 for path in ("/numbers", "/experts", "/openapi.json")), "the numbers need the key")
+    check(own.ask("GET", "/numbers", heads=bearer)[2] == {"model": None, "state": "empty"} and own.ask("GET", "/experts", heads=bearer)[2] == {"blocks": []}, "no model, no numbers")
+    check("/models/load" in own.ask("GET", "/openapi.json", heads=bearer)[2]["paths"], "the description")
+    check(not own.log("start"), "looking loads no model")
+    check(own.ask("POST", "/v1/chat/completions", {"model": "a"}, bearer)[0] == 200 and own.ask("GET", "/numbers", heads=bearer)[2]["first"].startswith("GET /numbers "), "a loaded model tells its own numbers")
+    # Connections that say nothing fill all places.
+    idle = [socket.create_connection(("127.0.0.1", own.port), timeout=5) for _ in range(40)]
+    time.sleep(0.2)
+    texts = [line.recv(4096) for line in idle[-4:]]
+    check(all(b" 503 " in text and 1 <= int(text.split(b"Retry-After: ")[1].split(b"\r")[0]) <= 600 for text in texts), "too many connections are told when to come back")
+    for line in idle: line.close()
+    own.end()
+
+
 def check_key_and_idle(home):
     own = Router(home, idle="400", key="secret")
     bearer = {"Authorization": "Bearer secret"}
@@ -328,7 +356,7 @@ def main():
     start = time.monotonic()
     subprocess.run([f"{BIN}/settings"], check=True)
     with tempfile.TemporaryDirectory() as home:
-        for part in (check_plain, check_turns, check_orders, check_crashes, check_key_and_idle): part(home)
+        for part in (check_plain, check_turns, check_orders, check_crashes, check_watching, check_key_and_idle): part(home)
     print(f"{done} checks of the router are right, in {time.monotonic() - start:.1f} s")
 
 

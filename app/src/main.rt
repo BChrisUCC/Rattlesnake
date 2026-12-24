@@ -11,6 +11,7 @@ use sampling::{Nudges, Settings};
 use serve::{Constraint, Disk, Draft, End, Event, Eyes, Family, Job, Keeping, Limits, Looker, Numbers, Order, Output, Piece, Speaker, TextsAsk, ToolSpec, Wanted, Wishes, Work, events, listen, work_with_draft};
 use shards::Files;
 use sight::Tower;
+use watch::{Level, LogFile};
 use std::io::{IsTerminal, Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -89,12 +90,16 @@ rattlenode --models FILE [options]               serves several models, one at a
       --no-warmup         without the short text that the server writes for itself at the start, so that the first answer isn't slower
       --models FILE       the models that the server can change between, each with its flags: `[NAME]`, `model = FILE.gguf`, `ctx-size = 32768` and
                           so on, a line for each. A request loads the one it names. See README.md. Only --host, --port, --api-key-file,
-                          --end-with-stdin and --unload-after go with it
+                          --end-with-stdin, --unload-after, --log-level, --log-file and --crash-folder go with it
       --unload-after SEC  with --models: unloads a model that nobody has used for so long
       --host ADDRESS      127.0.0.1, ::1 or localhost. Others are refused
       --port N            (default 8080)
       --api-key-file F    clients of the server have to send one of the keys in this file, which has one a line, or the
                           one in the environment variable RATTLENODE_API_KEY
+      --log-level LEVEL   error, warn, info or debug: which lines are told (default info)
+      --log-file FILE     writes these lines to a file too, with the time. After 16 MiB it becomes FILE.1, in place of the one before
+      --log-prompts FILE  with --serve: writes the prompt and the answer of each request to this file, as a line of JSON. Off unless you ask for it
+      --crash-folder DIR  where a report goes if the program crashes, without any prompt or answer (default ~/.local/state/rattlenode)
       --bench FILE        reads each line of token numbers and writes N tokens, and prints the speeds
 ";
 
@@ -158,6 +163,9 @@ struct Options {
     /// The settings file for several models.
     models: Option<String>,
     unload_after: Option<u64>,
+    log_file: Option<String>,
+    log_prompts: Option<String>,
+    crash_folder: Option<String>,
 }
 
 impl Options {
@@ -174,7 +182,7 @@ impl Options {
 const WARM: &str = "The quick brown fox jumps over the lazy dog. ";
 
 fn stop(message: &str) -> ! {
-    eprintln!("rattlenode: {message}");
+    watch::error(&format!("rattlenode: {message}"));
     std::process::exit(1)
 }
 
@@ -185,7 +193,7 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 fn options() -> Options {
     let mut out = Options {
         model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, chooses: false, shows_plan: false, first_blocks: None, slots: None, spare: 0, eyes: None, eyes_most: 576, batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, saves: None, saves_most: 20 << 30, order: Order::LongestUnused, prompt_cache: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
-        serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None, models: None, unload_after: None,
+        serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None, models: None, unload_after: None, log_file: None, log_prompts: None, crash_folder: None,
     };
     // A key in the environment isn't seen in the list of programs, as one on the command line would be.
     if let Ok(key) = std::env::var("RATTLENODE_API_KEY") { if !key.is_empty() { out.keys.push(key); } }
@@ -271,13 +279,17 @@ fn options() -> Options {
             "--port" => out.port = parsed(&name, value),
             "--bench" => out.bench = Some(value),
             "--models" => out.models = Some(value),
+            "--log-level" => match Level::of(&value) { Some(level) => watch::set_level(level), None => stop("--log-level is error, warn, info or debug") },
+            "--log-file" => out.log_file = Some(whole_path(&value)),
+            "--log-prompts" => out.log_prompts = Some(whole_path(&value)),
+            "--crash-folder" => out.crash_folder = Some(whole_path(&value)),
             "--unload-after" => out.unload_after = Some(parsed(&name, value)),
             _ => stop(&format!("{name} isn't known. See --help")),
         }
     }
     if out.models.is_some() {
         // The rest belongs into the file, so a flag that is given here would do nothing.
-        let others = ["--host", "--port", "--api-key-file", "--unload-after", "--models"];
+        let others = ["--host", "--port", "--api-key-file", "--unload-after", "--models", "--log-level", "--log-file", "--crash-folder"];
         let mut args = std::env::args().skip(1);
         while let Some(name) = args.next() {
             if name == "--serve" || name == "--end-with-stdin" { continue; }
@@ -297,6 +309,7 @@ fn options() -> Options {
     if out.shape_file.is_some() && (out.chats || out.serves || out.bench.is_some()) { stop("--json-schema and --grammar only go with -p or -f. The server takes a shape with each request"); }
     if !(0.0..=1.0).contains(&out.prefer) { stop("--prefer-loaded has to be from 0 to 1"); }
     if out.cache_disk.is_some() && !out.serves && !out.chats { stop("--cache-disk only goes with --serve or --chat"); }
+    if out.log_prompts.is_some() && !out.serves { stop("--log-prompts only goes with --serve"); }
     if out.saves.is_some() && !out.serves { stop("--save-chats only goes with --serve"); }
     if out.prompt_cache.is_some() && (out.serves || out.chats || out.bench.is_some()) { stop("--prompt-cache only goes with -p or -f. The server has --cache-disk and --save-chats"); }
     if (out.saves.is_some() || out.prompt_cache.is_some()) && out.cache == 0 { stop("saving chats needs --cache-gib above 0, since they go through RAM"); }
@@ -364,8 +377,45 @@ fn serve_models(options: &Options, path: &str) {
     router::serve(listener, router::Options { program, host: options.host.clone(), port: options.port, keys: options.keys.clone(), idle, settings }, ending);
 }
 
+/// After so many bytes, the log goes on in another file.
+const MOST_LOG: u64 = 16 << 20;
+const VERSION: &str = "1.0";
+
+/// The user's folder for what a program notes about itself.
+fn state_folder() -> Option<String> {
+    if let Some(own) = std::env::var("XDG_STATE_HOME").ok().filter(|own| own.starts_with('/')) { return Some(format!("{own}/rattlenode")); }
+    std::env::var("HOME").ok().filter(|own| own.starts_with('/')).map(|own| format!("{own}/.local/state/rattlenode"))
+}
+
+/// Begins the log's file, and prepares the report that a crash leaves.
+#[unconfined]
+fn watch_over(options: &Options) {
+    if let Some(path) = &options.log_file {
+        match LogFile::open(path, MOST_LOG) { Ok(file) => watch::set_file(file), Err(error) => stop(&error) }
+    }
+    let Some(folder) = options.crash_folder.clone().or_else(state_folder) else { return };
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let time = std::env::current_exe().and_then(std::fs::metadata).and_then(|own| own.modified()).ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+    let files: Vec<String> = if options.model.is_empty() { Vec::new() } else { shards(&options.model) };
+    let names: Vec<&str> = files.iter().map(|path| path.rsplit('/').next().unwrap_or(path)).collect();
+    let about = format!(
+        "version: {VERSION}, program file of {}\nflags: {}\nmodel files: {}", time.map_or(String::from("an unknown time"), watch::stamp), watch::clean(&arguments),
+        if names.is_empty() { String::from("none") } else { names.join(", ") },
+    );
+    if !watch::prepare(&folder, &about) { watch::warn("Linux doesn't let crashes be reported"); }
+    // Asking the driver takes a moment, which the model's loading needn't wait for.
+    let _ = std::thread::Builder::new().spawn(|| watch::set_cards(&serve::told(&serve::cards())));
+}
+
+/// Ends the program after an error that the thread of the model can't go on from.
+fn broken(reason: &str) -> ! {
+    if let Some(path) = watch::crashed(reason) { watch::error(&format!("a report without any prompt is in {path}")); }
+    stop(reason)
+}
+
 fn main() {
     let options = options();
+    watch_over(&options);
     if let Some(path) = &options.models { return serve_models(&options, path); }
     let paths = shards(&options.model);
     let mut speaker = {
@@ -429,7 +479,7 @@ fn keep_to_cores(options: &Options) {
         "any" => return,
         _ => stop("--cores is fast, all-fast or any"),
     }
-    if !gpu::keep_to(&own) { eprintln!("Linux doesn't let the threads be kept on the fast cores"); }
+    if !gpu::keep_to(&own) { watch::warn("Linux doesn't let the threads be kept on the fast cores"); }
 }
 
 /// Notes when the server shall end: at a signal, or once the program that started this one closes the input.
@@ -463,7 +513,7 @@ fn told(paths: &[String], what: &str) -> u64 {
 }
 
 fn split_of(options: &Options) -> Split {
-    Split::Planned(Wish { only: options.gpu, first: options.first_blocks, slots: options.slots, spare: options.spare })
+    Split::Planned(Wish { only: options.gpu, first: options.first_blocks, slots: options.slots, spare: options.spare, sight: if options.eyes.is_some() { sight::needs(options.eyes_most) } else { 0 } })
 }
 
 /// The RAM that the model may take.
@@ -537,7 +587,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     if options.chooses {
         options.context = choose_context::<E>(&options, paths);
         speaker.context = options.context;
-        if !options.shows_plan { eprintln!("a context of {} tokens was chosen", options.context); }
+        if !options.shows_plan { watch::info(&format!("a context of {} tokens was chosen", options.context)); }
     }
     let options = &options;
     if options.shows_plan {
@@ -560,42 +610,42 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     if listener.is_none() {
         keep_to_cores(options);
     }
-    if !gpu::lock_memory() { eprintln!("Linux doesn't let the memory be locked, so it could go to swap"); }
+    if !gpu::lock_memory() { watch::warn("Linux doesn't let the memory be locked, so it could go to swap"); }
     let cache = if options.serves || options.chats || options.prompt_cache.is_some() { options.cache } else { 0 };
     let ram = ram_for(options);
     if options.kept != [Kept::F32; 2] && options.backend != "cpu" {
-        eprintln!("warning: only f32 KV cache is certified for full FP32-reference parity; f16/q8_0 pass the 1% perplexity gate but drift on MoE routing");
+        watch::warn("warning: only f32 KV cache is certified for full FP32-reference parity; f16/q8_0 pass the 1% perplexity gate but drift on MoE routing");
     }
     let drafter = if options.draft == "model" { Some(options.draft_model.as_deref().unwrap_or("")) } else { None };
     let (mut engine, plan) = match E::open_drafting(paths, drafter, split_of(options), options.batch, options.context, options.kept, ram) {
         Ok(opened) => opened,
         Err(error) => stop(&format!("can't load the model: {error:?}")),
     };
-    if options.prefer > 0.0 && !engine.prefer_loaded(options.prefer) { eprintln!("--prefer-loaded does nothing with this model"); }
+    if options.prefer > 0.0 && !engine.prefer_loaded(options.prefer) { watch::warn("--prefer-loaded does nothing with this model"); }
     // Chats that wait to be written take RAM beside those that are kept, but only of what is free now.
     let looker = options.eyes.as_ref().map(|path| match Tower::open(path) {
-        Ok(tower) => Looker::new(tower, options.threads),
+        Ok(tower) => Looker::new(tower, options.threads, if options.backend == "cpu" { None } else { options.gpu.or_else(|| gpu::cards().ok()?.first().map(|card| card.device)) }),
         Err(error) => stop(&format!("can't load the picture part: {error:?}")),
     });
     let holds = cpu::available_memory().unwrap_or(0).saturating_sub(4 << 30).saturating_sub(cache).min(cache) as usize;
     if let Some(disk) = &mut disk { disk.hold(holds); }
     let files = if options.saves.is_some() || options.prompt_cache.is_some() { Some((own, holds, options.saves.clone().map(|folder| (folder, options.saves_most)))) } else { None };
     let keeping = Keeping { limit: cache as usize, order: options.order, disk, files, looker };
-    eprintln!("{} loaded in {:.1} s, at most {} tokens in a text", speaker.name, start.elapsed().as_secs_f64(), options.context);
+    watch::info(&format!("{} loaded in {:.1} s, at most {} tokens in a text", speaker.name, start.elapsed().as_secs_f64(), options.context));
     if let Some(plan) = &plan {
         // The plan in bytes. What it calls states is the KV cache and what the recurrent blocks remember.
-        eprintln!("{:8}{:>16}{:>16}{:>16}{:>16}{:>16}", "bytes", "weights", "KV and states", "experts", "scratch", "sum");
+        watch::info(&format!("{:8}{:>16}{:>16}{:>16}{:>16}{:>16}", "bytes", "weights", "KV and states", "experts", "scratch", "sum"));
         for (which, [dense, state, experts, scratch]) in plan.on_gpu.iter().enumerate() {
-            eprintln!("GPU{which:<5}{dense:>16}{state:>16}{experts:>16}{scratch:>16}{:>16}", dense + state + experts + scratch);
+            watch::info(&format!("GPU{which:<5}{dense:>16}{state:>16}{experts:>16}{scratch:>16}{:>16}", dense + state + experts + scratch));
         }
-        eprintln!("{:8}{:>16}{:>16}{:>16}{:>16}{:>16}\n{:8}{:>16}{:>16}{:>16}{:>16}{:>16}", "RAM", "", "", "", "", plan.ram, "Disk", "", "", "", "", plan.disk);
+        watch::info(&format!("{:8}{:>16}{:>16}{:>16}{:>16}{:>16}\n{:8}{:>16}{:>16}{:>16}{:>16}{:>16}", "RAM", "", "", "", "", plan.ram, "Disk", "", "", "", "", plan.disk));
         let mut devices: Vec<i32> = engine.places().iter().map(|place| place.device).collect();
         devices.dedup();
         for device in devices {
             let own: Vec<usize> = engine.places().iter().filter(|place| place.device == device).map(|place| place.slots).collect();
-            eprintln!("card {device}: {} blocks, {} slots for experts", own.len(), own.iter().sum::<usize>());
+            watch::info(&format!("card {device}: {} blocks, {} slots for experts", own.len(), own.iter().sum::<usize>()));
         }
-        eprintln!("planned RAM {:.1} GiB, {:?}, {} bytes a token between the cards", plan.ram as f64 / (1u64 << 30) as f64, plan.pool, engine.crossing());
+        watch::info(&format!("planned RAM {:.1} GiB, {:?}, {} bytes a token between the cards", plan.ram as f64 / (1u64 << 30) as f64, plan.pool, engine.crossing()));
     }
     let numbers = Arc::new(Mutex::new(Numbers {
         crossing: engine.crossing() as u64, swap_before: cpu::own_swap().unwrap_or(0), threads: options.threads as u64, ..Numbers::default()
@@ -604,19 +654,21 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     let (jobs, waiting) = channel::<Work>();
     if let Some(listener) = listener {
         let port = listener.local_addr().map(|addr| addr.port()).unwrap_or(options.port);
-        eprintln!("listening on http://{}:{port}", options.host);
+        watch::always(&format!("listening on http://{}:{port}", options.host));
         // Nobody waits for this text, but the program needs what is heard of it, or else it isn't written.
         let (warm, _warmed) = events(4);
         if options.warms { let _ = jobs.send(Work::Answer(Job { quiet: true, ..Job::new(speaker.plain(&WARM.repeat(8)), speaker.settings, 0, 4, Vec::new(), warm) })); }
+        let prompts = options.log_prompts.as_ref().map(|path| match LogFile::open(path, u64::MAX) { Ok(file) => file, Err(error) => stop(&error) });
+        if let Some(path) = &options.log_prompts { watch::always(&format!("warning: {path} gets the prompt and the answer of each request, as plain text. Whoever can read it can read those")); }
         let (ending, patience) = (Arc::new(AtomicBool::new(false)), Duration::from_secs(options.patience));
         watch(ending.clone(), options.watches_input);
         let (speaker, shown, keys, answers) = (speaker.clone(), numbers.clone(), options.keys.clone(), options.answers);
         // Spawn HTTP listener BEFORE core-pinning so network/JSON/tokenizer threads don't preempt compute workers on P-cores.
-        std::thread::spawn(move || listen(listener, port, speaker, jobs, shown, keys, answers, ending, patience));
+        std::thread::spawn(move || listen(listener, port, speaker, jobs, shown, keys, answers, ending, patience, prompts));
         keep_to_cores(options);
         let mut workers = Workers::new(options.threads);
         let draft = options.drafts();
-        if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, draft, keeping) { stop(&format!("no room for a text: {error:?}")); }
+        if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, draft, keeping) { broken(&format!("the model's thread ended: {error:?}")); }
         return;
     }
     let mut workers = Workers::new(options.threads);
@@ -657,7 +709,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
             failed
         });
         let draft = options.drafts();
-        if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting_rx, numbers.clone(), options.batch, draft, Keeping::none()) { stop(&format!("no room for a text: {error:?}")); }
+        if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting_rx, numbers.clone(), options.batch, draft, Keeping::none()) { broken(&format!("the model's thread ended: {error:?}")); }
         if let Ok(Some(message)) = drainer.join() {
             stop(&format!("--bench failed: {message}"));
         }
@@ -673,7 +725,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     if options.chats {
         let talker = Talker { speaker: speaker.clone(), jobs, settings, seed, options: options.clone() };
         let printer = std::thread::spawn(move || converse(&talker));
-        if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, draft, keeping) { stop(&format!("no room for a text: {error:?}")); }
+        if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, draft, keeping) { broken(&format!("the model's thread ended: {error:?}")); }
         let _ = printer.join();
         return;
     }
@@ -717,7 +769,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
             if let Err(reason) = talker.texts(TextsAsk::SaveFile { path: path.clone() }) { eprintln!("the text can't be saved in {path}: {reason}"); }
         }
     });
-    if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, draft, keeping) { stop(&format!("no room for a text: {error:?}")); }
+    if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, draft, keeping) { broken(&format!("the model's thread ended: {error:?}")); }
     let _ = printer.join();
 }
 

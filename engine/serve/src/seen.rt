@@ -87,12 +87,26 @@ pub fn take(speaker: &Speaker, bytes: &[u8], all: &mut Vec<Seen>) -> Result<Vec<
 pub struct Looker {
     tower: Tower,
     threads: usize,
+    /// The card that does it, if any.
+    device: Option<i32>,
     /// The last used one is the last.
     known: Vec<([u8; 32], Arc<Vec<f32>>)>,
 }
 
 impl Looker {
-    pub fn new(tower: Tower, threads: usize) -> Looker { Looker { tower, threads, known: Vec::new() } }
+    pub fn new(tower: Tower, threads: usize, device: Option<i32>) -> Looker { Looker { tower, threads, device, known: Vec::new() } }
+
+    /// On the card, or on the processor if the card has no room now.
+    #[unconfined]
+    fn rows(&self, workers: &mut Workers, picture: &Picture, goes_on: &impl Fn() -> bool) -> Option<Vec<f32>> {
+        if let Some(device) = self.device {
+            match self.tower.rows_on(device, workers, picture, |_, _| goes_on(), false) {
+                Ok(rows) => return rows,
+                Err(error) => watch::warn(&format!("a picture is looked at on the processor, since the card failed: {error:?}")),
+            }
+        }
+        self.tower.rows(workers, self.threads, picture, |_, _| goes_on())
+    }
 
     /// The pictures of a text where they stand in it. None if `goes_on` said no, or one can't be found.
     #[unconfined]
@@ -109,7 +123,7 @@ impl Looker {
                     rows
                 }
                 None => {
-                    let rows = Arc::new(self.tower.rows(workers, self.threads, &own.picture, |_, _| goes_on())?);
+                    let rows = Arc::new(self.rows(workers, &own.picture, &goes_on)?);
                     self.known.push((own.key, rows.clone()));
                     while self.known.len() > 1 && self.known.iter().map(|(_, rows)| rows.len() * 4).sum::<usize>() > MOST_BYTES { self.known.remove(0); }
                     rows

@@ -1,0 +1,152 @@
+#![dialect(Rust)]
+//! The log: lines on standard error, and in a file if the user wants one.
+
+use crate::crash;
+use std::fs::{File, OpenOptions, Permissions};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+impl Level {
+    pub fn of(word: &str) -> Option<Level> {
+        match word { "error" => Some(Level::Error), "warn" => Some(Level::Warn), "info" => Some(Level::Info), "debug" => Some(Level::Debug), _ => None }
+    }
+
+    fn word(self) -> &'static str { match self { Level::Error => "error", Level::Warn => "warn ", Level::Info => "info ", Level::Debug => "debug" } }
+
+    fn number(self) -> usize { match self { Level::Error => 0, Level::Warn => 1, Level::Info => 2, Level::Debug => 3 } }
+}
+
+/// The number of the highest level that is told.
+static MOST: AtomicUsize = AtomicUsize::new(2);
+static FILE: Mutex<Option<LogFile>> = Mutex::new(None);
+
+/// The time in UTC, such as 2026-12-24T15:21:06.123Z.
+pub fn stamp(time: Duration) -> String {
+    let (seconds, left) = (time.as_secs(), time.as_secs() % 86400);
+    // Days since the first of March of the year 0, so that a leap day is a year's last one.
+    let days = seconds / 86400 + 719468;
+    let (era, day) = (days / 146097, days % 146097);
+    let year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let part = (5 * day + 2) / 153;
+    let month = if part < 10 { part + 3 } else { part - 9 };
+    let year = year + era * 400 + (month <= 2) as u64;
+    format!("{year:04}-{month:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", day - (153 * part + 2) / 5 + 1, left / 3600, left / 60 % 60, left % 60, time.subsec_millis())
+}
+
+/// A file that only its owner can read. New lines go to its end. Once it is full, it becomes FILE.1 in place of the one before. It is opened
+/// for each text, so that nothing is lost if somebody moves it away, and since a static can't hold an open file.
+#[derive(Clone)]
+pub struct LogFile {
+    path: String,
+    most: u64,
+    /// Set once writing has failed. It is said once and not tried again.
+    is_broken: bool,
+}
+
+#[unconfined]
+fn opened(path: &str) -> std::io::Result<(File, u64)> {
+    let file = OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
+    let status = file.metadata()?;
+    // An older file may be open to others. A device such as /dev/null isn't this program's to close.
+    if status.is_file() && status.mode() & 0o77 != 0 { std::fs::set_permissions(path, Permissions::from_mode(0o600))?; }
+    Ok((file, if status.is_file() { status.len() } else { 0 }))
+}
+
+impl LogFile {
+    /// `most` is after how many bytes another file is begun.
+    #[unconfined]
+    pub fn open(path: &str, most: u64) -> Result<LogFile, String> {
+        opened(path).map_err(|error| format!("can't write to {path}: {error}"))?;
+        Ok(LogFile { path: String::from(path), most, is_broken: false })
+    }
+
+    /// Adds whole lines, which end with a line's end.
+    #[unconfined]
+    pub fn add(&mut self, lines: &str) -> std::io::Result<()> {
+        let (mut file, size) = opened(&self.path)?;
+        if size > 0 && size.saturating_add(lines.len() as u64) > self.most {
+            // If that fails, better a long file than none.
+            match std::fs::rename(self.path.as_str(), format!("{}.1", self.path).as_str()) { Ok(()) => file = opened(&self.path)?.0, Err(_) => self.most = u64::MAX }
+        }
+        file.write_all(lines.as_bytes())
+    }
+
+    /// Adds a text with the time and the level in front of each of its lines.
+    #[unconfined]
+    pub fn write(&mut self, time: Duration, level: Level, text: &str) -> std::io::Result<()> {
+        let (time, mut out) = (stamp(time), String::new());
+        for line in text.lines() {
+            out.push_str(&format!("{time} {} ", level.word()));
+            // Nothing in a line shall look like another line or steer a terminal.
+            out.extend(line.chars().map(|letter| if letter.is_control() && letter != '\t' { '?' } else { letter }));
+            out.push('\n');
+        }
+        self.add(&out)
+    }
+}
+
+pub fn set_level(level: Level) { MOST.store(level.number(), Ordering::Relaxed); }
+
+pub fn is_on(level: Level) -> bool { level.number() <= MOST.load(Ordering::Relaxed) }
+
+#[unconfined]
+pub fn set_file(file: LogFile) { *FILE.lock().unwrap() = Some(file); }
+
+#[unconfined]
+fn keep(level: Level, text: &str) {
+    for line in text.lines() { crash::note(line); }
+    let mut file = FILE.lock().unwrap();
+    let Some(own) = &mut *file else { return };
+    if own.is_broken { return; }
+    if let Err(error) = own.write(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default(), level, text) {
+        eprintln!("the log's file can't be written any more: {error}");
+        own.is_broken = true;
+    }
+}
+
+#[unconfined]
+fn tell(level: Level, text: &str) {
+    if !is_on(level) { return; }
+    eprintln!("{text}");
+    keep(level, text);
+}
+
+/// Something failed.
+#[unconfined]
+pub fn error(text: &str) { tell(Level::Error, text) }
+
+/// Something works, but not as it should.
+#[unconfined]
+pub fn warn(text: &str) { tell(Level::Warn, text) }
+
+#[unconfined]
+pub fn info(text: &str) { tell(Level::Info, text) }
+
+#[unconfined]
+pub fn debug(text: &str) { tell(Level::Debug, text) }
+
+/// Told at each level, since another program may wait for it.
+#[unconfined]
+pub fn always(text: &str) {
+    eprintln!("{text}");
+    keep(Level::Info, text);
+}
+
+/// What another program wrote, which has chosen its level itself.
+#[unconfined]
+pub fn pass(bytes: &[u8]) {
+    let _ = std::io::stderr().write_all(bytes);
+    keep(Level::Info, String::from_utf8_lossy(bytes).trim_end());
+}

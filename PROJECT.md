@@ -122,6 +122,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Decide what goes where | `planner`, `cache` |
 | Text to tokens and back, choosing the next one | `tokenizer`, `chat`, `sampling` |
 | Server, fixed shapes and tool schemas, remembered and saved chats | `http`, `json`, `grammar`, `serve`, `reuse` |
+| The log, the report of a crash, the live page and the description of the server | `watch` (C code in `watch/shim` writes the report) |
 | Several models behind one port, one loaded at a time | `router` (C code in `router/shim` starts their programs) |
 | Reading PNG and JPEG pictures and resizing them (not used by the program yet) | `pictures` |
 

@@ -194,7 +194,8 @@ Two pluggable execution backends behind one dispatch interface, plus a hybrid pl
     - llama.cpp's saved chats (`/slots/0`, `/chats`), Ollama's form (`/api/...`), and with `--models` `/models`, `/models/load`, `/models/unload`.
     - Beside them: `/v1/messages/count_tokens`, `/tokenize`, `/detokenize`, `n` and lists of prompts, continued answers, a limit on thoughts, `logprobs`, the penalties, and an optional API key (`docs/FEATURES.md`).
     - Anthropic-compatible: `POST /v1/messages` (SSE + non-streaming; text, thinking, `tool_use`/`tool_result` blocks with `is_error`, `tool_choice: "auto"|"none"|"any"` or named tool, `disable_parallel_tool_use`, `strict: true`, and incremental SSE deltas)
-    - `GET /health`, `GET /metrics`
+    - `GET /health`, `GET /metrics`, the live page at `GET /` with `/numbers` and `/experts`, `GET /openapi.json`
+    - Watching: `--log-level`, `--log-file`, `--log-prompts` (off by default), `--crash-folder`
   - Security defaults: bind `127.0.0.1` only; AnTT-proven HTTP/JSON/grammar parsers with strict header/body/nesting/state caps; `Host`/`Origin` header validation (DNS-rebinding mitigation); no outbound URL fetching.
 </performance_and_serving_requirements>
 

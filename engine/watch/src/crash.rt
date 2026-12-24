@@ -1,0 +1,52 @@
+#![dialect(Rust)]
+//! The report that a crash leaves. The part in C writes it, since most crashes are a signal that no code of Rattle can handle.
+
+mod shim {
+    unsafe extern "C" {
+        pub safe fn watch_note(text: &[u8]) -> u32;
+        pub safe fn watch_state(text: &[u8]) -> u32;
+        pub safe fn watch_reason(text: &[u8]) -> u32;
+        pub safe fn watch_ready(folder: &[u8], text: &[u8]) -> u32;
+        pub safe fn watch_report(path: &mut [u8]) -> u32;
+    }
+}
+
+/// The values of these flags are what the user says to the model.
+const PRIVATE: [&str; 5] = ["-p", "--prompt", "--system", "--stop", "--think-end"];
+
+/// The arguments of the program without what the user says to the model.
+pub fn clean(arguments: &[String]) -> String {
+    let (mut out, mut hides) = (Vec::with_capacity(arguments.len()), false);
+    for word in arguments {
+        out.push(if hides { "(left out)" } else { word.as_str() });
+        hides = !hides && PRIVATE.contains(&word.as_str());
+    }
+    out.join(" ")
+}
+
+/// From now on, a crash leaves a report in this folder that begins with `about`. False if Linux refuses.
+#[unconfined]
+pub fn prepare(folder: &str, about: &str) -> bool {
+    std::panic::set_hook(Box::new(|info| {
+        let text = format!("{info}");
+        eprintln!("{text}");
+        // What a failed `unwrap` shows could be anything.
+        let short = match text.split_once("value: ") { Some((start, _)) => start, None => text.as_str() };
+        shim::watch_reason(short.as_bytes());
+    }));
+    shim::watch_ready(folder.as_bytes(), about.as_bytes()) == 0
+}
+
+/// What the cards are doing, for the report.
+pub fn set_cards(text: &str) { shim::watch_state(text.as_bytes()); }
+
+pub(crate) fn note(line: &str) { shim::watch_note(line.as_bytes()); }
+
+/// Writes the report for an end that isn't a signal. Gives its path.
+#[unconfined]
+pub fn crashed(reason: &str) -> Option<String> {
+    shim::watch_reason(reason.as_bytes());
+    let mut path = [0u8; 4096];
+    let len = (shim::watch_report(&mut path) as usize).min(path.len());
+    if len == 0 { None } else { Some(String::from_utf8_lossy(&path[..len]).into_owned()) }
+}

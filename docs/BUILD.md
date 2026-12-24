@@ -237,6 +237,10 @@ tools/build.sh //engine/pictures //tests/pictures:check && python3 tools/check_p
 $PY tools/check_tokenizer.py bazel-bin/tests/tokenizer/tokens NEMOCHONK_SHARD1 gguf  # NemoChonk's tokenizer
 $PY tools/check_chat_nemochonk.py bazel-bin/tests/chat/turns NEMOCHONK_SHARD1      # chat format against the GGUF's own template
 $PY tools/check_web.py bazel-bin/tests/web/web      # the readers of JSON and HTTP
+tools/capped.sh 4G python3 tools/check_router.py    # the server for several models, with programs that act as models (//tests/router/...), 8 s
+tools/capped.sh 4G python3 tools/check_watch_parts.py   # the log, crash reports and the cards' numbers, without a model (//tests/watch:parts)
+tools/check_openapi.py                              # is each path and request field of the code in engine/watch/src/openapi.json? Runs nothing
+tools/capped.sh 40G python3 tools/check_watch.py bazel-bin/app/rattlenode [MODEL [OPTIONS]]   # the live page, numbers, logs, waiting times, crash report. Without a model only a part, 2 s
 $PY tools/check_bad_models.py bazel-bin/app/rattlenode SHARD1 SHARD2 WORK_FOLDER   # damaged model files
 $PY tools/check_greedy.py TEXTS_JSON GOLDEN_FOLDER WORK_FOLDER                     # the last step of the check_generation scripts
 tools/check_unsloth.py [ADDRESS]                 # a running server through Unsloth's own client; run it with Unsloth's Python
