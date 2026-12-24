@@ -77,14 +77,16 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Fixed shapes | JSON, JSON schemas, patterns, choices, GBNF grammars and structural tags, for a whole answer. Every answer fitted its schema on all three models, and writing was about as fast as without |
 | Small settings | llama.cpp's and vLLM's further request fields: samplers, limits, what comes back, and the pages about the server. Unknown fields are refused |
 | Chats and answers | Chats saved under a name, `cache_salt`, `cache_control`, kept and background answers of the Responses form, a clean ending |
-| Several models | `--models FILE`: one model at a time, each in a program of its own. Not yet checked with real models: TO FILL (`tools/check_models.py`) |
-| Pictures, first step | `engine/pictures` reads PNG and JPEG and resizes, and is proved. The program doesn't use it yet |
+| Several models | `--models FILE`: one model at a time, each in a program of its own. Checked with Qwen4 and Muse Glimmer (`tools/check_models.py`) |
+| Pictures | Qwen4 sees PNG and JPEG pictures and the frames of videos, with the picture part that belongs to it (`--mmproj`). It takes 0.19 s for 91 tokens of a picture on the 3060 Ti. NemoChonk and Muse Glimmer: in work |
+| Loading | `--show-plan`, `--first-blocks`, `--ctx-size auto` |
+| Watching | A live page at `/`, `/numbers`, `/experts`, `/openapi.json`, logs and crash reports |
+| Commands | `rattlenode doctor`, `cards`, `model`, `check`, `setup`, `service`, `completion` |
 
 ## Still to do
 **Optional next, not decided**
-- `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 139 are here, 14 partly, and 149 are missing and could be built, in 11 groups with a proposed order.
-- The rest of loading and switching models (showing the placement without loading, context from the free memory, placement by hand, checking weights).
-- Planned, see `docs/FEATURES.md`: several answers written at once, and pictures in the prompt.
+- `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 158 are here, 17 partly, and 127 are missing and could be built, in 11 groups with a proposed order.
+- Planned, see `docs/FEATURES.md`: several answers written at once, pictures for NemoChonk and Muse Glimmer, more weight formats and embeddings.
 - A license for the public repository.
 - Run updated `tools/check_unsloth.py` against Unsloth Studio's Python environment (`check_server.py` passes 44 of 44 on all three models with the run scripts' contexts, 2026-12-23).
 - Draft models for all three models: the owner wants them in the plan since 2026-12-24 (before, on 2026-12-22, they were ruled out). Qwen4's and Muse Glimmer's are built. NemoChonk's would gain nothing (calculated, `docs/SPEEDUPS.md`).
@@ -93,7 +95,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 
 **Version 2, by `PROMPT.md`:** DeepSeek-V4.1-Flash with its Engram file and experts read from the SSD, and NemoChonk-Flash-422B.
 
-**Not in the program today:** pictures and several answers written at once (both planned in `docs/FEATURES.md`), LoRA, MCP, Vulkan, formats other than GGUF.
+**Not in the program today:** several answers written at once (planned in `docs/FEATURES.md`), LoRA, MCP, Vulkan, formats other than GGUF.
 
 ## What is in this folder
 | Path | |
@@ -124,6 +126,8 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Server, fixed shapes and tool schemas, remembered and saved chats | `http`, `json`, `grammar`, `serve`, `reuse` |
 | The log, the report of a crash, the live page and the description of the server | `watch` (C code in `watch/shim` writes the report) |
 | Several models behind one port, one loaded at a time | `router` (C code in `router/shim` starts their programs) |
-| Reading PNG and JPEG pictures and resizing them (not used by the program yet) | `pictures` |
+| Pictures: reading PNG and JPEG and resizing, and the model's picture part | `pictures`, `sight` |
+| Reading the chat templates of model files (not used by the program yet) | `template` |
+| The commands for daily use, such as `doctor` and `check` | `aids` |
 
 The model files are outside of this folder, in `/mnt/Models/hub` (NVMe; old `/mnt/Stuff/Models/hub` paths symlink to them), and Rattle is in `/mnt/Stuff/rattle`.

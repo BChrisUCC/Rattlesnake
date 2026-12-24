@@ -102,8 +102,9 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-24 | Faster passes of 2 to 5 tokens for Qwen4 and NemoChonk | **Done** merged into `main` 2026-12-24 | 2 tokens 21.9 → 17.2 ms and 40.9 → 31.7. Qwen4 gives back changed code at 119 instead of 89 tok/s. Accuracy gates pass |
 | 2026-12-24 | Qwen4 drafts with its own extra layer (`--draft model`, on in `run-qwen4.sh`) | **Done** merged into `main` 2026-12-24 | Six questions at 101 instead of 80 tok/s on average, the same answers, the whole context |
 | 2026-12-24 | Answers of a fixed shape, smaller request settings, saved chats and kept answers | **Done**, branch `features-2026-12-24` | Every answer fits its schema on all three models, at about the same speed |
-| 2026-12-24 | Several models with `--models`, and Ollama's form | **Built**, branch `features-2026-12-24` | `check_router.py` 133 checks with programs that act as models. Real models: TO FILL |
-| 2026-12-24 | Reader for PNG and JPEG (`engine/pictures`) | **Done** as a crate, not used by the program | Proved |
+| 2026-12-24 | Several models with `--models`, and Ollama's form | **Built**, branch `features-2026-12-24` | `check_router.py` 133 checks with programs that act as models. Qwen4 and Muse Glimmer: `check_models.py` all ok |
+| 2026-12-24 | Qwen4 sees pictures and video frames (`--mmproj`) | **Done**, branch `features-2026-12-24` | Rows off by 7.7e-6 at most from the official code. 0.19 s for 91 tokens on the 3060 Ti. The long accuracy checks for the round are open |
+| 2026-12-24 | Plan without loading, automatic context, weight check, live page, logs, commands | **Done**, branch `features-2026-12-24` | See the entries of that day |
 
 ## Open issues / blockers (2026-12-24)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -112,14 +113,14 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - **Muse Glimmer passes the model gates on both cards (2026-12-21, 24 prompts again 2026-12-22).** On the cards with a context of 32,768: `check_tools.py` 22 of 22, `check_server.py` 44 of 44 in one run, `check_muse_glimmer_server.py` 6 of 6 (2026-12-22, and again 2026-12-23 with the 4-bit file).
 - **NemoChonk CPU-only 10,000-token perplexity** was not run on the CPU backend (~18 min); CPU 24-prompt gates, CPU 24/24 greedy 32-token texts (0 allocs), and dual-GPU 10k perplexity (+0.00588% at `batch=1024`) all pass.
 - **Tool calls (Phases 1–6 complete and live-verified 2026-12-20; `allow_bits` + `repetition_penalty` sampling bug fixed 2026-12-21):** Full OpenAI & Anthropic tool calling is implemented across `engine/json`, `engine/grammar` (AnTT-proved), `engine/sampling`, `engine/serve`, and `app/src/main.rt`. All offline and live GPU gates pass on both **Qwen4-35B-A3B** and **NemoChonk-Nano-95B-A7B**: `tools/check_tools.py` **22/22** on both models, `tools/check_server.py` **44/44** on both models (0 swap delta), and CLI `--tools --tool-choice required` smoke tests pass.
-- Checks of 2026-12-24 that are still open: see the entry of that day, marked TO FILL.
+- Open after the feature plan's rounds 5 to 7: the long accuracy checks, and the speed without pictures or new settings compared with `11d3c75`.
 - The CPU reached 99 to 100 degrees within seconds under load on 2026-12-18, also after the fan repair. It reached 91 degrees in short runs on 2026-12-22.
 - Rattle refuses `mmap`, `madvise`, `mlock` and `sched_setaffinity`, and has no AVX-VNNI or F16C. No verdict covers a program with both CUDA and an `asm fn`.
   The accepted ways around this are in `docs/MISMATCH.md`, part A.
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-24)
-Rounds 2 to 4 of the feature plan are built on `features-2026-12-24`, and the first part of round 5 (groups 1 to 4 of `docs/FEATURES.md`). Next: close the checks marked TO FILL in the last entry, then the rest of loading and switching models, several answers at once, and pictures.
+Rounds 2 to 7 of the feature plan are built on `features-2026-12-24`, but for the pictures of NemoChonk and Muse Glimmer. Next: those, then more weight formats and embeddings (round 9). Several answers at once (round 8) only if waiting times show a need.
 
 Before that day:
 
@@ -896,13 +897,13 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
 **Checks:**
 - `tools/check_shapes.py`: all ok on Qwen4, NemoChonk and Muse Glimmer. Speeds in `docs/BENCHMARKS.md`.
 - Qwen4: `tools/check_tools.py`, `check_answers.py` (28 s), `check_chats.py` (59 s) and `check_features.py` all pass.
-- `tools/check_requests.py`: all ok on Qwen4 (54 s) and Muse Glimmer. On NemoChonk one check failed once (at temperature 2 it made no call at all); rerun: TO FILL.
-- `tools/check_chats.py` on NemoChonk: TO FILL. On Muse Glimmer: TO FILL.
+- `tools/check_requests.py`: all ok on Qwen4 (54 s) and Muse Glimmer. On NemoChonk one check failed once (at temperature 2 it made no call at all); the rerun passes (exit 0).
+- `tools/check_chats.py` on NemoChonk: all ok, with 56 GB of RAM free (three earlier runs failed while builds took the RAM). On Muse Glimmer: all ok (77 s).
 - `tools/check_router.py`: 133 checks, 37 settings files (7 s).
-- `tools/check_models.py` (Qwen4 and Muse Glimmer): TO FILL.
+- `tools/check_models.py` (Qwen4 and Muse Glimmer): all ok, the cards are empty again afterwards.
 - `tests/grammar:check` and `tests/serve:tools` pass. `tools/check_planted.sh grammar`: its planted bugs are refused.
 - `tests/reuse`: of 1,555 damaged files every one was refused.
-- `tools/check_sampling.py`: TO FILL. `tools/check_pictures.py`: TO FILL. `tools/check_server.py`: TO FILL. `tools/check_ffi.py`: TO FILL. Proof build of the whole program (`tools/build.sh //app:rattlenode`) and the commit: TO FILL.
+- `tools/check_sampling.py`, `check_pictures.py`, `check_server.py` (Qwen4), `check_router.py` (147) and `check_ffi.py` (87 of 87) pass, at 0b78900. `tools/build.sh -k //app:rattlenode //tests/...`: exit 0.
 
 **Not done:** of loading and switching models, showing the placement without loading (3.14), a context chosen from the free memory (3.15), placement by hand (4.6) and checking weights (2.21).
 
@@ -911,4 +912,14 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
 - **What it costs:** the thread of the model only adds two numbers for each block and pass, and copies them after an answer. Another thread asks the cards once a second while somebody looks, else every 10 s. The speed wasn't measured.
 - **Crash reports** come from a signal handler in C, since Rattle's hook for panics misses bad indexes and overflows, which then have no message. The place is an address for `addr2line`.
 - **Checks without a model:** `tools/check_watch_parts.py`, `tools/check_watch.py` without a model, `tools/check_router.py` (147), `tools/check_openapi.py` (36 paths, 137 fields) and `tools/check_ffi.py` (83 of 83) all pass. The page was looked at in Chromium with made-up numbers: light, dark, narrow, and with a key.
-- **Not run:** `tools/check_watch.py` with a model, and so `/numbers`, `/experts`, `--log-prompts` and the waiting times on a real server.
+- `tools/check_watch.py` with Qwen4: all ok (50 s).
+
+### Pictures for Qwen4, loading, and commands (2026-12-24)
+- **Pictures:** `engine/sight` is Qwen4's picture part on the processor and, one layer's weights at a time, on a card (`engine/gpu/shim/sight.cu`, 4 bindings). A picture's rows are tokens from 2^31 on, made from the SHA-256 of its pixels, so remembered text of another picture is never used. The n-gram table, penalties and drafts see the pad token. `engine/qwen4/src/sights.rt` gives the rows and their 3-axis positions.
+- **Videos** come as frames in vLLM's form. Two frames each are one picture with a time before it, all pairs together with four times the tokens of a picture.
+- **Measured** (`tests/sight`): 91 rows 0.19 s, 576 rows 1.33 s, 1024 rows 3.3 s on the 3060 Ti; 0.50, 2.98 and 7.8 s on the P100; 91 rows 2.5 s on the processor.
+- **Checks:** `tools/check_sight.py` on both cards: all ok, off by 7.7e-6 at most. `tools/check_seeing.py` with Qwen4, also with `--draft model`, on the processor and on a card: all ok, with a video of a circle that moves to the right or left. `--image` with `-p` and `--mmproj-device 1`: a right answer.
+- **A fault found and fixed:** `--ctx-size auto` failed, since planning took the cards' memory. A plan alone leaves it now.
+- **Commands** (`engine/aids`), tried by hand. `rattlenode check` on Muse Glimmer: 731 tensors, 14.6 GiB in 3.3 s, 0 broken.
+- **Templates:** `engine/template` renders 88 of 92 local templates as jinja2 does, and jinja2 can't render the other 4. The program doesn't use it yet.
+- **Not checked:** the long accuracy checks, and the speed without pictures compared with before.

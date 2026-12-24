@@ -37,6 +37,10 @@ With N from 128 on, the model gets a last sentence there that says it has to ans
 The answer goes to standard output, the model's thoughts and the speeds to standard error. `--help` lists all options. The
 important ones are `--backend auto|cuda|cpu`, `--gpu N` for one card only, `--ctx-size`, `--ram-gib` and `--think`.
 
+Commands that need no server: `rattlenode doctor [MODEL.gguf]` checks whether this computer is ready, `cards` lists the graphics cards, `model MODEL.gguf` describes a file,
+`check MODEL.gguf` looks for broken numbers in all weights, `setup PROGRAM` prints the settings of a coding program for this server, `service [options]` prints a systemd unit, and
+`completion bash|zsh|fish` a script for the shell. They only print, and change nothing.
+
 Newer options:
 
 | Option | |
@@ -50,6 +54,8 @@ Newer options:
 | `--alias NAME`, `--no-warmup` | Another name for the model; no short text written at the start |
 | `--repeat-last-n`, `--dry-*`, `--xtc-*`, `--typical-p`, `--top-n-sigma`, `--dynatemp-*`, `--adaptive-*`, `--mirostat*`, `--samplers` | Further ways to draw tokens, as in llama.cpp. All are off by default |
 | `--models FILE`, `--unload-after SEC` | Several models, one at a time |
+| `--show-plan`, `--first-blocks N`, `--ctx-size auto` | Where the model's parts would go, without loading it; how many blocks the first of two cards gets; the longest text that the memory allows |
+| `--mmproj FILE`, `--mmproj-device auto\|cpu\|N`, `--image-max-tokens N` (576), `--image FILE` | Pictures (below) |
 | `RATTLENODE_API_KEY` (in the environment) | A key that clients have to send, beside those of `--api-key-file` |
 
 `--cores all-fast|fast|any` says where the threads may run. `--cache-type-k` and `--cache-type-v` choose how the cards keep
@@ -148,9 +154,16 @@ Thoughts end after `thinking.budget_tokens` tokens in Anthropic's form, or `thin
 One answer is written at a time, and others wait. If a client leaves, the model stops for it: within about a batch while its prompt is read, and at once while it waits or its answer is written. A client that closes only its sending side counts as gone.
 A stream opens at once, and sends a comment (`: still at work`) after every 5 silent seconds while a long prompt is read.
 `logprobs` gives how likely the model found each token of the answer's text, before the settings above changed that, and `top_logprobs` up to 20 of the likeliest ones (chat and completions, whole or streamed). Thoughts come with them if `thinking_logprobs` asks, and `post_sampling_probs` gives the odds after the settings.
-What isn't supported is refused with status 400 and not ignored: images, fields that the server doesn't know, and some schema limits (below). `docs/FEATURES.md` lists what is missing.
+What isn't supported is refused with status 400 and not ignored: fields that the server doesn't know, and some schema limits (below). `docs/FEATURES.md` lists what is missing.
 In CLI mode, `--tools FILE --tool-choice auto|none|required|<name>` enables tool calling and emits structured JSON on stdout.
 NemoChonk and Muse Glimmer can't stop thinking. A request to turn it off is refused with status 400, except for `enable_thinking`, which they ignore.
+
+### Pictures and videos
+Qwen4 can see pictures with the picture part that belongs to it, a second GGUF file: `--mmproj mmproj-BF16.gguf`. NemoChonk and Muse Glimmer can't yet.
+Pictures are PNG or JPEG files inside the request, as `image_url` with a `data:` address, `input_image`, Anthropic's `image` or Ollama's `images`. The server opens no address.
+A video comes as its frames, `{"type": "video_url", "video_url": {"url": "data:video/jpeg;base64,FRAME,FRAME,...", "fps": 2}}`. Video files can't be read.
+A picture has 64 to 576 tokens, or as many as `--image-max-tokens` allows (4096 at most). The first card looks at them, in about 0.2 s for a small one and 1.3 s for 576 tokens.
+`--mmproj-device` chooses another card or the processor, which takes about ten times as long. In the terminal, `--image FILE` goes with `-p`, `-f` or `--chat`, and `/image FILE` adds one to the next message of a chat.
 
 ### Further request fields
 With llama.cpp's or vLLM's names:

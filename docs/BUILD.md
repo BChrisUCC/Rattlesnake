@@ -230,6 +230,8 @@ tools/capped.sh 57G python3 tools/check_chats.py bazel-bin/app/rattlenode MODEL 
 tools/build.sh //tests/router/... && tools/capped.sh 4G python3 tools/check_router.py   # programs act as models
 tools/capped.sh 57G python3 tools/check_models.py bazel-bin/app/rattlenode QWEN4_SHARD1 MUSE_GLIMMER.gguf   # two real models, and nvidia-smi
 tools/build.sh //engine/pictures //tests/pictures:check && python3 tools/check_pictures.py bazel-bin/tests/pictures/check   # needs numpy, libturbojpeg, cjpeg
+tools/build.sh //tests/sight:see && tools/capped.sh 16G ref/.venv/bin/python tools/check_sight.py bazel-bin/tests/sight/see MMPROJ [CARD]   # Qwen4's picture part against the official code
+tools/capped.sh 58G python3 tools/check_seeing.py bazel-bin/app/rattlenode QWEN4_SHARD1 MMPROJ   # questions about drawn pictures and videos
 ```
 
 ## Other checks and tools

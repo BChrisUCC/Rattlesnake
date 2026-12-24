@@ -45,7 +45,8 @@
   and keys as the server does, with the same limits on bodies and connections. A program that doesn't end in time is killed with its group. The
   C code that starts it passes on no open files but its input and errors. The settings file (at most 1 MiB) is trusted: it says which files and
   flags are used.
-- **Pictures:** `engine/pictures` is proved, but the program doesn't use it yet, and requests with pictures are refused.
+- **Pictures:** they are read only with `--mmproj`, by the proved `engine/pictures`. They have to be in the request (base64): the server opens no address and no file for a client. At most 50 million pixels each,
+  and 64 pictures or pairs of video frames in a request. A picture's tokens come from the SHA-256 of its pixels, so remembered text is never used for another picture.
 - **The live page** is one text in the program and names no other address. Its `Content-Security-Policy` allows only its own script and style, by a new random
   number each time, and requests only to this server. It writes all it gets as text, never as HTML, and keeps the key only in its own memory. `/numbers` and `/experts` have no text of a request.
 - **Logs:** `--log-file` has no prompts, answers or keys. `--log-prompts` (off by default, with a warning at the start) has all prompts and answers as plain text. The server's own keys are

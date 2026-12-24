@@ -8,9 +8,9 @@ The rule stays: a field works and has a check, or it is refused with a clear mes
 
 | State | Features | Meaning |
 |---|---|---|
-| Works | 147 | Here |
-| Partly | 12 | A part is here, the note says which |
-| Missing | 143 | Could be built |
+| Works | 158 | Here |
+| Partly | 17 | A part is here, the note says which |
+| Missing | 127 | Could be built |
 | Dropped | 3 | The owner decided against models that guess ahead on 2026-12-22, and asked for them on 2026-12-24. 7.7, 7.8, 7.10 and 7.11 weren't judged again |
 | Doesn't fit | 17 | Needs other hardware, several computers or another system than the specification names |
 
@@ -22,16 +22,16 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 1 | Fixed answer shapes | 2 | Done, but for some schema limits and grammar kinds | Many programs ask for JSON, and the grammar part for it existed |
 | 2 | Small request settings | 10 | Done, but for a few | Each is small, and most need no new math |
 | 3 | Chats on disk | 3 | Done, but for some | Chats survive a restart since 2026-12-23. The rest is about sharing and choosing files |
-| 4 | Loading and switching models | 14 | Partly | Three models, and changing between them needed a restart |
+| 4 | Loading and switching models | 11 | Mostly done. Placing single tensors is missing | Three models, and changing between them needed a restart |
 | 5 | Several requests at once | 11 | Not begun | The largest change to the engine. Helps only when several programs ask at once |
-| 6 | Pictures, sound and embeddings | 20 | Not begun, but for the picture reader | A new part for each model. Embeddings need a further model |
-| 7 | More models and formats | 28 | Not begun | One at a time, each with the full accuracy checks |
-| 8 | Watching and running it | 17 | Not begun | Useful once other people or computers use it |
-| 9 | Apps and tools | 22 | Not begun | Not part of the engine itself. Other programs already do much of it |
+| 6 | Pictures, sound and embeddings | 18 | Pictures work with Qwen4, also video frames. NemoChonk and Muse Glimmer are in work, embeddings not begun | A new part for each model. Embeddings need a further model |
+| 7 | More models and formats | 27 | Not begun | One at a time, each with the full accuracy checks |
+| 8 | Watching and running it | 10 | Partly: the live page, logs, crash reports and numbers | Useful once other people or computers use it |
+| 9 | Apps and tools | 16 | Partly: the commands `doctor`, `cards`, `model`, `check`, `setup`, `service` and `completion` | Not part of the engine itself. Other programs already do much of it |
 | 10 | Adapters | 8 | Not begun | Only useful with adapters made for these three models, which nobody has looked for yet |
 | 11 | Speed trials | 26 | Not begun | Beside the rest. Each stays only if it measures faster |
 
-`PROMPT.md` leaves out several of these today (several answers written at once, pictures, LoRA, formats other than GGUF, access from other computers). Several requests at once and pictures are planned. The others need the owner's yes before they are built.
+`PROMPT.md` leaves out several of these today (several answers written at once, LoRA, formats other than GGUF, access from other computers). Several requests at once are planned. The others need the owner's yes before they are built.
 
 
 ## 1. Models it can run
@@ -79,7 +79,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 2.18 | Changing the number format while loading | vLLM, mistral.rs, Infernix | Missing | 7 |  |
 | 2.19 | Repacking weights for the processor | llama.cpp, ik_llama.cpp, Frink | Missing | 11 |  |
 | 2.20 | Changing the file's settings at start (`--override-kv`) | llama.cpp | Missing | 4 |  |
-| 2.21 | Checking weights for broken numbers (`--check-tensors`) | llama.cpp | Missing | 4 | The headers are checked, not the values |
+| 2.21 | Checking weights for broken numbers (`--check-tensors`) | llama.cpp | Works |  | `rattlenode check MODEL.gguf` reads all weights and looks for NaN and infinity |
 
 ## 3. Getting and loading models
 | Nr. | Feature | Seen in | Here | Group | Note |
@@ -97,8 +97,8 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 3.11 | Weights that stay on the card between restarts | vLLM | Missing | 4 |  |
 | 3.12 | Snapshots of the whole process for fast starts | vLLM, TensorRT-LLM | Missing | 4 |  |
 | 3.13 | Placement on cards and RAM without settings | llama.cpp, Strata, Basalt, FastLLM | Works |  | The planner |
-| 3.14 | Showing the placement without loading | llama.cpp, Strata, Basalt | Missing | 4 |  |
-| 3.15 | Context length chosen from the free memory | llama.cpp, Strata, Basalt, Infernix | Missing | 4 | Fixed at 8192 unless `--ctx-size` says otherwise |
+| 3.14 | Showing the placement without loading | llama.cpp, Strata, Basalt | Works |  | `--show-plan` |
+| 3.15 | Context length chosen from the free memory | llama.cpp, Strata, Basalt, Infernix | Works |  | `--ctx-size auto` |
 
 ## 4. Models larger than the cards
 | Nr. | Feature | Seen in | Here | Group | Note |
@@ -108,7 +108,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 4.3 | Expert copies that overlap with computing | Strata, Basalt | Works |  |  |
 | 4.4 | The processor computes experts that aren't on a card | llama.cpp, Strata, Basalt, KTransformers | Works |  |  |
 | 4.5 | Whole blocks on the processor | llama.cpp, KoboldCpp, Ollama, LM Studio | Works |  | Muse Glimmer's `UD-Q6_K_XL` file. `UD-Q4_K_XL` fits on the cards |
-| 4.6 | The user chooses the place of each layer or tensor | llama.cpp, KoboldCpp, LM Studio | Missing | 4 | Only the tests can |
+| 4.6 | The user chooses the place of each layer or tensor | llama.cpp, KoboldCpp, LM Studio | Partly | 4 | `--first-blocks N` says how many blocks the first of two cards has. Not single tensors |
 | 4.7 | A saved profile of the busy experts for the next start | Strata, Basalt | Missing | 11 | Would make the first minutes faster |
 | 4.8 | Expert prefetch from a guess of the next layer | Strata, KTransformers | Missing | 11 |  |
 | 4.9 | A limit on the RAM it takes | Strata, Basalt | Works |  | `--ram-gib` |
@@ -215,7 +215,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 8.27 | Repairing a token cut in two at the end of a prompt | ExLlamaV3 | Works |  | `token_healing` |
 | 8.28 | Stopping an answer that repeats itself | vLLM, Basalt, ExLlamaV3 | Works |  | `repetition_detection` |
 | 8.29 | Own code that changes the odds | vLLM, SGLang, TensorRT-LLM, MLX-LM | Missing | 11 |  |
-| 8.30 | Named sets of settings | Ollama, LM Studio, TextGen, LocalAI | Missing | 9 |  |
+| 8.30 | Named sets of settings | Ollama, LM Studio, TextGen, LocalAI | Partly | 9 | Sets with a name in the file of `--models` |
 | 8.31 | Watermarks | vLLM, SGLang, TensorRT-LLM, TGI | Missing | 11 |  |
 | 8.32 | Best of several answers (`best_of`) | vLLM, llama.cpp | Works |  | `best_of`, not as a stream |
 | 8.33 | Beam search | vLLM, TensorRT-LLM, CTranslate2 | Missing | 5 |  |
@@ -331,11 +331,11 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 ## 16. Pictures, sound and video
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
-| 16.1 | Pictures in the prompt | llama.cpp, Strata, Basalt, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Ollama, LM Studio, Frink | Missing | 6 | Strata and Basalt do it with models that run here. The PNG and JPEG reader (`engine/pictures`) is built and not used yet |
-| 16.2 | Several picture sizes and limits | llama.cpp, vLLM | Missing | 6 |  |
-| 16.3 | Remembered pictures | vLLM, SGLang, TensorRT-LLM, llama.cpp | Missing | 6 |  |
-| 16.4 | The picture part on another card or the processor | llama.cpp, Strata | Missing | 6 |  |
-| 16.5 | Video in the prompt | llama.cpp, vLLM, SGLang, NInfer | Missing | 6 |  |
+| 16.1 | Pictures in the prompt | llama.cpp, Strata, Basalt, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Ollama, LM Studio, Frink | Partly | 6 | Qwen4 with `--mmproj`, in every form of request and with `--image`. Not yet NemoChonk and Muse Glimmer |
+| 16.2 | Several picture sizes and limits | llama.cpp, vLLM | Partly | 6 | `--image-max-tokens`, for all requests alike. `detail` of a request isn't read |
+| 16.3 | Remembered pictures | vLLM, SGLang, TensorRT-LLM, llama.cpp | Works |  | The rows of the last pictures, up to 256 MB of RAM |
+| 16.4 | The picture part on another card or the processor | llama.cpp, Strata | Works |  | `--mmproj-device auto\|cpu\|N` |
+| 16.5 | Video in the prompt | llama.cpp, vLLM, SGLang, NInfer | Partly | 6 | Qwen4, as frames in vLLM's form (`data:video/jpeg;base64,FRAME,FRAME`) with `fps`. No video files |
 | 16.6 | Sound in the prompt | llama.cpp, vLLM, SGLang, LiteRT-LM | Missing | 6 |  |
 | 16.7 | PDF and office files | Basalt, LM Studio, TextGen, Infernix | Missing | 9 |  |
 | 16.8 | Speech to text | llama.cpp, vLLM, KoboldCpp, LocalAI, mistral.rs | Missing | 6 |  |
@@ -390,12 +390,12 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 20.4 | Page with live numbers | llama.cpp, Basalt, oMLX, Infernix | Works |  | At `/` |
 | 20.5 | Desktop app | LM Studio, Ollama, KoboldCpp, oMLX | Missing | 9 |  |
 | 20.6 | Guided first start | Strata, Ollama, FastLLM | Missing | 9 | The three run scripts have the settings |
-| 20.7 | Check of the computer with advice (`doctor`) | Strata, LocalAI | Missing | 9 |  |
-| 20.8 | Set-up of coding programs (Claude Code, Codex and others) | Ollama, Strata, oMLX | Missing | 9 |  |
-| 20.9 | Settings file and environment variables | llama.cpp, vLLM, KoboldCpp, ExLlamaV3 | Missing | 9 |  |
-| 20.10 | Completion of commands in the shell | llama.cpp | Missing | 9 |  |
-| 20.11 | Run as a background service | Ollama, Strata, oMLX | Missing | 9 |  |
-| 20.12 | List of cards | llama.cpp | Missing | 9 |  |
+| 20.7 | Check of the computer with advice (`doctor`) | Strata, LocalAI | Works |  | `rattlenode doctor` |
+| 20.8 | Set-up of coding programs (Claude Code, Codex and others) | Ollama, Strata, oMLX | Works |  | `rattlenode setup PROGRAM` prints the settings, and changes no file |
+| 20.9 | Settings file and environment variables | llama.cpp, vLLM, KoboldCpp, ExLlamaV3 | Partly | 9 | The file of `--models` has the flags of each model |
+| 20.10 | Completion of commands in the shell | llama.cpp | Works |  | `rattlenode completion bash\|zsh\|fish` |
+| 20.11 | Run as a background service | Ollama, Strata, oMLX | Works |  | `rattlenode service` prints a systemd unit, and installs nothing |
+| 20.12 | List of cards | llama.cpp | Works |  | `rattlenode cards` |
 | 20.13 | Going back, changing and branching a chat | llama.cpp, LM Studio, TextGen, KoboldCpp | Missing | 9 |  |
 | 20.14 | Characters and story tools | KoboldCpp, TextGen | Missing | 9 |  |
 | 20.15 | Questions about own documents (RAG) | LM Studio, LocalAI, TextGen | Missing | 9 |  |
@@ -439,7 +439,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 23.2 | Making smaller number formats (`quantize`) | llama.cpp, ExLlamaV3, MLX-LM, Frink | Missing | 7 |  |
 | 23.3 | Importance matrix | llama.cpp, Frink | Missing | 7 |  |
 | 23.4 | Splitting and joining GGUF files | llama.cpp, Frink | Missing | 7 |  |
-| 23.5 | Showing what is in a model file | llama.cpp, Ollama, Frink | Partly | 7 | A test script does it, the program doesn't |
+| 23.5 | Showing what is in a model file | llama.cpp, Ollama, Frink | Works |  | `rattlenode model MODEL.gguf` |
 | 23.6 | Perplexity and difference to the full model | llama.cpp, Frink, NInfer, ExLlamaV3 | Partly | 9 | A test script does it, the program doesn't |
 | 23.7 | Known quizzes (MMLU, HellaSwag) | llama.cpp, vLLM, MLX-LM | Missing | 9 |  |
 | 23.8 | Speed test in the program | llama.cpp, vLLM, SGLang, TensorRT-LLM | Works |  | `--bench` |
