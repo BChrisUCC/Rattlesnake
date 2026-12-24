@@ -1,5 +1,6 @@
 // Products of packed matrices with vectors, and unpacking for the tests.
 #include "formats.h"
+#include "lanes.h"
 #include "readers.h"
 #include "shim.h"
 
@@ -540,6 +541,8 @@ cudaError_t tensor_multiply(const uint8_t *weights, uint64_t blocks, uint64_t ro
 bool fits_tiles(const Packed *it);
 uint32_t tile_multiply(const uint8_t *weights, const Packed *it, const float *x, float *y, uint64_t count);
 cudaError_t tensor_multiply_q4k(const uint8_t *weights, uint64_t blocks, uint64_t rows, const float *x, float *y, uint64_t count);
+cudaError_t tensor_multiply_runs(uint32_t format, const uint8_t *weights, uint64_t blocks, uint64_t rows, const float *x, float *y, uint64_t count);
+bool has_runs(uint32_t format, uint64_t block_size);
 
 template <int ROWS> static cudaError_t few_q80_of(const uint8_t *w, int blocks, int rows, const float *in, float *out, uint64_t count) {
     const int across = (rows + 4 * ROWS - 1) / (4 * ROWS);
@@ -588,6 +591,9 @@ uint32_t shim_multiply(const Allocation *weights, const Packed *it, const Alloca
     // Tensor Cores are faster from 8 vectors on, and from 5 on for short rows. Without them it goes up to 24, since tiles for 64 vectors are nearly empty then.
     if (aligned_q4k && count > 1 && it->rows > 1024 && (has_tensor(weights->device) ? count < (it->blocks > 16 ? 8 : 5) : count <= 24))
         return few_q4k(w, it->blocks, it->rows, in, out, count, has_tensor(weights->device));
+    // Tensor Cores take 45 to 70% less time than tiles for every format that fits them (tests/gpu:rows speed, 2026-12-24).
+    if (count > 4 && it->rows * count >= 12288 && it->block_len == 256 && it->blocks && (uintptr_t)w % 16 == 0 && has_tensor(weights->device) && has_runs(it->format, it->block_size))
+        return tensor_multiply_runs(it->format, w, it->blocks, it->rows, in, out, count);
     if (aligned_q4k && count > 4 && it->rows * count >= 12288 && has_tensor(weights->device)) return tensor_multiply_q4k(w, it->blocks, it->rows, in, out, count);
     // Tiles pay off with enough work for a launch, but not yet with 16 vectors: Muse Glimmer's blocks took 1.6 times as long as with 15. RATTLE_TILES=0 turns them off, and for tests 1 takes them for small products too.
     static const char *tiles = getenv("RATTLE_TILES");
@@ -661,6 +667,28 @@ uint32_t shim_multiply(const Allocation *weights, const Packed *it, const Alloca
         if (has_tensor(weights->device)) START_ONE(2); else if (it->blocks >= 64) START_ONE(8); else START_ONE(4);
 #undef START_ONE
         return cudaGetLastError();
+    }
+    // Three formats with slow tables gain nothing from 6 vectors on.
+    if (count <= (it->format == 18 || it->format == 21 || it->format == 29 ? 5 : 16) && !wide && it->block_len == 256 && (uintptr_t)w % 16 == 0) {
+        const bool new_card = has_tensor(weights->device);
+#define START_LANES(id, Lane, NEW, OLD)                                                                        \
+    case id:                                                                                                   \
+        if (it->block_size != Lane::size) break;                                                               \
+        return new_card ? lanes<Lane, NEW>(w, it->blocks, it->rows, in, out, count) : lanes<Lane, OLD>(w, it->blocks, it->rows, in, out, count);
+        switch (it->format) {
+            START_LANES(10, Q2Lane, 2, 4)
+            START_LANES(11, Q3Lane, 4, 4)
+            START_LANES(13, Q5Lane, 8, 8)
+            START_LANES(16, GridLane<I2XXS>, 8, 8)
+            START_LANES(17, GridLane<I2XS>, 8, 8)
+            START_LANES(18, GridLane<I3XXS>, 8, 4)
+            START_LANES(19, GridLane<I1S>, 8, 4)
+            START_LANES(21, GridLane<I3S>, 8, 8)
+            START_LANES(22, GridLane<I2S>, 8, 8)
+            START_LANES(23, Q4XLane, 8, 4)
+            START_LANES(29, GridLane<I1M>, 8, 4)
+        }
+#undef START_LANES
     }
 #define START(Format, AT_ONCE, WIDE)                                                                           \
     multiply<Format, AT_ONCE, WIDE><<<dim3(across, (count + AT_ONCE - 1) / AT_ONCE), 256>>>(w, it->blocks, it->rows, in, out, count)

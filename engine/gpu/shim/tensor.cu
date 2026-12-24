@@ -4,6 +4,7 @@
 // written as whole numbers of 24 bits with one scale, and their three bytes are multiplied one after another. So only the 24 bits
 // round, about as FP32 does, and the sums of the runs, which are FP32.
 #include "formats.h"
+#include "lanes.h"
 #include "pairs.h"
 #include "shim.h"
 
@@ -207,6 +208,231 @@ __global__ void tensor_q4k(const uint8_t *__restrict__ weights, int blocks, int 
 #endif
 }
 
+#if TENSOR
+// How a lane reads its 8 weights of a run of 32 as bytes: those from 4 * own on, and those from 16 + 4 * own on. `s` is what one is worth, and
+// `m` is what each half's inputs are taken off with, if LEAST. A half's own scale is multiplied into the bytes, which have room for it.
+__device__ __forceinline__ uint32_t minus(uint32_t a, uint32_t b) { return ((a | 0x80808080u) - (b & 0x7f7f7f7fu)) ^ ((a ^ ~b) & 0x80808080u); }
+__device__ __forceinline__ uint32_t turned(uint32_t sizes, uint32_t signs) {
+    const uint32_t ones = (signs & 15) * 0x00204081u & 0x01010101u;
+    return (sizes ^ ones * 255u) + ones;
+}
+__device__ __forceinline__ uint32_t four(uint64_t eight, int own) { return own & 1 ? (uint32_t)(eight >> 32) : (uint32_t)eight; }
+
+struct Q2Runs {
+    static constexpr int size = 84;
+    static constexpr bool SIGNED = false, LEAST = true;
+    __device__ __forceinline__ static void read(const uint8_t *block, int r, int own, uint32_t *a, float &s, float *m) {
+        const uint32_t *words = (const uint32_t *)block;
+        const uint32_t numbers = words[r >> 1] >> (16 * (r & 1)), both = words[20];
+        s = half_of(both);
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+            a[h] = ((words[4 + 8 * (r >> 2) + own + 4 * h] >> (2 * (r & 3))) & 0x03030303u) * ((numbers >> (8 * h)) & 15);
+            m[h] = half_of(both >> 16) * (float)((numbers >> (8 * h + 4)) & 15);
+        }
+    }
+};
+struct Q3Runs {
+    static constexpr int size = 110;
+    static constexpr bool SIGNED = true, LEAST = false;
+    // A scale's number from -32 to 31 times a weight from -4 to 3 can be 128, but never -129, so the bytes are the products times -1.
+    __device__ __forceinline__ static void read(const uint8_t *block, int r, int own, uint32_t *a, float &s, float *) {
+        s = -half_at(block + 108);
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+            const int number = 2 * r + h, at = 4 * own + 16 * h;
+            const uint32_t bottom = (four_at(block + 96 + (number & 4)) >> (8 * (number & 3) + 4 * (number >> 3))) & 15;
+            const uint32_t top = (four_at(block + 104) >> (8 * (number & 3) + 2 * (number >> 2))) & 3;
+            const int scale = (int)(bottom | top << 4) - 32;
+            const uint32_t size = abs(scale), q = ((four_at(block + 32 + 32 * (r >> 2) + at) >> (2 * (r & 3))) & 0x03030303u) | ((four_at(block + at) >> r) & 0x01010101u) << 2;
+            const uint32_t product = q * size, middle = 4 * size * 0x01010101u;
+            a[h] = scale > 0 ? minus(middle, product) : minus(product, middle);
+        }
+    }
+};
+struct Q5Runs {
+    static constexpr int size = 176;
+    static constexpr bool SIGNED = false, LEAST = true;
+    __device__ __forceinline__ static void read(const uint8_t *block, int r, int own, uint32_t *a, float &s, float *m) {
+        const uint4 head = *(const uint4 *)block;
+        uint32_t scales, mins;
+        six_bits(head, r >> 1, scales, mins);
+        s = half_of(head.x) * (float)byte_of(scales, r & 1);
+        m[0] = m[1] = half_of(head.x >> 16) * (float)byte_of(mins, r & 1);
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+            const int at = 4 * own + 16 * h;
+            a[h] = ((*(const uint32_t *)(block + 48 + 32 * (r >> 1) + at) >> (4 * (r & 1))) & 0x0f0f0f0fu) | ((*(const uint32_t *)(block + 16 + at) >> r) & 0x01010101u) << 4;
+        }
+    }
+};
+struct Q4XRuns {
+    static constexpr int size = 136;
+    static constexpr bool SIGNED = true, LEAST = false;
+    __device__ __forceinline__ static void read(const uint8_t *block, int r, int own, uint32_t *a, float &s, float *) {
+        const uint2 head = *(const uint2 *)block;
+        s = half_of(head.x) * (float)((int)(((head.y >> (4 * r)) & 15) | ((head.x >> (16 + 2 * r)) & 3) << 4) - 32);
+        // Sixteen weights are the lower halves of 16 bytes, and the next ones the upper halves.
+        const uint32_t word = *(const uint32_t *)(block + 8 + 16 * r + 4 * own);
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+            const uint32_t q = word >> (4 * h);
+            a[h] = 0;
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const uint32_t one = (q >> (8 * j)) & 15;
+                a[h] |= (uint32_t)(((one < 8 ? LOW : HIGH) >> (8 * (one & 7))) & 255) << (8 * j);
+            }
+        }
+    }
+    static constexpr uint64_t LOW = 0xf6eaddcfbfad9881ull, HIGH = 0x7159453526190d01ull;
+};
+struct I2XXSRuns {
+    static constexpr int size = 66;
+    static constexpr bool SIGNED = true, LEAST = false;
+    __device__ __forceinline__ static void read(const uint8_t *block, int r, int own, uint32_t *a, float &s, float *) {
+        const uint32_t at = four_at(block + 2 + 8 * r), more = four_at(block + 6 + 8 * r);
+        s = half_at(block) * 0.125f * (float)(2 * (more >> 28) + 1);
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+            const int run = 2 * h + (own >> 1);
+            a[h] = turned(four(IQ2_XXS_GRID[byte_of(at, run)], own), even_signs(more >> (7 * run)) >> (4 * (own & 1)));
+        }
+    }
+};
+struct I3XXSRuns {
+    static constexpr int size = 98;
+    static constexpr bool SIGNED = true, LEAST = false;
+    __device__ __forceinline__ static void read(const uint8_t *block, int r, int own, uint32_t *a, float &s, float *) {
+        const uint32_t more = four_at(block + 66 + 4 * r);
+        s = half_at(block) * 0.25f * (float)(2 * (more >> 28) + 1);
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+            const int run = 2 * h + (own >> 1);
+            a[h] = turned(IQ3_XXS_GRID[block[2 + 8 * r + 4 * h + own]], even_signs(more >> (7 * run)) >> (4 * (own & 1)));
+        }
+    }
+};
+struct I3SRuns {
+    static constexpr int size = 110;
+    static constexpr bool SIGNED = true, LEAST = false;
+    __device__ __forceinline__ static void read(const uint8_t *block, int r, int own, uint32_t *a, float &s, float *) {
+        const uint32_t tops = block[66 + r], signs = four_at(block + 74 + 4 * r);
+        s = half_at(block) * (float)(2 * ((block[106 + (r >> 1)] >> (4 * (r & 1))) & 15) + 1);
+        #pragma unroll
+        for (int h = 0; h < 2; h++) a[h] = turned(IQ3_S_GRID[block[2 + 8 * r + 4 * h + own] | ((tops >> (4 * h + own)) & 1) << 8], signs >> (4 * (4 * h + own)));
+    }
+};
+struct I1SRuns {
+    static constexpr int size = 50;
+    static constexpr bool SIGNED = true, LEAST = false;
+    __device__ __forceinline__ static void read(const uint8_t *block, int r, int own, uint32_t *a, float &s, float *) {
+        const uint32_t more = two_at(block + 34 + 2 * r);
+        s = half_at(block) * 0.125f * (float)(2 * ((more >> 12) & 7) + 1);
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+            const int run = 2 * h + (own >> 1);
+            const uint32_t t = four(IQ1_GRID[block[2 + 4 * r + run] | ((more >> (3 * run)) & 7) << 8], own), down = (t >> 7) & 0x01010101u, up = t & ~down & 0x01010101u;
+            // From 128 plus or minus 9 back to a signed byte.
+            a[h] = (0x80808080u + 8 * up - 8 * down + (more >> 15 ? -0x01010101u : 0x01010101u)) ^ 0x80808080u;
+        }
+    }
+};
+#else
+#define EMPTY(Name) struct Name { static constexpr int size = 1; };
+EMPTY(Q2Runs) EMPTY(Q3Runs) EMPTY(Q5Runs) EMPTY(Q4XRuns) EMPTY(I2XXSRuns) EMPTY(I3XXSRuns) EMPTY(I3SRuns) EMPTY(I1SRuns)
+#endif
+
+// `tensor_q4k` for the other formats of 256 weights a block that fit: the weights of a run of 32 have to be bytes times one scale.
+template <typename Runs, int WARPS, int EIGHTS>
+__global__ void tensor_runs(const uint8_t *__restrict__ weights, int blocks, int rows, const float *__restrict__ x, float *__restrict__ y, int count) {
+#if TENSOR
+    __shared__ uint32_t bytes[EIGHTS][3][WARPS][8][8];
+    __shared__ float4 scales[EIGHTS][WARPS][8]; // what a whole number is worth, and the sums of the run's two halves
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, group = lane / 4, own = lane % 4, runs = blocks * 8;
+    const int first = blockIdx.y * 8 * EIGHTS, row = (blockIdx.x * WARPS + warp) * 16 + group;
+    const size_t size = (size_t)blocks * Runs::size;
+    const uint8_t *of[2] = {weights + min(row, rows - 1) * size, weights + min(row + 8, rows - 1) * size};
+    float sums[EIGHTS][4] = {};
+    for (int start = 0; start < runs; start += WARPS) {
+        int mine = start + warp;
+        #pragma unroll
+        for (int e = 0; e < EIGHTS; e++) {
+            int vector = first + 8 * e + group;
+            float v[8] = {};
+            if (vector < count) {
+                const float4 *in = (const float4 *)(x + (size_t)vector * blocks * 256 + mine * 32 + own * 8);
+                float4 p = in[0], q = in[1];
+                v[0] = p.x; v[1] = p.y; v[2] = p.z; v[3] = p.w; v[4] = q.x; v[5] = q.y; v[6] = q.z; v[7] = q.w;
+            }
+            uint32_t top = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; i++) top = max(top, __float_as_uint(v[i]) & 0x7fffffffu);
+            top = max(top, __shfl_xor_sync(0xffffffffu, top, 1));
+            top = max(top, __shfl_xor_sync(0xffffffffu, top, 2));
+            float most = __uint_as_float(top), inverse = most > 1e-30f ? WHOLE / most : 0.0f;
+            uint32_t parts[3][2] = {};
+            int all = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                int whole = __float2int_rn(v[i] * inverse);
+                all += whole;
+                #pragma unroll
+                for (int part = 0; part < 3; part++) parts[part][i / 4] |= (((uint32_t)whole >> (8 * part)) & 255) << (8 * (i % 4));
+            }
+            #pragma unroll
+            for (int part = 0; part < 3; part++) {
+                bytes[e][part][warp][group][2 * own] = parts[part][0];
+                bytes[e][part][warp][group][2 * own + 1] = parts[part][1];
+            }
+            all += __shfl_xor_sync(0xffffffffu, all, 1);
+            const int other = __shfl_xor_sync(0xffffffffu, all, 2);
+            float worth = most > 1e-30f ? most / WHOLE : top > 0x7f800000u ? most : 0.0f;
+            if (own == 0) scales[e][warp][group] = make_float4(worth, worth * (float)all, worth * (float)other, 0.0f);
+        }
+        __syncthreads();
+        const uint8_t *up = of[0] + (size_t)(start / 8) * Runs::size, *down = of[1] + (size_t)(start / 8) * Runs::size;
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            uint32_t p[2], q[2];
+            float s[2], m[2][2] = {};
+            Runs::read(up, r, own, p, s[0], m[0]);
+            Runs::read(down, r, own, q, s[1], m[1]);
+            const uint32_t a[4] = {p[0], q[0], p[1], q[1]};
+            #pragma unroll
+            for (int e = 0; e < EIGHTS; e++) {
+                int c[4] = {}, high[4];
+                uint32_t b0 = bytes[e][2][r][group][own], b1 = bytes[e][2][r][group][own + 4];
+                if (Runs::SIGNED) MMA(s8, "s8"); else MMA(u8, "s8");
+                #pragma unroll
+                for (int i = 0; i < 4; i++) { high[i] = c[i]; c[i] = 0; }
+                b0 = bytes[e][1][r][group][own]; b1 = bytes[e][1][r][group][own + 4];
+                if (Runs::SIGNED) MMA(s8, "u8"); else MMA(u8, "u8");
+                #pragma unroll
+                for (int i = 0; i < 4; i++) c[i] *= 256;
+                b0 = bytes[e][0][r][group][own]; b1 = bytes[e][0][r][group][own + 4];
+                if (Runs::SIGNED) MMA(s8, "u8"); else MMA(u8, "u8");
+                #pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    const float4 one = scales[e][r][2 * own + i % 2];
+                    const float whole = fmaf((float)high[i], 65536.0f, (float)c[i]);
+                    if (Runs::LEAST) sums[e][i] = fmaf(-m[i / 2][0], one.y, fmaf(-m[i / 2][1], one.z, sums[e][i]));
+                    sums[e][i] = fmaf(s[i / 2] * one.x, whole, sums[e][i]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int e = 0; e < EIGHTS; e++)
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            int vector = first + 8 * e + 2 * own + i % 2, to = i < 2 ? row : row + 8;
+            if (vector < count && to < rows) y[(size_t)vector * rows + to] = sums[e][i];
+        }
+#endif
+}
+
 // Whether the card has Tensor Cores for whole numbers. The variable RATTLE_TENSOR=0 turns them off, to compare.
 bool has_tensor(int device) {
     static int known[8];
@@ -235,4 +461,29 @@ cudaError_t tensor_multiply_q4k(const uint8_t *weights, uint64_t blocks, uint64_
     if (many) tensor_q4k<8, 4><<<dim3(across, (count + 31) / 32), 256>>>(weights, blocks, rows, x, y, count);
     else tensor_q4k<8, 1><<<dim3(across, (count + 7) / 8), 256>>>(weights, blocks, rows, x, y, count);
     return cudaGetLastError();
+}
+
+
+#define FOR_RUNS(format, WITH)                                                                                 \
+    switch (format) {                                                                                          \
+        case 10: WITH(Q2Runs) case 11: WITH(Q3Runs) case 13: WITH(Q5Runs) case 16: WITH(I2XXSRuns) case 18: WITH(I3XXSRuns) \
+        case 19: WITH(I1SRuns) case 21: WITH(I3SRuns) case 23: WITH(Q4XRuns)                                   \
+    }
+template <typename Runs>
+static cudaError_t start_runs(const uint8_t *weights, uint64_t blocks, uint64_t rows, const float *x, float *y, uint64_t count) {
+    bool many = count > 16 && (rows + 127) / 128 * ((count + 31) / 32) >= 47;
+    uint32_t across = (rows + 127) / 128;
+    if (many) tensor_runs<Runs, 8, 4><<<dim3(across, (count + 31) / 32), 256>>>(weights, blocks, rows, x, y, count);
+    else tensor_runs<Runs, 8, 1><<<dim3(across, (count + 7) / 8), 256>>>(weights, blocks, rows, x, y, count);
+    return cudaGetLastError();
+}
+cudaError_t tensor_multiply_runs(uint32_t format, const uint8_t *weights, uint64_t blocks, uint64_t rows, const float *x, float *y, uint64_t count) {
+#define START(Runs) return start_runs<Runs>(weights, blocks, rows, x, y, count);
+    FOR_RUNS(format, START)
+#undef START
+    return cudaErrorInvalidValue;
+}
+bool has_runs(uint32_t format, uint64_t block_size) {
+    static const uint64_t sizes[24] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 84, 110, 0, 176, 0, 0, 66, 0, 98, 50, 0, 110, 0, 136};
+    return format < 24 && sizes[format] && sizes[format] == block_size;
 }
