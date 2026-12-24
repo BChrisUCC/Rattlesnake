@@ -2,7 +2,7 @@
 //! The pass through all blocks, on one or more cards.
 
 use crate::arrange::arrange;
-use crate::block::{Attention, CardError, Loader, Mixer, Recurrent, State, Table, get};
+use crate::block::{Attention, CardError, Loader, Mixer, REDO, Recurrent, State, Table, get};
 use crate::cached::{Cached, Source};
 use crate::elastic::{self, Elastic, Stretch};
 use crate::grouped::{FEW_TOKENS, FROM, moves};
@@ -84,6 +84,9 @@ pub struct CardSequence {
     /// The tokens before, and the inputs of the table's convolution.
     before: Vec<u32>,
     recent: Buffer,
+    /// What the last short pass changed `recent` with, and that pass's tokens.
+    inputs: Buffer,
+    last: Vec<u32>,
     /// For how many tokens there is memory on the elastic cards.
     held: usize,
 }
@@ -313,8 +316,39 @@ impl Cards {
             states,
             before: vec![config.table_end; config.ngram - 1],
             recent: Buffer::floats(table_device, (frames * config.hidden * config.streams) as u64)?,
+            inputs: Buffer::floats(table_device, (REDO * config.hidden * config.streams) as u64)?,
+            last: Vec::with_capacity(REDO),
             held: 0,
         })
+    }
+
+    /// Goes on from a snapshot with the first tokens of the pass that came after it, from what the blocks still have of that pass.
+    #[unconfined]
+    fn redo(&mut self, model: &Model, sequence: &mut CardSequence, tokens: &[u32]) -> Result<(), CardError> {
+        let config = &self.config;
+        let (n, before) = (tokens.len(), sequence.tokens);
+        for card in 0..self.scratch.len() {
+            set_turns(config, model, before, n, &mut self.scratch[card], &mut self.rooms[0])?;
+        }
+        for (block, state) in self.blocks.iter().zip(&sequence.states) {
+            let s = &self.scratch[block.card];
+            if let Some(table) = &block.table { table.remember(config, &s.gates, &sequence.recent, &sequence.inputs, n)?; }
+            match (&block.memory, state) {
+                (Memory::Recurrent(layer), State::Recurrent { recent, memory, inputs, rates }) => {
+                    layer.remember(config, [&s.qkv, &s.wide], [recent, memory], [inputs, rates], n)?
+                }
+                (Memory::Attention(layer), State::Attention { groups, sums, news, .. }) => {
+                    layer.remember(config, &s.group_turns, [groups, sums], news, self.context, n, before)?
+                }
+                _ => return Err(CardError::Place("a block's state")),
+            }
+        }
+        for &token in tokens {
+            sequence.before.push(token);
+            sequence.before.remove(0);
+        }
+        sequence.tokens += n;
+        Ok(())
     }
 
     /// The scores that the last `read` made.
@@ -330,6 +364,7 @@ impl Cards {
             return Err(CardError::TooLong);
         }
         let end = sequence.tokens + tokens.len();
+        sequence.last.clear();
         self.fit(sequence, end)?;
         if tokens.len() > 1 {
             // A single token's few rows are faster without the hint's own calls.
@@ -373,7 +408,7 @@ impl Cards {
             card = self.blocks[first].card;
             let many = self.blocks[first..].iter().take_while(|block| block.card == card).count();
             set_turns(config, model, before, n, &mut self.scratch[card], room)?;
-            is_normed = run(&fixed, &mut self.blocks[first..first + many], first, &sequence.states[first..first + many], &sequence.recent, &mut self.scratch[card], room,
+            is_normed = run(&fixed, &mut self.blocks[first..first + many], first, &mut sequence.states[first..first + many], [&sequence.recent, &sequence.inputs], &mut self.scratch[card], room,
                 counts, Some(&mut *workers), trace, n, before, wanted > 0)?;
             first += many;
             if first < self.blocks.len() {
@@ -382,6 +417,8 @@ impl Cards {
             }
         }
         sequence.tokens += n;
+        sequence.last.clear();
+        if n <= REDO { sequence.last.extend_from_slice(tokens); }
         if wanted == 0 {
             return Ok(());
         }
@@ -402,14 +439,14 @@ impl Cards {
         let fixed = Fixed { config, last: &self.last, kept: self.kept, context: self.context };
         let (near, far) = (self.blocks[0].card, self.blocks[cut].card);
         let (near_blocks, far_blocks) = self.blocks.split_at_mut(cut);
-        let (near_states, far_states) = sequence.states.split_at(cut);
+        let (near_states, far_states) = sequence.states.split_at_mut(cut);
         // There are two cards, and the blocks use both.
         let (low, high) = self.scratch.split_at_mut(1);
         let (near_scratch, far_scratch) = if near < far { (&mut low[0], &mut high[0]) } else { (&mut high[0], &mut low[0]) };
         let (low, high) = self.rooms.split_at_mut(1);
         let (near_room, far_room) = (&mut low[0], &mut high[0]);
         let (last, output, scores, made, vocabulary) = (&self.last, &self.output, &mut self.scores, &mut self.made, self.vocabulary);
-        let (recent, earlier) = (&sequence.recent, &mut sequence.before);
+        let (recent, earlier) = ([&sequence.recent, &sequence.inputs], &mut sequence.before);
         let (mut near_counts, mut far_counts) = (Counts::default(), Counts::default());
         let start = sequence.tokens;
         let mut before = start;
@@ -514,7 +551,7 @@ fn set_turns(config: &Config, model: &Model, before: usize, n: usize, scratch: &
 /// Without `workers`, the card has to do all of the work. The result says whether the last mixer's norm is done too.
 #[unconfined]
 fn run(
-    fixed: &Fixed, blocks: &mut [Block], first: usize, states: &[State], recent_inputs: &Buffer, s: &mut Scratch, room: &mut Room, counts: &mut Counts,
+    fixed: &Fixed, blocks: &mut [Block], first: usize, states: &mut [State], [recent_inputs, table_inputs]: [&Buffer; 2], s: &mut Scratch, room: &mut Room, counts: &mut Counts,
     workers: Option<&mut Workers>, trace: &mut impl Trace, n: usize, before: usize, last: bool,
 ) -> Result<bool, CardError> {
     let mut workers = workers;
@@ -535,7 +572,7 @@ fn run(
         let number = first + at;
         if let Some(table) = &block.table {
             put_floats(&mut s.found, &room.found, &mut room.bytes)?;
-            table.run(config, s, recent_inputs, n)?;
+            table.run(config, s, recent_inputs, table_inputs, n)?;
             if watches { trace.see(0, number, "ple/out", &get(&s.gated, n * wide)?); }
             layers::add(&s.streams, &s.gated, (n * wide) as u32)?;
         }
@@ -546,10 +583,10 @@ fn run(
             trace.see(0, number, "hc_attn/out", &get(&s.x, n * config.hidden)?);
             trace.see(0, number, "hc_attn/inject", &get(&s.shares, n * config.streams)?);
         }
-        match (&block.memory, &states[at]) {
-            (Memory::Recurrent(layer), State::Recurrent { recent, memory }) => layer.run(config, s, recent, memory, n)?,
-            (Memory::Attention(layer), State::Attention { keys, values, groups, sums }) => {
-                layer.run(config, s, [keys, values, groups, sums], fixed.kept, fixed.context, n, before)?
+        match (&block.memory, &mut states[at]) {
+            (Memory::Recurrent(layer), State::Recurrent { recent, memory, inputs, rates }) => layer.run(config, s, [recent, memory], inputs, rates, n)?,
+            (Memory::Attention(layer), State::Attention { keys, values, groups, sums, news }) => {
+                layer.run(config, s, [keys, values, groups, sums], news, fixed.kept, fixed.context, n, before)?
             }
             _ => panic!("a block has another kind of state"),
         }
@@ -683,6 +720,7 @@ impl Engine for Qwen4 {
     fn go_back(&self, sequence: &mut CardSequence, mark: &Mark) -> Result<(), CardError> {
         saved::go_back(&sequence.pieces(&self.cards.config, self.cards.kept).0, mark)?;
         sequence.tokens = mark.tokens;
+        sequence.last.clear();
         sequence.before.clear();
         sequence.before.extend_from_slice(&mark.before);
         Ok(())
@@ -697,9 +735,23 @@ impl Engine for Qwen4 {
     fn snap_restore(&self, sequence: &mut CardSequence, snap: &Snap) -> Result<(), CardError> {
         saved::snap_restore(snap, &sequence.pieces(&self.cards.config, self.cards.kept).0)?;
         sequence.tokens = snap.tokens;
+        sequence.last.clear();
         sequence.before.clear();
         sequence.before.extend_from_slice(&snap.before);
         Ok(())
+    }
+
+    fn cuts(&self) -> bool { true }
+
+    #[unconfined]
+    fn keep_first(&mut self, sequence: &mut CardSequence, snap: &Snap, tokens: usize) -> Result<bool, CardError> {
+        // One pass has to have read all tokens since the snapshot.
+        if tokens == 0 || tokens > sequence.last.len() || snap.tokens + sequence.last.len() != sequence.tokens { return Ok(false); }
+        if tokens == sequence.last.len() { return Ok(true); }
+        let kept: Vec<u32> = sequence.last[..tokens].to_vec();
+        self.snap_restore(sequence, snap)?;
+        self.cards.redo(&self.model, sequence, &kept)?;
+        Ok(true)
     }
 
     #[unconfined]

@@ -233,10 +233,13 @@ pub struct Attention {
     indexer_both: Option<Matrix>,
 }
 
-/// What a block remembers of a text.
+/// After a pass of so many tokens or fewer, a text can forget the last ones without reading the others again. A draft of 8 tokens has one before it.
+pub const REDO: usize = 9;
+
+/// What a block remembers of a text. `inputs`, `rates` and `news` are what the last short pass changed `recent`, `memory` and `sums` with.
 pub enum State {
-    Recurrent { recent: Buffer, memory: Buffer },
-    Attention { keys: Buffer, values: Buffer, groups: Buffer, sums: Buffer },
+    Recurrent { recent: Buffer, memory: Buffer, inputs: Buffer, rates: Buffer },
+    Attention { keys: Buffer, values: Buffer, groups: Buffer, sums: Buffer, news: Buffer },
 }
 
 impl State {
@@ -245,9 +248,10 @@ impl State {
         let size = config.state_size;
         let floats = if recurrent {
             config.kernel * (2 * config.key_heads + config.value_heads) * size + config.value_heads * size * size
+                + REDO * (2 * (config.key_heads + config.value_heads) * size + 2 * config.value_heads)
         } else {
             let row: u32 = kept.iter().map(|kept| kept.words(config.head_size as u32)).sum();
-            config.kv_heads * context * row as usize + (context / config.group + 1) * config.indexer_size
+            config.kv_heads * context * row as usize + (context / config.group + 1 + REDO) * config.indexer_size
         };
         floats as u64 * 4
     }
@@ -262,6 +266,8 @@ impl State {
             return Ok(State::Recurrent {
                 recent: floats(config.kernel * wide)?,
                 memory: floats(config.value_heads * size * size)?,
+                inputs: floats(REDO * 2 * (config.key_heads + config.value_heads) * size)?,
+                rates: floats(REDO * 2 * config.value_heads)?,
             });
         }
         let cache = config.kv_heads * context;
@@ -271,14 +277,15 @@ impl State {
             values: rows(cache * row(1))?,
             groups: rows(context / config.group * config.indexer_size)?,
             sums: floats(config.indexer_size)?,
+            news: floats(REDO * config.indexer_size)?,
         })
     }
 
     /// What changes in place, and what has a row for each token or group.
     pub fn pieces<'a>(&'a self, config: &Config, kept: [Kept; 2], fixed: &mut Vec<&'a Buffer>, rows: &mut Vec<Rows<'a>>) {
         match self {
-            State::Recurrent { recent, memory } => fixed.extend([recent, memory]),
-            State::Attention { keys, values, groups, sums } => {
+            State::Recurrent { recent, memory, .. } => fixed.extend([recent, memory]),
+            State::Attention { keys, values, groups, sums, .. } => {
                 fixed.push(sums);
                 let row = |which: usize| kept[which].words(config.head_size as u32) as usize * 4;
                 rows.push(Rows { buffer: keys, heads: config.kv_heads, bytes: row(0), group: 1 });
@@ -304,17 +311,22 @@ impl Recurrent {
         })
     }
 
-    /// From `x` to `y`.
-    pub fn run(&self, config: &Config, s: &mut Scratch, recent: &Buffer, memory: &Buffer, n: usize) -> Result<(), CardError> {
-        let (tokens, keys, values, size) = (n as u32, config.key_heads as u32, config.value_heads as u32, config.state_size as u32);
-        self.input.multiply(&s.x, 0, &mut s.projected, 0, n as u64)?;
-        self.rates.multiply(&s.x, 0, &mut s.rates, 0, n as u64)?;
-        let stride = (2 * keys + 2 * values) * size;
-        layers::convolve(&s.projected, recent, &self.conv, &s.qkv, stride, tokens, (2 * keys + values) * size, config.kernel as u32, 1)?;
-        layers::delta(
-            &s.qkv, &s.projected, &s.rates, memory, &self.fade, &self.bias, &self.norm, &s.wide, tokens, keys, values, size, config.epsilon,
-        )?;
+    /// From `x` to `y`. A short pass leaves in `inputs` and `rates` what `remember` needs.
+    pub fn run(&self, config: &Config, s: &mut Scratch, [recent, memory]: [&Buffer; 2], inputs: &mut Buffer, rates: &mut Buffer, n: usize) -> Result<(), CardError> {
+        let (inputs, rates) = if n <= REDO { (inputs, rates) } else { (&mut s.projected, &mut s.rates) };
+        self.input.multiply(&s.x, 0, inputs, 0, n as u64)?;
+        self.rates.multiply(&s.x, 0, rates, 0, n as u64)?;
+        self.remember(config, [&s.qkv, &s.wide], [recent, memory], [inputs, rates], n)?;
         self.output.multiply(&s.wide, 0, &mut s.y, 0, n as u64)?;
+        Ok(())
+    }
+
+    /// Changes `recent` and `memory` with the first `n` tokens' inputs. The tokens follow each other, so later ones don't change what earlier ones do.
+    pub fn remember(&self, config: &Config, [qkv, out]: [&Buffer; 2], [recent, memory]: [&Buffer; 2], [inputs, rates]: [&Buffer; 2], n: usize) -> Result<(), CardError> {
+        let (tokens, keys, values, size) = (n as u32, config.key_heads as u32, config.value_heads as u32, config.state_size as u32);
+        let stride = (2 * keys + 2 * values) * size;
+        layers::convolve(inputs, recent, &self.conv, qkv, stride, tokens, (2 * keys + values) * size, config.kernel as u32, 1)?;
+        layers::delta(qkv, inputs, rates, memory, &self.fade, &self.bias, &self.norm, out, tokens, keys, values, size, config.epsilon)?;
         Ok(())
     }
 }
@@ -343,7 +355,10 @@ impl Attention {
     }
 
     /// From `x` to `y`, after `before` tokens.
-    pub fn run(&self, config: &Config, s: &mut Scratch, state: [&Buffer; 4], kept: [Kept; 2], context: usize, n: usize, before: usize) -> Result<(), CardError> {
+    /// A short pass leaves in `news` what `remember` needs.
+    pub fn run(
+        &self, config: &Config, s: &mut Scratch, state: [&Buffer; 4], news: &mut Buffer, kept: [Kept; 2], context: usize, n: usize, before: usize,
+    ) -> Result<(), CardError> {
         let [keys, values, groups, sums] = state;
         let (tokens, at, many, capacity) = (n as u32, before as u32, n as u64, context as u32);
         let (size, kv, pairs, group) = (config.head_size as u32, config.kv_heads as u32, (config.rope_size / 2) as u32, config.group as u32);
@@ -369,9 +384,10 @@ impl Attention {
                 (&s.indexer_queries, small_heads as u64 * small as u64)
             }
             _ => {
+                let news = if n <= REDO { news } else { &mut s.indexer_keys };
                 self.indexer_queries.multiply(&s.x, 0, &mut s.indexer_queries, 0, many)?;
-                self.indexer_keys.multiply(&s.x, 0, &mut s.indexer_keys, 0, many)?;
-                (&s.indexer_keys, 0)
+                self.indexer_keys.multiply(&s.x, 0, news, 0, many)?;
+                (&*news, 0)
             }
         };
         layers::turn(&s.keys, &self.key_norm, &s.turns, tokens, kv, size, pairs, 0, config.epsilon)?;
@@ -388,6 +404,15 @@ impl Attention {
             group, most as u32, chunks as u32, 1, kept,
         )?;
         self.output.multiply(&s.wide, 0, &mut s.y, 0, many)?;
+        Ok(())
+    }
+
+    /// Changes `groups` and `sums` with the first `n` tokens of the last short pass, which had more than one. Keys and values need nothing.
+    pub fn remember(&self, config: &Config, turns: &Buffer, [groups, sums]: [&Buffer; 2], news: &Buffer, context: usize, n: usize, before: usize) -> Result<(), CardError> {
+        let (size, pairs, group) = (config.indexer_size as u32, (config.rope_size / 2) as u32, config.group as u32);
+        layers::group_keys(
+            news, 0, &self.indexer_key_norm, turns, groups, sums, n as u32, before as u32, size, pairs, group, (context / config.group) as u32, config.epsilon,
+        )?;
         Ok(())
     }
 }
@@ -418,17 +443,25 @@ impl Table {
 
     /// From the rows in `found` and the streams to `gated`.
     /// Reuses `gates`, `normed`, `y`, and `other`, which are all dead before `before_memory.run`.
-    pub fn run(&self, config: &Config, s: &mut Scratch, recent: &Buffer, n: usize) -> Result<(), CardError> {
+    /// A short pass leaves in `inputs` what `remember` needs.
+    pub fn run(&self, config: &Config, s: &mut Scratch, recent: &Buffer, inputs: &Buffer, n: usize) -> Result<(), CardError> {
+        let inputs = if n <= REDO { inputs } else { &s.other };
         let (tokens, streams, hidden) = (n as u32, config.streams as u32, config.hidden as u32);
         self.key.multiply(&s.found, 0, &mut s.gates, 0, n as u64)?;
         self.value.multiply(&s.found, 0, &mut s.y, 0, n as u64)?;
         layers::norm(&s.gates, &self.key_norm, &s.gates, tokens, streams, hidden, config.epsilon)?;
         layers::norm(&s.streams, &self.query_norm, &s.normed, tokens, streams, hidden, config.epsilon)?;
         layers::table_gate(&s.gates, &s.normed, &s.y, &s.gated, tokens, streams, hidden)?;
-        layers::norm(&s.gated, &self.conv_norm, &s.other, tokens, streams, hidden, config.epsilon)?;
-        let wide = streams * hidden;
-        layers::convolve(&s.other, recent, &self.conv, &s.gates, wide, tokens, wide, config.table_kernel as u32, config.ngram as u32)?;
-        layers::add(&s.gated, &s.gates, tokens * wide)?;
+        layers::norm(&s.gated, &self.conv_norm, inputs, tokens, streams, hidden, config.epsilon)?;
+        self.remember(config, &s.gates, recent, inputs, n)?;
+        layers::add(&s.gated, &s.gates, tokens * streams * hidden)?;
+        Ok(())
+    }
+
+    /// Changes `recent` with the first `n` tokens' inputs.
+    pub fn remember(&self, config: &Config, out: &Buffer, recent: &Buffer, inputs: &Buffer, n: usize) -> Result<(), CardError> {
+        let wide = (config.streams * config.hidden) as u32;
+        layers::convolve(inputs, recent, &self.conv, out, wide, n as u32, wide, config.table_kernel as u32, config.ngram as u32)?;
         Ok(())
     }
 }

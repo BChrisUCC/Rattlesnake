@@ -111,6 +111,9 @@ fn run<E: Engine>(paths: &[String], args: &[String]) -> Result<(), CardError> {
     };
     let mut top = File::create(&format!("{}/top.txt", args[5])).unwrap();
     let quick = std::env::var("SCORES").as_deref() == Ok("only");
+    // WRONG=2 ends each pass with 2 wrong tokens, which the model then forgets, so FEED and WRONG are 9 together at most.
+    let wrong: usize = std::env::var("WRONG").map_or(0, |text| text.parse().unwrap());
+    let mut snap = None;
     let (mut reads, mut passes) = (0.0f64, 0u32);
     // TIMER=1 prints how long each part of a pass takes. The parts wait for the cards then, so the whole is slower.
     if std::env::var_os("TIMER").is_some() { cards.counts().time(); }
@@ -121,11 +124,18 @@ fn run<E: Engine>(paths: &[String], args: &[String]) -> Result<(), CardError> {
         for (part, tokens) in text.chunks(feed).enumerate() {
             let before = Instant::now();
             // SCORES=only writes top.txt alone, and the pass goes its fast way.
-            if quick { cards.read(&mut workers, &mut sequence, tokens, true, &mut Nothing).unwrap(); } else { cards.read(&mut workers, &mut sequence, tokens, true, &mut files).unwrap(); }
+            if wrong > 0 {
+                // As if the pass had a draft of which the last tokens are wrong. The model then has to forget them.
+                cards.snap_save(&sequence, &mut snap).unwrap();
+                let mut drafted = tokens.to_vec();
+                drafted.extend(text.iter().rev().take(wrong));
+                cards.read(&mut workers, &mut sequence, &drafted, true, &mut Nothing).unwrap();
+                assert!(cards.keep_first(&mut sequence, snap.as_ref().unwrap(), tokens.len()).unwrap());
+            } else if quick { cards.read(&mut workers, &mut sequence, tokens, true, &mut Nothing).unwrap(); } else { cards.read(&mut workers, &mut sequence, tokens, true, &mut files).unwrap(); }
             reads += before.elapsed().as_secs_f64();
             passes += 1;
             let scores = cards.scores();
-            for (i, scores) in scores.chunks_exact(words).enumerate() {
+            for (i, scores) in scores.chunks_exact(words).take(tokens.len()).enumerate() {
                 let next = text.get(part * feed + i + 1).copied();
                 top.write_all(describe(scores, next).as_bytes()).unwrap();
             }
