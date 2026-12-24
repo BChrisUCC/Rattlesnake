@@ -2,10 +2,11 @@
 #![dialect(Rust)]
 //! `rattlenode`: answers one prompt, or serves OpenAI's and Anthropic's interfaces on this computer.
 
-use cards::{Engine, Kept, MuseGlimmer, NemoChonk, Qwen4, Split};
+use cards::{Engine, Kept, MuseGlimmer, NemoChonk, Place, Qwen4, Split, Wish};
 use chat::{Effort, Message, Role};
 use compute::Workers;
 use host::{HostMuseGlimmer, HostNemoChonk, HostQwen4};
+use planner::Plan;
 use sampling::{Nudges, Settings};
 use serve::{Constraint, Disk, Draft, End, Event, Family, Job, Keeping, Limits, Numbers, Order, Output, Piece, Speaker, TextsAsk, ToolSpec, Wanted, Wishes, Work, events, listen, work_with_draft};
 use shards::Files;
@@ -47,7 +48,12 @@ rattlenode --models FILE [options]               serves several models, one at a
                           answer now (an empty one for none)
       --backend B         auto, cuda or cpu (default auto: the cards, if there are any)
       --gpu N             only this card
-      --ctx-size N        the most tokens in a text, a multiple of 128 (default 8192)
+      --show-plan         shows where the parts of the model would go, without loading it
+      --first-blocks N    so many of the model's blocks on the first of two cards (default: what should be fastest)
+      --slots N           at most N experts of each block on its card
+      --spare-mib N       leaves so much memory of each card free for other programs
+      --ctx-size N        the most tokens in a text, a multiple of 128 (default 8192), or auto: as many as the model knows and the memory
+                          holds, if writing should be at most a tenth slower than with 8192
       --cache-type-k, --cache-type-v TYPE
                           f32, f16 or q8_0: how the cards keep the keys and values of earlier tokens (default f32)
       --batch-size N      tokens read at once (default 1024)
@@ -113,6 +119,12 @@ struct Options {
     backend: String,
     gpu: Option<i32>,
     context: usize,
+    /// The context is chosen from the free memory.
+    chooses: bool,
+    shows_plan: bool,
+    first_blocks: Option<usize>,
+    slots: Option<usize>,
+    spare: u64,
     batch: usize,
     ram: Option<u64>,
     cache: u64,
@@ -167,7 +179,7 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 
 fn options() -> Options {
     let mut out = Options {
-        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, saves: None, saves_most: 20 << 30, order: Order::LongestUnused, prompt_cache: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
+        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, chooses: false, shows_plan: false, first_blocks: None, slots: None, spare: 0, batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, saves: None, saves_most: 20 << 30, order: Order::LongestUnused, prompt_cache: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
         serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None, models: None, unload_after: None,
     };
     // A key in the environment isn't seen in the list of programs, as one on the command line would be.
@@ -183,6 +195,7 @@ fn options() -> Options {
             "--raw" => { out.raw = true; continue; }
             "--chat" => { out.chats = true; continue; }
             "--serve" => { out.serves = true; continue; }
+            "--show-plan" => { out.shows_plan = true; continue; }
             "--no-warmup" => { out.warms = false; continue; }
             "--end-with-stdin" => { out.watches_input = true; continue; }
             "--ignore-eos" => { out.endless = true; continue; }
@@ -216,6 +229,10 @@ fn options() -> Options {
             "--seed" => out.seed = Some(parsed(&name, value)),
             "--backend" => out.backend = value,
             "--gpu" => out.gpu = Some(parsed(&name, value)),
+            "--first-blocks" => out.first_blocks = Some(parsed(&name, value)),
+            "--slots" => out.slots = Some(parsed(&name, value)),
+            "--spare-mib" => out.spare = parsed::<u64>(&name, value).saturating_mul(1 << 20),
+            "--ctx-size" if value == "auto" => out.chooses = true,
             "--ctx-size" => out.context = parsed(&name, value),
             "--batch-size" => out.batch = parsed(&name, value),
             "--ram-gib" => out.ram = Some(parsed::<u64>(&name, value).saturating_mul(1 << 30)),
@@ -280,7 +297,7 @@ fn options() -> Options {
     if out.cache_disk_most.is_some() && out.cache_disk.is_none() { stop("--cache-disk-gib needs --cache-disk"); }
     if out.cache_disk_most == Some(0) { stop("--cache-disk-gib has to be at least 1"); }
     if out.raw && out.think_most.is_some() { stop("--think-most doesn't go with --raw"); }
-    if !out.serves && !out.chats && out.prompt.is_none() && out.bench.is_none() {
+    if !out.serves && !out.chats && !out.shows_plan && out.prompt.is_none() && out.bench.is_none() {
         if std::io::stdin().is_terminal() { stop("give a prompt with -p or -f or through a pipe, or --chat, or --serve. See --help"); }
         let mut text = String::new();
         if std::io::stdin().read_to_string(&mut text).is_err() { stop("what came through the pipe isn't text"); }
@@ -420,9 +437,95 @@ fn watch(ending: Arc<AtomicBool>, watches_input: bool) {
     });
 }
 
+/// The longest text that the model was trained with, as its file says.
+fn trained(paths: &[String]) -> usize {
+    let Ok(files) = Files::open(paths) else { return 0 };
+    let file = files.header();
+    let Some(name) = file.text(b"general.architecture") else { return 0 };
+    let key = format!("{}.context_length", String::from_utf8_lossy(file.bytes_if_in(name).unwrap_or(b"")));
+    file.number(key.as_bytes()).unwrap_or(0).min(1 << 20) as usize
+}
+
+fn split_of(options: &Options) -> Split {
+    Split::Planned(Wish { only: options.gpu, first: options.first_blocks, slots: options.slots, spare: options.spare })
+}
+
+/// The RAM that the model may take.
+fn ram_for(options: &Options) -> u64 {
+    let ram = options.ram.unwrap_or_else(|| cpu::available_memory().unwrap_or(0).saturating_sub(4 << 30));
+    ram.saturating_sub(if options.serves || options.chats || options.prompt_cache.is_some() { options.cache } else { 0 })
+}
+
+type Planned = (Vec<Place>, Option<Plan>);
+
 #[unconfined]
-fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
+fn planned<E: Engine>(options: &Options, paths: &[String], context: usize) -> Result<Planned, cards::CardError> {
+    let drafter = if options.draft == "model" { Some(options.draft_model.as_deref().unwrap_or("")) } else { None };
+    E::planned(paths, drafter, split_of(options), options.batch, context, options.kept, ram_for(options))
+}
+
+/// The longest context that costs little speed. Where there is no estimate, no more blocks may go to the processor.
+#[unconfined]
+fn choose_context<E: Engine>(options: &Options, paths: &[String]) -> usize {
+    let on_host = |places: &[Place]| places.iter().filter(|place| place.device < 0).count();
+    let mut start = 8192;
+    let first = loop {
+        match planned::<E>(options, paths, start) {
+            Ok(own) => break own,
+            Err(error) if start == 1024 => stop(&format!("the model has no room: {error:?}")),
+            Err(_) => start /= 2,
+        }
+    };
+    let (mut best, most) = (start, trained(paths));
+    // On the processor alone, nothing says what a longer one costs.
+    if first.0.is_empty() { return best; }
+    while best * 2 <= most {
+        let Ok(next) = planned::<E>(options, paths, best * 2) else { break };
+        let fits = match (&first.1, &next.1) {
+            (Some(old), Some(new)) => new.seconds <= old.seconds * 1.1 && (new.pool == old.pool || new.disk <= old.disk),
+            _ => on_host(&next.0) <= on_host(&first.0),
+        };
+        if !fits { break; }
+        best *= 2;
+    }
+    best
+}
+
+/// Shows which blocks go where, and what that takes.
+fn show_plan(name: &str, context: usize, (places, plan): &Planned) {
+    println!("{name}, at most {context} tokens in a text");
+    if places.is_empty() { println!("everything on the processor"); }
+    let mut at = 0;
+    while at < places.len() {
+        let mut end = at + 1;
+        while end < places.len() && places[end].device == places[at].device && places[end].slots == places[at].slots { end += 1; }
+        let place = if places[at].device < 0 { String::from("the processor") } else { format!("card {}", places[at].device) };
+        let experts = if places[at].slots > 0 { format!(", {} experts each", places[at].slots) } else { String::new() };
+        println!("blocks {at} to {}: {place}{experts}", end - 1);
+        at = end;
+    }
+    let Some(plan) = plan else { return };
+    let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
+    for (which, [dense, state, experts, scratch]) in plan.on_gpu.iter().enumerate() {
+        println!("GPU{which}: {:.0} MiB of weights, {:.0} for texts, {:.0} of experts, {:.0} to compute and to spare", mib(*dense), mib(*state), mib(*experts), mib(*scratch));
+    }
+    println!("RAM: {:.0} MiB, drive: {:.0} MiB, at best {:.0} tokens/s by the plan's estimate", mib(plan.ram), mib(plan.disk), 1.0 / plan.seconds);
+}
+
+#[unconfined]
+fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     let start = Instant::now();
+    let mut options = options.clone();
+    if options.chooses {
+        options.context = choose_context::<E>(&options, paths);
+        speaker.context = options.context;
+        if !options.shows_plan { eprintln!("a context of {} tokens was chosen", options.context); }
+    }
+    let options = &options;
+    if options.shows_plan {
+        match planned::<E>(options, paths, options.context) { Ok(own) => show_plan(&speaker.name, options.context, &own), Err(error) => stop(&format!("no plan: {error:?}")) }
+        return;
+    }
     // The port first, so that a taken one is known before the model is loaded.
     let listener = if options.serves {
         match TcpListener::bind((options.host.as_str(), options.port)) {
@@ -440,14 +543,13 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
         keep_to_cores(options);
     }
     if !gpu::lock_memory() { eprintln!("Linux doesn't let the memory be locked, so it could go to swap"); }
-    let ram = options.ram.unwrap_or_else(|| cpu::available_memory().unwrap_or(0).saturating_sub(4 << 30));
     let cache = if options.serves || options.chats || options.prompt_cache.is_some() { options.cache } else { 0 };
-    let ram = ram.saturating_sub(cache);
+    let ram = ram_for(options);
     if options.kept != [Kept::F32; 2] && options.backend != "cpu" {
         eprintln!("warning: only f32 KV cache is certified for full FP32-reference parity; f16/q8_0 pass the 1% perplexity gate but drift on MoE routing");
     }
     let drafter = if options.draft == "model" { Some(options.draft_model.as_deref().unwrap_or("")) } else { None };
-    let (mut engine, plan) = match E::open_drafting(paths, drafter, Split::Planned { only: options.gpu }, options.batch, options.context, options.kept, ram) {
+    let (mut engine, plan) = match E::open_drafting(paths, drafter, split_of(options), options.batch, options.context, options.kept, ram) {
         Ok(opened) => opened,
         Err(error) => stop(&format!("can't load the model: {error:?}")),
     };
