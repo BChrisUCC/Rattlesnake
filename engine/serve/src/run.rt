@@ -2,11 +2,13 @@
 //! The thread that runs the model. It takes one job after another.
 
 use crate::constrain::Constraint;
+use crate::limits::Limits;
 use crate::line::{Events, Listener};
 use cards::{CardError, Engine};
 use compute::Workers;
 use reuse::{Disk, Memory, Reader};
-use sampling::{Chance, Nudges, Sampler, Settings, chance};
+use sampling::{Chance, Extra, Nudges, Sampler, Settings, chance};
+use std::cell::Cell;
 use shards::Trace;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -31,8 +33,33 @@ pub struct Job {
     pub nudges: Nudges,
     /// Whether each token comes with its probability, and with how many of the likeliest ones.
     pub chances: Option<usize>,
+    /// Whether that is the probability after the settings changed it.
+    pub drawn_chances: bool,
+    /// Settings for thoughts, if they differ, and what goes beyond the usual ones.
+    pub thought_settings: Option<Settings>,
+    pub extra: Extra,
+    pub limits: Limits,
+    /// Whether the prompt's tokens come with their probabilities, and with how many of the likeliest ones. The whole prompt is read again then.
+    pub scored: Option<usize>,
+    /// Whether to tell how far the prompt is read.
+    pub tells: bool,
+    /// For a warm-up, which isn't counted.
+    pub quiet: bool,
     pub events: Events,
 }
+
+impl Job {
+    /// Without anything special.
+    pub fn new(tokens: Vec<u32>, settings: Settings, seed: u64, most: usize, ends: Vec<u32>, events: Events) -> Job {
+        Job {
+            tokens, settings, seed, most, ends, reuses: false, constraint: Constraint::none(), nudges: Nudges::default(), chances: None, drawn_chances: false,
+            thought_settings: None, extra: Extra::default(), limits: Limits::none(), scored: None, tells: false, quiet: false, events,
+        }
+    }
+}
+
+/// So many tokens of a prompt are read at once if all of them need their scores, which take a megabyte each.
+const SCORED: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Draft {
@@ -66,14 +93,46 @@ pub enum End {
     Finished,
     /// The answer has as many tokens as it may have.
     Full,
+    /// A token came that the request named as an end.
+    Token(u32),
+    /// The text repeated itself.
+    Repeats,
+    /// The time was over.
+    Late,
+}
+
+/// How long an answer took.
+#[derive(Clone, Copy, Default)]
+pub struct Times {
+    pub known: usize,
+    pub read: usize,
+    /// Seconds.
+    pub reading: f64,
+    pub written: usize,
+    pub writing: f64,
+    pub drafted: u64,
+    pub accepted: u64,
+}
+
+/// A token of the prompt with its probability, and how many tokens were likelier.
+pub struct Scored {
+    /// Its place in the prompt.
+    pub at: usize,
+    pub token: u32,
+    pub chance: Chance,
+    pub likelier: usize,
 }
 
 pub enum Event {
+    /// So many tokens of the prompt are read, of which so many were known, after so many seconds.
+    Reading { done: usize, known: usize, seconds: f64 },
+    /// The prompt's tokens but the first, if the job asked for their probabilities.
+    Scored(Vec<Scored>),
     /// The prompt is read. So many of its tokens were known already.
     Known(usize),
     /// A token, and how likely it was if the job asked for that.
     Token(u32, Option<Box<Chance>>),
-    End(End),
+    End(End, Times),
     Failed(String),
 }
 
@@ -157,12 +216,42 @@ impl Trace for Nothing {
     fn chose(&mut self, _: usize, _: usize, _: &[u16]) {}
 }
 
-/// Sees nothing either, and stops the reading once nobody waits for it.
-struct Until<'a>(&'a Option<Listener>);
+/// Who waits for a prompt that is being read, and until when.
+struct Waiting {
+    listener: Listener,
+    until: Option<Instant>,
+    /// Whether to tell how far the prompt is read, and what is needed for that.
+    tells: bool,
+    since: Instant,
+    known: usize,
+    done: usize,
+}
+
+impl Waiting {
+    fn tell(&self, more: usize) {
+        if self.tells { self.listener.tell(Event::Reading { done: self.done + more, known: self.known, seconds: self.since.elapsed().as_secs_f64() }); }
+    }
+
+    fn is_over(&self) -> bool { !self.listener.is_there() || self.until.is_some_and(|until| Instant::now() >= until) }
+}
+
+/// Sees nothing either, and stops the reading once nobody waits for it. The engine asks before each batch.
+struct Until<'a> {
+    waiting: Option<&'a Waiting>,
+    batch: usize,
+    /// How many tokens are read in all. With two cards at work, the engine asks once more than there are batches.
+    most: usize,
+    asked: Cell<usize>,
+}
 
 impl Trace for Until<'_> {
     fn watches(&self) -> bool { false }
-    fn stops(&self) -> bool { self.0.as_ref().is_some_and(|listener| !listener.is_there()) }
+    fn stops(&self) -> bool {
+        let Some(waiting) = self.waiting else { return false };
+        let before = self.asked.replace(self.asked.get() + 1);
+        if before > 0 && before * self.batch < self.most { waiting.tell(before * self.batch); }
+        waiting.is_over()
+    }
     fn see(&mut self, _: usize, _: usize, _: &str, _: &[f32]) {}
     fn chose(&mut self, _: usize, _: usize, _: &[u16]) {}
 }
@@ -173,8 +262,7 @@ struct Present<'a, E: Engine> {
     workers: &'a mut Workers,
     sequence: E::Sequence,
     batch: usize,
-    /// Who waits for the prompt that is read now.
-    listener: Option<Listener>,
+    waiting: Option<Waiting>,
 }
 
 impl<E: Engine> Reader for Present<'_, E> {
@@ -182,7 +270,20 @@ impl<E: Engine> Reader for Present<'_, E> {
     type Copy = E::Copy;
     type Error = CardError;
     #[unconfined]
-    fn read(&mut self, tokens: &[u32]) -> Result<(), CardError> { self.engine.read(self.workers, &mut self.sequence, tokens, false, &mut Until(&self.listener)) }
+    fn read(&mut self, tokens: &[u32]) -> Result<(), CardError> {
+        self.engine.read(self.workers, &mut self.sequence, tokens, false, &mut Until { waiting: self.waiting.as_ref(), batch: self.batch, most: tokens.len(), asked: Cell::new(0) })?;
+        if let Some(waiting) = &mut self.waiting {
+            waiting.done += tokens.len();
+            waiting.tell(0);
+        }
+        Ok(())
+    }
+    fn begins(&mut self, known: usize) {
+        if let Some(waiting) = &mut self.waiting {
+            (waiting.known, waiting.done) = (known, known);
+            waiting.tell(0);
+        }
+    }
     fn scores(&self) -> &[f32] { self.engine.scores() }
     #[unconfined]
     fn mark(&self) -> Result<E::Mark, CardError> { self.engine.mark(&self.sequence) }
@@ -277,7 +378,7 @@ pub fn work_with_draft<E: Engine>(
 ) -> Result<(), CardError> {
     engine.reserve(workers);
     let (sequence, room) = (engine.sequence()?, engine.context());
-    let mut present = Present { engine, workers, sequence, batch, listener: None };
+    let mut present = Present { engine, workers, sequence, batch, waiting: None };
     let mut memory = Memory::new(&present, room, limit)?;
     let mut saves = false;
     if let Some(disk) = disk {
@@ -301,6 +402,7 @@ pub fn work_with_draft<E: Engine>(
                 1
             }
         };
+        if job.quiet { continue; }
         let counts = present.engine.counts();
         let mut numbers = numbers.lock().unwrap();
         numbers.requests += 1;
@@ -313,22 +415,115 @@ pub fn work_with_draft<E: Engine>(
     Ok(())
 }
 
+/// The next token, with its probability if the job wants that. The second one says whether the answer is over with it.
 fn pick_constrained(
     sampler: &mut Sampler, scores: &[f32], text: &[u32], job: &mut Job, allow_mask: &mut [u64],
 ) -> Option<(u32, Option<Box<Chance>>)> {
-    let Job { constraint, nudges, chances, .. } = job;
+    let Job { constraint, nudges, chances, limits, drawn_chances, .. } = job;
+    let mut is_forced = false;
     let token = match constraint.next_forced() {
-        Some(forced) => forced,
+        Some(forced) => {
+            is_forced = true;
+            forced
+        }
         None => {
             let nudged = if nudges.acts() { nudges.apply(scores) } else { scores };
-            // The model's own choice first. Only if a grammar forbids it, all tokens are tried.
-            let own = if constraint.has_grammar() { sampler.pick(nudged, text).filter(|&token| constraint.allows(token) == Some(true)) } else { None };
-            if own.is_some() { own } else if constraint.fill_mask(allow_mask) { sampler.pick_with_mask(nudged, text, Some(allow_mask)) } else { sampler.pick(nudged, text) }?
+            let limited = limits.acts();
+            let before = sampler.course();
+            // The model's own choice first. Only if a grammar or a limit forbids it, all tokens are tried.
+            let tries = (limited || constraint.has_grammar()) && !constraint.is_forcing();
+            let own = if tries { sampler.pick(nudged, text).filter(|&token| (!limited || limits.allows(token)) && constraint.allows(token) != Some(false)) } else { None };
+            if own.is_some() { own } else {
+                if tries { sampler.unlearn(before); }
+                let mut masked = constraint.fill_mask(allow_mask);
+                if limited {
+                    if !masked { allow_mask.fill(!0); }
+                    limits.narrow(allow_mask);
+                    masked = true;
+                }
+                if masked { sampler.pick_with_mask(nudged, text, Some(allow_mask)) } else { sampler.pick(nudged, text) }
+            }?
         }
+    };
+    let chance = match *chances {
+        None => None,
+        Some(_) if *drawn_chances && (is_forced || sampler.is_greedy()) => Some(Chance { own: 0.0, top: if *chances == Some(0) { Vec::new() } else { vec![(token, 0.0)] } }),
+        Some(most) if *drawn_chances => Some(drawn(sampler.drawn_from(), token, most)),
+        Some(most) => chance(scores, token, most),
     };
     constraint.observe(token);
     nudges.wrote(token);
-    Some((token, chances.and_then(|most| chance(scores, token, most)).map(Box::new)))
+    Some((token, chance.map(Box::new)))
+}
+
+/// The probabilities that a token was drawn with, as natural logarithms.
+fn drawn(from: &[(u32, f64)], token: u32, most: usize) -> Chance {
+    let own = from.iter().find(|(other, _)| *other == token).map_or(f64::NEG_INFINITY, |(_, chance)| chance.ln());
+    let mut top: Vec<(u32, f64)> = Vec::with_capacity(most + 1);
+    for &(other, chance) in from {
+        if most == 0 || top.len() == most && chance <= top[most - 1].1 { continue; }
+        let at = top.iter().position(|&(_, than)| than < chance).unwrap_or(top.len());
+        top.insert(at, (other, chance));
+        top.truncate(most);
+    }
+    for entry in &mut top { entry.1 = entry.1.ln(); }
+    Chance { own, top }
+}
+
+/// Reads the prompt so that each of its tokens gets its probability. Gives the scores for the answer's first token.
+#[unconfined]
+fn read_scored<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Present<'a, E>>, job: &Job, most: usize) -> Result<Vec<f32>, CardError> {
+    let vocabulary = present.engine.vocabulary();
+    memory.read(present, &job.tokens[..1], false)?;
+    let mut last = present.engine.scores().to_vec();
+    let mut out = Vec::with_capacity(job.tokens.len());
+    let mut place = 1;
+    for part in job.tokens[1..].chunks(SCORED) {
+        let mut trace = Until { waiting: present.waiting.as_ref(), batch: SCORED, most: part.len(), asked: Cell::new(0) };
+        if let Err(error) = present.engine.read(present.workers, &mut present.sequence, part, true, &mut trace) {
+            memory.reset_after_error(present);
+            return Err(error);
+        }
+        memory.record(part);
+        if let Some(waiting) = &mut present.waiting {
+            waiting.done += part.len();
+            waiting.tell(0);
+        }
+        let all = present.engine.scores();
+        for (at, &token) in part.iter().enumerate() {
+            let own = if at == 0 { &last[..] } else { &all[(at - 1) * vocabulary..at * vocabulary] };
+            let score = own[token as usize];
+            let Some(chance) = chance(own, token, most) else { continue };
+            out.push(Scored { at: place + at, token, chance, likelier: own.iter().filter(|&&other| other > score).count() });
+        }
+        place += part.len();
+        last.copy_from_slice(&all[(part.len() - 1) * vocabulary..part.len() * vocabulary]);
+    }
+    job.events.send(Event::Scored(out));
+    Ok(last)
+}
+
+/// Takes note of a written token, the last of the text. False if the answer ends after it.
+fn goes_on(job: &mut Job, sampler: &mut Sampler, text: &[u32], thinks: &mut bool, end: &mut End) -> bool {
+    let Some(&token) = text.last() else { return true };
+    if job.limits.observe(token, text) {
+        *end = End::Repeats;
+        return false;
+    }
+    if let Some(own) = job.thought_settings {
+        let now = job.limits.is_thinking();
+        if now != *thinks {
+            *thinks = now;
+            sampler.change(if now { own } else { job.settings });
+        }
+    }
+    true
+}
+
+/// Whether the answer is over with this token, and how it ended.
+fn ending(job: &Job, token: u32) -> Option<End> {
+    if job.limits.is_stop(token) { return Some(End::Token(token)); }
+    if job.ends.contains(&token) { Some(End::Finished) } else { None }
 }
 
 #[unconfined]
@@ -342,23 +537,35 @@ fn answer<'a, E: Engine>(
     let (uses, misses) = (present.engine.counts().uses, present.engine.counts().misses);
     let before = shards::rows_read();
     let start = Instant::now();
-    present.listener = Some(job.events.listener());
-    let found = memory.read(present, &job.tokens, job.reuses);
-    present.listener = None;
-    let found = match found {
+    let until = job.limits.wanted.time.map(|time| start + time);
+    present.waiting = Some(Waiting { listener: job.events.listener(), until, tells: job.tells, since: start, known: 0, done: 0 });
+    let found = match job.scored {
+        Some(most) => read_scored(present, memory, job, most).map(|scores| (0, Some(scores))),
+        None => memory.read(present, &job.tokens, job.reuses).map(|found| (found.reused, found.scores)),
+    };
+    present.waiting = None;
+    let (reused, known) = match found {
         Ok(found) => found,
+        Err(CardError::Stopped) if job.events.has_listener() => {
+            let times = Times { reading: start.elapsed().as_secs_f64(), ..Times::default() };
+            job.events.send(Event::Known(0));
+            job.events.send(Event::End(End::Late, times));
+            return Ok(());
+        }
         Err(CardError::Stopped) => {
             eprintln!("nobody waited any more for a prompt of {} tokens, stopped after {:.1} s", job.tokens.len(), start.elapsed().as_secs_f64());
             return Ok(());
         }
         Err(error) => return Err(format!("{error:?}")),
     };
-    let _ = job.events.send(Event::Known(found.reused));
-    let known = found.scores;
+    let _ = job.events.send(Event::Known(reused));
     let first = start.elapsed().as_secs_f64();
     let begun = Instant::now();
     let (read_uses, read_misses) = (present.engine.counts().uses, present.engine.counts().misses);
-    sampler.reset(job.settings, job.seed);
+    let writes_until = [until, job.limits.wanted.writing_time.map(|time| begun + time)].into_iter().flatten().min();
+    let mut thinks = job.limits.is_thinking();
+    sampler.reset(match job.thought_settings { Some(own) if thinks => own, _ => job.settings }, job.seed);
+    if job.extra.acts() { sampler.set_extra(job.extra.clone()); }
     let mut passes = 0;
     let mut draft_attempted = 0u64;
     let mut draft_accepted = 0u64;
@@ -390,18 +597,23 @@ fn answer<'a, E: Engine>(
     if most > 0 {
         let scores = match &known { Some(scores) => &scores[..], _ => present.engine.scores() };
         let Some((token, likely)) = pick_constrained(sampler, scores, &text, job, allow_mask) else { return Err(String::from("no score is a number")) };
-        if job.ends.contains(&token) {
-            end = End::Finished;
+        if let Some(how) = ending(job, token) {
+            end = how;
         } else {
             text.push(token);
             written = 1;
-            if job.events.send(Event::Token(token, likely)) {
+            let goes_on = goes_on(job, sampler, &text, &mut thinks, &mut end);
+            if job.events.send(Event::Token(token, likely)) && goes_on {
                 pending = Some(token);
             }
         }
     }
     while let Some(t0) = pending.take() {
         if written >= most {
+            break;
+        }
+        if writes_until.is_some_and(|until| Instant::now() >= until) {
+            end = End::Late;
             break;
         }
         let max_k = if job.constraint.is_forcing() || base_k == 0 {
@@ -431,13 +643,14 @@ fn answer<'a, E: Engine>(
             memory.go_on(present, t0).map_err(|error| format!("{error:?}"))?;
             passes += 1;
             let Some((token, likely)) = pick_constrained(sampler, present.engine.scores(), &text, job, allow_mask) else { return Err(String::from("no score is a number")) };
-            if job.ends.contains(&token) {
-                end = End::Finished;
+            if let Some(how) = ending(job, token) {
+                end = how;
                 break;
             }
             text.push(token);
             written += 1;
-            if !job.events.send(Event::Token(token, likely)) {
+            let goes_on = goes_on(job, sampler, &text, &mut thinks, &mut end);
+            if !job.events.send(Event::Token(token, likely)) || !goes_on {
                 break;
             }
             pending = Some(token);
@@ -463,8 +676,8 @@ fn answer<'a, E: Engine>(
                 memory.reset_after_error(present);
                 return Err(String::from("no score is a number"));
             };
-            if job.ends.contains(&u) {
-                end = End::Finished;
+            if let Some(how) = ending(job, u) {
+                end = how;
                 keep_drafted(present, snap, &verify_buf[..i + 1])?;
                 memory.record(&verify_buf[..i + 1]);
                 stopped = true;
@@ -473,7 +686,8 @@ fn answer<'a, E: Engine>(
             }
             text.push(u);
             written += 1;
-            let live = job.events.send(Event::Token(u, likely));
+            let goes_on = goes_on(job, sampler, &text, &mut thinks, &mut end);
+            let live = job.events.send(Event::Token(u, likely)) && goes_on;
             if !live || u != draft_buf[i] {
                 keep_drafted(present, snap, &verify_buf[..i + 1])?;
                 memory.record(&verify_buf[..i + 1]);
@@ -502,13 +716,14 @@ fn answer<'a, E: Engine>(
             memory.record(verify_buf);
             let scores = &present.engine.scores()[m * vocab..(m + 1) * vocab];
             let Some((u, likely)) = pick_constrained(sampler, scores, &text, job, allow_mask) else { return Err(String::from("no score is a number")) };
-            if job.ends.contains(&u) {
-                end = End::Finished;
+            if let Some(how) = ending(job, u) {
+                end = how;
                 break;
             }
             text.push(u);
             written += 1;
-            if !job.events.send(Event::Token(u, likely)) {
+            let goes_on = goes_on(job, sampler, &text, &mut thinks, &mut end);
+            if !job.events.send(Event::Token(u, likely)) || !goes_on {
                 break;
             }
             pending = Some(u);
@@ -539,13 +754,14 @@ fn answer<'a, E: Engine>(
         }
     }
     let writing = begun.elapsed().as_secs_f64();
-    let _ = job.events.send(Event::End(end));
+    let read = job.tokens.len() - reused;
+    let _ = job.events.send(Event::End(end, Times { known: reused, read, reading: first, written, writing, drafted: draft_attempted, accepted: draft_accepted }));
+    if job.quiet { return Ok(()); }
     let (wrote_uses, wrote_misses) = (present.engine.counts().uses - read_uses, present.engine.counts().misses - read_misses);
     let (uses, misses) = (present.engine.counts().uses - uses, present.engine.counts().misses - misses);
     let mut numbers = numbers.lock().unwrap();
-    let read = job.tokens.len() - found.reused;
     numbers.read += read as u64;
-    numbers.known += found.reused as u64;
+    numbers.known += reused as u64;
     numbers.written += (text.len() - job.tokens.len()) as u64;
     numbers.reading += first;
     numbers.writing += writing;
@@ -563,7 +779,7 @@ fn answer<'a, E: Engine>(
     active_devices.dedup();
     eprintln!(
         "read {} tokens at {:.1}/s, {} more were known, first token after {:.2} s, wrote {} at {:.1}/s{hits}{spec}, {} bytes in swap; {}{}", read,
-        if read > 0 { numbers.read_speed } else { 0.0 }, found.reused, first, text.len() - job.tokens.len(), numbers.write_speed, cpu::own_swap().unwrap_or(0), disk(before, shards::rows_read()), memory_used(&active_devices),
+        if read > 0 { numbers.read_speed } else { 0.0 }, reused, first, text.len() - job.tokens.len(), numbers.write_speed, cpu::own_swap().unwrap_or(0), disk(before, shards::rows_read()), memory_used(&active_devices),
     );
     Ok(())
 }

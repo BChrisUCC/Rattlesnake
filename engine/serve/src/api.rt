@@ -7,8 +7,10 @@ use chat::{Call, Effort, Message, Role};
 use grammar::{CompileError, Grammar, Target as GrammarTarget};
 use json::Value;
 use std::sync::Arc;
-use sampling::{Nudges, Settings};
+use sampling::{Extra, Nudges, Settings};
+use crate::limits::Wanted;
 use crate::responses::{as_chat, repeated};
+use crate::wishes::{extra, keeps_thoughts, settings, unknown, wanted};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Form {
@@ -66,11 +68,32 @@ pub struct Ask {
     /// Whether the text ends inside the model's thoughts.
     pub thinking: bool,
     pub settings: Settings,
+    /// How thoughts are drawn, if that differs from the answer.
+    pub thought_settings: Option<Settings>,
+    pub extra: Extra,
+    pub wanted: Wanted,
     pub seed: Option<u64>,
     pub nudges: Nudges,
     /// Whether each token of the answer comes with its probability, and with how many of the likeliest ones.
     pub chances: Option<usize>,
+    /// Whether those are the probabilities after the settings changed them, and whether thoughts have them too.
+    pub drawn_chances: bool,
+    pub thought_chances: bool,
+    /// Whether the tokens of the prompt get theirs, and with how many of the likeliest ones.
+    pub scored: Option<usize>,
+    /// Whether the answer begins with the prompt.
+    pub echoes: bool,
+    /// How many answers are written for each prompt, of which the `copies` likeliest are given.
+    pub tries: usize,
+    /// Whether the numbers of all tokens are told, the speeds with each part, and how far the prompt is read.
+    pub shows_tokens: bool,
+    pub shows_speeds: bool,
+    pub shows_progress: bool,
+    /// The only parts of the answer's JSON to give, each a path of names.
+    pub parts: Vec<String>,
     pub stops: Vec<String>,
+    /// Whether the text that stopped the answer stays in it.
+    pub keeps_stop: bool,
     pub streams: bool,
     /// Whether a stream ends with the counts of tokens.
     pub counts: bool,
@@ -97,7 +120,7 @@ pub fn field<'a>(body: &'a Value, name: &str) -> Option<&'a Value> {
     match body.get(name.as_bytes()) { Some(Value::Null) | None => None, found => found }
 }
 
-fn float(body: &Value, name: &str, low: f64, high: f64) -> Result<Option<f32>, String> {
+pub fn float(body: &Value, name: &str, low: f64, high: f64) -> Result<Option<f32>, String> {
     let Some(value) = field(body, name) else { return Ok(None) };
     let number = value.number().and_then(|digits| std::str::from_utf8(digits).ok()).and_then(|digits| digits.parse::<f64>().ok());
     match number {
@@ -106,7 +129,7 @@ fn float(body: &Value, name: &str, low: f64, high: f64) -> Result<Option<f32>, S
     }
 }
 
-fn whole(body: &Value, name: &str) -> Result<Option<u64>, String> {
+pub fn whole(body: &Value, name: &str) -> Result<Option<u64>, String> {
     let Some(value) = field(body, name) else { return Ok(None) };
     match value.number().and_then(|digits| std::str::from_utf8(digits).ok()).and_then(|digits| digits.parse::<u64>().ok()) {
         Some(number) => Ok(Some(number)),
@@ -114,7 +137,7 @@ fn whole(body: &Value, name: &str) -> Result<Option<u64>, String> {
     }
 }
 
-fn truth(body: &Value, name: &str) -> Result<bool, String> {
+pub fn truth(body: &Value, name: &str) -> Result<bool, String> {
     match field(body, name) {
         None => Ok(false),
         Some(Value::Bool(is)) => Ok(*is),
@@ -123,7 +146,7 @@ fn truth(body: &Value, name: &str) -> Result<bool, String> {
 }
 
 /// A string, or a list of strings.
-fn strings(body: &Value, name: &str) -> Result<Vec<String>, String> {
+pub fn strings(body: &Value, name: &str) -> Result<Vec<String>, String> {
     let wrong = || format!("`{name}` has to be a string or a list of strings");
     match field(body, name) {
         None => Ok(Vec::new()),
@@ -254,6 +277,8 @@ fn parse_tool_definitions(form: Form, body: &Value, family: Family) -> Result<(V
             if strict {
                 let compiled = strict_grammar(&name, &params, target)?;
                 grammars.push((name.clone(), compiled));
+            } else if let Some(free) = free_grammar(target) {
+                grammars.push((name.clone(), free));
             }
             let mut fn_obj = Vec::new();
             fn_obj.push((b"name".to_vec(), Value::Text(name.clone().into_bytes())));
@@ -289,12 +314,21 @@ fn parse_tool_definitions(form: Form, body: &Value, family: Family) -> Result<(V
                 };
                 let compiled = strict_grammar(&name, params, target)?;
                 grammars.push((name.clone(), compiled));
+            } else if let Some(free) = free_grammar(target) {
+                grammars.push((name.clone(), free));
             }
             specs.push(extract_tool_spec(name, strict, field(function, "parameters")));
             tools.push(write_json(item));
         }
     }
     Ok((tools, specs, grammars))
+}
+
+/// For a tool that isn't strict: any arguments, as long as they can be read. So no call can be broken.
+fn free_grammar(target: GrammarTarget) -> Option<Grammar> {
+    // Muse Glimmer writes its calls into the text, where nothing marks their start.
+    if target == GrammarTarget::AtemXml { return None; }
+    Grammar::compile(&Value::Object(vec![(b"type".to_vec(), Value::Text(b"object".to_vec()))]), target).ok()
 }
 
 /// Returns `(tool_choice, disable_parallel_tool_use)`.
@@ -459,7 +493,11 @@ fn conversation(body: &Value) -> Result<Vec<Message>, String> {
 
 fn effort(form: Form, body: &Value, family: Family) -> Result<Effort, String> {
     let mut effort = Effort::High;
-    if let Some(value) = field(body, "reasoning_effort") {
+    let kwargs = field(body, "chat_template_kwargs");
+    // Unsloth gives it to the template, and Anthropic's form has its own place for it.
+    let given = field(body, "reasoning_effort").or_else(|| kwargs.and_then(|own| field(own, "reasoning_effort")))
+        .or_else(|| field(body, "output_config").and_then(|own| field(own, "effort")));
+    if let Some(value) = given {
         let Some(word) = string(value) else {
             return Err(String::from("`reasoning_effort` has to be a string"));
         };
@@ -472,7 +510,7 @@ fn effort(form: Form, body: &Value, family: Family) -> Result<Effort, String> {
             _ => return Err(String::from("`reasoning_effort` has to be none, low, medium, high or max")),
         };
     }
-    if form == Form::Messages {
+    if form != Form::Completion {
         if let Some(thinking) = field(body, "thinking") {
             if !matches!(thinking, Value::Object(_)) {
                 return Err(String::from("`thinking` has to be an object"));
@@ -494,7 +532,9 @@ fn effort(form: Form, body: &Value, family: Family) -> Result<Effort, String> {
         if !matches!(value, Value::Object(_)) {
             return Err(String::from("`chat_template_kwargs` has to be an object"));
         }
-        if field(value, "enable_thinking").is_some() && !truth(value, "enable_thinking")? && family == Family::Qwen4 {
+    }
+    for place in [kwargs, Some(body)].into_iter().flatten() {
+        if field(place, "enable_thinking").is_some() && !truth(place, "enable_thinking")? && family == Family::Qwen4 {
             effort = Effort::Off;
         }
     }
@@ -506,30 +546,6 @@ fn effort(form: Form, body: &Value, family: Family) -> Result<Effort, String> {
 
 fn strict_grammar(name: &str, schema: &Value, target: GrammarTarget) -> Result<Grammar, String> {
     Grammar::compile(schema, target).map_err(|err| format!("strict tool schema for `{name}` rejected: {}", refusal(err)))
-}
-
-/// A field that changes an answer and isn't supported. Values that change nothing are fine, since some clients always send them.
-fn unsupported(body: &Value) -> Option<&'static str> {
-    // The number, if there is one, is the value that changes nothing.
-    const FIELDS: [(&str, Option<f64>); 14] = [
-        ("functions", None), ("suffix", None), ("echo", None), ("lora", None), ("ignore_eos", None), ("best_of", Some(1.0)), ("n_probs", Some(0.0)),
-        ("min_tokens", Some(0.0)), ("typical_p", Some(1.0)), ("mirostat", Some(0.0)), ("dry_multiplier", Some(0.0)), ("xtc_probability", Some(0.0)),
-        ("dynatemp_range", Some(0.0)), ("top_a", Some(0.0)),
-    ];
-    for (name, neutral) in FIELDS {
-        let is_neutral = match field(body, name) {
-            None | Some(Value::Bool(false)) => true,
-            Some(Value::List(items)) => items.is_empty(),
-            Some(Value::Object(items)) => items.is_empty(),
-            Some(Value::Text(text)) => text.is_empty(),
-            Some(Value::Number(digits)) => neutral.is_some() && std::str::from_utf8(digits).ok().and_then(|digits| digits.parse::<f64>().ok()) == neutral,
-            _ => false,
-        };
-        if !is_neutral {
-            return Some(name);
-        }
-    }
-    None
 }
 
 /// The schema of a field, which some clients send as a text.
@@ -637,29 +653,62 @@ fn shape(body: &Value) -> Result<Option<Arc<Grammar>>, String> {
     }
 }
 
-/// `logit_bias`: token numbers as the names, and what is added to their scores.
-fn bias(body: &Value, tokens: usize) -> Result<Vec<(u32, f32)>, String> {
-    let Some(value) = field(body, "logit_bias") else { return Ok(Vec::new()) };
-    let Value::Object(pairs) = value else { return Err(String::from("`logit_bias` has to be an object")) };
-    let mut out: Vec<(u32, f32)> = Vec::with_capacity(pairs.len());
-    for (name, _) in pairs {
+/// `logit_bias`: what is added to the scores of tokens, and the tokens that never come. OpenAI has an object with token numbers as the names, and
+/// llama.cpp also a list of pairs, where a text stands for its tokens and `false` forbids them.
+fn bias(body: &Value, speaker: &Speaker) -> Result<(Vec<(u32, f32)>, Vec<u32>), String> {
+    let (mut out, mut banned): (Vec<(u32, f32)>, Vec<u32>) = (Vec::new(), Vec::new());
+    let Some(value) = field(body, "logit_bias") else { return Ok((out, banned)) };
+    let wrong = || String::from("`logit_bias` has to have numbers from -100 to 100");
+    let mut add = |name: &[u8], is_text: bool, more: &Value| -> Result<(), String> {
         let name = std::str::from_utf8(name).unwrap_or("");
-        let token = name.parse::<u32>().ok().filter(|&token| (token as usize) < tokens);
-        let Some(token) = token else { return Err(format!("`logit_bias` has `{name}`, which is no token of this model")) };
-        let Some(more) = float(value, name, -100.0, 100.0).map_err(|_| String::from("`logit_bias` has to have numbers from -100 to 100"))? else { continue };
-        if out.iter().any(|&(other, _)| other == token) { return Err(format!("`logit_bias` has the token {token} twice")); }
-        out.push((token, more));
+        let mut tokens = Vec::new();
+        if is_text { speaker.tokenizer.encode(name, false, &mut tokens); } else {
+            let token = name.parse::<u32>().ok().filter(|&token| (token as usize) < speaker.tokenizer.len());
+            tokens.push(token.ok_or_else(|| format!("`logit_bias` has `{name}`, which is no token of this model"))?);
+        }
+        for token in tokens {
+            if out.iter().any(|&(other, _)| other == token) || banned.contains(&token) {
+                if is_text { continue; }
+                return Err(format!("`logit_bias` has the token {token} twice"));
+            }
+            match more {
+                Value::Null => {}
+                Value::Bool(false) => banned.push(token),
+                Value::Number(digits) => {
+                    let number = std::str::from_utf8(digits).ok().and_then(|digits| digits.parse::<f64>().ok()).filter(|number| (-100.0..=100.0).contains(number)).ok_or_else(wrong)?;
+                    out.push((token, number as f32));
+                }
+                _ => return Err(wrong()),
+            }
+        }
+        Ok(())
+    };
+    match value {
+        Value::Object(pairs) => for (name, more) in pairs { add(name, false, more)?; },
+        Value::List(items) => for item in items {
+            match item.list() {
+                Some([Value::Text(name), more]) => add(name, true, more)?,
+                Some([Value::Number(name), more]) => add(name, false, more)?,
+                _ => return Err(String::from("`logit_bias` as a list has to have pairs of a token and a number")),
+            }
+        },
+        _ => return Err(String::from("`logit_bias` has to be an object")),
     }
-    Ok(out)
+    Ok((out, banned))
+}
+
+/// How many of the likeliest tokens to tell.
+fn few(body: &Value, name: &str) -> Result<Option<usize>, String> {
+    const MOST: u64 = 20;
+    match whole(body, name)? {
+        Some(count) if count > MOST => Err(format!("`{name}` can be {MOST} at most")),
+        count => Ok(count.map(|count| count as usize)),
+    }
 }
 
 /// In the chat form `logprobs` is a switch and `top_logprobs` the count, and in the older form `logprobs` is the count.
 fn chances(form: Form, body: &Value) -> Result<Option<usize>, String> {
-    const MOST: u64 = 20;
-    let few = |name: &str| match whole(body, name)? {
-        Some(count) if count > MOST => Err(format!("`{name}` can be {MOST} at most")),
-        count => Ok(count.map(|count| count as usize)),
-    };
+    let few = |name: &str| few(body, name);
     match form {
         Form::Completion => {
             if few("top_logprobs")?.unwrap_or(0) > 0 { return Err(String::from("`top_logprobs` isn't supported here, use `logprobs` with a number")); }
@@ -688,7 +737,7 @@ fn thoughts(form: Form, body: &Value) -> Result<Option<usize>, String> {
         if form == Form::Completion { return Err(format!("`{name}` isn't supported here")); }
         found = whole(body, name)?;
     }
-    if form == Form::Messages {
+    if form != Form::Completion {
         if let Some(own) = field(body, "thinking") { found = whole(own, "budget_tokens")?.or(found); }
     }
     Ok(found.map(|most| most as usize))
@@ -748,14 +797,20 @@ fn prompt(form: Form, body: &Value, speaker: &Speaker) -> Result<Prompt, String>
             }
             _ => {}
         }
-        let messages = conversation(body)?;
+        let mut messages = conversation(body)?;
         let effort = effort(form, body, speaker.family)?;
+        let keeps = keeps_thoughts(body)?;
+        if keeps == Some(false) {
+            let last = messages.iter().rposition(|message| message.role == Role::User).unwrap_or(0);
+            for message in &mut messages[..last] { message.reasoning.clear(); }
+        }
+        let keeps = keeps == Some(true);
         // As in Anthropic's form and llama.cpp: an answer at the end is continued.
         let continues = messages.last().is_some_and(|last| last.role == Role::Assistant);
         if continues && matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_)) {
             return Err(String::from("`tool_choice` can't force a call in an answer that is continued"));
         }
-        let tokens = if continues { speaker.continued(&messages, &tools, effort) } else { speaker.conversation(&messages, &tools, effort) };
+        let tokens = if continues { speaker.continued(&messages, &tools, effort, keeps) } else { speaker.conversation(&messages, &tools, effort, keeps) };
         let tokens = tokens.ok_or("the model can't be asked like that")?;
         let thinking = !continues && speaker.starts_thinking(&tokens);
         Ok(Prompt { texts: vec![tokens], thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars })
@@ -783,6 +838,8 @@ pub enum Aside {
     /// llama.cpp's `/tokenize` and `/detokenize`.
     Split,
     Join,
+    /// llama.cpp's `/apply-template`: the text that the model would read.
+    Prompt,
 }
 
 /// The answer's body.
@@ -804,6 +861,12 @@ pub fn aside(kind: Aside, body: &[u8], speaker: &Speaker) -> Result<String, Stri
             let list: Vec<String> = tokens.iter().map(|token| token.to_string()).collect();
             Ok(format!("{{\"tokens\":[{}]}}", list.join(",")))
         }
+        Aside::Prompt => {
+            let tokens = prompt(Form::Chat, body, speaker)?.texts.swap_remove(0);
+            let mut bytes = Vec::new();
+            for &token in &tokens { bytes.extend_from_slice(speaker.tokenizer.bytes(token)); }
+            Ok(format!("{{\"prompt\":{},\"tokens\":{}}}", quoted(&String::from_utf8_lossy(&bytes)), tokens.len()))
+        }
         Aside::Join => {
             let Some(Value::List(items)) = field(body, "tokens") else { return Err(String::from("`tokens` has to be a list")) };
             let mut bytes = Vec::new();
@@ -823,26 +886,44 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
     }
     let body = &body;
     // Better refused than silently left out.
-    if let Some(name) = unsupported(body) {
-        return Err(format!("`{name}` isn't supported"));
+    if let Some(message) = unknown(form, body) {
+        return Err(message);
     }
-    let nudges = Nudges::new(
-        float(body, "presence_penalty", -2.0, 2.0)?.unwrap_or(0.0), float(body, "frequency_penalty", -2.0, 2.0)?.unwrap_or(0.0),
-        bias(body, speaker.tokenizer.len())?,
-    );
+    let (more, banned) = bias(body, speaker)?;
+    let extra = extra(body, &speaker.extra, speaker)?;
+    let own = speaker.nudges;
+    let mut nudges = Nudges::new(float(body, "presence_penalty", -2.0, 2.0)?.unwrap_or(own.0), float(body, "frequency_penalty", -2.0, 2.0)?.unwrap_or(own.1), more);
+    nudges.last_n = extra.penalty_last_n;
     let chances = chances(form, body)?;
     let shape = shape(body)?;
     let copies = whole(body, "n")?.unwrap_or(1);
     if matches!(form, Form::Messages | Form::Responses) && copies != 1 {
         return Err(String::from("`n` isn't supported here"));
     }
-    let Prompt { texts, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars } = prompt(form, body, speaker)?;
+    let Prompt { mut texts, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars } = prompt(form, body, speaker)?;
+    let mut begins = Vec::new();
+    if truth(body, "token_healing")? {
+        // The prompt's last token may be a part of a longer one, so the model writes it once more, now with what follows.
+        if texts.len() != 1 { return Err(String::from("`token_healing` only works with one prompt")); }
+        if let Some(&last) = texts[0].last().filter(|&&last| texts[0].len() > 1 && !speaker.tokenizer.is_control(last)) {
+            begins = speaker.tokenizer.bytes(last).to_vec();
+            texts[0].pop();
+        }
+    }
     if continues && shape.is_some() {
         return Err(String::from("an answer that is continued can't get a fixed shape"));
     }
-    if copies == 0 || copies > MOST_ANSWERS as u64 || texts.len() * copies as usize > MOST_ANSWERS {
+    let streams = truth(body, "stream")?;
+    let tries = whole(body, "best_of")?.unwrap_or(copies);
+    if tries < copies { return Err(String::from("`best_of` can't be less than `n`")); }
+    if tries > copies && streams { return Err(String::from("`best_of` can't be a stream, since the best answer is only known at the end")); }
+    if copies == 0 || tries > MOST_ANSWERS as u64 || texts.len() * tries as usize > MOST_ANSWERS {
         return Err(format!("`n` has to be at least 1, and a request can have {MOST_ANSWERS} answers at most"));
     }
+    let echoes = truth(body, "echo")?;
+    let scored = match few(body, "prompt_logprobs")? { None if echoes => chances, count => count };
+    if scored.is_some() && texts.len() * tries as usize > 1 { return Err(String::from("the probabilities of a prompt only come with one answer")); }
+    if scored.is_some() && streams { return Err(String::from("the probabilities of a prompt can't come in a stream")); }
     for tokens in &texts {
         if tokens.is_empty() {
             return Err(String::from("the prompt is empty"));
@@ -853,7 +934,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
     }
     let thoughts = thoughts(form, body)?;
     let most = match whole(body, "max_completion_tokens")? { Some(most) => Some(most), None => whole(body, "max_tokens")? };
-    if most == Some(0) || form == Form::Messages && most.is_none() {
+    if most == Some(0) && scored.is_none() && !echoes || form == Form::Messages && most.is_none() {
         return Err(String::from("`max_tokens` has to be at least 1"));
     }
     // OpenAI's older form has this default.
@@ -863,6 +944,25 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
         (tokens, most.min(room as u64) as usize)
     }).collect();
     let own = &speaker.settings;
+    let settings = settings(body, own)?;
+    let thought_settings = match field(body, "thinking_sampling") {
+        Some(own @ Value::Object(_)) => {
+            const FIVE: [&str; 6] = ["temperature", "top_p", "top_k", "min_p", "repetition_penalty", "repeat_penalty"];
+            if let Value::Object(fields) = own {
+                if let Some((name, _)) = fields.iter().find(|(name, _)| !FIVE.iter().any(|known| known.as_bytes() == name.as_slice())) {
+                    return Err(format!("`thinking_sampling` can't have `{}`", String::from_utf8_lossy(name)));
+                }
+            }
+            Some(crate::wishes::settings(own, &settings)?)
+        }
+        Some(_) => return Err(String::from("`thinking_sampling` has to be an object with temperature, top_p, top_k, min_p or repetition_penalty")),
+        None => None,
+    };
+    let mut wanted = wanted(body, speaker, banned, Some(most).filter(|&most| most != u64::MAX))?;
+    wanted.begins = begins;
+    if wanted.endless && shape.is_some() { return Err(String::from("`ignore_eos` doesn't go with a fixed shape, which has an end")); }
+    let parts = strings(body, "response_fields")?;
+    if !parts.is_empty() && streams { return Err(String::from("`response_fields` can't choose the parts of a stream")); }
     Ok(Ask {
         form,
         repeats,
@@ -871,23 +971,26 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
         continues,
         thoughts,
         thinking,
-        settings: Settings {
-            temperature: float(body, "temperature", 0.0, 2.0)?.unwrap_or(own.temperature),
-            top_p: float(body, "top_p", 0.0, 1.0)?.unwrap_or(own.top_p),
-            top_k: whole(body, "top_k")?.map_or(own.top_k, |top| top as usize),
-            min_p: float(body, "min_p", 0.0, 1.0)?.unwrap_or(own.min_p),
-            // The second name is llama.cpp's.
-            repetition_penalty: match float(body, "repetition_penalty", 0.1, 10.0)? {
-                Some(penalty) => penalty,
-                None => float(body, "repeat_penalty", 0.1, 10.0)?.unwrap_or(own.repetition_penalty),
-            },
-        },
+        settings,
+        thought_settings,
+        extra,
+        wanted,
         seed: match field(body, "seed") {
             Some(Value::Number(n)) if n.as_slice() == b"-1" => None,
             _ => whole(body, "seed")?,
         },
         nudges,
         chances,
+        drawn_chances: truth(body, "post_sampling_probs")?,
+        thought_chances: truth(body, "thinking_logprobs")?,
+        scored,
+        echoes,
+        tries: tries as usize,
+        shows_tokens: truth(body, "return_token_ids")?,
+        shows_speeds: truth(body, "timings_per_token")?,
+        shows_progress: truth(body, "return_progress")?,
+        parts,
+        keeps_stop: truth(body, "include_stop_str_in_output")?,
         reuses: field(body, "cache_prompt").is_none() || truth(body, "cache_prompt")?,
         tool_specs,
         allow_parallel,
@@ -901,7 +1004,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
             }
             list
         },
-        streams: truth(body, "stream")?,
+        streams,
         counts: match field(body, "stream_options") {
             Some(Value::Object(options_obj)) => {
                 let _ = options_obj;
@@ -950,6 +1053,21 @@ pub fn load_cli_tools(
 pub fn load_cli_shape(bytes: &[u8], is_schema: bool) -> Result<Arc<Grammar>, String> {
     let made = if is_schema { Grammar::answer(&json::parse(bytes).ok_or_else(|| String::from("the schema isn't valid JSON"))?) } else { Grammar::rules(bytes) };
     made.map(Arc::new).map_err(|error| format!("the {} was refused: {}", if is_schema { "schema" } else { "grammar" }, refusal(error)))
+}
+
+/// The settings that the terminal sets, by the names of a request's fields: how tokens are drawn, and the presence and frequency penalties.
+pub fn load_cli_settings(fields: Vec<(String, String)>, speaker: &mut Speaker) -> Result<(), String> {
+    let list = |name: &str| matches!(name, "samplers" | "dry_sequence_breakers");
+    let body = Value::Object(fields.into_iter().map(|(name, value)| {
+        let value = if list(&name) { Value::List(value.split(if name == "samplers" { ';' } else { '\u{1f}' }).map(|part| Value::Text(part.as_bytes().to_vec())).collect()) }
+            else { Value::Number(value.into_bytes()) };
+        (name.into_bytes(), value)
+    }).collect());
+    let made = settings(&body, &speaker.settings)?;
+    let more = extra(&body, &speaker.extra, speaker)?;
+    speaker.nudges = (float(&body, "presence_penalty", -2.0, 2.0)?.unwrap_or(0.0), float(&body, "frequency_penalty", -2.0, 2.0)?.unwrap_or(0.0));
+    (speaker.settings, speaker.extra) = (made, more);
+    Ok(())
 }
 
 /// A string in JSON.

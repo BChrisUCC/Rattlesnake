@@ -1,0 +1,171 @@
+#![dialect(Rust)]
+//! What a request forbids or demands of the tokens beside a grammar: a least length, banned words, allowed tokens, an end after repeated
+//! text or after some time. Without any of it, nothing here is done for a token.
+
+use crate::speaker::{Family, Speaker};
+use grammar::set_bit;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Where the model is in its turn.
+struct Place {
+    thinking: bool,
+    /// Muse Glimmer's words between `<|start|>` and `<|message|>`, which say to whom it speaks.
+    header: Option<String>,
+    answers: bool,
+    /// Whether anything of this part is written.
+    fresh: bool,
+}
+
+/// Repeated text ends the answer: `least` times the same tokens after each other, for any length from `from` to `to`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Repeats {
+    pub from: usize,
+    pub to: usize,
+    pub least: usize,
+}
+
+#[derive(Clone, Default)]
+pub struct Wanted {
+    /// No end before so many tokens.
+    pub least: usize,
+    /// The model can't end its answer.
+    pub endless: bool,
+    /// Tokens that never come, in order.
+    pub banned: Vec<u32>,
+    /// Texts that never come.
+    pub words: Vec<Vec<u8>>,
+    /// The only tokens that the answer may have, in order. Thoughts are free.
+    pub allowed: Option<Vec<u32>>,
+    /// The text begins with these bytes, or with a part of them.
+    pub begins: Vec<u8>,
+    pub repeats: Option<Repeats>,
+    /// The most time for the whole answer, and for the writing alone.
+    pub time: Option<Duration>,
+    pub writing_time: Option<Duration>,
+    /// Tokens that end the answer beside the model's own.
+    pub stops: Vec<u32>,
+}
+
+pub struct Limits {
+    speaker: Option<Arc<Speaker>>,
+    pub wanted: Wanted,
+    place: Place,
+    /// The last bytes, in which a banned text could have begun.
+    tail: Vec<u8>,
+    longest: usize,
+    written: usize,
+    /// For each length of a repeated part, how many of the last tokens are the same as those that many places before them.
+    same: Vec<u32>,
+    acts: bool,
+}
+
+impl Limits {
+    pub fn none() -> Limits {
+        let place = Place { thinking: false, header: None, answers: true, fresh: true };
+        Limits { speaker: None, wanted: Wanted::default(), place, tail: Vec::new(), longest: 0, written: 0, same: Vec::new(), acts: false }
+    }
+
+    /// `thinking` says whether the prompt ends inside the thoughts, and `inside` whether it ends inside the answer's text.
+    pub fn new(speaker: &Arc<Speaker>, wanted: Wanted, thinking: bool, inside: bool) -> Limits {
+        let is_muse = speaker.family == Family::MuseGlimmer && !inside;
+        let place = Place { thinking, header: if is_muse { Some(String::new()) } else { None }, answers: !thinking && !is_muse, fresh: true };
+        let longest = wanted.words.iter().map(|word| word.len()).max().unwrap_or(0);
+        let acts = wanted.least > 0 || wanted.endless || !wanted.banned.is_empty() || !wanted.words.is_empty() || wanted.allowed.is_some() || !wanted.begins.is_empty();
+        let same = vec![0; wanted.repeats.map_or(0, |repeats| repeats.to + 1)];
+        Limits { speaker: Some(speaker.clone()), wanted, place, tail: Vec::with_capacity(longest * 2), longest, written: 0, same, acts }
+    }
+
+    /// Whether some tokens may be forbidden now.
+    pub fn acts(&self) -> bool { self.acts }
+
+    pub fn is_thinking(&self) -> bool { self.place.thinking }
+
+    /// Whether this token would end the answer.
+    pub fn is_stop(&self, token: u32) -> bool { self.wanted.stops.contains(&token) }
+
+    pub fn allows(&self, token: u32) -> bool {
+        let Some(speaker) = &self.speaker else { return true };
+        let wanted = &self.wanted;
+        let ends = speaker.ends.contains(&token);
+        if ends && wanted.endless || (ends || self.is_stop(token)) && self.written < wanted.least { return false; }
+        if wanted.banned.binary_search(&token).is_ok() { return false; }
+        let bytes = speaker.tokenizer.bytes(token);
+        let is_mark = speaker.tokenizer.is_control(token);
+        if !wanted.begins.is_empty() { return !is_mark && !bytes.is_empty() && (bytes.starts_with(&wanted.begins) || wanted.begins.starts_with(bytes)); }
+        if is_mark { return true; }
+        if let Some(allowed) = &wanted.allowed {
+            // After its thoughts, Qwen4 begins with an empty line.
+            let is_line = self.place.fresh && bytes.iter().all(|&byte| byte == b'\n');
+            if self.place.answers && !is_line && allowed.binary_search(&token).is_err() { return false; }
+        }
+        !wanted.words.iter().any(|word| self.completes(word, bytes))
+    }
+
+    /// Whether the text has the word once these bytes are there. It hasn't yet.
+    fn completes(&self, word: &[u8], bytes: &[u8]) -> bool {
+        if bytes.windows(word.len()).any(|part| part == word) { return true; }
+        (1..word.len()).any(|before| before <= self.tail.len() && word.len() - before <= bytes.len() && self.tail.ends_with(&word[..before]) && bytes.starts_with(&word[before..]))
+    }
+
+    /// Takes the forbidden tokens out of `mask`. If nothing is left, the answer may only end.
+    pub fn narrow(&self, mask: &mut [u64]) {
+        let Some(speaker) = &self.speaker else { return };
+        for (at, word) in mask.iter_mut().enumerate() {
+            let mut left = *word;
+            while left != 0 {
+                let bit = left.trailing_zeros();
+                left &= left - 1;
+                let token = (at * 64) as u32 + bit;
+                if token as usize >= speaker.tokenizer.len() || !self.allows(token) { *word &= !(1 << bit); }
+            }
+        }
+        if mask.iter().all(|&word| word == 0) { for &end in &speaker.ends { set_bit(mask, end as usize); } }
+    }
+
+    /// Takes note of a written token. `text` is everything up to it. True if the text repeats itself.
+    pub fn observe(&mut self, token: u32, text: &[u32]) -> bool {
+        self.written += 1;
+        let Some(speaker) = &self.speaker else { return false };
+        let place = &mut self.place;
+        if speaker.family == Family::MuseGlimmer {
+            if token == speaker.opens || token == speaker.tool_open {
+                *place = Place { thinking: false, header: Some(String::new()), answers: false, fresh: true };
+            } else if token == speaker.closes {
+                if let Some(header) = place.header.take() {
+                    place.thinking = header.contains("to=self");
+                    place.answers = !header.contains("to=") || header.contains("to=user");
+                }
+            } else if let Some(header) = &mut place.header {
+                header.push_str(&String::from_utf8_lossy(speaker.tokenizer.bytes(token)));
+            } else {
+                place.fresh = false;
+            }
+        } else if token == speaker.opens || token == speaker.closes {
+            *place = Place { thinking: token == speaker.opens, header: None, answers: token == speaker.closes, fresh: true };
+        } else {
+            place.fresh = false;
+        }
+        let bytes = speaker.tokenizer.bytes(token);
+        if !self.wanted.begins.is_empty() {
+            let count = bytes.len().min(self.wanted.begins.len());
+            self.wanted.begins.drain(..count);
+            self.acts = self.acts && (self.wanted.least > 0 || self.wanted.endless || !self.wanted.banned.is_empty() || !self.wanted.words.is_empty()
+                || self.wanted.allowed.is_some() || !self.wanted.begins.is_empty());
+        }
+        if self.longest > 0 {
+            if speaker.tokenizer.is_control(token) { self.tail.clear(); } else { self.tail.extend_from_slice(bytes); }
+            let more = self.tail.len().saturating_sub(self.longest);
+            self.tail.drain(..more);
+        }
+        let Some(Repeats { from, to, least }) = self.wanted.repeats else { return false };
+        let mut found = false;
+        // Only what the model wrote counts.
+        for length in from..=to.min(self.written.saturating_sub(1)) {
+            let is_same = text.len() > length && text[text.len() - 1 - length] == token;
+            self.same[length] = if is_same { self.same[length] + 1 } else { 0 };
+            found = found || self.same[length] as usize >= length * (least - 1);
+        }
+        found
+    }
+}

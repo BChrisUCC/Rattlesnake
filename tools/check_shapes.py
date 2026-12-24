@@ -52,7 +52,7 @@ try:
         for heat in (0, 1):
             s, t = ask('/v1/chat/completions', dict(own, messages=user(prompt), temperature=heat, seed=7, **more)); a = json.loads(t)
             text = a['choices'][0]['message']['content'] if s == 200 else ''
-            try: ok = s == 200 and (a['choices'][0]['finish_reason'] == 'length' or bool(text and fit(text)))
+            try: ok = s == 200 and bool(text) and (a['choices'][0]['finish_reason'] == 'length' or bool(fit(text)))
             except ValueError: ok = False
             check(f'{name}, temperature {heat}: {json.dumps(text, ensure_ascii=False)[:110]}', ok, t)
             if heat == 0 and s == 200:
@@ -61,7 +61,7 @@ try:
         if name in ('response_format json_schema', 'grammar'):
             got = ''.join(c['delta'].get('content') or '' for _, e in parts('/v1/chat/completions', dict(own, messages=user(prompt), temperature=0, seed=7, **more)) for c in e['choices'])
             check(f'{name}: the stream gives the same', got == whole, (got, whole))
-    s, t = ask('/v1/messages', dict(max_tokens=700, messages=user(who), output_config=dict(format=dict(type='json_schema', schema=person)))); a = json.loads(t)
+    s, t = ask('/v1/messages', dict(max_tokens=700, thinking=dict(type='enabled', budget_tokens=60), messages=user(who), output_config=dict(format=dict(type='json_schema', schema=person)))); a = json.loads(t)
     check('messages output_config.format', s == 200 and fits(person)(''.join(b.get('text', '') for b in a['content'])), t)
     s, t = ask('/v1/responses', dict(max_output_tokens=2000, reasoning=dict(effort='low'), input=who, text=dict(format=dict(type='json_schema', name='person', schema=person)))); a = json.loads(t)
     check('responses text.format', s == 200 and fits(person)(''.join(c['text'] for i in a['output'] if i['type'] == 'message' for c in i['content'])), t)

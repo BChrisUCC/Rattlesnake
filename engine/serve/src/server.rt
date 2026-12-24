@@ -1,11 +1,12 @@
 #![dialect(Rust)]
 //! The server. Each connection has a thread and brings one request.
 
-use crate::api::{Aside, Ask, Form, failure, quoted, understand};
+use crate::api::{Aside, Ask, Form, failure, field, quoted, string, understand, write_json};
+use crate::limits::Limits;
 use crate::constrain::Constraint;
 use crate::output::{Output, Piece, ToolCall};
 use crate::line::{Next, events};
-use crate::run::{End, Event, Job, Numbers};
+use crate::run::{End, Event, Job, Numbers, Scored, Times};
 use crate::responses::Story;
 use crate::speaker::Speaker;
 use sampling::Chance;
@@ -13,7 +14,7 @@ use http::{Head, Read as Request, bytes_of, is_local, is_word, read};
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,7 +26,31 @@ const LOOKS: u64 = 500;
 /// A stream that has nothing to say for so many seconds sends a comment, so that nobody takes it for dead.
 const SILENCE: u64 = 5;
 
+/// A request that is waiting or being answered.
+struct Running {
+    id: String,
+    since: Instant,
+    prompt: usize,
+    /// Tokens of the prompt that are read, those of them that were known, and tokens written.
+    done: AtomicUsize,
+    known: AtomicUsize,
+    written: AtomicUsize,
+    /// Whether the model has begun, and whether it writes.
+    begun: AtomicBool,
+    writes: AtomicBool,
+    /// Set once the thoughts shall end.
+    now: Arc<AtomicBool>,
+}
+
+/// Takes the request off the list, however it ends.
+struct Listed<'a>(&'a Shared, Arc<Running>);
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) { self.0.running.lock().unwrap().retain(|other| !Arc::ptr_eq(other, &self.1)); }
+}
+
 struct Shared {
+    running: Mutex<Vec<Arc<Running>>>,
     speaker: Arc<Speaker>,
     numbers: Arc<Mutex<Numbers>>,
     port: u16,
@@ -43,7 +68,7 @@ fn is_same(one: &[u8], other: &[u8]) -> bool {
 /// Takes connections until the program ends.
 #[unconfined]
 pub fn listen(listener: TcpListener, port: u16, speaker: Arc<Speaker>, jobs: Sender<Job>, numbers: Arc<Mutex<Numbers>>, keys: Vec<String>) {
-    let shared = Arc::new(Shared { speaker, numbers, port, open: AtomicUsize::new(0), answers: AtomicUsize::new(0), keys });
+    let shared = Arc::new(Shared { running: Mutex::new(Vec::new()), speaker, numbers, port, open: AtomicUsize::new(0), answers: AtomicUsize::new(0), keys });
     loop {
         let Ok((mut stream, _)) = listener.accept() else {
             std::thread::sleep(Duration::from_millis(50));
@@ -76,7 +101,13 @@ pub fn listen(listener: TcpListener, port: u16, speaker: Arc<Speaker>, jobs: Sen
 }
 
 #[unconfined]
-fn respond(stream: &mut TcpStream, status: u16, kind: &str, body: &str) -> std::io::Result<()> {
+fn respond(stream: &mut TcpStream, status: u16, kind: &str, body: &str) -> std::io::Result<()> { respond_as(stream, status, kind, "", body) }
+
+/// The number of a request as headers, with the names of OpenAI and Anthropic.
+fn numbered(id: &str) -> String { if id.is_empty() { String::new() } else { format!("X-Request-Id: {id}\r\nRequest-Id: {id}\r\n") } }
+
+#[unconfined]
+fn respond_as(stream: &mut TcpStream, status: u16, kind: &str, id: &str, body: &str) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -93,8 +124,8 @@ fn respond(stream: &mut TcpStream, status: u16, kind: &str, body: &str) -> std::
         _ => "Error",
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-        body.len(),
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\n{}Connection: close\r\n\r\n",
+        body.len(), numbered(id),
     );
     stream.write_all(head.as_bytes())?;
     stream.write_all(body.as_bytes())
@@ -177,8 +208,10 @@ fn connection(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>) -> st
                 "/v1/responses/input_tokens" => Some(Aside::CountInput),
                 "/tokenize" => Some(Aside::Split),
                 "/detokenize" => Some(Aside::Join),
+                "/apply-template" => Some(Aside::Prompt),
                 _ => None,
             };
+            let controls = path == "/v1/chat/completions/control";
             let is_json = head.kind.map_or(false, |mut kind| {
                 let own = bytes_of(&bytes, kind);
                 let mut end = own.iter().position(|&byte| byte == b';').unwrap_or(own.len());
@@ -202,7 +235,7 @@ fn connection(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>) -> st
                 refuse(403, "only for programs on this computer")
             } else if !may {
                 (401, failure(form.unwrap_or(Form::Chat), "this server needs its API key", false))
-            } else if form.is_some() || aside.is_some() {
+            } else if form.is_some() || aside.is_some() || controls {
                 let form = form.unwrap_or(if aside == Some(Aside::Count) { Form::Messages } else { Form::Chat });
                 if method != "POST" {
                     refuse(405, "use POST here")
@@ -210,6 +243,11 @@ fn connection(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>) -> st
                     refuse(415, "the Content-Type has to be application/json")
                 } else if !receive_body(stream, &mut bytes, &head) {
                     return Ok(());
+                } else if controls {
+                    match control(shared, &bytes[head.body..head.body + head.length]) {
+                        Ok(body) => (200, body),
+                        Err(message) => (400, failure(form, &message, false)),
+                    }
                 } else if let Some(kind) = aside {
                     match crate::api::aside(kind, &bytes[head.body..head.body + head.length], &shared.speaker) {
                         Ok(body) => (200, body),
@@ -222,23 +260,85 @@ fn connection(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>) -> st
                     }
                 }
             } else if method != "GET" {
-                refuse(if matches!(path.as_str(), "/health" | "/metrics" | "/v1/models") { 405 } else { 404 }, "nothing here for this method")
+                refuse(if matches!(path.as_str(), "/health" | "/metrics" | "/v1/models" | "/props" | "/slots") { 405 } else { 404 }, "nothing here for this method")
             } else {
                 match path.as_str() {
                     "/health" => (200, String::from("{\"status\":\"ok\"}")),
                     "/metrics" => return respond(stream, 200, "text/plain; version=0.0.4", &metrics(&shared.numbers)),
                     "/v1/models" => {
-                        let name = quoted(&shared.speaker.name);
                         // Clients read how long a text may be from one of the last two: vLLM's name for it, and llama.cpp's.
                         let most = shared.speaker.context;
-                        (200, format!("{{\"object\":\"list\",\"data\":[{{\"id\":{name},\"object\":\"model\",\"created\":0,\"owned_by\":\"local\",\"max_model_len\":{most},\"meta\":{{\"n_ctx\":{most}}}}}]}}"))
+                        let names = [&shared.speaker.name].into_iter().chain(&shared.speaker.aliases);
+                        let all: Vec<String> = names.map(|name| format!("{{\"id\":{},\"object\":\"model\",\"created\":0,\"owned_by\":\"local\",\"max_model_len\":{most},\"meta\":{{\"n_ctx\":{most}}}}}", quoted(name))).collect();
+                        (200, format!("{{\"object\":\"list\",\"data\":[{}]}}", all.join(",")))
                     }
+                    "/props" => (200, props(shared)),
+                    "/slots" => (200, slots(shared)),
                     _ => refuse(404, "nothing here"),
                 }
             }
         }
     };
     respond(stream, status, "application/json", &body)
+}
+
+/// Facts about the server and the model, with llama.cpp's names.
+fn props(shared: &Shared) -> String {
+    let speaker = &shared.speaker;
+    let (own, more) = (&speaker.settings, &speaker.extra);
+    let aliases: Vec<String> = speaker.aliases.iter().map(|name| quoted(name)).collect();
+    let back = |count: Option<usize>| count.map_or(String::from("-1"), |count| count.to_string());
+    let params = format!(
+        "{{\"temperature\":{},\"top_k\":{},\"top_p\":{},\"min_p\":{},\"repeat_penalty\":{},\"repeat_last_n\":{},\"presence_penalty\":{},\"frequency_penalty\":{},\"dry_multiplier\":{},\"dry_base\":{},\"dry_allowed_length\":{},\"dry_penalty_last_n\":{},\"xtc_probability\":{},\"xtc_threshold\":{},\"typical_p\":{},\"top_n_sigma\":{},\"dynatemp_range\":{},\"dynatemp_exponent\":{},\"adaptive_target\":{},\"adaptive_decay\":{},\"mirostat\":{},\"mirostat_tau\":{},\"mirostat_eta\":{}}}",
+        own.temperature, own.top_k, own.top_p, own.min_p, own.repetition_penalty, back(more.penalty_last_n), speaker.nudges.0, speaker.nudges.1, more.dry_multiplier, more.dry_base,
+        more.dry_allowed_length, back(more.dry_penalty_last_n), more.xtc_probability, more.xtc_threshold, more.typical_p, more.top_n_sigma, more.dynatemp_range, more.dynatemp_exponent,
+        more.adaptive_target, more.adaptive_decay, more.mirostat, more.mirostat_tau, more.mirostat_eta,
+    );
+    format!(
+        "{{\"default_generation_settings\":{{\"n_ctx\":{},\"params\":{params}}},\"total_slots\":1,\"model_alias\":{},\"model_aliases\":[{}],\"architecture\":\"{}\",\"vocabulary\":{},\"modalities\":{{\"vision\":false,\"audio\":false}},\"thinking_can_be_off\":{}}}",
+        speaker.context, quoted(&speaker.name), aliases.join(","),
+        match speaker.family { crate::speaker::Family::Qwen4 => "qwen4exp", crate::speaker::Family::NemoChonk => "nemochonk", crate::speaker::Family::MuseGlimmer => "muse-glimmer" },
+        speaker.tokenizer.len(), speaker.family == crate::speaker::Family::Qwen4,
+    )
+}
+
+/// The one place where requests are answered, as llama.cpp shows it, and those that wait for it. No text of any request is told.
+fn slots(shared: &Shared) -> String {
+    let running = shared.running.lock().unwrap();
+    let count = |number: &AtomicUsize| number.load(Ordering::Relaxed);
+    let all: Vec<String> = running.iter().map(|own| {
+        let state = if own.writes.load(Ordering::Relaxed) { "writing" } else if own.begun.load(Ordering::Relaxed) { "reading" } else { "waiting" };
+        format!("{{\"id\":{},\"state\":\"{state}\",\"seconds\":{:.3},\"prompt_tokens\":{},\"read\":{},\"known\":{},\"written\":{}}}", quoted(&own.id), own.since.elapsed().as_secs_f64(), own.prompt, count(&own.done), count(&own.known), count(&own.written))
+    }).collect();
+    let now = running.iter().find(|own| own.begun.load(Ordering::Relaxed));
+    format!(
+        "[{{\"id\":0,\"n_ctx\":{},\"is_processing\":{},\"id_task\":{},\"next_token\":[{{\"has_next_token\":{},\"n_decoded\":{}}}],\"requests\":[{}]}}]",
+        shared.speaker.context, now.is_some(), now.map_or(String::from("null"), |own| quoted(&own.id)), now.is_some(), now.map_or(0, |own| count(&own.written)), all.join(","),
+    )
+}
+
+/// llama.cpp's way to end the thoughts of a request that is being answered.
+fn control(shared: &Shared, body: &[u8]) -> Result<String, String> {
+    let body = json::parse(body).ok_or("the body isn't JSON")?;
+    let word = |name: &str| field(&body, name).and_then(string);
+    if word("action").as_deref() != Some("reasoning_end") { return Err(String::from("`action` can only be reasoning_end")); }
+    let id = word("id").ok_or("`id` has to be the id of a request that is being answered")?;
+    let running = shared.running.lock().unwrap();
+    let Some(own) = running.iter().find(|own| own.id == id) else { return Ok(String::from("{\"success\":false,\"message\":\"no request with this id is being answered\"}")) };
+    own.now.store(true, Ordering::Relaxed);
+    Ok(String::from("{\"success\":true}"))
+}
+
+/// Speeds with llama.cpp's names.
+fn timings(own: &Times) -> String {
+    let (read, written) = (own.read as f64, own.written as f64);
+    let each = |seconds: f64, count: f64| if count > 0.0 { seconds * 1e3 / count } else { 0.0 };
+    let speed = |seconds: f64, count: f64| if seconds > 0.0 { count / seconds } else { 0.0 };
+    let drafts = if own.drafted > 0 { format!(",\"draft_n\":{},\"draft_n_accepted\":{}", own.drafted, own.accepted) } else { String::new() };
+    format!(
+        "{{\"cache_n\":{},\"prompt_n\":{},\"prompt_ms\":{:.3},\"prompt_per_token_ms\":{:.3},\"prompt_per_second\":{:.3},\"predicted_n\":{},\"predicted_ms\":{:.3},\"predicted_per_token_ms\":{:.3},\"predicted_per_second\":{:.3}{drafts}}}",
+        own.known, own.read, own.reading * 1e3, each(own.reading, read), speed(own.reading, read), own.written, own.writing * 1e3, each(own.writing, written), speed(own.writing, written),
+    )
 }
 
 #[unconfined]
@@ -318,6 +418,27 @@ struct Chances<'a> {
 }
 
 impl Chances<'_> {
+    /// Entries as OpenAI's chat form has them.
+    fn entries(&self, ready: &[(usize, u32, Box<Chance>)]) -> String {
+        let word = |token: u32| quoted(&String::from_utf8_lossy(self.speaker.tokenizer.bytes(token)));
+        let entry = |token: u32, chance: f64| {
+            let bytes: Vec<String> = self.speaker.tokenizer.bytes(token).iter().map(|byte| byte.to_string()).collect();
+            // JSON has no infinity. This is OpenAI's number for it.
+            format!("\"token\":{},\"logprob\":{:.6},\"bytes\":[{}]", word(token), chance.max(-9999.0), bytes.join(","))
+        };
+        let all: Vec<String> = ready.iter().map(|(_, token, chance)| {
+            let top: Vec<String> = chance.top.iter().map(|&(token, value)| format!("{{{}}}", entry(token, value))).collect();
+            format!("{{{},\"top_logprobs\":[{}]}}", entry(*token, chance.own), top.join(","))
+        }).collect();
+        format!("[{}]", all.join(","))
+    }
+
+    /// All that came, as a field beside the text's own.
+    fn take_thoughts(&mut self) -> String {
+        let all: Vec<_> = self.waiting.drain(..).collect();
+        format!(",\"reasoning\":{}", self.entries(&all))
+    }
+
     fn add(&mut self, token: u32, chance: Box<Chance>) {
         self.waiting.push_back((self.came, token, chance));
         self.came += self.speaker.tokenizer.bytes(token).len();
@@ -340,8 +461,9 @@ impl Chances<'_> {
         if self.form == Form::Completion {
             let list = |items: Vec<String>| items.join(",");
             return format!("{{\"tokens\":[{}],\"token_logprobs\":[{}],\"top_logprobs\":[{}],\"text_offset\":[{}]}}",
-                list(ready.iter().map(|(_, token, _)| word(*token)).collect()), list(ready.iter().map(|(_, _, chance)| number(chance.own)).collect()),
+                list(ready.iter().map(|(_, token, _)| word(*token)).collect()), list(ready.iter().map(|(_, _, chance)| if chance.own.is_nan() { String::from("null") } else { number(chance.own) }).collect()),
                 list(ready.iter().map(|(_, _, chance)| {
+                    if chance.own.is_nan() { return String::from("null"); }
                     // Two tokens can look the same if their bytes are no whole characters. A name can only be there once.
                     let mut seen: Vec<String> = Vec::new();
                     let mut out: Vec<String> = Vec::new();
@@ -352,15 +474,7 @@ impl Chances<'_> {
                     format!("{{{}}}", out.join(","))
                 }).collect()), list(ready.iter().map(|(at, _, _)| at.to_string()).collect()));
         }
-        let entry = |token: u32, chance: f64| {
-            let bytes: Vec<String> = self.speaker.tokenizer.bytes(token).iter().map(|byte| byte.to_string()).collect();
-            format!("\"token\":{},\"logprob\":{},\"bytes\":[{}]", word(token), number(chance), bytes.join(","))
-        };
-        let all: Vec<String> = ready.iter().map(|(_, token, chance)| {
-            let top: Vec<String> = chance.top.iter().map(|&(token, value)| format!("{{{}}}", entry(token, value))).collect();
-            format!("{{{},\"top_logprobs\":[{}]}}", entry(*token, chance.own), top.join(","))
-        }).collect();
-        format!("{{\"content\":[{}],\"refusal\":null}}", all.join(","))
+        format!("{{\"content\":{},\"refusal\":null}}", self.entries(&ready))
     }
 }
 
@@ -386,6 +500,12 @@ struct Teller<'a> {
     /// For the Responses form: what it has written.
     story: Story,
     streams: bool,
+    /// Tokens that no chunk has told yet, if the client wants them, and the prompt's, which the first chunk tells.
+    tokens: Option<Vec<u32>>,
+    prompt: Option<Vec<u32>>,
+    /// Whether each chunk has the speeds so far, which are these.
+    shows_speeds: bool,
+    times: Times,
 }
 
 impl Teller<'_> {
@@ -404,7 +524,16 @@ impl Teller<'_> {
         Ok(())
     }
 
-    fn chunk(&self, choices: &str, usage: &str) -> String {
+    /// `choices` is one choice or none.
+    fn chunk(&mut self, choices: &str, usage: &str) -> String {
+        let mut choices = String::from(choices);
+        let mut more = String::from(usage);
+        if let (Some(tokens), Some(own)) = (&mut self.tokens, choices.strip_suffix('}')) {
+            choices = format!("{own},\"token_ids\":{}}}", listed(&std::mem::take(tokens)));
+            if let Some(prompt) = self.prompt.take() { more.push_str(&format!(",\"prompt_token_ids\":{}", listed(&prompt))); }
+        }
+        if self.shows_speeds && !usage.contains("\"timings\"") { more.push_str(&format!(",\"timings\":{}", timings(&self.times))); }
+        let usage = more;
         let object = if self.form == Form::Chat { "chat.completion.chunk" } else { "text_completion" };
         format!("{{\"id\":\"{}\",\"object\":\"{object}\",\"created\":{},\"model\":{},\"choices\":[{choices}]{usage}}}", self.id, self.created, self.name)
     }
@@ -412,7 +541,17 @@ impl Teller<'_> {
     /// The head of a stream. It goes out before the prompt is read, which can take long.
     #[unconfined]
     fn head(&mut self) -> std::io::Result<()> {
-        self.stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}Connection: close\r\n\r\n", numbered(&self.id));
+        self.stream.write_all(head.as_bytes())
+    }
+
+    /// How far the prompt is read, as llama.cpp tells it.
+    #[unconfined]
+    fn progress(&mut self, done: usize, known: usize, seconds: f64) -> std::io::Result<()> {
+        let empty = if self.form == Form::Chat { "\"delta\":{\"role\":\"assistant\",\"content\":null}" } else { "\"text\":\"\",\"logprobs\":null" };
+        let own = format!(",\"prompt_progress\":{{\"total\":{},\"cache\":{known},\"processed\":{done},\"time_ms\":{:.0}}}", self.read, seconds * 1e3);
+        let data = self.chunk(&format!("{{\"index\":{},{empty},\"finish_reason\":null}}", self.choice), &own);
+        self.send("", &data)
     }
 
     #[unconfined]
@@ -538,7 +677,7 @@ impl Teller<'_> {
 
     /// The end of one answer.
     #[unconfined]
-    fn end(&mut self, reason: &str, stop: &str, written: usize) -> std::io::Result<()> {
+    fn end(&mut self, reason: &str, stop: &str, why: &str, written: usize) -> std::io::Result<()> {
         if self.form == Form::Responses {
             let events = self.story.end(reason != "length");
             return self.tell(events);
@@ -549,7 +688,7 @@ impl Teller<'_> {
             return self.send("message_delta", &data);
         }
         let empty = if self.form == Form::Chat { "\"delta\":{}" } else { "\"text\":\"\",\"logprobs\":null" };
-        let data = self.chunk(&format!("{{\"index\":{},{empty},\"finish_reason\":\"{reason}\"}}", self.choice), "");
+        let data = self.chunk(&format!("{{\"index\":{},{empty},\"finish_reason\":\"{reason}\"{why}}}", self.choice), &format!(",\"timings\":{}", timings(&self.times)));
         self.send("", &data)
     }
 
@@ -564,7 +703,7 @@ impl Teller<'_> {
             return self.send("message_stop", "{\"type\":\"message_stop\"}");
         }
         if counts {
-            let data = self.chunk("", &format!(",\"usage\":{}", usage(self.read, self.known, written, thoughts)));
+            let data = self.chunk("", &format!(",\"usage\":{},\"timings\":{}", usage(self.read, self.known, written, thoughts), timings(&self.times)));
             self.send("", &data)?;
         }
         self.send("", "[DONE]")
@@ -580,9 +719,14 @@ fn usage(read: usize, known: usize, written: usize, thoughts: usize) -> String {
     format!("{{\"prompt_tokens\":{read},\"completion_tokens\":{written},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{known}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{thoughts}}}}}", read + written)
 }
 
+fn listed(tokens: &[u32]) -> String {
+    let all: Vec<String> = tokens.iter().map(|token| token.to_string()).collect();
+    format!("[{}]", all.join(","))
+}
+
 /// One answer as it was written.
 struct Written {
-    /// In JSON: the choice, or the blocks of a message.
+    /// In JSON: the choice after its number, or the blocks of a message.
     json: String,
     reason: &'static str,
     /// In JSON, the stop that was found.
@@ -590,6 +734,35 @@ struct Written {
     tokens: usize,
     /// How many of them were thoughts.
     thoughts: usize,
+    /// The mean logarithm of its tokens' probabilities, if several answers compete.
+    worth: f64,
+    /// A field of the whole answer.
+    more: String,
+}
+
+/// The text of tokens.
+fn text_of(speaker: &Speaker, tokens: &[u32], rest: &[u8]) -> String {
+    let mut bytes = Vec::new();
+    for &token in tokens { bytes.extend_from_slice(speaker.tokenizer.bytes(token)); }
+    bytes.extend_from_slice(rest);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// The chosen parts of an answer. As in llama.cpp, a part that isn't there is left out, and `usage/total_tokens` becomes `total_tokens`.
+fn chosen(body: &str, parts: &[String]) -> String {
+    let Some(whole) = json::parse(body.as_bytes()) else { return String::from(body) };
+    let mut out = Vec::new();
+    for part in parts {
+        let mut at = Some(&whole);
+        for name in part.split('/') {
+            at = at.and_then(|own| match (own.list(), name.parse::<usize>()) {
+                (Some(items), Ok(number)) => items.get(number),
+                _ => own.get(name.as_bytes()),
+            });
+        }
+        if let Some(found) = at { out.push((part.rsplit('/').next().unwrap_or(part).as_bytes().to_vec(), found.clone())); }
+    }
+    write_json(&json::Value::Object(out))
 }
 
 #[unconfined]
@@ -598,60 +771,84 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
     let number = shared.answers.fetch_add(1, Ordering::SeqCst);
     let kind = match ask.form { Form::Chat => "chatcmpl", Form::Completion => "cmpl", Form::Messages => "msg", Form::Responses => "resp" };
     let (id, name) = (format!("{kind}_{:x}{number:x}", now.as_micros()), quoted(&shared.speaker.name));
+    let read = ask.prompts.iter().map(|(tokens, _)| tokens.len()).sum();
+    let running = Arc::new(Running {
+        id: id.clone(), since: Instant::now(), prompt: read, done: AtomicUsize::new(0), known: AtomicUsize::new(0), written: AtomicUsize::new(0),
+        begun: AtomicBool::new(false), writes: AtomicBool::new(false), now: Arc::new(AtomicBool::new(false)),
+    });
+    shared.running.lock().unwrap().push(running.clone());
+    let listed_one = Listed(shared, running);
     let mut teller = Teller {
         story: Story::new(&id, now.as_secs(), &name, &ask.repeats), streams: ask.streams, form: ask.form, id, name, created: now.as_secs(), stream, choice: 0,
-        read: ask.prompts.iter().map(|(tokens, _)| tokens.len()).sum(), known: 0, blocks: 0, open: None, tool_block_open: false, has_tools: !ask.tool_specs.is_empty(),
+        read, known: 0, blocks: 0, open: None, tool_block_open: false, has_tools: !ask.tool_specs.is_empty(), tokens: if ask.shows_tokens { Some(Vec::new()) } else { None },
+        prompt: if ask.shows_tokens && ask.form == Form::Chat { Some(ask.prompts[0].0.clone()) } else { None }, shows_speeds: ask.shows_speeds, times: Times::default(),
     };
     let seed = ask.seed.unwrap_or(now.as_nanos() as u64);
     if ask.streams {
         teller.head()?;
     }
     let mut all: Vec<Written> = Vec::new();
+    let (mut written, mut thoughts) = (0, 0);
     for (tokens, most) in &ask.prompts {
-        for copy in 0..ask.copies {
-            teller.choice = all.len();
+        let mut tried = Vec::with_capacity(ask.tries);
+        for copy in 0..ask.tries {
+            teller.choice = all.len() + copy;
             // With one seed for all, the answers to a prompt would be the same.
-            match one(&mut teller, shared, jobs, &ask, tokens, *most, seed.wrapping_add(copy as u64), copy == 0)? {
-                Some(written) => all.push(written),
+            match one(&mut teller, &listed_one, jobs, &ask, tokens, *most, seed.wrapping_add(copy as u64), copy == 0)? {
+                Some(one) => {
+                    (written, thoughts) = (written + one.tokens, thoughts + one.thoughts);
+                    tried.push(one);
+                }
                 None => return Ok(()),
             }
         }
+        if ask.tries > ask.copies { tried.sort_by(|a, b| b.worth.total_cmp(&a.worth)); }
+        all.extend(tried.into_iter().take(ask.copies));
     }
-    let written = all.iter().map(|one| one.tokens).sum();
-    let thoughts = all.iter().map(|one| one.thoughts).sum();
     if ask.streams {
         return teller.finish(written, thoughts, all[0].reason, ask.counts);
     }
     let (id, name, created, read, known) = (&teller.id, &teller.name, teller.created, teller.read, teller.known);
-    let body = if ask.form == Form::Responses {
+    let mut body = if ask.form == Form::Responses {
         teller.story.whole(if all[0].reason == "length" { "incomplete" } else { "completed" }, &usage_of_items(read, known, written, thoughts), "null")
     } else if ask.form == Form::Messages {
         let Written { json, reason, stop, .. } = &all[0];
         format!("{{\"id\":\"{id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":{name},\"content\":[{json}],\"stop_reason\":\"{reason}\",\"stop_sequence\":{stop},\"usage\":{{\"input_tokens\":{},\"cache_read_input_tokens\":{known},\"cache_creation_input_tokens\":0,\"output_tokens\":{written}}}}}", read - known)
     } else {
         let object = if ask.form == Form::Chat { "chat.completion" } else { "text_completion" };
-        let choices: Vec<String> = all.into_iter().map(|one| one.json).collect();
-        format!("{{\"id\":\"{id}\",\"object\":\"{object}\",\"created\":{created},\"model\":{name},\"choices\":[{}],\"usage\":{}}}", choices.join(","), usage(read, known, written, thoughts))
+        let more = all[0].more.clone();
+        let choices: Vec<String> = all.into_iter().enumerate().map(|(number, one)| format!("{{\"index\":{number},{}}}", one.json)).collect();
+        format!("{{\"id\":\"{id}\",\"object\":\"{object}\",\"created\":{created},\"model\":{name},\"choices\":[{}],\"usage\":{},\"timings\":{}{more}}}", choices.join(","), usage(read, known, written, thoughts), timings(&teller.times))
     };
-    respond(teller.stream, 200, "application/json", &body)
+    if !ask.parts.is_empty() { body = chosen(&body, &ask.parts); }
+    let id = teller.id.clone();
+    respond_as(teller.stream, 200, "application/json", &id, &body)
 }
 
 /// Has the model write one answer, and sends it if the client wants a stream. `None` if there is nothing more to say: the client left, or was told
 /// of a failure.
 #[unconfined]
 fn one(
-    teller: &mut Teller, shared: &Shared, jobs: &Sender<Job>, ask: &Ask, tokens: &[u32], most: usize, seed: u64, is_first: bool,
+    teller: &mut Teller, listed_one: &Listed, jobs: &Sender<Job>, ask: &Ask, tokens: &[u32], most: usize, seed: u64, is_first: bool,
 ) -> std::io::Result<Option<Written>> {
+    let Listed(shared, running) = listed_one;
     let tool_names: Vec<String> = ask.tool_specs.iter().map(|s| s.name.clone()).collect();
     let mut constraint = Constraint::build(&shared.speaker, &ask.tool_choice, &tool_names, ask.strict_grammars.clone(), ask.thinking)
         .shape_answer(&shared.speaker, ask.shape.clone(), !ask.tool_specs.is_empty(), ask.thinking, ask.form == Form::Completion);
-    if let Some(most) = ask.thoughts {
-        constraint.limit_thoughts(&shared.speaker, most, ask.thinking, ask.continues);
+    if ask.form != Form::Completion {
+        constraint.limit_thoughts(&shared.speaker, ask.thoughts.unwrap_or(usize::MAX), ask.thinking, ask.continues, running.now.clone());
     }
+    let limits = Limits::new(&shared.speaker, ask.wanted.clone(), ask.thinking, ask.continues || ask.form == Form::Completion);
     let (events, heard) = events(most);
+    let competes = ask.tries > ask.copies;
+    let mut ends = shared.speaker.ends.clone();
+    if ask.wanted.endless { ends.clear(); }
     let job = Job {
-        tokens: tokens.to_vec(), settings: ask.settings, seed, most, ends: shared.speaker.ends.clone(), reuses: ask.reuses, constraint, nudges: ask.nudges.clone(), chances: ask.chances, events,
+        reuses: ask.reuses, constraint, nudges: ask.nudges.clone(), chances: ask.chances.or(if competes { Some(0) } else { None }), drawn_chances: ask.drawn_chances,
+        thought_settings: ask.thought_settings, extra: ask.extra.clone(), limits, scored: if is_first { ask.scored } else { None }, tells: true,
+        ..Job::new(tokens.to_vec(), ask.settings, seed, most, ends, events)
     };
+    running.writes.store(false, Ordering::Relaxed);
     if jobs.send(job).is_err() {
         let text = failure(ask.form, "the engine has stopped", true);
         if ask.streams { teller.send("error", &text)? } else { respond(teller.stream, 500, "application/json", &text)? }
@@ -662,10 +859,18 @@ fn one(
     if ask.continues {
         output.continues();
     }
+    output.keeps_stop = ask.keeps_stop;
+    output.skips = ask.wanted.begins.len();
+    let prompt = if ask.echoes { text_of(&shared.speaker, tokens, &ask.wanted.begins) } else { String::new() };
+    let mut told: Vec<Scored> = Vec::new();
+    let (mut worth, mut own_tokens, mut begun) = (0.0f64, Vec::new(), Instant::now());
     let mut thoughts = 0;
     let (mut written, mut pieces, mut end, mut saw_tool_call) = (0, Vec::new(), End::Full, false);
-    let mut chances = ask.chances.map(|_| Chances { speaker: &shared.speaker, form: ask.form, waiting: VecDeque::new(), came: 0, given: 0, ready: Vec::new() });
-    let (mut looked, mut spoke) = (Instant::now(), Instant::now());
+    let mut chances = ask.chances.map(|_| Chances { speaker: &shared.speaker, form: ask.form, waiting: VecDeque::new(), came: prompt.len(), given: prompt.len() + ask.wanted.begins.len(), ready: Vec::new() });
+    let mut thought_chances = ask.chances.filter(|_| ask.thought_chances).map(|_| Chances { speaker: &shared.speaker, form: ask.form, waiting: VecDeque::new(), came: 0, given: 0, ready: Vec::new() });
+    let (mut looked, mut spoke, mut is_timed) = (Instant::now(), Instant::now(), false);
+    // The times of the answers before this one.
+    let earlier = teller.times;
     loop {
         let next = heard.next_within(Duration::from_millis(LOOKS));
         if looked.elapsed() >= Duration::from_millis(LOOKS) {
@@ -686,30 +891,65 @@ fn one(
                 continue;
             }
         };
-        let is_end = matches!(event, Event::End(_));
+        let is_end = matches!(event, Event::End(..));
         let new = match event {
+            Event::Reading { done, known, seconds } => {
+                running.begun.store(true, Ordering::Relaxed);
+                running.done.store(done, Ordering::Relaxed);
+                running.known.store(known, Ordering::Relaxed);
+                if ask.streams && ask.shows_progress && is_first {
+                    teller.progress(done, known, seconds)?;
+                    spoke = Instant::now();
+                }
+                continue;
+            }
+            Event::Scored(all) => {
+                told = all;
+                continue;
+            }
             Event::Known(known) => {
+                running.begun.store(true, Ordering::Relaxed);
+                running.writes.store(true, Ordering::Relaxed);
+                begun = Instant::now();
+                teller.times.known += known;
+                teller.times.read += tokens.len() - known;
                 // Its other answers find the whole prompt known, which says nothing about the request.
                 if is_first {
                     teller.known += known;
                 }
                 if ask.streams {
                     teller.start()?;
+                    if !prompt.is_empty() { teller.piece(&Piece::Text(prompt.clone()), None)?; }
                     spoke = Instant::now();
                 }
                 continue;
             }
             Event::Token(token, chance) => {
                 written += 1;
-                if output.is_thinking() && token != shared.speaker.closes { thoughts += 1; }
-                if let (Some(chances), Some(chance)) = (&mut chances, chance) {
-                    if output.says(token) { chances.add(token, chance); }
+                running.written.store(written, Ordering::Relaxed);
+                if let Some(all) = &mut teller.tokens { all.push(token); }
+                if ask.shows_tokens && !ask.streams { own_tokens.push(token); }
+                if let Some(chance) = &chance { worth += chance.own.max(-9999.0); }
+                let is_thought = output.is_thinking() && token != shared.speaker.closes;
+                if is_thought { thoughts += 1; }
+                match (&mut chances, &mut thought_chances, chance) {
+                    (Some(chances), _, Some(chance)) if output.says(token) => chances.add(token, chance),
+                    (_, Some(chances), Some(chance)) if is_thought => chances.add(token, chance),
+                    _ => {}
                 }
                 output.push(token)
             }
-            Event::End(how) => {
+            Event::End(how, times) => {
                 end = how;
-                output.finish()
+                teller.times = Times { reading: teller.times.reading + times.reading, written: earlier.written + times.written, writing: earlier.writing + times.writing,
+                    drafted: teller.times.drafted + times.drafted, accepted: teller.times.accepted + times.accepted, ..teller.times };
+                is_timed = true;
+                let mut last = Vec::new();
+                if let End::Token(token) = how {
+                    if ask.keeps_stop { last = output.push(token); }
+                }
+                last.extend(output.finish());
+                last
             }
             Event::Failed(message) => {
                 let text = failure(ask.form, &message, true);
@@ -722,12 +962,27 @@ fn one(
                 return Ok(None);
             }
         };
+        if ask.shows_speeds && !is_end {
+            let now = begun.elapsed().as_secs_f64();
+            (teller.times.written, teller.times.writing) = (earlier.written + written, earlier.writing + now);
+        }
         if new.iter().any(|piece| matches!(piece, Piece::ToolStart { .. })) {
             saw_tool_call = true;
         }
         if ask.streams || ask.form == Form::Responses {
             for piece in &new {
-                let own = match (&mut chances, piece) { (Some(chances), Piece::Text(text)) => { chances.give(text); Some(chances.take()) } _ => None };
+                let own = match (&mut chances, piece) {
+                    (Some(chances), Piece::Text(text)) => {
+                        chances.give(text);
+                        Some(chances.take())
+                    }
+                    (Some(_), Piece::Thought(_)) if ask.thought_chances => Some(String::from("{\"content\":null,\"refusal\":null}")),
+                    _ => None,
+                };
+                let own = match (&mut thought_chances, own) {
+                    (Some(chances), Some(own)) => Some(format!("{}{}}}", &own[..own.len() - 1], chances.take_thoughts())),
+                    (_, own) => own,
+                };
                 teller.piece(piece, own)?;
                 spoke = Instant::now();
             }
@@ -745,20 +1000,33 @@ fn one(
         }
     }
     drop(heard);
+    if !is_timed {
+        // The end was found here, before the model knew of it.
+        (teller.times.written, teller.times.writing) = (earlier.written + written, earlier.writing + begun.elapsed().as_secs_f64());
+    }
     let stop = output.stopped.as_ref().map_or(String::from("null"), |stop| quoted(stop));
     let reason = match (ask.form, output.stopped.is_some(), saw_tool_call, output.tool_limit_reached, end) {
         (Form::Messages, true, _, _, _) => "stop_sequence",
         (Form::Messages, _, true, _, End::Finished) | (Form::Messages, _, true, true, _) => "tool_use",
-        (Form::Messages, _, _, _, End::Finished) => "end_turn",
-        (Form::Messages, _, _, _, End::Full) => "max_tokens",
+        (Form::Messages, _, _, _, End::Finished | End::Token(_)) => "end_turn",
+        (Form::Messages, _, _, _, _) => "max_tokens",
         (_, true, _, _, _) => "stop",
         (Form::Chat | Form::Responses, _, true, _, End::Finished) | (Form::Chat | Form::Responses, _, true, true, _) => "tool_calls",
-        (_, _, _, _, End::Finished) => "stop",
+        (_, _, _, _, End::Finished | End::Token(_)) => "stop",
         _ => "length",
     };
+    // vLLM's field for what the reason doesn't tell.
+    let why = match (output.stopped.is_some(), end) {
+        (true, _) => format!(",\"stop_reason\":{stop}"),
+        (_, End::Token(token)) => format!(",\"stop_reason\":{token}"),
+        (_, End::Repeats) => String::from(",\"stop_reason\":\"repetition\""),
+        (_, End::Late) => String::from(",\"stop_reason\":\"time\""),
+        _ => String::new(),
+    };
+    let worth = worth / written.max(1) as f64;
     if ask.streams || ask.form == Form::Responses {
-        teller.end(reason, &stop, written)?;
-        return Ok(Some(Written { json: String::new(), reason, stop, tokens: written, thoughts }));
+        teller.end(reason, &stop, &why, written)?;
+        return Ok(Some(Written { json: String::new(), reason, stop, tokens: written, thoughts, worth, more: String::new() }));
     }
     let thought_tokens = thoughts;
     let (mut thoughts, mut text, mut tool_calls): (String, String, Vec<ToolCall>) = (String::new(), String::new(), Vec::new());
@@ -780,8 +1048,42 @@ fn one(
             Piece::ToolEnd { .. } => {}
         }
     }
-    let chances = chances.map_or(String::from("null"), |mut chances| chances.take());
-    let choice = teller.choice;
+    let text = prompt + &text;
+    let is_older = ask.form == Form::Completion;
+    let chances = chances.map_or(String::from("null"), |mut chances| {
+        if ask.echoes && is_older {
+            // The first token has no probability, since nothing comes before it.
+            let mut at = 0;
+            let mut before = Vec::with_capacity(tokens.len());
+            for (number, &token) in tokens.iter().enumerate() {
+                let own = if number == 0 { None } else { told.binary_search_by_key(&number, |own| own.at).ok().map(|at| &told[at]) };
+                before.push((at, token, Box::new(own.map_or(Chance { own: f64::NAN, top: Vec::new() }, |own| own.chance.clone()))));
+                at += shared.speaker.tokenizer.bytes(token).len();
+            }
+            before.append(&mut chances.ready);
+            chances.ready = before;
+        }
+        let own = chances.take();
+        match &mut thought_chances { Some(thoughts) => format!("{}{}}}", &own[..own.len() - 1], thoughts.take_thoughts()), None => own }
+    });
+    let (mut more, mut whole) = (why, String::new());
+    if ask.shows_tokens {
+        more.push_str(&format!(",\"token_ids\":{}", listed(&own_tokens)));
+        if is_older { &mut more } else { &mut whole }.push_str(&format!(",\"prompt_token_ids\":{}", listed(tokens)));
+    }
+    if ask.scored.is_some() && !ask.echoes {
+        let entry = |token: u32, chance: f64, rank: usize| {
+            format!("\"{token}\":{{\"logprob\":{:.6},\"rank\":{rank},\"decoded_token\":{}}}", chance.max(-9999.0), quoted(&String::from_utf8_lossy(shared.speaker.tokenizer.bytes(token))))
+        };
+        let all: Vec<String> = told.iter().map(|own| {
+            let mut list = vec![entry(own.token, own.chance.own, own.likelier + 1)];
+            for (number, &(token, chance)) in own.chance.top.iter().enumerate() {
+                if token != own.token { list.push(entry(token, chance, number + 1)); }
+            }
+            format!("{{{}}}", list.join(","))
+        }).collect();
+        if is_older { &mut more } else { &mut whole }.push_str(&format!(",\"prompt_logprobs\":[null{}{}]", if all.is_empty() { "" } else { "," }, all.join(",")));
+    }
     let json = match ask.form {
         Form::Chat => {
             let reasoning = if thoughts.is_empty() { String::new() } else { format!(",\"reasoning_content\":{}", quoted(&thoughts)) };
@@ -798,9 +1100,9 @@ fn one(
                     .collect();
                 format!(",\"tool_calls\":[{}]", items.join(","))
             };
-            format!("{{\"index\":{choice},\"message\":{{\"role\":\"assistant\",\"content\":{content_json}{reasoning}{calls_json}}},\"logprobs\":{chances},\"finish_reason\":\"{reason}\"}}")
+            format!("\"message\":{{\"role\":\"assistant\",\"content\":{content_json}{reasoning}{calls_json}}},\"logprobs\":{chances},\"finish_reason\":\"{reason}\"{more}")
         }
-        Form::Completion => format!("{{\"index\":{choice},\"text\":{},\"logprobs\":{chances},\"finish_reason\":\"{reason}\"}}", quoted(&text)),
+        Form::Completion => format!("\"text\":{},\"logprobs\":{chances},\"finish_reason\":\"{reason}\"{more}", quoted(&text)),
         Form::Responses => String::new(),
         Form::Messages => {
             let mut blocks = Vec::new();
@@ -817,5 +1119,5 @@ fn one(
             blocks.join(",")
         }
     };
-    Ok(Some(Written { json, reason, stop, tokens: written, thoughts: thought_tokens }))
+    Ok(Some(Written { json, reason, stop, tokens: written, thoughts: thought_tokens, worth, more: whole }))
 }

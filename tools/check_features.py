@@ -128,7 +128,7 @@ try:
         s, t = ask('/v1/responses', dict(dict(input='Hi', max_output_tokens=1), **more)); check(f'responses refuse {more}', s == 400 and 'error' in json.loads(t), (s, t))
     # Refused, not ignored.
     base = dict(messages=user('Hi'), max_tokens=1)
-    for name, value in dict(echo=True, best_of=2, top_logprobs=3, min_tokens=5, typical_p=.5, mirostat=2, dry_multiplier=1, xtc_probability=.5,
+    for name, value in dict(echo=True, best_of=0, top_logprobs=3, min_tokens=-5, typical_p=5, mirostat=3, dry_multiplier=-1, xtc_probability=1.5, no_such_field=1,
                             presence_penalty=3, frequency_penalty=-3, logit_bias={'99999999': 1}, response_format={'type': 'sonnet'}, output_config={'format': {'type': 'json_schema'}}).items():
         s, t = ask('/v1/chat/completions', {**base, name: value}); check(f'refuses {name}', s == 400 and name in json.loads(t)['error']['message'], (s, t))
     s, t = ask('/v1/chat/completions', dict(base, echo=False, best_of=1, top_logprobs=0, typical_p=1.0, mirostat=0, dry_multiplier=0.0, xtc_probability=0, logit_bias={}, presence_penalty=0, grammar='', user='me', metadata={})); check('values that change nothing are fine', s == 200, (s, t))

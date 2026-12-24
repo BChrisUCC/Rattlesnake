@@ -1,0 +1,215 @@
+#![dialect(Rust)]
+//! The smaller fields of a request: which ones are known, how tokens are drawn beyond the usual settings, and what limits them.
+
+use crate::api::{Form, field, float, string, strings, truth, whole};
+use crate::limits::{Repeats, Wanted};
+use crate::speaker::Speaker;
+use json::Value;
+use sampling::{Extra, Filter, Settings};
+use std::time::Duration;
+
+/// Fields that are read here, for the forms that have a conversation.
+const ASKED: &str = " messages system tools tool_choice parallel_tool_calls reasoning_effort thinking thinking_token_budget thinking_budget_tokens enable_thinking \
+    preserve_thinking chat_template_kwargs thinking_sampling thinking_logprobs ";
+/// And for all forms.
+const READ: &str = " model n temperature top_k top_p min_p repetition_penalty repeat_penalty presence_penalty frequency_penalty logit_bias logprobs top_logprobs seed stream \
+    stream_options cache_prompt max_tokens max_completion_tokens stop response_format output_format output_config json_schema grammar guided_json guided_regex guided_choice \
+    guided_grammar guided_json_object structural_tag structured_outputs ignore_eos min_tokens stop_token_ids include_stop_str_in_output bad_words banned_tokens \
+    allowed_token_ids t_max_predict_ms max_time repetition_detection repeat_last_n dry_multiplier dry_base dry_allowed_length dry_penalty_last_n dry_sequence_breakers \
+    xtc_probability xtc_threshold typical_p top_n_sigma dynatemp_range dynatemp_exponent adaptive_target adaptive_decay mirostat mirostat_tau mirostat_eta samplers \
+    return_token_ids post_sampling_probs response_fields ";
+/// Only for the two forms of OpenAI that llama.cpp and vLLM extend.
+const OPENAI: &str = " timings_per_token return_progress prompt_logprobs ";
+const OLDER: &str = " prompt echo best_of token_healing ";
+/// Fields that clients send on their own and that say nothing about the answer.
+const HARMLESS: &str = " user metadata store service_tier safety_identifier prompt_cache_key prompt_cache_retention prediction request_id session_id reasoning_control \
+    sse_ping_interval cache_control betas anthropic_version anthropic_beta diagnostics context_management inference_geo include truncation client_metadata id_slot \
+    n_cache_reuse speed verbose ";
+
+fn has(list: &str, name: &str) -> bool { list.split_ascii_whitespace().any(|own| own == name) }
+
+/// Known fields that would change an answer and aren't supported, with the number, if there is one, that changes nothing.
+const REFUSED: [(&str, Option<f64>); 19] = [
+    ("functions", None), ("function_call", None), ("suffix", None), ("lora", None), ("n_probs", Some(0.0)), ("top_a", Some(0.0)), ("tfs_z", Some(1.0)), ("length_penalty", Some(1.0)),
+    ("priority", Some(0.0)), ("n_keep", Some(0.0)), ("n_discard", Some(0.0)), ("min_keep", Some(0.0)), ("n_indent", Some(0.0)), ("guidance_scale", Some(1.0)),
+    ("modalities", None), ("audio", None), ("verbosity", None), ("truncate_prompt_tokens", None), ("mcp_servers", None),
+];
+/// These only change nothing if they are true.
+const TRUE: &str = " skip_special_tokens spaces_between_special_tokens add_generation_prompt include_reasoning separate_reasoning ";
+
+/// The first field that isn't supported, with what is wrong. Better refused than silently left out. Values that change nothing are fine, since some
+/// clients always send them.
+pub fn unknown(form: Form, body: &Value) -> Option<String> {
+    let Value::Object(fields) = body else { return None };
+    for (name, value) in fields {
+        let name = String::from_utf8_lossy(name).into_owned();
+        let own = if form == Form::Completion { OLDER } else { ASKED };
+        let is_openai = matches!(form, Form::Chat | Form::Completion);
+        if has(READ, &name) || has(own, &name) || has(HARMLESS, &name) || is_openai && has(OPENAI, &name) || form == Form::Messages && name == "stop_sequences" { continue; }
+        let neutral = REFUSED.iter().find(|(other, _)| *other == name).and_then(|(_, number)| *number);
+        let is_neutral = match value {
+            Value::Null => true,
+            Value::Bool(is) => *is == has(TRUE, &name),
+            Value::List(items) => items.is_empty() || name == "modalities" && items.len() == 1 && string(&items[0]).as_deref() == Some("text"),
+            Value::Object(items) => items.is_empty(),
+            Value::Text(text) => text.is_empty() || name == "verbosity" && text.as_slice() == b"medium" || name == "reasoning_format" && matches!(text.as_slice(), b"auto" | b"deepseek"),
+            Value::Number(_) => match neutral { Some(neutral) => number(value) == Some(neutral), None => has(OLDER, &name) && number(value) == Some(1.0) || has(OPENAI, &name) && number(value) == Some(0.0) },
+        };
+        if is_neutral { continue; }
+        let is_here = has(ASKED, &name) || has(OPENAI, &name) || has(OLDER, &name) || REFUSED.iter().any(|(other, _)| *other == name) || has(TRUE, &name);
+        return Some(if is_here { format!("`{name}` isn't supported here") } else { format!("`{name}` isn't a field that this server knows") });
+    }
+    None
+}
+
+fn number(value: &Value) -> Option<f64> { value.number().and_then(|digits| std::str::from_utf8(digits).ok()).and_then(|digits| digits.parse::<f64>().ok()) }
+
+/// A count, or -1 for `None`, which is all.
+fn reach(body: &Value, name: &str, other: Option<usize>) -> Result<Option<usize>, String> {
+    if field(body, name).and_then(number) == Some(-1.0) { return Ok(None); }
+    Ok(match whole(body, name).map_err(|_| format!("`{name}` has to be a whole number, or -1 for the whole text"))? { Some(count) => Some(count as usize), None => other })
+}
+
+/// The five usual settings.
+pub fn settings(body: &Value, own: &Settings) -> Result<Settings, String> {
+    Ok(Settings {
+        temperature: float(body, "temperature", 0.0, 2.0)?.unwrap_or(own.temperature),
+        top_p: float(body, "top_p", 0.0, 1.0)?.unwrap_or(own.top_p),
+        top_k: whole(body, "top_k").or_else(|error| if field(body, "top_k").and_then(number) == Some(-1.0) { Ok(Some(0)) } else { Err(error) })?.map_or(own.top_k, |top| top as usize),
+        min_p: float(body, "min_p", 0.0, 1.0)?.unwrap_or(own.min_p),
+        // The second name is llama.cpp's.
+        repetition_penalty: match float(body, "repetition_penalty", 0.1, 10.0)? {
+            Some(penalty) => penalty,
+            None => float(body, "repeat_penalty", 0.1, 10.0)?.unwrap_or(own.repetition_penalty),
+        },
+    })
+}
+
+/// How tokens are drawn beyond the usual settings, with llama.cpp's names and meaning.
+pub fn extra(body: &Value, own: &Extra, speaker: &Speaker) -> Result<Extra, String> {
+    let mut out = own.clone();
+    out.penalty_last_n = reach(body, "repeat_last_n", own.penalty_last_n)?;
+    out.dry_multiplier = float(body, "dry_multiplier", 0.0, 100.0)?.unwrap_or(own.dry_multiplier);
+    out.dry_base = float(body, "dry_base", 1.0, 100.0)?.unwrap_or(own.dry_base);
+    out.dry_allowed_length = whole(body, "dry_allowed_length")?.map_or(own.dry_allowed_length, |length| length as usize);
+    out.dry_penalty_last_n = reach(body, "dry_penalty_last_n", own.dry_penalty_last_n)?;
+    out.xtc_probability = float(body, "xtc_probability", 0.0, 1.0)?.unwrap_or(own.xtc_probability);
+    out.xtc_threshold = float(body, "xtc_threshold", 0.0, 1.0)?.unwrap_or(own.xtc_threshold);
+    out.typical_p = float(body, "typical_p", 0.0, 1.0)?.unwrap_or(own.typical_p);
+    out.top_n_sigma = float(body, "top_n_sigma", -1.0, 100.0)?.unwrap_or(own.top_n_sigma);
+    out.dynatemp_range = float(body, "dynatemp_range", 0.0, 2.0)?.unwrap_or(own.dynatemp_range);
+    out.dynatemp_exponent = float(body, "dynatemp_exponent", 0.01, 10.0)?.unwrap_or(own.dynatemp_exponent);
+    out.adaptive_target = float(body, "adaptive_target", -1.0, 1.0)?.unwrap_or(own.adaptive_target);
+    out.adaptive_decay = float(body, "adaptive_decay", 0.0, 0.99)?.unwrap_or(own.adaptive_decay);
+    out.mirostat = match whole(body, "mirostat")? { Some(kind) if kind > 2 => return Err(String::from("`mirostat` has to be 0, 1 or 2")), Some(kind) => kind as u8, None => own.mirostat };
+    out.mirostat_tau = float(body, "mirostat_tau", 0.0, 100.0)?.unwrap_or(own.mirostat_tau);
+    out.mirostat_eta = float(body, "mirostat_eta", 0.0, 1.0)?.unwrap_or(own.mirostat_eta);
+    if field(body, "samplers").is_some() {
+        let mut order = Vec::new();
+        for name in strings(body, "samplers")? {
+            let filter = match name.as_str() {
+                "penalties" => Filter::Penalties,
+                "dry" => Filter::Dry,
+                "top_n_sigma" => Filter::TopNSigma,
+                "top_k" => Filter::TopK,
+                "typ_p" | "typical_p" => Filter::TypicalP,
+                "top_p" => Filter::TopP,
+                "min_p" => Filter::MinP,
+                "xtc" => Filter::Xtc,
+                "temperature" => Filter::Temperature,
+                _ => return Err(format!("`samplers` has `{name}`. It can have penalties, dry, top_n_sigma, top_k, typ_p, top_p, min_p, xtc and temperature")),
+            };
+            if order.contains(&filter) { return Err(format!("`samplers` has `{name}` twice")); }
+            order.push(filter);
+        }
+        out.samplers = Some(order);
+    }
+    let breaks = field(body, "dry_sequence_breakers").is_some();
+    // Going through all tokens takes some milliseconds, so only if it is needed.
+    if out.dry_multiplier > 0.0 && (breaks || out.dry_breakers.is_empty()) {
+        let texts = if breaks { strings(body, "dry_sequence_breakers")? } else { ["\n", ":", "\"", "*"].map(String::from).to_vec() };
+        if texts.len() > 64 || texts.iter().any(|text| text.len() > 40) { return Err(String::from("`dry_sequence_breakers` has too many or too long texts")); }
+        out.dry_breakers = breakers(speaker, &texts);
+    }
+    Ok(out)
+}
+
+/// All rows of tokens that a text can be a part of, as llama.cpp finds them: a token that has it, or one that ends with its start and the tokens of the rest.
+fn breakers(speaker: &Speaker, texts: &[String]) -> Vec<Vec<u32>> {
+    let mut out = Vec::new();
+    for text in texts.iter().filter(|text| !text.is_empty()) {
+        let own = text.as_bytes();
+        for &(token, _) in &speaker.in_order {
+            let bytes = speaker.tokenizer.bytes(token);
+            if bytes.windows(own.len()).any(|part| part == own) {
+                out.push(vec![token]);
+                continue;
+            }
+            for length in 1..own.len().min(bytes.len() + 1) {
+                if !bytes.ends_with(&own[..length]) { continue; }
+                let Some(rest) = text.get(length..) else { continue };
+                let mut row = vec![token];
+                speaker.tokenizer.encode(rest, false, &mut row);
+                row.truncate(20);
+                out.push(row);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// A list of token numbers, in order.
+fn tokens(body: &Value, name: &str, speaker: &Speaker) -> Result<Option<Vec<u32>>, String> {
+    let Some(value) = field(body, name) else { return Ok(None) };
+    let wrong = || format!("`{name}` has to be a list of this model's token numbers");
+    let mut out: Vec<u32> = Vec::new();
+    for item in value.list().ok_or_else(wrong)? {
+        let token = item.number().and_then(|digits| std::str::from_utf8(digits).ok()).and_then(|digits| digits.parse::<u32>().ok());
+        out.push(token.filter(|&token| (token as usize) < speaker.tokenizer.len()).ok_or_else(wrong)?);
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(Some(out))
+}
+
+/// `banned` are tokens that other fields forbid.
+pub fn wanted(body: &Value, speaker: &Speaker, banned: Vec<u32>, most: Option<u64>) -> Result<Wanted, String> {
+    let mut out = Wanted { banned, ..Wanted::default() };
+    out.least = whole(body, "min_tokens")?.unwrap_or(0) as usize;
+    if most.is_some_and(|most| out.least as u64 > most) { return Err(String::from("`min_tokens` can't be more than `max_tokens`")); }
+    out.endless = truth(body, "ignore_eos")?;
+    out.banned.extend(tokens(body, "banned_tokens", speaker)?.unwrap_or_default());
+    out.banned.sort_unstable();
+    out.allowed = tokens(body, "allowed_token_ids", speaker)?;
+    if out.allowed.as_ref().is_some_and(|all| all.is_empty()) { return Err(String::from("`allowed_token_ids` is empty")); }
+    out.stops = tokens(body, "stop_token_ids", speaker)?.unwrap_or_default();
+    let words = strings(body, "bad_words")?;
+    if words.len() > 256 || words.iter().any(|word| word.is_empty() || word.len() > 256) { return Err(String::from("`bad_words` has an empty text, or too many or too long ones")); }
+    out.words = words.into_iter().map(String::into_bytes).collect();
+    if let Some(own) = field(body, "repetition_detection") {
+        let part = |name: &str| whole(own, name).map_err(|_| format!("`repetition_detection.{name}` has to be a whole number"));
+        let (to, from, least) = (part("max_pattern_size")?.unwrap_or(0), part("min_pattern_size")?.unwrap_or(0).max(1), part("min_count")?.unwrap_or(0));
+        if to > 0 {
+            if from > to || to > 4096 || least < 2 || least > 1 << 20 {
+                return Err(String::from("`repetition_detection` needs a `max_pattern_size` up to 4096, a `min_pattern_size` that isn't larger, and a `min_count` of at least 2"));
+            }
+            out.repeats = Some(Repeats { from: from as usize, to: to as usize, least: least as usize });
+        }
+    }
+    out.writing_time = whole(body, "t_max_predict_ms").or_else(|error| if field(body, "t_max_predict_ms").and_then(number) == Some(-1.0) { Ok(None) } else { Err(error) })?
+        .filter(|&time| time > 0).map(Duration::from_millis);
+    out.time = float(body, "max_time", 0.001, 1e6)?.map(Duration::from_secs_f32);
+    Ok(out)
+}
+
+/// Whether the thoughts of earlier answers stay in the chat. `None` is what the model's own format does.
+pub fn keeps_thoughts(body: &Value) -> Result<Option<bool>, String> {
+    let kwargs = field(body, "chat_template_kwargs");
+    for (place, name, is_kept) in [(Some(body), "preserve_thinking", true), (kwargs, "preserve_thinking", true), (kwargs, "clear_thinking", false)] {
+        let Some(place) = place else { continue };
+        if field(place, name).is_some() { return Ok(Some(truth(place, name)? == is_kept)); }
+    }
+    Ok(None)
+}

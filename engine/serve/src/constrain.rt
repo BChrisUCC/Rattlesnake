@@ -5,6 +5,7 @@
 use crate::speaker::{Family, Speaker};
 use grammar::{CompileError, Cursor, Grammar, set_bit};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ToolChoice {
@@ -48,10 +49,12 @@ struct Limit {
     words: Vec<u32>,
     /// For a model that begins to think again and again: this also begins the answer.
     answer: Vec<u32>,
+    /// Somebody wants the answer now.
+    now: Arc<AtomicBool>,
 }
 
 impl Limit {
-    fn new(speaker: &Arc<Speaker>, most: usize, thinking: bool, continues: bool) -> Limit {
+    fn new(speaker: &Arc<Speaker>, most: usize, thinking: bool, continues: bool, now: Arc<AtomicBool>) -> Limit {
         let is_muse = speaker.family == Family::MuseGlimmer;
         let close = vec![if is_muse { speaker.tool_open } else { speaker.closes }];
         let mut answer = close.clone();
@@ -66,13 +69,13 @@ impl Limit {
         if most >= WORDS_FROM && speaker.last_words.len() <= most / 2 { words.extend_from_slice(&speaker.last_words); }
         let left = most - words.len();
         words.extend_from_slice(&close);
-        Limit { speaker: speaker.clone(), left, words, thinking, header, ended: 0, at: 0, close, answer }
+        Limit { speaker: speaker.clone(), left, words, thinking, header, ended: 0, at: 0, close, answer, now }
     }
 
     fn marks(&self) -> &[u32] { match self.ended { 0 => &self.words, 1 => &self.close, _ => &self.answer } }
 
     fn forced(&self) -> Option<u32> {
-        if self.at > 0 || self.thinking && self.left == 0 { self.marks().get(self.at).copied() } else { None }
+        if self.at > 0 || self.thinking && (self.left == 0 || self.now.load(Ordering::Relaxed)) { self.marks().get(self.at).copied() } else { None }
     }
 
     fn observe(&mut self, token: u32) {
@@ -97,12 +100,12 @@ impl Limit {
             } else if let Some(header) = &mut self.header {
                 header.push_str(&String::from_utf8_lossy(speaker.tokenizer.bytes(token)));
             } else if self.thinking {
-                self.left -= 1;
+                self.left = self.left.saturating_sub(1);
             }
         } else if token == speaker.opens || token == speaker.closes {
             self.thinking = token == speaker.opens;
         } else if self.thinking {
-            self.left -= 1;
+            self.left = self.left.saturating_sub(1);
         }
     }
 }
@@ -116,6 +119,8 @@ pub struct Constraint {
     stage: Stage,
     /// Exact token sequence forced immediately after thinking closes.
     prefix: Vec<u32>,
+    /// The tokens before the name of a call that the model begins by itself. Empty if its calls aren't watched.
+    opening: Vec<u32>,
     /// Target byte strings for `NameChoice` (Qwen4: `"{name}>"`, NemoChonk: `"{name}"`).
     targets: Vec<Vec<u8>>,
     /// Bytes emitted so far during `NameChoice` or `WatchToolName` (pre-allocated to 128 bytes).
@@ -146,6 +151,7 @@ impl Constraint {
             think_close: 0,
             stage: Stage::Inactive,
             prefix: Vec::new(),
+            opening: Vec::new(),
             targets: Vec::new(),
             name_buf: Vec::new(),
             strict_grammars: Vec::new(),
@@ -159,8 +165,9 @@ impl Constraint {
     }
 
     /// Ends thoughts after `most` tokens. `thinking` says whether the prompt ends inside them, and `continues` whether it ends inside an answer.
-    pub fn limit_thoughts(&mut self, speaker: &Arc<Speaker>, most: usize, thinking: bool, continues: bool) {
-        self.limit = Some(Limit::new(speaker, most, thinking, continues));
+    /// They also end once `now` is set.
+    pub fn limit_thoughts(&mut self, speaker: &Arc<Speaker>, most: usize, thinking: bool, continues: bool, now: Arc<AtomicBool>) {
+        self.limit = Some(Limit::new(speaker, most, thinking, continues, now));
     }
 
     /// Holds the whole answer to a grammar, from its first word or from the end of the thoughts. In a `raw` text, that is at once.
@@ -192,26 +199,11 @@ impl Constraint {
         match choice {
             ToolChoice::None => Constraint::none(),
             ToolChoice::Auto => {
-                if strict_grammars.is_empty() {
-                    Constraint::none()
-                } else {
-                    Constraint {
-                        speaker: Some(speaker.clone()),
-                        wait_think_close: thinking,
-                        think_close: speaker.closes,
-                        stage: Stage::WatchToolOpen,
-                        prefix: Vec::new(),
-                        targets: Vec::new(),
-                        name_buf: Vec::with_capacity(128),
-                        strict_grammars,
-                        tool_open: speaker.tool_open,
-                        tool_close: speaker.tool_close,
-                        ends: speaker.ends.clone(),
-                        family: speaker.family,
-                        matched_name: None,
-                        limit: None, shape: None, has_tools: false, masks: Vec::new(),
-                    }
-                }
+                if strict_grammars.is_empty() { return Constraint::none(); }
+                // As if a call was demanded, but it only begins once the model wants one.
+                let mut own = Constraint::for_any(speaker, tool_names, strict_grammars, thinking);
+                own.stage = Stage::WatchToolOpen;
+                own
             }
             ToolChoice::Named(name) => Constraint::for_named(speaker, name, strict_grammars, thinking),
             ToolChoice::Required => {
@@ -252,6 +244,7 @@ impl Constraint {
             think_close: speaker.closes,
             stage: Stage::ForcePrefix { pos: 0 },
             prefix,
+            opening: Vec::new(),
             targets: Vec::new(),
             name_buf: Vec::with_capacity(128),
             strict_grammars,
@@ -296,12 +289,15 @@ impl Constraint {
                 }
             }
         }
+        // Muse Glimmer's calls have no mark of their own at the start.
+        let opening = if speaker.family == Family::MuseGlimmer { Vec::new() } else { prefix.clone() };
         Constraint {
             speaker: Some(speaker.clone()),
             wait_think_close: thinking,
             think_close: speaker.closes,
             stage: Stage::ForcePrefix { pos: 0 },
             prefix,
+            opening,
             targets,
             name_buf: Vec::with_capacity(128),
             strict_grammars,
@@ -342,7 +338,8 @@ impl Constraint {
     fn leaves(&self, speaker: &Speaker) -> Vec<u32> {
         let mut all = Vec::new();
         if self.has_tools && self.family != Family::MuseGlimmer { all.push(self.tool_open); }
-        if self.family == Family::NemoChonk { all.push(speaker.opens); }
+        // Once a limit has ended its thoughts, it would begin new ones again and again.
+        if self.family == Family::NemoChonk && self.limit.as_ref().map_or(true, |limit| limit.ended == 0) { all.push(speaker.opens); }
         all
     }
 
@@ -368,6 +365,15 @@ impl Constraint {
     fn is_space(&self, g: &Grammar, cursors: &[Cursor], bytes: &[u8], is_answer: bool) -> bool {
         if is_answer || !bytes.iter().all(|byte| matches!(byte, b'\n' | b'\r' | b' ')) { return false; }
         g.is_accepted(cursors) || self.family == Family::Qwen4 && !bytes.contains(&b' ') && g.is_start(cursors)
+    }
+
+    /// After the mark that begins a call. If the names are known, only one of them can follow.
+    fn open_call(&mut self) -> Stage {
+        self.name_buf.clear();
+        if self.opening.is_empty() || self.targets.is_empty() { return Stage::WatchToolName; }
+        if self.opening.len() == 1 { return Stage::NameChoice; }
+        self.prefix = self.opening.clone();
+        Stage::ForcePrefix { pos: 1 }
     }
 
     /// Returns the next forced token if in `ForcePrefix` and ready to emit.
@@ -532,7 +538,8 @@ impl Constraint {
                 if self.prefix.get(pos) == Some(&token) {
                     let next = pos + 1;
                     if next >= self.prefix.len() {
-                        if self.targets.is_empty() {
+                        // With a shape, the line before the answer is forced too, and not only what opens a call.
+                        if self.targets.is_empty() || self.shape.is_some() && self.prefix != self.opening {
                             if let Some(name) = self.matched_name.clone() {
                                 self.stage = self.activate_grammar(&name, true);
                             } else if self.shape.is_some() {
@@ -586,8 +593,7 @@ impl Constraint {
             }
             Stage::WatchToolOpen => {
                 if token == self.tool_open {
-                    self.name_buf.clear();
-                    self.stage = Stage::WatchToolName;
+                    self.stage = self.open_call();
                 } else {
                     self.stage = Stage::WatchToolOpen;
                 }
@@ -646,8 +652,7 @@ impl Constraint {
                     return;
                 }
                 if accepted && token == self.tool_open {
-                    self.name_buf.clear();
-                    self.stage = Stage::WatchToolName;
+                    self.stage = self.open_call();
                     return;
                 }
                 let tb = speaker.tokenizer.bytes(token);
@@ -688,8 +693,7 @@ impl Constraint {
             Stage::Answer { cursors, begun } => {
                 let (Some(speaker), Some(shape)) = (&self.speaker, &self.shape) else { return };
                 if !begun && token == self.tool_open && self.has_tools {
-                    self.name_buf.clear();
-                    self.stage = if self.strict_grammars.is_empty() { Stage::Inactive } else { Stage::WatchToolName };
+                    self.stage = if self.strict_grammars.is_empty() { Stage::Inactive } else { self.open_call() };
                     return;
                 }
                 if !begun && token == speaker.opens && self.family == Family::NemoChonk {

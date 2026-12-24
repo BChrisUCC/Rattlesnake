@@ -59,6 +59,10 @@ pub struct Output<'a> {
     trims: bool,
     /// Remaining newlines allowed to be stripped as the post-thinking separator.
     trim_newlines: usize,
+    /// Whether the text that stops the answer stays in it.
+    pub keeps_stop: bool,
+    /// So many of the first bytes are the end of the prompt.
+    pub skips: usize,
     /// The stop that was found. Nothing comes after it.
     pub stopped: Option<String>,
     /// True once one complete tool call was emitted while parallel tool calls are disabled.
@@ -90,6 +94,8 @@ impl<'a> Output<'a> {
             held: String::new(),
             trims: false,
             trim_newlines: 0,
+            keeps_stop: false,
+            skips: 0,
             stopped: None,
             tool_limit_reached: false,
         }
@@ -190,7 +196,10 @@ impl<'a> Output<'a> {
         if self.speaker.tokenizer.is_control(token) {
             return out;
         }
-        self.bytes.extend_from_slice(self.speaker.tokenizer.bytes(token));
+        let bytes = self.speaker.tokenizer.bytes(token);
+        let known = self.skips.min(bytes.len());
+        self.skips -= known;
+        self.bytes.extend_from_slice(&bytes[known..]);
         let text = self.characters(false);
         if let Some(hdr) = &mut self.muse_header {
             hdr.push_str(&text);
@@ -860,7 +869,7 @@ impl<'a> Output<'a> {
         self.held.push_str(&text);
         let first = self.stops.iter().filter_map(|stop| self.held.find(stop.as_str()).map(|at| (at, stop.clone()))).min();
         if let Some((at, stop)) = first {
-            self.held.truncate(at);
+            self.held.truncate(if self.keeps_stop { at + stop.len() } else { at });
             self.stopped = Some(stop);
             let held = std::mem::take(&mut self.held);
             self.give(held, out);
