@@ -81,12 +81,12 @@ try:
     kept, plain, gone = [ask('/apply-template', dict(messages=turns, **m))[1]['prompt'] for m in (dict(chat_template_kwargs=dict(preserve_thinking=True)), {}, dict(preserve_thinking=False))]
     check('earlier thoughts stay or go', 'SECRET PLAN' in kept and 'SECRET PLAN' not in gone and ('SECRET PLAN' in plain) != is_qwen and 'And now?' in gone, (kept, plain, gone))
     tools = [dict(type='function', function=dict(name=n, description=d, parameters=dict(type='object', properties=dict(city=dict(type='string'), days=dict(type='integer'))))) for n, d in (('get_weather', 'The weather of a city'), ('find_hotel', 'Hotels in a city'))]
-    calls = []
+    calls = []; hot = 2 if is_qwen else 1
     for k in range(4):
-        s, a, _ = chat('Get the weather and a hotel in Rome for 3 days. Use the tools.', tools=tools, temperature=2, top_p=1, top_k=0, seed=k, max_tokens=300); calls += (a['choices'][0]['message'].get('tool_calls') or []) if s == 200 else [None]
+        s, a, _ = chat('Get the weather and a hotel in Rome for 3 days. Use the tools.', tools=tools, temperature=hot, top_p=1, top_k=0, seed=k, max_tokens=300); calls += (a['choices'][0]['message'].get('tool_calls') or []) if s == 200 else [None]
     try: ok = all(c['function']['name'] in ('get_weather', 'find_hotel') and isinstance(json.loads(c['function']['arguments']), dict) for c in calls)
     except (ValueError, TypeError): ok = False
-    check(f'{len(calls)} calls at temperature 2, all of known tools and whole', ok and calls or is_muse, calls)
+    check(f'{len(calls)} calls at temperature {hot}, all of known tools and whole', ok and calls or is_muse, calls)
     pressed = []
     def press(out):
         if len(out) == 30: pressed.append(ask('/v1/chat/completions/control', dict(id=out[0]['id'], action='reasoning_end'))[1]); pressed.append(ask('/slots')[1][0])

@@ -7,7 +7,7 @@ use chat::{Effort, Message, Role};
 use compute::Workers;
 use host::{HostMuseGlimmer, HostNemoChonk, HostQwen4};
 use sampling::{Nudges, Settings};
-use serve::{Constraint, Disk, Draft, End, Event, Family, Job, Limits, Numbers, Output, Piece, Speaker, ToolSpec, Wanted, events, listen, work_with_draft};
+use serve::{Constraint, Disk, Draft, End, Event, Family, Job, Keeping, Limits, Numbers, Order, Output, Piece, Speaker, TextsAsk, ToolSpec, Wanted, Wishes, Work, events, listen, work_with_draft};
 use shards::Files;
 use std::io::{IsTerminal, Read, Write};
 use std::net::TcpListener;
@@ -52,6 +52,11 @@ rattlenode -m MODEL.gguf --serve [options]       serves on this computer
       --batch-size N      tokens read at once (default 1024)
       --ram-gib N         the most RAM to take (default: what is free, less 4)
       --cache-gib N       RAM of that for earlier chats, so that the server only reads what is new in a prompt (default 2, 0 for none)
+      --cache-order KIND  which chat goes first when that is full: unused, the one not used for the longest time, or fewest, the one used
+                          the fewest times (default unused)
+      --save-chats FOLDER where clients can save chats under a name (POST /slots/0?action=save, restore; GET and DELETE /chats)
+      --save-chats-gib N  the most that they may take (default 20). None is deleted by itself
+      --prompt-cache FILE with -p or -f: goes on from the text in this file if the prompt begins with it, and saves the text there
       --cache-disk DIR    with --serve or --chat: keeps earlier chats in this folder too, also after a restart. They aren't encrypted
       --cache-disk-gib N  the most that the files in the folder take (default 20). The chats not used for the longest time go first
       --prefer-loaded X   only NemoChonk: while it writes, experts on the cards get X more of a score, from 0 to 1. 0.1 writes faster,
@@ -107,6 +112,11 @@ struct Options {
     ram: Option<u64>,
     cache: u64,
     cache_disk: Option<String>,
+    /// The folder for chats that a request saves under a name, and its limit.
+    saves: Option<String>,
+    saves_most: u64,
+    order: Order,
+    prompt_cache: Option<String>,
     cache_disk_most: Option<u64>,
     prefer: f32,
     threads: usize,
@@ -149,7 +159,7 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 
 fn options() -> Options {
     let mut out = Options {
-        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
+        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, saves: None, saves_most: 20 << 30, order: Order::LongestUnused, prompt_cache: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
         serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None,
     };
     // A key in the environment isn't seen in the list of programs, as one on the command line would be.
@@ -203,6 +213,10 @@ fn options() -> Options {
             "--ram-gib" => out.ram = Some(parsed::<u64>(&name, value).saturating_mul(1 << 30)),
             "--cache-gib" => out.cache = parsed::<u64>(&name, value).saturating_mul(1 << 30),
             "--prefer-loaded" => out.prefer = parsed(&name, value),
+            "--save-chats" => out.saves = Some(value),
+            "--save-chats-gib" => out.saves_most = parsed::<u64>(&name, value).max(1).saturating_mul(1 << 30),
+            "--cache-order" => out.order = match value.as_str() { "unused" => Order::LongestUnused, "fewest" => Order::LeastUsed, _ => stop("--cache-order is unused or fewest") },
+            "--prompt-cache" => out.prompt_cache = Some(whole_path(&value)),
             "--cache-disk" => out.cache_disk = Some(value),
             "--cache-disk-gib" => out.cache_disk_most = Some(parsed::<u64>(&name, value).saturating_mul(1 << 30)),
             "--threads" => out.threads = parsed(&name, value),
@@ -236,6 +250,9 @@ fn options() -> Options {
     if out.shape_file.is_some() && (out.chats || out.serves || out.bench.is_some()) { stop("--json-schema and --grammar only go with -p or -f. The server takes a shape with each request"); }
     if !(0.0..=1.0).contains(&out.prefer) { stop("--prefer-loaded has to be from 0 to 1"); }
     if out.cache_disk.is_some() && !out.serves && !out.chats { stop("--cache-disk only goes with --serve or --chat"); }
+    if out.saves.is_some() && !out.serves { stop("--save-chats only goes with --serve"); }
+    if out.prompt_cache.is_some() && (out.serves || out.chats || out.bench.is_some()) { stop("--prompt-cache only goes with -p or -f. The server has --cache-disk and --save-chats"); }
+    if (out.saves.is_some() || out.prompt_cache.is_some()) && out.cache == 0 { stop("saving chats needs --cache-gib above 0, since they go through RAM"); }
     if out.cache_disk.is_some() && out.cache == 0 { stop("--cache-disk needs --cache-gib above 0, since chats go through RAM"); }
     if out.cache_disk_most.is_some() && out.cache_disk.is_none() { stop("--cache-disk-gib needs --cache-disk"); }
     if out.cache_disk_most == Some(0) { stop("--cache-disk-gib has to be at least 1"); }
@@ -263,6 +280,13 @@ fn keys_of(path: &str) -> Vec<String> {
     let keys: Vec<String> = text.lines().map(|line| line.trim()).filter(|line| !line.is_empty()).map(String::from).collect();
     if keys.is_empty() { stop(&format!("{path} has no key")); }
     keys
+}
+
+/// A path from the root, since that of the program can be another one than the user's by the time it is used.
+#[unconfined]
+fn whole_path(path: &str) -> String {
+    if path.starts_with('/') { return String::from(path); }
+    match std::env::current_dir() { Ok(own) => format!("{}/{path}", own.display()), Err(error) => stop(&format!("the current folder can't be read: {error}")) }
 }
 
 /// All files of a model whose first one this is.
@@ -295,6 +319,7 @@ fn main() {
         "cuda" => true,
         _ => gpu::cards().map_or(false, |cards| !cards.is_empty()),
     };
+    if (options.saves.is_some() || options.prompt_cache.is_some()) && !on_cards { stop("--save-chats and --prompt-cache need the cards. Chats of a model on the CPU can't be saved"); }
     if options.cache_disk.is_some() && !on_cards { stop("--cache-disk needs the cards. Chats of a model on the CPU can't be saved"); }
     match (speaker.family, on_cards) {
         (Family::Qwen4, true) => run::<Qwen4>(&options, &paths, speaker),
@@ -366,15 +391,17 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
         }
     } else { None };
     // Its thread is started before the cores are chosen, so that it doesn't take a fast one from those that compute.
+    let has_files = options.cache_disk.is_some() || options.saves.is_some() || options.prompt_cache.is_some();
+    let own = if has_files { identity(options, paths, speaker.aliases.last().unwrap_or(&speaker.name)) } else { String::new() };
     let mut disk = options.cache_disk.as_ref().map(|folder| {
-        match Disk::open(folder, options.cache_disk_most.unwrap_or(20 << 30), &identity(options, paths, speaker.aliases.last().unwrap_or(&speaker.name))) { Ok(disk) => disk, Err(error) => stop(&error) }
+        match Disk::open(folder, options.cache_disk_most.unwrap_or(20 << 30), &own) { Ok(disk) => disk, Err(error) => stop(&error) }
     });
     if listener.is_none() {
         keep_to_cores(options);
     }
     if !gpu::lock_memory() { eprintln!("Linux doesn't let the memory be locked, so it could go to swap"); }
     let ram = options.ram.unwrap_or_else(|| cpu::available_memory().unwrap_or(0).saturating_sub(4 << 30));
-    let cache = if options.serves || options.chats { options.cache } else { 0 };
+    let cache = if options.serves || options.chats || options.prompt_cache.is_some() { options.cache } else { 0 };
     let ram = ram.saturating_sub(cache);
     if options.kept != [Kept::F32; 2] && options.backend != "cpu" {
         eprintln!("warning: only f32 KV cache is certified for full FP32-reference parity; f16/q8_0 pass the 1% perplexity gate but drift on MoE routing");
@@ -385,10 +412,11 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
         Err(error) => stop(&format!("can't load the model: {error:?}")),
     };
     if options.prefer > 0.0 && !engine.prefer_loaded(options.prefer) { eprintln!("--prefer-loaded does nothing with this model"); }
-    if let Some(disk) = &mut disk {
-        // Chats that wait to be written take RAM beside those that are kept, but only of what is free now.
-        disk.hold(cpu::available_memory().unwrap_or(0).saturating_sub(4 << 30).saturating_sub(cache).min(cache) as usize);
-    }
+    // Chats that wait to be written take RAM beside those that are kept, but only of what is free now.
+    let holds = cpu::available_memory().unwrap_or(0).saturating_sub(4 << 30).saturating_sub(cache).min(cache) as usize;
+    if let Some(disk) = &mut disk { disk.hold(holds); }
+    let files = if options.saves.is_some() || options.prompt_cache.is_some() { Some((own, holds, options.saves.clone().map(|folder| (folder, options.saves_most)))) } else { None };
+    let keeping = Keeping { limit: cache as usize, order: options.order, disk, files };
     eprintln!("{} loaded in {:.1} s, at most {} tokens in a text", speaker.name, start.elapsed().as_secs_f64(), options.context);
     if let Some(plan) = &plan {
         // The plan in bytes. What it calls states is the KV cache and what the recurrent blocks remember.
@@ -409,13 +437,13 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
         crossing: engine.crossing() as u64, swap_before: cpu::own_swap().unwrap_or(0), threads: options.threads as u64, ..Numbers::default()
     }));
     let speaker = Arc::new(speaker);
-    let (jobs, waiting) = channel::<Job>();
+    let (jobs, waiting) = channel::<Work>();
     if let Some(listener) = listener {
         let port = listener.local_addr().map(|addr| addr.port()).unwrap_or(options.port);
         eprintln!("listening on http://{}:{port}", options.host);
         // Nobody waits for this text, but the program needs what is heard of it, or else it isn't written.
         let (warm, _warmed) = events(4);
-        if options.warms { let _ = jobs.send(Job { quiet: true, ..Job::new(speaker.plain(&WARM.repeat(8)), speaker.settings, 0, 4, Vec::new(), warm) }); }
+        if options.warms { let _ = jobs.send(Work::Answer(Job { quiet: true, ..Job::new(speaker.plain(&WARM.repeat(8)), speaker.settings, 0, 4, Vec::new(), warm) })); }
         let (ending, patience) = (Arc::new(AtomicBool::new(false)), Duration::from_secs(options.patience));
         watch(ending.clone(), options.watches_input);
         let (speaker, shown, keys, answers) = (speaker.clone(), numbers.clone(), options.keys.clone(), options.answers);
@@ -424,7 +452,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
         keep_to_cores(options);
         let mut workers = Workers::new(options.threads);
         let draft = options.drafts();
-        if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, cache as usize, draft, disk) { stop(&format!("no room for a text: {error:?}")); }
+        if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, draft, keeping) { stop(&format!("no room for a text: {error:?}")); }
         return;
     }
     let mut workers = Workers::new(options.threads);
@@ -445,7 +473,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
                 stop(&format!("--bench prompt has {} tokens, context is {}", tokens.len(), options.context));
             }
             let (events, heard) = events(options.most);
-            let _ = jobs_tx.send(Job::new(tokens, settings, seed, options.most, Vec::new(), events));
+            let _ = jobs_tx.send(Work::Answer(Job::new(tokens, settings, seed, options.most, Vec::new(), events)));
             heard_all.push(heard);
             sent += 1;
         }
@@ -465,7 +493,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
             failed
         });
         let draft = options.drafts();
-        if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting_rx, numbers.clone(), options.batch, 0, draft, None) { stop(&format!("no room for a text: {error:?}")); }
+        if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting_rx, numbers.clone(), options.batch, draft, Keeping::none()) { stop(&format!("no room for a text: {error:?}")); }
         if let Ok(Some(message)) = drainer.join() {
             stop(&format!("--bench failed: {message}"));
         }
@@ -481,7 +509,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
     if options.chats {
         let talker = Talker { speaker: speaker.clone(), jobs, settings, seed, options: options.clone() };
         let printer = std::thread::spawn(move || converse(&talker));
-        if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, options.cache as usize, draft, disk) { stop(&format!("no room for a text: {error:?}")); }
+        if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, draft, keeping) { stop(&format!("no room for a text: {error:?}")); }
         let _ = printer.join();
         return;
     }
@@ -513,8 +541,19 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
     });
     let constraint = Constraint::build(&speaker, &tool_choice, &tool_names, strict_grammars, thinking).shape_answer(&speaker, shape, !tool_specs.is_empty(), thinking, options.raw);
     let talker = Talker { speaker: speaker.clone(), jobs, settings, seed, options: options.clone() };
-    let printer = std::thread::spawn(move || if talker.answer(tokens, constraint, tool_specs, seed).is_err() { std::process::exit(1) });
-    if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, 0, draft, None) { stop(&format!("no room for a text: {error:?}")); }
+    let printer = std::thread::spawn(move || {
+        // A prompt with the same start as the saved text goes on from there.
+        if let Some(path) = &talker.options.prompt_cache {
+            if std::path::Path::new(path).exists() {
+                if let Err(reason) = talker.texts(TextsAsk::LoadFile { path: path.clone() }) { eprintln!("{path} isn't used: {reason}"); }
+            }
+        }
+        if talker.answer(tokens, constraint, tool_specs, seed).is_err() { std::process::exit(1) }
+        if let Some(path) = &talker.options.prompt_cache {
+            if let Err(reason) = talker.texts(TextsAsk::SaveFile { path: path.clone() }) { eprintln!("the text can't be saved in {path}: {reason}"); }
+        }
+    });
+    if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, draft, keeping) { stop(&format!("no room for a text: {error:?}")); }
     let _ = printer.join();
 }
 
@@ -527,13 +566,20 @@ fn message(role: Role, text: &str) -> Message {
 /// Asks the model, and shows its answers in the terminal.
 struct Talker {
     speaker: Arc<Speaker>,
-    jobs: Sender<Job>,
+    jobs: Sender<Work>,
     settings: Settings,
     seed: u64,
     options: Options,
 }
 
 impl Talker {
+    #[unconfined]
+    fn texts(&self, ask: TextsAsk) -> Result<String, String> {
+        let (told, answer) = channel();
+        let _ = self.jobs.send(Work::Texts(ask, told));
+        match answer.recv() { Ok(done) => done.map_err(|(_, reason)| reason), Err(_) => Err(String::from("the engine has stopped")) }
+    }
+
     /// Has the model answer. Gives its thoughts and its text, or what went wrong.
     #[unconfined]
     fn answer(&self, tokens: Vec<u32>, mut constraint: Constraint, tools: Vec<ToolSpec>, seed: u64) -> Result<(String, String), String> {
@@ -547,7 +593,7 @@ impl Talker {
         nudges.last_n = self.speaker.extra.penalty_last_n;
         let limits = Limits::new(&self.speaker, Wanted { endless: options.endless, ..Wanted::default() }, thinking, options.raw);
         let ends = if options.endless { Vec::new() } else { self.speaker.ends.clone() };
-        let _ = self.jobs.send(Job { reuses: options.chats, constraint, nudges, limits, extra: self.speaker.extra.clone(), ..Job::new(tokens, self.settings, seed, most, ends, events) });
+        let _ = self.jobs.send(Work::Answer(Job { wishes: Wishes { reuses: options.chats || options.prompt_cache.is_some(), ..Wishes::default() }, constraint, nudges, limits, extra: self.speaker.extra.clone(), ..Job::new(tokens, self.settings, seed, most, ends, events) }));
         let mut output = Output::new(&self.speaker, options.stops.clone(), thinking, !options.raw, tools, true, "cli");
         let (mut thoughts, mut text) = (String::new(), String::new());
         // The thoughts go to standard error, so that standard output has only the answer. In a terminal they are pale.

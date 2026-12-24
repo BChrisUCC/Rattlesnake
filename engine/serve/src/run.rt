@@ -1,18 +1,19 @@
 #![dialect(Rust)]
 //! The thread that runs the model. It takes one job after another.
 
+use crate::api::quoted;
 use crate::constrain::Constraint;
 use crate::limits::Limits;
 use crate::line::{Events, Listener};
 use cards::{CardError, Engine};
 use compute::Workers;
-use reuse::{Disk, Memory, Reader};
+use reuse::{Disk, Emptied, Loaded, Memory, Order, Reader, Refusal, Salt, Stored, Wishes};
 use sampling::{Chance, Extra, Nudges, Sampler, Settings, chance};
 use std::cell::Cell;
 use shards::Trace;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// After so many seconds without a job, the last text goes to the disk. In a quick back and forth, that happens once at its end.
 const QUIET: u64 = 20;
@@ -26,7 +27,7 @@ pub struct Job {
     /// Tokens that end the answer.
     pub ends: Vec<u32>,
     /// Whether what is known of earlier texts may be used.
-    pub reuses: bool,
+    pub wishes: Wishes,
     /// Optional forced `tool_choice` / grammar decoding constraint.
     pub constraint: Constraint,
     /// What changes the scores before a token is drawn.
@@ -45,8 +46,6 @@ pub struct Job {
     pub tells: bool,
     /// For a warm-up, which isn't counted.
     pub quiet: bool,
-    /// No job, but the end of the work.
-    pub is_end: bool,
     pub events: Events,
 }
 
@@ -54,10 +53,46 @@ impl Job {
     /// Without anything special.
     pub fn new(tokens: Vec<u32>, settings: Settings, seed: u64, most: usize, ends: Vec<u32>, events: Events) -> Job {
         Job {
-            tokens, settings, seed, most, ends, reuses: false, constraint: Constraint::none(), nudges: Nudges::default(), chances: None, drawn_chances: false,
-            thought_settings: None, extra: Extra::default(), limits: Limits::none(), scored: None, tells: false, quiet: false, is_end: false, events,
+            tokens, settings, seed, most, ends, wishes: Wishes { reuses: false, ..Wishes::default() }, constraint: Constraint::none(), nudges: Nudges::default(), chances: None, drawn_chances: false,
+            thought_settings: None, extra: Extra::default(), limits: Limits::none(), scored: None, tells: false, quiet: false, events,
         }
     }
+}
+
+/// What the engine's thread is asked to do, in this order.
+pub enum Work {
+    Answer(Job),
+    /// Something with the texts that are known. The answer is JSON, or a status and the reason.
+    Texts(TextsAsk, Sender<Result<String, (u16, String)>>),
+    End,
+}
+
+pub enum TextsAsk {
+    /// Those with a name that have this salt.
+    List(Salt),
+    /// The text of these tokens, or else the one that the model has read last.
+    Save { name: String, salt: Salt, tokens: Option<Vec<u32>> },
+    Load { name: String, wishes: Wishes },
+    Delete { name: String, salt: Salt },
+    /// All in RAM, and also what the disk has by itself.
+    Empty { disk: bool },
+    SaveFile { path: String },
+    LoadFile { path: String },
+}
+
+/// How texts are kept after their answer.
+pub struct Keeping {
+    /// The most bytes of RAM.
+    pub limit: usize,
+    pub order: Order,
+    /// Where they go by themselves.
+    pub disk: Option<Disk>,
+    /// If they may go to files that a request names: what decides whether a file fits, the RAM for that, and the folder with its limit.
+    pub files: Option<(String, usize, Option<(String, u64)>)>,
+}
+
+impl Keeping {
+    pub fn none() -> Keeping { Keeping { limit: 0, order: Order::LongestUnused, disk: None, files: None } }
 }
 
 /// So many tokens of a prompt are read at once if all of them need their scores, which take a megabyte each.
@@ -347,14 +382,14 @@ fn keep_drafted<E: Engine>(present: &mut Present<'_, E>, snap: &Option<E::Snap>,
 /// memory may go to what is known of earlier texts.
 #[unconfined]
 pub fn work<E: Engine>(
-    engine: &mut E, workers: &mut Workers, jobs: Receiver<Job>, numbers: Arc<Mutex<Numbers>>, batch: usize, limit: usize,
+    engine: &mut E, workers: &mut Workers, jobs: Receiver<Work>, numbers: Arc<Mutex<Numbers>>, batch: usize, limit: usize,
 ) -> Result<(), CardError> {
-    work_with_draft(engine, workers, jobs, numbers, batch, limit, Draft::None, None)
+    work_with_draft(engine, workers, jobs, numbers, batch, Draft::None, Keeping { limit, ..Keeping::none() })
 }
 
 /// The next job. While there is none, texts are written to the disk. Nothing if nobody can send one any more.
 #[unconfined]
-fn next<'a, E: Engine>(present: &Present<'a, E>, memory: &mut Memory<Present<'a, E>>, jobs: &Receiver<Job>, numbers: &Arc<Mutex<Numbers>>, saves: bool) -> Option<Job> {
+fn next<'a, E: Engine>(present: &Present<'a, E>, memory: &mut Memory<Present<'a, E>>, jobs: &Receiver<Work>, numbers: &Arc<Mutex<Numbers>>, saves: bool) -> Option<Work> {
     let mut wait = QUIET;
     while saves {
         match jobs.recv_timeout(Duration::from_secs(wait)) {
@@ -373,17 +408,72 @@ fn next<'a, E: Engine>(present: &Present<'a, E>, memory: &mut Memory<Present<'a,
     jobs.recv().ok()
 }
 
-/// With a `disk`, texts are also kept there.
+/// Does something with the texts that are known. The answers have llama.cpp's names, where it has the same.
+#[unconfined]
+fn texts<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Present<'a, E>>, ask: TextsAsk) -> Result<String, (u16, String)> {
+    let start = Instant::now();
+    let refused = |refusal: Refusal| match refusal {
+        // Which names others have is not told.
+        Refusal::Missing | Refusal::Salt => (404, Refusal::Missing.to_string()),
+        Refusal::Disk(_) | Refusal::Model(_) => (500, refusal.to_string()),
+        other => (400, other.to_string()),
+    };
+    let ms = || start.elapsed().as_secs_f64() * 1e3;
+    let saved = |own: Stored| format!("{{\"id_slot\":0,\"filename\":{},\"n_saved\":{},\"n_written\":{},\"timings\":{{\"save_ms\":{:.3}}}}}", quoted(&own.name), own.tokens, own.bytes, ms());
+    let loaded = |name: &str, own: Loaded| format!("{{\"id_slot\":0,\"filename\":{},\"n_restored\":{},\"n_read\":{},\"timings\":{{\"restore_ms\":{:.3}}}}}", quoted(name), own.tokens.len(), own.bytes, ms());
+    match ask {
+        TextsAsk::List(salt) => {
+            let all: Vec<String> = memory.names().iter().filter(|own| own.salt == salt).map(|own| {
+                let time = own.time.duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
+                format!("{{\"name\":{},\"tokens\":{},\"bytes\":{},\"saved_at\":{time},\"usable\":{}}}", quoted(&own.name), own.tokens, own.bytes, own.usable)
+            }).collect();
+            Ok(format!("{{\"object\":\"list\",\"data\":[{}]}}", all.join(",")))
+        }
+        TextsAsk::Save { name, salt, tokens } => {
+            let tokens = tokens.unwrap_or_else(|| memory.present().0.to_vec());
+            match memory.save_name(present, &tokens, &salt, &name) {
+                Err(Refusal::Salt) => Err((400, String::from("this name is taken"))),
+                other => other.map(saved).map_err(refused),
+            }
+        }
+        TextsAsk::Load { name, wishes } => memory.load_name(present, &name, &wishes).map(|own| loaded(&name, own)).map_err(refused),
+        TextsAsk::Delete { name, salt } => memory.delete_name(&name, &salt).map(|own| format!("{{\"filename\":{},\"deleted\":true,\"n_freed\":{}}}", quoted(&name), own.bytes)).map_err(refused),
+        TextsAsk::Empty { disk } => {
+            let tokens = memory.present().0.len();
+            let mut gone = memory.empty(present).map_err(|error| (500, format!("{error:?}")))?;
+            if disk {
+                let more = memory.empty_disk().map_err(refused)?;
+                gone = Emptied { texts: gone.texts + more.texts, bytes: gone.bytes + more.bytes };
+            }
+            Ok(format!("{{\"id_slot\":0,\"n_erased\":{tokens},\"texts\":{},\"bytes\":{}}}", gone.texts, gone.bytes))
+        }
+        TextsAsk::SaveFile { path } => {
+            let (tokens, salt) = memory.present();
+            let tokens = tokens.to_vec();
+            memory.save_file(present, &tokens, &salt, &path).map(saved).map_err(refused)
+        }
+        TextsAsk::LoadFile { path } => memory.load_file(present, &path, &Wishes::default()).map(|own| loaded(&path, own)).map_err(refused),
+    }
+}
+
+/// Works until it is told to end or nobody can ask for anything any more.
 #[unconfined]
 pub fn work_with_draft<E: Engine>(
-    engine: &mut E, workers: &mut Workers, jobs: Receiver<Job>, numbers: Arc<Mutex<Numbers>>, batch: usize, limit: usize, draft: Draft, disk: Option<Disk>,
+    engine: &mut E, workers: &mut Workers, jobs: Receiver<Work>, numbers: Arc<Mutex<Numbers>>, batch: usize, draft: Draft, keeping: Keeping,
 ) -> Result<(), CardError> {
     engine.reserve(workers);
     let (sequence, room) = (engine.sequence()?, engine.context());
     let mut present = Present { engine, workers, sequence, batch, waiting: None };
-    let mut memory = Memory::new(&present, room, limit)?;
+    let mut memory = Memory::new(&present, room, keeping.limit)?;
+    memory.set_order(keeping.order);
+    if let Some((identity, holds, folder)) = &keeping.files {
+        if !memory.allow_files(&present, identity, *holds) { eprintln!("this model's texts can't go to files"); }
+        else if let Some((folder, most)) = folder {
+            if let Err(refusal) = memory.open_names(&present, folder, *most) { eprintln!("the folder for saved chats can't be used: {refusal}"); }
+        }
+    }
     let mut saves = false;
-    if let Some(disk) = disk {
+    if let Some(disk) = keeping.disk {
         saves = memory.save_to(&present, disk, room);
         if !saves { eprintln!("this model's texts can't go to the disk"); }
         numbers.lock().unwrap().on_disk = memory.on_disk();
@@ -395,12 +485,24 @@ pub fn work_with_draft<E: Engine>(
     let mut snap: Option<E::Snap> = None;
     let mut draft_buf: Vec<u32> = Vec::with_capacity(16);
     let mut verify_buf: Vec<u32> = Vec::with_capacity(16);
-    while let Some(mut job) = next(&present, &mut memory, &jobs, &numbers, saves) {
-        if job.is_end { break; }
+    while let Some(work) = next(&present, &mut memory, &jobs, &numbers, saves) {
+        let mut job = match work {
+            Work::Answer(job) => job,
+            Work::Texts(ask, answer) => {
+                let _ = answer.send(texts(&mut present, &mut memory, ask));
+                let mut numbers = numbers.lock().unwrap();
+                (numbers.kept_bytes, numbers.kept_texts) = (memory.used() as u64, memory.others() as u64);
+                numbers.on_disk = memory.on_disk();
+                continue;
+            }
+            Work::End => break,
+        };
         let failed = match answer(&mut present, &mut memory, &mut sampler, &mut job, &numbers, draft, &mut snap, &mut draft_buf, &mut verify_buf, &mut allow_mask) {
             Ok(()) => 0,
             Err(reason) => {
                 eprintln!("a request failed: {reason}");
+                // It can have failed between what the model read and what the memory was told of it.
+                memory.reset_after_error(&mut present);
                 let _ = job.events.send(Event::Failed(reason));
                 1
             }
@@ -477,7 +579,7 @@ fn drawn(from: &[(u32, f64)], token: u32, most: usize) -> Chance {
 #[unconfined]
 fn read_scored<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Present<'a, E>>, job: &Job, most: usize) -> Result<Vec<f32>, CardError> {
     let vocabulary = present.engine.vocabulary();
-    memory.read(present, &job.tokens[..1], false)?;
+    memory.read_with(present, &job.tokens[..1], &Wishes { reuses: false, ..job.wishes })?;
     let mut last = present.engine.scores().to_vec();
     let mut out = Vec::with_capacity(job.tokens.len());
     let mut place = 1;
@@ -544,7 +646,7 @@ fn answer<'a, E: Engine>(
     present.waiting = Some(Waiting { listener: job.events.listener(), until, tells: job.tells, since: start, known: 0, done: 0 });
     let found = match job.scored {
         Some(most) => read_scored(present, memory, job, most).map(|scores| (0, Some(scores))),
-        None => memory.read(present, &job.tokens, job.reuses).map(|found| (found.reused, found.scores)),
+        None => memory.read_with(present, &job.tokens, &job.wishes).map(|found| (found.reused, found.scores)),
     };
     present.waiting = None;
     let (reused, known) = match found {

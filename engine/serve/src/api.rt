@@ -7,7 +7,9 @@ use chat::{Call, Effort, Message, Role};
 use grammar::{CompileError, Grammar, Target as GrammarTarget};
 use json::Value;
 use std::sync::Arc;
+use reuse::{Salt, Wishes};
 use sampling::{Extra, Nudges, Settings};
+use crate::run::TextsAsk;
 use crate::limits::Wanted;
 use crate::responses::{as_chat, keeps, repeated};
 use crate::stored::{Keeps, Store};
@@ -50,6 +52,68 @@ impl ToolSpec {
             }
         }
         ParamKind::Any
+    }
+}
+
+/// How long a `cache_control` keeps a text, in seconds.
+fn kept_for(own: &Value) -> Result<u64, String> {
+    if field(own, "type").and_then(string).as_deref() != Some("ephemeral") { return Err(String::from("`cache_control.type` has to be ephemeral")); }
+    match field(own, "ttl").map(string) {
+        None => Ok(300),
+        Some(Some(own)) if own == "5m" => Ok(300),
+        Some(Some(own)) if own == "1h" => Ok(3600),
+        _ => Err(String::from("`cache_control.ttl` has to be 5m or 1h")),
+    }
+}
+
+/// The salt that parts texts of one client from those of others, as vLLM has it.
+pub fn salt(body: &Value) -> Result<Salt, String> {
+    match field(body, "cache_salt") {
+        None => Ok(Salt::none()),
+        Some(own) => match string(own) {
+            Some(own) if !own.is_empty() && own.len() <= 1024 => Ok(Salt::of(own.as_bytes())),
+            _ => Err(String::from("`cache_salt` has to be a string of 1 to 1024 bytes")),
+        },
+    }
+}
+
+/// What a request says about the texts that are known. A part that is marked with `cache_control` keeps the whole text, for its longest time.
+pub fn keeping(body: &Value) -> Result<Wishes, String> {
+    let mut marks: Vec<&Value> = field(body, "cache_control").into_iter().collect();
+    let messages = field(body, "messages");
+    let mut lists = vec![field(body, "system"), field(body, "tools"), messages];
+    if let Some(messages) = messages.and_then(|own| own.list()) { lists.extend(messages.iter().map(|message| field(message, "content"))); }
+    for list in lists.into_iter().flatten().filter_map(|own| own.list()) { marks.extend(list.iter().filter_map(|item| field(item, "cache_control"))); }
+    let mut keep = None;
+    for mark in marks { keep = keep.max(Some(kept_for(mark)?)); }
+    match field(body, "prompt_cache_retention").map(string) {
+        None => {}
+        Some(Some(own)) if own == "in_memory" || own == "in-memory" => {}
+        Some(Some(own)) if own == "24h" => keep = Some(86400),
+        _ => return Err(String::from("`prompt_cache_retention` has to be in_memory or 24h")),
+    }
+    Ok(Wishes { reuses: field(body, "cache_prompt").is_none() || truth(body, "cache_prompt")?, salt: salt(body)?, keep, priority: 0 })
+}
+
+/// What a request about saved chats asks for: `action` comes from the address. With `messages` or `prompt`, `save` is about that text.
+pub fn texts_ask(action: &str, body: &[u8], speaker: &Speaker) -> Result<TextsAsk, String> {
+    let body = &if body.is_empty() { Value::Object(Vec::new()) } else { object(body)? };
+    if let Value::Object(fields) = body {
+        let known: &[&str] = match action { "save" => &["filename", "cache_salt", "messages", "prompt", "tools", "chat_template_kwargs"], "restore" => &["filename", "cache_salt", "cache_control", "prompt_cache_retention"], _ => &["disk"] };
+        if let Some((name, _)) = fields.iter().find(|(name, _)| !known.iter().any(|known| known.as_bytes() == name.as_slice())) {
+            return Err(format!("`{}` isn't known here", String::from_utf8_lossy(name)));
+        }
+    }
+    let name = || field(body, "filename").and_then(string).ok_or_else(|| String::from("`filename` has to be the chat's name"));
+    match action {
+        "save" => {
+            let form = if field(body, "messages").is_some() { Some(Form::Chat) } else if field(body, "prompt").is_some() { Some(Form::Completion) } else { None };
+            let tokens = match form { Some(form) => Some(prompt(form, body, speaker)?.texts.swap_remove(0)), None => None };
+            Ok(TextsAsk::Save { name: name()?, salt: salt(body)?, tokens })
+        }
+        "restore" => Ok(TextsAsk::Load { name: name()?, wishes: keeping(body)? }),
+        "erase" => Ok(TextsAsk::Empty { disk: truth(body, "disk")? }),
+        _ => Err(String::from("`action` has to be save, restore or erase")),
     }
 }
 
@@ -99,8 +163,8 @@ pub struct Ask {
     pub streams: bool,
     /// Whether a stream ends with the counts of tokens.
     pub counts: bool,
-    /// Whether what is known of earlier texts may be used. llama.cpp's name for it is `cache_prompt`.
-    pub reuses: bool,
+    /// What is asked about texts that are known: whether earlier ones may be used, whose this one is, and how long it stays.
+    pub wishes: Wishes,
     /// Tool schema summaries for declared tools (non-empty enables tool-call output parsing).
     pub tool_specs: Vec<ToolSpec>,
     /// Whether the model may emit multiple tool calls in a single turn.
@@ -995,7 +1059,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker, store: &Store) -> 
         shows_progress: truth(body, "return_progress")?,
         parts,
         keeps_stop: truth(body, "include_stop_str_in_output")?,
-        reuses: field(body, "cache_prompt").is_none() || truth(body, "cache_prompt")?,
+        wishes: keeping(body)?,
         tool_specs,
         allow_parallel,
         tool_choice,
