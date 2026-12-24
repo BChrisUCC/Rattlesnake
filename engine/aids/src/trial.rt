@@ -1,0 +1,135 @@
+#![dialect(Rust)]
+//! `setup --check`: does what a coding program does, in the program's own form, and names the step that fails.
+
+use crate::client::{Server, at, count_at, message_of, text_at};
+use json::Value;
+use std::time::{Duration, Instant};
+
+/// A model that is loaded first, or that has a long text of another client before this one, takes a while.
+const PATIENCE: Duration = Duration::from_secs(600);
+
+/// Which of the server's forms a program speaks.
+#[derive(Clone, Copy, PartialEq)]
+enum Form { Chat, Messages, Responses }
+
+fn quoted(text: &str) -> String {
+    let mut out = Vec::new();
+    json::write_text(text.as_bytes(), &mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const QUESTION: &str = "What is the capital of France? Answer with one word.";
+const ERRAND: &str = "Read the file notes.txt with the tool read_file.";
+
+fn body(form: Form, model: &str, text: &str, has_tool: bool, streams: bool) -> String {
+    let (model, text) = (quoted(model), quoted(text));
+    let schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"The file's path\"}},\"required\":[\"path\"]}";
+    let about = "\"name\":\"read_file\",\"description\":\"Reads a file\"";
+    let tools = match form {
+        _ if !has_tool => String::new(),
+        Form::Chat => format!(",\"tools\":[{{\"type\":\"function\",\"function\":{{{about},\"parameters\":{schema}}}}}]"),
+        Form::Messages => format!(",\"tools\":[{{{about},\"input_schema\":{schema}}}]"),
+        Form::Responses => format!(",\"tools\":[{{\"type\":\"function\",{about},\"parameters\":{schema}}}]"),
+    };
+    // Few thoughts, so that it doesn't take long, but room enough for a model that thinks more than it should.
+    match form {
+        Form::Chat => format!("{{\"model\":{model},\"messages\":[{{\"role\":\"user\",\"content\":{text}}}],\"max_tokens\":2000,\"reasoning_effort\":\"low\",\"stream\":{streams}{tools}}}"),
+        Form::Messages => format!("{{\"model\":{model},\"messages\":[{{\"role\":\"user\",\"content\":{text}}}],\"max_tokens\":2000,\"output_config\":{{\"effort\":\"low\"}},\"stream\":{streams}{tools}}}"),
+        Form::Responses => format!("{{\"model\":{model},\"input\":{text},\"max_output_tokens\":2000,\"reasoning\":{{\"effort\":\"low\"}},\"store\":false,\"stream\":{streams}{tools}}}"),
+    }
+}
+
+/// The parts of a whole answer that have this type, in the forms that have a list of parts.
+fn parts<'a>(answer: &'a Value, list: &str, kind: &str) -> Vec<&'a Value> {
+    at(answer, &[list]).and_then(|own| own.list()).unwrap_or(&[]).iter().filter(|part| text_at(part, &["type"]).as_deref() == Some(kind)).collect()
+}
+
+fn text_of(form: Form, answer: &Value) -> String {
+    match form {
+        Form::Chat => text_at(answer, &["choices", "0", "message", "content"]).unwrap_or_default(),
+        Form::Messages => parts(answer, "content", "text").iter().filter_map(|part| text_at(part, &["text"])).collect(),
+        Form::Responses => parts(answer, "output", "message").iter().filter_map(|part| text_at(part, &["content", "0", "text"])).collect(),
+    }
+}
+
+/// The name and the path of the first call.
+fn call_of(form: Form, answer: &Value) -> Option<(String, String)> {
+    let written = |place: &Value, path: &[&str]| json::parse(text_at(place, path)?.as_bytes()).and_then(|own| text_at(&own, &["path"]));
+    match form {
+        Form::Chat => {
+            let own = at(answer, &["choices", "0", "message", "tool_calls", "0", "function"])?;
+            Some((text_at(own, &["name"])?, written(own, &["arguments"])?))
+        }
+        Form::Messages => {
+            let own = *parts(answer, "content", "tool_use").first()?;
+            Some((text_at(own, &["name"])?, text_at(own, &["input", "path"])?))
+        }
+        Form::Responses => {
+            let own = *parts(answer, "output", "function_call").first()?;
+            Some((text_at(own, &["name"])?, written(own, &["arguments"])?))
+        }
+    }
+}
+
+/// The new text of an event, and whether it is the last one of a whole answer.
+fn event_of(form: Form, event: &Value) -> (String, bool) {
+    let kind = text_at(event, &["type"]).unwrap_or_default();
+    match form {
+        Form::Chat => (text_at(event, &["choices", "0", "delta", "content"]).unwrap_or_default(), event.text() == Some(b"[DONE]")),
+        Form::Messages => (text_at(event, &["delta", "text"]).unwrap_or_default(), kind == "message_stop"),
+        Form::Responses => (if kind == "response.output_text.delta" { text_at(event, &["delta"]).unwrap_or_default() } else { String::new() }, kind == "response.completed"),
+    }
+}
+
+/// The tokens of a text that the server's model can have, by its list of models. Without a name, the first one's.
+#[unconfined]
+pub fn length(server: &Server, name: Option<&str>) -> Result<u64, String> {
+    let (status, answer) = server.ask("/v1/models", None, Duration::from_secs(10))?;
+    if status != 200 { return Err(message_of(&answer).unwrap_or_else(|| format!("the server answers with status {status}"))); }
+    let models = at(&answer, &["data"]).and_then(|own| own.list()).unwrap_or(&[]);
+    let own = match name { Some(name) => models.iter().find(|own| text_at(own, &["id"]).as_deref() == Some(name)), None => models.first() };
+    let Some(own) = own else {
+        let known: Vec<String> = models.iter().filter_map(|own| text_at(own, &["id"])).collect();
+        return Err(format!("the server has no model `{}`, only {}", name.unwrap_or(""), known.join(", ")));
+    };
+    count_at(own, &["max_model_len"]).ok_or_else(|| String::from("the server doesn't say how long a text can be"))
+}
+
+/// Tells each step as it is done. An error names the step that failed.
+#[unconfined]
+pub fn trial(tool: &str, server: &Server, model: &str, named: Option<&str>, tell: &mut dyn FnMut(&str)) -> Result<(), String> {
+    let (form, path) = match tool {
+        "claude-code" => (Form::Messages, "/v1/messages"),
+        "codex" => (Form::Responses, "/v1/responses"),
+        _ => (Form::Chat, "/v1/chat/completions"),
+    };
+    let failed = |step: &str, why: String| format!("{step} failed: {why}");
+    let most = length(server, named).map_err(|why| failed("1. finding the model", why))?;
+    tell(&format!("1. the server at {} answers, and its texts can have {most} tokens", server.shown()));
+    let whole = |text: &str, has_tool: bool| -> Result<Value, String> {
+        let (status, answer) = server.ask(path, Some(&body(form, model, text, has_tool, false)), PATIENCE)?;
+        if status == 200 { Ok(answer) } else { Err(message_of(&answer).unwrap_or_else(|| format!("status {status}"))) }
+    };
+    let since = Instant::now();
+    let said = text_of(form, &whole(QUESTION, false).map_err(|why| failed("2. a question", why))?);
+    if !said.contains("Paris") { return Err(failed("2. a question", format!("the answer to `{QUESTION}` was `{}`", said.trim()))); }
+    tell(&format!("2. a question at {path} was answered in {:.1} s", since.elapsed().as_secs_f64()));
+    let since = Instant::now();
+    let answer = whole(ERRAND, true).map_err(|why| failed("3. a tool call", why))?;
+    match call_of(form, &answer) {
+        Some((name, path)) if name == "read_file" && path.ends_with("notes.txt") => tell(&format!("3. a tool was called in {:.1} s", since.elapsed().as_secs_f64())),
+        Some((name, path)) => return Err(failed("3. a tool call", format!("the model called `{name}` with the path `{path}`, not `read_file` with `notes.txt`"))),
+        None => return Err(failed("3. a tool call", format!("the model called no tool, and wrote `{}`", text_of(form, &answer).trim()))),
+    }
+    let (mut said, mut pieces, mut is_whole) = (String::new(), 0, false);
+    server.stream(path, &body(form, model, QUESTION, false, true), PATIENCE, &mut || true, &mut |event| {
+        let (more, ends) = event_of(form, &event);
+        pieces += 1;
+        said.push_str(&more);
+        is_whole |= ends;
+        true
+    }).map_err(|why| failed("4. a stream", why))?;
+    if !is_whole || !said.contains("Paris") { return Err(failed("4. a stream", format!("after {pieces} events it had `{}`{}", said.trim(), if is_whole { "" } else { " and no end" }))); }
+    tell(&format!("4. a stream came whole, in {pieces} events"));
+    Ok(())
+}

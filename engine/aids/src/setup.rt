@@ -23,7 +23,7 @@ fn root(address: &str) -> Result<String, String> {
     Ok(format!("{scheme}://{host}"))
 }
 
-fn claude_code(root: &str, model: &str, has_key: bool) -> String {
+fn claude_code(root: &str, model: &str, has_key: bool, context: Option<u64>) -> String {
     // Claude Code asks for a login without a token, so there is one also where the server wants none.
     let token = if has_key { format!("\"${KEY}\"") } else { String::from("none") };
     let mut out = String::from("# In the shell before `claude`, or as \"env\" in ~/.claude/settings.json (there write the key itself).\n");
@@ -33,14 +33,24 @@ fn claude_code(root: &str, model: &str, has_key: bool) -> String {
         out.push_str(&format!("export {name}={model}\n"));
     }
     out.push_str("export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\n# Leaves out fields that only Anthropic's own service takes.\nexport CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1\n");
+    out.push_str("# Leaves out a line at the start of the prompt that differs between chats, so that a new chat needn't read the system prompt again.\nexport CLAUDE_CODE_ATTRIBUTION_HEADER=0\n");
+    match context {
+        Some(most) => {
+            out.push_str(&format!("# The server's longest text. Without this, a text of 1,000,000 tokens is assumed, and long chats fail instead of being shortened.\nexport CLAUDE_CODE_MAX_CONTEXT_TOKENS={most}\n"));
+            // Smaller numbers aren't taken here.
+            if most >= 100_000 { out.push_str(&format!("export CLAUDE_CODE_AUTO_COMPACT_WINDOW={most}\n")); }
+        }
+        None => out.push_str("# Set these to the server's --ctx-size.\n# export CLAUDE_CODE_MAX_CONTEXT_TOKENS=262144\n# export CLAUDE_CODE_AUTO_COMPACT_WINDOW=262144\n"),
+    }
     out
 }
 
-fn codex(root: &str, model: &str, has_key: bool) -> String {
+fn codex(root: &str, model: &str, has_key: bool, context: Option<u64>) -> String {
+    let length = context.map_or(String::from("# Set this to the server's --ctx-size.\n# model_context_window = 262144\n"), |most| format!("model_context_window = {most}\n"));
     let mut out = format!(
         "# ~/.codex/config.toml. The first lines belong above the first [table] of the file.\n\
          model = \"{model}\"\nmodel_provider = \"rattlenode\"\n\
-         # Set this to the server's --ctx-size.\n# model_context_window = 262144\n\
+         {length}\
          # The server only takes tools of the type `function`.\nweb_search = \"disabled\"\n\n\
          [model_providers.rattlenode]\nname = \"Rattlesnake\"\nbase_url = \"{root}/v1\"\nwire_api = \"responses\"\n\
          # A long text takes a while before the first word.\nstream_idle_timeout_ms = 1800000\n"
@@ -51,17 +61,19 @@ fn codex(root: &str, model: &str, has_key: bool) -> String {
     out
 }
 
-fn opencode(root: &str, model: &str, has_key: bool) -> String {
+fn opencode(root: &str, model: &str, has_key: bool, context: Option<u64>) -> String {
     let key = if has_key { format!(",\n        \"apiKey\": \"{{env:{KEY}}}\"") } else { String::new() };
+    // This program wants both numbers. The answer is a part of the whole text.
+    let limit = context.map_or(String::new(), |most| format!(" \"limit\": {{ \"context\": {most}, \"output\": {} }} ", (most / 4).min(32_000)));
     format!(
         "// ~/.config/opencode/opencode.json, or opencode.json in a project. This is the form of version 1, which version 2 also reads.\n\
          {{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"model\": \"rattlenode/{model}\",\n  \"provider\": {{\n    \"rattlenode\": {{\n      \
          \"npm\": \"@ai-sdk/openai-compatible\",\n      \"name\": \"Rattlesnake\",\n      \"options\": {{\n        \
-         \"baseURL\": \"{root}/v1\"{key}\n      }},\n      \"models\": {{\n        \"{model}\": {{}}\n      }}\n    }}\n  }}\n}}\n"
+         \"baseURL\": \"{root}/v1\"{key}\n      }},\n      \"models\": {{\n        \"{model}\": {{{limit}}}\n      }}\n    }}\n  }}\n}}\n"
     )
 }
 
-fn continue_dev(root: &str, model: &str, has_key: bool) -> String {
+fn continue_dev(root: &str, model: &str, has_key: bool, _: Option<u64>) -> String {
     let key = if has_key { format!("${{{{ secrets.{KEY} }}}}") } else { String::from("none") };
     let mut out = String::new();
     if has_key {
@@ -75,22 +87,23 @@ fn continue_dev(root: &str, model: &str, has_key: bool) -> String {
     out
 }
 
-fn aider(root: &str, model: &str, has_key: bool) -> String {
+fn aider(root: &str, model: &str, has_key: bool, _: Option<u64>) -> String {
     let key = if has_key { format!("\"${KEY}\"") } else { String::from("none") };
     format!("# In the shell, in the project's folder.\nexport OPENAI_API_BASE={root}/v1\nexport OPENAI_API_KEY={key}\naider --model openai/{model}\n")
 }
 
-fn cline(root: &str, model: &str, has_key: bool) -> String {
+fn cline(root: &str, model: &str, has_key: bool, context: Option<u64>) -> String {
     let key = if has_key { format!("the key in {KEY}") } else { String::from("none (any text)") };
+    let length = context.map_or(String::from("the server's --ctx-size"), |most| most.to_string());
     let shell = if has_key { format!("\"${KEY}\"") } else { String::from("none") };
     format!(
         "In the editor, Cline's settings:\n  API Provider  OpenAI Compatible\n  Base URL      {root}/v1\n  API Key       {key}\n  \
-         Model ID      {model}\n  Under Model Configuration, set the context window to the server's --ctx-size.\n\n\
+         Model ID      {model}\n  Under Model Configuration, set the context window to {length}.\n\n\
          The command line version:\n  cline auth -p openai -k {shell} -m {model} -b {root}/v1\n"
     )
 }
 
-fn openai(root: &str, model: &str, has_key: bool) -> String {
+fn openai(root: &str, model: &str, has_key: bool, _: Option<u64>) -> String {
     let key = if has_key { format!("os.environ[\"{KEY}\"]") } else { String::from("\"none\"") };
     let header = if has_key { format!(" -H \"Authorization: Bearer ${KEY}\"") } else { String::new() };
     format!(
@@ -101,8 +114,9 @@ fn openai(root: &str, model: &str, has_key: bool) -> String {
     )
 }
 
-/// The text for one of `TOOLS`. `has_key` says that the server asks for a key, which the text never holds itself.
-pub fn setup(tool: &str, address: &str, model: &str, has_key: bool) -> Result<String, String> {
+/// The text for one of `TOOLS`. `has_key` says that the server asks for a key, which the text never holds itself,
+/// and `context` is the most tokens of a text, if it is known.
+pub fn setup(tool: &str, address: &str, model: &str, has_key: bool, context: Option<u64>) -> Result<String, String> {
     let root = root(address)?;
     if !plain(model, "._:/@+-") {
         return Err(format!("the model's name `{model}` has characters that need quoting. Give the server an --alias without them"));
@@ -117,5 +131,5 @@ pub fn setup(tool: &str, address: &str, model: &str, has_key: bool) -> Result<St
         "openai" => openai,
         other => return Err(format!("`{other}` isn't a program that this knows: {}", TOOLS.join(", "))),
     };
-    Ok(text(&root, model, has_key))
+    Ok(text(&root, model, has_key, context))
 }

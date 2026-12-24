@@ -1,0 +1,149 @@
+#![dialect(Rust)]
+//! Asks a server on this computer, for `setup` and for the chat with a server that runs already. It never connects to another computer.
+
+use json::Value;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+/// The longest head and the longest answer that are read.
+const MOST_HEAD: usize = 64 << 10;
+const MOST_ANSWER: usize = 64 << 20;
+
+/// A server on this computer.
+#[derive(Clone)]
+pub struct Server {
+    host: String,
+    port: u16,
+    is_new_kind: bool,
+    key: Option<String>,
+}
+
+/// An answer that is still coming.
+struct Coming {
+    stream: TcpStream,
+    status: u16,
+    /// What came and wasn't used yet.
+    rest: Vec<u8>,
+}
+
+fn is_nothing_yet(kind: ErrorKind) -> bool { matches!(kind, ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) }
+
+impl Server {
+    /// The server at an address such as `127.0.0.1:8080`, with or without `http://` and `/v1`.
+    pub fn at(address: &str, key: Option<String>) -> Result<Server, String> {
+        let wrong = || format!("`{address}` isn't the address of a server on this computer, such as 127.0.0.1:8080");
+        let rest = address.strip_prefix("http://").unwrap_or(address).trim_end_matches('/');
+        let rest = rest.strip_suffix("/v1").unwrap_or(rest);
+        let (host, port) = match rest.rsplit_once(':') {
+            Some((host, port)) if !port.contains(']') => (host, port.parse::<u16>().map_err(|_| wrong())?),
+            _ => (rest, 80),
+        };
+        if !["127.0.0.1", "localhost", "[::1]"].contains(&host) { return Err(wrong()); }
+        // A line's end in the key would begin another header.
+        if key.as_ref().is_some_and(|key| !key.bytes().all(|byte| (0x21..0x7f).contains(&byte))) { return Err(String::from("the key has characters that no header can have")); }
+        Ok(Server { host: String::from(host), port, is_new_kind: host == "[::1]", key })
+    }
+
+    pub fn shown(&self) -> String { format!("{}:{}", self.host, self.port) }
+
+    /// Sends a request, and reads the head of the answer. `goes_on` is asked about twice a second whether the user still waits.
+    #[unconfined]
+    fn open(&self, path: &str, body: Option<&str>, patience: Duration, goes_on: &mut dyn FnMut() -> bool) -> Result<Coming, String> {
+        let address = if self.is_new_kind { SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], self.port)) } else { SocketAddr::from(([127, 0, 0, 1], self.port)) };
+        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).map_err(|_| format!("no server answers at {}", self.shown()))?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut head = format!("{} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n", if body.is_some() { "POST" } else { "GET" }, self.shown());
+        if let Some(key) = &self.key { head.push_str(&format!("Authorization: Bearer {key}\r\n")); }
+        if let Some(body) = body { head.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len())); }
+        head.push_str("\r\n");
+        head.push_str(body.unwrap_or(""));
+        stream.write_all(head.as_bytes()).map_err(|error| format!("the request can't be sent: {error}"))?;
+        let mut coming = Coming { stream, status: 0, rest: Vec::new() };
+        let since = Instant::now();
+        let end = loop {
+            if let Some(end) = coming.rest.windows(4).position(|four| four == b"\r\n\r\n") { break end; }
+            if coming.rest.len() > MOST_HEAD { return Err(String::from("the answer's head is too long")); }
+            if since.elapsed() > patience { return Err(format!("no answer after {} s", patience.as_secs())); }
+            if !coming.more()? { return Err(String::from("the server closed the connection without an answer")); }
+            if !goes_on() { return Err(String::from("stopped")); }
+        };
+        let first = String::from_utf8_lossy(&coming.rest[..end]).into_owned();
+        coming.status = first.split_whitespace().nth(1).and_then(|word| word.parse::<u16>().ok()).ok_or_else(|| String::from("what answers there isn't an HTTP server"))?;
+        coming.rest.drain(..end + 4);
+        Ok(coming)
+    }
+
+    /// The status and the whole answer.
+    #[unconfined]
+    pub fn ask(&self, path: &str, body: Option<&str>, patience: Duration) -> Result<(u16, Value), String> {
+        let since = Instant::now();
+        let mut coming = self.open(path, body, patience, &mut || true)?;
+        while coming.more()? {
+            if coming.rest.len() > MOST_ANSWER { return Err(String::from("the answer is too long")); }
+            if since.elapsed() > patience { return Err(format!("no whole answer after {} s", patience.as_secs())); }
+        }
+        Ok((coming.status, json::parse(&coming.rest).ok_or_else(|| String::from("the answer isn't JSON"))?))
+    }
+
+    /// Gives each event of a stream to `each`, until the stream ends or `each` says to stop, which closes the connection and so ends the
+    /// writing. Gives whether the stream ended by itself. An event that isn't JSON, such as OpenAI's last one, comes as a text.
+    #[unconfined]
+    pub fn stream(&self, path: &str, body: &str, patience: Duration, goes_on: &mut dyn FnMut() -> bool, each: &mut dyn FnMut(Value) -> bool) -> Result<bool, String> {
+        let mut coming = self.open(path, Some(body), patience, goes_on)?;
+        if coming.status != 200 {
+            while coming.rest.len() < MOST_ANSWER && coming.more()? {}
+            return Err(json::parse(&coming.rest).and_then(|own| message_of(&own)).unwrap_or_else(|| format!("the server answers with status {}", coming.status)));
+        }
+        let mut heard = Instant::now();
+        loop {
+            while let Some(end) = coming.rest.iter().position(|&byte| byte == b'\n') {
+                let line: Vec<u8> = coming.rest.drain(..=end).collect();
+                heard = Instant::now();
+                let Some(data) = line.strip_prefix(b"data:") else { continue };
+                let data = data.trim_ascii();
+                let event = json::parse(data).unwrap_or_else(|| Value::Text(data.to_vec()));
+                if !each(event) { return Ok(false); }
+            }
+            if coming.rest.len() > MOST_ANSWER { return Err(String::from("a line of the answer is too long")); }
+            if !goes_on() { return Ok(false); }
+            if heard.elapsed() > patience { return Err(format!("nothing came for {} s", patience.as_secs())); }
+            if !coming.more()? { return Ok(true); }
+        }
+    }
+}
+
+impl Coming {
+    /// Waits a moment for more. False at the end of the answer.
+    #[unconfined]
+    fn more(&mut self) -> Result<bool, String> {
+        let mut part = [0u8; 16384];
+        match self.stream.read(&mut part) {
+            Ok(0) => Ok(false),
+            Ok(count) => {
+                self.rest.extend_from_slice(&part[..count]);
+                Ok(true)
+            }
+            Err(error) if is_nothing_yet(error.kind()) => Ok(true),
+            Err(error) => Err(format!("the connection broke: {error}")),
+        }
+    }
+}
+
+/// The value at a path of names. A number stands for a place in a list.
+pub fn at<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
+    let mut own = value;
+    for name in path {
+        own = match own { Value::List(items) => items.get(name.parse::<usize>().ok()?)?, _ => own.get(name.as_bytes())? };
+    }
+    Some(own)
+}
+
+pub fn text_at(value: &Value, path: &[&str]) -> Option<String> { at(value, path)?.text().map(|own| String::from_utf8_lossy(own).into_owned()) }
+
+pub fn count_at(value: &Value, path: &[&str]) -> Option<u64> { std::str::from_utf8(at(value, path)?.number()?).ok()?.parse::<u64>().ok() }
+
+/// What an error of the server says.
+pub fn message_of(value: &Value) -> Option<String> { text_at(value, &["error", "message"]).or_else(|| text_at(value, &["error"])) }

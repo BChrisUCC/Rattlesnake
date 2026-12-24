@@ -27,7 +27,9 @@ rattlenode doctor [MODEL.gguf]                   checks whether this computer is
 rattlenode cards                                 lists the graphics cards
 rattlenode model MODEL.gguf                      describes a model file
 rattlenode check MODEL.gguf                      reads all weights and looks for broken numbers
-rattlenode setup PROGRAM [ADDRESS [NAME]]        prints the settings with which a coding program uses the server
+rattlenode setup PROGRAM [ADDRESS [NAME]]        prints the settings with which a coding program uses the server. The longest text comes from
+                                                 the server if it runs, or from --ctx-size N. With --check, it tries the server instead:
+                                                 a question, a call of a tool and a stream, in the form that the program uses
 rattlenode service [options]                     prints a systemd unit that runs the server with these options
 rattlenode completion bash|zsh|fish              prints a script that completes the options in a shell
 
@@ -444,6 +446,44 @@ fn broken(reason: &str) -> ! {
     stop(reason)
 }
 
+/// `setup PROGRAM [ADDRESS [NAME]] [--ctx-size N] [--check]`. The length of a text comes from the server, if it runs.
+#[unconfined]
+fn set_up(words: &[String]) -> Result<String, String> {
+    let (mut plain, mut context, mut checks) = (Vec::new(), None, false);
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--check" => checks = true,
+            "--ctx-size" => context = Some(words.next().and_then(|own| own.parse::<u64>().ok()).filter(|own| *own > 0).ok_or("--ctx-size needs a number")?),
+            other if other.starts_with('-') => return Err(format!("`setup` doesn't know {other}")),
+            other => plain.push(other),
+        }
+    }
+    let (tool, address, name) = match plain[..] {
+        [tool] => (tool, "127.0.0.1:8080", None),
+        [tool, address] => (tool, address, None),
+        [tool, address, name] => (tool, address, Some(name)),
+        _ => return Err(format!("`setup` needs a program: {}", aids::TOOLS.join(", "))),
+    };
+    let key = std::env::var("RATTLENODE_API_KEY").ok().filter(|key| !key.is_empty());
+    let has_key = key.is_some();
+    let model = name.unwrap_or("default");
+    // First, so that a wrong program or name is told before the server is asked.
+    aids::setup(tool, address, model, has_key, None)?;
+    let server = aids::Server::at(address, key);
+    if checks {
+        aids::trial(tool, &server?, model, name, &mut |line| println!("{line}"))?;
+        return Ok(format!("all four steps work, so {tool} can use this server"));
+    }
+    if context.is_none() {
+        match server.and_then(|server| aids::length(&server, name)) {
+            Ok(own) => context = Some(own),
+            Err(error) => eprintln!("The length of a text isn't in these settings, since {error}. Start the server first, or give the length with --ctx-size N.\n"),
+        }
+    }
+    aids::setup(tool, address, model, has_key, context)
+}
+
 /// The words that can stand first. They print something and need no model in memory.
 #[unconfined]
 fn aid(words: &[String]) {
@@ -455,11 +495,7 @@ fn aid(words: &[String]) {
         "model" => aids::model(&aids::shards(&one("a model file"))),
         "check" => aids::check_weights(&aids::shards(&one("a model file")), |line| eprintln!("{line}")),
         "completion" => aids::completion(&one("bash, zsh or fish"), HELP),
-        "setup" if (2..=4).contains(&words.len()) => {
-            let address = words.get(2).map_or("127.0.0.1:8080", |own| own.as_str());
-            aids::setup(&words[1], address, words.get(3).map_or("default", |own| own.as_str()), std::env::var("RATTLENODE_API_KEY").is_ok())
-        }
-        "setup" => Err(format!("`setup` needs a program: {}", aids::TOOLS.join(", "))),
+        "setup" => set_up(&words[1..]),
         "service" => match std::env::current_exe() {
             Ok(program) => aids::service(&program.to_string_lossy(), &words[1..]),
             Err(error) => Err(format!("the program's own path isn't known: {error}")),
