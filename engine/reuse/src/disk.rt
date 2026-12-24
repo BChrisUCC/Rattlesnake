@@ -1,0 +1,618 @@
+//! Texts on the disk, so that they are still known after RAM dropped them and after a restart.
+//!
+//! Each text has a file: a head with the model's identity, the tokens and all lengths, then the scores, the marks and the copy, then a
+//! checksum. A thread of its own writes them, under another name until they are whole. The files are untrusted input: every length is
+//! compared with the file's size and with what the model expects before any memory is taken for it.
+
+use crate::{MOST, Place, Reader, can_go_on, common};
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const MAGIC: &[u8; 8] = b"rattchat";
+const VERSION: u32 = 1;
+/// Magic, version, the length of the head's body, and its checksum.
+const START: usize = 24;
+/// The tokens of a text of 1,048,576 are 4 MiB.
+const LARGEST_HEAD: usize = 16 << 20;
+/// So much is written, read and summed up at once.
+const STEP: usize = 1 << 20;
+/// Shorter texts are read again sooner than kept on the disk. A file is only read if it saves so many tokens.
+pub(crate) const WORTH: usize = 1024;
+/// The most texts that wait to be written.
+const WAITING: usize = 2;
+
+/// A mark or a copy, as numbers and parts of bytes.
+pub trait Saved: Sized + Send + Sync + 'static {
+    /// What isn't in the parts.
+    fn numbers(&self) -> Vec<u64> { Vec::new() }
+    /// The bytes of each part.
+    fn lengths(&self) -> Vec<usize>;
+    /// Writes all parts, one after another.
+    #[unconfined]
+    fn write(&self, out: &mut Out) -> io::Result<()>;
+    /// From what the others gave. The caller has compared the lengths with those that the model expects.
+    fn rebuild(tokens: usize, numbers: &[u64], parts: Vec<Vec<u8>>) -> Option<Self>;
+}
+
+/// A checksum against damage, not against forgery. Any change of one word changes it.
+struct Sum(u64);
+
+impl Sum {
+    fn add(&mut self, bytes: &[u8]) {
+        let mixed = |state: u64, word: u64| (state ^ word).wrapping_mul(0x9E3779B97F4A7C15).rotate_left(31);
+        let mut lanes = [self.0, self.0 ^ 1, self.0 ^ 2, self.0 ^ 3];
+        let whole = bytes.chunks_exact(32);
+        for &byte in whole.remainder() { lanes[0] = mixed(lanes[0], byte as u64); }
+        for part in whole {
+            for (lane, word) in lanes.iter_mut().zip(part.chunks_exact(8)) {
+                *lane = mixed(*lane, u64::from_le_bytes([word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7]]));
+            }
+        }
+        self.0 = lanes.iter().fold(mixed(self.0, bytes.len() as u64), |state, &lane| mixed(state, lane));
+    }
+}
+
+/// The data of a file that is being written.
+pub struct Out {
+    file: File,
+    buffer: Vec<u8>,
+    sum: Sum,
+}
+
+impl Out {
+    #[unconfined]
+    pub fn bytes(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let (now, later) = bytes.split_at(bytes.len().min(STEP - self.buffer.len()));
+            self.buffer.extend_from_slice(now);
+            bytes = later;
+            if self.buffer.len() == STEP { self.flush()?; }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn floats(&mut self, values: &[f32]) -> io::Result<()> {
+        let mut bytes = Vec::with_capacity(4096);
+        for part in values.chunks(1024) {
+            bytes.clear();
+            bytes.extend(part.iter().flat_map(|value| value.to_le_bytes()));
+            self.bytes(&bytes)?;
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn flush(&mut self) -> io::Result<()> {
+        self.sum.add(&self.buffer);
+        self.file.write_all(&self.buffer)?;
+        self.buffer.clear();
+        Ok(())
+    }
+}
+
+/// The data of a file that is being read.
+struct In {
+    file: File,
+    buffer: Vec<u8>,
+    at: usize,
+    left: u64,
+    sum: Sum,
+}
+
+impl In {
+    #[unconfined]
+    fn part(&mut self, len: usize) -> io::Result<Vec<u8>> {
+        let mut out = vec![0; len];
+        let mut done = 0;
+        while done < len {
+            if self.at == self.buffer.len() {
+                self.buffer.resize(self.left.min(STEP as u64) as usize, 0);
+                self.file.read_exact(&mut self.buffer)?;
+                self.sum.add(&self.buffer);
+                self.left -= self.buffer.len() as u64;
+                self.at = 0;
+                if self.buffer.is_empty() { return Err(io::Error::from(io::ErrorKind::UnexpectedEof)); }
+            }
+            let count = (len - done).min(self.buffer.len() - self.at);
+            out[done..done + count].copy_from_slice(&self.buffer[self.at..self.at + count]);
+            done += count;
+            self.at += count;
+        }
+        Ok(out)
+    }
+
+    #[unconfined]
+    fn parts(&mut self, lengths: &[usize]) -> io::Result<Vec<Vec<u8>>> {
+        let mut out = Vec::with_capacity(lengths.len());
+        for &len in lengths { out.push(self.part(len)?); }
+        Ok(out)
+    }
+}
+
+/// What the head says of a mark.
+struct Spot {
+    tokens: usize,
+    /// How many scores there are.
+    scores: usize,
+    numbers: Vec<u64>,
+    lengths: Vec<usize>,
+}
+
+struct Head {
+    tokens: Vec<u32>,
+    spots: Vec<Spot>,
+    copy: Vec<usize>,
+}
+
+/// The numbers of a head that may be damaged.
+struct Numbers<'a>(&'a [u8]);
+
+impl<'a> Numbers<'a> {
+    fn bytes(&mut self, count: usize) -> Option<&'a [u8]> {
+        if count > self.0.len() { return None; }
+        let (now, later) = self.0.split_at(count);
+        self.0 = later;
+        Some(now)
+    }
+    fn word(&mut self) -> Option<u64> { self.bytes(8).map(word_of) }
+    fn size(&mut self) -> Option<usize> { self.word().map(|word| word as usize) }
+    /// As many as the number before them says.
+    fn words(&mut self) -> Option<Vec<u64>> {
+        let bytes = self.size()?.checked_mul(8)?;
+        Some(self.bytes(bytes)?.chunks_exact(8).map(word_of).collect())
+    }
+    fn sizes(&mut self) -> Option<Vec<usize>> { self.words().map(|words| words.into_iter().map(|word| word as usize).collect()) }
+}
+
+fn word_of(bytes: &[u8]) -> u64 { bytes.iter().rev().fold(0, |word, &byte| word << 8 | byte as u64) }
+
+fn put(out: &mut Vec<u8>, number: usize) { out.extend_from_slice(&(number as u64).to_le_bytes()); }
+
+fn put_all(out: &mut Vec<u8>, numbers: &[usize]) {
+    put(out, numbers.len());
+    for &number in numbers { put(out, number); }
+}
+
+impl Head {
+    /// The head's body. `form` is the identity of the model and of all settings that change the data.
+    fn body(&self, form: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(form.len() + self.tokens.len() * 4 + 4096);
+        put(&mut out, form.len());
+        out.extend_from_slice(form);
+        put(&mut out, self.tokens.len());
+        out.extend(self.tokens.iter().flat_map(|token| token.to_le_bytes()));
+        put(&mut out, self.spots.len());
+        for spot in &self.spots {
+            put(&mut out, spot.tokens);
+            put(&mut out, spot.scores);
+            put(&mut out, spot.numbers.len());
+            for &number in &spot.numbers { out.extend_from_slice(&number.to_le_bytes()); }
+            put_all(&mut out, &spot.lengths);
+        }
+        put_all(&mut out, &self.copy);
+        out
+    }
+
+    /// What follows the identity in a body.
+    fn parse(mut body: Numbers) -> Option<Head> {
+        let bytes = body.size()?.checked_mul(4)?;
+        let tokens = body.bytes(bytes)?.chunks_exact(4).map(|token| word_of(token) as u32).collect();
+        let count = body.size()?;
+        if count > MOST { return None; }
+        let mut spots = Vec::with_capacity(count);
+        for _ in 0..count {
+            spots.push(Spot { tokens: body.size()?, scores: body.size()?, numbers: body.words()?, lengths: body.sizes()? });
+        }
+        let copy = body.sizes()?;
+        if body.0.is_empty() { Some(Head { tokens, spots, copy }) } else { None }
+    }
+
+    /// The bytes of the data, or nothing if there can't be so many.
+    fn data(&self) -> Option<usize> {
+        let mut sum = 0usize;
+        for spot in &self.spots {
+            sum = sum.checked_add(spot.scores.checked_mul(4)?)?;
+            for &len in &spot.lengths { sum = sum.checked_add(len)?; }
+        }
+        for &len in &self.copy { sum = sum.checked_add(len)?; }
+        Some(sum)
+    }
+
+    /// Whether the model expects just these lengths.
+    #[unconfined]
+    fn suits<R: Reader>(&self, reader: &R, start: &R::Mark, room: usize) -> bool {
+        self.tokens.len() <= room && self.spots.last().is_some_and(|spot| spot.tokens == self.tokens.len())
+            && self.spots.windows(2).all(|pair| pair[0].tokens < pair[1].tokens)
+            && self.spots.iter().all(|spot| (spot.scores == 0 || spot.scores == reader.vocabulary())
+                && reader.mark_lengths(start, spot.tokens, &spot.numbers).is_some_and(|lengths| lengths == spot.lengths))
+            && reader.copy_lengths(self.tokens.len()).is_some_and(|lengths| lengths == self.copy)
+    }
+}
+
+/// A file of ours.
+struct Entry {
+    name: String,
+    bytes: u64,
+    used: SystemTime,
+    /// Where the data starts, and the checksum of the head.
+    data: u64,
+    sum: u64,
+    /// Nothing if this model can't use the file. It still counts, and goes when its turn comes.
+    head: Option<Arc<Head>>,
+}
+
+struct Shelf {
+    folder: String,
+    /// The most bytes of all files.
+    most: u64,
+    form: Vec<u8>,
+    entries: Vec<Entry>,
+    /// The texts that wait or are being written, with the bytes in RAM that they hold.
+    writing: Vec<(Vec<u32>, usize)>,
+    loaded: u64,
+}
+
+impl Shelf {
+    fn path(&self, name: &str) -> String { format!("{}/{name}", self.folder) }
+
+    /// Whether the text can go on from its end by a file that is there or comes.
+    fn knows(&self, tokens: &[u32]) -> bool {
+        self.writing.iter().any(|(text, _)| text == tokens) || self.entries.iter().filter_map(|entry| entry.head.as_ref())
+            .any(|head| head.tokens.starts_with(tokens) && head.spots.iter().any(|spot| spot.tokens == tokens.len()))
+    }
+
+    #[unconfined]
+    fn remove(&mut self, at: usize) {
+        let entry = self.entries.remove(at);
+        if let Err(error) = std::fs::remove_file(self.path(&entry.name)) { eprintln!("can't delete {}: {error}", self.path(&entry.name)); }
+    }
+
+    /// Deletes the files that weren't used for the longest time until `bytes` more fit. Those that the text `tokens` replaces don't count.
+    #[unconfined]
+    fn make_room(&mut self, bytes: u64, tokens: &[u32]) -> bool {
+        if bytes > self.most { return false; }
+        loop {
+            let others: Vec<usize> = (0..self.entries.len()).filter(|&at| !self.is_start(at, tokens)).collect();
+            if others.iter().map(|&at| self.entries[at].bytes).sum::<u64>() + bytes <= self.most { return true; }
+            let Some(&oldest) = others.iter().min_by_key(|&&at| self.entries[at].used) else { return true };
+            self.remove(oldest);
+        }
+    }
+
+    fn is_start(&self, at: usize, tokens: &[u32]) -> bool { self.entries[at].head.as_ref().is_some_and(|head| tokens.starts_with(&head.tokens)) }
+}
+
+/// What the thread does.
+trait Task: Send {
+    #[unconfined]
+    fn run(&self, shelf: &Mutex<Shelf>);
+}
+
+struct Writing<M, C> {
+    tokens: Vec<u32>,
+    places: Vec<Arc<Place<M>>>,
+    copy: Arc<C>,
+}
+
+impl<M: Saved, C: Saved> Writing<M, C> {
+    #[unconfined]
+    fn write(&self, shelf: &Mutex<Shelf>) -> Result<u64, String> {
+        let head = Head {
+            tokens: self.tokens.clone(),
+            spots: self.places.iter().map(|place| Spot {
+                tokens: place.tokens, scores: place.scores.len(), numbers: place.mark.numbers(), lengths: place.mark.lengths(),
+            }).collect(),
+            copy: self.copy.lengths(),
+        };
+        let mut own = shelf.lock().unwrap();
+        let body = head.body(&own.form);
+        let Some(data) = head.data() else { return Err(String::from("too large")) };
+        let bytes = (START + body.len() + data + 8) as u64;
+        if body.len() > LARGEST_HEAD || !own.make_room(bytes, &self.tokens) { return Err(format!("{} MB are more than --cache-disk-gib allows", bytes / 1000000)); }
+        let mut number = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos() as u64);
+        while own.entries.iter().any(|entry| entry.name == name_of(number)) { number += 1; }
+        let name = name_of(number);
+        let (path, whole) = (own.path(&name.replace(WHOLE, PARTIAL)), own.path(&name));
+        drop(own);
+        let mut sum = Sum(0);
+        sum.add(&body);
+        let sum = sum.0;
+        let done = self.fill(&path, &body, sum).and_then(|_| std::fs::rename(&path, &whole));
+        if let Err(error) = done {
+            let _ = std::fs::remove_file(&path);
+            return Err(error.to_string());
+        }
+        let mut own = shelf.lock().unwrap();
+        for at in (0..own.entries.len()).rev() {
+            if own.is_start(at, &self.tokens) { own.remove(at); }
+        }
+        own.entries.push(Entry { name, bytes, used: SystemTime::now(), data: (START + body.len()) as u64, sum, head: Some(Arc::new(head)) });
+        Ok(bytes)
+    }
+
+    #[unconfined]
+    fn fill(&self, path: &str, body: &[u8], sum: u64) -> io::Result<()> {
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+        let mut start = Vec::with_capacity(START);
+        start.extend_from_slice(MAGIC);
+        start.extend_from_slice(&VERSION.to_le_bytes());
+        start.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        start.extend_from_slice(&sum.to_le_bytes());
+        file.write_all(&start)?;
+        file.write_all(body)?;
+        let mut out = Out { file, buffer: Vec::with_capacity(STEP), sum: Sum(sum) };
+        for place in &self.places {
+            out.floats(&place.scores)?;
+            place.mark.write(&mut out)?;
+        }
+        self.copy.write(&mut out)?;
+        if !out.buffer.is_empty() { out.flush()?; }
+        out.file.write_all(&out.sum.0.to_le_bytes())
+    }
+}
+
+impl<M: Saved, C: Saved> Task for Writing<M, C> {
+    #[unconfined]
+    fn run(&self, shelf: &Mutex<Shelf>) {
+        let start = Instant::now();
+        match self.write(shelf) {
+            Ok(bytes) => eprintln!("wrote a text of {} tokens to the disk: {} MB in {:.2} s", self.tokens.len(), bytes / 1000000, start.elapsed().as_secs_f64()),
+            Err(error) => eprintln!("a text of {} tokens isn't on the disk: {error}", self.tokens.len()),
+        }
+    }
+}
+
+const WHOLE: &str = ".chat";
+const PARTIAL: &str = ".part";
+
+fn name_of(number: u64) -> String { format!("rattlenode-{number:016x}{WHOLE}") }
+
+/// Whether we give files such names.
+fn is_name(name: &str, end: &str) -> bool {
+    name.strip_prefix("rattlenode-").and_then(|name| name.strip_suffix(end))
+        .is_some_and(|number| number.len() == 16 && number.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+/// A text in a file that a prompt can go on from.
+pub(crate) struct Candidate {
+    name: String,
+    file_bytes: u64,
+    data: u64,
+    sum: u64,
+    head: Arc<Head>,
+    /// What it takes in RAM.
+    pub bytes: usize,
+}
+
+/// Whether a text goes to the disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wanted {
+    Yes,
+    /// Others are being written.
+    Later,
+    /// It is short, or already there, or there will never be room.
+    No,
+}
+
+/// The folder with the files, and the thread that writes them.
+pub struct Disk {
+    shelf: Arc<Mutex<Shelf>>,
+    tasks: Sender<Box<dyn Task>>,
+    thread: JoinHandle<()>,
+    /// The most bytes of RAM that texts may hold until they are written.
+    holds: usize,
+    /// No other program may use the folder meanwhile.
+    _lock: File,
+}
+
+impl Disk {
+    /// Makes the folder if it isn't there, and deletes files that were never finished. `most` is for the bytes of all files, and
+    /// `identity` for the model and what else decides whether a file can be used. The thread runs on the cores that the caller has now.
+    #[unconfined]
+    pub fn open(folder: &str, most: u64, identity: &str) -> Result<Disk, String> {
+        let failed = |error: io::Error| format!("can't use the folder {folder}: {error}");
+        DirBuilder::new().recursive(true).mode(0o700).create(folder).map_err(failed)?;
+        let status = std::fs::metadata(folder).map_err(failed)?;
+        if status.mode() & 0o77 != 0 {
+            return Err(format!("others could look into the folder {folder}, and chats are private. Use a new one, or: chmod 700 {folder}"));
+        }
+        let lock = OpenOptions::new().write(true).create(true).mode(0o600).open(format!("{folder}/rattlenode.lock")).map_err(failed)?;
+        if lock.try_lock().is_err() { return Err(format!("another rattlenode uses the folder {folder}")); }
+        for entry in std::fs::read_dir(folder).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if is_name(&name, PARTIAL) && entry.file_type().map_err(failed)?.is_file() {
+                std::fs::remove_file(entry.path()).map_err(failed)?;
+            }
+        }
+        let shelf = Arc::new(Mutex::new(Shelf {
+            folder: String::from(folder), most, form: identity.as_bytes().to_vec(), entries: Vec::new(), writing: Vec::new(), loaded: 0,
+        }));
+        let (tasks, waiting) = channel::<Box<dyn Task>>();
+        let own = shelf.clone();
+        let thread = std::thread::spawn(move || {
+            while let Ok(task) = waiting.recv() {
+                task.run(&own);
+                // Its memory is free before it no longer counts.
+                drop(task);
+                own.lock().unwrap().writing.remove(0);
+            }
+        });
+        Ok(Disk { shelf, tasks, thread, holds: usize::MAX, _lock: lock })
+    }
+
+    /// How much RAM texts may hold until they are written, beyond what the memory for texts may take.
+    pub fn hold(&mut self, bytes: usize) { self.holds = bytes; }
+
+    /// Reads the heads of all files. False if this model's texts can't be saved.
+    #[unconfined]
+    pub(crate) fn begin<R: Reader>(&self, reader: &R, start: &R::Mark, room: usize) -> bool {
+        let Some(lengths) = reader.copy_lengths(WORTH) else { return false };
+        let mut shelf = self.shelf.lock().unwrap();
+        let form = format!("\n{:?}\n{lengths:?}", start.lengths());
+        shelf.form.extend_from_slice(form.as_bytes());
+        let mut others = 0;
+        for entry in std::fs::read_dir(&shelf.folder).into_iter().flatten() {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Ok(status) = entry.metadata() else { continue };
+            if !is_name(&name, WHOLE) || !status.is_file() { continue; }
+            let path = shelf.path(&name);
+            let mut own = Entry { name, bytes: status.len(), used: status.modified().unwrap_or(UNIX_EPOCH), data: 0, sum: 0, head: None };
+            match read_head(&path, &mut own, &shelf.form) {
+                Ok(Some(head)) if head.suits(reader, start, room) => own.head = Some(Arc::new(head)),
+                Ok(_) => others += 1,
+                Err(Damage::Foreign) => {
+                    eprintln!("{path} is no text of ours, and is left alone");
+                    continue;
+                }
+                Err(Damage::Broken) => eprintln!("{path} is damaged, and isn't used"),
+            }
+            shelf.entries.push(own);
+        }
+        shelf.make_room(0, &[]);
+        let bytes: u64 = shelf.entries.iter().map(|entry| entry.bytes).sum();
+        eprintln!(
+            "{} texts on the disk in {}, {} MB of at most {}. {others} of them are of other models or settings, or too long. Up to {} MB of RAM for writing",
+            shelf.entries.len(), shelf.folder, bytes / 1000000, shelf.most / 1000000, self.holds / 1000000,
+        );
+        true
+    }
+
+    /// The file that saves the most tokens of a prompt, if it is at least `least`.
+    pub(crate) fn best(&self, prompt: &[u32], least: usize) -> Option<Candidate> {
+        let shelf = self.shelf.lock().unwrap();
+        let mut best = (least.saturating_sub(1), None);
+        for entry in &shelf.entries {
+            let Some(head) = &entry.head else { continue };
+            let same = common(&head.tokens, prompt);
+            let spot = head.spots.iter().rev().find(|spot| can_go_on(spot.tokens, spot.scores > 0, same, prompt.len()));
+            if let Some(spot) = spot { if spot.tokens > best.0 { best = (spot.tokens, Some((entry, head))); } }
+        }
+        let (entry, head) = best.1?;
+        Some(Candidate { name: entry.name.clone(), file_bytes: entry.bytes, data: entry.data, sum: entry.sum, head: head.clone(), bytes: head.data()? })
+    }
+
+    /// Reads a text. If the file is damaged, it isn't used again.
+    #[unconfined]
+    pub(crate) fn load<M: Saved, C: Saved>(&self, found: &Candidate) -> Option<(Vec<u32>, Vec<Arc<Place<M>>>, C)> {
+        let start = Instant::now();
+        let path = self.shelf.lock().unwrap().path(&found.name);
+        let read = read_data(&path, found);
+        let mut shelf = self.shelf.lock().unwrap();
+        // The thread may have replaced it meanwhile.
+        let entry = shelf.entries.iter_mut().find(|entry| entry.name == found.name);
+        match read {
+            Ok((places, copy)) => {
+                if let Some(entry) = entry { entry.used = SystemTime::now(); }
+                shelf.loaded += 1;
+                eprintln!("read a text of {} tokens from the disk: {} MB in {:.2} s", found.head.tokens.len(), found.file_bytes / 1000000, start.elapsed().as_secs_f64());
+                Some((found.head.tokens.clone(), places, copy))
+            }
+            Err(error) => {
+                if let Some(entry) = entry { entry.head = None; }
+                eprintln!("{path} isn't used: {error}");
+                None
+            }
+        }
+    }
+
+    /// Whether a text of so many bytes in RAM shall be written now.
+    #[unconfined]
+    pub(crate) fn wants(&self, tokens: &[u32], bytes: usize) -> Wanted {
+        if tokens.len() < WORTH { return Wanted::No; }
+        let shelf = self.shelf.lock().unwrap();
+        if shelf.knows(tokens) { return Wanted::No; }
+        if bytes > self.holds {
+            eprintln!("a text of {} tokens isn't written to the disk: too little RAM is free to hold {} MB meanwhile", tokens.len(), bytes / 1000000);
+            return Wanted::No;
+        }
+        let held: usize = shelf.writing.iter().map(|(_, bytes)| *bytes).sum();
+        if shelf.writing.len() >= WAITING || held > self.holds - bytes { Wanted::Later } else { Wanted::Yes }
+    }
+
+    /// Has the thread write a text that is wanted.
+    pub(crate) fn write<M: Saved, C: Saved>(&self, tokens: &[u32], places: &[Arc<Place<M>>], copy: Arc<C>, bytes: usize) {
+        self.shelf.lock().unwrap().writing.push((tokens.to_vec(), bytes));
+        let _ = self.tasks.send(Box::new(Writing { tokens: tokens.to_vec(), places: places.to_vec(), copy }));
+    }
+
+    pub(crate) fn is_writing(&self) -> bool { !self.shelf.lock().unwrap().writing.is_empty() }
+
+    /// How many texts there are, their bytes, and how many were read.
+    pub(crate) fn counts(&self) -> [u64; 3] {
+        let shelf = self.shelf.lock().unwrap();
+        [shelf.entries.len() as u64, shelf.entries.iter().map(|entry| entry.bytes).sum(), shelf.loaded]
+    }
+
+    /// Waits until all is written.
+    #[unconfined]
+    pub(crate) fn finish(self) {
+        let Disk { tasks, thread, .. } = self;
+        drop(tasks);
+        let _ = thread.join();
+    }
+}
+
+enum Damage {
+    /// It isn't ours, though it has such a name.
+    Foreign,
+    Broken,
+}
+
+/// Nothing if the text is of another version, model or setting.
+#[unconfined]
+fn read_head(path: &str, entry: &mut Entry, form: &[u8]) -> Result<Option<Head>, Damage> {
+    let mut file = File::open(path).map_err(|_| Damage::Foreign)?;
+    let mut start = [0u8; START];
+    file.read_exact(&mut start).map_err(|_| Damage::Foreign)?;
+    if start[..8] != MAGIC[..] { return Err(Damage::Foreign); }
+    if word_of(&start[8..12]) != VERSION as u64 { return Ok(None); }
+    let len = word_of(&start[12..16]) as usize;
+    entry.data = (START + len) as u64;
+    entry.sum = word_of(&start[16..24]);
+    if len > LARGEST_HEAD || entry.data > entry.bytes { return Err(Damage::Broken); }
+    let mut body = vec![0; len];
+    file.read_exact(&mut body).map_err(|_| Damage::Broken)?;
+    let mut sum = Sum(0);
+    sum.add(&body);
+    if sum.0 != entry.sum { return Err(Damage::Broken); }
+    let mut numbers = Numbers(&body);
+    let own = numbers.size().and_then(|len| numbers.bytes(len)).ok_or(Damage::Broken)?;
+    if own != form { return Ok(None); }
+    let head = Head::parse(numbers).ok_or(Damage::Broken)?;
+    let whole = head.data().and_then(|data| data.checked_add(8)).and_then(|data| (data as u64).checked_add(entry.data));
+    if whole == Some(entry.bytes) { Ok(Some(head)) } else { Err(Damage::Broken) }
+}
+
+#[unconfined]
+fn read_data<M: Saved, C: Saved>(path: &str, found: &Candidate) -> Result<(Vec<Arc<Place<M>>>, C), String> {
+    let failed = |error: io::Error| error.to_string();
+    let mut file = File::open(path).map_err(failed)?;
+    if file.metadata().map_err(failed)?.len() != found.file_bytes { return Err(String::from("its size has changed")); }
+    file.seek(SeekFrom::Start(found.data)).map_err(failed)?;
+    let mut data = In { file, buffer: Vec::with_capacity(STEP), at: 0, left: found.bytes as u64, sum: Sum(found.sum) };
+    let mut places = Vec::with_capacity(MOST + 1);
+    for spot in &found.head.spots {
+        let scores: Vec<f32> = data.part(spot.scores * 4).map_err(failed)?.chunks_exact(4).map(|part| f32::from_le_bytes([part[0], part[1], part[2], part[3]])).collect();
+        let parts = data.parts(&spot.lengths).map_err(failed)?;
+        let bytes = spot.scores * 4 + spot.lengths.iter().sum::<usize>();
+        let Some(mark) = M::rebuild(spot.tokens, &spot.numbers, parts) else { return Err(String::from("a mark in it is wrong")) };
+        places.push(Arc::new(Place { tokens: spot.tokens, mark, scores, bytes, offered: AtomicBool::new(true) }));
+    }
+    let parts = data.parts(&found.head.copy).map_err(failed)?;
+    let mut sum = [0u8; 8];
+    data.file.read_exact(&mut sum).map_err(failed)?;
+    if word_of(&sum) != data.sum.0 { return Err(String::from("its checksum is wrong")); }
+    let Some(copy) = C::rebuild(found.head.tokens.len(), &[], parts) else { return Err(String::from("the copy in it is wrong")) };
+    // For the order in which files go. It doesn't matter if that fails.
+    let _ = data.file.set_modified(SystemTime::now());
+    Ok((places, copy))
+}

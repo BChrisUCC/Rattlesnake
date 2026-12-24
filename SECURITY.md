@@ -22,6 +22,11 @@
   A schema with a limit that the grammar can't hold the model to, such as `maxLength`, is refused.
   The server does not execute tools locally — it only parses and returns structured tool-call requests to the client.
   The exception is on purpose: `/v1/completions` takes a prompt of token numbers, which can be control tokens.
+- **Chats on the disk (`--cache-disk`, off by default)** are not encrypted: a file has the tokens of a chat, which anybody who can read it can
+  turn back into text, and what the model remembers of it. The folder is made with mode 0700 and the files with 0600. A folder that others can
+  look into is refused. Deleted files aren't overwritten. When they are read, they are untrusted input: all lengths are compared with the file's size and with
+  what the model expects before memory is taken, the tokens are compared one by one, and a damaged file is ignored. The checksum finds damage and
+  not forgery, so somebody who can write to the folder can change what the model remembers. Only files with our names and our first 8 bytes are deleted.
 - **Foreign code:** CUDA and the C shim can break every guarantee. All lengths, alignments and budgets are checked in
   Rattle before a call.
 - **Unproved builds** (`--unproved`, `proved = False`) don't check bounds or overflow at all. Use them for speed tests

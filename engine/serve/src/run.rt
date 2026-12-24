@@ -5,12 +5,15 @@ use crate::constrain::Constraint;
 use crate::line::{Events, Listener};
 use cards::{CardError, Engine};
 use compute::Workers;
-use reuse::{Memory, Reader};
+use reuse::{Disk, Memory, Reader};
 use sampling::{Chance, Nudges, Sampler, Settings, chance};
 use shards::Trace;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// After so many seconds without a job, the last text goes to the disk. In a quick back and forth, that happens once at its end.
+const QUIET: u64 = 20;
 
 pub struct Job {
     pub tokens: Vec<u32>,
@@ -77,6 +80,8 @@ pub struct Numbers {
     /// What is known of earlier texts: its bytes, and how many texts beside the last one.
     pub kept_bytes: u64,
     pub kept_texts: u64,
+    /// Texts on the disk, their bytes, and how many were read from there.
+    pub on_disk: [u64; 3],
     /// Bytes that each token takes from one card to another.
     pub crossing: u64,
     /// Bytes of this program in swap when it was ready. Any more since then is the engine's fault.
@@ -170,6 +175,10 @@ impl<E: Engine> Reader for Present<'_, E> {
     fn mark_bytes(&self) -> usize { self.engine.mark_bytes(&self.sequence) }
     fn copy_bytes(&self, tokens: usize) -> usize { self.engine.copy_bytes(&self.sequence, tokens) }
     fn batch(&self) -> usize { self.batch }
+    fn vocabulary(&self) -> usize { self.engine.vocabulary() }
+    fn copy_lengths(&self, tokens: usize) -> Option<Vec<usize>> { self.engine.copy_lengths(&self.sequence, tokens) }
+    #[unconfined]
+    fn mark_lengths(&self, start: &E::Mark, tokens: usize, numbers: &[u64]) -> Option<Vec<usize>> { self.engine.mark_lengths(start, tokens, numbers) }
     fn was_stopped(&self, error: &CardError) -> bool { matches!(error, CardError::Stopped) }
 }
 
@@ -217,17 +226,45 @@ fn keep_drafted<E: Engine>(present: &mut Present<'_, E>, snap: &Option<E::Snap>,
 pub fn work<E: Engine>(
     engine: &mut E, workers: &mut Workers, jobs: Receiver<Job>, numbers: Arc<Mutex<Numbers>>, batch: usize, limit: usize,
 ) -> Result<(), CardError> {
-    work_with_draft(engine, workers, jobs, numbers, batch, limit, Draft::None)
+    work_with_draft(engine, workers, jobs, numbers, batch, limit, Draft::None, None)
 }
 
+/// The next job. While there is none, texts are written to the disk. Nothing if nobody can send one any more.
+#[unconfined]
+fn next<'a, E: Engine>(present: &Present<'a, E>, memory: &mut Memory<Present<'a, E>>, jobs: &Receiver<Job>, numbers: &Arc<Mutex<Numbers>>, saves: bool) -> Option<Job> {
+    let mut wait = QUIET;
+    while saves {
+        match jobs.recv_timeout(Duration::from_secs(wait)) {
+            Ok(job) => return Some(job),
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        let goes_on = memory.save(present).unwrap_or_else(|error| {
+            eprintln!("a text can't be copied for the disk: {error:?}");
+            false
+        });
+        numbers.lock().unwrap().on_disk = memory.on_disk();
+        if !goes_on { break; }
+        wait = 1;
+    }
+    jobs.recv().ok()
+}
+
+/// With a `disk`, texts are also kept there.
 #[unconfined]
 pub fn work_with_draft<E: Engine>(
-    engine: &mut E, workers: &mut Workers, jobs: Receiver<Job>, numbers: Arc<Mutex<Numbers>>, batch: usize, limit: usize, draft: Draft,
+    engine: &mut E, workers: &mut Workers, jobs: Receiver<Job>, numbers: Arc<Mutex<Numbers>>, batch: usize, limit: usize, draft: Draft, disk: Option<Disk>,
 ) -> Result<(), CardError> {
     engine.reserve(workers);
     let (sequence, room) = (engine.sequence()?, engine.context());
     let mut present = Present { engine, workers, sequence, batch, listener: None };
     let mut memory = Memory::new(&present, room, limit)?;
+    let mut saves = false;
+    if let Some(disk) = disk {
+        saves = memory.save_to(&present, disk, room);
+        if !saves { eprintln!("this model's texts can't go to the disk"); }
+        numbers.lock().unwrap().on_disk = memory.on_disk();
+    }
     let mut sampler = Sampler::new(Settings { repetition_penalty: 1.0, temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 }, 0);
     let vocab = present.engine.vocabulary();
     sampler.reserve(vocab, room);
@@ -235,7 +272,7 @@ pub fn work_with_draft<E: Engine>(
     let mut snap: Option<E::Snap> = None;
     let mut draft_buf: Vec<u32> = Vec::with_capacity(16);
     let mut verify_buf: Vec<u32> = Vec::with_capacity(16);
-    while let Ok(mut job) = jobs.recv() {
+    while let Some(mut job) = next(&present, &mut memory, &jobs, &numbers, saves) {
         let failed = match answer(&mut present, &mut memory, &mut sampler, &mut job, &numbers, draft, &mut snap, &mut draft_buf, &mut verify_buf, &mut allow_mask) {
             Ok(()) => 0,
             Err(reason) => {
@@ -250,7 +287,9 @@ pub fn work_with_draft<E: Engine>(
         numbers.failed += failed;
         (numbers.uses, numbers.misses, numbers.copies) = (counts.uses as u64, counts.misses as u64, counts.copies as u64);
         (numbers.kept_bytes, numbers.kept_texts) = (memory.used() as u64, memory.others() as u64);
+        numbers.on_disk = memory.on_disk();
     }
+    memory.finish();
     Ok(())
 }
 

@@ -5,10 +5,15 @@
 //! The model has one text at a time, and can only go back to places that were marked, since its recurrent blocks can't run
 //! backwards. Marks are set at the end of each prompt, and within long ones. If another text comes and marks would be lost,
 //! the old text is copied first. All of that stays below a limit of bytes, and the texts that weren't used for the longest
-//! time go first.
+//! time go first. With a `Disk`, they go there.
 
+mod disk;
+
+pub use disk::{Disk, Out, Saved};
+use disk::{WORTH, Wanted};
 use memory::Budget;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Marks within a long prompt are about so many tokens apart.
 const APART: usize = 8192;
@@ -24,8 +29,8 @@ const STEPS: usize = 256;
 
 /// A model with the one text that it has read.
 pub trait Reader {
-    type Mark;
-    type Copy;
+    type Mark: Saved;
+    type Copy: Saved;
     type Error;
     #[unconfined]
     fn read(&mut self, tokens: &[u32]) -> Result<(), Self::Error>;
@@ -47,6 +52,14 @@ pub trait Reader {
     fn batch(&self) -> usize;
     /// Whether `read` only failed because nobody needed the result any more. The marks of the text are still good then.
     fn was_stopped(&self, _: &Self::Error) -> bool { false }
+    /// How many scores there are for a token.
+    fn vocabulary(&self) -> usize;
+    /// The bytes of each part of a copy of so many tokens, or nothing if this model's texts can't go to the disk.
+    fn copy_lengths(&self, _tokens: usize) -> Option<Vec<usize>> { None }
+    /// The bytes of each part of a mark after so many tokens and with these numbers, which come from a file. Nothing if no mark can have
+    /// them. `start` is the mark before the first token.
+    #[unconfined]
+    fn mark_lengths(&self, _start: &Self::Mark, _tokens: usize, _numbers: &[u64]) -> Option<Vec<usize>> { None }
 }
 
 struct Place<M> {
@@ -55,13 +68,20 @@ struct Place<M> {
     /// For the token after it, if the prompt ended here.
     scores: Vec<f32>,
     bytes: usize,
+    /// Whether the text up to here has been offered to the disk while nobody asked for anything.
+    offered: AtomicBool,
 }
 
 struct Text<R: Reader> {
     tokens: Vec<u32>,
     places: Vec<Arc<Place<R::Mark>>>,
-    copy: R::Copy,
+    copy: Arc<R::Copy>,
     bytes: usize,
+}
+
+impl<R: Reader> Text<R> {
+    /// With its marks.
+    fn all_bytes(&self) -> usize { self.bytes + self.places.iter().map(|place| place.bytes).sum::<usize>() }
 }
 
 pub struct Memory<R: Reader> {
@@ -73,6 +93,7 @@ pub struct Memory<R: Reader> {
     /// The one that was used last is at the end.
     texts: Vec<Text<R>>,
     limit: usize,
+    disk: Option<Disk>,
 }
 
 /// What a prompt found.
@@ -88,16 +109,96 @@ pub fn common(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(a, b)| a == b).count()
 }
 
-/// The last place from which the prompt can go on. At its end, the scores have to be there.
+/// Whether a prompt can go on from a place. At its end, the scores have to be there.
+fn can_go_on(tokens: usize, has_scores: bool, common: usize, prompt: usize) -> bool { tokens <= common && (tokens < prompt || has_scores) }
+
+/// The last place from which the prompt can go on.
 fn last<M>(places: &[Arc<Place<M>>], common: usize, prompt: usize) -> Option<usize> {
-    places.iter().rposition(|place| place.tokens <= common && (place.tokens < prompt || !place.scores.is_empty()))
+    places.iter().rposition(|place| can_go_on(place.tokens, !place.scores.is_empty(), common, prompt))
 }
 
 impl<R: Reader> Memory<R> {
     /// For a model that hasn't read anything yet. `room` is how many tokens a text may have, and `limit` the bytes for marks and copies.
     #[unconfined]
     pub fn new(reader: &R, room: usize, limit: usize) -> Result<Memory<R>, R::Error> {
-        Ok(Memory { start: reader.mark()?, tokens: Vec::with_capacity(room), places: Vec::with_capacity(MOST + 1), texts: Vec::new(), limit })
+        Ok(Memory { start: reader.mark()?, tokens: Vec::with_capacity(room), places: Vec::with_capacity(MOST + 1), texts: Vec::new(), limit, disk: None })
+    }
+
+    /// Has texts written to the disk when RAM drops them or `save` is called, and looks for them there. False if this model's can't be.
+    /// `room` is how many tokens a text may have.
+    #[unconfined]
+    pub fn save_to(&mut self, reader: &R, disk: Disk, room: usize) -> bool {
+        if !disk.begin(reader, &self.start, room) { return false; }
+        self.disk = Some(disk);
+        true
+    }
+
+    /// Starts to write a text that isn't on the disk yet, also the present one up to its last mark. For when nobody waits for an answer.
+    /// True if it should be called again soon.
+    #[unconfined]
+    pub fn save(&mut self, reader: &R) -> Result<bool, R::Error> {
+        let Some(disk) = &self.disk else { return Ok(false) };
+        for text in &self.texts {
+            let Some(end) = text.places.last() else { continue };
+            if end.offered.load(Ordering::Relaxed) { continue; }
+            let wanted = disk.wants(&text.tokens, text.all_bytes());
+            if wanted == Wanted::Later { return Ok(true); }
+            end.offered.store(true, Ordering::Relaxed);
+            if wanted == Wanted::Yes {
+                disk.write(&text.tokens, &text.places, text.copy.clone(), text.all_bytes());
+                return Ok(true);
+            }
+        }
+        if let Some(end) = self.places.last() {
+            if !end.offered.load(Ordering::Relaxed) {
+                let (tokens, bytes) = (&self.tokens[..end.tokens], reader.copy_bytes(end.tokens) + self.places.iter().map(|place| place.bytes).sum::<usize>());
+                let wanted = disk.wants(tokens, bytes);
+                if wanted == Wanted::Later { return Ok(true); }
+                end.offered.store(true, Ordering::Relaxed);
+                if wanted == Wanted::Yes { disk.write(tokens, &self.places, Arc::new(reader.copy(end.tokens)?), bytes); }
+            }
+        }
+        Ok(disk.is_writing())
+    }
+
+    /// The texts on the disk, their bytes, and how many were read from there.
+    pub fn on_disk(&self) -> [u64; 3] { self.disk.as_ref().map_or([0; 3], |disk| disk.counts()) }
+
+    /// Waits until all is written that was begun.
+    #[unconfined]
+    pub fn finish(self) {
+        if let Some(disk) = self.disk { disk.finish(); }
+    }
+
+    /// RAM has no room for the text any more.
+    #[unconfined]
+    fn let_go(&self, text: Text<R>) {
+        let Some(disk) = &self.disk else { return };
+        let bytes = text.all_bytes();
+        match disk.wants(&text.tokens, bytes) {
+            Wanted::Yes => disk.write(&text.tokens, &text.places, text.copy, bytes),
+            Wanted::Later => eprintln!("a text of {} tokens isn't written to the disk, which is still busy with others", text.tokens.len()),
+            Wanted::No => {}
+        }
+    }
+
+    /// Reads a text from the disk to RAM if that saves enough of the prompt.
+    #[unconfined]
+    fn fetch(&mut self, prompt: &[u32]) {
+        loop {
+            let known = self.best(prompt).0;
+            let Some(found) = self.disk.as_ref().and_then(|disk| disk.best(prompt, known + WORTH)) else { return };
+            if found.bytes > self.limit {
+                eprintln!("a text on the disk isn't used, since it needs {} MB of RAM and --cache-gib allows less", found.bytes / 1000000);
+                return;
+            }
+            // The present text's marks may have to go too, but only after its copy is made.
+            self.make_room(found.bytes);
+            let Some((tokens, places, copy)) = self.disk.as_ref().and_then(|disk| disk.load(&found)) else { continue };
+            let bytes = found.bytes - places.iter().map(|place: &Arc<Place<R::Mark>>| place.bytes).sum::<usize>();
+            self.texts.push(Text { tokens, places, copy: Arc::new(copy), bytes });
+            return;
+        }
     }
 
     /// The bytes of all marks and copies. A mark in two texts counts twice.
@@ -110,6 +211,7 @@ impl<R: Reader> Memory<R> {
     pub fn others(&self) -> usize { self.texts.len() }
 
     /// Lets old texts go until there is room for `bytes` more. False if there can't be.
+    #[unconfined]
     fn make_room(&mut self, bytes: usize) -> bool {
         loop {
             let mut budget = Budget::new(self.limit);
@@ -119,7 +221,8 @@ impl<R: Reader> Memory<R> {
             if self.texts.is_empty() {
                 return false;
             }
-            self.texts.remove(0);
+            let text = self.texts.remove(0);
+            self.let_go(text);
         }
     }
 
@@ -139,7 +242,7 @@ impl<R: Reader> Memory<R> {
         // Its marks are counted already.
         if end >= SHORT && self.make_room(bytes) {
             let copy = reader.copy(end)?;
-            self.texts.push(Text { tokens: self.tokens[..end].to_vec(), places: self.places.clone(), copy, bytes });
+            self.texts.push(Text { tokens: self.tokens[..end].to_vec(), places: self.places.clone(), copy: Arc::new(copy), bytes });
             self.places.clear();
         }
         Ok(())
@@ -168,7 +271,7 @@ impl<R: Reader> Memory<R> {
         let bytes = reader.mark_bytes() + score_bytes;
         if self.make_room(bytes) {
             let scores = if has_scores { reader.scores().to_vec() } else { Vec::new() };
-            self.places.push(Arc::new(Place { tokens, mark: reader.mark()?, scores, bytes }));
+            self.places.push(Arc::new(Place { tokens, mark: reader.mark()?, scores, bytes, offered: AtomicBool::new(false) }));
         }
         Ok(())
     }
@@ -178,26 +281,32 @@ impl<R: Reader> Memory<R> {
         self.texts.iter().map(|text| common(&text.tokens, prompt)).fold(common(&self.tokens, prompt), |most, other| most.max(other))
     }
 
-    /// Goes to the place from which a prompt can go on, and gives its number of tokens.
-    #[unconfined]
-    fn find(&mut self, reader: &mut R, prompt: &[u32]) -> Result<usize, R::Error> {
+    /// How many tokens of a prompt are known, and by which other text and place, if not by the present one.
+    fn best(&self, prompt: &[u32]) -> (usize, Option<(usize, usize)>) {
         let same = common(&self.tokens, prompt);
         let goes_on = same == self.tokens.len() && same < prompt.len();
-        let place = last(&self.places, same, prompt.len());
-        let own = if goes_on { same } else { place.map_or(0, |at| self.places[at].tokens) };
+        let own = if goes_on { same } else { last(&self.places, same, prompt.len()).map_or(0, |at| self.places[at].tokens) };
         let mut best = (own, None);
         for (number, text) in self.texts.iter().enumerate() {
             if let Some(at) = last(&text.places, common(&text.tokens, prompt), prompt.len()) {
                 if text.places[at].tokens > best.0 { best = (text.places[at].tokens, Some((number, at))); }
             }
         }
+        best
+    }
+
+    /// Goes to the place from which a prompt can go on, and gives its number of tokens.
+    #[unconfined]
+    fn find(&mut self, reader: &mut R, prompt: &[u32]) -> Result<usize, R::Error> {
+        self.fetch(prompt);
+        let best = self.best(prompt);
         if let (_, Some((number, at))) = best {
             // Taken out first, so that the present text's copy can't push it out.
             let text = self.texts.remove(number);
             self.keep(reader)?;
             self.tokens.clear();
             self.places.clear();
-            reader.put_back(&text.copy)?;
+            reader.put_back(&*text.copy)?;
             reader.go_back(&text.places[at].mark)?;
             self.tokens.extend_from_slice(&text.tokens[..best.0]);
             self.places.extend(text.places[..=at].iter().cloned());
@@ -208,9 +317,12 @@ impl<R: Reader> Memory<R> {
             self.make_room(0);
             return Ok(best.0);
         }
-        if goes_on {
-            return Ok(own);
+        let same = common(&self.tokens, prompt);
+        if same == self.tokens.len() && same < prompt.len() {
+            return Ok(same);
         }
+        let place = last(&self.places, same, prompt.len());
+        let own = best.0;
         let kept = place.map_or(0, |at| at + 1);
         let mark = place.map(|at| self.places[at].clone());
         if kept < self.places.len() {

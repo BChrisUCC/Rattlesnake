@@ -8,9 +8,9 @@ The rule stays: a field works and has a check, or it is refused with a clear mes
 
 | State | Features | Meaning |
 |---|---|---|
-| Works | 80 | Here |
-| Partly | 8 | A part is here, the note says which |
-| Missing | 212 | Could be built |
+| Works | 81 | Here |
+| Partly | 9 | A part is here, the note says which |
+| Missing | 210 | Could be built |
 | Dropped | 5 | The owner decided against models that guess ahead on 2026-12-22 |
 | Doesn't fit | 17 | Needs other hardware, several computers or another system than the specification names |
 
@@ -21,7 +21,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 |---|---|---|---|
 | 1 | Fixed answer shapes | 7 | Many programs ask for JSON, it is refused today, and the grammar part for it exists |
 | 2 | Small request settings | 48 | Each is small, and most need no new math |
-| 3 | Chats on disk | 11 | A long chat is read again after each restart |
+| 3 | Chats on disk | 10 | Chats survive a restart since 2026-12-23. The rest is about sharing and choosing files |
 | 4 | Loading and switching models | 20 | Three models, and changing between them needs a restart |
 | 5 | Several requests at once | 11 | The largest change to the engine. Helps only when several programs ask at once |
 | 6 | Pictures, sound and embeddings | 20 | A new part for each model. Embeddings need a further model |
@@ -133,10 +133,10 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 5.5 | Other orders of removal (by use, by priority) | SGLang, TensorRT-LLM, LMCache | Missing | 3 |  |
 | 5.6 | The user marks what to keep (`cache_control`) | vLLM, SGLang, Dynamo | Missing | 3 | Ignored today, since the reuse is automatic |
 | 5.7 | A separate cache for each client (`cache_salt`) | vLLM, SGLang, TensorRT-LLM | Missing | 3 |  |
-| 5.8 | Chats on disk, that survive a restart | llama.cpp, ExLlamaV3, Basalt, KTransformers, oMLX, LMCache | Missing | 3 |  |
+| 5.8 | Chats on disk, that survive a restart | llama.cpp, ExLlamaV3, Basalt, KTransformers, oMLX, LMCache | Works |  | `--cache-disk`, `--cache-disk-gib`, only on the cards. Tested with a stand-in for the model |
 | 5.9 | Saving, loading and deleting a chat by request | llama.cpp | Missing | 3 |  |
 | 5.10 | Emptying the cache by request | vLLM, SGLang | Missing | 3 |  |
-| 5.11 | A prompt saved as a file for later (`--prompt-cache`) | llama.cpp, MLX-LM | Missing | 3 |  |
+| 5.11 | A prompt saved as a file for later (`--prompt-cache`) | llama.cpp, MLX-LM | Partly | 3 | `--cache-disk` keeps prompts by itself. A file can't be chosen |
 | 5.12 | Encrypted chats on disk | Basalt | Missing | 3 |  |
 | 5.13 | Parts in the middle of a prompt reused | llama.cpp, LMCache | Missing | 11 | Can't be exact with recurrent layers |
 | 5.14 | Dropping the oldest text when the context is full | llama.cpp, KoboldCpp, MLX-LM | Missing | 3 | The answer ends today |

@@ -6,6 +6,8 @@
 
 use crate::block::CardError;
 use gpu::Buffer;
+use reuse::{Out, Saved};
+use std::io;
 
 /// What changes in place, after so many tokens.
 pub struct Mark {
@@ -19,6 +21,31 @@ pub struct Mark {
 pub struct Copy {
     pub tokens: usize,
     parts: Vec<Vec<u8>>,
+}
+
+/// Their parts are in the order of the blocks, and have no gaps for the rest of the context. So neither the context's size nor the
+/// blocks' places change them.
+impl Saved for Mark {
+    fn numbers(&self) -> Vec<u64> { self.before.iter().map(|&token| token as u64).collect() }
+    fn lengths(&self) -> Vec<usize> { self.parts.iter().map(|part| part.len()).collect() }
+    #[unconfined]
+    fn write(&self, out: &mut Out) -> io::Result<()> { write_all(&self.parts, out) }
+    fn rebuild(tokens: usize, numbers: &[u64], parts: Vec<Vec<u8>>) -> Option<Mark> {
+        Some(Mark { tokens, parts, before: numbers.iter().map(|&token| token as u32).collect() })
+    }
+}
+
+impl Saved for Copy {
+    fn lengths(&self) -> Vec<usize> { self.parts.iter().map(|part| part.len()).collect() }
+    #[unconfined]
+    fn write(&self, out: &mut Out) -> io::Result<()> { write_all(&self.parts, out) }
+    fn rebuild(tokens: usize, _: &[u64], parts: Vec<Vec<u8>>) -> Option<Copy> { Some(Copy { tokens, parts }) }
+}
+
+#[unconfined]
+fn write_all(parts: &[Vec<u8>], out: &mut Out) -> io::Result<()> {
+    for part in parts { out.bytes(part)?; }
+    Ok(())
 }
 
 /// Rows in a buffer: for each head room for the whole context, `bytes` for each `group` of tokens.
@@ -103,6 +130,10 @@ pub(crate) fn go_back(fixed: &[&Buffer], mark: &Mark) -> Result<(), CardError> {
 
 pub(crate) fn mark_bytes(fixed: &[&Buffer]) -> usize {
     fixed.iter().map(|buffer| buffer.len() as usize).sum()
+}
+
+pub(crate) fn copy_lengths(rows: &[Rows], tokens: usize) -> Option<Vec<usize>> {
+    Some(rows.iter().map(|rows| rows.heads * rows.used(tokens)).collect())
 }
 
 pub(crate) fn copy_bytes(rows: &[Rows], tokens: usize) -> usize {
