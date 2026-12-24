@@ -35,6 +35,8 @@ plant tokenizer_control_len  tokenizer vocabulary.rt ' && own.len() <= text.len(
 plant grammar_depth_cap      grammar   lib.rt     'if depth >= MAX_DEPTH {' 'if false {'
 plant grammar_sub_overflow   grammar   lib.rt     'if let Some(nxt_sub) = cur.sub.checked_add(1) {' 'let nxt_sub = cur.sub + 1; if true {'
 plant grammar_bad_bit_shift  grammar   lib.rt     'let bit = token & 63;' 'let bit = token;'
+plant template_find_past_end template  chars.rt   'if bytes.len() - at < what.len() {' 'if bytes.len() < what.len() {'
+plant template_bad_count     template  numbers.rt 'if number > 0 { number as usize }' 'if number != 0 { number as usize }'
 targets=(); for name in "${names[@]}"; do targets+=("//$planted/$name"); done
 ref/bin/bazel build --keep_going --jobs=${JOBS:-4} --distdir="$PWD/ref/distdir" --disk_cache="$HOME/.cache/rattle-disk" \
   --color=no --curses=no "${targets[@]}" > logs/planted.log 2>&1 || true
