@@ -73,15 +73,23 @@ def video(frames, **own): return {"type": "video_url", "video_url": {"url": "dat
 def words(text): return {"type": "text", "text": text}
 
 
+def brief(most):
+    """A short answer, or a short thought if the model can't do without."""
+    return {"max_tokens": 2000, "reasoning_effort": "low"} if THINKS else {"max_tokens": most, "chat_template_kwargs": {"enable_thinking": False}}
+
+
 def chat(parts, **more):
-    body = {"messages": [{"role": "user", "content": parts}], "temperature": 0, "max_tokens": 60, "chat_template_kwargs": {"enable_thinking": False}, **more}
+    body = {"messages": [{"role": "user", "content": parts}], "temperature": 0, **brief(60), **more}
     status, answer = ask("/v1/chat/completions", body)
     if status != 200: return status, str(answer), {}
     return status, answer["choices"][0]["message"]["content"], answer
 
 
+THINKS, NO_VIDEO = "--thinks" in sys.argv, "--no-video" in sys.argv
+program, model, eyes, *more = [own for own in sys.argv[1:] if own not in ("--thinks", "--no-video")]
+
+
 def main():
-    program, model, eyes, *more = sys.argv[1:]
     server = subprocess.Popen([program, "-m", model, "--mmproj", eyes, "--serve", "--port", str(PORT), *more], stdout=subprocess.DEVNULL, stderr=open("logs/seeing.log", "w"))
     try:
         for _ in range(600):
@@ -107,22 +115,23 @@ def main():
         known = answer["usage"].get("prompt_tokens_details", {}).get("cached_tokens", 0)
         say(known > 200, f"the picture was known: {known} tokens")
         talk = [{"role": "user", "content": [picture(FOUR), words("Which color is top left? One word.")]}, {"role": "assistant", "content": "Red."}, {"role": "user", "content": "And bottom right? One word."}]
-        status, answer = ask("/v1/chat/completions", {"messages": talk, "temperature": 0, "max_tokens": 20, "chat_template_kwargs": {"enable_thinking": False}})
+        status, answer = ask("/v1/chat/completions", {"messages": talk, "temperature": 0, **brief(20)})
         say(status == 200 and "yellow" in answer["choices"][0]["message"]["content"].lower(), "a later question about the picture")
 
         coded = base64.b64encode(WORDS).decode()
         question = "What word is written here? Answer with the word only."
-        status, answer = ask("/v1/messages", {"max_tokens": 200, "temperature": 0, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": coded}}, words(question)]}]})
+        status, answer = ask("/v1/messages", {"max_tokens": 2000, "temperature": 0, **({} if THINKS else {"thinking": {"type": "disabled"}}), "messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": coded}}, words(question)]}]})
         say(status == 200 and "river" in json.dumps(answer["content"]).lower(), "Anthropic's form")
-        status, answer = ask("/v1/responses", {"temperature": 0, "max_output_tokens": 400, "input": [{"role": "user", "content": [{"type": "input_image", "image_url": url(WORDS)}, {"type": "input_text", "text": question}]}]})
+        status, answer = ask("/v1/responses", {"temperature": 0, "max_output_tokens": 2000, "input": [{"role": "user", "content": [{"type": "input_image", "image_url": url(WORDS)}, {"type": "input_text", "text": question}]}]})
         say(status == 200 and "river" in json.dumps(answer["output"]).lower(), "the Responses form")
-        status, answer = ask("/api/chat", {"stream": False, "think": False, "options": {"temperature": 0}, "messages": [{"role": "user", "content": question, "images": [coded]}]})
+        status, answer = ask("/api/chat", {"stream": False, **({} if THINKS else {"think": False}), "options": {"temperature": 0}, "messages": [{"role": "user", "content": question, "images": [coded]}]})
         say(status == 200 and "river" in answer["message"]["content"].lower(), "Ollama's form")
 
         moves = [Drawing(384, 256).disc(50 + 40 * i, 128, 36, RED).png() for i in range(8)]
         way = "In which direction does the circle move, to the left or to the right? Answer with one word."
-        told("a video to the right", [video(moves), words(way)], "right")
-        told("a video to the left", [video(moves[::-1]), words(way)], "left")
+        if NO_VIDEO: say(chat([video(moves), words(way)])[0] == 400, "a video is refused")
+        else: told("a video to the right", [video(moves), words(way)], "right")
+        if not NO_VIDEO: told("a video to the left", [video(moves[::-1]), words(way)], "left")
         for name, parts in {
             "a video's address": [{"type": "video_url", "video_url": {"url": "http://127.0.0.1:1/x.mp4"}}],
             "a web address": [{"type": "image_url", "image_url": {"url": "http://127.0.0.1:1/x.png"}}], "a file": [{"type": "image_url", "image_url": {"url": "file:///etc/hostname"}}],

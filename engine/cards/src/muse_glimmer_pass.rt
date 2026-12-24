@@ -23,6 +23,7 @@ use muse_glimmer::{
     apply_post_norm_residual, apply_pre_norm, finish_logits, norm_embeddings,
 };
 use planner::Plan;
+use qwen4::{PICTURES, Sight, Sights};
 use reuse::{Out, Saved};
 use shards::{Files, LoadError, Trace};
 use std::io;
@@ -657,9 +658,14 @@ impl Saved for MuseGlimmerCopy {
     }
 }
 
+/// The token `<|patch|>`, which stands for a picture's row.
+const PATCH: u32 = 200092;
+
 pub struct MuseGlimmer {
     config: Arc<Config>,
     files: Arc<Files>,
+    /// The pictures of the text that is read.
+    sights: Sights,
     rope: Rope,
     places: Vec<Place>,
     blocks: Vec<PlacedBlock>,
@@ -1044,13 +1050,15 @@ impl MuseGlimmer {
 
     /// The tokens' embeddings, with an unweighted RMSNorm (M0 finding M1).
     #[unconfined]
-    fn embed(&mut self, part: &[u32]) -> Result<(), CardError> {
+    fn embed(&mut self, part: &[u32], before: usize) -> Result<(), CardError> {
         let hidden = self.config.hidden;
         self.room.rows.clear();
-        self.room.rows.extend(part.iter().map(|&t| t as u64));
+        self.room.rows.extend(part.iter().map(|&t| if t < PICTURES { t } else { PATCH } as u64));
         self.room.found.clear();
         self.files.add_rows("token_embd.weight", hidden, &self.room.rows, &mut self.room.bytes, &mut self.room.found)?;
         norm_embeddings(&mut self.room.found, hidden, self.config.epsilon);
+        // A picture's rows have that norm already.
+        self.sights.put(before, hidden, &mut self.room.found);
         Ok(())
     }
 
@@ -1111,7 +1119,7 @@ impl MuseGlimmer {
                 if start_pos - sequence.base + n > room {
                     self.move_windows(sequence)?;
                 }
-                self.embed(part)?;
+                self.embed(part, start_pos)?;
             }
             // 2. While card 1 works on this batch, card 0 begins with the next one, unless the windows have to move before it.
             if let (Some((first, second)), Some(next)) = (ends, parts.get(chunk_idx + 1)) {
@@ -1120,7 +1128,7 @@ impl MuseGlimmer {
                     self.run_blocks(workers, sequence, done..second, n, start_pos, borrowing, taps[chunk_idx], &mut on_device, &mut times, trace)?;
                     done = second;
                     let other = on_device;
-                    self.embed(next)?;
+                    self.embed(next, after)?;
                     let mut next_on = -1i32;
                     let visit = borrowing || next.len() >= from;
                     self.run_blocks(workers, sequence, 0..first, next.len(), after, visit, taps[chunk_idx + 1], &mut next_on, &mut times, trace)?;
@@ -1245,7 +1253,8 @@ fn place(
     let mut free_vram: Vec<(i32, u64)> = Vec::new();
     for &dev in &devices {
         if let Some(card) = cards.iter().find(|c| c.device == dev) {
-            let usable = card.free.saturating_sub(spare + scratch_bytes);
+            let sight = wish.sight.filter(|own| own.0 == dev).map_or(0, |own| own.1);
+            let usable = card.free.saturating_sub(spare + scratch_bytes + sight);
             free_vram.push((dev, usable));
         }
     }
@@ -1554,6 +1563,7 @@ impl Engine for MuseGlimmer {
             MuseGlimmer {
                 config,
                 files,
+                sights: Sights::default(),
                 rope,
                 places,
                 blocks,
@@ -1754,6 +1764,12 @@ impl Engine for MuseGlimmer {
         read.and(ended)
     }
 
+    fn show(&mut self, sights: Vec<Sight>) -> bool {
+        let Some(own) = Sights::new(sights, self.config.hidden) else { return false };
+        self.sights = own;
+        true
+    }
+    fn plain(&self, token: u32) -> u32 { if token < PICTURES { token } else { PATCH } }
     fn has_drafter(&self) -> bool { self.drafter.is_some() }
     fn costs(&self) -> &'static [f32; 9] { &COSTS }
 

@@ -5,12 +5,13 @@
 //!
 //! Only pictures that are in the request itself are read. The server never opens an address or a file for a client.
 
-use crate::speaker::Speaker;
+use crate::speaker::{Family, Speaker};
 use cards::{PICTURES, Sight, VIDEO};
 use compute::Workers;
 use json::Value;
-use pictures::Picture;
-use sight::{STEP, Tower};
+use pictures::{Colours, Picture};
+use shards::LoadError;
+use sight::{muse_glimmer, nemochonk};
 use std::sync::Arc;
 
 /// The most pixels of one picture, and pictures in one request.
@@ -34,9 +35,40 @@ pub struct Seen {
     /// Its first token. The others follow from the same hash.
     tokens: Vec<u32>,
     key: [u8; 32],
-    picture: Arc<Picture>,
-    /// The second frame of a video's pair.
-    later: Option<Arc<Picture>>,
+    /// Its lines and columns of rows.
+    high: usize,
+    wide: usize,
+    image: Arc<Image>,
+}
+
+enum Image {
+    /// A picture, or two frames of a video.
+    Pixels(Picture, Option<Picture>),
+    /// NemoChonk's, which aren't rounded.
+    Colours(Colours),
+}
+
+/// The picture part of one of the models.
+pub enum Tower {
+    Qwen4(sight::Tower),
+    NemoChonk(nemochonk::Tower),
+    MuseGlimmer(muse_glimmer::Tower),
+}
+
+impl Tower {
+    #[unconfined]
+    pub fn open(family: Family, path: &str) -> Result<Tower, LoadError> {
+        Ok(match family {
+            Family::Qwen4 => Tower::Qwen4(sight::Tower::open(path)?),
+            Family::NemoChonk => Tower::NemoChonk(nemochonk::Tower::open(path)?),
+            Family::MuseGlimmer => Tower::MuseGlimmer(muse_glimmer::Tower::open(path)?),
+        })
+    }
+
+    /// The bytes of a card that a picture of `rows` rows takes for a moment.
+    pub fn needs(family: Family, rows: usize) -> u64 {
+        match family { Family::Qwen4 => sight::needs(rows), Family::NemoChonk => nemochonk::needs(rows), Family::MuseGlimmer => muse_glimmer::needs(rows) }
+    }
 }
 
 pub enum Shown {
@@ -88,53 +120,85 @@ pub fn bytes(value: &Value) -> Result<Vec<u8>, String> {
 pub fn take(speaker: &Speaker, shown: &Shown, all: &mut Vec<Seen>) -> Result<Vec<u32>, String> {
     let Some(eyes) = &speaker.eyes else { return Err(String::from("this model can't see pictures here: the server was started without --mmproj")) };
     let mut out = Vec::new();
+    let mark = |text: &str, out: &mut Vec<u32>| speaker.tokenizer.encode(text, true, out);
+    let say = |text: &str, out: &mut Vec<u32>| speaker.tokenizer.encode(text, false, out);
+    let muse = speaker.family == Family::MuseGlimmer;
     match shown {
         Shown::Picture(bytes) => {
-            let own = read(bytes, eyes.most)?;
-            add(speaker, eyes, own, None, all, &mut out)?;
+            let (before, after) = match speaker.family {
+                Family::Qwen4 => ("<|vision_start|>", "<|vision_end|>"),
+                Family::NemoChonk => ("", "[IMG_END]"),
+                Family::MuseGlimmer => ("<|image_start|>", "<|image_end|>"),
+            };
+            mark(before, &mut out);
+            let own = read(bytes)?;
+            if speaker.family == Family::NemoChonk {
+                let own = nemochonk::fitted(&own, eyes.most).ok_or(WRONG_SHAPE)?;
+                let (high, wide) = (own.height as usize / nemochonk::STEP, own.width as usize / nemochonk::STEP);
+                let bytes: Vec<u8> = own.rgb.iter().flat_map(|value| value.to_le_bytes()).collect();
+                // Each line but the last ends with a row of its own. The places of this model are counted, so the rows are as good as one line.
+                add(eyes, Image::Colours(own), &[&bytes[..], &(wide as u32).to_le_bytes()].concat(), 1, high * (wide + 1) - 1, 0, all, &mut out)?;
+            } else {
+                pixels(eyes, fitted(muse, &own, eyes.most)?, None, muse, all, &mut out)?;
+            }
+            mark(after, &mut out);
         }
+        Shown::Video(..) if speaker.family == Family::NemoChonk => return Err(String::from("this model can't see videos, only pictures")),
         Shown::Video(frames, fps) => {
-            // All pairs together get four times what a picture may have.
-            let most = (4 * eyes.most / frames.len().div_ceil(2)).clamp(sight::LEAST_ROWS, eyes.most);
+            // All pairs together get four times what a picture may have. Muse Glimmer knows 144 rows for a pair at most.
+            let pairs = frames.len().div_ceil(2);
+            let most = (4 * eyes.most / pairs).clamp(sight::LEAST_ROWS, if muse { eyes.most.min(144) } else { eyes.most });
+            if muse { mark("<|vid_start|>", &mut out); }
             for (number, pair) in frames.chunks(2).enumerate() {
-                let first = read(&pair[0], most)?;
+                let first = fitted(muse, &read(&pair[0])?, most)?;
                 // The last frame stands for a missing one.
-                let second = match pair.get(1) { Some(own) => read(own, most)?, None => first.clone() };
+                let second = match pair.get(1) { Some(own) => fitted(muse, &read(own)?, most)?, None => first.clone() };
                 if (first.width, first.height) != (second.width, second.height) { return Err(String::from("the frames of a video have different shapes")); }
                 let time = (2 * number) as f64 / fps;
                 let end = (2 * number + pair.len() - 1) as f64 / fps;
-                speaker.tokenizer.encode(&format!("<{:.1} seconds>", (time + end) / 2.0), false, &mut out);
-                add(speaker, eyes, first, Some(second), all, &mut out)?;
+                if muse { say(&format!("Time: {time:.1}s"), &mut out); } else {
+                    say(&format!("<{:.1} seconds>", (time + end) / 2.0), &mut out);
+                    mark("<|vision_start|>", &mut out);
+                }
+                pixels(eyes, first, Some(second), muse, all, &mut out)?;
+                mark(if !muse { "<|vision_end|>" } else if number + 1 < pairs { "<|vid_frame_separator|>" } else { "<|vid_end|>" }, &mut out);
             }
         }
     }
     Ok(out)
 }
 
+const WRONG_SHAPE: &str = "a picture is empty or far too long for its width, or the other way round";
+
+fn read(bytes: &[u8]) -> Result<Picture, String> { pictures::read(bytes, MOST_PIXELS).map_err(|refused| String::from(refused.text())) }
+
 /// The pixels, in the size that the model sees.
-fn read(bytes: &[u8], most: usize) -> Result<Picture, String> {
-    let own = pictures::read(bytes, MOST_PIXELS).map_err(|refused| String::from(refused.text()))?;
-    sight::fitted(&own, most).ok_or_else(|| String::from("a picture is more than 200 times as long as wide, or the other way round"))
+fn fitted(muse: bool, own: &Picture, most: usize) -> Result<Picture, String> {
+    if muse { muse_glimmer::fitted(own, most) } else { sight::fitted(own, most) }.ok_or_else(|| String::from(WRONG_SHAPE))
 }
 
-fn add(speaker: &Speaker, eyes: &Eyes, own: Picture, later: Option<Picture>, all: &mut Vec<Seen>, out: &mut Vec<u32>) -> Result<(), String> {
-    if all.len() >= MOST_PICTURES { return Err(format!("a request can have {MOST_PICTURES} pictures or pairs of frames at most")); }
-    let (high, wide) = (own.height as usize / STEP, own.width as usize / STEP);
+fn pixels(eyes: &Eyes, own: Picture, later: Option<Picture>, muse: bool, all: &mut Vec<Seen>, out: &mut Vec<u32>) -> Result<(), String> {
+    let step = if muse { muse_glimmer::STEP } else { sight::STEP };
+    let (high, wide) = (own.height as usize / step, own.width as usize / step);
     let more: &[u8] = later.as_ref().map_or(&[], |own| &own.rgb);
-    let key = reuse::sha256(&[b"rattlenode picture\n", &eyes.identity[..], &own.width.to_le_bytes(), &own.height.to_le_bytes(), &own.rgb, more].concat());
-    let mark = PICTURES | if later.is_some() { VIDEO } else { 0 };
+    let bytes = [&own.width.to_le_bytes()[..], &own.height.to_le_bytes(), &own.rgb, more].concat();
+    let kind = if later.is_some() { VIDEO } else { 0 };
+    add(eyes, Image::Pixels(own, later), &bytes, high, wide, kind, all, out)
+}
+
+fn add(eyes: &Eyes, image: Image, bytes: &[u8], high: usize, wide: usize, kind: u32, all: &mut Vec<Seen>, out: &mut Vec<u32>) -> Result<(), String> {
+    if all.len() >= MOST_PICTURES { return Err(format!("a request can have {MOST_PICTURES} pictures or pairs of frames at most")); }
+    let key = reuse::sha256(&[b"rattlenode picture\n", &eyes.identity[..], bytes].concat());
     let mut tokens = Vec::with_capacity(high * wide);
     let mut part = 0u32;
     while tokens.len() < high * wide {
         for word in reuse::sha256(&[&key[..], &part.to_le_bytes()].concat()).chunks_exact(4) {
-            if tokens.len() < high * wide { tokens.push(mark | u32::from_le_bytes([word[0], word[1], word[2], word[3]]) & !(PICTURES | VIDEO)); }
+            if tokens.len() < high * wide { tokens.push(PICTURES | kind | u32::from_le_bytes([word[0], word[1], word[2], word[3]]) & !(PICTURES | VIDEO)); }
         }
         part += 1;
     }
-    speaker.tokenizer.encode("<|vision_start|>", true, out);
     out.extend_from_slice(&tokens);
-    speaker.tokenizer.encode("<|vision_end|>", true, out);
-    all.push(Seen { tokens, key, picture: Arc::new(own), later: later.map(Arc::new) });
+    all.push(Seen { tokens, key, high, wide, image: Arc::new(image) });
     Ok(())
 }
 
@@ -154,14 +218,24 @@ impl Looker {
     /// On the card, or on the processor if the card has no room now.
     #[unconfined]
     fn rows(&self, workers: &mut Workers, own: &Seen, goes_on: &impl Fn() -> bool) -> Option<Vec<f32>> {
-        let frames = [&*own.picture, &**own.later.as_ref().unwrap_or(&own.picture)];
         if let Some(device) = self.device {
-            match self.tower.rows_on(device, workers, frames, |_, _| goes_on(), false) {
+            let made = match (&self.tower, &*own.image) {
+                (Tower::Qwen4(tower), Image::Pixels(first, later)) => tower.rows_on(device, workers, [first, later.as_ref().unwrap_or(first)], |_, _| goes_on(), false),
+                (Tower::MuseGlimmer(tower), Image::Pixels(first, later)) => tower.rows_on(device, workers, [first, later.as_ref().unwrap_or(first)], |_, _| goes_on(), false),
+                (Tower::NemoChonk(tower), Image::Colours(own)) => tower.rows_on(device, workers, own, |_, _| goes_on(), false),
+                _ => return None,
+            };
+            match made {
                 Ok(rows) => return rows,
                 Err(error) => watch::warn(&format!("a picture is looked at on the processor, since the card failed: {error:?}")),
             }
         }
-        self.tower.rows(workers, self.threads, frames, |_, _| goes_on())
+        match (&self.tower, &*own.image) {
+            (Tower::Qwen4(tower), Image::Pixels(first, later)) => tower.rows(workers, self.threads, [first, later.as_ref().unwrap_or(first)], |_, _| goes_on()),
+            (Tower::MuseGlimmer(tower), Image::Pixels(first, later)) => tower.rows(workers, self.threads, [first, later.as_ref().unwrap_or(first)], |_, _| goes_on()),
+            (Tower::NemoChonk(tower), Image::Colours(own)) => tower.rows(workers, self.threads, own, |_, _| goes_on()),
+            _ => None,
+        }
     }
 
     /// The pictures of a text where they stand in it. None if `goes_on` said no, or one can't be found.
@@ -185,7 +259,7 @@ impl Looker {
                     rows
                 }
             };
-            out.push(Sight { start: at, high: own.picture.height as usize / STEP, wide: own.picture.width as usize / STEP, rows });
+            out.push(Sight { start: at, high: own.high, wide: own.wide, rows });
             at += own.tokens.len();
         }
         Some(out)

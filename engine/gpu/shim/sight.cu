@@ -57,16 +57,16 @@ __global__ void sight_part(const float *__restrict__ x, const float *__restrict_
     }
 }
 
-// Each row sees all rows of its run. A block does ASKS queries of a head, with 4 threads for each number of a head: first each thread matches one
+// Each row sees all rows of its run. The runs are those of the rows from `begin` to `stop`, and the last can be shorter. A block does ASKS queries of a head, with 4 threads for each number of a head: first each thread matches one
 // key with all queries, and then it adds up one number of the values for a quarter of the queries.
 static constexpr int ASKS = 16;
 
 __global__ void sight_attend(const float *__restrict__ queries, const float *__restrict__ keys, const float *__restrict__ values, float *__restrict__ out,
-                             int n, int heads, int size, int run) {
+                             int n, int heads, int size, int run, int begin, int stop) {
     extern __shared__ float room[];
     float *asks = room, *scores = room + ASKS * size, *tops = scores + ASKS * 4 * size;
     const int threads = 4 * size, warps = (threads + LANES - 1) / LANES, tid = threadIdx.x;
-    const int tiles = (run + ASKS - 1) / ASKS, head = blockIdx.y, from = (int)(blockIdx.x / tiles) * run, end = min(n, from + run);
+    const int tiles = (run + ASKS - 1) / ASKS, head = blockIdx.y, from = begin + (int)(blockIdx.x / tiles) * run, end = min(stop, from + run);
     const int first = from + (int)(blockIdx.x % tiles) * ASKS, count = min(ASKS, end - first);
     if (count <= 0) return;
     const size_t start = (size_t)head * n * size;
@@ -109,12 +109,19 @@ __global__ void sight_attend(const float *__restrict__ queries, const float *__r
             all[j] *= less;
             top[j] = most;
         }
+        // Each share is calculated once for all columns of the values.
+        for (int j = 0; j < ASKS / 4; j++) {
+            const int own = quarter * (ASKS / 4) + j;
+            if (own >= count) break;
+            for (int k = column; k < here; k += size) scores[own * threads + k] = expf(scores[own * threads + k] - top[j]);
+        }
+        __syncthreads();
         for (int k = 0; k < here; k++) {
             const float value = values[start + (size_t)(at + k) * size + column];
             for (int j = 0; j < ASKS / 4; j++) {
                 const int own = quarter * (ASKS / 4) + j;
                 if (own >= count) break;
-                const float share = expf(scores[own * threads + k] - top[j]);
+                const float share = scores[own * threads + k];
                 sums[j] = fmaf(share, value, sums[j]);
                 all[j] += share;
             }
@@ -161,13 +168,13 @@ uint32_t shim_sight_part(const Allocation *x, const Allocation *turns, const All
 }
 
 uint32_t shim_sight_attend(const Allocation *queries, const Allocation *keys, const Allocation *values, const Allocation *out, uint32_t n, uint32_t heads,
-                           uint32_t size, uint32_t run) {
-    REFUSE_IF(!n || !heads || !size || size > 128 || !run || run > n || n > 65536 || heads > 256)
+                           uint32_t size, uint32_t run, uint32_t begin, uint32_t count) {
+    REFUSE_IF(!n || !heads || !size || size > 128 || !run || !count || run > count || n > 65536 || heads > 256 || begin > n || count > n - begin)
     START(queries)
-    const uint32_t threads = 4 * size, warps = (threads + LANES - 1) / LANES, tiles = (n + run - 1) / run * ((run + ASKS - 1) / ASKS);
+    const uint32_t threads = 4 * size, warps = (threads + LANES - 1) / LANES, tiles = (count + run - 1) / run * ((run + ASKS - 1) / ASKS);
     const size_t shared = sizeof(float) * (ASKS * size + ASKS * threads + ASKS * warps);
     REFUSE_IF(shared > 48 * 1024)
-    sight_attend<<<dim3(tiles, heads), threads, shared>>>(F(queries), F(keys), F(values), F(out), n, heads, size, run);
+    sight_attend<<<dim3(tiles, heads), threads, shared>>>(F(queries), F(keys), F(values), F(out), n, heads, size, run, begin, begin + count);
     return cudaGetLastError();
 }
 

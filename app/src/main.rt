@@ -8,9 +8,8 @@ use compute::Workers;
 use host::{HostMuseGlimmer, HostNemoChonk, HostQwen4};
 use planner::Plan;
 use sampling::{Nudges, Settings};
-use serve::{Constraint, Disk, Draft, End, Event, Eyes, Family, Job, Keeping, Limits, Looker, Numbers, Order, Output, Piece, Seen, Speaker, TextsAsk, ToolSpec, Wanted, Wishes, Work, events, listen, work_with_draft};
+use serve::{Constraint, Disk, Draft, End, Event, Eyes, Family, Job, Keeping, Limits, Looker, Numbers, Order, Output, Piece, Seen, Speaker, Tower, TextsAsk, ToolSpec, Wanted, Wishes, Work, events, listen, work_with_draft};
 use shards::Files;
-use sight::Tower;
 use watch::{Level, LogFile};
 use std::io::{IsTerminal, Read, Write};
 use std::net::TcpListener;
@@ -60,7 +59,7 @@ rattlenode completion bash|zsh|fish              prints a script that completes 
       --show-plan         shows where the parts of the model would go, without loading it
       --first-blocks N    so many of the model's blocks on the first of two cards (default: what should be fastest)
       --slots N           at most N experts of each block on its card
-      --mmproj FILE       lets the model see pictures, with the picture part that belongs to it (Qwen4 only)
+      --mmproj FILE       lets the model see pictures, with the picture part that belongs to it
       --mmproj-device D   what looks at pictures: auto, cpu or the number of a card (default auto: the first card that the model uses)
       --image FILE        with -p, -f or --chat: a PNG or JPEG picture for the first message. Can be given several times. In a chat,
                           `/image FILE` adds one to the next message
@@ -146,6 +145,8 @@ struct Options {
     eyes: Option<String>,
     eyes_most: usize,
     eyes_on: String,
+    /// The bytes of a card that its work takes for a moment.
+    eyes_room: u64,
     images: Vec<String>,
     batch: usize,
     ram: Option<u64>,
@@ -204,7 +205,7 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 
 fn options() -> Options {
     let mut out = Options {
-        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, chooses: false, shows_plan: false, first_blocks: None, slots: None, spare: 0, eyes: None, eyes_most: 576, eyes_on: String::from("auto"), images: Vec::new(), batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, saves: None, saves_most: 20 << 30, order: Order::LongestUnused, prompt_cache: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
+        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, chooses: false, shows_plan: false, first_blocks: None, slots: None, spare: 0, eyes: None, eyes_most: 576, eyes_on: String::from("auto"), eyes_room: 0, images: Vec::new(), batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, saves: None, saves_most: 20 << 30, order: Order::LongestUnused, prompt_cache: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
         serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None, models: None, unload_after: None, log_file: None, log_prompts: None, crash_folder: None,
     };
     // A key in the environment isn't seen in the list of programs, as one on the command line would be.
@@ -472,7 +473,7 @@ fn main() {
     };
     if let Some(path) = &options.eyes {
         let fits = Files::open(&[path.clone()]).is_ok_and(|own| own.rows_of("mm.2.weight").is_ok_and(|wide| wide as u64 == told(&paths, "embedding_length")));
-        if speaker.family != Family::Qwen4 || !fits { stop("the file for --mmproj doesn't belong to this model, or pictures aren't supported for it"); }
+        if !fits { stop("the file for --mmproj doesn't belong to this model"); }
         let size = std::fs::metadata(path).map_or(0, |own| own.len());
         speaker.eyes = Some(Eyes { most: options.eyes_most, identity: format!("{path} {size}").into_bytes() });
     }
@@ -571,7 +572,7 @@ fn sight_on(options: &Options) -> Option<i32> {
 }
 
 fn split_of(options: &Options) -> Split {
-    Split::Planned(Wish { only: options.gpu, first: options.first_blocks, slots: options.slots, spare: options.spare, sight: sight_on(options).map(|device| (device, sight::needs(options.eyes_most))) })
+    Split::Planned(Wish { only: options.gpu, first: options.first_blocks, slots: options.slots, spare: options.spare, sight: sight_on(options).map(|device| (device, options.eyes_room)) })
 }
 
 /// The RAM that the model may take.
@@ -642,6 +643,7 @@ fn show_plan(name: &str, context: usize, (places, plan): &Planned) {
 fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     let start = Instant::now();
     let mut options = options.clone();
+    if options.eyes.is_some() { options.eyes_room = Tower::needs(speaker.family, options.eyes_most); }
     if options.chooses {
         options.context = choose_context::<E>(&options, paths);
         speaker.context = options.context;
@@ -681,7 +683,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     };
     if options.prefer > 0.0 && !engine.prefer_loaded(options.prefer) { watch::warn("--prefer-loaded does nothing with this model"); }
     // Chats that wait to be written take RAM beside those that are kept, but only of what is free now.
-    let looker = options.eyes.as_ref().map(|path| match Tower::open(path) {
+    let looker = options.eyes.as_ref().map(|path| match Tower::open(speaker.family, path) {
         Ok(tower) => Looker::new(tower, options.threads, sight_on(options)),
         Err(error) => stop(&format!("can't load the picture part: {error:?}")),
     });

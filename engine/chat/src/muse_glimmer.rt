@@ -24,6 +24,21 @@ impl Writer<'_> {
     }
 }
 
+/// A message's text with its pictures between the parts. Text without one between it is made into tokens as a whole.
+fn with_pictures(out: &mut Writer, message: &Message, parts: &[String], before: &str, after: &str) {
+    let mut text = String::from(before);
+    for at in 0..=parts.len() {
+        for (_, tokens) in message.pictures.iter().filter(|own| own.0 == at) {
+            out.data(&text);
+            text.clear();
+            out.tokens.extend_from_slice(tokens);
+        }
+        if let Some(part) = parts.get(at) { text.push_str(part); }
+    }
+    text.push_str(after);
+    out.data(&text);
+}
+
 /// Neutralizes control sequences and media placeholders in caller-supplied text.
 fn esc(value: &str) -> String {
     value
@@ -281,7 +296,7 @@ pub fn encode(
             }
             Role::User => {
                 out.marks("<|start|>user<|message|>");
-                out.data(&body);
+                with_pictures(&mut out, msg, &parts, "", "");
                 out.marks("<|eot|>");
             }
             Role::Tool => {
@@ -303,7 +318,7 @@ pub fn encode(
                 out.marks("<|start|>");
                 out.data(&format!("tool {}", esc_header(&tname)));
                 out.marks("<|message|>");
-                out.data(&format!("<tool_output name=\"{}\">\n{}\n</tool_output>", esc_attr(&tname), body));
+                with_pictures(&mut out, msg, &parts, &format!("<tool_output name=\"{}\">\n", esc_attr(&tname)), "\n</tool_output>");
                 out.marks("<|eot|>");
             }
             Role::Assistant => {

@@ -20,6 +20,7 @@ use gpu::{Buffer, Experts, Matrix};
 use memory::Budget;
 use nemochonk::{Config, Files, LoadError, Model, Pool, Second, Trace};
 use planner::{Plan, needs};
+use qwen4::{PICTURES, Sight, Sights};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -57,9 +58,14 @@ struct Block {
     work: Work,
 }
 
+/// The token `[IMG]`.
+const IMG: u32 = 10;
+
 pub struct NemoChonk {
     config: Config,
     files: Arc<Files>,
+    /// The pictures of the text that is read.
+    sights: Sights,
     counts: Counts,
     places: Vec<Place>,
     blocks: Vec<Block>,
@@ -145,7 +151,7 @@ impl NemoChonk {
         counts.restart();
         let room = &mut self.rooms[0];
         let (n, before) = (tokens.len(), sequence.tokens);
-        look_up(config, &self.files, tokens, room)?;
+        look_up(config, &self.files, &self.sights, tokens, before, room)?;
         counts.tick(0, "0 read the token's rows from disk")?;
         let fixed = Fixed { config, kept: self.kept, context: self.context };
         let mut first = 0;
@@ -191,7 +197,7 @@ impl NemoChonk {
     #[unconfined]
     fn overlap(&mut self, sequence: &mut NemoChonkSequence, parts: &[(&[u32], usize)], cut: usize, stops: &dyn Fn() -> bool) -> Result<(), CardError> {
         let config = &self.config;
-        let files = &self.files;
+        let (files, sights) = (&self.files, &self.sights);
         let wide = config.hidden * config.streams;
         let fixed = Fixed { config, kept: self.kept, context: self.context };
         let (near, far) = (self.blocks[0].card, self.blocks[cut].card);
@@ -212,7 +218,7 @@ impl NemoChonk {
                 || -> Result<(), CardError> {
                     let Some(&(tokens, wanted)) = parts.get(step) else { return Ok(()) };
                     let n = tokens.len();
-                    look_up(config, files, tokens, near_room)?;
+                    look_up(config, files, sights, tokens, near_before, near_room)?;
                     run(&fixed, near_blocks, 0, near_states, near_scratch, near_room, &mut near_counts, None, &mut Blind, n, near_before, wanted > 0)?;
                     get_floats(&near_scratch.streams, n * wide, &mut near_room.streams, &mut near_room.bytes)
                 },
@@ -254,11 +260,12 @@ struct Fixed<'a> {
 
 /// The streams of some tokens before the first block.
 #[unconfined]
-fn look_up(config: &Config, files: &Files, tokens: &[u32], room: &mut Room) -> Result<(), CardError> {
+fn look_up(config: &Config, files: &Files, sights: &Sights, tokens: &[u32], before: usize, room: &mut Room) -> Result<(), CardError> {
     room.rows.clear();
-    room.rows.extend(tokens.iter().map(|&token| token as u64));
+    room.rows.extend(tokens.iter().map(|&token| if token < PICTURES { token } else { IMG } as u64));
     room.x.clear();
     files.add_rows("token_embd.weight", config.hidden, &room.rows, &mut room.bytes, &mut room.x)?;
+    sights.put(before, config.hidden, &mut room.x);
     room.streams.clear();
     for token in room.x.chunks_exact(config.hidden) {
         for _ in 0..config.streams {
@@ -635,6 +642,7 @@ impl Engine for NemoChonk {
             scores: Buffer::floats(device, (AT_ONCE as usize * vocabulary) as u64)?,
             config,
             files,
+            sights: Sights::default(),
             places,
             blocks,
             scratch,
@@ -655,6 +663,12 @@ impl Engine for NemoChonk {
     }
     fn context(&self) -> usize { self.context }
     fn crossing(&self) -> usize { crossings(&self.places) * self.config.hidden * self.config.streams * 4 }
+    fn show(&mut self, sights: Vec<Sight>) -> bool {
+        let Some(own) = Sights::new(sights, self.config.hidden) else { return false };
+        self.sights = own;
+        true
+    }
+    fn plain(&self, token: u32) -> u32 { if token < PICTURES { token } else { IMG } }
     fn vocabulary(&self) -> usize { self.vocabulary }
     fn counts(&mut self) -> &mut Counts { &mut self.counts }
     fn busy(&self) -> Vec<Busy> {

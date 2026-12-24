@@ -10,6 +10,8 @@ struct Writer<'a> {
     text: String,
     /// Whether the turn has text already, which an empty line separates from the next.
     has_text: bool,
+    /// Whether the turn's only picture was put before its text already.
+    is_moved: bool,
 }
 
 impl Writer<'_> {
@@ -21,15 +23,28 @@ impl Writer<'_> {
     }
 
     /// A message's text. `strip` takes the spaces off its end.
-    fn content(&mut self, parts: &[String], strip: bool) {
-        let Some(last) = parts.iter().rposition(|part| !part.is_empty()) else { return };
-        if self.has_text {
-            self.text.push_str("\n\n");
+    fn content(&mut self, message: &Message, strip: bool) {
+        let parts = &message.content;
+        let last = parts.iter().rposition(|part| !part.is_empty());
+        let mut gap = self.has_text;
+        for at in 0..=parts.len() {
+            for (_, tokens) in message.pictures.iter().filter(|own| own.0 == at) {
+                if self.is_moved { continue; }
+                self.picture(tokens);
+                gap = false;
+            }
+            let Some(part) = parts.get(at).filter(|part| !part.is_empty()) else { continue };
+            if std::mem::take(&mut gap) { self.text.push_str("\n\n"); }
+            self.text.push_str(if strip && Some(at) == last { part.trim_end_matches(' ') } else { part });
+            self.has_text = true;
         }
-        for (at, part) in parts.iter().enumerate() {
-            self.text.push_str(if strip && at == last { part.trim_end_matches(' ') } else { part });
-        }
-        self.has_text = true;
+    }
+
+    fn picture(&mut self, tokens: &[u32]) {
+        self.tokenizer.encode(&self.text, false, &mut self.tokens);
+        self.text.clear();
+        self.tokens.extend_from_slice(tokens);
+        self.has_text = false;
     }
 }
 
@@ -45,7 +60,7 @@ pub fn encode(
         Effort::Low => "low",
         Effort::Off => return None,
     };
-    let mut out = Writer { tokenizer, tokens: Vec::new(), text: String::new(), has_text: false };
+    let mut out = Writer { tokenizer, tokens: Vec::new(), text: String::new(), has_text: false, is_moved: false };
     out.mark("<s>")?;
     let mut is_first_user = true;
     let mut calls: Vec<&Call> = Vec::new();
@@ -64,7 +79,7 @@ pub fn encode(
                 for message in turn {
                     out.has_text = false;
                     out.mark("[SYSTEM_PROMPT]")?;
-                    out.content(&message.content, false);
+                    out.content(message, false);
                     out.mark("[/SYSTEM_PROMPT]")?;
                 }
             }
@@ -74,9 +89,21 @@ pub fn encode(
                     settings(&mut out, tools, level, schema)?;
                 }
                 out.mark("[INST]")?;
-                for message in turn {
-                    out.content(&message.content, false);
+                // A turn's single picture goes to the front if it stands at the end, after text.
+                let pictures: Vec<&(usize, Vec<u32>)> = turn.iter().flat_map(|message| message.pictures.iter()).collect();
+                let has_text = |parts: &[String]| parts.iter().any(|part| !part.is_empty());
+                let holder = turn.iter().position(|message| !message.pictures.is_empty());
+                if let (&[own], Some(holder)) = (&pictures[..], holder) {
+                    let after = turn[holder].content.get(own.0..).is_some_and(has_text) || turn[holder + 1..].iter().any(|message| has_text(&message.content));
+                    if !after && turn.iter().any(|message| has_text(&message.content)) {
+                        out.picture(&own.1);
+                        out.is_moved = true;
+                    }
                 }
+                for message in turn {
+                    out.content(message, false);
+                }
+                out.is_moved = false;
                 out.mark("[/INST]")?;
             }
             Role::Assistant => {
@@ -118,7 +145,7 @@ fn answer(out: &mut Writer, turn: &[Message]) -> Option<()> {
             out.mark("[/THINK]")?;
             out.has_text = false;
         }
-        out.content(&message.content, !has_reasoning && last == Some(number));
+        out.content(message, !has_reasoning && last == Some(number));
     }
     for call in turn.iter().flat_map(|message| message.calls.iter()) {
         out.mark("[TOOL_CALLS]")?;
@@ -150,7 +177,7 @@ fn results(out: &mut Writer, turn: &[Message], calls: &[&Call]) -> Option<()> {
     for message in order {
         out.has_text = false;
         out.mark("[TOOL_RESULTS]")?;
-        out.content(&message.content, false);
+        out.content(message, false);
         out.mark("[/TOOL_RESULTS]")?;
     }
     Some(())

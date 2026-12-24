@@ -10,7 +10,7 @@ def check(name, ok, seen=''):
     global bad; bad += not ok; print('ok    ' if ok else 'FAILED', name, '' if ok else str(seen)[:300], flush=True)
 
 # ---- The program: many jobs in one run
-READ, SIZE, BASE64, BILINEAR, BICUBIC = range(5)
+READ, SIZE, BASE64, BILINEAR, BICUBIC, LANCZOS = range(6)
 def write_jobs(name, jobs):
     with open(path(name), 'wb') as f:
         for kind, one, two, body in jobs: f.write(struct.pack('<BIII', kind, one, two, len(body)) + body)
@@ -210,32 +210,33 @@ def check_base64():
     check(f'base64: {len(good)} texts read and {len(wrong)} refused', ok and all(isinstance(s, str) for s in seen[len(good):]), seen[len(good):])
 
 # ---- Resizing, as in PIL's Resample.c
-def weights(n, m, cubic):
+def weights(n, m, kind):
     def f(x):
         x = abs(x)
-        if not cubic: return 1.0 - x if x < 1 else 0.0
+        if kind == 2: return np.sinc(x) * np.sinc(x / 3) if x < 3 else 0.0
+        if not kind: return 1.0 - x if x < 1 else 0.0
         return ((-0.5 + 2) * x - (-0.5 + 3)) * x * x + 1 if x < 1 else (((x - 5) * x + 8) * x - 4) * -0.5 if x < 2 else 0.0
-    scale = n / m; wide = max(scale, 1.0); reach = (2.0 if cubic else 1.0) * wide; out = np.zeros((m, n), np.int64); step = 1.0 / wide
+    scale = n / m; wide = max(scale, 1.0); reach = (1.0, 2.0, 3.0)[kind] * wide; out = np.zeros((m, n), np.int64); step = 1.0 / wide
     for i in range(m):
         middle = (i + .5) * scale; a = max(int(middle - reach + .5), 0); b = min(int(middle + reach + .5), n); w = [f((x - middle + .5) * step) for x in range(a, b)]; total = 0.0
         for v in w: total += v
         out[i, a:b] = [int((-.5 if v < 0 else .5) + v * (1 << 22)) for v in (v / total if total else v for v in w)]
     return out
-def resized(p, w, h, cubic):
+def resized(p, w, h, kind):
     # Pillow 13 goes down first if this holds. That isn't in its older Resample.c, but was found by comparing with it.
     byte = lambda s: np.clip(s + (1 << 21) >> 22, 0, 255); p = p.astype(np.int64); lost = p.shape[0] - h; down_first = lost > 0 and lost > 2 * (p.shape[1] - w)
     for down in (down_first, not down_first):
-        if down and h != p.shape[0]: p = byte(np.einsum('yi,ixc->yxc', weights(p.shape[0], h, cubic), p))
-        if not down and w != p.shape[1]: p = byte(np.einsum('xi,yic->yxc', weights(p.shape[1], w, cubic), p))
+        if down and h != p.shape[0]: p = byte(np.einsum('yi,ixc->yxc', weights(p.shape[0], h, kind), p))
+        if not down and w != p.shape[1]: p = byte(np.einsum('xi,yic->yxc', weights(p.shape[1], w, kind), p))
     return p.astype(np.uint8)
 PIL = '''import sys, numpy as np
 from PIL import Image
 d = np.load(sys.argv[1]); n = len(d.files) // 2
-np.savez(sys.argv[2], *[np.asarray(Image.fromarray(d[f'arr_{2*i}']).resize((int(d[f'arr_{2*i+1}'][0]), int(d[f'arr_{2*i+1}'][1])), [Image.Resampling.BILINEAR, Image.Resampling.BICUBIC][int(d[f'arr_{2*i+1}'][2])])) for i in range(n)])'''
+np.savez(sys.argv[2], *[np.asarray(Image.fromarray(d[f'arr_{2*i}']).resize((int(d[f'arr_{2*i+1}'][0]), int(d[f'arr_{2*i+1}'][1])), [Image.Resampling.BILINEAR, Image.Resampling.BICUBIC, Image.Resampling.LANCZOS][int(d[f'arr_{2*i+1}'][2])])) for i in range(n)])'''
 def check_resize(python):
     sizes = [(1, 1, 5, 7), (9, 7, 1, 1), (3, 200, 200, 3), (100, 80, 100, 80), (100, 80, 100, 33), (100, 80, 37, 80), (640, 360, 224, 224), (224, 224, 640, 360), (301, 199, 300, 200), (17, 1000, 40, 28), (108, 240, 63, 140), (240, 108, 140, 63), (60, 120, 45, 90), (60, 120, 45, 89)]
-    sizes += [tuple(int(v) for v in rng.integers(1, 260, 4)) for _ in range(60)]; cases = [(scene(w, h) if i % 3 else rng.integers(0, 256, (h, w, 3), np.uint8), a, b, i % 2) for i, (w, h, a, b) in enumerate(sizes + sizes[:10][::-1])]
-    seen = run([(BICUBIC if c else BILINEAR, a, b, struct.pack('<II', p.shape[1], p.shape[0]) + p.tobytes()) for p, a, b, c in cases]); mine = [resized(*c) for c in cases]
+    sizes += [tuple(int(v) for v in rng.integers(1, 260, 4)) for _ in range(60)]; cases = [(scene(w, h) if i % 4 else rng.integers(0, 256, (h, w, 3), np.uint8), a, b, i % 3) for i, (w, h, a, b) in enumerate(sizes + sizes[:10][::-1])]
+    seen = run([((BILINEAR, BICUBIC, LANCZOS)[c], a, b, struct.pack('<II', p.shape[1], p.shape[0]) + p.tobytes()) for p, a, b, c in cases]); mine = [resized(*c) for c in cases]
     far = [furthest(s, m) for s, m in zip(seen, mine)]; check(f"resizing: {len(cases)} pictures, the largest difference from PIL's algorithm is {max(far)}", max(far) == 0, far)
     if python:
         np.savez(path('pil.npz'), *[v for p, a, b, c in cases for v in (p, np.array([a, b, c]))]); subprocess.run([python, '-B', '-c', PIL, path('pil.npz'), path('by_pil.npz')], check=True); d = np.load(path('by_pil.npz'))
