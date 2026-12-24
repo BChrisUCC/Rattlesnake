@@ -1,0 +1,98 @@
+//! The same on a graphics card. The weights stay in the RAM, and each layer's go to the card when it is their turn, all to the same place. So the
+//! card only needs room for one layer and for what the picture itself takes, and only while a picture is looked at.
+
+use crate::{EPSILON, HEAD, HEADS, INNER, Line, Norm, Tower, WIDTH};
+use compute::Workers;
+use gpu::sight::{Bend, attend, bend, norm, part};
+use gpu::{Buffer, CudaError, Matrix, Refused, layers};
+use pictures::Picture;
+use std::sync::Arc;
+
+/// A place on the card for the weights of one matrix after another.
+struct Weights {
+    matrix: Arc<Buffer>,
+    bias: Buffer,
+}
+
+fn bytes(values: &[f32]) -> Vec<u8> { values.iter().flat_map(|value| value.to_le_bytes()).collect() }
+
+fn put(to: &Buffer, values: &[f32]) -> Result<(), Refused> {
+    if to.write(0, &bytes(values)).map_err(Refused::Cuda)? { Ok(()) } else { Err(Refused::Place("the picture part")) }
+}
+
+impl Weights {
+    fn new(device: i32, line: &Line) -> Result<Weights, CudaError> {
+        Ok(Weights { matrix: Arc::new(Buffer::new(device, line.matrix.bytes().len() as u64)?), bias: Buffer::floats(device, line.bias.len() as u64)? })
+    }
+
+    /// `n` rows times this matrix, with its bias, and bent.
+    fn run(&self, line: &Line, x: &Buffer, y: &mut Buffer, n: usize, how: Bend) -> Result<(), Refused> {
+        if !self.matrix.write(0, line.matrix.bytes()).map_err(Refused::Cuda)? { return Err(Refused::Place("the picture part")); }
+        put(&self.bias, &line.bias)?;
+        let own = Matrix::new(self.matrix.clone(), 0, line.matrix.quant(), line.matrix.columns as u64, line.matrix.rows as u64).ok_or(Refused::Place("the picture part"))?;
+        own.multiply(x, 0, y, 0, n as u64)?;
+        bend(y, &self.bias, n as u32, line.matrix.rows as u32, how)
+    }
+}
+
+/// The bytes of a card that a picture of `rows` rows takes for a moment.
+pub fn needs(rows: usize) -> u64 {
+    let patches = 4 * rows as u64;
+    // The patches three times, the queries, keys and values twice, and the wide middle of a layer. Then the weights.
+    patches * (3 * WIDTH + 6 * WIDTH + INNER + HEAD) as u64 * 4 + ((4 * 4 * WIDTH * WIDTH + 2 * 2 * WIDTH * INNER + 6 * WIDTH * WIDTH) as u64 * 2) + (16 << 20)
+}
+
+impl Tower {
+    /// Like `rows`, but on a card. None if the picture has a wrong size or `goes_on` said no.
+    #[unconfined]
+    pub fn rows_on(&self, device: i32, workers: &mut Workers, picture: &Picture, mut see: impl FnMut(usize, &[f32]) -> bool, watches: bool) -> Result<Option<Vec<f32>>, Refused> {
+        let Some((first, turned)) = self.begin(workers, picture) else { return Ok(None) };
+        let n = turned.len();
+        if !see(0, if watches { &first } else { &[] }) { return Ok(None); }
+        let floats = |count: usize| Buffer::floats(device, count as u64).map_err(Refused::Cuda);
+        let x = floats(n * WIDTH)?;
+        put(&x, &first)?;
+        let turns = floats(n * HEAD)?;
+        put(&turns, &turned.concat())?;
+        drop(first);
+        let mut y = floats(n * WIDTH)?;
+        let normed = floats(n * WIDTH)?;
+        let (mut asked, mut inner) = (floats(n * 3 * WIDTH)?, floats(n * INNER)?);
+        let (queries, keys, values) = (floats(n * WIDTH)?, floats(n * WIDTH)?, floats(n * WIDTH)?);
+        let own = |line: &Line| Weights::new(device, line).map_err(Refused::Cuda);
+        let Some(one) = self.layers.first() else { return Ok(None) };
+        let (asks, out, up, down) = (own(&one.asks)?, own(&one.out)?, own(&one.up)?, own(&one.down)?);
+        let (scales, shifts) = (floats(WIDTH)?, floats(WIDTH)?);
+        let normalize = |own: &Norm| -> Result<(), Refused> {
+            put(&scales, &own.weights)?;
+            put(&shifts, &own.bias)?;
+            norm(&x, &scales, &shifts, &normed, n as u32, WIDTH as u32, EPSILON)
+        };
+        let take = |from: &Buffer, count: usize| -> Result<Vec<f32>, Refused> {
+            let mut raw = vec![0u8; count * 4];
+            if !from.read(0, &mut raw).map_err(Refused::Cuda)? { return Err(Refused::Place("the picture part")); }
+            Ok(raw.chunks_exact(4).map(|four| f32::from_le_bytes([four[0], four[1], four[2], four[3]])).collect())
+        };
+        for (number, layer) in self.layers.iter().enumerate() {
+            normalize(&layer.first)?;
+            asks.run(&layer.asks, &normed, &mut asked, n, Bend::No)?;
+            part(&asked, &turns, &queries, &keys, &values, n as u32, HEADS as u32, HEAD as u32)?;
+            attend(&queries, &keys, &values, &normed, n as u32, HEADS as u32, HEAD as u32, n as u32)?;
+            out.run(&layer.out, &normed, &mut y, n, Bend::No)?;
+            layers::add(&x, &y, (n * WIDTH) as u32)?;
+            normalize(&layer.second)?;
+            up.run(&layer.up, &normed, &mut inner, n, Bend::GeluTanh)?;
+            down.run(&layer.down, &inner, &mut y, n, Bend::No)?;
+            layers::add(&x, &y, (n * WIDTH) as u32)?;
+            let shown = if watches { take(&x, n * WIDTH)? } else { Vec::new() };
+            if !see(number + 1, &shown) { return Ok(None); }
+        }
+        normalize(&self.last)?;
+        // The weights of the end are larger, so those of the layers make room.
+        drop((asks, out, up, down, queries, keys, values));
+        let rows = n / 4;
+        own(&self.merge[0])?.run(&self.merge[0], &normed, &mut asked, rows, Bend::Gelu)?;
+        own(&self.merge[1])?.run(&self.merge[1], &asked, &mut inner, rows, Bend::No)?;
+        Ok(Some(take(&inner, rows * self.wide)?))
+    }
+}

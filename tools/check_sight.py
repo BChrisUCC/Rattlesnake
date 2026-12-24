@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""ref/.venv/bin/python tools/check_sight.py SEE MMPROJ.gguf: compares the picture part with the official code (transformers), layer by layer, on a wide picture."""
+"""ref/.venv/bin/python tools/check_sight.py SEE MMPROJ.gguf [CARD]: compares the picture part with the official code (transformers), layer by layer, on a wide picture."""
 import os, struct, subprocess, sys, tempfile, time
 import numpy as np, torch
 from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpVisionConfig
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionModel
-see, path = sys.argv[1:3]; W, H = 416, 224; torch.set_num_threads(8)
+see, path = sys.argv[1:3]; card = sys.argv[3:]; W, H = 416, 224; torch.set_num_threads(8)
 def tensors(path):
     data = np.memmap(path, np.uint8, 'r'); head = bytes(data[:16 << 20]); at = 24; out = {}
     u32 = lambda a: struct.unpack_from('<I', head, a)[0]; u64 = lambda a: struct.unpack_from('<Q', head, a)[0]
@@ -43,7 +43,7 @@ start = time.time()
 with torch.no_grad(): out = model(patches, torch.tensor([[1, gh, gw]])).pooler_output
 print(f'official: {time.time() - start:.2f} s'); seen.append(out)
 with tempfile.TemporaryDirectory() as d:
-    open(d + '/p', 'wb').write(p.tobytes()); r = subprocess.run([see, path, str(W), str(H), d + '/p', d + '/o'], capture_output=True, text=True); print(r.stdout, r.stderr[-1500:])
+    open(d + '/p', 'wb').write(p.tobytes()); r = subprocess.run([see, path, str(W), str(H), d + "/p", d + "/o", *card], capture_output=True, text=True); print(r.stdout, r.stderr[-1500:])
     if r.returncode: sys.exit(1)
     own = np.fromfile(d + '/o', np.float32)
 at, worst = 0, 0

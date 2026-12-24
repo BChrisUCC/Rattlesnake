@@ -5,6 +5,10 @@
 //! It is the vision transformer of Qwen3-VL without its deep stack: patches of 16 x 16 pixels, 27 layers in which each patch sees all others,
 //! and a last step that makes one row of 2 x 2 patches.
 
+mod card;
+
+pub use card::needs;
+
 use compute::{Matrix, Workers, factors, product};
 use math::{Rope, add_scaled, layer_norm, softmax};
 use pictures::{Filter, Picture};
@@ -194,10 +198,9 @@ impl Tower {
         }
     }
 
-    /// The rows for a picture whose sides are multiples of `STEP`: one for each 32 x 32 pixels, line by line. `see` gets what each layer gives, and ends the
-    /// work with false.
+    /// The patches of a picture as rows with their positions, and the turns of each.
     #[unconfined]
-    pub fn rows(&self, workers: &mut Workers, threads: usize, picture: &Picture, mut see: impl FnMut(usize, &[f32]) -> bool) -> Option<Vec<f32>> {
+    fn begin(&self, workers: &mut Workers, picture: &Picture) -> Option<(Vec<f32>, Vec<Vec<f32>>)> {
         let (width, height) = (picture.width as usize, picture.height as usize);
         if width == 0 || height == 0 || width % STEP != 0 || height % STEP != 0 || picture.rgb.len() != width * height * 3 { return None; }
         let (wide, high) = (width / PATCH, height / PATCH);
@@ -218,7 +221,6 @@ impl Tower {
         drop(pixels);
         for row in x.chunks_exact_mut(WIDTH) { add_scaled(row, &self.patch_bias, 1.0); }
         self.add_positions(&mut x, &order, high, wide);
-        if !see(0, &x) { return None; }
         // Half of the angles come from the line, and half from the column.
         let rope = Rope::new(10000.0, HEAD / 2);
         let quarter = HEAD / 4;
@@ -226,6 +228,16 @@ impl Tower {
             let (down, right) = (rope.turn(y), rope.turn(x));
             [&down[..quarter], &right[..quarter], &down[quarter..], &right[quarter..]].concat()
         }).collect();
+        Some((x, turns))
+    }
+
+    /// The rows for a picture whose sides are multiples of `STEP`: one for each 32 x 32 pixels, line by line. `see` gets what each layer gives, and ends the
+    /// work with false.
+    #[unconfined]
+    pub fn rows(&self, workers: &mut Workers, threads: usize, picture: &Picture, mut see: impl FnMut(usize, &[f32]) -> bool) -> Option<Vec<f32>> {
+        let (mut x, turns) = self.begin(workers, picture)?;
+        let count = turns.len();
+        if !see(0, &x) { return None; }
         for (number, layer) in self.layers.iter().enumerate() {
             let asked = layer.asks.apply(workers, &layer.first.apply(&x));
             let seen = attend(&asked, &turns, count, threads);

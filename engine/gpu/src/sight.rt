@@ -1,0 +1,110 @@
+//! Proved CUDA FFI bindings for the picture parts of the models.
+
+use crate::layers::{fits1, fits2, fits3};
+use crate::{Buffer, Refused, started};
+
+mod shim {
+    use crate::Allocation;
+
+    unsafe extern "C" {
+        /// Without a bias, that is one of length 0, it is RMSNorm.
+        pub safe fn shim_sight_norm(
+            x: &Allocation, weights: &Allocation, bias: &Allocation, out: &Allocation, n: u32, size: u32, eps: f32,
+        ) -> u32
+            requires {
+                (weights.now.device ≡ x.now.device) × (out.now.device ≡ x.now.device)
+                × ((n * size) * 4 ≤ x.now.len)
+                × (size * 4 ≤ weights.now.len)
+                × ((n * size) * 4 ≤ out.now.len)
+                × ((bias.now.len ≡ 0) ⊎ ((bias.now.device ≡ x.now.device) × (size * 4 ≤ bias.now.len)))
+            };
+
+        pub safe fn shim_sight_bend(x: &Allocation, bias: &Allocation, n: u32, size: u32, kind: u32) -> u32
+            requires {
+                ((n * size) * 4 ≤ x.now.len)
+                × ((bias.now.len ≡ 0) ⊎ ((bias.now.device ≡ x.now.device) × (size * 4 ≤ bias.now.len)))
+            };
+
+        pub safe fn shim_sight_part(
+            x: &Allocation, turns: &Allocation, queries: &Allocation, keys: &Allocation, values: &Allocation, n: u32, heads: u32, size: u32,
+        ) -> u32
+            requires {
+                (turns.now.device ≡ x.now.device) × (queries.now.device ≡ x.now.device)
+                × (keys.now.device ≡ x.now.device) × (values.now.device ≡ x.now.device)
+                × (((3 * n) * (heads * size)) * 4 ≤ x.now.len)
+                × ((n * size) * 4 ≤ turns.now.len)
+                × ((n * (heads * size)) * 4 ≤ queries.now.len)
+                × ((n * (heads * size)) * 4 ≤ keys.now.len)
+                × ((n * (heads * size)) * 4 ≤ values.now.len)
+            };
+
+        pub safe fn shim_sight_attend(
+            queries: &Allocation, keys: &Allocation, values: &Allocation, out: &Allocation, n: u32, heads: u32, size: u32, run: u32,
+        ) -> u32
+            requires {
+                (keys.now.device ≡ queries.now.device) × (values.now.device ≡ queries.now.device) × (out.now.device ≡ queries.now.device)
+                × ((n * (heads * size)) * 4 ≤ queries.now.len)
+                × ((n * (heads * size)) * 4 ≤ keys.now.len)
+                × ((n * (heads * size)) * 4 ≤ values.now.len)
+                × ((n * (heads * size)) * 4 ≤ out.now.len)
+            };
+    }
+}
+
+/// How `bend` changes numbers after it added the bias.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Bend {
+    No,
+    GeluTanh,
+    Gelu,
+    Silu,
+}
+
+/// LayerNorm of `n` rows.
+pub fn norm(x: &Buffer, weights: &Buffer, bias: &Buffer, out: &Buffer, n: u32, size: u32, eps: f32) -> Result<(), Refused> {
+    let fits = fits2(&x.it, x.it.device, n as u64, size as u64)
+        && fits1(&weights.it, x.it.device, size as u64)
+        && fits2(&out.it, x.it.device, n as u64, size as u64)
+        && fits1(&bias.it, x.it.device, size as u64);
+    if !fits {
+        return Err(Refused::Place("sight_norm"));
+    }
+    started(shim::shim_sight_norm(&x.it, &weights.it, &bias.it, &out.it, n, size, eps))
+}
+
+/// Adds a bias to each of `n` rows and bends the numbers.
+pub fn bend(x: &Buffer, bias: &Buffer, n: u32, size: u32, how: Bend) -> Result<(), Refused> {
+    let fits = fits2(&x.it, x.it.device, n as u64, size as u64)
+        && fits1(&bias.it, x.it.device, size as u64);
+    if !fits {
+        return Err(Refused::Place("sight_bend"));
+    }
+    let kind = match how { Bend::No => 0, Bend::GeluTanh => 1, Bend::Gelu => 2, Bend::Silu => 3 };
+    started(shim::shim_sight_bend(&x.it, &bias.it, n, size, kind))
+}
+
+/// The queries, keys and values of each head together, from rows that have them one after another. Queries and keys are turned by their place.
+pub fn part(x: &Buffer, turns: &Buffer, queries: &Buffer, keys: &Buffer, values: &Buffer, n: u32, heads: u32, size: u32) -> Result<(), Refused> {
+    let Some(three) = n.checked_mul(3) else { return Err(Refused::Place("sight_part")) };
+    let fits = fits3(&x.it, x.it.device, three as u64, heads as u64, size as u64)
+        && fits2(&turns.it, x.it.device, n as u64, size as u64)
+        && fits3(&queries.it, x.it.device, n as u64, heads as u64, size as u64)
+        && fits3(&keys.it, x.it.device, n as u64, heads as u64, size as u64)
+        && fits3(&values.it, x.it.device, n as u64, heads as u64, size as u64);
+    if !fits {
+        return Err(Refused::Place("sight_part"));
+    }
+    started(shim::shim_sight_part(&x.it, &turns.it, &queries.it, &keys.it, &values.it, n, heads, size))
+}
+
+/// Each row sees all rows of its run of `run` rows, with what `part` made.
+pub fn attend(queries: &Buffer, keys: &Buffer, values: &Buffer, out: &Buffer, n: u32, heads: u32, size: u32, run: u32) -> Result<(), Refused> {
+    let fits = fits3(&queries.it, queries.it.device, n as u64, heads as u64, size as u64)
+        && fits3(&keys.it, queries.it.device, n as u64, heads as u64, size as u64)
+        && fits3(&values.it, queries.it.device, n as u64, heads as u64, size as u64)
+        && fits3(&out.it, queries.it.device, n as u64, heads as u64, size as u64);
+    if !fits {
+        return Err(Refused::Place("sight_attend"));
+    }
+    started(shim::shim_sight_attend(&queries.it, &keys.it, &values.it, &out.it, n, heads, size, run))
+}
