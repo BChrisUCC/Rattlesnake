@@ -47,6 +47,10 @@ mod shim {
         pub safe fn shim_describe(device: i32, values: &mut [u64]) -> u32
             requires { 3 ≤ length values.old }
             ensures { length values.new ≡ length values.old };
+        pub safe fn shim_card_state(device: i32, values: &mut [u64]) -> u32
+            ensures { length values.new ≡ length values.old };
+        pub safe fn shim_card_name(device: i32, text: &mut [u8]) -> u32
+            ensures { length text.new ≡ length text.old };
         pub safe fn shim_alloc(device: i32, len: u64, made: &mut Allocation) -> u32
             ensures { result ≡ 0 → made.new.len ≡ len };
         /// Pieces of 2 MiB that reserved buffers hand to each other. `spare` is how many are in no buffer.
@@ -281,6 +285,45 @@ pub fn cards() -> Result<Vec<Card>, CudaError> {
         cards.push(Card { device, free: values[0], total: values[1], capability: values[2] });
     }
     Ok(cards)
+}
+
+/// How many cards CUDA sees. This makes nothing on them.
+pub fn count() -> i32 {
+    let mut count: i32 = 0;
+    if shim::shim_count(&mut count) == 0 { count } else { 0 }
+}
+
+/// What a card is doing. A part that its driver doesn't tell is none.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CardState {
+    /// The share of the last moment in which a kernel ran, in percent.
+    pub load: Option<u64>,
+    /// Degrees Celsius.
+    pub heat: Option<u64>,
+    /// Milliwatts.
+    pub power: Option<u64>,
+    pub limit: Option<u64>,
+    /// Bytes, by all programs.
+    pub used: Option<u64>,
+    pub total: Option<u64>,
+}
+
+/// Asks the driver, which takes a few milliseconds at most and doesn't wait for the card. None without NVIDIA's management library.
+pub fn card_state(device: i32) -> Option<CardState> {
+    let mut values = [0u64; 7];
+    if shim::shim_card_state(device, &mut values) != 0 { return None; }
+    let known = |bit: u64, value: u64| if values[0] & bit != 0 { Some(value) } else { None };
+    Some(CardState {
+        load: known(1, values[1]), heat: known(2, values[2]), power: known(4, values[3]), limit: known(8, values[4]), used: known(16, values[5]), total: known(32, values[6]),
+    })
+}
+
+/// The name of a card as its driver has it, or below 0 the driver's version.
+pub fn card_name(device: i32) -> Option<Vec<u8>> {
+    let mut text = [0u8; 96];
+    let len = shim::shim_card_name(device, &mut text) as usize;
+    if len == 0 { return None; }
+    text.get(..len).map(|own| own.to_vec())
 }
 
 /// The size of the pieces that `Buffer::back` hands out.
