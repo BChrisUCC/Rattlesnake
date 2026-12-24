@@ -70,81 +70,116 @@ __global__ void text_part(const float *__restrict__ x, const float *__restrict__
     }
 }
 
-// Each row sees all rows of its run, or with `causal` only those up to itself. `shared` heads after another have the same keys and values. The runs are those of the rows from `begin` to `stop`, and the last can be shorter. A block does ASKS queries of a head, with 4 threads for each number of a head: first each thread matches one
-// key with all queries, and then it adds up one number of the values for a quarter of the queries.
-static constexpr int ASKS = 16;
+// Each row sees all rows of its run, or with `causal` only those up to itself. `shared` heads after another have the same keys and values. The runs are
+// those of the rows from `begin` to `stop`, and the last can be shorter. A block has ASKS queries of a head and takes KEYS keys at a time. Its 128 threads
+// are 8 groups of 16 for 4 queries each. A thread first matches its queries with 4 keys, and then adds up COLUMNS numbers of the values for them. All
+// that threads use together is in the shared memory, so the card's memory is read once for all queries. The highest score so far is taken off
+// before `expf`, and what was added up before shrinks when it grows.
+static constexpr int ASKS = 32;
 
+template <int COLUMNS, int KEYS>
 __global__ void sight_attend(const float *__restrict__ queries, const float *__restrict__ keys, const float *__restrict__ values, float *__restrict__ out,
                              int n, int heads, int size, int run, int begin, int stop, int shared, bool causal) {
-    extern __shared__ float room[];
-    float *asks = room, *scores = room + ASKS * size, *tops = scores + ASKS * 4 * size;
-    const int threads = 4 * size, warps = (threads + LANES - 1) / LANES, tid = threadIdx.x;
+    static constexpr int WIDE = 16 * COLUMNS;
+    __shared__ __align__(16) float asks[WIDE][ASKS];
+    __shared__ __align__(16) union { float keys[WIDE][KEYS]; float values[KEYS][WIDE]; } room;
+    __shared__ __align__(16) float shares[KEYS][ASKS];
+    constexpr int OWN = KEYS / 16; // keys of a thread
+    const int tid = threadIdx.x, group = tid / 16, own = tid % 16;
     const int tiles = (run + ASKS - 1) / ASKS, head = blockIdx.y, from = begin + (int)(blockIdx.x / tiles) * run, last = min(stop, from + run);
     const int first = from + (int)(blockIdx.x % tiles) * ASKS, count = min(ASKS, last - first), end = causal ? first + count : last;
     if (count <= 0) return;
     const size_t start = (size_t)head * n * size, kept = (size_t)(head / shared) * n * size;
     const float scale = 1.0f / sqrtf((float)size);
-    for (int i = tid; i < count * size; i += threads) asks[i] = queries[start + (size_t)first * size + i] * scale;
-    __syncthreads();
-    const int column = tid % size, quarter = tid / size;
-    float sums[ASKS / 4], all[ASKS / 4], top[ASKS / 4];
-    for (int j = 0; j < ASKS / 4; j++) { sums[j] = 0.0f; all[j] = 0.0f; top[j] = -INFINITY; }
-    for (int at = from; at < end; at += threads) {
-        const int here = min(threads, end - at);
-        float dots[ASKS];
-        for (int j = 0; j < ASKS; j++) dots[j] = 0.0f;
-        if (tid < here) {
-            for (int i = 0; i < size; i++) {
-                const float key = keys[kept + (size_t)i * n + at + tid];
-                for (int j = 0; j < ASKS; j++) dots[j] = fmaf(asks[j * size + i], key, dots[j]);
+    // Queries past the end repeat the last one, and their results are dropped.
+    for (int i = tid; i < WIDE * ASKS; i += 128) {
+        const int column = i / ASKS, ask = first + min(i % ASKS, count - 1);
+        asks[column][i % ASKS] = column < size ? queries[start + (size_t)ask * size + column] * scale : 0.0f;
+    }
+    float sums[4][COLUMNS] = {}, all[4] = {}, top[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    for (int at = from; at < end; at += KEYS) {
+        const int here = min(KEYS, end - at);
+        for (int i = tid; i < size * KEYS; i += 128) {
+            const int column = i / KEYS, key = i % KEYS;
+            room.keys[column][key] = key < here ? keys[kept + (size_t)column * n + at + key] : 0.0f;
+        }
+        __syncthreads();
+        float dots[4][OWN] = {};
+        for (int i = 0; i < size; i++) {
+            const float4 a = ((const float4 *)asks[i])[group];
+            const float q[4] = {a.x, a.y, a.z, a.w};
+            float k[OWN];
+            #pragma unroll
+            for (int j = 0; j < OWN; j += 2) { const float2 two = *(const float2 *)&room.keys[i][own * OWN + j]; k[j] = two.x; k[j + 1] = two.y; }
+            #pragma unroll
+            for (int r = 0; r < 4; r++)
+                #pragma unroll
+                for (int j = 0; j < OWN; j++) dots[r][j] = fmaf(q[r], k[j], dots[r][j]);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            const int ask = first + min(4 * group + r, count - 1);
+            float most = top[r];
+            #pragma unroll
+            for (int j = 0; j < OWN; j++) {
+                const int key = own * OWN + j;
+                if (key >= here || (causal && at + key > ask)) dots[r][j] = -INFINITY;
+                most = fmaxf(most, dots[r][j]);
             }
-            for (int j = 0; j < count; j++) scores[j * threads + tid] = causal && at + tid > first + j ? -INFINITY : dots[j];
+            #pragma unroll
+            for (int far = 8; far; far >>= 1) most = fmaxf(most, __shfl_xor_sync(0xffffffffu, most, far));
+            const float less = expf(top[r] - most);
+            top[r] = most;
+            all[r] *= less;
+            #pragma unroll
+            for (int c = 0; c < COLUMNS; c++) sums[r][c] *= less;
+            #pragma unroll
+            for (int j = 0; j < OWN; j++) {
+                const float share = expf(dots[r][j] - most);
+                shares[own * OWN + j][4 * group + r] = share;
+                all[r] += share;
+            }
         }
-        // The last warp can be a part of one, so a lane's partner may be missing. The highest score is found without shuffles then.
-        for (int j = 0; j < count; j++) {
-            if (tid % LANES == 0) tops[j * warps + tid / LANES] = -INFINITY;
-        }
-        __syncthreads();
-        for (int j = tid % LANES; j < count; j += LANES) {
-            const int warp = tid / LANES;
-            float most = -INFINITY;
-            for (int k = warp * LANES; k < min(here, (warp + 1) * LANES); k++) most = fmaxf(most, scores[j * threads + k]);
-            tops[j * warps + warp] = most;
-        }
-        __syncthreads();
-        for (int j = 0; j < ASKS / 4; j++) {
-            const int own = quarter * (ASKS / 4) + j;
-            if (own >= count) break;
-            float most = top[j];
-            for (int warp = 0; warp < warps; warp++) most = fmaxf(most, tops[own * warps + warp]);
-            const float less = expf(top[j] - most);
-            sums[j] *= less;
-            all[j] *= less;
-            top[j] = most;
-        }
-        // Each share is calculated once for all columns of the values.
-        for (int j = 0; j < ASKS / 4; j++) {
-            const int own = quarter * (ASKS / 4) + j;
-            if (own >= count) break;
-            for (int k = column; k < here; k += size) scores[own * threads + k] = expf(scores[own * threads + k] - top[j]);
+        for (int i = tid; i < KEYS * WIDE; i += 128) {
+            const int key = i / WIDE, column = i % WIDE;
+            room.values[key][column] = key < here && column < size ? values[kept + (size_t)(at + key) * size + column] : 0.0f;
         }
         __syncthreads();
         for (int k = 0; k < here; k++) {
-            const float value = values[kept + (size_t)(at + k) * size + column];
-            for (int j = 0; j < ASKS / 4; j++) {
-                const int own = quarter * (ASKS / 4) + j;
-                if (own >= count) break;
-                const float share = scores[own * threads + k];
-                sums[j] = fmaf(share, value, sums[j]);
-                all[j] += share;
-            }
+            const float4 a = ((const float4 *)shares[k])[group];
+            const float p[4] = {a.x, a.y, a.z, a.w};
+            float v[COLUMNS];
+            #pragma unroll
+            for (int c = 0; c < COLUMNS; c++) v[c] = room.values[k][own * COLUMNS + c];
+            #pragma unroll
+            for (int r = 0; r < 4; r++)
+                #pragma unroll
+                for (int c = 0; c < COLUMNS; c++) sums[r][c] = fmaf(p[r], v[c], sums[r][c]);
         }
         __syncthreads();
     }
-    for (int j = 0; j < ASKS / 4; j++) {
-        const int own = quarter * (ASKS / 4) + j;
-        if (own < count) out[((size_t)(first + own) * heads + head) * size + column] = sums[j] / all[j];
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {
+        #pragma unroll
+        for (int far = 8; far; far >>= 1) all[r] += __shfl_xor_sync(0xffffffffu, all[r], far);
+        const int ask = 4 * group + r;
+        if (ask >= count) continue;
+        #pragma unroll
+        for (int c = 0; c < COLUMNS; c++) {
+            const int column = own * COLUMNS + c;
+            if (column < size) out[((size_t)(first + ask) * heads + head) * size + column] = sums[r][c] / all[r];
+        }
     }
+}
+
+static uint32_t start_attend(const Allocation *queries, const Allocation *keys, const Allocation *values, const Allocation *out, uint32_t n, uint32_t heads,
+                             uint32_t size, uint32_t run, uint32_t begin, uint32_t count, uint32_t shared, bool causal) {
+    const dim3 grid((count + run - 1) / run * ((run + ASKS - 1) / ASKS), heads);
+#define RUN(COLUMNS, KEYS) sight_attend<COLUMNS, KEYS><<<grid, 128>>>(F(queries), F(keys), F(values), F(out), n, heads, size, run, begin, begin + count, shared, causal)
+    if (size <= 64) RUN(4, 64); else if (size <= 80) RUN(5, 64); else if (size <= 96) RUN(6, 64); else RUN(8, 32);
+#undef RUN
+    return cudaGetLastError();
 }
 
 extern "C" {
@@ -184,11 +219,7 @@ uint32_t shim_sight_attend(const Allocation *queries, const Allocation *keys, co
                            uint32_t size, uint32_t run, uint32_t begin, uint32_t count) {
     REFUSE_IF(!n || !heads || !size || size > 128 || !run || !count || run > count || n > 65536 || heads > 256 || begin > n || count > n - begin)
     START(queries)
-    const uint32_t threads = 4 * size, warps = (threads + LANES - 1) / LANES, tiles = (count + run - 1) / run * ((run + ASKS - 1) / ASKS);
-    const size_t shared = sizeof(float) * (ASKS * size + ASKS * threads + ASKS * warps);
-    REFUSE_IF(shared > 48 * 1024)
-    sight_attend<<<dim3(tiles, heads), threads, shared>>>(F(queries), F(keys), F(values), F(out), n, heads, size, run, begin, begin + count, 1, false);
-    return cudaGetLastError();
+    return start_attend(queries, keys, values, out, n, heads, size, run, begin, count, 1, false);
 }
 
 uint32_t shim_text_part(const Allocation *x, const Allocation *turns, const Allocation *out, uint32_t n, uint32_t heads, uint32_t size, uint32_t which) {
@@ -202,11 +233,7 @@ uint32_t shim_text_attend(const Allocation *queries, const Allocation *keys, con
                           uint32_t groups, uint32_t size, uint32_t begin, uint32_t count) {
     REFUSE_IF(!n || !heads || !groups || heads % groups || !size || size > 128 || !count || n > 65535 || heads > 256 || begin > n || count > n - begin)
     START(queries)
-    const uint32_t threads = 4 * size, warps = (threads + LANES - 1) / LANES;
-    const size_t shared = sizeof(float) * (ASKS * size + ASKS * threads + ASKS * warps);
-    REFUSE_IF(shared > 48 * 1024)
-    sight_attend<<<dim3((count + ASKS - 1) / ASKS, heads), threads, shared>>>(F(queries), F(keys), F(values), F(out), n, heads, size, count, begin, begin + count, heads / groups, true);
-    return cudaGetLastError();
+    return start_attend(queries, keys, values, out, n, heads, size, count, begin, count, heads / groups, true);
 }
 
 }

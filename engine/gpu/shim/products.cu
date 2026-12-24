@@ -542,6 +542,7 @@ bool fits_tiles(const Packed *it);
 uint32_t tile_multiply(const uint8_t *weights, const Packed *it, const float *x, float *y, uint64_t count);
 cudaError_t tensor_multiply_q4k(const uint8_t *weights, uint64_t blocks, uint64_t rows, const float *x, float *y, uint64_t count);
 cudaError_t tensor_multiply_runs(uint32_t format, const uint8_t *weights, uint64_t blocks, uint64_t rows, const float *x, float *y, uint64_t count);
+cudaError_t tensor_multiply_halves(bool brain, const uint8_t *weights, uint64_t columns, uint64_t rows, const float *x, float *y, uint64_t count);
 bool has_runs(uint32_t format, uint64_t block_size);
 
 template <int ROWS> static cudaError_t few_q80_of(const uint8_t *w, int blocks, int rows, const float *in, float *out, uint64_t count) {
@@ -595,6 +596,9 @@ uint32_t shim_multiply(const Allocation *weights, const Packed *it, const Alloca
     if (count > 4 && it->rows * count >= 12288 && it->block_len == 256 && it->blocks && (uintptr_t)w % 16 == 0 && has_tensor(weights->device) && has_runs(it->format, it->block_size))
         return tensor_multiply_runs(it->format, w, it->blocks, it->rows, in, out, count);
     if (aligned_q4k && count > 4 && it->rows * count >= 12288 && has_tensor(weights->device)) return tensor_multiply_q4k(w, it->blocks, it->rows, in, out, count);
+    if ((it->format == 1 || it->format == 30) && it->block_len == 8 && it->block_size == 16 && it->blocks && it->blocks % 2 == 0 && count > 4 && it->rows * count >= 12288
+        && (uintptr_t)w % 4 == 0 && has_tensor(weights->device))
+        return tensor_multiply_halves(it->format == 30, w, it->blocks * 8, it->rows, in, out, count);
     // Tiles pay off with enough work for a launch, but not yet with 16 vectors: Muse Glimmer's blocks took 1.6 times as long as with 15. RATTLE_TILES=0 turns them off, and for tests 1 takes them for small products too.
     static const char *tiles = getenv("RATTLE_TILES");
     if (count >= 16 && ((count > 16 && it->rows * count >= 65536) || (tiles && *tiles == '1')) && fits_tiles(it) && !(it->format == 108 && tensor_pays(it->rows, count) && has_tensor(weights->device)) && !(tiles && *tiles == '0'))

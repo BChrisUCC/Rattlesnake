@@ -20,6 +20,11 @@
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32." #OF "." KIND ".s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};" \
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])                                              \
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1))
+// The same with 16 columns of FP32's halves, and sums in FP32.
+#define HALVES(KIND)                                                                                               \
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32." KIND "." KIND ".f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};" \
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])                                              \
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1))
 #endif
 
 // The largest whole number. It is a little below 2^23, since rounding could otherwise reach 2^23, which has no place in 24 bits
@@ -431,6 +436,117 @@ __global__ void tensor_runs(const uint8_t *__restrict__ weights, int blocks, int
             if (vector < count && to < rows) y[(size_t)vector * rows + to] = sums[e][i];
         }
 #endif
+}
+
+// F16 and BF16 on Tensor Cores, for the picture parts. The weights go in as they are, 16 columns at a time, and an input as the sum of PARTS numbers of
+// the weights' format: the first is the nearest one, and the next ones are what is left. Three of BF16 (8 bits each) hold all 24 bits of the input, and so do two
+// of F16 (11 bits, and rounding to the nearest gives one more), but for those the 16 inputs are scaled first, since F16 ends at 65504.
+template <bool BRAIN, int WARPS, int EIGHTS>
+__global__ void tensor_halves(const uint8_t *__restrict__ weights, int runs, int rows, const float *__restrict__ x, float *__restrict__ y, int count) {
+#if TENSOR
+    static constexpr int PARTS = BRAIN ? 3 : 2;
+    __shared__ uint32_t words[EIGHTS][PARTS][WARPS][8][8];
+    __shared__ float scales[BRAIN ? 1 : EIGHTS][WARPS][8];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, group = lane / 4, own = lane % 4;
+    const int first = blockIdx.y * 8 * EIGHTS, row = (blockIdx.x * WARPS + warp) * 16 + group;
+    const size_t size = (size_t)runs * 32;
+    const uint8_t *upper = weights + min(row, rows - 1) * size, *lower = weights + min(row + 8, rows - 1) * size;
+    float sums[EIGHTS][4] = {};
+    for (int start = 0; start < runs; start += WARPS) {
+        const int mine = start + warp;
+        if (mine < runs)
+            #pragma unroll
+            for (int e = 0; e < EIGHTS; e++) {
+                const int vector = min(first + 8 * e + group, count - 1);
+                const float4 in = *(const float4 *)(x + (size_t)vector * runs * 16 + mine * 16 + own * 4);
+                float v[4] = {in.x, in.y, in.z, in.w};
+                if (!BRAIN) {
+                    uint32_t top = 0;
+                    #pragma unroll
+                    for (int i = 0; i < 4; i++) top = max(top, __float_as_uint(v[i]) & 0x7fffffffu);
+                    top = max(top, __shfl_xor_sync(0xffffffffu, top, 1));
+                    top = max(top, __shfl_xor_sync(0xffffffffu, top, 2));
+                    // The power of two that brings the largest to 16384 to 32768. Tiny inputs count as 0, and those that aren't finite make the result so.
+                    const int power = (int)(top >> 23);
+                    const bool tiny = power < 30, wild = power == 255;
+                    const float by = tiny ? 0.0f : wild ? 1.0f : __uint_as_float((uint32_t)(127 + 14 + 127 - power) << 23);
+                    #pragma unroll
+                    for (int i = 0; i < 4; i++) v[i] *= by;
+                    if (own == 0) scales[e][warp][group] = tiny || wild ? 1.0f : __uint_as_float((uint32_t)(power - 14) << 23);
+                }
+                #pragma unroll
+                for (int part = 0; part < PARTS; part++) {
+                    uint32_t two[2];
+                    #pragma unroll
+                    for (int i = 0; i < 4; i += 2) {
+                        uint32_t bits[2];
+                        #pragma unroll
+                        for (int j = 0; j < 2; j++) {
+                            if (BRAIN) {
+                                // Cut off instead of rounded for the first two, so that the largest inputs stay finite. The last one has 8 bits left.
+                                bits[j] = __float_as_uint(v[i + j]) >> 16;
+                                v[i + j] -= __uint_as_float(bits[j] << 16);
+                            } else {
+                                bits[j] = __half_as_ushort(__float2half_rn(v[i + j]));
+                                v[i + j] -= half_from(bits[j]);
+                            }
+                        }
+                        two[i / 2] = bits[0] | bits[1] << 16;
+                    }
+                    words[e][part][warp][group][2 * own] = two[0];
+                    words[e][part][warp][group][2 * own + 1] = two[1];
+                }
+            }
+        __syncthreads();
+        // All loads come before the products, since they overlap then.
+        uint32_t all[WARPS][4];
+        #pragma unroll
+        for (int r = 0; r < WARPS; r++) {
+            const size_t at = (size_t)min(start + r, runs - 1) * 32;
+            const uint32_t *up = (const uint32_t *)(upper + at), *down = (const uint32_t *)(lower + at);
+            all[r][0] = up[own]; all[r][1] = down[own]; all[r][2] = up[own + 4]; all[r][3] = down[own + 4];
+        }
+        #pragma unroll
+        for (int r = 0; r < WARPS; r++) {
+            if (start + r >= runs) break;
+            const uint32_t *a = all[r];
+            #pragma unroll
+            for (int e = 0; e < EIGHTS; e++) {
+                float c[4] = {};
+                // The smallest parts first.
+                #pragma unroll
+                for (int part = PARTS - 1; part >= 0; part--) {
+                    const uint32_t b0 = words[e][part][r][group][own], b1 = words[e][part][r][group][own + 4];
+                    if (BRAIN) HALVES("bf16"); else HALVES("f16");
+                }
+                #pragma unroll
+                for (int i = 0; i < 4; i++) sums[e][i] = BRAIN ? sums[e][i] + c[i] : fmaf(scales[BRAIN ? 0 : e][r][2 * own + i % 2], c[i], sums[e][i]);
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int e = 0; e < EIGHTS; e++)
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const int vector = first + 8 * e + 2 * own + i % 2, to = i < 2 ? row : row + 8;
+            if (vector < count && to < rows) y[(size_t)vector * rows + to] = sums[e][i];
+        }
+#endif
+}
+
+cudaError_t tensor_multiply_halves(bool brain, const uint8_t *weights, uint64_t columns, uint64_t rows, const float *x, float *y, uint64_t count) {
+    // Reading the weights takes the most time, so with 64 vectors at once it is almost twice as fast as with 32: 4.4 against 2.4 thousand billion
+    // products a second, and tiles in FP32 do 2.1 (tests/gpu:rows speed, 2026-12-24).
+#define START(WARPS, EIGHTS)                                                                                   \
+    {                                                                                                          \
+        const dim3 grid((rows + 16 * WARPS - 1) / (16 * WARPS), (count + 8 * EIGHTS - 1) / (8 * EIGHTS));        \
+        if (brain) tensor_halves<true, WARPS, EIGHTS><<<grid, 32 * WARPS>>>(weights, columns / 16, rows, x, y, count); \
+        else tensor_halves<false, WARPS, EIGHTS><<<grid, 32 * WARPS>>>(weights, columns / 16, rows, x, y, count); \
+    }
+    if (count > 32) START(4, 8) else START(4, 4)
+#undef START
+    return cudaGetLastError();
 }
 
 // Whether the card has Tensor Cores for whole numbers. The variable RATTLE_TENSOR=0 turns them off, to compare.
