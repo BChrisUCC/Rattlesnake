@@ -4,7 +4,7 @@
 
 use crate::block::{Attention, CardError, Loader, Mixer, REDO, State};
 use crate::muse_drafter::likeliest;
-use crate::room::{Room, add_scores, put_floats, send};
+use crate::room::{Room, add_scores, first_scores, put_floats, send};
 use crate::scratch::Scratch;
 use gpu::layers::Kept;
 use gpu::{Buffer, Experts, Matrix, layers};
@@ -21,6 +21,10 @@ const WAITING: usize = 16;
 const REMEMBERS: usize = 8192;
 /// How many of the likeliest tokens say how sure it is.
 const CHOICES: usize = 16;
+/// The output matrix is most of a guess's work. Its first rows are for the tokens that the tokenizer found most often: 98% of the tokens in
+/// English, German and code are in the first 2 of 8 parts (measured 2026-12-24). So only those are guessed, unless the text has many others.
+const COMMON: usize = 2;
+const RARE: f32 = 0.15;
 /// It guesses no further token if all of them being right is less likely.
 const LEAST: f32 = 0.4;
 
@@ -117,6 +121,8 @@ pub struct Drafter {
     kept: [Kept; 2],
     remembers: usize,
     at_a_time: usize,
+    /// About which share of the last tokens wasn't among the common ones.
+    rare: f32,
     guessed: Vec<f32>,
     best: Vec<(u32, f32)>,
 }
@@ -151,6 +157,7 @@ impl Drafter {
             kept,
             remembers: remembers(config, context),
             at_a_time,
+            rare: 0.0,
             guessed: Vec::new(),
             best: Vec::with_capacity(CHOICES),
         })
@@ -284,6 +291,7 @@ impl Drafter {
     ) -> Result<(), CardError> {
         if past.broken || past.rows == 0 || past.next - 1 + past.rows != tokens { return Ok(()); }
         let wide = with.config.hidden * with.config.streams;
+        self.rare += 0.05 * (if last as usize >= vocabulary / 8 * COMMON { 1.0 } else { 0.0 } - self.rare);
         past.tokens.push(last);
         let n = past.rows;
         self.catch_up(past, with, n)?;
@@ -300,8 +308,10 @@ impl Drafter {
                 self.run(&past.state, &past.hidden, 0, &out[step - 1..], number, past.next + step - 1, with)?;
             }
             self.last.run(with.config, with.s, 1, false)?;
-            self.guessed.clear();
-            add_scores(output, &with.s.x, 1, 1, with.config.hidden, vocabulary, scores, &mut self.guessed, &mut with.room.bytes)?;
+            if self.rare > RARE || !first_scores(output, &with.s.x, vocabulary, COMMON, scores, &mut self.guessed)? {
+                self.guessed.clear();
+                add_scores(output, &with.s.x, 1, 1, with.config.hidden, vocabulary, scores, &mut self.guessed, &mut with.room.bytes)?;
+            }
             likeliest(&self.guessed, CHOICES, &mut self.best);
             let Some(&(token, top)) = self.best.iter().max_by(|a, b| a.1.total_cmp(&b.1)) else { break };
             if !top.is_finite() { break; }

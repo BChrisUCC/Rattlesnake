@@ -49,10 +49,11 @@ const REPEATS: usize = 8;
 const REPEATED: usize = 6;
 
 /// How many of the drafted tokens to read, so that the most tokens come out in the same time. Each chance holds if the tokens before are right.
-fn worth(chances: &[f32], costs: &[f32; 9]) -> usize {
+/// `trust` is how often drafted tokens were right, against how often the drafter thought so.
+fn worth(chances: &[f32], costs: &[f32; 9], trust: f32) -> usize {
     let (mut all, mut right, mut best, mut count) = (1.0f32, 1.0f32, 1.0 / costs[0], 0usize);
     for (i, &chance) in chances.iter().enumerate().take(costs.len() - 1) {
-        right *= chance;
+        right *= chance * trust;
         all += right;
         if all / costs[i + 1] > best { (best, count) = (all / costs[i + 1], i + 1); }
     }
@@ -369,6 +370,8 @@ fn answer<'a, E: Engine>(
     // For tests: all drafted tokens are read, as llama.cpp does it.
     let whole = own && std::env::var("RATTLE_DRAFT_WHOLE").as_deref() == Ok("1");
     let mut chances: Vec<f32> = Vec::with_capacity(8);
+    // Both forget old drafts bit by bit. They start as if some drafts had been as good as the drafter thought.
+    let (mut hits, mut hoped) = (10.0f32, 10.0f32);
     let mut effective_k = base_k;
     let mut ewma_accept = 0.5f64;
     let mut cooldown = 0usize;
@@ -407,15 +410,17 @@ fn answer<'a, E: Engine>(
         } else {
             effective_k.min(most - written)
         };
+        let mut guessed = false;
         if max_k > 0 {
             let (same, count) = if own { (REPEATS, REPEATED.min(most - written)) } else if cuts { (3, max_k) } else { (REPEATS, max_k) };
             suffix_draft(&text, same, count, draft_buf);
-            if own && draft_buf.is_empty() {
+            guessed = own && draft_buf.is_empty();
+            if guessed {
                 if let Err(error) = present.engine.draft(present.workers, &mut present.sequence, t0, max_k, draft_buf, &mut chances) {
                     memory.reset_after_error(present);
                     return Err(format!("{error:?}"));
                 }
-                if !whole { draft_buf.truncate(worth(&chances, present.engine.costs())); }
+                if !whole { draft_buf.truncate(worth(&chances, present.engine.costs(), hits / hoped)); }
             }
         } else {
             draft_buf.clear();
@@ -505,6 +510,15 @@ fn answer<'a, E: Engine>(
                 break;
             }
             pending = Some(u);
+        }
+        if own && guessed {
+            // Those after a wrong one say nothing.
+            let right = (draft_accepted - accepted_before) as usize;
+            for (i, &chance) in chances.iter().enumerate().take(m.min(right + 1)) {
+                hits = 0.95 * hits + if i < right { 1.0 } else { 0.0 };
+                hoped = 0.95 * hoped + chance;
+            }
+            hits = hits.min(hoped);
         }
         // A drafter says itself how sure it is.
         if base_k > 0 && !own {
