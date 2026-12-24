@@ -1,0 +1,382 @@
+//! NemoChonk's picture part, which is Mistral's Pixtral: patches of 14 x 14 pixels, 30 layers in which each patch sees all others, and a last step
+//! that makes one row of 2 x 2 patches. After each line of rows but the last stands a learned one, `[IMG_BREAK]`.
+//!
+//! Inside, the patches are in the order of `order`, always 2 x 2 neighbours after another. The matrices are brought into the same order as Qwen4's
+//! when they are read, so that both can use the same kernels.
+
+use crate::card::{Weights, put, take};
+use crate::{Line, gelu, on_threads, order};
+use compute::{Factors, Matrix, Workers, factors, product};
+use gpu::sight::{Bend, attend, gate, part};
+use gpu::{Buffer, Refused, layers};
+use math::{Held, Rope, add_scaled, rms_norm, silu, softmax};
+use pictures::{Colours, Picture};
+use shards::{Files, LoadError};
+use std::sync::Arc;
+
+pub const PATCH: usize = 14;
+/// The sides of a picture are multiples of this, since 2 x 2 patches make one row.
+pub const STEP: usize = 28;
+/// A longer picture is made smaller, until its longer side is this.
+pub const LONGEST: usize = 1540;
+/// The rows of the largest picture, 55 x 55 and the breaks between its lines.
+pub const MOST_ROWS: usize = 55 * 55 + 54;
+/// The tokens that stand in the text for a row of the picture, for the break after a line, and for the picture's end. The first two get their rows
+/// from `Tower::rows`. The end isn't in the picture's file: it is an ordinary token with the text model's own embedding.
+pub const IMG: u32 = 10;
+pub const IMG_BREAK: u32 = 12;
+pub const IMG_END: u32 = 13;
+const WIDTH: usize = 2048;
+const HEADS: usize = 16;
+const HEAD: usize = WIDTH / HEADS;
+const INNER: usize = 6144;
+const LAYERS: usize = 30;
+const EPSILON: f32 = 1e-5;
+const PIXELS: usize = 3 * PATCH * PATCH;
+const MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
+const SPREAD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
+/// Patches that look at all others together, so that what they read stays in the cache.
+const ASKS: usize = 16;
+
+struct Layer {
+    first: Vec<f32>,
+    asks: Line,
+    out: Line,
+    second: Vec<f32>,
+    gate: Line,
+    up: Line,
+    down: Line,
+}
+
+pub struct Tower {
+    patches: Arc<Matrix>,
+    before: Vec<f32>,
+    layers: Vec<Layer>,
+    last: Vec<f32>,
+    merge: [Line; 3],
+    line_end: Vec<f32>,
+    /// The width of the text model.
+    pub wide: usize,
+}
+
+/// How many rows a line has and how many lines, for a picture whose longer side may be `longest`.
+fn grid(width: usize, height: usize, longest: usize) -> (usize, usize) {
+    let by = width.max(height) as f64 / longest as f64;
+    let side = |own: usize| {
+        let own = if by > 1.0 { ((own as f64 / by).round_ties_even() as usize).max(1) } else { own };
+        (own - 1) / STEP + 1
+    };
+    (side(width), side(height))
+}
+
+/// The size to which a picture is stretched, like mistral-common's `ImageEncoder`. If it would give more than `most` rows with the breaks, its longer
+/// side is made shorter than there. None without pixels.
+pub fn target(width: usize, height: usize, most: usize) -> Option<(usize, usize)> {
+    if width == 0 || height == 0 { return None; }
+    let mut longest = LONGEST;
+    loop {
+        let (across, down) = grid(width, height, longest);
+        if across * down + down - 1 <= most || longest == STEP { return Some((across * STEP, down * STEP)); }
+        longest -= STEP;
+    }
+}
+
+/// Stretches a picture to the size that the model wants for it, with the cubic that OpenCV has.
+pub fn fitted(picture: &Picture, most: usize) -> Option<Colours> {
+    let (width, height) = target(picture.width as usize, picture.height as usize, most)?;
+    pictures::resize_cubic(picture, width as u32, height as u32)
+}
+
+/// The tokens for a picture of this size from `target`. All but the last get a row of `Tower::rows`, in the same order.
+pub fn tokens(width: usize, height: usize) -> Vec<u32> {
+    let (across, down) = (width / STEP, height / STEP);
+    let mut out = Vec::with_capacity((across + 1) * down);
+    for _ in 0..down {
+        out.extend(std::iter::repeat_n(IMG, across));
+        out.push(IMG_BREAK);
+    }
+    if let Some(last) = out.last_mut() { *last = IMG_END; }
+    out
+}
+
+#[unconfined]
+fn line(files: &Files, name: &str, columns: usize, rows: usize) -> Result<Line, LoadError> {
+    Ok(Line { matrix: files.matrix(&format!("{name}.weight"), columns, rows)?, bias: Vec::new() })
+}
+
+/// The matrices for queries, keys and values as one. In the file, a turn takes two numbers that are neighbours, and here one of each half of a head.
+#[unconfined]
+fn asks(files: &Files, name: &str) -> Result<Line, LoadError> {
+    let mut bytes = Vec::new();
+    let mut quant = None;
+    for part in ["attn_q", "attn_k", "attn_v"] {
+        let name = format!("{name}.{part}.weight");
+        let own = files.matrix(&name, WIDTH, WIDTH)?;
+        if *quant.get_or_insert(own.quant()) != own.quant() { return Err(LoadError::WrongShape(name)); }
+        if part == "attn_v" {
+            bytes.extend_from_slice(own.bytes());
+            continue;
+        }
+        let size = own.bytes().len() / WIDTH;
+        for row in 0..WIDTH {
+            let (head, at) = (row / HEAD, row % HEAD);
+            let from = head * HEAD + 2 * (at % (HEAD / 2)) + at / (HEAD / 2);
+            bytes.extend_from_slice(&own.bytes()[from * size..(from + 1) * size]);
+        }
+    }
+    let Some(quant) = quant else { return Err(LoadError::Missing(String::from(name))) };
+    Ok(Line { matrix: Arc::new(Matrix::new(quant, WIDTH, 3 * WIDTH, bytes)), bias: Vec::new() })
+}
+
+/// The matrix for 2 x 2 patches. In the file, its columns have the four patches' first numbers, then their second ones and so on. Here they have one
+/// patch after another.
+#[unconfined]
+fn merger(files: &Files, name: &str) -> Result<Line, LoadError> {
+    let own = files.matrix(name, 4 * WIDTH, WIDTH)?;
+    let size = match own.quant() {
+        gguf::Quant::F32 => 4,
+        gguf::Quant::F16 | gguf::Quant::Bf16 => 2,
+        _ => return Err(LoadError::WrongShape(String::from(name))),
+    };
+    let mut bytes = Vec::with_capacity(own.bytes().len());
+    for row in own.bytes().chunks_exact(4 * WIDTH * size) {
+        for patch in 0..4 {
+            for number in row.chunks_exact(4 * size) { bytes.extend_from_slice(&number[patch * size..(patch + 1) * size]); }
+        }
+    }
+    Ok(Line { matrix: Arc::new(Matrix::new(own.quant(), 4 * WIDTH, WIDTH, bytes)), bias: Vec::new() })
+}
+
+/// Each input times a matrix, whose rows are unpacked once for all inputs. The kernels do that anew for every 8, which took most of the time.
+#[unconfined]
+fn times(workers: &mut Workers, threads: usize, line: &Line, inputs: &Factors) -> Held<f32> {
+    let own = &line.matrix;
+    if inputs.len() <= 8 || own.quant() == gguf::Quant::F32 { return workers.multiply(own, inputs); }
+    let size = own.columns * 4;
+    let mut bytes = vec![0u8; own.rows * size];
+    let each = own.rows.div_ceil(threads.max(1)).max(1);
+    std::thread::scope(|scope| {
+        for (number, some) in bytes.chunks_mut(each * size).enumerate() {
+            scope.spawn(move || for (at, row) in some.chunks_exact_mut(size).enumerate() {
+                for (to, value) in row.chunks_exact_mut(4).zip(own.unpack(number * each + at)) { to.copy_from_slice(&value.to_le_bytes()); }
+            });
+        }
+    });
+    workers.multiply(&Arc::new(Matrix::new(gguf::Quant::F32, own.columns, own.rows, bytes)), inputs)
+}
+
+fn normed(x: &[f32], weights: &[f32]) -> Vec<f32> {
+    let mut out = x.to_vec();
+    for row in out.chunks_exact_mut(WIDTH) { rms_norm(row, weights, WIDTH, EPSILON); }
+    out
+}
+
+/// The bytes of a card that a picture of `rows` rows takes for a moment.
+pub fn needs(rows: usize) -> u64 {
+    let patches = 4 * rows as u64;
+    // The patches three times, the queries, keys and values twice, the wide middle of a layer and the turns. Then the weights, of which the matrix for
+    // 2 x 2 patches may be in FP32.
+    patches * (3 * WIDTH + 6 * WIDTH + INNER + HEAD) as u64 * 4 + ((4 * WIDTH * WIDTH + 3 * WIDTH * INNER) as u64 * 2) + (16 << 20)
+}
+
+impl Tower {
+    /// Reads the file that belongs to the model, an `mmproj` file.
+    #[unconfined]
+    pub fn open(path: &str) -> Result<Tower, LoadError> {
+        let files = Files::open(&[String::from(path)])?;
+        let weights = |name: &str| files.floats(name, [WIDTH as u64, 1, 1, 1]);
+        let kernel = files.floats("v.patch_embd.weight", [PATCH as u64, PATCH as u64, 3, WIDTH as u64])?;
+        let bytes = kernel.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let mut layers = Vec::with_capacity(LAYERS);
+        for number in 0..LAYERS {
+            let name = |part: &str| format!("v.blk.{number}.{part}");
+            layers.push(Layer {
+                first: weights(&name("ln1.weight"))?,
+                asks: asks(&files, &format!("v.blk.{number}"))?,
+                out: line(&files, &name("attn_out"), WIDTH, WIDTH)?,
+                second: weights(&name("ln2.weight"))?,
+                gate: line(&files, &name("ffn_gate"), WIDTH, INNER)?,
+                up: line(&files, &name("ffn_up"), WIDTH, INNER)?,
+                down: line(&files, &name("ffn_down"), INNER, WIDTH)?,
+            });
+        }
+        let wide = files.rows_of("mm.2.weight")?;
+        Ok(Tower {
+            patches: Arc::new(Matrix::new(gguf::Quant::F32, PIXELS, WIDTH, bytes)),
+            before: weights("v.pre_ln.weight")?,
+            layers,
+            last: weights("mm.input_norm.weight")?,
+            merge: [merger(&files, "mm.patch_merger.weight")?, line(&files, "mm.1", WIDTH, wide)?, line(&files, "mm.2", wide, wide)?],
+            line_end: files.floats("v.token_embd.img_break", [wide as u64, 1, 1, 1])?,
+            wide,
+        })
+    }
+
+    /// The patches of a picture as rows, normalized, and the turns of each.
+    #[unconfined]
+    fn begin(&self, workers: &mut Workers, picture: &Colours) -> Option<(Vec<f32>, Vec<Vec<f32>>)> {
+        let (width, height) = (picture.width as usize, picture.height as usize);
+        if width == 0 || height == 0 || width % STEP != 0 || height % STEP != 0 || picture.rgb.len() != width * height * 3 { return None; }
+        let order = order(height / PATCH, width / PATCH);
+        let mut pixels = vec![0f32; order.len() * PIXELS];
+        for (own, &(y, x)) in pixels.chunks_exact_mut(PIXELS).zip(&order) {
+            for colour in 0..3 {
+                for line in 0..PATCH {
+                    for column in 0..PATCH {
+                        let at = ((y * PATCH + line) * width + x * PATCH + column) * 3 + colour;
+                        own[(colour * PATCH + line) * PATCH + column] = (picture.rgb[at] / 255.0 - MEAN[colour]) / SPREAD[colour];
+                    }
+                }
+            }
+        }
+        let x = normed(&workers.multiply(&self.patches, &factors(&pixels, PIXELS)), &self.before);
+        // The steps go to the line and to the column by turns, and the line's come first.
+        let rope = Rope::new(10000.0, HEAD);
+        let half = HEAD / 2;
+        let turns = order.iter().map(|&(y, x)| {
+            let (down, right) = (rope.turn(y), rope.turn(x));
+            let mut turn = Vec::with_capacity(HEAD);
+            for start in [0, half] {
+                turn.extend(down[start..start + half].iter().step_by(2));
+                turn.extend(right[start + 1..start + half].iter().step_by(2));
+            }
+            turn
+        }).collect();
+        Some((x, turns))
+    }
+
+    /// The rows of the 2 x 2 patches with the breaks between the lines.
+    fn with_breaks(&self, rows: &[f32], across: usize) -> Vec<f32> {
+        let size = across * self.wide;
+        let mut out = Vec::with_capacity(rows.len() + rows.len() / size.max(1) * self.wide);
+        for line in rows.chunks_exact(size) {
+            if !out.is_empty() { out.extend_from_slice(&self.line_end); }
+            out.extend_from_slice(line);
+        }
+        out
+    }
+
+    /// The rows for a picture from `fitted`: for each line one for each 28 x 28 pixels, and then the break, but not after the last line. `tokens` says
+    /// where they stand. `see` gets what each layer gives, and ends the work with false.
+    #[unconfined]
+    pub fn rows(&self, workers: &mut Workers, threads: usize, picture: &Colours, mut see: impl FnMut(usize, &[f32]) -> bool) -> Option<Vec<f32>> {
+        let (mut x, turns) = self.begin(workers, picture)?;
+        if !see(0, &x) { return None; }
+        for (number, layer) in self.layers.iter().enumerate() {
+            let asked = times(workers, threads, &layer.asks, &factors(&normed(&x, &layer.first), WIDTH));
+            let seen = look(&asked, &turns, threads);
+            add_scaled(&mut x, &times(workers, threads, &layer.out, &factors(&seen, WIDTH)), 1.0);
+            let inputs = factors(&normed(&x, &layer.second), WIDTH);
+            let mut gates = times(workers, threads, &layer.gate, &inputs);
+            let ups = times(workers, threads, &layer.up, &inputs);
+            on_threads(&mut gates, INNER, threads, |at, row| {
+                silu(row);
+                math::multiply_by(row, &ups[at * INNER..(at + 1) * INNER]);
+            });
+            add_scaled(&mut x, &times(workers, threads, &layer.down, &factors(&gates, INNER)), 1.0);
+            if !see(number + 1, &x) { return None; }
+        }
+        let merged = times(workers, threads, &self.merge[0], &factors(&normed(&x, &self.last), 4 * WIDTH));
+        let mut wide = times(workers, threads, &self.merge[1], &factors(&merged, WIDTH));
+        on_threads(&mut wide, self.wide, threads, |_, row| for value in row { *value = gelu(*value); });
+        Some(self.with_breaks(&times(workers, threads, &self.merge[2], &factors(&wide, self.wide)), picture.width as usize / STEP))
+    }
+
+    /// Like `rows`, but on a card, to which each layer's weights go when it is their turn. None if the picture has a wrong size or `see` said no. `see`
+    /// gets no numbers unless one `watches`.
+    #[unconfined]
+    pub fn rows_on(&self, device: i32, workers: &mut Workers, picture: &Colours, mut see: impl FnMut(usize, &[f32]) -> bool, watches: bool) -> Result<Option<Vec<f32>>, Refused> {
+        let Some((first, turned)) = self.begin(workers, picture) else { return Ok(None) };
+        let n = turned.len();
+        if !see(0, if watches { &first } else { &[] }) { return Ok(None); }
+        let floats = |count: usize| Buffer::floats(device, count as u64).map_err(Refused::Cuda);
+        let x = floats(n * WIDTH)?;
+        put(&x, &first)?;
+        let turns = floats(n * HEAD)?;
+        put(&turns, &turned.concat())?;
+        drop((first, turned));
+        let (mut y, normed) = (floats(n * WIDTH)?, floats(n * WIDTH)?);
+        // `asked` has the gates of the wide middle later, which are as many numbers.
+        let (mut asked, mut inner) = (floats(n * 3 * WIDTH)?, floats(n * INNER)?);
+        let (queries, keys, values) = (floats(n * WIDTH)?, floats(n * WIDTH)?, floats(n * WIDTH)?);
+        let own = |line: &Line| Weights::new(device, line).map_err(Refused::Cuda);
+        let Some(one) = self.layers.first() else { return Ok(None) };
+        let (asks, out, gates, up, down) = (own(&one.asks)?, own(&one.out)?, own(&one.gate)?, own(&one.up)?, own(&one.down)?);
+        let scales = floats(WIDTH)?;
+        let normalize = |weights: &[f32]| -> Result<(), Refused> {
+            put(&scales, weights)?;
+            layers::norm(&x, &scales, &normed, n as u32, 1, WIDTH as u32, EPSILON)
+        };
+        for (number, layer) in self.layers.iter().enumerate() {
+            normalize(&layer.first)?;
+            asks.run(&layer.asks, &normed, &mut asked, n, Bend::No)?;
+            part(&asked, &turns, &queries, &keys, &values, n as u32, HEADS as u32, HEAD as u32)?;
+            attend(&queries, &keys, &values, &normed, n as u32, HEADS as u32, HEAD as u32, n as u32)?;
+            out.run(&layer.out, &normed, &mut y, n, Bend::No)?;
+            layers::add(&x, &y, (n * WIDTH) as u32)?;
+            normalize(&layer.second)?;
+            gates.run(&layer.gate, &normed, &mut asked, n, Bend::No)?;
+            up.run(&layer.up, &normed, &mut inner, n, Bend::No)?;
+            gate(&inner, &asked, n as u32, INNER as u32)?;
+            down.run(&layer.down, &inner, &mut y, n, Bend::No)?;
+            layers::add(&x, &y, (n * WIDTH) as u32)?;
+            let shown = if watches { take(&x, n * WIDTH)? } else { Vec::new() };
+            if !see(number + 1, &shown) { return Ok(None); }
+        }
+        normalize(&self.last)?;
+        // The weights of the end may be larger, so those of the layers make room.
+        drop((asks, out, gates, up, down, queries, keys, values));
+        let rows = n / 4;
+        own(&self.merge[0])?.run(&self.merge[0], &normed, &mut y, rows, Bend::No)?;
+        own(&self.merge[1])?.run(&self.merge[1], &y, &mut asked, rows, Bend::Gelu)?;
+        own(&self.merge[2])?.run(&self.merge[2], &asked, &mut inner, rows, Bend::No)?;
+        Ok(Some(self.with_breaks(&take(&inner, rows * self.wide)?, picture.width as usize / STEP)))
+    }
+}
+
+/// Each patch looks at all patches. `asked` has the queries, keys and values of each patch after another.
+#[unconfined]
+fn look(asked: &[f32], turns: &[Vec<f32>], threads: usize) -> Vec<f32> {
+    let count = turns.len();
+    // By head, so that what is read together lies together.
+    let part = |which: usize| {
+        let mut out = vec![0f32; count * WIDTH];
+        on_threads(&mut out, count * HEAD, threads.min(HEADS), |head, own| {
+            for (patch, row) in own.chunks_exact_mut(HEAD).enumerate() {
+                let at = (patch * 3 + which) * WIDTH + head * HEAD;
+                row.copy_from_slice(&asked[at..at + HEAD]);
+                if which < 2 { Rope::apply(row, &turns[patch]); }
+            }
+        });
+        out
+    };
+    let (queries, keys, values) = (part(0), part(1), part(2));
+    let scale = 1.0 / (HEAD as f32).sqrt();
+    // By head here too, and by patch at the end. A part is what ASKS patches see with one head, and the last one is filled up.
+    let parts = count.div_ceil(ASKS);
+    let mut seen = vec![0f32; HEADS * parts * ASKS * HEAD];
+    on_threads(&mut seen, ASKS * HEAD, threads, |at, own| {
+        let (start, first) = (at / parts * count * HEAD, at % parts * ASKS);
+        let asks = ASKS.min(count - first);
+        let (keys, values) = (&keys[start..start + count * HEAD], &values[start..start + count * HEAD]);
+        let mut shares = vec![0f32; asks * count];
+        for (patch, key) in keys.chunks_exact(HEAD).enumerate() {
+            for ask in 0..asks {
+                let query = start + (first + ask) * HEAD;
+                shares[ask * count + patch] = product(&queries[query..query + HEAD], key) * scale;
+            }
+        }
+        for row in shares.chunks_exact_mut(count) { softmax(row); }
+        for (patch, value) in values.chunks_exact(HEAD).enumerate() {
+            for (ask, own) in own.chunks_exact_mut(HEAD).take(asks).enumerate() { add_scaled(own, value, shares[ask * count + patch]); }
+        }
+    });
+    let mut out = vec![0f32; count * WIDTH];
+    on_threads(&mut out, WIDTH, threads, |patch, own| {
+        for (head, own) in own.chunks_exact_mut(HEAD).enumerate() {
+            let at = (head * parts * ASKS + patch) * HEAD;
+            own.copy_from_slice(&seen[at..at + HEAD]);
+        }
+    });
+    out
+}

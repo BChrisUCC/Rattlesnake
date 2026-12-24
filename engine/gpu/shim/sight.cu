@@ -30,6 +30,14 @@ __global__ void sight_bend(float *x, const float *__restrict__ bias, int size, i
     }
 }
 
+// Multiplies each number by the SiLU of its gate.
+__global__ void sight_gate(float *__restrict__ x, const float *__restrict__ gates, uint64_t count) {
+    for (uint64_t at = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; at < count; at += (uint64_t)gridDim.x * blockDim.x) {
+        const float v = gates[at];
+        x[at] *= v * sigmoid(v);
+    }
+}
+
 // From rows with queries, keys and values one after another, the numbers of each head together. Queries and keys are turned, and a key's numbers
 // lie `n` apart. A turn has the cosines and then the sines. A block for each head of each row.
 __global__ void sight_part(const float *__restrict__ x, const float *__restrict__ turns, float *__restrict__ queries, float *__restrict__ keys,
@@ -133,6 +141,14 @@ uint32_t shim_sight_bend(const Allocation *x, const Allocation *bias, uint32_t n
     START(x)
     const uint64_t count = (uint64_t)n * size, blocks = (count + 255) / 256;
     sight_bend<<<blocks < 16384 ? blocks : 16384, 256>>>(F(x), bias->len ? F(bias) : NULL, size, kind, count);
+    return cudaGetLastError();
+}
+
+uint32_t shim_sight_gate(const Allocation *x, const Allocation *gates, uint32_t n, uint32_t size) {
+    REFUSE_IF(!n || !size)
+    START(x)
+    const uint64_t count = (uint64_t)n * size, blocks = (count + 255) / 256;
+    sight_gate<<<blocks < 16384 ? blocks : 16384, 256>>>(F(x), F(gates), count);
     return cudaGetLastError();
 }
 
