@@ -1,0 +1,131 @@
+//! `rattlenode chat`: a conversation with a server that runs already on this computer. It loads no model.
+
+use crate::talk::{Partner, Screen, safe, talk};
+use aids::{Server, at, message_of, text_at};
+use std::io::IsTerminal;
+use std::time::Duration;
+use watch::terminal::is_stopped;
+
+/// A model that is loaded first, or another client's long text, takes a while.
+const PATIENCE: u64 = 600;
+
+struct Turn {
+    question: String,
+    thoughts: String,
+    text: String,
+}
+
+struct Remote {
+    server: Server,
+    /// The fields of a request that are always the same.
+    fixed: String,
+    system: Option<String>,
+    turns: Vec<Turn>,
+}
+
+impl Remote {
+    fn body(&self, question: &str) -> String {
+        let one = |role: &str, text: &str| format!("{{\"role\":\"{role}\",\"content\":{}}}", serve::quoted(text));
+        let mut all: Vec<String> = self.system.iter().map(|text| one("system", text)).collect();
+        for turn in &self.turns {
+            all.push(one("user", &turn.question));
+            let thoughts = if turn.thoughts.is_empty() { String::new() } else { format!(",\"reasoning_content\":{}", serve::quoted(&turn.thoughts)) };
+            all.push(format!("{{\"role\":\"assistant\",\"content\":{}{thoughts}}}", serve::quoted(&turn.text)));
+        }
+        all.push(one("user", question));
+        format!("{{{},\"stream\":true,\"messages\":[{}]}}", self.fixed, all.join(","))
+    }
+}
+
+impl Partner for Remote {
+    #[unconfined]
+    fn ask(&mut self, question: &str) {
+        let (mut screen, mut thoughts, mut text) = (Screen::new(), String::new(), String::new());
+        let (mut fault, mut is_whole, mut is_full) = (None, false, false);
+        let done = self.server.stream("/v1/chat/completions", &self.body(question), Duration::from_secs(PATIENCE), &mut || !is_stopped(), &mut |event| {
+            if event.text() == Some(b"[DONE]") {
+                is_whole = true;
+                return false;
+            }
+            fault = message_of(&event);
+            if fault.is_some() { return false; }
+            for (name, is_thought) in [("reasoning_content", true), ("content", false)] {
+                let Some(part) = text_at(&event, &["choices", "0", "delta", name]).filter(|part| !part.is_empty()) else { continue };
+                screen.show(is_thought, &part);
+                if is_thought { thoughts.push_str(&part); } else { text.push_str(&part); }
+            }
+            if let Some(reason) = text_at(&event, &["choices", "0", "finish_reason"]) {
+                is_whole = true;
+                is_full = reason == "length";
+            }
+            !is_stopped()
+        });
+        // What Ctrl+C left counts as the answer.
+        let ends = is_stopped() && !is_whole;
+        let fault = match (fault, done) {
+            _ if ends => None,
+            (Some(fault), _) | (None, Err(fault)) => Some(fault),
+            _ if !is_whole => Some(String::from("the answer broke off")),
+            _ => None,
+        };
+        if screen.has_any || (fault.is_none() && !ends) { screen.end(); }
+        if let Some(fault) = fault {
+            eprintln!("(that failed: {})", safe(&fault, std::io::stderr().is_terminal()));
+            return;
+        }
+        if is_full { eprintln!("(stopped after the most tokens, see -n)"); }
+        if ends { eprintln!("(stopped)"); }
+        if !ends || screen.has_any { self.turns.push(Turn { question: String::from(question), thoughts, text }); }
+    }
+
+    fn forget(&mut self) { self.turns.clear(); }
+
+    fn take_back(&mut self) -> Option<String> { self.turns.pop().map(|turn| turn.question) }
+
+    #[unconfined]
+    fn image(&mut self, _: &str) { eprintln!("(pictures only go with --chat)"); }
+}
+
+/// `chat [ADDRESS [NAME]] [--system TEXT] [-n N] [--think LEVEL]`
+#[unconfined]
+pub fn chat(words: &[String]) -> Result<(), String> {
+    let (mut plain, mut system, mut most, mut effort) = (Vec::new(), None, None, None);
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        let mut value = || words.next().ok_or_else(|| format!("{word} needs a value"));
+        match word.as_str() {
+            "--system" => system = Some(value()?.clone()),
+            "-n" | "--predict" => most = Some(value()?.parse::<u32>().ok().filter(|own| *own > 0).ok_or_else(|| format!("{word} needs a number above 0"))?),
+            "--think" => effort = Some(match value()?.as_str() {
+                "off" => "none",
+                "low" => "low",
+                "medium" => "medium",
+                "high" => "high",
+                "max" => "max",
+                _ => return Err(String::from("--think is off, low, medium, high or max")),
+            }),
+            other if other.starts_with('-') => return Err(format!("`chat` doesn't know {other}. It takes --system, -n and --think")),
+            other => plain.push(other),
+        }
+    }
+    let (address, name) = match plain[..] {
+        [] => ("127.0.0.1:8080", None),
+        [address] => (address, None),
+        [address, name] => (address, Some(name)),
+        _ => return Err(String::from("`chat` takes an address and the name of a model")),
+    };
+    let server = Server::at(address, std::env::var("RATTLENODE_API_KEY").ok().filter(|key| !key.is_empty()))?;
+    // A wrong address or key is told before the first message is written.
+    let (status, models) = server.ask("/v1/models", None, Duration::from_secs(10))?;
+    if status == 401 || status == 403 { return Err(format!("{}. The key comes from RATTLENODE_API_KEY", message_of(&models).unwrap_or_else(|| String::from("the server wants a key")))); }
+    if std::io::stdin().is_terminal() {
+        let first = at(&models, &["data"]).and_then(|own| text_at(own, &["0", "id"]));
+        let own = name.map(String::from).or(first).unwrap_or_else(|| String::from("the model"));
+        eprintln!("{} at {}. /new begins another conversation, /back takes the last question back, and /quit ends", safe(&own, true), server.shown());
+    }
+    let mut fixed = format!("\"model\":{}", serve::quoted(name.unwrap_or("default")));
+    if let Some(most) = most { fixed.push_str(&format!(",\"max_tokens\":{most}")); }
+    if let Some(effort) = effort { fixed.push_str(&format!(",\"reasoning_effort\":\"{effort}\"")); }
+    talk(&mut Remote { server, fixed, system, turns: Vec::new() }, None);
+    Ok(())
+}

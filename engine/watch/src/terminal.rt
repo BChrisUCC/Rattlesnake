@@ -1,0 +1,55 @@
+#![dialect(Rust)]
+//! The terminal for the line editor of a chat. However the program ends, the part in C gives the terminal back as it was.
+
+use std::io::IsTerminal;
+
+mod shim {
+    unsafe extern "C" {
+        pub safe fn terminal_ready() -> u32;
+        pub safe fn terminal_raw() -> u32;
+        pub safe fn terminal_usual() -> u32;
+        pub safe fn terminal_keys(to: &mut [u8], wait: i32) -> i32;
+        pub safe fn terminal_size() -> u32;
+        pub safe fn terminal_answers(is_on: u32) -> u32;
+        pub safe fn terminal_stops() -> u32;
+    }
+}
+
+/// Whether lines can be edited: a person types and sees what is typed, in a terminal that can move its cursor.
+#[unconfined]
+pub fn can_edit() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal() && std::env::var("TERM").map_or(true, |own| own != "dumb") && shim::terminal_ready() == 0
+}
+
+/// From now on, each key comes as it is pressed. False if Linux refuses.
+pub fn begin() -> bool { shim::terminal_raw() == 0 }
+
+/// The terminal is as before `begin`.
+pub fn end() { shim::terminal_usual(); }
+
+pub enum Keys {
+    Some(usize),
+    /// Nothing came in time.
+    None,
+    Over,
+}
+
+/// Waits for keys, for so many milliseconds or for as long as it takes.
+pub fn keys(to: &mut [u8], most: Option<i32>) -> Keys {
+    match shim::terminal_keys(to, most.unwrap_or(-1)) {
+        0 => Keys::Over,
+        count if count < 0 => Keys::None,
+        count => Keys::Some((count as usize).min(to.len())),
+    }
+}
+
+/// The columns and lines of the terminal.
+pub fn size() -> (usize, usize) {
+    match shim::terminal_size() { 0 => (80, 24), size => ((size & 0xffff) as usize, (size >> 16) as usize) }
+}
+
+/// While an answer is written, Ctrl+C is only noted. Only after `can_edit` was true.
+pub fn answers(is_on: bool) { shim::terminal_answers(is_on as u32); }
+
+/// Whether Ctrl+C came since the answer began.
+pub fn is_stopped() -> bool { shim::terminal_stops() != 0 }

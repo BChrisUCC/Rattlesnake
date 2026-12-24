@@ -1,6 +1,7 @@
 /* The report of a crash. A panic ends the program with SIGILL and runs no destructor, and a bad index doesn't even call the panic's hook, so
    the report is written while that signal is handled. Everything it needs is copied here before, and it only makes calls that are allowed then. */
 #define _GNU_SOURCE
+#include "terminal.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <link.h>
@@ -214,6 +215,7 @@ static size_t report(char *path, size_t room, int signal, uintptr_t at, uintptr_
 static void on_crash(int signal, siginfo_t *what, void *context) {
     (void)what;
     static char path[FOLDER + 128];
+    terminal_restore();
     if (!atomic_exchange(&busy, 1)) {
         if (report(path, sizeof path, signal, (uintptr_t)((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP], (uintptr_t)((ucontext_t *)context)->uc_mcontext.gregs[REG_RSP])) {
             say(2, "the program crashed. A report without any prompt is in ");

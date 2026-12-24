@@ -2,14 +2,19 @@
 #![dialect(Rust)]
 //! `rattlenode`: answers one prompt, or serves OpenAI's and Anthropic's interfaces on this computer.
 
+mod remote;
+mod talk;
+
 use cards::{Engine, Kept, MuseGlimmer, NemoChonk, Place, Qwen4, Split, Wish};
 use chat::{Effort, Message, Role};
 use compute::Workers;
 use host::{HostMuseGlimmer, HostNemoChonk, HostQwen4};
 use planner::Plan;
 use sampling::{Nudges, Settings};
-use serve::{Constraint, Disk, Draft, Embeds, Ranks, End, Event, Eyes, Family, Job, Keeping, Limits, Looker, Numbers, Order, Output, Piece, Seen, Speaker, Tower, TextsAsk, ToolSpec, Wanted, Wishes, Work, events, listen, work_with_draft};
+use serve::{Constraint, Disk, Draft, Embeds, Ranks, End, Event, Eyes, Family, Job, Keeping, Limits, Looker, Next, Numbers, Order, Output, Piece, Seen, Speaker, Tower, TextsAsk, ToolSpec, Wanted, Wishes, Work, events, listen, work_with_draft};
 use shards::Files;
+use talk::{Partner, Screen, talk};
+use watch::terminal::is_stopped;
 use watch::{Level, LogFile};
 use std::io::{IsTerminal, Read, Write};
 use std::net::TcpListener;
@@ -30,6 +35,8 @@ rattlenode check MODEL.gguf                      reads all weights and looks for
 rattlenode setup PROGRAM [ADDRESS [NAME]]        prints the settings with which a coding program uses the server. The longest text comes from
                                                  the server if it runs, or from --ctx-size N. With --check, it tries the server instead:
                                                  a question, a call of a tool and a stream, in the form that the program uses
+rattlenode chat [ADDRESS [NAME]]                 talks with the model of a server that runs already on this computer (default 127.0.0.1:8080), as --chat does.
+                                                 It takes --system, -n and --think, and the key from RATTLENODE_API_KEY
 rattlenode service [options]                     prints a systemd unit that runs the server with these options
 rattlenode completion bash|zsh|fish              prints a script that completes the options in a shell
 
@@ -37,7 +44,8 @@ rattlenode completion bash|zsh|fish              prints a script that completes 
   -p, --prompt TEXT       the user's message
   -f, --file FILE         the message, or what follows after that of -p, from a file. Without -p and -f, it comes from a pipe
       --chat              a conversation: a message for each line, or for several that end with \\ but the last. /new begins
-                          another one, and /quit or Ctrl-D ends it. -p gives the first message
+                          another one, /back takes back the last question and its answer, and /quit or Ctrl-D ends it. -p gives the first
+                          message. In a terminal, lines can be edited, the key up brings earlier ones, and Ctrl+C ends only the answer
       --system TEXT       a system message before it
       --raw               continues the prompt as plain text, without the chat format
   -n, --predict N         the most tokens to write (default 1024)
@@ -484,7 +492,7 @@ fn set_up(words: &[String]) -> Result<String, String> {
     aids::setup(tool, address, model, has_key, context)
 }
 
-/// The words that can stand first. They print something and need no model in memory.
+/// The words that can stand first. They need no model in memory, and all but `chat` only print something.
 #[unconfined]
 fn aid(words: &[String]) {
     let Some(first) = words.first() else { return };
@@ -496,6 +504,7 @@ fn aid(words: &[String]) {
         "check" => aids::check_weights(&aids::shards(&one("a model file")), |line| eprintln!("{line}")),
         "completion" => aids::completion(&one("bash, zsh or fish"), HELP),
         "setup" => set_up(&words[1..]),
+        "chat" => remote::chat(&words[1..]).map(|()| std::process::exit(0)),
         "service" => match std::env::current_exe() {
             Ok(program) => aids::service(&program.to_string_lossy(), &words[1..]),
             Err(error) => Err(format!("the program's own path isn't known: {error}")),
@@ -989,13 +998,16 @@ impl Talker {
         let _ = self.jobs.send(Work::Answer(Job { wishes: Wishes { reuses: options.chats || options.prompt_cache.is_some(), ..Wishes::default() }, constraint, nudges, limits, extra: self.speaker.extra.clone(), seen, ..Job::new(tokens, self.settings, seed, most, ends, events) }));
         let mut output = Output::new(&self.speaker, options.stops.clone(), thinking, !options.raw, tools, true, "cli");
         let (mut thoughts, mut text) = (String::new(), String::new());
-        // The thoughts go to standard error, so that standard output has only the answer. In a terminal they are pale.
-        let (is_shown, is_pale) = (std::io::stdout().is_terminal(), std::io::stderr().is_terminal());
-        let mut in_thoughts = false;
-        // A model shall not steer the terminal.
-        let safe = |text: &str, is_terminal: bool| if is_terminal { text.replace('\u{1b}', "\u{241b}") } else { String::from(text) };
+        let mut screen = Screen::new();
         loop {
-            let (pieces, end) = match heard.next() {
+            // Dropping `heard` ends the writing.
+            if is_stopped() {
+                screen.end();
+                eprintln!("(stopped)");
+                return Ok((thoughts, text));
+            }
+            let event = match heard.next_within(Duration::from_millis(200)) { Next::Event(event) => Some(event), Next::Nothing => continue, Next::Over => None };
+            let (pieces, end) = match event {
                 None => return Err(String::from("the engine has stopped")),
                 Some(Event::Known(_) | Event::Reading { .. } | Event::Scored(_)) => continue,
                 Some(Event::Token(token, _)) => (output.push(token), None),
@@ -1003,18 +1015,14 @@ impl Talker {
                 Some(Event::Failed(message)) => return Err(message),
             };
             for piece in pieces {
-                let is_thought = matches!(piece, Piece::Thought(_));
-                if is_thought != in_thoughts {
-                    in_thoughts = is_thought;
-                    if is_pale { eprint!("{}", if is_thought { "\u{1b}[2m" } else { "\u{1b}[0m\n\n" }); }
-                }
+                screen.turn(matches!(piece, Piece::Thought(_)));
                 match piece {
                     Piece::Thought(part) => {
-                        eprint!("{}", safe(&part, is_pale));
+                        screen.show(true, &part);
                         thoughts.push_str(&part);
                     }
                     Piece::Text(part) => {
-                        print!("{}", safe(&part, is_shown));
+                        screen.show(false, &part);
                         text.push_str(&part);
                     }
                     Piece::ToolStart { name, .. } => print!("{{\"name\":{},\"arguments\":", serve::quoted(&name)),
@@ -1024,8 +1032,7 @@ impl Talker {
                 let _ = std::io::stdout().flush();
             }
             if end.is_some() || output.stopped.is_some() {
-                if in_thoughts && is_pale { eprint!("\u{1b}[0m"); }
-                println!();
+                screen.end();
                 if end == Some(End::Full) { eprintln!("(stopped after the most tokens, see -n)"); }
                 return Ok((thoughts, text));
             }
@@ -1033,89 +1040,90 @@ impl Talker {
     }
 }
 
-/// The next message of a conversation, or nothing at the end of the input. A line that ends with a backslash goes on in the next.
-#[unconfined]
-fn next_message(shows: bool) -> Option<String> {
-    let mut all = String::new();
-    loop {
-        if shows { eprint!("{}", if all.is_empty() { "\n> " } else { ". " }); }
-        let mut line = String::new();
-        match std::io::stdin().read_line(&mut line) {
-            Ok(0) => return if all.is_empty() { None } else { Some(all) },
-            Ok(_) => {}
-            Err(_) => {
-                eprintln!("(that wasn't text)");
-                continue;
+/// A question of a conversation, and how things were before it.
+struct Turn {
+    question: String,
+    images: Vec<String>,
+    messages: usize,
+    seen: usize,
+}
+
+/// The conversation with the model in this program.
+struct Local<'a> {
+    talker: &'a Talker,
+    messages: Vec<Message>,
+    /// For the next message.
+    images: Vec<String>,
+    /// All pictures of the conversation.
+    seen: Vec<Seen>,
+    turns: Vec<Turn>,
+    asked: u64,
+}
+
+impl Local<'_> {
+    fn back_to(&mut self, turn: &Turn) {
+        self.messages.truncate(turn.messages);
+        self.seen.truncate(turn.seen);
+    }
+}
+
+impl Partner for Local<'_> {
+    #[unconfined]
+    fn ask(&mut self, text: &str) {
+        let (speaker, options) = (&self.talker.speaker, &self.talker.options);
+        let turn = Turn { question: String::from(text), images: std::mem::take(&mut self.images), messages: self.messages.len(), seen: self.seen.len() };
+        let mut own = message(Role::User, text);
+        if let Err(error) = add_images(speaker, &turn.images, &mut own, &mut self.seen) {
+            eprintln!("({error})");
+            return self.back_to(&turn);
+        }
+        self.messages.push(own);
+        let tokens = match speaker.conversation(&self.messages, &[], options.effort, false, None) { Ok(tokens) => tokens, Err(error) => stop(&error) };
+        if tokens.len() >= options.context {
+            eprintln!("(no room: the conversation has {} tokens, and the context {}. Without the last message it goes on, and /new begins another)", tokens.len(), options.context);
+            return self.back_to(&turn);
+        }
+        self.asked += 1;
+        match self.talker.answer(tokens, self.seen.clone(), Constraint::none(), Vec::new(), self.talker.seed.wrapping_add(self.asked)) {
+            // Ctrl+C came before anything was written.
+            Ok((thoughts, text)) if thoughts.is_empty() && text.is_empty() && is_stopped() => self.back_to(&turn),
+            Ok((thoughts, text)) => {
+                let mut own = message(Role::Assistant, &text);
+                own.reasoning = thoughts;
+                self.messages.push(own);
+                self.turns.push(turn);
+            }
+            Err(error) => {
+                eprintln!("(that failed: {error})");
+                self.back_to(&turn);
             }
         }
-        let line = line.trim_end_matches(|letter| letter == '\n' || letter == '\r');
-        match line.strip_suffix('\\') {
-            Some(start) => {
-                all.push_str(start);
-                all.push('\n');
-            }
-            None => {
-                all.push_str(line);
-                return Some(all);
-            }
-        }
+    }
+
+    fn forget(&mut self) {
+        self.messages.retain(|own| own.role == Role::System);
+        self.images.clear();
+        self.seen.clear();
+        self.turns.clear();
+    }
+
+    fn take_back(&mut self) -> Option<String> {
+        let turn = self.turns.pop()?;
+        self.back_to(&turn);
+        self.images.splice(0..0, turn.images);
+        Some(turn.question)
+    }
+
+    #[unconfined]
+    fn image(&mut self, path: &str) {
+        self.images.push(String::from(path));
+        eprintln!("({} for the next message)", if self.images.len() == 1 { String::from("a picture") } else { format!("{} pictures", self.images.len()) });
     }
 }
 
 #[unconfined]
 fn converse(talker: &Talker) {
     let options = &talker.options;
-    let system: Vec<Message> = options.system.iter().map(|text| message(Role::System, text)).collect();
-    let shows = std::io::stdin().is_terminal();
-    let mut messages = system.clone();
-    let mut first = options.prompt.clone();
-    let mut asked = 0;
-    let mut images = options.images.clone();
-    // All pictures of the conversation.
-    let mut seen = Vec::new();
-    loop {
-        let Some(text) = first.take().or_else(|| next_message(shows)) else { break };
-        match text.trim() {
-            "" => continue,
-            "/quit" | "/exit" => break,
-            "/new" => {
-                messages = system.clone();
-                images.clear();
-                seen.clear();
-                eprintln!("(a new conversation)");
-                continue;
-            }
-            other => if let Some(path) = other.strip_prefix("/image ") {
-                images.push(String::from(path.trim()));
-                eprintln!("({} for the next message)", if images.len() == 1 { String::from("a picture") } else { format!("{} pictures", images.len()) });
-                continue;
-            },
-        }
-        let mut own = message(Role::User, &text);
-        let added = add_images(&talker.speaker, &images, &mut own, &mut seen);
-        images.clear();
-        if let Err(error) = added {
-            eprintln!("({error})");
-            continue;
-        }
-        messages.push(own);
-        let tokens = match talker.speaker.conversation(&messages, &[], options.effort, false, None) { Ok(tokens) => tokens, Err(error) => stop(&error) };
-        if tokens.len() >= options.context {
-            eprintln!("(no room: the conversation has {} tokens, and the context {}. Without the last message it goes on, and /new begins another)", tokens.len(), options.context);
-            messages.pop();
-            continue;
-        }
-        asked += 1;
-        match talker.answer(tokens, seen.clone(), Constraint::none(), Vec::new(), talker.seed.wrapping_add(asked)) {
-            Ok((thoughts, text)) => {
-                let mut own = message(Role::Assistant, &text);
-                own.reasoning = thoughts;
-                messages.push(own);
-            }
-            Err(error) => {
-                eprintln!("(that failed: {error})");
-                messages.pop();
-            }
-        }
-    }
+    let messages = options.system.iter().map(|text| message(Role::System, text)).collect();
+    talk(&mut Local { talker, messages, images: options.images.clone(), seen: Vec::new(), turns: Vec::new(), asked: 0 }, options.prompt.clone());
 }

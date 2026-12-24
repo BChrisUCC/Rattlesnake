@@ -1,0 +1,163 @@
+//! A conversation in the terminal: the user's messages, the commands, and how an answer is shown. Who answers is a `Partner`.
+
+use aids::{Editor, Key, Keyboard, Step};
+use std::collections::VecDeque;
+use std::io::{IsTerminal, Write};
+use watch::terminal::{self, Keys};
+
+pub trait Partner {
+    /// Answers a message, and shows the answer. If that fails, the conversation goes on without the message.
+    fn ask(&mut self, text: &str);
+    /// Begins another conversation.
+    fn forget(&mut self);
+    /// Takes the last message and its answer out of the conversation, and gives the message.
+    fn take_back(&mut self) -> Option<String>;
+    /// Adds a picture to the next message.
+    fn image(&mut self, path: &str);
+}
+
+/// A model shall not steer the terminal.
+pub fn safe(text: &str, is_terminal: bool) -> String { if is_terminal { text.replace('\u{1b}', "\u{241b}") } else { String::from(text) } }
+
+/// Shows an answer. The thoughts go to standard error, so that standard output has only the answer. In a terminal they are pale.
+pub struct Screen {
+    is_shown: bool,
+    is_pale: bool,
+    in_thoughts: bool,
+    pub has_any: bool,
+}
+
+impl Screen {
+    #[unconfined]
+    pub fn new() -> Screen { Screen { is_shown: std::io::stdout().is_terminal(), is_pale: std::io::stderr().is_terminal(), in_thoughts: false, has_any: false } }
+
+    /// Says whether thoughts or text come next.
+    #[unconfined]
+    pub fn turn(&mut self, is_thought: bool) {
+        self.has_any = true;
+        if is_thought == self.in_thoughts { return; }
+        self.in_thoughts = is_thought;
+        if self.is_pale { eprint!("{}", if is_thought { "\u{1b}[2m" } else { "\u{1b}[0m\n\n" }); }
+    }
+
+    #[unconfined]
+    pub fn show(&mut self, is_thought: bool, part: &str) {
+        self.turn(is_thought);
+        if is_thought { eprint!("{}", safe(part, self.is_pale)); } else { print!("{}", safe(part, self.is_shown)); }
+        let _ = std::io::stdout().flush();
+    }
+
+    #[unconfined]
+    pub fn end(&mut self) {
+        if self.in_thoughts && self.is_pale { eprint!("\u{1b}[0m"); }
+        println!();
+    }
+}
+
+/// The next message of a conversation, or nothing at the end of the input. A line that ends with a backslash goes on in the next.
+#[unconfined]
+fn next_line(shows: bool) -> Option<String> {
+    let mut all = String::new();
+    loop {
+        if shows { eprint!("{}", if all.is_empty() { "\n> " } else { ". " }); }
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) => return if all.is_empty() { None } else { Some(all) },
+            Ok(_) => {}
+            Err(_) => {
+                eprintln!("(that wasn't text)");
+                continue;
+            }
+        }
+        let line = line.trim_end_matches(|letter| letter == '\n' || letter == '\r');
+        match line.strip_suffix('\\') {
+            Some(start) => {
+                all.push_str(start);
+                all.push('\n');
+            }
+            None => {
+                all.push_str(line);
+                return Some(all);
+            }
+        }
+    }
+}
+
+/// Where the messages come from: the line editor in a terminal, or plain lines.
+struct Input {
+    edits: bool,
+    editor: Editor,
+    keyboard: Keyboard,
+    /// Keys that came after the end of a message.
+    waiting: VecDeque<Key>,
+}
+
+impl Input {
+    /// The next message. In a terminal it begins with `text`, which the user can change.
+    #[unconfined]
+    fn next(&mut self, text: &str) -> Option<String> {
+        if !self.edits || !terminal::begin() { return next_line(std::io::stdin().is_terminal()); }
+        eprint!("\n> ");
+        self.editor.start(text);
+        if !text.is_empty() { eprint!("{}", self.editor.draw(terminal::size())); }
+        let mut part = [0u8; 4096];
+        let out = 'all: loop {
+            let has_new = !self.waiting.is_empty();
+            while let Some(key) = self.waiting.pop_front() {
+                match self.editor.press(key) {
+                    Step::More => {}
+                    Step::Done(text) => break 'all Some(text),
+                    Step::Over => break 'all None,
+                }
+            }
+            if has_new { eprint!("{}", self.editor.draw(terminal::size())); }
+            match terminal::keys(&mut part, if self.keyboard.has_begun() { Some(100) } else { None }) {
+                Keys::Some(count) => self.waiting.extend(self.keyboard.add(&part[..count])),
+                Keys::None => self.keyboard.give_up(),
+                Keys::Over => break None,
+            }
+        };
+        eprint!("{}", self.editor.close(terminal::size()));
+        terminal::end();
+        out
+    }
+}
+
+/// Talks until the user ends it. `first` is a message that is there already.
+#[unconfined]
+pub fn talk(partner: &mut dyn Partner, mut first: Option<String>) {
+    let mut input = Input { edits: terminal::can_edit(), editor: Editor::default(), keyboard: Keyboard::default(), waiting: VecDeque::new() };
+    if let Some(text) = &first { input.editor.remember(text); }
+    let mut again = String::new();
+    loop {
+        let Some(text) = first.take().or_else(|| input.next(&std::mem::take(&mut again))) else { break };
+        match text.trim() {
+            "" => continue,
+            "/quit" | "/exit" => break,
+            "/new" => {
+                partner.forget();
+                eprintln!("(a new conversation)");
+                continue;
+            }
+            "/back" => {
+                match partner.take_back() {
+                    None => eprintln!("(nothing to take back)"),
+                    Some(text) if input.edits => {
+                        eprintln!("(taken back)");
+                        again = text;
+                    }
+                    Some(text) => eprintln!("(taken back: {text})"),
+                }
+                continue;
+            }
+            other => if let Some(path) = other.strip_prefix("/image ") {
+                partner.image(path.trim());
+                continue;
+            },
+        }
+        // Ctrl+C ends the answer, not the program.
+        if input.edits { terminal::answers(true); }
+        partner.ask(&text);
+        if input.edits { terminal::answers(false); }
+    }
+}
