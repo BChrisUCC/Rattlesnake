@@ -1,0 +1,258 @@
+#![dialect(Rust)]
+//! Completion scripts, made from the program's help, so that a new flag is in them without anyone's doing.
+//!
+//! What the help has to keep to: a line of flags is indented less than the text, the flags end at two spaces, a flag without a
+//! word for its value and alone on its line takes none, and words to choose from stand as a list at the start of a part of
+//! the text.
+
+/// What may follow a flag.
+#[derive(Clone, PartialEq)]
+enum Value {
+    None,
+    File,
+    Folder,
+    Words(Vec<String>),
+    /// Anything, which nothing can suggest.
+    Free,
+}
+
+struct Flag {
+    names: Vec<String>,
+    /// The word for the value in the help, such as `FILE`, or nothing.
+    word: String,
+    value: Value,
+    about: String,
+}
+
+/// Characters that mean nothing to any of the three shells inside quotes.
+fn plain(text: &str, more: &str) -> bool {
+    !text.is_empty() && text.chars().all(|one| one.is_ascii_alphanumeric() || more.contains(one))
+}
+
+/// The words that a flag's text lists, as in `auto, cuda or cpu` or `none, ngram: ..., or model: ...`.
+fn words_of(about: &str) -> Vec<String> {
+    let mut text = String::from(about);
+    while let Some(open) = text.find(" (default") {
+        let Some(close) = text[open..].find(')') else { break };
+        text.replace_range(open..open + close + 1, "");
+    }
+    // A list such as `a;b;c` is one word of the text.
+    if let Some(list) = text.split_whitespace().find(|word| word.matches(';').count() > 1) {
+        return list.split(';').filter(|word| plain(word, "_-.")).map(String::from).collect();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for part in text.replace(": ", "\n").replace(". ", "\n").replace(", ", "\n").replace(" or ", "\n").lines() {
+        let word = part.trim().strip_prefix("or ").unwrap_or(part.trim()).trim_end_matches(['.', ':', ',']);
+        // Numbers are ranges and defaults, but an address has a colon or two dots.
+        let number = word.parse::<f64>().is_ok();
+        if plain(word, "_-.:") && !number && !out.iter().any(|other| other == word) {
+            out.push(String::from(word));
+        }
+    }
+    if out.len() < 2 { Vec::new() } else { out }
+}
+
+/// The flags at the start of a line, whether a comma leaves them open, the word for their value, and the text after them. The
+/// text may follow after one space only.
+fn spec(line: &str) -> (Vec<String>, bool, String, &str) {
+    let mut names = Vec::new();
+    let mut rest = line;
+    loop {
+        let (part, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let name = part.trim_end_matches(',');
+        if !name.starts_with('-') || !plain(name, "-_") {
+            return (names, false, String::new(), rest);
+        }
+        names.push(String::from(name));
+        rest = after.trim_start();
+        if !part.ends_with(',') {
+            break;
+        }
+        if rest.is_empty() {
+            return (names, true, String::new(), rest);
+        }
+    }
+    let (part, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    if plain(part, "_-") && part.chars().all(|one| !one.is_ascii_lowercase()) {
+        (names, false, String::from(part), after.trim_start())
+    } else {
+        (names, false, String::new(), rest)
+    }
+}
+
+fn flags(help: &str) -> Vec<Flag> {
+    // Each flag line with the lines of text after it. A group may go on over two lines.
+    let mut found: Vec<(Vec<String>, String, String)> = Vec::new();
+    let mut open = false;
+    for line in help.lines() {
+        let indent = line.len() - line.trim_start().len();
+        let line = line.trim();
+        if indent < 10 && line.starts_with('-') {
+            let (names, goes_on, word, about) = spec(line);
+            match found.last_mut() {
+                Some(last) if open => {
+                    last.0.extend(names);
+                    last.1 = word;
+                    last.2.push_str(about);
+                }
+                _ => found.push((names, word, String::from(about))),
+            }
+            open = goes_on;
+        } else if indent >= 10 && !line.is_empty() {
+            if let Some(last) = found.last_mut() {
+                if !last.2.is_empty() {
+                    last.2.push(' ');
+                }
+                last.2.push_str(line);
+            }
+        }
+    }
+    let mut out = vec![Flag { names: vec![String::from("-h"), String::from("--help")], word: String::new(), value: Value::None, about: String::from("shows the help") }];
+    for (names, word, about) in found {
+        // `-m, --model` is one flag with two names. `--temp, --top-k` are two flags that share a text.
+        let short = names.iter().any(|name| !name.starts_with("--"));
+        let each = if short { vec![names] } else { names.into_iter().map(|name| vec![name]).collect::<Vec<_>>() };
+        let grouped = each.len() > 1;
+        for names in each {
+            if names.is_empty() || names.iter().any(|name| name == "--help") {
+                continue;
+            }
+            let value = match word.as_str() {
+                "" if !grouped => Value::None,
+                "FILE" => Value::File,
+                "FOLDER" | "DIR" => Value::Folder,
+                // `F` is a file too where the text says so.
+                "F" if about.contains("file") => Value::File,
+                _ => {
+                    // Flags that share a text without a word for their values share no list either.
+                    let words = if word.is_empty() { Vec::new() } else { words_of(&about) };
+                    if words.is_empty() { Value::Free } else { Value::Words(words) }
+                }
+            };
+            out.push(Flag { names, word: word.clone(), value, about: short_about(&about) });
+        }
+    }
+    out
+}
+
+/// The first sentence, cut to what a list of completions can show.
+fn short_about(about: &str) -> String {
+    let first = about.split(". ").next().unwrap_or("").trim_end_matches('.');
+    let mut out = String::new();
+    for word in first.split_whitespace() {
+        if out.len() + word.len() > 72 {
+            out.push_str(" ...");
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out.chars().filter(|one| !one.is_control()).collect()
+}
+
+fn bash(name: &str, flags: &[Flag]) -> String {
+    let function = name.replace(['-', '.'], "_");
+    let names = |wanted: &dyn Fn(&Value) -> bool| {
+        flags.iter().filter(|flag| wanted(&flag.value)).flat_map(|flag| flag.names.iter().cloned()).collect::<Vec<String>>()
+    };
+    let mut out = format!(
+        "# bash completion for {name}. Load it with `source`, or save it as ~/.local/share/bash-completion/completions/{name}\n\
+         _{function}() {{\n    local cur=${{COMP_WORDS[COMP_CWORD]}} prev=\"\"\n    ((COMP_CWORD > 0)) && prev=${{COMP_WORDS[COMP_CWORD-1]}}\n    COMPREPLY=()\n    case $prev in\n"
+    );
+    for (value, choose) in [(Value::File, "-f"), (Value::Folder, "-d")] {
+        let those = names(&|own| *own == value);
+        if !those.is_empty() {
+            out.push_str(&format!(
+                "        {})\n            compopt -o filenames 2>/dev/null\n            mapfile -t COMPREPLY < <(compgen {choose} -- \"$cur\")\n            return ;;\n",
+                those.join("|")
+            ));
+        }
+    }
+    for flag in flags {
+        if let Value::Words(words) = &flag.value {
+            out.push_str(&format!(
+                "        {})\n            mapfile -t COMPREPLY < <(compgen -W '{}' -- \"$cur\")\n            return ;;\n",
+                flag.names.join("|"),
+                words.join(" ")
+            ));
+        }
+    }
+    let free = names(&|own| *own == Value::Free);
+    if !free.is_empty() {
+        out.push_str(&format!("        {})\n            return ;;\n", free.join("|")));
+    }
+    out.push_str(&format!(
+        "    esac\n    mapfile -t COMPREPLY < <(compgen -W '{}' -- \"$cur\")\n}}\ncomplete -F _{function} {name}\n",
+        names(&|_| true).join(" ")
+    ));
+    out
+}
+
+/// For a single-quoted argument of `_arguments`, where brackets and colons have meanings of their own.
+fn zsh_text(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('[', "\\[").replace(']', "\\]").replace(':', "\\:").replace('\'', "'\\''")
+}
+
+fn zsh(name: &str, flags: &[Flag]) -> String {
+    let function = name.replace(['-', '.'], "_");
+    let mut out = format!(
+        "#compdef {name}\n# zsh completion for {name}. Save it as _{name} in a folder of $fpath, or load it with `source` after compinit.\n\
+         _{function}() {{\n    _arguments -S"
+    );
+    for flag in flags {
+        for one in &flag.names {
+            let word = if flag.word.is_empty() { "value" } else { flag.word.as_str() };
+            let then = match &flag.value {
+                Value::None => String::new(),
+                Value::File => format!(":{word}:_files"),
+                Value::Folder => format!(":{word}:_files -/"),
+                Value::Words(words) => format!(":{word}:({})", words.iter().map(|word| word.replace(':', "\\:")).collect::<Vec<_>>().join(" ")),
+                Value::Free => format!(":{word}: "),
+            };
+            out.push_str(&format!(" \\\n        '*{one}[{}]{then}'", zsh_text(&flag.about)));
+        }
+    }
+    out.push_str(&format!(
+        "\n}}\nif [[ $funcstack[1] == _{name} ]]; then\n    _{function} \"$@\"\nelse\n    compdef _{function} {name}\nfi\n"
+    ));
+    out
+}
+
+fn fish(name: &str, flags: &[Flag]) -> String {
+    let mut out = format!("# fish completion for {name}. Save it as ~/.config/fish/completions/{name}.fish\ncomplete -c {name} -f\n");
+    for flag in flags {
+        out.push_str(&format!("complete -c {name}"));
+        for one in &flag.names {
+            match one.strip_prefix("--") {
+                Some(long) => out.push_str(&format!(" -l {long}")),
+                None => out.push_str(&format!(" -s {}", one.trim_start_matches('-'))),
+            }
+        }
+        match &flag.value {
+            Value::None => {}
+            Value::File => out.push_str(" -r -F"),
+            Value::Folder => out.push_str(" -x -a '(__fish_complete_directories)'"),
+            Value::Words(words) => out.push_str(&format!(" -x -a '{}'", words.join(" "))),
+            Value::Free => out.push_str(" -x"),
+        }
+        out.push_str(&format!(" -d '{}'\n", flag.about.replace('\\', "\\\\").replace('\'', "\\'")));
+    }
+    out
+}
+
+/// The script for `shell` (bash, zsh or fish), from the program's help. The program's name is the help's first word.
+pub fn completion(shell: &str, help: &str) -> Result<String, String> {
+    let name = help.split_whitespace().next().unwrap_or("");
+    if !plain(name, "-_.") {
+        return Err(String::from("the help doesn't begin with the program's name"));
+    }
+    let flags = flags(help);
+    match shell {
+        "bash" => Ok(bash(name, &flags)),
+        "zsh" => Ok(zsh(name, &flags)),
+        "fish" => Ok(fish(name, &flags)),
+        other => Err(format!("`{other}` isn't a shell that this knows: bash, zsh or fish")),
+    }
+}

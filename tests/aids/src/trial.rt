@@ -3,7 +3,7 @@
 //! `trial DIR` checks each aid with files that it writes into DIR, and ends with 0 if all is right. `trial DIR weights FILE`
 //! checks the weights of a model, and `trial DIR show TOPIC [WORDS]` prints what an aid says.
 
-use aids::{check_weights, model, shards};
+use aids::{check_weights, completion, model, shards};
 
 /// A tensor of a made file: its name, its type, the numbers in its one row, and its bytes.
 struct Made {
@@ -136,6 +136,43 @@ fn models(dir: &str) {
     println!("model: ok");
 }
 
+/// The program's help as its source has it: a `\` at the end of a line joins it to the next one, and `\\` is one.
+fn help(source: &str) -> String {
+    let text = std::fs::read_to_string(source).unwrap();
+    let start = text.find("const HELP: &str = \"").unwrap();
+    let text = &text[start..];
+    let text = &text[text.find('\n').unwrap() + 1..];
+    text[..text.find("\n\";").unwrap() + 1].replace("\\\\", "\\")
+}
+
+/// The scripts are made here and checked by the shells themselves, which the caller runs on the files.
+fn completions(dir: &str, source: &str) {
+    let help = help(source);
+    for shell in ["bash", "zsh", "fish"] {
+        let script = completion(shell, &help).unwrap();
+        // Each flag that the help names at the start of a line is in the script.
+        for line in help.lines().filter(|line| line.trim_start().starts_with('-') && line.len() - line.trim_start().len() < 10) {
+            for word in line.trim_start().split("  ").next().unwrap().split_whitespace() {
+                let flag = word.trim_end_matches(',');
+                if let Some(long) = flag.strip_prefix("--") {
+                    let written = if shell == "fish" { format!("-l {long}") } else { String::from(flag) };
+                    assert!(script.contains(&written), "{shell} lacks {flag}");
+                }
+            }
+        }
+        write(&format!("{dir}/completion.{shell}"), script.as_bytes());
+    }
+    let script = completion("bash", &help).unwrap();
+    for words in ["'none ngram model'", "'auto cuda cpu'", "'off low medium high max'", "'f32 f16 q8_0'", "'unused fewest'", "'all-fast fast any'", "'127.0.0.1 ::1 localhost'"] {
+        assert!(script.contains(words), "no {words}");
+    }
+    let cases = |kind: &str| script.split("case $prev in").nth(1).unwrap().split(&format!("compgen {kind} --")).next().unwrap().to_string();
+    assert!(cases("-f").contains("|--prompt-cache|") && cases("-d").contains("--save-chats|--cache-disk)"), "files and folders");
+    assert!(script.matches("-p|--prompt").count() == 1 && !script.contains(" -p --cache-disk"), "a flag in a text isn't one");
+    assert!(completion("tcsh", &help).is_err());
+    println!("completion: ok");
+}
+
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let dir = words.first().expect("trial DIR");
@@ -154,7 +191,11 @@ fn main() {
             let paths: Vec<String> = words[3..].iter().flat_map(|path| shards(path)).collect();
             print!("{}", model(&paths).unwrap_or_else(|why| why));
         }
+        Some("show") if words.get(2).map(|word| word.as_str()) == Some("completion") => {
+            print!("{}", completion(&words[3], &help(&words[4])).unwrap());
+        }
         _ => {
+            completions(dir, words.get(1).expect("trial DIR app/src/main.rt"));
             weights(dir);
             models(dir);
         }
