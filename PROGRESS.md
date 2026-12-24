@@ -982,3 +982,12 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
 - **Built:** `sight_attend` again: 32 queries of a head share 32 keys at a time. `tensor_halves` in `tensor.cu`: BF16 and F16 on Tensor Cores, 4.4 against 2.1 thousand billion products/s. An input is the sum of three BF16 or two F16 numbers.
 - **Result** (3060 Ti, P100): NemoChonk 8.7 to 2.7 s and 8.9 to 7.4; Muse Glimmer 5.9 to 2.6 and 8.0 to 5.9; Qwen4 2.1 to 0.7 and 3.1 to 2.5. On the P100, attention still takes about half.
 - **Against the official code:** `check_sight.py`, `check_sight_nemochonk.py` and `check_sight_muse_glimmer.py` all ok on both cards. After the last change (32 instead of 64 keys at a time) only `check_sight.py` ran again, on both cards.
+
+### The three models with the new kernels against the published version (2026-12-24)
+- **What:** `main` at `11d3c75` against `features-2026-12-24` at `65068dd`: 3,873 to 4,198 tokens read and 300 written at temperature 0, both cards, context 8,192, the branch with `--no-warmup`.
+- **NemoChonk and Muse Glimmer 1.5:** the same text and the same scores to the last printed digit. Speeds (read, written): 429.9 and 47.7 against 434.6 and 47.3; Muse Glimmer's branch 312.4 and 24.2.
+- **Qwen4:** the same text, but scores differ by 0.0008 on average and 0.054 at most, since 11.7 GB of its experts are Q5_K and IQ4_XS and have new kernels. That is rounding: the program from before these kernels gives scores identical to `main`, and with `RATTLE_TENSOR=0` it differs from itself by 0.0020 on average and 0.091 at most.
+- **Qwen4's speed is unchanged:** 641.0 and 73.1 tokens/s against 639.1 and 72.1.
+- **Also:** `tools/check_planted.sh tokenizer`: 3 bugs refused. `check_ffi.py` 90 of 90, `check_openapi.py` and `check_docs.py` OK.
+- **Trap:** NemoChonk failed to load at first (`TooLarge`), because test outputs in `/tmp` held 23 GB of RAM.
+- **Not run:** perplexity over 10,000 tokens with the new kernels.
