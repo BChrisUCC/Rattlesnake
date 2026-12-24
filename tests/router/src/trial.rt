@@ -1,0 +1,35 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! `trial PROGRAM SETTINGS PORT [IDLE_MILLISECONDS [KEY]]`: the router alone, for tools/check_router.py. It ends once its input is closed.
+
+use router::{Options, serve, settings};
+use std::io::Read;
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let mut next = || args.next().unwrap_or_default();
+    let (program, file, port, idle, key) = (next(), next(), next(), next(), next());
+    let text = std::fs::read_to_string(&file).unwrap();
+    let settings = match settings(&text) {
+        Ok(settings) => settings,
+        Err(what) => {
+            eprintln!("{file}: {what}");
+            std::process::exit(1);
+        }
+    };
+    let listener = TcpListener::bind(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
+    let ending = Arc::new(AtomicBool::new(false));
+    let own = ending.clone();
+    std::thread::spawn(move || {
+        while std::io::stdin().read(&mut [0u8; 64]).is_ok_and(|count| count > 0) {}
+        own.store(true, Ordering::SeqCst);
+    });
+    let idle = idle.parse::<u64>().ok().filter(|idle| *idle > 0).map(Duration::from_millis);
+    let keys = if key.is_empty() { Vec::new() } else { vec![key] };
+    serve(listener, Options { program, host: String::from("127.0.0.1"), port: 0, keys, idle, settings }, ending);
+    eprintln!("ended");
+}

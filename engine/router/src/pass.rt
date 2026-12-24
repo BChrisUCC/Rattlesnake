@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+//! Passes a request on to a model's program, and its answer back.
+
+use crate::keeper::looks;
+use http::{Head, Span, bytes_of, is_word};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+/// How the passing on ended.
+pub enum Passed {
+    /// The answer went back, as far as there was one.
+    Done,
+    /// The client has gone, and the program was told so.
+    Left,
+    /// The program isn't there, so it got nothing of the request.
+    NotReached,
+    /// It got the request, and closed the connection without a word.
+    Silent,
+}
+
+/// Headers that say something about the client's own connection, or that this side sets itself. The client's keys are for the router alone.
+const OWN: [&[u8]; 13] = [
+    b"host", b"origin", b"authorization", b"x-api-key", b"content-type", b"content-length", b"expect", b"connection", b"keep-alive", b"proxy-connection",
+    b"upgrade", b"te", b"trailer",
+];
+/// What `http` takes, less some room.
+const MOST_HEAD: usize = http::MOST_HEAD - 1024;
+const MOST_HEADERS: usize = http::MOST_HEADERS - 8;
+
+/// The head of the request for the program at this port, with a body of this length. `bytes` start with the client's head.
+fn head_for(bytes: &[u8], head: &Head, port: u16, key: &str, length: usize) -> Vec<u8> {
+    let first = &bytes[..head.body.min(bytes.len())];
+    let end = first.iter().position(|&byte| byte == b'\r').unwrap_or(first.len());
+    // The path with what follows a question mark.
+    let target = Span { start: head.path.start, end: first[..end].iter().rposition(|&byte| byte == b' ').unwrap_or(end) };
+    let mut out = Vec::with_capacity(first.len() + 256);
+    out.extend_from_slice(bytes_of(bytes, head.method));
+    out.push(b' ');
+    out.extend_from_slice(bytes_of(bytes, target));
+    out.extend_from_slice(format!(" HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nConnection: close\r\nContent-Length: {length}\r\n").as_bytes());
+    if let Some(kind) = head.kind {
+        out.extend_from_slice(b"Content-Type: ");
+        out.extend_from_slice(bytes_of(bytes, kind));
+        out.extend_from_slice(b"\r\n");
+    }
+    let (mut at, mut count) = (end + 2, 0);
+    while at < first.len() {
+        let end = first[at..].iter().position(|&byte| byte == b'\r').map_or(first.len(), |length| at + length);
+        let colon = first[at..end].iter().position(|&byte| byte == b':').map_or(end, |length| at + length);
+        let name = Span { start: at, end: colon };
+        // The program would refuse a head that is too long. All that it needs is there already.
+        if end > at && !OWN.iter().any(|own| is_word(bytes, name, own)) && count < MOST_HEADERS && out.len() + end - at < MOST_HEAD {
+            out.extend_from_slice(&first[at..end]);
+            out.extend_from_slice(b"\r\n");
+            count += 1;
+        }
+        at = end + 2;
+    }
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+/// Whether the client has closed the connection. After its request it has nothing more to send, so anything else that comes is ignored.
+#[unconfined]
+pub fn has_left(client: &mut TcpStream) -> bool {
+    if client.set_read_timeout(Some(Duration::from_millis(1))).is_err() { return true; }
+    match client.read(&mut [0u8; 256]) {
+        Ok(count) => count == 0,
+        Err(error) => !is_nothing_yet(error.kind()),
+    }
+}
+
+fn is_nothing_yet(kind: ErrorKind) -> bool { matches!(kind, ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) }
+
+/// Sends a request to the program at this port, and gives the answer to the client as it comes. `bytes` are the client's head and the body.
+/// Returning closes the connection, which stops the model.
+#[unconfined]
+pub fn pass_on(client: &mut TcpStream, port: u16, key: &str, bytes: &[u8], head: &Head) -> Passed {
+    let body = bytes.get(head.body..).unwrap_or(&[]);
+    let Ok(mut program) = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(5)) else { return Passed::NotReached };
+    let _ = program.set_nodelay(true);
+    let _ = program.set_write_timeout(Some(Duration::from_secs(30)));
+    if program.set_read_timeout(Some(looks())).is_err() { return Passed::NotReached; }
+    // It may refuse a request before it has read it all. Then its answer counts, so an error here is none yet.
+    let _ = program.write_all(&head_for(bytes, head, port, key, body.len())).and_then(|_| program.write_all(body));
+    let (mut part, mut told, mut looked) = (vec![0u8; 1 << 16], false, Instant::now());
+    loop {
+        if looked.elapsed() >= looks() {
+            if has_left(client) { return Passed::Left; }
+            looked = Instant::now();
+        }
+        match program.read(&mut part) {
+            Ok(count) if count > 0 => {
+                told = true;
+                if client.write_all(&part[..count]).is_err() { return Passed::Left; }
+            }
+            Err(error) if is_nothing_yet(error.kind()) => {}
+            _ => return if told { Passed::Done } else { Passed::Silent },
+        }
+    }
+}

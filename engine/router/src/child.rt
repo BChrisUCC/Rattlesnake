@@ -1,0 +1,204 @@
+#![dialect(Rust)]
+//! The program that runs one model: how it is started, heard and ended.
+
+use std::collections::VecDeque;
+use std::io::{ErrorKind, PipeReader, PipeWriter, Read, Write, pipe};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// What it writes to its errors once requests can come. The port follows.
+const READY: &str = "listening on http://127.0.0.1:";
+const KEY: &str = "RATTLENODE_API_KEY";
+/// Of its last lines so many are kept, to tell why it ended. A longer line than this is taken as several.
+const LAST_LINES: usize = 8;
+const MOST_LINE: usize = 4096;
+
+mod shim {
+    unsafe extern "C" {
+        pub safe fn router_start(words: &[u8], input: i32, errors: i32) -> i32;
+        pub safe fn router_watch(process: i32) -> i32;
+        pub safe fn router_reap(process: i32) -> i32;
+        pub safe fn router_kill(process: i32) -> i32;
+    }
+}
+
+struct Life {
+    port: Option<u16>,
+    /// How it ended. Its number is free then, and may belong to another program.
+    status: Option<i32>,
+    last: VecDeque<String>,
+    /// Whether all that it wrote is here.
+    is_silent: bool,
+}
+
+pub struct Child {
+    process: i32,
+    /// What it wants to be sent with each request.
+    pub key: String,
+    /// It ends when this is closed. Linux does that too if this program dies in whatever way.
+    input: Mutex<Option<PipeWriter>>,
+    life: Mutex<Life>,
+    news: Condvar,
+    ended: AtomicBool,
+}
+
+/// What became of a child that was started.
+pub enum Start {
+    Ready(u16),
+    Ended,
+    NotYet,
+}
+
+/// 32 random hexadecimal digits.
+#[unconfined]
+fn fresh_key() -> std::io::Result<String> {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+impl Child {
+    #[unconfined]
+    pub fn start(program: &str, arguments: &[String]) -> Result<Arc<Child>, String> {
+        let failed = |error: std::io::Error| format!("can't start {program}: {error}");
+        let key = fresh_key().map_err(failed)?;
+        let mut words = Vec::new();
+        for word in std::iter::once(program).chain(arguments.iter().map(|word| word.as_str())) {
+            if word.bytes().any(|byte| byte == 0) { return Err(String::from("an argument has a zero byte")); }
+            words.extend_from_slice(word.as_bytes());
+            words.push(0);
+        }
+        words.extend_from_slice(format!("{KEY}={key}\0").as_bytes());
+        let (its_input, input) = pipe().map_err(failed)?;
+        let (errors, its_errors) = pipe().map_err(failed)?;
+        let process = shim::router_start(&words, its_input.as_raw_fd(), its_errors.as_raw_fd());
+        // Its own ends, so that this side sees when it closes them.
+        drop(its_input);
+        drop(its_errors);
+        if process <= 0 { return Err(failed(std::io::Error::from_raw_os_error(process.wrapping_neg()))); }
+        let life = Life { port: None, status: None, last: VecDeque::new(), is_silent: false };
+        let child = Arc::new(Child { process, key, input: Mutex::new(Some(input)), life: Mutex::new(life), news: Condvar::new(), ended: AtomicBool::new(false) });
+        let own = child.clone();
+        if std::thread::Builder::new().spawn(move || own.watch()).is_err() {
+            child.kill();
+            child.watch();
+            return Err(String::from("no thread for a model's program"));
+        }
+        let own = child.clone();
+        if std::thread::Builder::new().spawn(move || own.listen(errors)).is_err() {
+            // Nobody would empty the pipe, and it would stand still once that is full.
+            child.kill();
+            while !child.wait_end(Duration::from_secs(60)) {}
+            return Err(String::from("no thread for a model's program"));
+        }
+        Ok(child)
+    }
+
+    /// Waits for its end and notes it.
+    #[unconfined]
+    fn watch(&self) {
+        shim::router_watch(self.process);
+        // With the lock, so that `kill` never meets a number that is free again. Neither call waits.
+        let mut life = self.life.lock().unwrap();
+        life.status = Some(shim::router_reap(self.process));
+        self.ended.store(true, Ordering::SeqCst);
+        drop(life);
+        self.news.notify_all();
+    }
+
+    #[unconfined]
+    fn kill(&self) {
+        let life = self.life.lock().unwrap();
+        if life.status.is_none() { shim::router_kill(self.process); }
+    }
+
+    /// Passes on what it writes to its errors, until it closes them.
+    #[unconfined]
+    fn listen(&self, mut errors: PipeReader) {
+        let (mut line, mut part) = (Vec::new(), [0u8; 4096]);
+        loop {
+            let count = match errors.read(&mut part) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            for &byte in &part[..count] {
+                line.push(byte);
+                if byte == b'\n' || line.len() >= MOST_LINE {
+                    self.hear(&line);
+                    line.clear();
+                }
+            }
+        }
+        if !line.is_empty() {
+            line.push(b'\n');
+            self.hear(&line);
+        }
+        self.life.lock().unwrap().is_silent = true;
+        self.news.notify_all();
+    }
+
+    #[unconfined]
+    fn hear(&self, line: &[u8]) {
+        let _ = std::io::stderr().write_all(line);
+        let text = String::from_utf8_lossy(line);
+        let text = text.trim_end();
+        let port = text.strip_prefix(READY).and_then(|port| port.parse::<u16>().ok()).filter(|port| *port > 0);
+        let mut life = self.life.lock().unwrap();
+        if life.last.len() >= LAST_LINES { life.last.pop_front(); }
+        life.last.push_back(String::from(text));
+        if life.port.is_none() && port.is_some() {
+            life.port = port;
+            drop(life);
+            self.news.notify_all();
+        }
+    }
+
+    pub fn has_ended(&self) -> bool { self.ended.load(Ordering::SeqCst) }
+
+    /// Waits for a time until requests can come.
+    #[unconfined]
+    pub fn wait_start(&self, time: Duration) -> Start {
+        let life = self.life.lock().unwrap();
+        let (life, _) = self.news.wait_timeout_while(life, time, |life| life.port.is_none() && life.status.is_none()).unwrap();
+        match (life.status, life.port) {
+            (Some(_), _) => Start::Ended,
+            (None, Some(port)) => Start::Ready(port),
+            (None, None) => Start::NotYet,
+        }
+    }
+
+    /// Waits for a time until it has ended, and says whether it has.
+    #[unconfined]
+    pub fn wait_end(&self, time: Duration) -> bool {
+        let life = self.life.lock().unwrap();
+        let (life, _) = self.news.wait_timeout_while(life, time, |life| life.status.is_none()).unwrap();
+        life.status.is_some()
+    }
+
+    /// Has it finish and end, and ends it by force if it takes longer than this. It is gone when this returns.
+    #[unconfined]
+    pub fn stop(&self, patience: Duration) {
+        let input = self.input.lock().unwrap().take();
+        drop(input);
+        if self.wait_end(patience) { return; }
+        eprintln!("a model's program doesn't end within {} s, so it is killed", patience.as_secs());
+        self.kill();
+        // Its memory only comes back with its end, so nothing else can go on before that.
+        while !self.wait_end(Duration::from_secs(60)) { eprintln!("process {} still hasn't ended", self.process); }
+    }
+
+    /// How it ended, with its last lines. Only after its end.
+    #[unconfined]
+    pub fn story(&self) -> (i32, String) {
+        let life = self.life.lock().unwrap();
+        // What it wrote at last may still be in the pipe. Another program that it started could hold that open.
+        let (life, _) = self.news.wait_timeout_while(life, Duration::from_millis(500), |life| !life.is_silent).unwrap();
+        let lines: Vec<&str> = life.last.iter().map(|line| line.as_str()).collect();
+        let status = life.status.unwrap_or(-1);
+        (status, format!("its program ended with status {status}: {}", if lines.is_empty() { String::from("it wrote nothing") } else { lines.join("\n") }))
+    }
+}

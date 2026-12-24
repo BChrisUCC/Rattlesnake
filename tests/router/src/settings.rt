@@ -1,0 +1,96 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! Checks what is read from settings files, and that each mistake is refused with its line. Ends with 0 if all is right.
+
+use router::settings;
+
+const GOOD: &str = "\u{feff}# for all models
+ctx-size = 32768
+no-warmup = true
+threads = 8
+
+[small]
+model = /models/a small one.gguf\r
+alias = tiny, s
+threads = 4
+load-on-start = true
+; a flag that is left out
+no-warmup = false
+
+[warm]
+base = tiny
+temperature = 1.20
+reasoning_effort = \"low # not a comment\"
+stop = [\"a\", \"b\"]
+
+[big]
+model = /models/big.gguf
+";
+
+/// A file, the line that is wrong, and a word of the message.
+const BAD: [(&str, usize, &str); 32] = [
+    ("[a]\nmodel = x\n[b]\nalias = c", 3, "neither a model"),
+    ("[a]\nmodel = x\n[a]\nmodel = y", 3, "already taken in line 1"),
+    ("[a]\nmodel = x\nalias = b, a", 3, "already taken in line 1"),
+    ("[a]\nmodel = x\nalias = b\n[b]\nbase = a", 4, "already taken in line 3"),
+    ("[a]\nmodel = x\nalias = b,", 3, "missing"),
+    ("[a]\nmodel = x\nmodel = y", 3, "twice"),
+    ("threads = 1\nthreads = 2\n[a]\nmodel = x", 2, "twice"),
+    ("[a]\nmodel = x\n[b]\nbase = c", 4, "no model `c`"),
+    ("[a]\nmodel = x\n[b]\nbase = a\n[c]\nbase = b", 6, "a set itself"),
+    ("[a]\nmodel = x\n[b]\nbase = a\ntemperature = low", 5, "JSON"),
+    ("[a]\nmodel = x\n[b]\nbase = a\ntemperature = 1 # warm", 5, "JSON"),
+    ("[a]\nmodel = x\n[b]\nbase = a\nmodel = \"y\"", 5, "can't be in a set"),
+    ("[a]\nmodel = x\n[b]\nbase = a\nport = 1", 5, "can't be in a set"),
+    ("serve = true\n[a]\nmodel = x", 1, "the router chooses"),
+    ("[a]\nmodel = x\nport = 1", 3, "the router chooses"),
+    ("[a]\nhost = ::1\nmodel = x", 2, "the router chooses"),
+    ("[a]\nmodel = x\n\napi-key-file = y", 4, "the router chooses"),
+    ("end-with-stdin = true\n[a]\nmodel = x", 1, "the router chooses"),
+    ("model = x\n[a]\nmodel = x", 1, "belongs to a model"),
+    ("[a]\nmodel = x\nload-on-start = yes", 3, "true or false"),
+    ("[a]\nmodel = x\nload-on-start = true\n[b]\nmodel = y\nload-on-start = true", 6, "only one"),
+    ("[a]\nmodel = x\nthreads", 3, "neither `key"),
+    ("[a]\nmodel = x\nthreads =", 3, "no value"),
+    ("[a]\nmodel = x\n--threads = 4", 3, "dashes"),
+    ("[a]\nmodel = x\nthe threads = 4", 3, "only letters"),
+    ("[a]\nmodel = x\nthreads = 4 # all", 3, "line of its own"),
+    ("[a]\nmodel = x\nthreads = 4\u{7}", 3, "invisible"),
+    ("[a\nmodel = x", 1, "`]`"),
+    ("[]\nmodel = x", 1, "missing"),
+    ("[a\"b]\nmodel = x", 1, "quotes"),
+    ("[a] # first\nmodel = x", 1, "`]`"),
+    ("[a]\nmodel = x\nalias = it's", 3, "quotes"),
+];
+
+fn main() {
+    let own = settings(GOOD).unwrap();
+    assert!(own.models.len() == 2 && own.sets.len() == 1 && own.on_start == Some(0));
+    let words = |number: usize| own.models[number].arguments().join("|");
+    let start = "--serve|--host|127.0.0.1|--port|0|--end-with-stdin|-m|";
+    assert_eq!(words(0), format!("{start}/models/a small one.gguf|--alias|small|--alias|tiny|--alias|s|--ctx-size|32768|--threads|4"));
+    assert_eq!(words(1), format!("{start}/models/big.gguf|--alias|big|--ctx-size|32768|--no-warmup|--threads|8"));
+    assert!(own.models[1].context() == Some(32768));
+    let mut fields = String::new();
+    for (name, value) in &own.sets[0].fields {
+        let mut text = Vec::new();
+        value.write(&mut text);
+        fields.push_str(&format!("{name}={}|", String::from_utf8(text).unwrap()));
+    }
+    assert_eq!(fields, "temperature=1.20|reasoning_effort=\"low # not a comment\"|stop=[\"a\",\"b\"]|");
+    assert!(own.find("s").is_some_and(|(model, set)| model == 0 && set.is_none()));
+    assert!(own.find("warm").is_some_and(|(model, set)| model == 0 && set.is_some_and(|set| set.name == "warm")));
+    assert!(own.find("big").is_some_and(|own| own.0 == 1) && own.find("Big").is_none());
+
+    for (text, line, word) in BAD {
+        match settings(text) {
+            Ok(_) => panic!("taken, though line {line} is wrong: {text}"),
+            Err(what) => assert!(what.starts_with(&format!("line {line}: ")) && what.contains(word), "{what:?} for {text}"),
+        }
+    }
+    let long = |count: usize| format!("[{}]\nmodel = x", "n".repeat(count));
+    assert!(settings(&long(128)).is_ok() && settings(&long(129)).is_err_and(|what| what.contains("128")));
+    assert!(settings("threads = 1").is_err_and(|what| what.contains("no model")));
+    assert!(settings(&format!("[a]\nmodel = x\n#{}", " ".repeat(1 << 20))).is_err_and(|what| what.contains("1 MiB")));
+    println!("{} files are right", BAD.len() + 5);
+}
