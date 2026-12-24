@@ -25,6 +25,13 @@ mod shim {
                 × ((bias.now.len ≡ 0) ⊎ ((bias.now.device ≡ x.now.device) × (size * 4 ≤ bias.now.len)))
             };
 
+        pub safe fn shim_sight_gate(x: &Allocation, gates: &Allocation, n: u32, size: u32) -> u32
+            requires {
+                (gates.now.device ≡ x.now.device)
+                × ((n * size) * 4 ≤ x.now.len)
+                × ((n * size) * 4 ≤ gates.now.len)
+            };
+
         pub safe fn shim_sight_part(
             x: &Allocation, turns: &Allocation, queries: &Allocation, keys: &Allocation, values: &Allocation, n: u32, heads: u32, size: u32,
         ) -> u32
@@ -72,15 +79,25 @@ pub fn norm(x: &Buffer, weights: &Buffer, bias: &Buffer, out: &Buffer, n: u32, s
     started(shim::shim_sight_norm(&x.it, &weights.it, &bias.it, &out.it, n, size, eps))
 }
 
-/// Adds a bias to each of `n` rows and bends the numbers.
+/// Adds a bias, if it isn't empty, to each of `n` rows and bends the numbers.
 pub fn bend(x: &Buffer, bias: &Buffer, n: u32, size: u32, how: Bend) -> Result<(), Refused> {
     let fits = fits2(&x.it, x.it.device, n as u64, size as u64)
-        && fits1(&bias.it, x.it.device, size as u64);
+        && (bias.it.len == 0 || fits1(&bias.it, x.it.device, size as u64));
     if !fits {
         return Err(Refused::Place("sight_bend"));
     }
     let kind = match how { Bend::No => 0, Bend::GeluTanh => 1, Bend::Gelu => 2, Bend::Silu => 3 };
     started(shim::shim_sight_bend(&x.it, &bias.it, n, size, kind))
+}
+
+/// Multiplies `n` rows by the SiLU of their gates.
+pub fn gate(x: &Buffer, gates: &Buffer, n: u32, size: u32) -> Result<(), Refused> {
+    let fits = fits2(&x.it, x.it.device, n as u64, size as u64)
+        && fits2(&gates.it, x.it.device, n as u64, size as u64);
+    if !fits {
+        return Err(Refused::Place("sight_gate"));
+    }
+    started(shim::shim_sight_gate(&x.it, &gates.it, n, size))
 }
 
 /// The queries, keys and values of each head together, from rows that have them one after another. Queries and keys are turned by their place.
