@@ -726,6 +726,35 @@ pub struct Qwen4 {
     places: Vec<Place>,
 }
 
+/// Where the parts go. `skipped` has the bytes of the drafter's own weights in the model's files.
+#[unconfined]
+fn place(
+    model: &Model, drafts: bool, split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64, skipped: u64,
+) -> Result<(Vec<Place>, Option<Plan>, Elastic), CardError> {
+    let (config, wish) = (&model.config, split.wish());
+    // The planner puts the last block on the last card, and the drafter goes there too.
+    let drafts_on = match wish.only { Some(only) => only, None => gpu::cards()?.iter().take(2).last().map_or(0, |card| card.device) };
+    let drafter_needs = if drafts { qwen4_drafter::needs(config, skipped, context, kept) } else { 0 };
+    let mut elastic = Elastic::default();
+    let (places, plan) = match split.by_hand(config.blocks, |_| true) {
+        Some(places) => (places, None),
+        None => {
+            let states: Vec<u64> = config.is_recurrent.iter().map(|&recurrent| State::bytes(config, recurrent, context, kept)).collect();
+            let scores = (AT_ONCE as usize * model.vocabulary() * 4) as u64;
+            let (mut places, plan) =
+                arrange(&model.files.headers(), &states, context, scores, ram, wish, |device| {
+                    let own = Buffer::new(device, if device == drafts_on { drafter_needs } else { 0 })?;
+                    Ok((Scratch::new(config, device, batch, context, true)?, own))
+                })?;
+            let rows: Vec<u64> = states.iter().zip(&config.is_recurrent).map(|(&state, &recurrent)| if recurrent { 0 } else { state }).collect();
+            // With a limit for the slots, none come from the memory for long texts.
+            if wish.slots.is_none() { elastic = elastic::prepare(&model.files.headers(), &mut places, &rows, config.experts)?; }
+            (places, Some(plan))
+        }
+    };
+    Ok((places, plan, elastic))
+}
+
 impl Engine for Qwen4 {
     type Sequence = CardSequence;
     type Mark = Mark;
@@ -808,6 +837,16 @@ impl Engine for Qwen4 {
     }
 
     #[unconfined]
+    fn planned(
+        paths: &[String], drafter: Option<&str>, split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64,
+    ) -> Result<(Vec<Place>, Option<Plan>), CardError> {
+        let model = Model::open(paths)?;
+        let Some(needs) = needs(&model.files.headers(), context as u64) else { return Err(CardError::Place("a plan for this model")) };
+        let (places, plan, _) = place(&model, drafter.is_some(), split, batch, context, kept, ram, needs.skipped)?;
+        Ok((places, plan))
+    }
+
+    #[unconfined]
     fn open_drafting(
         paths: &[String], drafter: Option<&str>, split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64,
     ) -> Result<(Qwen4, Option<Plan>), CardError> {
@@ -821,26 +860,7 @@ impl Engine for Qwen4 {
         if !budget.reserve(needs.embedding as usize) {
             return Err(CardError::Load(LoadError::TooLarge { block: 0, needs: needs.embedding, left: budget.left() as u64 }));
         }
-        let config = &model.config;
-        // The planner puts the last block on the last card, and the drafter goes there too.
-        let drafts_on = match split.only() { Some(only) => only, None => gpu::cards()?.iter().take(2).last().map_or(0, |card| card.device) };
-        let drafter_needs = if drafter.is_some() { qwen4_drafter::needs(config, needs.skipped, context, kept) } else { 0 };
-        let mut elastic = Elastic::default();
-        let (places, plan) = match split.by_hand(config.blocks, |_| true) {
-            Some(places) => (places, None),
-            None => {
-                let states: Vec<u64> = config.is_recurrent.iter().map(|&recurrent| State::bytes(config, recurrent, context, kept)).collect();
-                let scores = (AT_ONCE as usize * model.vocabulary() * 4) as u64;
-                let (mut places, plan) =
-                    arrange(&model.files.headers(), &states, context, scores, ram, split.only(), |device| {
-                        let own = Buffer::new(device, if device == drafts_on { drafter_needs } else { 0 })?;
-                        Ok((Scratch::new(config, device, batch, context, true)?, own))
-                    })?;
-                let rows: Vec<u64> = states.iter().zip(&config.is_recurrent).map(|(&state, &recurrent)| if recurrent { 0 } else { state }).collect();
-                elastic = elastic::prepare(&model.files.headers(), &mut places, &rows, config.experts)?;
-                (places, Some(plan))
-            }
-        };
+        let (places, plan, elastic) = place(&model, drafter.is_some(), split, batch, context, kept, ram, needs.skipped)?;
         reserve_experts(&needs, &places, elastic, &mut budget)?;
         let own = drafter.map(|_| {
             let (files, config, device) = (model.files.clone(), model.config.clone(), places[places.len() - 1].device);

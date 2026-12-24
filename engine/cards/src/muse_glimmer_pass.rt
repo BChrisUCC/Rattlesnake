@@ -1212,6 +1212,106 @@ fn put_from(buffer: &Buffer, values: &[f32], bytes: &mut Vec<u8>) -> Result<(), 
     if buffer.write(0, bytes)? { Ok(()) } else { Err(CardError::Place("a guest's keys and values")) }
 }
 
+/// Where the parts go, and what that was decided with.
+struct Placed {
+    batch: usize,
+    places: Vec<Place>,
+    /// The card that makes the scores, if one has room for that.
+    head_on: Option<i32>,
+    /// What the blocks take that no card has.
+    cpu_ram_needed: u64,
+    cards: Vec<gpu::Card>,
+    drafter: Option<Files>,
+    drafts_on: i32,
+}
+
+#[unconfined]
+fn place(
+    config: &Config, files: &Files, vocabulary: usize, drafter: Option<&str>, split: Split, batch: usize, context: usize,
+) -> Result<Placed, CardError> {
+    // Cap per-GPU scratch batch to 128 to maximize GPU block residency (~38 MiB/card scratch).
+    let batch = batch.max(1).min(context.max(1)).min(128);
+    let kv_width = config.kv_heads * config.head_size;
+    let scratch_bytes = GpuScratch::bytes(config, batch);
+    let wish = split.wish();
+    let spare = (SPARE / 2).min(48 << 20) + wish.spare;
+
+    let cards = gpu::cards()?;
+    let devices: Vec<i32> = match wish.only {
+        Some(dev) => vec![dev],
+        _ => cards.iter().map(|c| c.device).collect(),
+    };
+    let mut free_vram: Vec<(i32, u64)> = Vec::new();
+    for &dev in &devices {
+        if let Some(card) = cards.iter().find(|c| c.device == dev) {
+            let usable = card.free.saturating_sub(spare + scratch_bytes);
+            free_vram.push((dev, usable));
+        }
+    }
+
+    // The drafter lies on the last card, beside the output matrix, and takes its part of the memory first.
+    let drafter = match drafter {
+        Some("") => return Err(CardError::Place("a drafter in this model's files: --draft-model names its file")),
+        Some(path) => Some(Files::open(&[String::from(path)])?),
+        None => None,
+    };
+    let drafts_on = match std::env::var("RATTLE_DRAFTER_CARD").ok().and_then(|value| value.parse().ok()) {
+        Some(device) if devices.contains(&device) => device,
+        _ => devices.last().copied().unwrap_or(-1),
+    };
+    if let Some(files) = &drafter {
+        let (own, other) = needs(files, batch)?;
+        for (device, usable) in &mut free_vram {
+            let wanted = if *device == drafts_on { own } else { other };
+            if *usable < wanted { return Err(CardError::Place("no room for the drafter on the cards")); }
+            *usable -= wanted;
+        }
+    }
+
+    // Greedy contiguous hybrid placement: GPU 0 -> GPU 1 -> CPU RAM (-1).
+    let mut places: Vec<Place> = Vec::with_capacity(config.blocks);
+    let mut card_idx = 0usize;
+    let mut used_on_card = 0u64;
+    let hand_first = match split {
+        Split::ByHand { first, .. } => Some(first),
+        Split::Planned(wish) => wish.first,
+    };
+    let mut cpu_ram_needed = 0u64;
+
+    for number in 0..config.blocks {
+        // Packed single matrix buffer + single norm buffer (~2 MiB CUDA rounding total per block).
+        let kv_bytes = |tokens: usize| (tokens as u64) * (kv_width as u64) * 2 * 4;
+        let need = block_weight_bytes(files, number) + kv_bytes(kv_room(config, number, context)) + (2 << 20);
+        if let Some(first) = hand_first {
+            if number == first && card_idx == 0 && free_vram.len() > 1 {
+                card_idx = 1;
+                used_on_card = 0;
+            }
+        }
+        let mut assigned = -1i32;
+        while card_idx < free_vram.len() {
+            let (dev, cap) = free_vram[card_idx];
+            if used_on_card + need <= cap {
+                used_on_card += need;
+                assigned = dev;
+                break;
+            }
+            card_idx += 1;
+            used_on_card = 0;
+        }
+        if assigned < 0 {
+            cpu_ram_needed += block_weight_bytes(files, number) + kv_bytes(context);
+        }
+        places.push(Place { device: assigned, slots: 0 });
+    }
+
+    let output_norm = cpu_model.final_norm()?;
+    // With all blocks on the cards, the scores are made on the last of them if its matrix fits too.
+    let head_bytes = Head::bytes(files, config, batch, vocabulary);
+    let head_on = free_vram.get(card_idx).filter(|(_, cap)| used_on_card + head_bytes <= *cap && places.iter().all(|place| place.device >= 0)).map(|(dev, _)| *dev);
+    Ok(Placed { batch, places, head_on, cpu_ram_needed, cards, drafter, drafts_on })
+}
+
 impl Engine for MuseGlimmer {
     type Sequence = MuseGlimmerSequence;
     type Mark = MuseGlimmerMark;
@@ -1226,6 +1326,14 @@ impl Engine for MuseGlimmer {
     }
 
     #[unconfined]
+    fn planned(
+        paths: &[String], drafter: Option<&str>, split: Split, batch: usize, context: usize, _kept: [Kept; 2], _ram: u64,
+    ) -> Result<(Vec<Place>, Option<Plan>), CardError> {
+        let model = CpuModel::open(paths)?;
+        Ok((place(&model.config, &model.files, model.vocabulary(), drafter, split, batch, context)?.places, None))
+    }
+
+    #[unconfined]
     fn open_drafting(
         paths: &[String], drafter: Option<&str>, split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64,
     ) -> Result<(MuseGlimmer, Option<Plan>), CardError> {
@@ -1236,85 +1344,7 @@ impl Engine for MuseGlimmer {
         let config = cpu_model.config.clone();
         let files = cpu_model.files.clone();
         let vocabulary = cpu_model.vocabulary();
-        // Cap per-GPU scratch batch to 128 to maximize GPU block residency (~38 MiB/card scratch).
-        let batch = batch.max(1).min(context.max(1)).min(128);
-        let kv_width = config.kv_heads * config.head_size;
-        let scratch_bytes = GpuScratch::bytes(&config, batch);
-        let spare = (SPARE / 2).min(48 << 20);
-
-        let cards = gpu::cards()?;
-        let devices: Vec<i32> = match split {
-            Split::Planned { only: Some(dev) } => vec![dev],
-            _ => cards.iter().map(|c| c.device).collect(),
-        };
-        let mut free_vram: Vec<(i32, u64)> = Vec::new();
-        for &dev in &devices {
-            if let Some(card) = cards.iter().find(|c| c.device == dev) {
-                let usable = card.free.saturating_sub(spare + scratch_bytes);
-                free_vram.push((dev, usable));
-            }
-        }
-
-        // The drafter lies on the last card, beside the output matrix, and takes its part of the memory first.
-        let drafter = match drafter {
-            Some("") => return Err(CardError::Place("a drafter in this model's files: --draft-model names its file")),
-            Some(path) => Some(Files::open(&[String::from(path)])?),
-            None => None,
-        };
-        let drafts_on = match std::env::var("RATTLE_DRAFTER_CARD").ok().and_then(|value| value.parse().ok()) {
-            Some(device) if devices.contains(&device) => device,
-            _ => devices.last().copied().unwrap_or(-1),
-        };
-        if let Some(files) = &drafter {
-            let (own, other) = needs(files, batch)?;
-            for (device, usable) in &mut free_vram {
-                let wanted = if *device == drafts_on { own } else { other };
-                if *usable < wanted { return Err(CardError::Place("no room for the drafter on the cards")); }
-                *usable -= wanted;
-            }
-        }
-
-        // Greedy contiguous hybrid placement: GPU 0 -> GPU 1 -> CPU RAM (-1).
-        let mut places: Vec<Place> = Vec::with_capacity(config.blocks);
-        let mut card_idx = 0usize;
-        let mut used_on_card = 0u64;
-        let hand_first = match split {
-            Split::ByHand { first, .. } => Some(first),
-            _ => None,
-        };
-        let mut cpu_ram_needed = 0u64;
-
-        for number in 0..config.blocks {
-            // Packed single matrix buffer + single norm buffer (~2 MiB CUDA rounding total per block).
-            let kv_bytes = |tokens: usize| (tokens as u64) * (kv_width as u64) * 2 * 4;
-            let need = block_weight_bytes(&files, number) + kv_bytes(kv_room(&config, number, context)) + (2 << 20);
-            if let Some(first) = hand_first {
-                if number == first && card_idx == 0 && free_vram.len() > 1 {
-                    card_idx = 1;
-                    used_on_card = 0;
-                }
-            }
-            let mut assigned = -1i32;
-            while card_idx < free_vram.len() {
-                let (dev, cap) = free_vram[card_idx];
-                if used_on_card + need <= cap {
-                    used_on_card += need;
-                    assigned = dev;
-                    break;
-                }
-                card_idx += 1;
-                used_on_card = 0;
-            }
-            if assigned < 0 {
-                cpu_ram_needed += block_weight_bytes(&files, number) + kv_bytes(context);
-            }
-            places.push(Place { device: assigned, slots: 0 });
-        }
-
-        let output_norm = cpu_model.final_norm()?;
-        // With all blocks on the cards, the scores are made on the last of them if its matrix fits too.
-        let head_bytes = Head::bytes(&files, &config, batch, vocabulary);
-        let head_on = free_vram.get(card_idx).filter(|(_, cap)| used_on_card + head_bytes <= *cap && places.iter().all(|place| place.device >= 0)).map(|(dev, _)| *dev);
+        let Placed { batch, places, head_on, mut cpu_ram_needed, cards, drafter, drafts_on } = place(&config, &files, vocabulary, drafter, split, batch, context)?;
         let output = if head_on.is_none() { Some(cpu_model.output()?) } else { None };
         cpu_ram_needed += output.as_ref().map_or(0, |output| output.bytes().len() as u64);
 

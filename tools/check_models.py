@@ -14,6 +14,13 @@ def memory():
     m = dict(line.split(':') for line in open('/proc/meminfo')); n = lambda k: int(m[k].split()[0]) / 1024
     cards = [int(x) for x in subprocess.run(['nvidia-smi', '--query-gpu=memory.used', '--format=csv,noheader,nounits'], capture_output=True, text=True).stdout.split()]
     return n('MemAvailable'), n('SwapTotal') - n('SwapFree'), cards
+def swapped():
+    "Bytes of the server and of the model's program that went to swap. Other programs' don't count, since they aren't the engine's."
+    own = [str(server.pid)] + subprocess.run(['pgrep', '-P', str(server.pid)], capture_output=True, text=True).stdout.split(); total = 0
+    for pid in own:
+        try: total += sum(int(line.split()[1]) for line in open(f'/proc/{pid}/status') if line.startswith('VmSwap'))
+        except OSError: pass
+    return total
 def programs(): return subprocess.run(['pgrep', '-c', '-P', str(server.pid)], capture_output=True, text=True).stdout.strip()
 def loaded(): return [m['id'] for m in ask('/models')[1]['data'] if m['status']['value'] == 'loaded']
 def wait(want, limit=120):
@@ -35,7 +42,7 @@ with tempfile.TemporaryDirectory() as folder:
             name = ['qwen', 'muse'][turn % 2]; start = time.time(); s, a = chat(name); times.append(time.time() - start)
             if s != 200: check(f'change {turn + 1}', False, (s, a, log[-5:])); break
             text = a['choices'][0]['message']; now = memory()
-            check(f'change {turn + 1} to {name}: {times[-1]:.1f} s with the answer, swap {now[1] - before[1]:+.0f} MB', text == first.setdefault(name, text) and loaded()[:1] == [name] and programs() == '1' and now[1] <= before[1] + 1, (text, first[name], loaded(), programs()))
+            check(f'change {turn + 1} to {name}: {times[-1]:.1f} s with the answer, {swapped()} KiB of it in swap, whole computer {now[1] - before[1]:+.0f} MB', text == first.setdefault(name, text) and loaded()[:1] == [name] and programs() == '1' and swapped() == 0, (text, first[name], loaded(), programs()))
         s, a = chat('brief'); check('a set of settings', s == 200 and a['usage']['completion_tokens'] <= 5 and a['model'] in ('qwen', 'brief'), a); s, a = chat('first'); check('another name', s == 200 and a['choices'][0]['message'] == first['qwen'], a)
         s, a = chat('other'); check('refuses an unknown one', s == 404 and 'muse' in a['error']['message'], a)
         # Ollama's form.
