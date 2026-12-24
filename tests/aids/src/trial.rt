@@ -3,7 +3,7 @@
 //! `trial DIR` checks each aid with files that it writes into DIR, and ends with 0 if all is right. `trial DIR weights FILE`
 //! checks the weights of a model, and `trial DIR show TOPIC [WORDS]` prints what an aid says.
 
-use aids::{cards, check_weights, completion, describe, doctor, model, shards};
+use aids::{cards, check_weights, completion, describe, doctor, model, service, shards};
 use gpu::Card;
 
 /// A tensor of a made file: its name, its type, the numbers in its one row, and its bytes.
@@ -195,6 +195,18 @@ fn computer(dir: &str) {
     println!("cards and doctor: ok");
 }
 
+fn unit(dir: &str) {
+    // The program has to be there for systemd's check, so a system one stands for it.
+    let words: Vec<String> = ["--serve", "-m", "/models/a b 100% \"q\" $HOME \\ x.gguf", "--end-after", "100"].map(String::from).to_vec();
+    let said = service("/usr/bin/true", &words).unwrap();
+    assert!(said.contains(r#"ExecStart=:"/usr/bin/true" "--serve" "-m" "/models/a b 100%% \"q\" $HOME \\ x.gguf" "--end-after" "100""#), "{said}");
+    assert!(said.contains("TimeoutStopSec=130\n") && said.contains("LimitMEMLOCK=infinity"), "{said}");
+    assert!(service("rattlenode", &words).is_err() && service("/usr/bin/true", &[]).is_err());
+    assert!(service("/usr/bin/true", &[String::from("--serve"), String::from("a\u{1}")]).is_err());
+    write(&format!("{dir}/x.service"), said.as_bytes());
+    println!("service: ok");
+}
+
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let dir = words.first().expect("trial DIR");
@@ -224,6 +236,7 @@ fn main() {
             weights(dir);
             models(dir);
             computer(dir);
+            unit(dir);
         }
     }
 }

@@ -1,0 +1,90 @@
+#![dialect(Rust)]
+//! A unit for systemd's user manager that runs the server. It is only printed.
+
+const UNIT: &str = "rattlenode.service";
+
+/// A word of a command line in a unit file. `%` starts a specifier there, and `\` and `"` have meanings inside quotes.
+fn word(text: &str) -> Result<String, String> {
+    let mut out = String::from("\"");
+    for one in text.chars() {
+        match one {
+            '%' => out.push_str("%%"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            one if one.is_control() => return Err(format!("`{}` has a control character, which a unit file can't hold", text.escape_default())),
+            one => out.push(one),
+        }
+    }
+    out.push('"');
+    Ok(out)
+}
+
+/// The value of `--end-after`, or the program's default.
+fn patience(arguments: &[String]) -> u64 {
+    let mut out = 30;
+    for pair in arguments.windows(2) {
+        if pair[0] == "--end-after" {
+            out = pair[1].parse::<u64>().unwrap_or(out);
+        }
+    }
+    out
+}
+
+/// The unit that runs `program` with these arguments, which should name `--serve` or `--models`.
+pub fn service(program: &str, arguments: &[String]) -> Result<String, String> {
+    if !program.starts_with('/') {
+        return Err(format!("a service needs the program's whole path, and `{program}` isn't one"));
+    }
+    if !arguments.iter().any(|one| one == "--serve" || one == "--models") {
+        return Err(String::from("a service needs --serve or --models, or the program ends at once"));
+    }
+    // `:` keeps `$` in the words as it is.
+    let mut command = format!("ExecStart=:{}", word(program)?);
+    for argument in arguments {
+        command.push(' ');
+        command.push_str(&word(argument)?);
+    }
+    // Running answers get their time, and then the program has some to give its memory back.
+    let stop = patience(arguments).saturating_add(30);
+    Ok(format!(
+        "# Install it for this user:
+#   mkdir -p ~/.config/systemd/user     and save this text there as {UNIT}
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now {UNIT}
+# Its messages: journalctl --user -u {UNIT}. It starts in your home folder, so write whole paths.
+# To run while you are logged out: loginctl enable-linger
+
+[Unit]
+Description=Rattlesnake, a local server for language models
+# A model that can't be loaded would else be tried without end.
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=exec
+{command}
+Restart=on-failure
+RestartSec=10
+# SIGTERM to the server alone lets it end running answers, and end the programs that it started with --models.
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec={stop}
+# Keeps the model out of swap. A user's service can't get more than the user's own hard limit.
+LimitMEMLOCK=infinity
+# Only what leaves CUDA working: it needs the devices, and memory that is written and then run. If the cards aren't found
+# after a start of the computer, the module nvidia-uvm may not be loaded yet, which NoNewPrivileges keeps CUDA from doing.
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=default.target
+"
+    ))
+}
