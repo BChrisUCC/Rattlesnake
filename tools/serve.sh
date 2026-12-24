@@ -10,6 +10,8 @@ batch=${BATCH:-${BATCH_DEFAULT:-1024}}
 draft=${DRAFT:-${DRAFT_DEFAULT:-none}}
 draft_k=${DRAFT_K:-${DRAFT_K_DEFAULT:-4}}
 threads=${THREADS:-8}
+drafter=()
+[ "$draft" != model ] || drafter=(--draft-model "$DRAFT_MODEL")
 disk_shown=off
 disk=()
 if [ -n "$CACHE_DISK" ]; then
@@ -46,4 +48,4 @@ Loading $NAME. It takes a minute or two. Questions asked before that wait.
 Ctrl+C stops it.
 
 END
-exec "$program" -m "$MODEL" --serve --port "$port" --ctx-size "$context" --cache-gib "$cache" --batch-size "$batch" --threads "$threads" --cores all-fast --draft "$draft" --draft-k "$draft_k" "${disk[@]}" "$@"
+exec "$program" -m "$MODEL" --serve --port "$port" --ctx-size "$context" --cache-gib "$cache" --batch-size "$batch" --threads "$threads" --cores all-fast --draft "$draft" --draft-k "$draft_k" "${drafter[@]}" "${disk[@]}" "$@"

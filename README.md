@@ -45,6 +45,9 @@ MoE routing choices vs FP32 KV, so a startup warning is printed). The CPU backen
 `--draft ngram --draft-k 4` turns on adaptive suffix-lookup speculative decoding (default `none`). On Qwen4 it reached 91 to 98 tok/s on
 verbatim code/text repetition (2026-12-20 and 21, before the later speed work) with exact output parity and automatic cooldown backoff on free text; it uses ~62 MiB extra VRAM lazily.
 Muse Glimmer gives back changed code at about 40 instead of 25 tok/s, with the same text, and writes other text as fast as without.
+`--draft model --draft-model FILE` lets Muse Glimmer draft with its `dflash` file (only this model has one that works here). Six short questions were written at 28 to 35 instead of
+25 tok/s, with the same answers. It is off by default: it takes about 1.7 GB on the cards, so `DRAFT=model ./run-muse-glimmer.sh` limits chats to 98,304 tokens, and prompts are read about 12% slower. `--draft-k` is the most
+tokens a draft has, 2 by default with a model. Text that repeats is drafted from the chat, as with `ngram`.
 The default `--batch-size` is `1024` and the most is `2048`, which `run-nemochonk.sh` uses.
 
 The first run has to read the model from the disk, 15 to 50 GB (about 6 s for Qwen4 and 12 s for NemoChonk from NVMe; Muse Glimmer takes 3.4 s once Linux has the file in memory).
@@ -72,7 +75,7 @@ same time, since it needs the same cards.
 
 A chat can have 262,144 tokens, and 163,840 with Muse Glimmer, which writes at half the speed with more than about 180,000. `CONTEXT=65536 ./run-qwen4.sh` saves about 8 GB of RAM
 with Qwen4 and NemoChonk and reads prompts faster (`docs/BENCHMARKS.md`), `PORT=8081 ./run-qwen4.sh` uses another port,
-`BATCH=512` overrides the prefill batch size (default `1024`, `2048` for NemoChonk and `512` for Muse Glimmer), and `DRAFT=ngram|none` / `DRAFT_K=N` configures suffix-lookup
+`BATCH=512` overrides the prefill batch size (default `1024`, `2048` for NemoChonk and `512` for Muse Glimmer), and `DRAFT=ngram|none` (and `model` for Muse Glimmer) / `DRAFT_K=N` configures
 speculative decoding (`run-qwen4.sh` and `run-muse-glimmer.sh` enable `ngram`, `k=4`; `run-nemochonk.sh` keeps `none`). `THREADS=N` sets the threads on the processor (8, and 16 for Muse Glimmer). Other options of the
 program can follow the script's name. `tools/check_unsloth.py` tests a running server with Unsloth's own client code.
 

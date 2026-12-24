@@ -284,6 +284,20 @@ same text with and without drafts:
 
 With `--draft-k 7` these are 41.2, 25.5 and 25.2. After a prompt of 3,686 tokens, 1,100 tokens of changed code: 24.4 without and 37.6 with drafts, the same text.
 
+**Its drafter (2026-12-24, `--draft model`, off by default)**, through the server, greedy, 160 tokens for each question, 0 bytes in swap. Without drafts with `--ctx-size 32768`, with them 98,304. All six answers are the same:
+
+| Question | Without | With | Tokens a pass |
+|---|---|---|---|
+| Code | 25.5 tok/s | **31.2** | 2.22 |
+| Explanation | 25.5 | **27.7** | 1.93 |
+| Story | 25.5 | **31.1** | 2.19 |
+| Arithmetic | 25.5 | **35.0** | 2.58 |
+| JSON | 25.5 | **33.7** | 2.46 |
+| German | 25.5 | **28.9** | 2.03 |
+
+Code given back with a change (700 tokens, `--ctx-size 32768`): 55.7, and 50.6 with `--draft ngram --draft-k 4`, the same text. After 7,445 tokens, 120 written: 23.6 without and 30.1 with (98,304). Reading 1,247 tokens: 329 with
+`ngram` and 280 with the drafter. By context, 24 tokens after "Hi": 98,304 32.6 tok/s, 106,496 15.6, 114,688 15.4, 163,840 10.9 with a block on the processor. Why it halves from 106,496 on, with all blocks on the cards, wasn't looked into.
+
 Loads in 3.4 s from the page cache, 2.9 s without borrowed blocks. Memory without them: card 0 7,768 MiB, card 1 8,438 MiB after 8,000 tokens, the program's own RAM 0.4 to 1.0 GiB.
 The `Q6_K_XL` file wrote 4.6 tok/s after 300 tokens on the same day and read about 114, since 9 of its blocks were on the processor.
 

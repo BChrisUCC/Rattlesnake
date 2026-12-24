@@ -15,6 +15,9 @@ pub(crate) const MOST: usize = 8;
 /// What of the big model's hidden states a block remembers, in tokens beyond the window. So many can be taken back without a loss.
 const BEYOND: usize = 64;
 
+/// Attention works on 8 parts of the earlier tokens at once, which need room beside the result.
+const PARTS: usize = 10;
+
 struct Shape {
     blocks: usize,
     hidden: usize,
@@ -154,7 +157,7 @@ pub(crate) fn needs(files: &Files, batch: usize) -> Result<(u64, u64), CardError
     let weights = weight_bytes(files, |name| !name.starts_with(b"selector_predecessor") && !name.starts_with(b"selector_successor"));
     let taps = 2 * batch * shape.taps.len() * shape.hidden * 4;
     let rows = batch * (shape.taps.len() * shape.hidden + 2 * shape.hidden + 2 * shape.kv_width())
-        + (MOST + 1) * (2 * shape.hidden + 4 * shape.hidden / shape.group + 2 * shape.q_width() + 2 * shape.ffn_size + shape.rank);
+        + (MOST + 1) * (2 * shape.hidden + 4 * shape.hidden / shape.group + (1 + PARTS) * shape.q_width() + 2 * shape.ffn_size + shape.rank);
     let rings = shape.blocks * 2 * shape.ring() * shape.kv_width() * 4;
     // CUDA gives whole pieces of 2 MiB for large buffers.
     Ok((weights + (taps + rows * 4 + rings) as u64 + (48 << 20), taps as u64 + (4 << 20)))
@@ -218,7 +221,7 @@ impl Drafter {
             q: floats(few * q_width)?,
             k: floats(batch.max(few) * kv_width)?,
             v: floats(batch.max(few) * kv_width)?,
-            seen: floats(few * q_width)?,
+            seen: floats(few * q_width * PARTS)?,
             gate: floats(few * shape.ffn_size)?,
             up: floats(few * shape.ffn_size)?,
             gated: floats(few * shape.rank)?,

@@ -3,6 +3,8 @@
 # PORT=8081 ./run-muse-glimmer.sh uses another port, CONTEXT=262144 ./run-muse-glimmer.sh allows longer chats but halves the speed,
 # CACHE=4 ./run-muse-glimmer.sh sets RAM for earlier chats (GiB), BATCH=512 changes prefill batch size,
 # and DRAFT=none disables suffix-lookup speculative decoding.
+# DRAFT=model ./run-muse-glimmer.sh drafts with the dflash model beside the big one. That wrote 9 to 37% faster, but takes about 1.7 GB
+# on the cards, so chats are limited to 98,304 tokens. With more, a part of the model would go to the processor, which is much slower.
 NAME="Muse-Glimmer-1.5-30B"
 MODEL=${MUSE_GLIMMER:-/mnt/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf}
 # At most about 180,000 tokens fit with the whole model on the cards. With 262,144, 11 instead of 24 tokens/s are written.
@@ -11,6 +13,11 @@ CACHE_DEFAULT=2
 BATCH_DEFAULT=512
 DRAFT_DEFAULT=ngram
 DRAFT_K_DEFAULT=4
+if [ "$DRAFT" = model ]; then
+    CONTEXT_DEFAULT=98304
+    DRAFT_K_DEFAULT=2
+    DRAFT_MODEL=${DRAFT_MODEL:-$(dirname "$MODEL")/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf}
+fi
 # Only matters for files that don't fit on the cards, such as UD-Q6_K_XL: layers on the processor are limited by the RAM's speed, and 16 threads get
 # more of it than 8 (4.4 against 3.8 tokens/s). UD-Q4_K_XL lies on the cards as a whole.
 THREADS=${THREADS:-16}

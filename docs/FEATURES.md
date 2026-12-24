@@ -9,9 +9,9 @@ The rule stays: a field works and has a check, or it is refused with a clear mes
 | State | Features | Meaning |
 |---|---|---|
 | Works | 82 | Here |
-| Partly | 9 | A part is here, the note says which |
+| Partly | 10 | A part is here, the note says which |
 | Missing | 209 | Could be built |
-| Dropped | 5 | The owner decided against models that guess ahead on 2026-12-22 |
+| Dropped | 4 | The owner decided against models that guess ahead on 2026-12-22, and asked for them on 2026-12-24. 7.7, 7.8, 7.10 and 7.11 weren't judged again |
 | Doesn't fit | 17 | Needs other hardware, several computers or another system than the specification names |
 
 ## Order of work
@@ -178,7 +178,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 7.6 | Counts of guesses that were right | llama.cpp, vLLM, SGLang, Basalt | Works |  | In `/metrics` |
 | 7.7 | A small second model | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, LM Studio | Dropped |  |  |
 | 7.8 | The model's own guessing layer (MTP) | llama.cpp, Strata, Basalt, vLLM, SGLang, KTransformers, ik_llama.cpp | Dropped |  |  |
-| 7.9 | Trained guessing models (EAGLE, DFlash, DSpark, Medusa) | llama.cpp, Strata, Basalt, vLLM, SGLang, TensorRT-LLM, Infernix | Dropped |  |  |
+| 7.9 | Trained guessing models (EAGLE, DFlash, DSpark, Medusa) | llama.cpp, Strata, Basalt, vLLM, SGLang, TensorRT-LLM, Infernix | Partly |  | Muse Glimmer's `dflash` file, `--draft model`, off by default |
 | 7.10 | Guesses as a tree | vLLM, SGLang, TensorRT-LLM | Dropped |  |  |
 | 7.11 | Training a guessing model | vLLM, SGLang | Dropped |  |  |
 | 7.12 | Accepting guesses that are only nearly right | vLLM, SGLang | Missing | 11 | Changes answers |

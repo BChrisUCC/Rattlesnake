@@ -13,7 +13,7 @@ Ordered by value for the work. Sketches for unbuilt items are **not compiled or 
 | 6 | Parallel single-pass load, fast exact sampling, async `move_in` | Cold load, decode sampling, H2D overlap | Medium | **Done** (2026-12-21: Qwen4 load 20.7 → 8.7–9.7 s & -2.5 GiB RAM, NemoChonk 23.2 → 14.1–18.4 s; 132/132 exact sampling) |
 | 7 | Muse Glimmer hybrid tuning (SWAR `Q6_K`, 8-way CPU prefill, pipelined load) | Load, prefill, decode | Medium | **Done** (2026-12-21: load 11.1–11.6 → 5.1 s, prefill 14.0 → 24.9–28.0 tok/s, decode 3.9 → 4.9–5.0 tok/s; 0 swap) |
 | 8 | Muse Glimmer: small sliding KV memory for the 39 windowed blocks | Writing and reading with long contexts | Medium | **Done** (2026-12-22: at `--ctx-size 32768` 9 blocks left on the CPU, 3.6 → 4.4 tok/s) |
-| 9 | Muse Glimmer: draft with the `dflash` model beside it | Writing | Large | **Dropped** (the owner decided against draft models, 2026-12-22). Measured before that, see "Drafting for Muse Glimmer" |
+| 9 | Muse Glimmer: draft with the `dflash` model beside it | Writing | Large | **Done**, off by default (2026-12-24, 25.5 → 28 to 35 tok/s on six questions), see "Drafting for Muse Glimmer" |
 | 10 | Muse Glimmer: the card does the processor's blocks while a prompt is read | Reading prompts | Medium | **Done** (2026-12-22: 513 tokens at 24.2 → 74.4 tok/s with `--ctx-size 32768`) |
 | 11 | Muse Glimmer: both cards work at the same time on different parts of a prompt | Reading long prompts | Medium | **Done** (2026-12-22: 3,000 tokens at 50.8 → 89.4 tok/s, the same bits) |
 | 12 | Short messages: no tiles for exactly 16 vectors, and Muse Glimmer's guests from 9 tokens instead of 16 | Short prompts, new turns of a chat | Small | **Done** (2026-12-22: Muse Glimmer reads 15 tokens in 751 instead of 1,153 ms, 16 in 764 ms) |
@@ -209,6 +209,13 @@ Our engine takes 185 ms for the blocks of 1 token, 345 ms for 4 and 503 ms for 8
 **With the `Q4_K` file (2026-12-23)** the numbers above are out of date: a pass takes 39 ms for 1 token, 47 for 2, 58 for 3, 87 for 5 and 161 for 9, and card 1 has about 4 GB
 free with a context of 32,768 (not measured with the 163,840 of the run script), so that the draft would displace nothing. **Estimate, not a measurement:** if 4 drafted tokens give 2.6 to 3 tokens for each check and the draft itself takes
 10 to 15 ms, ordinary text would go from 25 to about 26 to 31 tok/s, and arithmetic further. The draft model is a program part of its own. The owner wants it in the plan since 2026-12-24.
+
+**Built on 2026-12-24** (`engine/cards/src/muse_drafter.rt`, `--draft model`). Numbers in `docs/BENCHMARKS.md`.
+- Medians in ms: a pass of 2, 3, 4 and 5 tokens 48.9, 62.3, 80.5 and 92.1. The drafter for 1, 2, 3 and 4 tokens 9.9, 12.2, 15.8 and 19.6. So 2 drafted tokens are the best most, and 3 or 4 gave no more.
+- A draft is cut where the drafter's own chances say that another token isn't worth its time (`worth` in `engine/serve/src/run.rt`).
+- Where 8 or more tokens repeat earlier text, 6 tokens are drafted from there instead.
+- The drafter is on the P100. On the 3060 Ti it is faster itself, but the P100 then gets 32 instead of 26 blocks, and 3,900 tokens are read at 194 instead of 291 tok/s.
+- Chats that come back from RAM or the drive start with an empty drafter memory. It fills again with the new tokens.
 
 ## What drafting can gain with Qwen4 and NemoChonk (2026-12-24)
 The owner wants drafting for all models in the plan since 2026-12-24. This is the measurement before building. It needs two numbers: what a pass of several tokens takes, and how many of its tokens are right.

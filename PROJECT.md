@@ -37,6 +37,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Reading after 300, 2,048 and 8,000 tokens | 256, 343 and 287 tokens/s |
 | Writing after 300, 2,048 and 8,000 tokens | 25.3, 24.7 and 24.1 tokens/s |
 | Writing changed code from the chat, `--draft ngram --draft-k 4` | 39.9 tokens/s |
+| Writing six short questions with its drafter, `--draft model` (off by default, context 98,304) | 28 to 35 tokens/s |
 | RAM | 3.8 GB |
 | Same most likely token as the official code | 5,271 of 5,271 |
 | Perplexity on 10,000 tokens | 4.049964 against 4.049957 |
@@ -64,13 +65,14 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Memory, second round (2026-12-23) | Qwen4 reads its lookup table into free memory after the start, and writes new text at 81 instead of 71 tokens/s. NemoChonk gets experts while the P100 works: 46.9 → 48.6 tokens/s. Experts of blocks that lie on the P100 as a whole leave RAM: 8 GiB less for each model with a context of 65,536, nothing with 262,144. New chats with a known system prompt don't read it again |
 | Run scripts with long contexts (2026-12-23) | 262,144 tokens for Qwen4 and NemoChonk, 163,840 for Muse Glimmer. The accuracy check on 24 prompts passes for the first two at that size. It costs 8 GiB of RAM each and some speed, see the table above |
 | Advanced techniques (2026-12-23 and 24, branch `advanced-2026-12-23`) | With the long contexts, short chats also use the P100's reserved memory for experts: Qwen4 reads 33% faster and writes 6% faster. Chats can be kept on the drive over a restart (`--cache-disk`, off by default). A closing sentence at the limit on thoughts (`--think-end`). NemoChonk can prefer experts on the cards (`--prefer-loaded`, off by default, writes 13% faster) |
+| Muse Glimmer drafts with its `dflash` model (2026-12-24, branch `drafting-2026-12-24`) | Ordinary text at 28 to 35 instead of 25 tokens/s, with the same answers. Off by default, since chats are then limited to 98,304 tokens |
 
 ## Still to do
 **Optional next, not decided**
-- `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 82 are here, 9 partly, and 209 are missing and could be built, in 11 groups with a proposed order. What `PROMPT.md` leaves out needs the owner's yes.
+- `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 82 are here, 10 partly, and 209 are missing and could be built, in 11 groups with a proposed order. What `PROMPT.md` leaves out needs the owner's yes.
 - A license for the public repository.
 - Run updated `tools/check_unsloth.py` against Unsloth Studio's Python environment (`check_server.py` passes 44 of 44 on all three models with the run scripts' contexts, 2026-12-23).
-- Draft models for all three models: the owner wants them in the plan since 2026-12-24 (before, on 2026-12-22, they were ruled out). First comes a measurement of what they can gain.
+- Draft models for all three models: the owner wants them in the plan since 2026-12-24 (before, on 2026-12-22, they were ruled out). Muse Glimmer's is built. NemoChonk's would make it slower, and Qwen4's gains nothing until its passes of 2 to 4 tokens are faster (`docs/SPEEDUPS.md`).
 - NemoChonk CPU-only 10,000-token perplexity (~18 min; CPU 24-prompt gates, CPU 24/24 greedy, and dual-GPU 10k perplexity all pass).
 - Thermal / run-to-run variance investigation (CPU reached 99–100 °C under load on 2026-12-18).
 

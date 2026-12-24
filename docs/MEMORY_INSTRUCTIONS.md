@@ -109,4 +109,4 @@ So the same byte costs about 1 unit in card 0's memory, 1.3 in card 1's, 15 in R
 
 Look in `docs/PERFORMANCE_PLAN.md`, `docs/SPEEDUPS.md` and `docs/KERNEL_PLAN.md` before you start. Dropped with numbers, among others: copying the next
 block's experts early, 6 or 16 threads instead of 8, other kinds of pinned memory, uneven slots between blocks, more blocks on the P100 because all of their experts fit there, direct reads from the drive, and prefetching
-in the processor's read loops (38.2 GB/s without, 36.5 to 39.4 with, at 8 distances). The owner ruled out draft models and Vulkan.
+in the processor's read loops (38.2 GB/s without, 36.5 to 39.4 with, at 8 distances). The owner ruled out Vulkan.

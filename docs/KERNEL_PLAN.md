@@ -129,6 +129,7 @@ model, after 256 tokens:
 | `__ldg` for the inputs, or 8 rows for all | no gain, or slower from 8 vectors on (255 registers) | **Dropped** |
 | That kernel for a single vector | within 3% of `multiply_q4k_one` | **Dropped**, the cards' memory is the limit |
 | Attention for 2 to 7 tokens: `attn_tiles` with parts, one token after another | after 8,000 tokens about 44 to 10 ms for 5 tokens in all blocks | **Kept**, each token has the bits it would have alone, if the pass starts after token 64. Before that the old kernel stays, and also with a batch size under about 45, for want of room |
+| The drafter's attention over 2,048 tokens: keys loaded once for the 4 heads that share them, in 8 parts (`draft_parts`, `draft_join`) | the drafter's blocks 17.4 to 11.0 ms on the P100, 2 drafted tokens | **Kept** |
 
 The limit is arithmetic, not loading: with all loads left out it takes nearly as long. Of 775 instructions for 4 rows and 4 vectors, 328 are the products themselves.
 

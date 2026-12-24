@@ -1726,15 +1726,18 @@ impl Engine for MuseGlimmer {
         let (Some(drafter), Some(past)) = (&mut self.drafter, &sequence.past) else { return Ok(()) };
         let count = most.min(MOST).min(self.context.saturating_sub(sequence.tokens + 1));
         if count == 0 || !past.ready(sequence.tokens) { return Ok(()); }
+        let began = Instant::now();
         self.room.rows.clear();
         self.room.rows.push(last as u64);
         self.room.rows.resize(count + 1, drafter.mask() as u64);
         self.room.found.clear();
         // Unlike the big model's own, these embeddings have no norm.
         self.files.add_rows("token_embd.weight", hidden, &self.room.rows, &mut self.room.bytes, &mut self.room.found)?;
+        let embedded = began.elapsed();
         drafter.guess(past, &self.room.found)?;
         self.room.x.clear();
         drafter.states(count + 1, &mut self.room.x)?;
+        let guessed = began.elapsed();
         self.guesses.clear();
         let states = &self.room.x[hidden..];
         if let Some(head) = &mut self.head {
@@ -1743,7 +1746,13 @@ impl Engine for MuseGlimmer {
         } else if let Some(output) = &self.output {
             self.guesses.extend_from_slice(&workers.multiply(output, &factors(states, hidden)));
         }
-        drafter.choose(last, &self.guesses, self.vocabulary, out, chances)
+        let scored = began.elapsed();
+        drafter.choose(last, &self.guesses, self.vocabulary, out, chances)?;
+        if std::env::var_os("RATTLE_PROFILE").is_some() {
+            let ms = |time: std::time::Duration| time.as_secs_f64() * 1e3;
+            eprintln!("[profile draft n={count}] embeddings {:.2} blocks {:.2} scores {:.2} choice {:.2} ms", ms(embedded), ms(guessed - embedded), ms(scored - guessed), ms(began.elapsed() - scored));
+        }
+        Ok(())
     }
 
     #[unconfined]

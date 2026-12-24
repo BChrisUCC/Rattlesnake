@@ -20,7 +20,7 @@ The project and its repository are called **Rattlesnake** (owner, 2026-12-20). T
 - **Models (2026-12-18): Unsloth GGUFs of NemoChonk-Nano-95B-A7B-Preview and Qwen4-35B-A3B**, from `/mnt/Stuff/Models/hub/` (owner: "Use Unsloth Qwen4 and NemoChonk"). Qwen4 replaces DeepSeek-V4.1 in v1; DeepSeek (with Engram sidecar and SSD expert streaming) and NemoChonk-Flash-422B are deferred to v2. Previous versions: `PROMPT.md.bak-deepseek`, `PROGRESS.md.bak-deepseek`.
 - SSD streaming is not a v1 requirement: bounded `pread64` overflow only if Milestone 3 shows a model exceeds the VRAM + RAM cap. Qwen4's lookup table may live in RAM or on disk.
 - Models are on `/mnt/Models/hub/` (NVMe, verified by SHA-256 on 2026-12-20). The 4 backing blobs under `/mnt/Stuff/Models/hub/blobs/` were replaced with symlinks to `/mnt/Models/hub/` (freed 83 GiB on `/mnt/Stuff`, 124G free then, 16G on 2026-12-23).
-- **Draft models (owner, 2026-12-24):** wanted in the feature plan for all three models. This replaces "no draft models" of 2026-12-22. What they can gain is measured before anything is built. Drafts from earlier text (`--draft ngram`) stay, and are on in the run scripts of Qwen4 and Muse Glimmer.
+- **Draft models (owner, 2026-12-24):** wanted in the feature plan for all three models. This replaces "no draft models" of 2026-12-22. What they can gain is measured before anything is built. Muse Glimmer's is built and off by default. Drafts from earlier text (`--draft ngram`) stay, and are on in the run scripts of Qwen4 and Muse Glimmer.
 - **Context of the run scripts (owner, 2026-12-23):** 262,144 tokens for Qwen4 and NemoChonk. Muse Glimmer has 163,840, since it doesn't fit on the cards with more than about 180,000.
 - **Muse Glimmer runs from `UD-Q4_K_XL` (owner, 2026-12-22)** instead of `UD-Q6_K_XL`. NVFP4 isn't wanted for now.
 - **Mismatch report accepted (owner, 2026-12-18)**, see `docs/MISMATCH.md`:
@@ -98,6 +98,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-23 | Memory, second round | **Done**, merged into `main` 2026-12-23 | Qwen4 writes new text at 81 instead of 71 tok/s with an empty file cache. NemoChonk 46.9 → 48.6 tok/s after 300 tokens. 8 GiB less RAM for each with a context of 65,536. Chats with the same system prompt go on from it |
 | 2026-12-23 | Run scripts with a context of 262,144 tokens (Muse Glimmer 163,840) | **Done**, in `main` | After 300 to 8,000 tokens Qwen4 writes 72–80 and NemoChonk 44–48 tok/s, against 79–83 and 48–54 with 65,536. 8 GiB more RAM for each. The accuracy check on 24 prompts and the server check pass |
 | 2026-12-24 | Advanced techniques: flexible memory on both cards, `--cache-disk`, `--think-end`, `--prefer-loaded` | **Done** on branch `advanced-2026-12-23`, not merged | With 262,144 tokens Qwen4 reads 8,000 tokens at 707 instead of 532 tok/s and writes 6% faster; NemoChonk reads 7% faster. Accuracy gates and 44 of 44 server checks pass on both |
+| 2026-12-24 | Muse Glimmer drafts with its `dflash` model (`--draft model`, off by default) | **Done** on branch `drafting-2026-12-24`, not merged | Six questions at 28 to 35 instead of 25 tok/s, the same answers. Chats up to 98,304 tokens |
 
 ## Open issues / blockers (2026-12-23)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -112,7 +113,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-24)
-The branch `advanced-2026-12-23` waits for the owner's yes to be merged and pushed. Then drafting, which starts with a measurement.
+The branch `advanced-2026-12-23` and `drafting-2026-12-24`, which builds on it, wait for the owner's yes to be merged and pushed. Next: faster passes of 2 to 4 tokens for Qwen4, so that drafts can pay there.
 
 All three models pass the model gates. The speed, kernel and memory branches are merged into `main`, which was pushed to GitHub on 2026-12-23. The owner asked for a list of every feature of all inference engines, to work from: `docs/FEATURES.md`, with a proposed order in 11 groups. Open, for the owner to decide:
 1. Whether to add the first groups to `PROMPT.md`, which leaves them out today, and build them: fixed answer shapes (JSON), small request settings, chats on disk.
@@ -841,3 +842,12 @@ The runs of 2026-12-22 wrote more slowly than those of 2026-12-20 (Qwen4 43 to 4
 - **Checks:** `tests/cache:hits`, `tests/reuse:chats`, `tests/serve:tools`, `tools/check_plan.py` (336 plans, 0 failed), `tests/cards:back` with 262,144 tokens on Qwen4 and NemoChonk (with 18 blocks on Qwen4's P100, before the planner went back), `tools/check_disk.py` on all three models. With the final build and a context of 262,144: Qwen4 top token 3,540 of 3,559, perplexity +0.0809%; NemoChonk 3,306 of 3,306, +0.0062%; 7,415 and 3,801 slots read back, 0 wrong; `check_server.py` 44 of 44 on both; `check_features.py` on Qwen4 all ok, with limits of 0 and 40 tokens of thoughts; 0 bytes in swap.
 - **Drafting measured before building** (`docs/SPEEDUPS.md`, "What drafting can gain"): nothing to gain for NemoChonk, and for Qwen4 only once a pass of two tokens takes much less than 1.7 times one of a single token.
 - **Not run:** `tools/check_tools.py`, a text near the full 262,144 tokens, a full drive, and Muse Glimmer's accuracy gates (its pass on the cards didn't change, only the lengths of its copies for the files are new).
+
+### Muse Glimmer drafts with its own model (2026-12-24)
+- **Asked for by the owner:** drafting models for all models. Muse Glimmer first, since it gains most (`docs/SPEEDUPS.md`). Branch `drafting-2026-12-24`, from `advanced-2026-12-23`.
+- **Built:** `engine/cards/src/muse_drafter.rt`, `engine/gpu/shim/muse_draft.cu` with 5 bindings, `--draft model --draft-model FILE`, `DRAFT=model ./run-muse-glimmer.sh`. Off by default.
+- **Speed and answers:** `docs/BENCHMARKS.md`. Six questions at 27.7 to 35.0 instead of 25.5 tok/s, the same texts. Code given back at 55.7 against 50.6 with `ngram`.
+- **Attention over the full ring** was slow at first (blocks 17.4 ms on the P100). With shared key loads and 8 parts it takes 11.0.
+- **Tried and not kept:** the drafter on the 3060 Ti (reads at 194 instead of 291 tok/s), a most of 3, 4 or 6 drafted tokens on ordinary text.
+- **Checks** (`tools/capped.sh`, `--ctx-size 98304`): `check_server.py` 44 of 44. Two chats of three turns that alternate, one of 7,445 tokens, give the same six answers with and without the drafter. `tools/check_ffi.py` 77 of 77. The server check and the chats ran before the last change, which only makes drafts from repeated text 6 tokens long; the six questions and the code ran after it.
+- **Not run:** `check_disk.py` and `check_tools.py` with the drafter, texts near 98,304 tokens, and Muse Glimmer's accuracy gates.

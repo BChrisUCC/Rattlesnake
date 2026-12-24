@@ -53,7 +53,7 @@ rattlenode -m MODEL.gguf --serve [options]       serves on this computer
       --cores KIND        all-fast: on the fast cores. fast: only on the first thread of each. any: where Linux wants
                           (default all-fast, if it has enough threads)
       --draft KIND        none, ngram: suffix-lookup speculative decoding, or model: the drafter in --draft-model (default none)
-      --draft-k N         most tokens drafted per speculative step, 1 to 8 (default 4)
+      --draft-k N         most tokens drafted per speculative step, 1 to 8 (default 4, with model 2)
       --draft-model FILE  the GGUF file of Muse Glimmer's dflash drafter. It takes about 1.9 GB on the cards
       --tools FILE        JSON file with an OpenAI-format tools array (CLI mode)
       --tool-choice MODE  auto, none, required, or a tool name (default auto when --tools is set)
@@ -96,7 +96,7 @@ struct Options {
     threads: usize,
     pins: Option<String>,
     draft: String,
-    draft_k: usize,
+    draft_k: Option<usize>,
     draft_model: Option<String>,
     tools_file: Option<String>,
     keys: Vec<String>,
@@ -111,8 +111,8 @@ struct Options {
 impl Options {
     fn drafts(&self) -> Draft {
         match self.draft.as_str() {
-            "ngram" => Draft::Ngram { most: self.draft_k },
-            "model" => Draft::Model { most: self.draft_k },
+            "ngram" => Draft::Ngram { most: self.draft_k.unwrap_or(4) },
+            "model" => Draft::Model { most: self.draft_k.unwrap_or(2) },
             _ => Draft::None,
         }
     }
@@ -130,7 +130,7 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 fn options() -> Options {
     let mut out = Options {
         model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, most: 1024, effort: Effort::High, temperature: None, top_k: None, top_p: None,
-        min_p: None, penalty: None, presence: 0.0, frequency: 0.0, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: 4, draft_model: None, tools_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
+        min_p: None, penalty: None, presence: 0.0, frequency: 0.0, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
         serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None,
     };
     let mut file: Option<String> = None;
@@ -207,7 +207,7 @@ fn options() -> Options {
             }
             "--cores" => out.pins = Some(value),
             "--draft" => out.draft = value,
-            "--draft-k" => out.draft_k = parsed(&name, value),
+            "--draft-k" => out.draft_k = Some(parsed(&name, value)),
             "--draft-model" => out.draft_model = Some(value),
             "--tools" => out.tools_file = Some(value),
             "--tool-choice" => out.tool_choice = value,
@@ -242,7 +242,7 @@ fn options() -> Options {
     if out.threads == 0 || out.threads > 64 { stop("--threads goes from 1 to 64"); }
     if !["none", "ngram", "model"].contains(&out.draft.as_str()) { stop("--draft is none, ngram or model"); }
     if (out.draft == "model") != out.draft_model.is_some() { stop("--draft model and --draft-model FILE go together"); }
-    if out.draft_k == 0 || out.draft_k > 8 { stop("--draft-k goes from 1 to 8"); }
+    if out.draft_k.is_some_and(|most| most == 0 || most > 8) { stop("--draft-k goes from 1 to 8"); }
     if !["127.0.0.1", "::1", "localhost"].contains(&out.host.as_str()) { stop("--host can only be this computer: 127.0.0.1, ::1 or localhost"); }
     out
 }
