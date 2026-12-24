@@ -3,7 +3,7 @@
 //! `trial DIR` checks each aid with files that it writes into DIR, and ends with 0 if all is right. `trial DIR weights FILE`
 //! checks the weights of a model, and `trial DIR show TOPIC [WORDS]` prints what an aid says.
 
-use aids::{check_weights, shards};
+use aids::{check_weights, model, shards};
 
 /// A tensor of a made file: its name, its type, the numbers in its one row, and its bytes.
 struct Made {
@@ -123,6 +123,19 @@ fn weights(dir: &str) {
     println!("check_weights: ok");
 }
 
+fn models(dir: &str) {
+    let tensors = [made("blk.0.a.weight", 0, 1, 4), made("blk.1.a.weight", 0, 1, 4), made("output", 77, 1, 4)];
+    let path = format!("{dir}/model.gguf");
+    write(&path, &gguf(&tensors));
+    let said = model(&[path.clone()]).unwrap();
+    assert!(said.contains("architecture  made-up") && said.contains("made.list = [0, 1, 2, 3, ...] (100 values)"), "{said}");
+    assert!(said.contains("2 blocks from 0 to 1") && said.contains("type 77") && said.contains("not supported"), "{said}");
+    write(&path, &gguf(&tensors[..2]));
+    let said = model(&[path.clone()]).unwrap();
+    assert!(said.contains("not supported: the engine doesn't know the architecture `made-up`"), "{said}");
+    println!("model: ok");
+}
+
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let dir = words.first().expect("trial DIR");
@@ -137,6 +150,13 @@ fn main() {
                 }
             }
         }
-        _ => weights(dir),
+        Some("show") if words.get(2).map(|word| word.as_str()) == Some("model") => {
+            let paths: Vec<String> = words[3..].iter().flat_map(|path| shards(path)).collect();
+            print!("{}", model(&paths).unwrap_or_else(|why| why));
+        }
+        _ => {
+            weights(dir);
+            models(dir);
+        }
     }
 }

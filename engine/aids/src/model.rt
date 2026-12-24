@@ -1,0 +1,139 @@
+#![dialect(Rust)]
+//! What is in a model's files.
+
+use crate::header::{Header, kind_name, open};
+use gguf::{Error, check_shards};
+use files::{OpenError, open_gguf};
+
+/// The architectures that the program runs on its own, and the one that it only takes beside another.
+const ARCHITECTURES: [(&str, &str); 4] = [
+    ("qwen4exp", "Qwen4"),
+    ("nemochonk", "NemoChonk"),
+    ("muse-glimmer", "Muse Glimmer"),
+    ("dflash", "a drafter for Muse Glimmer, for --draft-model"),
+];
+
+pub(crate) fn known(architecture: &str) -> Option<&'static str> {
+    ARCHITECTURES.iter().find(|one| one.0 == architecture).map(|one| one.1)
+}
+
+/// Whether the engine's own reader takes these files, and if so, the architecture's word for it.
+pub(crate) fn support(paths: &[String], architecture: &str) -> Result<&'static str, String> {
+    let mut headers = Vec::new();
+    for path in paths {
+        match open_gguf(path) {
+            Ok((_, header)) => headers.push(header),
+            Err(OpenError::Invalid(Error::UnsupportedQuant(tensor, kind))) => {
+                return Err(format!("tensor number {tensor} of {path} is {}, which the engine doesn't read", kind_name(kind)));
+            }
+            Err(OpenError::Invalid(Error::Version(version))) => return Err(format!("{path} is GGUF version {version}, and the engine reads 3")),
+            Err(_) => return Err(format!("the engine's reader refuses the header of {path}")),
+        }
+    }
+    if check_shards(&headers).is_err() {
+        return Err(String::from("these files aren't the parts of one model, all of them and in order"));
+    }
+    known(architecture).ok_or_else(|| format!("the engine doesn't know the architecture `{architecture}`"))
+}
+
+/// `blk.12.ffn.weight` as block 12 and `ffn.weight`.
+fn block_of(name: &str) -> Option<(u64, &str, &str)> {
+    let (before, rest) = name.split_once("blk.")?;
+    let (number, part) = rest.split_once('.')?;
+    Some((number.parse::<u64>().ok()?, before, part))
+}
+
+struct Group {
+    name: String,
+    kind: u32,
+    shape: String,
+    bytes: u64,
+    count: u64,
+    first: u64,
+    last: u64,
+}
+
+pub(crate) fn size(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64)
+    } else if bytes >= 1 << 20 {
+        format!("{:.2} MiB", bytes as f64 / (1u64 << 20) as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// The name, the architecture, the metadata, the tensors by the part of a block that they are, and the sum of each type.
+pub fn model(paths: &[String]) -> Result<String, String> {
+    let mut headers: Vec<Header> = Vec::new();
+    for path in paths {
+        headers.push(open(path)?.1);
+    }
+    let Some(first) = headers.first() else { return Err(String::from("no model file was given")) };
+    let architecture = first.value("general.architecture").unwrap_or("not said");
+    let mut out = format!("name          {}\narchitecture  {architecture}\n", first.value("general.name").unwrap_or("not said"));
+    match support(paths, architecture) {
+        Ok(what) => out.push_str(&format!("engine        supported: {what}\n")),
+        Err(why) => out.push_str(&format!("engine        not supported: {why}\n")),
+    }
+    for (path, header) in paths.iter().zip(&headers) {
+        out.push_str(&format!(
+            "\n{path}\n  GGUF version {}, {}, weights from byte {}, {} tensors\n",
+            header.version,
+            size(header.file_size),
+            header.data_start,
+            header.tensors.len(),
+        ));
+        for (key, value) in &header.pairs {
+            out.push_str(&format!("  {key} = {value}\n"));
+        }
+    }
+
+    let mut groups: Vec<Group> = Vec::new();
+    let mut types: Vec<(u32, u64, u64)> = Vec::new();
+    for header in &headers {
+        for tensor in &header.tensors {
+            match types.iter_mut().find(|one| one.0 == tensor.kind) {
+                Some(one) => {
+                    one.1 += 1;
+                    one.2 = one.2.saturating_add(tensor.size);
+                }
+                None => types.push((tensor.kind, 1, tensor.size)),
+            }
+            let (block, name) = match block_of(&tensor.name) {
+                Some((block, before, part)) => (block, format!("{before}blk.*.{part}")),
+                None => (0, tensor.name.clone()),
+            };
+            let shape = tensor.shape.iter().map(|length| length.to_string()).collect::<Vec<String>>().join(" x ");
+            match groups.iter_mut().find(|one| one.name == name && one.kind == tensor.kind && one.shape == shape) {
+                Some(group) => {
+                    group.count += 1;
+                    group.bytes = group.bytes.saturating_add(tensor.size);
+                    group.first = group.first.min(block);
+                    group.last = group.last.max(block);
+                }
+                None => groups.push(Group { name, kind: tensor.kind, shape, bytes: tensor.size, count: 1, first: block, last: block }),
+            }
+        }
+    }
+    let wide = groups.iter().map(|group| group.name.len()).max().unwrap_or(0);
+    out.push_str("\ntensors (blocks alike in one line, with the bytes of all of them)\n");
+    for group in &groups {
+        let blocks = if !group.name.contains("blk.*.") {
+            String::new()
+        } else if group.count == 1 {
+            format!("  block {}", group.first)
+        } else {
+            format!("  {} blocks from {} to {}", group.count, group.first, group.last)
+        };
+        out.push_str(&format!("  {:<wide$}  {:<7} {:>10}  {}{blocks}\n", group.name, kind_name(group.kind), size(group.bytes), group.shape));
+    }
+    out.push_str("\nby type\n");
+    let mut total = 0u64;
+    for &(kind, count, bytes) in &types {
+        total = total.saturating_add(bytes);
+        out.push_str(&format!("  {:<7} {count:>5} tensors  {:>10}\n", kind_name(kind), size(bytes)));
+    }
+    out.push_str(&format!("  all     {:>5} tensors  {:>10}\n", headers.iter().map(|header| header.tensors.len()).sum::<usize>(), size(total)));
+    Ok(out)
+}
