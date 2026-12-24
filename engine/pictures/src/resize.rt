@@ -10,6 +10,8 @@ pub enum Filter {
     Bilinear,
     /// Keys' cubic with a = -0.5.
     Bicubic,
+    /// A sinc in the window of a sinc three times as wide.
+    Lanczos,
 }
 
 type Real = MaybeNan<f64>;
@@ -19,10 +21,31 @@ fn real(value: usize) -> Real {
     value.cast()
 }
 
+/// sin(pi x) / (pi x) for x from 0 to 3, to about 1e-15.
+fn sinc(x: Real) -> Real {
+    if x < 0.000000001 {
+        return 1.0;
+    }
+    let pi: Real = 3.141592653589793;
+    let whole: Real = if x < 0.5 { 0.0 } else if x < 1.5 { 1.0 } else if x < 2.5 { 2.0 } else { 3.0 };
+    let is_odd = (x >= 0.5 && x < 1.5) || x >= 2.5;
+    let angle = (x - whole) * pi;
+    let square = angle * angle;
+    // The Taylor series of the sine, whose next term is below 1e-17 for angles up to pi / 2.
+    let factors: [Real; 10] = [420.0, 342.0, 272.0, 210.0, 156.0, 110.0, 72.0, 42.0, 20.0, 6.0];
+    let one: Real = 1.0;
+    let mut sum = one;
+    for factor in &factors {
+        sum = one - sum * square / *factor;
+    }
+    let sine = sum * angle;
+    (if is_odd { -sine } else { sine }) / (x * pi)
+}
+
 impl Filter {
     /// How far from its middle the filter isn't zero.
     fn reach(self) -> Real {
-        match self { Filter::Bilinear => 1.0, Filter::Bicubic => 2.0 }
+        match self { Filter::Bilinear => 1.0, Filter::Bicubic => 2.0, Filter::Lanczos => 3.0 }
     }
 
     fn at(self, x: Real) -> Real {
@@ -39,6 +62,7 @@ impl Filter {
                     0.0
                 }
             }
+            Filter::Lanczos => if x < 3.0 { sinc(x) * sinc(x / 3.0) } else { 0.0 },
         }
     }
 }

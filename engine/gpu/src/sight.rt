@@ -40,6 +40,7 @@ mod shim {
 
         pub safe fn shim_sight_attend(
             queries: &Allocation, keys: &Allocation, values: &Allocation, out: &Allocation, n: u32, heads: u32, size: u32, run: u32,
+            begin: u32, count: u32,
         ) -> u32
             requires {
                 (keys.now.device ≡ queries.now.device) × (values.now.device ≡ queries.now.device) × (out.now.device ≡ queries.now.device)
@@ -47,6 +48,7 @@ mod shim {
                 × ((n * (heads * size)) * 4 ≤ keys.now.len)
                 × ((n * (heads * size)) * 4 ≤ values.now.len)
                 × ((n * (heads * size)) * 4 ≤ out.now.len)
+                × (begin + count ≤ n)
             };
     }
 }
@@ -99,12 +101,19 @@ pub fn part(x: &Buffer, turns: &Buffer, queries: &Buffer, keys: &Buffer, values:
 
 /// Each row sees all rows of its run of `run` rows, with what `part` made.
 pub fn attend(queries: &Buffer, keys: &Buffer, values: &Buffer, out: &Buffer, n: u32, heads: u32, size: u32, run: u32) -> Result<(), Refused> {
+    attend_some(queries, keys, values, out, n, heads, size, run, 0, n)
+}
+
+/// The same for only `count` of the `n` rows, from `begin` on. So windows of several sizes can stand one after another, each size with its own call.
+pub fn attend_some(
+    queries: &Buffer, keys: &Buffer, values: &Buffer, out: &Buffer, n: u32, heads: u32, size: u32, run: u32, begin: u32, count: u32,
+) -> Result<(), Refused> {
     let fits = fits3(&queries.it, queries.it.device, n as u64, heads as u64, size as u64)
         && fits3(&keys.it, queries.it.device, n as u64, heads as u64, size as u64)
         && fits3(&values.it, queries.it.device, n as u64, heads as u64, size as u64)
         && fits3(&out.it, queries.it.device, n as u64, heads as u64, size as u64);
-    if !fits {
+    if !fits || begin > n || count > n - begin {
         return Err(Refused::Place("sight_attend"));
     }
-    started(shim::shim_sight_attend(&queries.it, &keys.it, &values.it, &out.it, n, heads, size, run))
+    started(shim::shim_sight_attend(&queries.it, &keys.it, &values.it, &out.it, n, heads, size, run, begin, count))
 }

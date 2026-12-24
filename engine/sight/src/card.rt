@@ -9,24 +9,31 @@ use pictures::Picture;
 use std::sync::Arc;
 
 /// A place on the card for the weights of one matrix after another.
-struct Weights {
+pub(crate) struct Weights {
     matrix: Arc<Buffer>,
     bias: Buffer,
 }
 
 fn bytes(values: &[f32]) -> Vec<u8> { values.iter().flat_map(|value| value.to_le_bytes()).collect() }
 
-fn put(to: &Buffer, values: &[f32]) -> Result<(), Refused> {
+pub(crate) fn put(to: &Buffer, values: &[f32]) -> Result<(), Refused> {
     if to.write(0, &bytes(values)).map_err(Refused::Cuda)? { Ok(()) } else { Err(Refused::Place("the picture part")) }
 }
 
+/// The first `count` numbers of a buffer.
+pub(crate) fn take(from: &Buffer, count: usize) -> Result<Vec<f32>, Refused> {
+    let mut raw = vec![0u8; count * 4];
+    if !from.read(0, &mut raw).map_err(Refused::Cuda)? { return Err(Refused::Place("the picture part")); }
+    Ok(raw.chunks_exact(4).map(|four| f32::from_le_bytes([four[0], four[1], four[2], four[3]])).collect())
+}
+
 impl Weights {
-    fn new(device: i32, line: &Line) -> Result<Weights, CudaError> {
+    pub(crate) fn new(device: i32, line: &Line) -> Result<Weights, CudaError> {
         Ok(Weights { matrix: Arc::new(Buffer::new(device, line.matrix.bytes().len() as u64)?), bias: Buffer::floats(device, line.bias.len() as u64)? })
     }
 
     /// `n` rows times this matrix, with its bias, and bent.
-    fn run(&self, line: &Line, x: &Buffer, y: &mut Buffer, n: usize, how: Bend) -> Result<(), Refused> {
+    pub(crate) fn run(&self, line: &Line, x: &Buffer, y: &mut Buffer, n: usize, how: Bend) -> Result<(), Refused> {
         if !self.matrix.write(0, line.matrix.bytes()).map_err(Refused::Cuda)? { return Err(Refused::Place("the picture part")); }
         put(&self.bias, &line.bias)?;
         let own = Matrix::new(self.matrix.clone(), 0, line.matrix.quant(), line.matrix.columns as u64, line.matrix.rows as u64).ok_or(Refused::Place("the picture part"))?;
@@ -67,11 +74,6 @@ impl Tower {
             put(&scales, &own.weights)?;
             put(&shifts, &own.bias)?;
             norm(&x, &scales, &shifts, &normed, n as u32, WIDTH as u32, EPSILON)
-        };
-        let take = |from: &Buffer, count: usize| -> Result<Vec<f32>, Refused> {
-            let mut raw = vec![0u8; count * 4];
-            if !from.read(0, &mut raw).map_err(Refused::Cuda)? { return Err(Refused::Place("the picture part")); }
-            Ok(raw.chunks_exact(4).map(|four| f32::from_le_bytes([four[0], four[1], four[2], four[3]])).collect())
         };
         for (number, layer) in self.layers.iter().enumerate() {
             normalize(&layer.first)?;
