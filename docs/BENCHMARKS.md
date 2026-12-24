@@ -257,6 +257,19 @@ With 65,536 tokens the plan, the slots and so the speeds are those of before.
 - **`--think-end`,** Qwen4, 24 questions with numbers as answers, at most 384 tokens of thoughts: 21 right with the closing sentence and 21 without. Without it, 3 of 11 answers whose thoughts were cut
   went on until the limit of the answer, with it none of 12. Tokens written: 16,339 against 17,777. That is a small sample.
 
+## 2026-12-24: writing with and without a JSON schema
+
+`tools/check_shapes.py` writes plainly, with a schema, plainly again and with the schema again. Pieces of the stream a second, so compare within a row only:
+
+| Model | Plain | With a schema |
+|---|---|---|
+| Qwen4, without drafting | 82.7 and 82.5 | 79.2 and 82.9 |
+| Qwen4, `--draft model` | 100.0 and 103.8 | 105.7 and 108.7 |
+| NemoChonk | 46.4 and 43.1 | 46.2 and 45.2 |
+| Muse Glimmer | 25.3 and 25.1 | 25.3 and 24.4 |
+
+A schema costs about nothing, and drafting goes on under it.
+
 ## Muse Glimmer 1.5 (30B, `UD-Q4_K_XL`, 14.61 GiB) — 2026-12-22 and 2026-12-23
 
 `tools/speed.sh muse` with the run script's settings (`--ctx-size 32768 --batch-size 512 --threads 16`), greedy, no drafts, `f32` KV, nothing else running,
