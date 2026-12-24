@@ -50,7 +50,7 @@ pub struct Plan {
     pub on_gpu: Vec<[u64; 4]>,
     pub ram: u64,
     pub disk: u64,
-    /// A lower bound for the seconds that a token takes, if all experts are used equally often.
+    /// A lower bound for the seconds that a token takes, if all experts are used equally often and the text has the usual length.
     pub seconds: f64,
 }
 
@@ -73,11 +73,34 @@ fn take(budget: &mut Budget, bytes: u64) -> bool {
     budget.reserve(bytes as usize)
 }
 
+/// Gives each of the `own` blocks one more slot in turn, until none has room, and says how many bytes that takes.
+fn share_out(needs: &Needs, own: &[usize], budget: &mut Budget, slots: &mut [usize]) -> u64 {
+    let mut experts = 0;
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for &block in own {
+            let need = &needs.blocks[block];
+            if slots[block] < need.count {
+                let size = rounded(need.experts / need.count as u64);
+                if take(budget, size) {
+                    slots[block] += 1;
+                    experts += size;
+                    grew = true;
+                }
+            }
+        }
+    }
+    experts
+}
+
 /// The plan whose second GPU starts at block `split`.
 fn with_split(needs: &Needs, machine: &Machine, split: usize) -> Option<Plan> {
     let blocks = needs.blocks.len();
     let gpu: Vec<usize> = (0..blocks).map(|block| if block < split { 0 } else { 1 }).collect();
     let mut slots = vec![0usize; blocks];
+    // The slots while a text has the usual length.
+    let mut usual = vec![0usize; blocks];
     let mut on_gpu = vec![[0u64; 4]; machine.gpus.len()];
     for (which, card) in machine.gpus.iter().enumerate() {
         let own: Vec<usize> = (0..blocks).filter(|&block| gpu[block] == which).collect();
@@ -91,22 +114,11 @@ fn with_split(needs: &Needs, machine: &Machine, split: usize) -> Option<Plan> {
         if !take(&mut budget, card.scratch) || !take(&mut budget, dense) || !take(&mut budget, state) {
             return None;
         }
-        // One more slot for each block in turn, until none has room.
-        let mut experts = 0;
-        let mut grew = true;
-        while grew {
-            grew = false;
-            for &block in &own {
-                let need = &needs.blocks[block];
-                if slots[block] < need.count {
-                    let size = rounded(need.experts / need.count as u64);
-                    if take(&mut budget, size) {
-                        slots[block] += 1;
-                        experts += size;
-                        grew = true;
-                    }
-                }
-            }
+        let experts = share_out(needs, &own, &mut budget, &mut slots);
+        let short: u64 = own.iter().map(|&block| rounded(needs.blocks[block].short)).sum();
+        let mut budget = Budget::new(card.free as usize);
+        if take(&mut budget, card.scratch) && take(&mut budget, dense) && take(&mut budget, short) {
+            share_out(needs, &own, &mut budget, &mut usual);
         }
         on_gpu[which] = [dense, state, experts, card.scratch];
     }
@@ -119,10 +131,10 @@ fn with_split(needs: &Needs, machine: &Machine, split: usize) -> Option<Plan> {
         seconds += need.dense as f64 / speed;
         if need.count > 0 {
             let touched = need.experts as f64 * needs.used as f64 / need.count as f64;
-            let cached = slots[block] as f64 / need.count as f64;
+            let cached = usual[block] as f64 / need.count as f64;
             seconds += touched * cached / speed + touched * (1.0 - cached) / machine.ram_speed;
+            if usual[block] < need.count { seconds += machine.hop; }
             if slots[block] < need.count {
-                seconds += machine.hop;
                 pool += need.experts;
             }
             rest += need.experts / need.count as u64 * (need.count - slots[block]) as u64;

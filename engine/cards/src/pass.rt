@@ -1,10 +1,10 @@
 #![dialect(Rust)]
 //! The pass through all blocks, on one or more cards.
 
-use crate::arrange::arrange;
+use crate::arrange::{SHORT, arrange};
 use crate::block::{Attention, CardError, Loader, Mixer, Recurrent, State, Table, get};
 use crate::cached::{Cached, Source};
-use crate::elastic::{self, Stretch};
+use crate::elastic::{self, Elastic, Stretch};
 use crate::grouped::{FROM, moves};
 use crate::engine::{Counts, Engine, LOADERS, Place, Split, crossings, cut, load_order, overlapping, reserve_experts, stays};
 use crate::room::{Room, Sizes, add_scores, end_choices, get_floats, get_numbers, put_floats, rest_of_choices, send, start_choices};
@@ -73,8 +73,8 @@ pub struct Cards {
     overlaps: bool,
     sizes: Sizes,
     kept: [Kept; 2],
-    /// The card on which keys and values share a stock of memory with the slots.
-    elastic: Option<i32>,
+    /// The cards on which keys and values share a stock of memory with the slots.
+    elastic: Elastic,
 }
 
 /// One text, and what each block remembers of it.
@@ -84,7 +84,7 @@ pub struct CardSequence {
     /// The tokens before, and the inputs of the table's convolution.
     before: Vec<u32>,
     recent: Buffer,
-    /// For how many tokens there is memory on the elastic card.
+    /// For how many tokens there is memory on the elastic cards.
     held: usize,
 }
 
@@ -129,7 +129,7 @@ fn slots(config: &Config, device: i32, count: usize, like: &Expert, elastic: boo
 impl Cards {
     /// `places` has one for each block.
     #[unconfined]
-    pub fn load(model: &mut Model, places: &[Place], batch: usize, context: usize, kept: [Kept; 2], elastic: Option<i32>) -> Result<Cards, CardError> {
+    pub fn load(model: &mut Model, places: &[Place], batch: usize, context: usize, kept: [Kept; 2], elastic: Elastic) -> Result<Cards, CardError> {
         let config = Arc::new(Config::clone(&model.config));
         assert!(places.len() == config.blocks && context % config.group == 0);
         let mut devices: Vec<i32> = Vec::new();
@@ -180,7 +180,7 @@ impl Cards {
                         (None, None)
                     } else {
                         let own = pool.expert(&config, 0)?;
-                        let (built, stretch) = slots(&config, place.device, place.slots, &own, elastic == Some(place.device))?;
+                        let (built, stretch) = slots(&config, place.device, place.slots, &own, elastic.has(place.device))?;
                         for slot in 0..place.slots {
                             let own = pool.expert(&config, slot)?;
                             if !built.fill(slot as u32, own.gate.as_ref().map(|g| g.bytes()), own.up.bytes(), own.down.bytes())? {
@@ -270,12 +270,13 @@ impl Cards {
     /// Makes sure that a text has memory for `tokens` tokens where the slots and it share a stock. Slots come and go for that.
     #[unconfined]
     fn fit(&mut self, sequence: &mut CardSequence, tokens: usize) -> Result<(), CardError> {
-        let Some(device) = self.elastic else { return Ok(()) };
         let Some(wanted) = elastic::wanted(sequence.held, tokens, self.context) else { return Ok(()) };
-        let rows: Vec<Rows> = sequence.pieces(&self.config, self.kept).1.into_iter().filter(|rows| rows.buffer.device() == device).collect();
-        let mut experts: Vec<&mut Cached> = self.blocks.iter_mut().map(|block| &mut block.experts).collect();
-        elastic::fit(device, &rows, sequence.held, wanted, &mut experts, &mut self.rooms[0].bytes)?;
-        drop(rows);
+        for device in self.elastic.cards() {
+            let rows: Vec<Rows> = sequence.pieces(&self.config, self.kept).1.into_iter().filter(|rows| rows.buffer.device() == device).collect();
+            let mut experts: Vec<&mut Cached> = self.blocks.iter_mut().map(|block| &mut block.experts).collect();
+            elastic::fit(device, &rows, sequence.held, wanted, &mut experts, &mut self.rooms[0].bytes)?;
+            drop(rows);
+        }
         sequence.held = wanted;
         Ok(())
     }
@@ -301,7 +302,7 @@ impl Cards {
         let mut table_device = 0;
         for (number, block) in self.blocks.iter().enumerate() {
             let device = self.scratch[block.card].x.device();
-            states.push(State::new(config, device, config.is_recurrent[number], self.context, self.kept, self.elastic == Some(device))?);
+            states.push(State::new(config, device, config.is_recurrent[number], self.context, self.kept, self.elastic.has(device))?);
             if number == config.table_block {
                 table_device = device;
             }
@@ -728,14 +729,15 @@ impl Engine for Qwen4 {
             return Err(CardError::Load(LoadError::TooLarge { block: 0, needs: needs.embedding, left: budget.left() as u64 }));
         }
         let config = &model.config;
-        let mut elastic = None;
+        let mut elastic = Elastic::default();
         let (places, plan) = match split.by_hand(config.blocks, |_| true) {
             Some(places) => (places, None),
             None => {
                 let states: Vec<u64> = config.is_recurrent.iter().map(|&recurrent| State::bytes(config, recurrent, context, kept)).collect();
+                let short: Vec<u64> = config.is_recurrent.iter().map(|&recurrent| State::bytes(config, recurrent, SHORT.min(context), kept)).collect();
                 let scores = (AT_ONCE as usize * model.vocabulary() * 4) as u64;
                 let (mut places, plan) =
-                    arrange(&model.files.headers(), &states, context, scores, ram, split.only(), |device| Scratch::new(config, device, batch, context, true))?;
+                    arrange(&model.files.headers(), [&states, &short], context, scores, ram, split.only(), |device| Scratch::new(config, device, batch, context, true))?;
                 let rows: Vec<u64> = states.iter().zip(&config.is_recurrent).map(|(&state, &recurrent)| if recurrent { 0 } else { state }).collect();
                 elastic = elastic::prepare(&model.files.headers(), &mut places, &rows, config.experts)?;
                 (places, Some(plan))

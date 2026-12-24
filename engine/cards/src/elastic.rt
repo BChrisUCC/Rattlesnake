@@ -20,6 +20,21 @@ const KEEPS: usize = 8192;
 /// Less than this isn't worth it.
 const LEAST: u64 = 64 << 20;
 
+/// The cards on which keys and values share a stock of memory with the slots.
+#[derive(Clone, Copy, Default)]
+pub struct Elastic {
+    cards: [Option<i32>; 2],
+}
+
+impl Elastic {
+    pub fn has(&self, device: i32) -> bool { self.cards.contains(&Some(device)) }
+
+    pub fn cards(self) -> impl Iterator<Item = i32> { self.cards.into_iter().flatten() }
+}
+
+/// Whether memory for long texts may hold experts. `RATTLE_ELASTIC=0` turns it off, to compare.
+pub fn is_on() -> bool { !std::env::var("RATTLE_ELASTIC").is_ok_and(|text| text == "0") }
+
 /// The memory behind a block's slots. Each of the experts' matrices has a part of the buffer with addresses for all experts.
 pub struct Stretch {
     buffer: Arc<Buffer>,
@@ -103,17 +118,28 @@ fn expert_sizes(headers: &[&Gguf], block: usize, count: usize) -> Vec<u64> {
     }).collect()
 }
 
-/// Makes the stock of a card on which some blocks have room for a part of their experts, if there is one, and raises the slots in `places` to
-/// what they are without a text. `states` has the bytes of each block's keys and values, or 0. Gives the card.
-pub fn prepare(headers: &[&Gguf], places: &mut [Place], states: &[u64], count: usize) -> Result<Option<i32>, CardError> {
-    if std::env::var("RATTLE_ELASTIC").is_ok_and(|text| text == "0") {
-        return Ok(None);
+/// Makes the stock of each card on which some blocks have room for a part of their experts, and raises the slots in `places` to
+/// what they are without a text. `states` has the bytes of each block's keys and values, or 0. Gives those cards.
+pub fn prepare(headers: &[&Gguf], places: &mut [Place], states: &[u64], count: usize) -> Result<Elastic, CardError> {
+    let mut found = Elastic::default();
+    if !is_on() {
+        return Ok(found);
     }
-    let Some(device) = places.iter().find(|place| place.slots > 0 && place.slots < count).map(|place| place.device) else { return Ok(None) };
+    for device in [0, 1] {
+        if prepare_card(headers, places, states, count, device)? { found.cards[device as usize] = Some(device); }
+    }
+    Ok(found)
+}
+
+/// The same for one card. False if it stays as it was planned.
+fn prepare_card(headers: &[&Gguf], places: &mut [Place], states: &[u64], count: usize, device: i32) -> Result<bool, CardError> {
+    if !places.iter().any(|place| place.device == device && place.slots > 0 && place.slots < count) {
+        return Ok(false);
+    }
     let own: Vec<usize> = (0..places.len()).filter(|&block| places[block].device == device && places[block].slots > 0).collect();
     let state: u64 = (0..places.len()).filter(|&block| places[block].device == device).map(|block| states[block]).sum();
     if state < LEAST {
-        return Ok(None);
+        return Ok(false);
     }
     let blocks: Vec<(Vec<u64>, usize)> = own.iter().map(|&block| (expert_sizes(headers, block, count), count)).collect();
     let slots: u64 = own.iter().zip(&blocks).map(|(&block, (sizes, _))| sizes.iter().sum::<u64>() * places[block].slots as u64).sum();
@@ -121,7 +147,7 @@ pub fn prepare(headers: &[&Gguf], places: &mut [Place], states: &[u64], count: u
     for (&block, slots) in own.iter().zip(share_out(&blocks, room)) {
         places[block].slots = slots;
     }
-    Ok(Some(device))
+    Ok(true)
 }
 
 /// How many pieces lie behind the rows of the first `tokens`.
@@ -149,6 +175,8 @@ pub fn wanted(held: usize, tokens: usize, context: usize) -> Option<usize> {
 /// Gives a text, whose `rows` on this card have memory for `held` tokens, memory for `wanted`. The slots of `experts` get what is left.
 #[unconfined]
 pub fn fit(device: i32, rows: &[Rows], held: usize, wanted: usize, experts: &mut [&mut Cached], bytes: &mut Vec<u8>) -> Result<(), CardError> {
+    // The others have slots on another card, or as many as ever.
+    let mut experts: Vec<&mut Cached> = experts.iter_mut().map(|own| &mut **own).filter(|own| own.stretch.as_ref().is_some_and(|stretch| stretch.buffer.device() == device)).collect();
     // Copies and kernels may still use what is taken away.
     gpu::wait(device)?;
     let needs = pieces(rows, wanted);
@@ -158,7 +186,7 @@ pub fn fit(device: i32, rows: &[Rows], held: usize, wanted: usize, experts: &mut
     let room = gpu::stock(device, 0)? + pieces(rows, held) + now;
     refused(needs <= room)?;
     let shares = share_out(&blocks, room - needs);
-    let mut stretched: Vec<(&mut &mut Cached, usize)> = experts.iter_mut().filter(|own| own.stretch.is_some()).zip(shares).collect();
+    let mut stretched: Vec<(&mut &mut Cached, usize)> = experts.iter_mut().zip(shares).collect();
     for (own, slots) in &mut stretched {
         if *slots < own.slots() {
             own.resize(*slots, bytes)?;

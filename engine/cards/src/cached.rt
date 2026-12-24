@@ -71,6 +71,8 @@ pub struct Cached {
     pub waits: bool,
     /// Where the slots' memory comes from, if their number changes with the length of the text.
     pub stretch: Option<Stretch>,
+    /// Whether every expert is in its slot now.
+    full: bool,
 }
 
 impl Cached {
@@ -81,7 +83,7 @@ impl Cached {
         let whole = slots == count && stretch.is_none();
         let guests = match &experts { Some(experts) if !whole => experts.like(guests, 2 * count as u32), _ => None };
         let cache = Cache::new(count, slots, HALF_LIFE);
-        let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count, guests, pinned: Vec::new(), least: 1, now: 1, uses: vec![0; count], fetches: false, margin: 1.0, waits: false, stretch };
+        let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count, guests, pinned: Vec::new(), least: 1, now: 1, uses: vec![0; count], fetches: false, margin: 1.0, waits: false, stretch, full: slots == count };
         own.put_map(&mut Vec::new())?;
         if whole {
             own.cache = None;
@@ -162,6 +164,7 @@ impl Cached {
 
     fn put_map(&mut self, bytes: &mut Vec<u8>) -> Result<(), CardError> {
         let Some(cache) = &self.cache else { return Ok(()) };
+        self.full = cache.is_full();
         send(&mut self.map, (0..self.count).map(|expert| cache.slot(expert).map_or(NOWHERE, |slot| slot as u32)), bytes)
     }
 
@@ -259,12 +262,10 @@ impl Cached {
 
     /// Whether the cards do all of the work for many tokens.
     pub fn needs_no_help(&self) -> bool {
-        self.cache.is_none() || self.guests.is_some() && self.least == 1
+        self.full || self.guests.is_some() && self.least == 1
     }
 
-    pub fn is_whole(&self) -> bool {
-        self.cache.is_none()
-    }
+    pub fn is_whole(&self) -> bool { self.full }
 
     /// Notes which experts `used` at a time were chosen, and says whether one of them has no slot.
     pub fn note(&mut self, chosen: &[u16], used: usize, counts: &mut Counts) -> bool {
@@ -352,6 +353,7 @@ impl Cached {
     /// Returns `true` if an async H2D copy was enqueued on `Half { device, half: 0 }` and `ready()` must be awaited before reusing that device's experts or `half: 0`.
     #[unconfined]
     pub fn move_in(&mut self, most: usize, source: &impl Source, counts: &mut Counts, bytes: &mut Vec<u8>) -> Result<bool, CardError> {
+        if self.full { return Ok(false); }
         let mut changes = 0;
         let ahead = Half { device: self.map.device(), half: 0 };
         let fast = !self.pinned.is_empty();
