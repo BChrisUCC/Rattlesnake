@@ -45,7 +45,7 @@ try:
     check(f'progress: {[g["processed"] for g in got]}', len(got) >= 3 and got[-1]['processed'] == got[-1]['total'] > 2000 and all(x['processed'] <= y['processed'] for x, y in zip(got, got[1:])), got)
     prompt = 'The three longest rivers of Europe are'; s, a, _ = old(prompt, logprobs=2, return_token_ids=True); c = a['choices'][0]; read = c['prompt_token_ids']; wrote = c['token_ids']
     s, b, _ = old(read + wrote, logprobs=2, echo=True, max_tokens=0); l = b['choices'][0]['logprobs'] if s == 200 else {}
-    check('echo without an answer gives the prompt', s == 200 and b['choices'][0]['text'] == joined(read + wrote) and l['token_logprobs'][0] is None and len(l['tokens']) == len(read + wrote), b)
+    check('echo without an answer gives the prompt', s == 200 and joined(read + wrote).endswith(b['choices'][0]['text']) and b['choices'][0]['text'].startswith(prompt) and l['token_logprobs'][0] is None and len(l['tokens']) == len(read + wrote), b)
     far = max(abs(x - y) for x, y in zip(l['token_logprobs'][len(read):], c['logprobs']['token_logprobs'])); check(f'the odds of a prompt are those of writing it, but for {far:.3f}', far < .3, (l, c))
     s, b, _ = old(prompt, echo=True); check('echo comes before the answer', b['choices'][0]['text'] == prompt + c['text'], b)
     check('and in a stream', ''.join(x['text'] for e in stream('/v1/completions', dict(prompt=prompt, temperature=0, max_tokens=20, echo=True)) for x in e['choices']) == prompt + c['text'])

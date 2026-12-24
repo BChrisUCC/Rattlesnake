@@ -3,6 +3,7 @@
 
 use crate::api::{field, quoted, string, write_json};
 use crate::output::Piece;
+use crate::stored::{Keeps, Store};
 use json::Value;
 
 fn text(word: &str) -> Value { Value::Text(word.as_bytes().to_vec()) }
@@ -44,22 +45,37 @@ fn parts(value: Option<&Value>, kinds: &[&str]) -> Result<Vec<String>, String> {
 
 const TEXTS: [&str; 3] = ["input_text", "output_text", "text"];
 
-fn messages(body: &Value) -> Result<Vec<Value>, String> {
+/// What the request says about keeping its answer, and the conversation that it goes on from.
+pub fn keeps(body: &Value, store: &Store) -> Result<Keeps, String> {
+    let truth = |name: &str, other: bool| match field(body, name) { None => Ok(other), Some(Value::Bool(own)) => Ok(*own), _ => Err(format!("`{name}` has to be true or false")) };
+    let background = truth("background", false)?;
+    let stores = truth("store", true)? && store.is_on();
+    if background && !stores { return Err(String::from("`background` only works for an answer that is kept, so `store` can't be false and the server can't run with --keep-answers 0")); }
+    let before = match field(body, "previous_response_id") {
+        None => None,
+        Some(own) => Some(store.link(&string(own).ok_or("`previous_response_id` has to be a string")?).map_err(|error| format!("`previous_response_id`: {error}"))?),
+    };
+    let items = match field(body, "input") {
+        Some(Value::Text(own)) => {
+            let part = Value::Object(vec![pair("type", text("input_text")), pair("text", Value::Text(own.clone()))]);
+            vec![Value::Object(vec![pair("type", text("message")), pair("role", text("user")), pair("content", Value::List(vec![part]))])]
+        }
+        Some(Value::List(items)) => items.clone(),
+        _ => return Err(String::from("`input` has to be a string or a list of items")),
+    };
+    Ok(Keeps { stores, background, before, items })
+}
+
+fn messages(body: &Value, keeps: &Keeps) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     if let Some(own) = field(body, "instructions") {
         let own = string(own).ok_or("`instructions` has to be a string")?;
         out.push(Value::Object(vec![pair("role", text("system")), pair("content", text(&own))]));
     }
-    let items = match field(body, "input") {
-        Some(Value::Text(own)) => {
-            out.push(Value::Object(vec![pair("role", text("user")), pair("content", Value::Text(own.clone()))]));
-            return Ok(out);
-        }
-        Some(Value::List(items)) => items,
-        _ => return Err(String::from("`input` has to be a string or a list of items")),
-    };
+    let mut items = keeps.before.as_ref().map_or(Vec::new(), |before| before.items());
+    items.extend(keeps.items.iter().cloned());
     let mut turn = Turn::default();
-    for item in items {
+    for item in &items {
         let word = |name: &str| field(item, name).and_then(string);
         match word("type").as_deref() {
             None | Some("message") => {
@@ -99,23 +115,20 @@ fn messages(body: &Value) -> Result<Vec<Value>, String> {
 }
 
 /// The request in the chat form.
-pub fn as_chat(body: &Value) -> Result<Value, String> {
-    for name in ["previous_response_id", "conversation", "prompt", "max_tool_calls", "top_logprobs", "context_management"] {
-        if !matches!(field(body, name), None | Some(Value::Bool(false))) {
-            return Err(format!("`{name}` isn't supported{}", if name == "previous_response_id" { ". Answers aren't stored here, so send the whole conversation in `input`" } else { "" }));
-        }
+pub fn as_chat(body: &Value, keeps: &Keeps) -> Result<Value, String> {
+    for name in ["conversation", "prompt", "max_tool_calls", "top_logprobs", "context_management"] {
+        if !matches!(field(body, name), None | Some(Value::Bool(false))) { return Err(format!("`{name}` isn't supported")); }
     }
-    if matches!(field(body, "background"), Some(Value::Bool(true))) { return Err(String::from("`background` isn't supported")); }
     if let Some(own) = field(body, "text") {
         let word = |value: Option<&Value>| value.and_then(string);
         if !matches!(word(field(own, "verbosity")).as_deref(), None | Some("medium")) { return Err(String::from("`text.verbosity` isn't supported")); }
     }
-    let mut out = vec![pair("messages", Value::List(messages(body)?))];
+    let mut out = vec![pair("messages", Value::List(messages(body, keeps)?))];
     if let Some(format) = field(body, "text").and_then(|own| field(own, "format")) { out.push(pair("response_format", format.clone())); }
     let Value::Object(fields) = body else { return Err(String::from("the body has to be an object")) };
     for (name, value) in fields {
         match name.as_slice() {
-            b"input" | b"instructions" | b"text" | b"response_format" | b"messages" | b"background" | b"prompt" => {}
+            b"input" | b"instructions" | b"text" | b"response_format" | b"messages" | b"background" | b"prompt" | b"store" | b"previous_response_id" => {}
             b"max_output_tokens" => out.push(pair("max_completion_tokens", value.clone())),
             b"reasoning" => {
                 if let Some(effort) = field(value, "effort") { out.push(pair("reasoning_effort", effort.clone())); }
@@ -147,8 +160,10 @@ pub fn as_chat(body: &Value) -> Result<Value, String> {
 }
 
 /// What an answer repeats of its request, as JSON fields.
-pub fn repeated(body: &Value) -> String {
-    let mut out = String::from("\"previous_response_id\":null,\"store\":false,\"background\":false");
+pub fn repeated(body: &Value, keeps: &Keeps) -> String {
+    let mut out = format!(
+        "\"previous_response_id\":{},\"store\":{},\"background\":{}", field(body, "previous_response_id").map_or(String::from("null"), |own| write_json(own)), keeps.stores, keeps.background,
+    );
     for (name, other) in [
         ("instructions", "null"), ("max_output_tokens", "null"), ("parallel_tool_calls", "true"), ("reasoning", "{\"effort\":null,\"summary\":null}"), ("temperature", "null"),
         ("text", "{\"format\":{\"type\":\"text\"}}"), ("tool_choice", "\"auto\""), ("tools", "[]"), ("top_p", "null"), ("truncation", "\"disabled\""), ("user", "null"), ("metadata", "{}"),
@@ -209,6 +224,9 @@ impl Story {
         let same = format!("\"id\":\"{id}\",\"object\":\"response\",\"created_at\":{created},\"model\":{model},{repeated}");
         Story { same, id: String::from(id), done: Vec::new(), open: None, events: 0 }
     }
+
+    /// The items that are written.
+    pub fn output(&self) -> String { format!("[{}]", self.done.join(",")) }
 
     /// The whole answer. `usage` and `error` are JSON.
     pub fn whole(&self, status: &str, usage: &str, error: &str) -> String {

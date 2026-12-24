@@ -9,7 +9,8 @@ use json::Value;
 use std::sync::Arc;
 use sampling::{Extra, Nudges, Settings};
 use crate::limits::Wanted;
-use crate::responses::{as_chat, repeated};
+use crate::responses::{as_chat, keeps, repeated};
+use crate::stored::{Keeps, Store};
 use crate::wishes::{extra, keeps_thoughts, settings, unknown, wanted};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,6 +58,7 @@ pub struct Ask {
     pub form: Form,
     /// For the Responses form: the fields of the request that its answer repeats, in JSON.
     pub repeats: String,
+    pub keeps: Keeps,
     /// The prompts, each with the most tokens that may be written. Only the older form can have several.
     pub prompts: Vec<(Vec<u32>, usize)>,
     /// How many answers each prompt gets.
@@ -843,12 +845,12 @@ pub enum Aside {
 }
 
 /// The answer's body.
-pub fn aside(kind: Aside, body: &[u8], speaker: &Speaker) -> Result<String, String> {
+pub fn aside(kind: Aside, body: &[u8], speaker: &Speaker, store: &Store) -> Result<String, String> {
     let body = &object(body)?;
     match kind {
         Aside::Count => Ok(format!("{{\"input_tokens\":{}}}", prompt(Form::Messages, body, speaker)?.texts[0].len())),
         Aside::CountInput => {
-            let count = prompt(Form::Responses, &as_chat(body)?, speaker)?.texts[0].len();
+            let count = prompt(Form::Responses, &as_chat(body, &keeps(body, store)?)?, speaker)?.texts[0].len();
             Ok(format!("{{\"object\":\"response.input_tokens\",\"input_tokens\":{count}}}"))
         }
         Aside::Split => {
@@ -877,12 +879,13 @@ pub fn aside(kind: Aside, body: &[u8], speaker: &Speaker) -> Result<String, Stri
 }
 
 /// Understands the body of a request, or says what is wrong with it.
-pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, String> {
+pub fn understand(form: Form, body: &[u8], speaker: &Speaker, store: &Store) -> Result<Ask, String> {
     let mut body = object(body)?;
-    let mut repeats = String::new();
+    let (mut repeats, mut kept) = (String::new(), Keeps::default());
     if form == Form::Responses {
-        repeats = repeated(&body);
-        body = as_chat(&body)?;
+        kept = keeps(&body, store)?;
+        repeats = repeated(&body, &kept);
+        body = as_chat(&body, &kept)?;
     }
     let body = &body;
     // Better refused than silently left out.
@@ -966,6 +969,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker) -> Result<Ask, Str
     Ok(Ask {
         form,
         repeats,
+        keeps: kept,
         prompts,
         copies: copies as usize,
         continues,

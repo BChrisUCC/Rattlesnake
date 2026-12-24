@@ -1,0 +1,229 @@
+#![dialect(Rust)]
+//! Answers of the Responses form that are kept, so that a client can go on from one, read it again, and have it written while nobody listens. They are
+//! only in RAM and end with the server.
+
+use crate::api::{field, quoted, string, write_json};
+use json::Value;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// So many answers may be written at the same time while nobody listens. Each has a thread.
+pub const MOST_BACKGROUND: usize = 16;
+/// So many answers can follow each other. OpenAI's servers don't tell theirs.
+const MOST_LINKS: usize = 4096;
+
+/// The items of one request and its answer, and what came before them. Several conversations can go on from the same one.
+pub struct Link {
+    before: Option<Arc<Link>>,
+    items: Vec<Value>,
+    links: usize,
+    bytes: usize,
+    /// The bytes of all links that anything still needs.
+    held: Arc<AtomicUsize>,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.held.fetch_sub(self.bytes, Ordering::Relaxed);
+        // One after the other. Left to itself, each would drop the one before inside its own drop, and a long chain would need a deep stack.
+        let mut next = self.before.take();
+        while let Some(own) = next { next = Arc::into_inner(own).and_then(|mut own| own.before.take()); }
+    }
+}
+
+impl Link {
+    /// All items up to here, the oldest first.
+    pub fn items(&self) -> Vec<Value> {
+        let mut links = vec![self];
+        while let Some(before) = links[links.len() - 1].before.as_deref() { links.push(before); }
+        links.iter().rev().flat_map(|link| link.items.iter().cloned()).collect()
+    }
+}
+
+struct State {
+    /// The answer in JSON as it stands.
+    body: String,
+    is_over: bool,
+    /// For an answer in the background that is a stream: its events, whose place is their number.
+    events: Vec<String>,
+    link: Option<Arc<Link>>,
+}
+
+/// One kept answer.
+pub struct Entry {
+    pub id: String,
+    /// Whether it was asked for in the background, and as a stream.
+    pub background: bool,
+    pub streams: bool,
+    /// How many of the conversation's last items are the answer's own. Those before are the input.
+    own: AtomicUsize,
+    cancelled: AtomicBool,
+    state: Mutex<State>,
+    news: Condvar,
+}
+
+impl Entry {
+    pub fn body(&self) -> String { self.state.lock().unwrap().body.clone() }
+
+    pub fn is_cancelled(&self) -> bool { self.cancelled.load(Ordering::Relaxed) }
+
+    pub fn is_over(&self) -> bool { self.state.lock().unwrap().is_over }
+
+    /// How the answer stands while it is written.
+    pub fn set(&self, body: String) { self.state.lock().unwrap().body = body; }
+
+    pub fn tell(&self, event: &str) {
+        self.state.lock().unwrap().events.push(String::from(event));
+        self.news.notify_all();
+    }
+
+    /// Ends the writing, and waits a moment until it has ended.
+    #[unconfined]
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        let begun = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        while !state.is_over && begun.elapsed() < Duration::from_secs(5) { state = self.news.wait_timeout(state, Duration::from_millis(200)).unwrap().0; }
+    }
+
+    /// The events from a number on, once there are any. The second one says whether these are the last.
+    #[unconfined]
+    pub fn events(&self, from: usize, most: Duration) -> (Vec<String>, bool) {
+        let mut state = self.state.lock().unwrap();
+        if state.events.len() <= from && !state.is_over { state = self.news.wait_timeout(state, most).unwrap().0; }
+        (state.events.get(from..).unwrap_or_default().to_vec(), state.is_over)
+    }
+
+    /// The items that the model read, with a number for each.
+    pub fn input(&self) -> Vec<Value> {
+        let Some(link) = self.state.lock().unwrap().link.clone() else { return Vec::new() };
+        let mut items = link.items();
+        items.truncate(items.len().saturating_sub(self.own.load(Ordering::Relaxed)));
+        items.into_iter().enumerate().map(|(at, item)| {
+            let Value::Object(mut fields) = item else { return item };
+            if !fields.iter().any(|(name, _)| name.as_slice() == b"id") { fields.insert(0, (b"id".to_vec(), Value::Text(format!("item_{}_{at}", self.id).into_bytes()))); }
+            if !fields.iter().any(|(name, _)| name.as_slice() == b"type") { fields.insert(1, (b"type".to_vec(), Value::Text(b"message".to_vec()))); }
+            Value::Object(fields)
+        }).collect()
+    }
+
+    fn size(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        state.body.len() + state.events.iter().map(String::len).sum::<usize>()
+    }
+}
+
+/// What a request says about keeping its answer.
+#[derive(Default)]
+pub struct Keeps {
+    pub stores: bool,
+    pub background: bool,
+    /// The answer that this one goes on from, and the request's own items.
+    pub before: Option<Arc<Link>>,
+    pub items: Vec<Value>,
+}
+
+pub struct Store {
+    /// The most bytes of all kept answers together. With 0, none is kept.
+    most: usize,
+    held: Arc<AtomicUsize>,
+    /// The oldest first.
+    all: Mutex<VecDeque<Arc<Entry>>>,
+}
+
+/// About how much memory a value takes.
+fn size(value: &Value) -> usize {
+    32 + match value {
+        Value::Text(own) | Value::Number(own) => own.len(),
+        Value::List(items) => items.iter().map(size).sum(),
+        Value::Object(fields) => fields.iter().map(|(name, value)| 24 + name.len() + size(value)).sum(),
+        _ => 0,
+    }
+}
+
+impl Store {
+    pub fn new(most: usize) -> Store { Store { most, held: Arc::new(AtomicUsize::new(0)), all: Mutex::new(VecDeque::new()) } }
+
+    pub fn is_on(&self) -> bool { self.most > 0 }
+
+    pub fn find(&self, id: &str) -> Option<Arc<Entry>> { self.all.lock().unwrap().iter().find(|own| own.id == id).cloned() }
+
+    /// Where a conversation goes on from this answer.
+    pub fn link(&self, id: &str) -> Result<Arc<Link>, String> {
+        let found = self.find(id).ok_or_else(|| format!("no answer with the id `{id}` is kept here. The server keeps answers in RAM, and drops the oldest ones once there are too many"))?;
+        let link = found.state.lock().unwrap().link.clone();
+        let link = link.ok_or_else(|| format!("the answer `{id}` isn't finished"))?;
+        if link.links >= MOST_LINKS { return Err(format!("no more than {MOST_LINKS} answers can follow each other")); }
+        Ok(link)
+    }
+
+    /// Takes in an answer that isn't written yet.
+    pub fn begin(&self, id: &str, body: String, background: bool, streams: bool) -> Arc<Entry> {
+        let state = State { body, is_over: false, events: Vec::new(), link: None };
+        let entry = Arc::new(Entry { id: String::from(id), background, streams, own: AtomicUsize::new(0), cancelled: AtomicBool::new(false), state: Mutex::new(state), news: Condvar::new() });
+        self.all.lock().unwrap().push_back(entry.clone());
+        entry
+    }
+
+    /// The answer is written. `output` is the JSON list of its items, and `last` are the events that nobody was told yet.
+    pub fn end(&self, entry: &Entry, body: String, keeps: &Keeps, output: &str, last: Vec<String>) {
+        let mut items = keeps.items.clone();
+        let own = match json::parse(output.as_bytes()) { Some(Value::List(own)) => own, _ => Vec::new() };
+        entry.own.store(own.len(), Ordering::Relaxed);
+        items.extend(own);
+        let bytes = items.iter().map(size).sum();
+        self.held.fetch_add(bytes, Ordering::Relaxed);
+        let links = keeps.before.as_ref().map_or(0, |before| before.links) + 1;
+        let link = Link { before: keeps.before.clone(), items, links, bytes, held: self.held.clone() };
+        {
+            let mut state = entry.state.lock().unwrap();
+            (state.body, state.is_over, state.link) = (body, true, Some(Arc::new(link)));
+            state.events.extend(last);
+        }
+        entry.news.notify_all();
+        self.trim();
+    }
+
+    /// The oldest finished answers go until the rest has room.
+    fn trim(&self) {
+        let mut all = self.all.lock().unwrap();
+        let mut bodies: usize = all.iter().map(|own| own.size()).sum();
+        while bodies + self.held.load(Ordering::Relaxed) > self.most {
+            let Some(at) = all.iter().position(|own| own.is_over()) else { break };
+            if let Some(gone) = all.remove(at) { bodies -= gone.size().min(bodies); }
+        }
+    }
+
+    pub fn delete(&self, id: &str) -> bool {
+        let mut all = self.all.lock().unwrap();
+        let Some(at) = all.iter().position(|own| own.id == id) else { return false };
+        if let Some(gone) = all.remove(at) { gone.cancelled.store(true, Ordering::Relaxed); }
+        true
+    }
+
+    /// How many answers are kept, and how many of them are still being written in the background.
+    pub fn counts(&self) -> (usize, usize) {
+        let all = self.all.lock().unwrap();
+        (all.len(), all.iter().filter(|own| own.background && !own.is_over()).count())
+    }
+}
+
+/// A page of a list, as OpenAI gives it: the newest first unless `order` says `asc`, 20 at once, and `after` an id.
+pub fn page(items: &[Value], query: &[(String, String)]) -> Result<String, String> {
+    let asked = |name: &str| query.iter().find(|(own, _)| own == name).map(|(_, value)| value.as_str());
+    let limit = match asked("limit") { None => 20, Some(own) => own.parse::<usize>().ok().filter(|own| (1..=100).contains(own)).ok_or("`limit` has to be from 1 to 100")? };
+    let mut all: Vec<&Value> = items.iter().collect();
+    match asked("order") { None | Some("desc") => all.reverse(), Some("asc") => {} _ => return Err(String::from("`order` has to be asc or desc")) }
+    let id = |item: &Value| field(item, "id").and_then(string).unwrap_or_default();
+    if let Some(after) = asked("after") {
+        let at = all.iter().position(|item| id(item) == after).ok_or("no item has the id of `after`")?;
+        all.drain(..at + 1);
+    }
+    let more = all.len() > limit;
+    all.truncate(limit);
+    let edge = |item: Option<&&Value>| item.map_or(String::from("null"), |item| quoted(&id(item)));
+    let texts: Vec<String> = all.iter().map(|item| write_json(item)).collect();
+    Ok(format!("{{\"object\":\"list\",\"data\":[{}],\"first_id\":{},\"last_id\":{},\"has_more\":{more}}}", texts.join(","), edge(all.first()), edge(all.last())))
+}

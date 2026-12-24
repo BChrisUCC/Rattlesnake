@@ -7,8 +7,10 @@
 #include <map>
 #include <mutex>
 #include <sched.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <type_traits>
+#include <unistd.h>
 #include <vector>
 #include "shim.h"
 
@@ -267,6 +269,25 @@ uint32_t shim_keep_to(const uint64_t *cpus, size_t count) {
 
 // Keeps all memory that the program uses, now or later, out of swap. 1 if Linux refuses.
 uint32_t shim_lock_memory() { return mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) != 0; }
+
+// How often Linux or the user asked the program to end. The second time, it ends at once.
+static volatile sig_atomic_t ends_asked = 0;
+
+static void on_end(int) {
+    if (ends_asked) _exit(130);
+    ends_asked = 1;
+}
+
+// From now on, SIGTERM and Ctrl+C are only noted. 1 if Linux refuses.
+uint32_t shim_watch_end() {
+    struct sigaction action = {};
+    action.sa_handler = on_end;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_RESTART;
+    return sigaction(SIGTERM, &action, nullptr) != 0 || sigaction(SIGINT, &action, nullptr) != 0;
+}
+
+uint32_t shim_end_asked() { return ends_asked != 0; }
 
 uint32_t shim_count(int32_t *count) { return cudaGetDeviceCount(count); }
 

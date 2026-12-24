@@ -6,6 +6,7 @@ use crate::limits::Limits;
 use crate::constrain::Constraint;
 use crate::output::{Output, Piece, ToolCall};
 use crate::line::{Next, events};
+use crate::stored::{Entry, MOST_BACKGROUND, Store, page};
 use crate::run::{End, Event, Job, Numbers, Scored, Times};
 use crate::responses::Story;
 use crate::speaker::Speaker;
@@ -56,6 +57,11 @@ struct Shared {
     port: u16,
     open: AtomicUsize,
     answers: AtomicUsize,
+    /// Set once the server shall end: no new requests are taken, and after a while the running ones are cut too.
+    ending: Arc<AtomicBool>,
+    cuts: AtomicBool,
+    /// Answers of the Responses form that clients can come back to.
+    stored: Store,
     /// Keys that a client needs one of. Without any, all programs on this computer may ask.
     keys: Vec<String>,
 }
@@ -67,8 +73,10 @@ fn is_same(one: &[u8], other: &[u8]) -> bool {
 
 /// Takes connections until the program ends.
 #[unconfined]
-pub fn listen(listener: TcpListener, port: u16, speaker: Arc<Speaker>, jobs: Sender<Job>, numbers: Arc<Mutex<Numbers>>, keys: Vec<String>) {
-    let shared = Arc::new(Shared { running: Mutex::new(Vec::new()), speaker, numbers, port, open: AtomicUsize::new(0), answers: AtomicUsize::new(0), keys });
+pub fn listen(listener: TcpListener, port: u16, speaker: Arc<Speaker>, jobs: Sender<Job>, numbers: Arc<Mutex<Numbers>>, keys: Vec<String>, kept: usize, ending: Arc<AtomicBool>, patience: Duration) {
+    let shared = Arc::new(Shared { running: Mutex::new(Vec::new()), speaker, numbers, port, open: AtomicUsize::new(0), answers: AtomicUsize::new(0), ending, cuts: AtomicBool::new(false), stored: Store::new(kept), keys });
+    let (own_shared, own_jobs) = (shared.clone(), jobs.clone());
+    let _ = std::thread::Builder::new().spawn(move || end(&own_shared, &own_jobs, patience));
     loop {
         let Ok((mut stream, _)) = listener.accept() else {
             std::thread::sleep(Duration::from_millis(50));
@@ -98,6 +106,20 @@ pub fn listen(listener: TcpListener, port: u16, speaker: Arc<Speaker>, jobs: Sen
             let _ = stream.shutdown(Shutdown::Both);
         });
     }
+}
+
+/// Waits until the server shall end, lets the running answers finish, and then ends the engine's work, which saves the chats.
+#[unconfined]
+fn end(shared: &Shared, jobs: &Sender<Job>, patience: Duration) {
+    while !shared.ending.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(100)); }
+    let since = Instant::now();
+    let left = || shared.running.lock().unwrap().len();
+    if left() > 0 { eprintln!("ending, once {} running and waiting requests are answered, or after {:.0} s. A second signal ends at once", left(), patience.as_secs_f64()); }
+    while left() > 0 && since.elapsed() < patience { std::thread::sleep(Duration::from_millis(50)); }
+    shared.cuts.store(true, Ordering::SeqCst);
+    while left() > 0 && since.elapsed() < patience + Duration::from_secs(10) { std::thread::sleep(Duration::from_millis(50)); }
+    let (events, _heard) = events(1);
+    let _ = jobs.send(Job { is_end: true, ..Job::new(Vec::new(), shared.speaker.settings, 0, 0, Vec::new(), events) });
 }
 
 #[unconfined]
@@ -181,7 +203,7 @@ fn receive_body(stream: &mut TcpStream, bytes: &mut Vec<u8>, head: &Head) -> boo
 }
 
 #[unconfined]
-fn connection(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>) -> std::io::Result<()> {
+fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Job>) -> std::io::Result<()> {
     let refuse = |status: u16, message: &str| (status, failure(Form::Chat, message, false));
     let (status, body) = match receive(stream) {
         None => return Ok(()),
@@ -235,6 +257,14 @@ fn connection(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>) -> st
                 refuse(403, "only for programs on this computer")
             } else if !may {
                 (401, failure(form.unwrap_or(Form::Chat), "this server needs its API key", false))
+            } else if shared.ending.load(Ordering::SeqCst) && method == "POST" && form.is_some() {
+                (503, failure(form.unwrap_or(Form::Chat), "the server is ending", true))
+            } else if let Some(own) = path.strip_prefix("/v1/responses/").filter(|_| aside.is_none()) {
+                if head.length > 0 && !receive_body(stream, &mut bytes, &head) { return Ok(()); }
+                // What follows the path in the first line.
+                let rest = &bytes[head.path.end..];
+                let query = rest.strip_prefix(b"?").map_or(&[][..], |rest| &rest[..rest.iter().position(|&byte| byte == b' ').unwrap_or(0)]);
+                match kept(stream, shared, &method, own, &asked(query))? { Some(answer) => answer, None => return Ok(()) }
             } else if form.is_some() || aside.is_some() || controls {
                 let form = form.unwrap_or(if aside == Some(Aside::Count) { Form::Messages } else { Form::Chat });
                 if method != "POST" {
@@ -249,12 +279,12 @@ fn connection(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>) -> st
                         Err(message) => (400, failure(form, &message, false)),
                     }
                 } else if let Some(kind) = aside {
-                    match crate::api::aside(kind, &bytes[head.body..head.body + head.length], &shared.speaker) {
+                    match crate::api::aside(kind, &bytes[head.body..head.body + head.length], &shared.speaker, &shared.stored) {
                         Ok(body) => (200, body),
                         Err(message) => (400, failure(form, &message, false)),
                     }
                 } else {
-                    match understand(form, &bytes[head.body..head.body + head.length], &shared.speaker) {
+                    match understand(form, &bytes[head.body..head.body + head.length], &shared.speaker, &shared.stored) {
                         Ok(ask) => return answer(stream, shared, jobs, ask),
                         Err(message) => (400, failure(form, &message, false)),
                     }
@@ -394,6 +424,96 @@ fn metrics(numbers: &Arc<Mutex<Numbers>>) -> String {
 }
 
 /// Whether the client has closed the connection. After its request it has nothing more to send, so anything else that comes is ignored.
+/// The names and values after the question mark of an address. Ids, words and numbers need no escapes.
+fn asked(query: &[u8]) -> Vec<(String, String)> {
+    String::from_utf8_lossy(query).split('&').filter_map(|own| own.split_once('=')).map(|(name, value)| (String::from(name), String::from(value))).collect()
+}
+
+/// Requests about a kept answer: `own` is what follows `/v1/responses/`. None if it was answered already, as a stream.
+#[unconfined]
+fn kept(stream: &mut TcpStream, shared: &Shared, method: &str, own: &str, query: &[(String, String)]) -> std::io::Result<Option<(u16, String)>> {
+    let refuse = |status: u16, message: &str| Ok(Some((status, failure(Form::Responses, message, false))));
+    let (id, what) = own.split_once('/').unwrap_or((own, ""));
+    if !matches!(what, "" | "input_items" | "cancel") { return refuse(404, "nothing here"); }
+    if !matches!((method, what), ("GET", "" | "input_items") | ("DELETE", "") | ("POST", "cancel")) { return refuse(405, "nothing here for this method"); }
+    let Some(entry) = shared.stored.find(id) else { return refuse(404, &format!("no answer with the id `{id}` is kept here")) };
+    match (method, what) {
+        ("DELETE", _) => {
+            shared.stored.delete(id);
+            Ok(Some((200, format!("{{\"id\":{},\"object\":\"response\",\"deleted\":true}}", quoted(id)))))
+        }
+        ("POST", _) => {
+            if !entry.background { return refuse(400, "only an answer that was asked for with `background` can be cancelled this way. For others, close the connection"); }
+            entry.cancel();
+            Ok(Some((200, entry.body())))
+        }
+        (_, "input_items") => match page(&entry.input(), query) { Ok(body) => Ok(Some((200, body))), Err(message) => refuse(400, &message) },
+        _ => {
+            let word = |name: &str| query.iter().find(|(own, _)| own == name).map(|(_, value)| value.as_str());
+            if word("stream") != Some("true") { return Ok(Some((200, entry.body()))); }
+            if !entry.background || !entry.streams { return refuse(400, "only an answer that was asked for with `background` and `stream` can be read as a stream again"); }
+            let from = match word("starting_after").map(|own| own.parse::<usize>()) { None => 0, Some(Ok(own)) => own.saturating_add(1), Some(Err(_)) => return refuse(400, "`starting_after` has to be the number of an event") };
+            follow(stream, &entry, from)?;
+            Ok(None)
+        }
+    }
+}
+
+/// The head of a stream.
+fn stream_head(id: &str) -> String {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}Connection: close\r\n\r\n", numbered(id))
+}
+
+/// Sends the events of an answer that is written in the background, from a number on, until it ends or the client leaves. The writing goes on then.
+#[unconfined]
+fn follow(stream: &mut TcpStream, entry: &Entry, mut from: usize) -> std::io::Result<()> {
+    stream.write_all(stream_head(&entry.id).as_bytes())?;
+    let mut spoke = Instant::now();
+    loop {
+        let (events, is_over) = entry.events(from, Duration::from_millis(LOOKS));
+        for event in &events { stream.write_all(event.as_bytes())?; }
+        from += events.len();
+        if is_over { return Ok(()); }
+        if !events.is_empty() {
+            spoke = Instant::now();
+        } else if has_left(stream) {
+            return Ok(());
+        } else if spoke.elapsed() >= Duration::from_secs(SILENCE) {
+            stream.write_all(b": still at work\n\n")?;
+            spoke = Instant::now();
+        }
+    }
+}
+
+/// Where an answer goes: to the client that waits for it, or into the store.
+enum Goes<'a> {
+    Client(&'a mut TcpStream),
+    Kept(&'a Entry),
+}
+
+impl Goes<'_> {
+    /// Something that only a waiting client needs.
+    #[unconfined]
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> { match self { Goes::Client(stream) => stream.write_all(bytes), Goes::Kept(_) => Ok(()) } }
+
+    #[unconfined]
+    fn event(&mut self, text: &str) -> std::io::Result<()> {
+        match self {
+            Goes::Client(stream) => stream.write_all(text.as_bytes()),
+            Goes::Kept(entry) => {
+                entry.tell(text);
+                Ok(())
+            }
+        }
+    }
+
+    #[unconfined]
+    fn has_left(&mut self) -> bool { match self { Goes::Client(stream) => has_left(stream), Goes::Kept(entry) => entry.is_cancelled() } }
+
+    #[unconfined]
+    fn respond(&mut self, status: u16, id: &str, body: &str) -> std::io::Result<()> { match self { Goes::Client(stream) => respond_as(stream, status, "application/json", id, body), Goes::Kept(_) => Ok(()) } }
+}
+
 #[unconfined]
 fn has_left(stream: &mut TcpStream) -> bool {
     if stream.set_read_timeout(Some(Duration::from_millis(1))).is_err() {
@@ -485,7 +605,9 @@ struct Teller<'a> {
     /// The model's name in JSON.
     name: String,
     created: u64,
-    stream: &'a mut TcpStream,
+    stream: Goes<'a>,
+    /// Why the engine failed, if it did.
+    failed: Option<String>,
     /// The number of the answer that is being written.
     choice: usize,
     read: usize,
@@ -512,7 +634,7 @@ impl Teller<'_> {
     #[unconfined]
     fn send(&mut self, event: &str, data: &str) -> std::io::Result<()> {
         let text = if matches!(self.form, Form::Messages | Form::Responses) { format!("event: {event}\ndata: {data}\n\n") } else { format!("data: {data}\n\n") };
-        self.stream.write_all(text.as_bytes())
+        self.stream.event(&text)
     }
 
     /// Events of the Responses form. They are only made for an answer that isn't a stream.
@@ -541,8 +663,7 @@ impl Teller<'_> {
     /// The head of a stream. It goes out before the prompt is read, which can take long.
     #[unconfined]
     fn head(&mut self) -> std::io::Result<()> {
-        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}Connection: close\r\n\r\n", numbered(&self.id));
-        self.stream.write_all(head.as_bytes())
+        self.stream.write_all(stream_head(&self.id).as_bytes())
     }
 
     /// How far the prompt is read, as llama.cpp tells it.
@@ -692,13 +813,28 @@ impl Teller<'_> {
         self.send("", &data)
     }
 
+    /// The end of an answer in the Responses form, which is kept if the client wants that. Gives the whole answer.
+    #[unconfined]
+    fn over(&mut self, shared: &Shared, kept: Option<&Entry>, ask: &Ask, status: &str, usage: &str, error: &str) -> std::io::Result<String> {
+        let body = self.story.whole(status, usage, error);
+        let events = if self.streams { self.story.finish(status, usage, error) } else { Vec::new() };
+        // It is kept before the client hears of the end, since the next request may go on from it at once.
+        if let Some(entry) = kept {
+            let last = events.iter().map(|(name, data)| format!("event: {name}\ndata: {data}\n\n")).collect();
+            shared.stored.end(entry, body.clone(), &ask.keeps, &self.story.output(), last);
+            return Ok(body);
+        }
+        if ask.keeps.stores {
+            let entry = shared.stored.begin(&self.id, body.clone(), false, false);
+            shared.stored.end(&entry, body.clone(), &ask.keeps, &self.story.output(), Vec::new());
+        }
+        self.tell(events)?;
+        Ok(body)
+    }
+
     /// The end of the stream, after all answers.
     #[unconfined]
     fn finish(&mut self, written: usize, thoughts: usize, reason: &str, counts: bool) -> std::io::Result<()> {
-        if self.form == Form::Responses {
-            let events = self.story.finish(if reason == "length" { "incomplete" } else { "completed" }, &usage_of_items(self.read, self.known, written, thoughts), "null");
-            return self.tell(events);
-        }
         if self.form == Form::Messages {
             return self.send("message_stop", "{\"type\":\"message_stop\"}");
         }
@@ -766,11 +902,32 @@ fn chosen(body: &str, parts: &[String]) -> String {
 }
 
 #[unconfined]
-fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask) -> std::io::Result<()> {
+fn answer(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Job>, ask: Ask) -> std::io::Result<()> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let number = shared.answers.fetch_add(1, Ordering::SeqCst);
     let kind = match ask.form { Form::Chat => "chatcmpl", Form::Completion => "cmpl", Form::Messages => "msg", Form::Responses => "resp" };
-    let (id, name) = (format!("{kind}_{:x}{number:x}", now.as_micros()), quoted(&shared.speaker.name));
+    let id = format!("{kind}_{:x}{number:x}", now.as_micros());
+    if !ask.keeps.background { return write(Goes::Client(stream), shared, jobs, ask, id, now); }
+    if shared.stored.counts().1 >= MOST_BACKGROUND {
+        return respond(stream, 503, "application/json", &failure(ask.form, &format!("{MOST_BACKGROUND} answers are being written in the background already"), true));
+    }
+    let body = Story::new(&id, now.as_secs(), &quoted(&shared.speaker.name), &ask.repeats).whole("queued", "null", "null");
+    let streams = ask.streams;
+    let entry = shared.stored.begin(&id, body.clone(), true, streams);
+    let (own_shared, own_jobs, own_entry, own_id) = (shared.clone(), jobs.clone(), entry.clone(), id.clone());
+    let begun = std::thread::Builder::new().spawn(move || { let _ = write(Goes::Kept(&own_entry), &own_shared, &own_jobs, ask, own_id, now); });
+    if begun.is_err() {
+        shared.stored.delete(&id);
+        return respond(stream, 503, "application/json", &failure(Form::Responses, "no thread is left for this", true));
+    }
+    if streams { follow(stream, &entry, 0) } else { respond_as(stream, 200, "application/json", &id, &body) }
+}
+
+/// Has the model write all that a request asked for.
+#[unconfined]
+fn write(stream: Goes, shared: &Shared, jobs: &Sender<Job>, ask: Ask, id: String, now: Duration) -> std::io::Result<()> {
+    let name = quoted(&shared.speaker.name);
+    let kept = match &stream { Goes::Kept(entry) => Some(*entry), _ => None };
     let read = ask.prompts.iter().map(|(tokens, _)| tokens.len()).sum();
     let running = Arc::new(Running {
         id: id.clone(), since: Instant::now(), prompt: read, done: AtomicUsize::new(0), known: AtomicUsize::new(0), written: AtomicUsize::new(0),
@@ -779,7 +936,7 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
     shared.running.lock().unwrap().push(running.clone());
     let listed_one = Listed(shared, running);
     let mut teller = Teller {
-        story: Story::new(&id, now.as_secs(), &name, &ask.repeats), streams: ask.streams, form: ask.form, id, name, created: now.as_secs(), stream, choice: 0,
+        story: Story::new(&id, now.as_secs(), &name, &ask.repeats), streams: ask.streams, form: ask.form, id, name, created: now.as_secs(), stream, failed: None, choice: 0,
         read, known: 0, blocks: 0, open: None, tool_block_open: false, has_tools: !ask.tool_specs.is_empty(), tokens: if ask.shows_tokens { Some(Vec::new()) } else { None },
         prompt: if ask.shows_tokens && ask.form == Form::Chat { Some(ask.prompts[0].0.clone()) } else { None }, shows_speeds: ask.shows_speeds, times: Times::default(),
     };
@@ -799,19 +956,37 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
                     (written, thoughts) = (written + one.tokens, thoughts + one.thoughts);
                     tried.push(one);
                 }
-                None => return Ok(()),
+                None => {
+                    // An answer in the background has to say how it ended.
+                    let Some(entry) = kept else { return Ok(()) };
+                    let (status, why) = match teller.failed.take() {
+                        Some(message) if !entry.is_cancelled() => ("failed", format!("{{\"code\":\"server_error\",\"message\":{}}}", quoted(&message))),
+                        _ => ("cancelled", String::from("null")),
+                    };
+                    let events = teller.story.end(false);
+                    teller.tell(events)?;
+                    teller.over(shared, kept, &ask, status, "null", &why)?;
+                    return Ok(());
+                }
             }
         }
         if ask.tries > ask.copies { tried.sort_by(|a, b| b.worth.total_cmp(&a.worth)); }
         all.extend(tried.into_iter().take(ask.copies));
     }
+    if ask.form == Form::Responses {
+        let status = if all[0].reason == "length" { "incomplete" } else { "completed" };
+        let usage = usage_of_items(teller.read, teller.known, written, thoughts);
+        let body = teller.over(shared, kept, &ask, status, &usage, "null")?;
+        if ask.streams || kept.is_some() { return Ok(()); }
+        let body = if ask.parts.is_empty() { body } else { chosen(&body, &ask.parts) };
+        let id = teller.id.clone();
+        return teller.stream.respond(200, &id, &body);
+    }
     if ask.streams {
         return teller.finish(written, thoughts, all[0].reason, ask.counts);
     }
     let (id, name, created, read, known) = (&teller.id, &teller.name, teller.created, teller.read, teller.known);
-    let mut body = if ask.form == Form::Responses {
-        teller.story.whole(if all[0].reason == "length" { "incomplete" } else { "completed" }, &usage_of_items(read, known, written, thoughts), "null")
-    } else if ask.form == Form::Messages {
+    let mut body = if ask.form == Form::Messages {
         let Written { json, reason, stop, .. } = &all[0];
         format!("{{\"id\":\"{id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":{name},\"content\":[{json}],\"stop_reason\":\"{reason}\",\"stop_sequence\":{stop},\"usage\":{{\"input_tokens\":{},\"cache_read_input_tokens\":{known},\"cache_creation_input_tokens\":0,\"output_tokens\":{written}}}}}", read - known)
     } else {
@@ -822,7 +997,7 @@ fn answer(stream: &mut TcpStream, shared: &Shared, jobs: &Sender<Job>, ask: Ask)
     };
     if !ask.parts.is_empty() { body = chosen(&body, &ask.parts); }
     let id = teller.id.clone();
-    respond_as(teller.stream, 200, "application/json", &id, &body)
+    teller.stream.respond(200, &id, &body)
 }
 
 /// Has the model write one answer, and sends it if the client wants a stream. `None` if there is nothing more to say: the client left, or was told
@@ -851,7 +1026,8 @@ fn one(
     running.writes.store(false, Ordering::Relaxed);
     if jobs.send(job).is_err() {
         let text = failure(ask.form, "the engine has stopped", true);
-        if ask.streams { teller.send("error", &text)? } else { respond(teller.stream, 500, "application/json", &text)? }
+        teller.failed = Some(String::from("the engine has stopped"));
+        if ask.streams { teller.send("error", &text)? } else { teller.stream.respond(500, "", &text)? }
         return Ok(None);
     }
     let calls = if teller.choice == 0 { teller.id.clone() } else { format!("{}_{}", teller.id, teller.choice) };
@@ -861,7 +1037,9 @@ fn one(
     }
     output.keeps_stop = ask.keeps_stop;
     output.skips = ask.wanted.begins.len();
-    let prompt = if ask.echoes { text_of(&shared.speaker, tokens, &ask.wanted.begins) } else { String::new() };
+    // Some models begin each text with a mark of their own, which the client didn't write.
+    let marks = tokens.first().is_some_and(|&first| shared.speaker.tokenizer.is_control(first)) as usize;
+    let prompt = if ask.echoes { text_of(&shared.speaker, &tokens[marks..], &ask.wanted.begins) } else { String::new() };
     let mut told: Vec<Scored> = Vec::new();
     let (mut worth, mut own_tokens, mut begun) = (0.0f64, Vec::new(), Instant::now());
     let mut thoughts = 0;
@@ -875,7 +1053,7 @@ fn one(
         let next = heard.next_within(Duration::from_millis(LOOKS));
         if looked.elapsed() >= Duration::from_millis(LOOKS) {
             // Leaving drops `heard`, which stops the model.
-            if has_left(teller.stream) {
+            if teller.stream.has_left() || shared.cuts.load(Ordering::Relaxed) {
                 return Ok(None);
             }
             looked = Instant::now();
@@ -894,6 +1072,7 @@ fn one(
         let is_end = matches!(event, Event::End(..));
         let new = match event {
             Event::Reading { done, known, seconds } => {
+                if let (Goes::Kept(entry), false) = (&teller.stream, running.begun.load(Ordering::Relaxed)) { entry.set(teller.story.whole("in_progress", "null", "null")); }
                 running.begun.store(true, Ordering::Relaxed);
                 running.done.store(done, Ordering::Relaxed);
                 running.known.store(known, Ordering::Relaxed);
@@ -953,12 +1132,14 @@ fn one(
             }
             Event::Failed(message) => {
                 let text = failure(ask.form, &message, true);
+                teller.failed = Some(message.clone());
+                if matches!(teller.stream, Goes::Kept(_)) { return Ok(None); }
                 if ask.streams && ask.form == Form::Responses {
                     let events = teller.story.finish("failed", "null", &format!("{{\"code\":\"server_error\",\"message\":{}}}", quoted(&message)));
                     teller.tell(events)?;
                     return Ok(None);
                 }
-                if ask.streams { teller.send("error", &text)? } else { respond(teller.stream, 500, "application/json", &text)? }
+                if ask.streams { teller.send("error", &text)? } else { teller.stream.respond(500, "", &text)? }
                 return Ok(None);
             }
         };
@@ -1058,7 +1239,7 @@ fn one(
             for (number, &token) in tokens.iter().enumerate() {
                 let own = if number == 0 { None } else { told.binary_search_by_key(&number, |own| own.at).ok().map(|at| &told[at]) };
                 before.push((at, token, Box::new(own.map_or(Chance { own: f64::NAN, top: Vec::new() }, |own| own.chance.clone()))));
-                at += shared.speaker.tokenizer.bytes(token).len();
+                if number >= marks { at += shared.speaker.tokenizer.bytes(token).len(); }
             }
             before.append(&mut chances.ready);
             chances.ready = before;

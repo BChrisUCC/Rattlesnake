@@ -11,9 +11,10 @@ use serve::{Constraint, Disk, Draft, End, Event, Family, Job, Limits, Numbers, O
 use shards::Files;
 use std::io::{IsTerminal, Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HELP: &str = "\
 rattlenode -m MODEL.gguf -p PROMPT [options]     answers one prompt
@@ -67,10 +68,14 @@ rattlenode -m MODEL.gguf --serve [options]       serves on this computer
       --grammar FILE      with -p or -f: the answer follows these rules, written as for llama.cpp (GBNF)
       --serve             starts the server
       --alias NAME        another name for the model, which the server shows first. Can be given several times
+      --end-after SECONDS how long running answers may go on once the server shall end (SIGTERM or Ctrl+C, default 30). A second signal ends it at once
+      --end-with-stdin    also ends once its standard input is closed, for a program that starts this one
+      --keep-answers MIB  RAM for the answers of the Responses form that a client can come back to, 0 for none (default 64)
       --no-warmup         without the short text that the server writes for itself at the start, so that the first answer isn't slower
       --host ADDRESS      127.0.0.1, ::1 or localhost. Others are refused
       --port N            (default 8080)
-      --api-key-file F    clients of the server have to send one of the keys in this file, which has one a line
+      --api-key-file F    clients of the server have to send one of the keys in this file, which has one a line, or the
+                          one in the environment variable RATTLENODE_API_KEY
       --bench FILE        reads each line of token numbers and writes N tokens, and prints the speeds
 ";
 
@@ -90,6 +95,9 @@ struct Options {
     drawn: Vec<(String, String)>,
     aliases: Vec<String>,
     warms: bool,
+    patience: u64,
+    watches_input: bool,
+    answers: usize,
     endless: bool,
     seed: Option<u64>,
     backend: String,
@@ -141,9 +149,11 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 
 fn options() -> Options {
     let mut out = Options {
-        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
+        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
         serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None,
     };
+    // A key in the environment isn't seen in the list of programs, as one on the command line would be.
+    if let Ok(key) = std::env::var("RATTLENODE_API_KEY") { if !key.is_empty() { out.keys.push(key); } }
     let mut file: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(name) = args.next() {
@@ -156,6 +166,7 @@ fn options() -> Options {
             "--chat" => { out.chats = true; continue; }
             "--serve" => { out.serves = true; continue; }
             "--no-warmup" => { out.warms = false; continue; }
+            "--end-with-stdin" => { out.watches_input = true; continue; }
             "--ignore-eos" => { out.endless = true; continue; }
             _ => {}
         }
@@ -181,6 +192,8 @@ fn options() -> Options {
             "--repeat-penalty" | "--top-k" | "--top-p" | "--min-p" | "--presence-penalty" | "--frequency-penalty" | "--repeat-last-n" | "--dry-multiplier" | "--dry-base"
             | "--dry-allowed-length" | "--dry-penalty-last-n" | "--xtc-probability" | "--xtc-threshold" | "--typical-p" | "--top-n-sigma" | "--dynatemp-range" | "--dynatemp-exponent"
             | "--adaptive-target" | "--adaptive-decay" | "--mirostat" | "--mirostat-tau" | "--mirostat-eta" | "--samplers" => out.drawn.push((name[2..].replace('-', "_"), value)),
+            "--end-after" => out.patience = parsed(&name, value),
+            "--keep-answers" => out.answers = parsed::<usize>(&name, value).saturating_mul(1 << 20),
             "--alias" => out.aliases.push(value),
             "--seed" => out.seed = Some(parsed(&name, value)),
             "--backend" => out.backend = value,
@@ -324,6 +337,24 @@ fn keep_to_cores(options: &Options) {
     if !gpu::keep_to(&own) { eprintln!("Linux doesn't let the threads be kept on the fast cores"); }
 }
 
+/// Notes when the server shall end: at a signal, or once the program that started this one closes the input.
+#[unconfined]
+fn watch(ending: Arc<AtomicBool>, watches_input: bool) {
+    if watches_input {
+        let ending = ending.clone();
+        std::thread::spawn(move || {
+            let mut part = [0u8; 256];
+            while std::io::stdin().read(&mut part).is_ok_and(|count| count > 0) {}
+            ending.store(true, Ordering::SeqCst);
+        });
+    }
+    if !gpu::watch_end() { return; }
+    std::thread::spawn(move || {
+        while !gpu::end_asked() { std::thread::sleep(Duration::from_millis(100)); }
+        ending.store(true, Ordering::SeqCst);
+    });
+}
+
 #[unconfined]
 fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
     let start = Instant::now();
@@ -385,9 +416,11 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
         // Nobody waits for this text, but the program needs what is heard of it, or else it isn't written.
         let (warm, _warmed) = events(4);
         if options.warms { let _ = jobs.send(Job { quiet: true, ..Job::new(speaker.plain(&WARM.repeat(8)), speaker.settings, 0, 4, Vec::new(), warm) }); }
-        let (speaker, shown, keys) = (speaker.clone(), numbers.clone(), options.keys.clone());
+        let (ending, patience) = (Arc::new(AtomicBool::new(false)), Duration::from_secs(options.patience));
+        watch(ending.clone(), options.watches_input);
+        let (speaker, shown, keys, answers) = (speaker.clone(), numbers.clone(), options.keys.clone(), options.answers);
         // Spawn HTTP listener BEFORE core-pinning so network/JSON/tokenizer threads don't preempt compute workers on P-cores.
-        std::thread::spawn(move || listen(listener, port, speaker, jobs, shown, keys));
+        std::thread::spawn(move || listen(listener, port, speaker, jobs, shown, keys, answers, ending, patience));
         keep_to_cores(options);
         let mut workers = Workers::new(options.threads);
         let draft = options.drafts();
