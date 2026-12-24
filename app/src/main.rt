@@ -47,6 +47,8 @@ rattlenode -m MODEL.gguf --serve [options]       serves on this computer
       --cache-gib N       RAM of that for earlier chats, so that the server only reads what is new in a prompt (default 2, 0 for none)
       --cache-disk DIR    with --serve or --chat: keeps earlier chats in this folder too, also after a restart. They aren't encrypted
       --cache-disk-gib N  the most that the files in the folder take (default 20). The chats not used for the longest time go first
+      --prefer-loaded X   only NemoChonk: while it writes, experts on the cards get X more of a score, from 0 to 1. 0.1 writes faster,
+                          but other experts are chosen, so answers differ, also from one time to the next (default 0, the model's own choice)
       --threads N         threads that compute (default 8)
       --cores KIND        all-fast: on the fast cores. fast: only on the first thread of each. any: where Linux wants
                           (default all-fast, if it has enough threads)
@@ -89,6 +91,7 @@ struct Options {
     cache: u64,
     cache_disk: Option<String>,
     cache_disk_most: Option<u64>,
+    prefer: f32,
     threads: usize,
     pins: Option<String>,
     draft: String,
@@ -115,7 +118,7 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 fn options() -> Options {
     let mut out = Options {
         model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, most: 1024, effort: Effort::High, temperature: None, top_k: None, top_p: None,
-        min_p: None, penalty: None, presence: 0.0, frequency: 0.0, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, cache_disk_most: None, threads: 8, pins: None, draft: String::from("none"), draft_k: 4, tools_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
+        min_p: None, penalty: None, presence: 0.0, frequency: 0.0, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: 4, tools_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
         serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None,
     };
     let mut file: Option<String> = None;
@@ -182,6 +185,7 @@ fn options() -> Options {
             "--batch-size" => out.batch = parsed(&name, value),
             "--ram-gib" => out.ram = Some(parsed::<u64>(&name, value).saturating_mul(1 << 30)),
             "--cache-gib" => out.cache = parsed::<u64>(&name, value).saturating_mul(1 << 30),
+            "--prefer-loaded" => out.prefer = parsed(&name, value),
             "--cache-disk" => out.cache_disk = Some(value),
             "--cache-disk-gib" => out.cache_disk_most = Some(parsed::<u64>(&name, value).saturating_mul(1 << 30)),
             "--threads" => out.threads = parsed(&name, value),
@@ -207,6 +211,7 @@ fn options() -> Options {
         out.prompt = Some(match out.prompt.take() { Some(first) => format!("{first}\n\n{text}"), None => text });
     }
     if out.chats && (out.raw || out.serves || out.bench.is_some() || out.tools_file.is_some()) { stop("--chat doesn't go with --raw, --serve, --bench or --tools"); }
+    if !(0.0..=1.0).contains(&out.prefer) { stop("--prefer-loaded has to be from 0 to 1"); }
     if out.cache_disk.is_some() && !out.serves && !out.chats { stop("--cache-disk only goes with --serve or --chat"); }
     if out.cache_disk.is_some() && out.cache == 0 { stop("--cache-disk needs --cache-gib above 0, since chats go through RAM"); }
     if out.cache_disk_most.is_some() && out.cache_disk.is_none() { stop("--cache-disk-gib needs --cache-disk"); }
@@ -331,6 +336,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
         Ok(opened) => opened,
         Err(error) => stop(&format!("can't load the model: {error:?}")),
     };
+    if options.prefer > 0.0 && !engine.prefer_loaded(options.prefer) { eprintln!("--prefer-loaded does nothing with this model"); }
     if let Some(disk) = &mut disk {
         // Chats that wait to be written take RAM beside those that are kept, but only of what is free now.
         disk.hold(cpu::available_memory().unwrap_or(0).saturating_sub(4 << 30).saturating_sub(cache).min(cache) as usize);

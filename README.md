@@ -32,6 +32,7 @@ rattlenode -m MODEL-00001-of-00002.gguf --serve
 ```
 Without `-p` and `-f`, the message comes from a pipe. In a `--chat`, each line is a message (one that ends with `\` goes on in the next line), `/new` begins
 another conversation, and `/quit` or Ctrl-D ends it. `--stop TEXT` ends an answer before that text, and `--think-most N` ends the thoughts after N tokens.
+With N from 128 on, the model gets a last sentence there that says it has to answer now. `--think-end TEXT` changes it, and an empty text leaves it out.
 
 The answer goes to standard output, the model's thoughts and the speeds to standard error. `--help` lists all options. The
 important ones are `--backend auto|cuda|cpu`, `--gpu N` for one card only, `--ctx-size`, `--ram-gib` and `--think`.
@@ -114,7 +115,7 @@ It understands `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `
 `chat_template_kwargs` with `enable_thinking`. Without them, the model file's defaults count.
 `n` gives several answers to a prompt, one after another, each with the next seed. A request can have 32 answers at most, all prompts together.
 If the last message is an answer, the model goes on with it, and only the new text comes back. NemoChonk may think first.
-Thoughts end after `thinking.budget_tokens` tokens in Anthropic's form, or `thinking_token_budget` in OpenAI's.
+Thoughts end after `thinking.budget_tokens` tokens in Anthropic's form, or `thinking_token_budget` in OpenAI's. With 128 or more, the closing sentence of `--think-end` counts among them.
 One answer is written at a time, and others wait. If a client leaves, the model stops for it: within about a batch while its prompt is read, and at once while it waits or its answer is written. A client that closes only its sending side counts as gone.
 A stream opens at once, and sends a comment (`: still at work`) after every 5 silent seconds while a long prompt is read.
 `logprobs` gives how likely the model found each token of the answer's text, before the settings above changed that, and `top_logprobs` up to 20 of the likeliest ones (chat and completions, whole or streamed). Thoughts and tool calls come without.

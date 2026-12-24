@@ -11,6 +11,15 @@ use std::fs::File;
 use std::io::Write;
 use std::time::Instant;
 
+/// Sees nothing, so that the pass goes its fast way.
+struct Nothing;
+
+impl Trace for Nothing {
+    fn watches(&self) -> bool { false }
+    fn see(&mut self, _: usize, _: usize, _: &str, _: &[f32]) {}
+    fn chose(&mut self, _: usize, _: usize, _: &[u16]) {}
+}
+
 struct Files {
     folder: String,
     detail: Vec<usize>,
@@ -101,12 +110,18 @@ fn run<E: Engine>(paths: &[String], args: &[String]) -> Result<(), CardError> {
         last: File::create(&format!("{}/final.bin", args[5])).unwrap(),
     };
     let mut top = File::create(&format!("{}/top.txt", args[5])).unwrap();
+    let quick = std::env::var("SCORES").as_deref() == Ok("only");
+    let (mut reads, mut passes) = (0.0f64, 0u32);
     let start = Instant::now();
     for line in std::fs::read_to_string(&args[4]).unwrap().lines() {
         let text: Vec<u32> = line.split_whitespace().map(|word| word.parse().unwrap()).collect();
         let mut sequence = cards.sequence().unwrap();
         for (part, tokens) in text.chunks(feed).enumerate() {
-            cards.read(&mut workers, &mut sequence, tokens, true, &mut files).unwrap();
+            let before = Instant::now();
+            // SCORES=only writes top.txt alone, and the pass goes its fast way.
+            if quick { cards.read(&mut workers, &mut sequence, tokens, true, &mut Nothing).unwrap(); } else { cards.read(&mut workers, &mut sequence, tokens, true, &mut files).unwrap(); }
+            reads += before.elapsed().as_secs_f64();
+            passes += 1;
             let scores = cards.scores();
             for (i, scores) in scores.chunks_exact(words).enumerate() {
                 let next = text.get(part * feed + i + 1).copied();
@@ -116,6 +131,7 @@ fn run<E: Engine>(paths: &[String], args: &[String]) -> Result<(), CardError> {
         files.end_text();
     }
     eprintln!("{} ms, {:?} bytes in swap", start.elapsed().as_millis(), cpu::own_swap());
+    eprintln!("{passes} passes of at most {feed} tokens, {:.3} ms each", reads * 1000.0 / passes as f64);
     let (all, wrong, lost) = cards.check_slots()?;
     eprintln!("{all} slots read back, {wrong} with wrong bytes, {lost} experts at another place in the card's map, {} copies made", cards.counts().copies);
     Ok(())

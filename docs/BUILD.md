@@ -177,6 +177,14 @@ works with the planner's split and a long context, so check it with one, with te
 tools/capped.sh 40G bazel-bin/tests/cards/back MODEL-00001-of-00002.gguf MODEL-00002-of-00002.gguf IDS 1024 65536   # two texts of 8,000 tokens
 CONTEXT=65536 BATCH=1024 tools/capped.sh 40G bazel-bin/tests/cards/check check MODEL-00001-of-00002.gguf MODEL-00002-of-00002.gguf IDS OUT   # reads the slots back
 ```
+With 262,144 instead of 65,536, both cards share their memory between chats and experts. `SCORES=only FEED=1` with `tests/cards:check` reads token by token as fast as
+while writing, and leaves only `top.txt`, whose last column is the logarithm of the next token's probability.
+
+Chats on the disk (`--cache-disk`) with a real model: known after a restart with another context, and the same answer as from reading everything again. The folder
+must not exist, and is deleted at the end:
+```sh
+tools/capped.sh 58G python3 tools/check_disk.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf NEW_FOLDER --batch-size 1024
+```
 
 Each form of the KV cache, first the card's code alone and then a whole model (`KV` is `f32`, `f16` or `q8_0`):
 ```sh
