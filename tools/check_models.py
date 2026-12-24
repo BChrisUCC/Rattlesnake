@@ -66,7 +66,9 @@ with tempfile.TemporaryDirectory() as folder:
             s, a = ask(path, body); check(f'Ollama: refuses {str(body)[-40:]}', s == want and isinstance(a['error'], str), (s, a))
         s, a = ask('/api/show', dict(model='qwen')); check('Ollama: facts', s == 200 and 'tools' in a['capabilities'], a)
         s, a = ask('/api/generate', dict(model='qwen', keep_alive=0)); check('Ollama: unloads', s == 200 and a['done_reason'] == 'unload' and wait(lambda: programs() == '0', 30), a)
-        time.sleep(1); after = memory(); check(f'the memory is back: RAM {after[0] - before[0]:+.0f} MB, cards {[b - a for a, b in zip(before[2], after[2])]} MB', after[0] > before[0] - 700 and all(b <= a + 40 for a, b in zip(before[2], after[2])), (before, after))
+        # The model's program is gone, and all its RAM with it. Other programs change what is free, so the server's own is what counts.
+        time.sleep(1); after = memory(); own = sum(int(line.split()[1]) for line in open(f'/proc/{server.pid}/status') if line.startswith('VmRSS')) / 1024
+        check(f'the memory is back: the server has {own:.0f} MB, cards {[b - a for a, b in zip(before[2], after[2])]} MB more', programs() == '0' and own < 100 and all(b <= a + 40 for a, b in zip(before[2], after[2])), (before, after, own))
         server.send_signal(signal.SIGTERM); check('ends', server.wait(60) == 0)
         print(f'changes took {", ".join(f"{t:.1f}" for t in times)} s')
     finally:

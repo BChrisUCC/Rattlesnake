@@ -1,0 +1,279 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! Qwen4's picture part, which turns a picture into rows that stand among the embeddings of a text. On the processor.
+//!
+//! It is the vision transformer of Qwen3-VL without its deep stack: patches of 16 x 16 pixels, 27 layers in which each patch sees all others,
+//! and a last step that makes one row of 2 x 2 patches.
+
+use compute::{Matrix, Workers, factors, product};
+use math::{Rope, add_scaled, layer_norm, softmax};
+use pictures::{Filter, Picture};
+use shards::{Files, LoadError};
+use std::sync::Arc;
+
+pub const PATCH: usize = 16;
+/// The sides of a picture are multiples of this, since 2 x 2 patches make one row.
+pub const STEP: usize = 32;
+const WIDTH: usize = 1152;
+const HEADS: usize = 16;
+const HEAD: usize = WIDTH / HEADS;
+const INNER: usize = 4304;
+const LAYERS: usize = 27;
+/// The learned positions are a square of so many rows.
+const SIDE: usize = 48;
+const EPSILON: f32 = 1e-6;
+/// Rows of pixels in a patch, with their three colours.
+const PIXELS: usize = 3 * PATCH * PATCH;
+/// Fewer rows than this for a picture, and the model was not trained for it.
+pub const LEAST_ROWS: usize = 64;
+
+struct Norm {
+    weights: Vec<f32>,
+    bias: Vec<f32>,
+}
+
+struct Line {
+    matrix: Arc<Matrix>,
+    bias: Vec<f32>,
+}
+
+struct Layer {
+    first: Norm,
+    asks: Line,
+    out: Line,
+    second: Norm,
+    up: Line,
+    down: Line,
+}
+
+pub struct Tower {
+    /// The two kernels for the two frames of a video, added up, since both see the same still picture.
+    patches: Arc<Matrix>,
+    patch_bias: Vec<f32>,
+    positions: Vec<f32>,
+    layers: Vec<Layer>,
+    last: Norm,
+    merge: [Line; 2],
+    /// The width of the text model.
+    pub wide: usize,
+}
+
+/// The size to which a picture is stretched, so that it gives at most `most` rows. None for a strip that is over 200 times as long as wide.
+pub fn target(width: usize, height: usize, most: usize) -> Option<(usize, usize)> {
+    let (w, h) = (width as f64, height as f64);
+    if width == 0 || height == 0 || w.max(h) / w.min(h) > 200.0 { return None; }
+    let step = STEP as f64;
+    let (least, most) = ((LEAST_ROWS * STEP * STEP) as f64, (most.max(LEAST_ROWS) * STEP * STEP) as f64);
+    let (mut to_w, mut to_h) = ((w / step).round_ties_even() * step, (h / step).round_ties_even() * step);
+    if to_w * to_h > most {
+        let by = (w * h / most).sqrt();
+        to_w = ((w / by / step).floor() * step).max(step);
+        to_h = ((h / by / step).floor() * step).max(step);
+    } else if to_w * to_h < least {
+        let by = (least / (w * h)).sqrt();
+        to_w = (w * by / step).ceil() * step;
+        to_h = (h * by / step).ceil() * step;
+    }
+    Some((to_w as usize, to_h as usize))
+}
+
+/// The error function, to about 1e-7.
+fn erf(x: f64) -> f64 {
+    let t = 1.0 / (1.0 + 0.5 * x.abs());
+    let sum = [0.17087277, -0.82215223, 1.48851587, -1.13520398, 0.27886807, -0.18628806, 0.09678418, 0.37409196, 1.00002368, -1.26551223]
+        .iter().fold(0.0, |sum, factor| sum * t + factor);
+    let rest = t * (-x * x + sum).exp();
+    if x >= 0.0 { 1.0 - rest } else { rest - 1.0 }
+}
+
+fn gelu(x: f32) -> f32 { (0.5 * x as f64 * (1.0 + erf(x as f64 * std::f64::consts::FRAC_1_SQRT_2))) as f32 }
+
+fn gelu_tanh(x: f32) -> f32 {
+    // Beyond this, the function is x or 0 in FP32.
+    if x > 6.0 { return x; }
+    if x < -6.0 { return 0.0; }
+    0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh())
+}
+
+fn norm(files: &Files, name: &str) -> Result<Norm, LoadError> {
+    Ok(Norm { weights: files.floats(&format!("{name}.weight"), [WIDTH as u64, 1, 1, 1])?, bias: files.floats(&format!("{name}.bias"), [WIDTH as u64, 1, 1, 1])? })
+}
+
+#[unconfined]
+fn line(files: &Files, name: &str, columns: usize, rows: usize) -> Result<Line, LoadError> {
+    Ok(Line { matrix: files.matrix(&format!("{name}.weight"), columns, rows)?, bias: files.floats(&format!("{name}.bias"), [rows as u64, 1, 1, 1])? })
+}
+
+impl Norm {
+    fn apply(&self, x: &[f32]) -> Vec<f32> {
+        let mut out = x.to_vec();
+        for row in out.chunks_exact_mut(WIDTH) { layer_norm(row, &self.weights, &self.bias, EPSILON); }
+        out
+    }
+}
+
+impl Line {
+    #[unconfined]
+    fn apply(&self, workers: &mut Workers, x: &[f32]) -> Vec<f32> {
+        let mut out = workers.multiply(&self.matrix, &factors(x, self.matrix.columns)).to_vec();
+        for row in out.chunks_exact_mut(self.bias.len()) { add_scaled(row, &self.bias, 1.0); }
+        out
+    }
+}
+
+/// The patches in the order that the model has them, by row and column: always 2 x 2 neighbours after another.
+fn order(high: usize, wide: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(high * wide);
+    for y in (0..high).step_by(2) {
+        for x in (0..wide).step_by(2) {
+            out.extend([(y, x), (y, x + 1), (y + 1, x), (y + 1, x + 1)]);
+        }
+    }
+    out
+}
+
+/// Does something with each part of `size` floats, on several threads.
+#[unconfined]
+fn on_threads(x: &mut [f32], size: usize, threads: usize, work: impl Fn(usize, &mut [f32]) + Sync) {
+    let parts = x.len() / size;
+    let each = parts.div_ceil(threads.max(1)).max(1);
+    std::thread::scope(|scope| {
+        for (number, some) in x.chunks_mut(each * size).enumerate() {
+            let work = &work;
+            scope.spawn(move || for (at, part) in some.chunks_exact_mut(size).enumerate() { work(number * each + at, part); });
+        }
+    });
+}
+
+impl Tower {
+    /// Reads the file that belongs to the model, an `mmproj` file.
+    #[unconfined]
+    pub fn open(path: &str) -> Result<Tower, LoadError> {
+        let files = Files::open(&[String::from(path)])?;
+        let kernel = [PATCH as u64, PATCH as u64, 3, WIDTH as u64];
+        let mut both = files.floats("v.patch_embd.weight", kernel)?;
+        add_scaled(&mut both, &files.floats("v.patch_embd.weight.1", kernel)?, 1.0);
+        let bytes = both.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let mut layers = Vec::with_capacity(LAYERS);
+        for number in 0..LAYERS {
+            let name = |part: &str| format!("v.blk.{number}.{part}");
+            layers.push(Layer {
+                first: norm(&files, &name("ln1"))?,
+                asks: line(&files, &name("attn_qkv"), WIDTH, 3 * WIDTH)?,
+                out: line(&files, &name("attn_out"), WIDTH, WIDTH)?,
+                second: norm(&files, &name("ln2"))?,
+                up: line(&files, &name("ffn_up"), WIDTH, INNER)?,
+                down: line(&files, &name("ffn_down"), INNER, WIDTH)?,
+            });
+        }
+        let wide = files.rows_of("mm.2.weight")?;
+        Ok(Tower {
+            patches: Arc::new(Matrix::new(gguf::Quant::F32, PIXELS, WIDTH, bytes)),
+            patch_bias: files.floats("v.patch_embd.bias", [WIDTH as u64, 1, 1, 1])?,
+            positions: files.floats("v.position_embd.weight", [WIDTH as u64, (SIDE * SIDE) as u64, 1, 1])?,
+            layers,
+            last: norm(&files, "v.post_ln")?,
+            merge: [line(&files, "mm.0", 4 * WIDTH, 4 * WIDTH)?, line(&files, "mm.2", 4 * WIDTH, wide)?],
+            wide,
+        })
+    }
+
+    /// Adds the learned positions, which are stretched over the picture.
+    fn add_positions(&self, x: &mut [f32], order: &[(usize, usize)], high: usize, wide: usize) {
+        let place = |at: usize, all: usize| {
+            let own = at as f64 * (SIDE - 1) as f64 / (all.max(2) - 1) as f64;
+            let first = own.floor() as usize;
+            (first, (first + 1).min(SIDE - 1), (own - first as f64) as f32)
+        };
+        for (row, &(y, x_at)) in x.chunks_exact_mut(WIDTH).zip(order) {
+            let ((y0, y1, down), (x0, x1, right)) = (place(y, high), place(x_at, wide));
+            for (line, column, share) in [(y0, x0, (1.0 - down) * (1.0 - right)), (y0, x1, (1.0 - down) * right), (y1, x0, down * (1.0 - right)), (y1, x1, down * right)] {
+                let at = (line * SIDE + column) * WIDTH;
+                add_scaled(row, &self.positions[at..at + WIDTH], share);
+            }
+        }
+    }
+
+    /// The rows for a picture whose sides are multiples of `STEP`: one for each 32 x 32 pixels, line by line. `see` gets what each layer gives.
+    #[unconfined]
+    pub fn rows(&self, workers: &mut Workers, threads: usize, picture: &Picture, mut see: impl FnMut(usize, &[f32])) -> Option<Vec<f32>> {
+        let (width, height) = (picture.width as usize, picture.height as usize);
+        if width == 0 || height == 0 || width % STEP != 0 || height % STEP != 0 || picture.rgb.len() != width * height * 3 { return None; }
+        let (wide, high) = (width / PATCH, height / PATCH);
+        let order = order(high, wide);
+        let count = order.len();
+        let mut pixels = vec![0f32; count * PIXELS];
+        for (own, &(y, x)) in pixels.chunks_exact_mut(PIXELS).zip(&order) {
+            for colour in 0..3 {
+                for line in 0..PATCH {
+                    for column in 0..PATCH {
+                        let at = ((y * PATCH + line) * width + x * PATCH + column) * 3 + colour;
+                        own[(colour * PATCH + line) * PATCH + column] = picture.rgb[at] as f32 / 127.5 - 1.0;
+                    }
+                }
+            }
+        }
+        let mut x = workers.multiply(&self.patches, &factors(&pixels, PIXELS)).to_vec();
+        drop(pixels);
+        for row in x.chunks_exact_mut(WIDTH) { add_scaled(row, &self.patch_bias, 1.0); }
+        self.add_positions(&mut x, &order, high, wide);
+        see(0, &x);
+        // Half of the angles come from the line, and half from the column.
+        let rope = Rope::new(10000.0, HEAD / 2);
+        let quarter = HEAD / 4;
+        let turns: Vec<Vec<f32>> = order.iter().map(|&(y, x)| {
+            let (down, right) = (rope.turn(y), rope.turn(x));
+            [&down[..quarter], &right[..quarter], &down[quarter..], &right[quarter..]].concat()
+        }).collect();
+        for (number, layer) in self.layers.iter().enumerate() {
+            let asked = layer.asks.apply(workers, &layer.first.apply(&x));
+            let seen = attend(&asked, &turns, count, threads);
+            add_scaled(&mut x, &layer.out.apply(workers, &seen), 1.0);
+            let mut inner = layer.up.apply(workers, &layer.second.apply(&x));
+            on_threads(&mut inner, INNER, threads, |_, row| for value in row { *value = gelu_tanh(*value); });
+            add_scaled(&mut x, &layer.down.apply(workers, &inner), 1.0);
+            see(number + 1, &x);
+        }
+        let x = self.last.apply(&x);
+        let mut merged = self.merge[0].apply(workers, &x);
+        on_threads(&mut merged, 4 * WIDTH, threads, |_, row| for value in row { *value = gelu(*value); });
+        Some(self.merge[1].apply(workers, &merged))
+    }
+}
+
+/// Each patch looks at all patches. `asked` has the queries, keys and values of each patch after another.
+#[unconfined]
+fn attend(asked: &[f32], turns: &[Vec<f32>], count: usize, threads: usize) -> Vec<f32> {
+    // By head, so that what is read together lies together.
+    let part = |which: usize| {
+        let mut out = vec![0f32; count * WIDTH];
+        on_threads(&mut out, count * HEAD, threads.min(HEADS), |head, own| {
+            for (patch, row) in own.chunks_exact_mut(HEAD).enumerate() {
+                let at = patch * 3 * WIDTH + which * WIDTH + head * HEAD;
+                row.copy_from_slice(&asked[at..at + HEAD]);
+                if which < 2 { Rope::apply(row, &turns[patch]); }
+            }
+        });
+        out
+    };
+    let (queries, keys, values) = (part(0), part(1), part(2));
+    let mut out = vec![0f32; count * WIDTH];
+    let scale = 1.0 / (HEAD as f32).sqrt();
+    on_threads(&mut out, WIDTH, threads, |patch, own| {
+        let mut shares = vec![0f32; count];
+        for (head, own) in own.chunks_exact_mut(HEAD).enumerate() {
+            let start = head * count * HEAD;
+            let query = &queries[start + patch * HEAD..start + (patch + 1) * HEAD];
+            for (share, key) in shares.iter_mut().zip(keys[start..start + count * HEAD].chunks_exact(HEAD)) { *share = product(query, key) * scale; }
+            softmax(&mut shares);
+            for (&share, value) in shares.iter().zip(values[start..start + count * HEAD].chunks_exact(HEAD)) { add_scaled(own, value, share); }
+        }
+    });
+    out
+}
+
+/// Stretches a picture to the size that the model wants for it.
+pub fn fitted(picture: &Picture, most: usize) -> Option<Picture> {
+    let (width, height) = target(picture.width as usize, picture.height as usize, most)?;
+    pictures::resize(picture, width as u32, height as u32, Filter::Bicubic)
+}

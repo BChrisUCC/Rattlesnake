@@ -1,0 +1,23 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! see MMPROJ WIDTH HEIGHT PIXELS OUT: writes what each layer makes of a picture, and at last its rows, as FP32. `PIXELS` has the raw colours.
+
+use std::io::Write;
+use std::time::Instant;
+
+#[unconfined]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let start = Instant::now();
+    let tower = sight::Tower::open(&args[1]).unwrap_or_else(|error| panic!("{error:?}"));
+    let picture = pictures::Picture { width: args[2].parse().unwrap(), height: args[3].parse().unwrap(), rgb: std::fs::read(&args[4]).unwrap() };
+    let loaded = start.elapsed();
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&args[5]).unwrap());
+    let mut put = |values: &[f32]| for value in values { out.write_all(&value.to_le_bytes()).unwrap(); };
+    let mut workers = compute::Workers::new(8);
+    let start = Instant::now();
+    let rows = tower.rows(&mut workers, 8, &picture, |_, x| put(x)).unwrap();
+    println!("loaded in {:.2} s, {} rows in {:.2} s", loaded.as_secs_f64(), rows.len() / tower.wide, start.elapsed().as_secs_f64());
+    put(&rows);
+    out.flush().unwrap();
+}

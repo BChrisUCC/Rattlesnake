@@ -38,7 +38,7 @@
   the same one, in RAM, on the disk and in saved chats. Only its SHA-256 hash is kept. It is no access control: all clients use the same keys.
   `erase` (and `/reset_prefix_cache`) empties what is known for everybody.
 - **Kept answers of the Responses form** are only in RAM (`--keep-answers`). They are not parted by salt or key: anybody who may use the server and
-  knows or guesses an id can read, go on from or delete an answer. The ids are made from the time and a count, so they are not secrets.
+  knows an id can read, go on from or delete an answer. The ids end with 64 random bits, so they can't be guessed.
   `store: false` keeps nothing.
 - **Several models (`--models`):** the router starts its own program once for each loaded model, listening on 127.0.0.1 on a port that Linux
   chooses, with a fresh random key of 128 bits that goes in its environment. A client's keys are not passed on. The router checks `Host`, `Origin`
