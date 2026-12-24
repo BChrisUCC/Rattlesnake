@@ -77,7 +77,7 @@ program can follow the script's name. `tools/check_unsloth.py` tests a running s
 
 ### Earlier chats are remembered
 The server keeps what the model remembers of the last chats, so a next question only needs its new tokens to be read, also after another chat
-in between. Nothing has to be switched on. It stays in RAM only: nothing goes to disk, and it is gone when the server stops.
+in between. Nothing has to be switched on. Without `--cache-disk` it stays in RAM only, and is gone when the server stops.
 
 - It works for texts with the same start: the next question, the same question again, an edited one, or another question about a long document.
   The model can go back to the end of each earlier prompt and to about every 8,192nd token of a long one, at most 8 places a chat.
@@ -85,6 +85,12 @@ in between. Nothing has to be switched on. It stays in RAM only: nothing goes to
   What is after that place is read again.
 - `CACHE=4 ./run-qwen4.sh` sets how many GiB of RAM it may take (`--cache-gib`, 0 for none). The scripts allow 8 for Qwen4 and 2 for
   NemoChonk and Muse Glimmer. If it is full, the chats that weren't used for the longest time go first.
+- `CACHE_DISK=DIR ./run-qwen4.sh` also keeps chats of 1,024 tokens or more in files in that folder, so that they are known after a restart
+  (`--cache-disk DIR`, with `--serve` or `--chat`, and only on the cards). `CACHE_DISK_GIB=N` is the most that all files take (`--cache-disk-gib`, default 20).
+  The ones not used for the longest time are deleted first. A chat is written when RAM has no room for it any more, and after 20 seconds without a request,
+  so one that is stopped sooner isn't there. With f32 keys and values, 10,000 tokens of Qwen4 take about 400 MB, and 64 MB more for each place to go back to.
+  A new folder is made for you alone. One that others can look into is refused, and so is one that another running server uses. **The files hold your chats without encryption** (`SECURITY.md`).
+  They only fit the same model files and `--cache-type-k`/`-v`. Another context or number of cards doesn't matter, unless Muse Glimmer's blocks move between the cards and the CPU.
 - Answers have the number of tokens that weren't read again: `usage.prompt_tokens_details.cached_tokens` in OpenAI's form and
   `cache_read_input_tokens` in Anthropic's. `/metrics` has the sum, and the memory in use.
 - `"cache_prompt": false` in a request reads its whole prompt again.

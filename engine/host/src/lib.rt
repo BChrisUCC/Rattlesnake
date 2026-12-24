@@ -7,11 +7,29 @@ use compute::{Matrix, Workers, factors};
 use math::{copy, room};
 use memory::Budget;
 use planner::Plan;
+use reuse::{Out, Saved};
 use shards::Trace;
 use std::sync::Arc;
 
+/// What a model remembers after so many tokens. It can't go to the disk, since `copy_lengths` gives nothing.
+macro_rules! held {
+    ($name:ident, $what:ty) => {
+        pub struct $name(usize, $what);
+
+        impl Saved for $name {
+            fn lengths(&self) -> Vec<usize> { Vec::new() }
+            #[unconfined]
+            fn write(&self, _: &mut Out) -> std::io::Result<()> { Ok(()) }
+            fn rebuild(_: usize, _: &[u64], _: Vec<Vec<u8>>) -> Option<$name> { None }
+        }
+    };
+}
+
 macro_rules! on_host {
-    ($name:ident, $model:ident) => {
+    ($name:ident, $model:ident, $mark:ident, $copy:ident) => {
+        held!($mark, $model::Mark);
+        held!($copy, $model::Copy);
+
         pub struct $name {
             model: $model::Model,
             output: Arc<Matrix>,
@@ -26,14 +44,14 @@ macro_rules! on_host {
         impl Engine for $name {
             /// How many tokens it has, and what the blocks remember.
             type Sequence = (usize, $model::Sequence);
-            type Mark = (usize, $model::Mark);
+            type Mark = $mark;
             type Snap = (usize, $model::Mark);
-            type Copy = (usize, $model::Copy);
+            type Copy = $copy;
 
             #[unconfined]
-            fn mark(&self, sequence: &(usize, $model::Sequence)) -> Result<(usize, $model::Mark), CardError> { Ok((sequence.0, sequence.1.mark())) }
+            fn mark(&self, sequence: &(usize, $model::Sequence)) -> Result<$mark, CardError> { Ok($mark(sequence.0, sequence.1.mark())) }
             #[unconfined]
-            fn go_back(&self, sequence: &mut (usize, $model::Sequence), mark: &(usize, $model::Mark)) -> Result<(), CardError> {
+            fn go_back(&self, sequence: &mut (usize, $model::Sequence), mark: &$mark) -> Result<(), CardError> {
                 sequence.1.go_back(&mark.1);
                 sequence.0 = mark.0;
                 Ok(())
@@ -50,11 +68,11 @@ macro_rules! on_host {
                 Ok(())
             }
             #[unconfined]
-            fn copy(&self, sequence: &(usize, $model::Sequence), tokens: usize) -> Result<(usize, $model::Copy), CardError> {
-                if tokens > sequence.0 { Err(CardError::TooLong) } else { Ok((tokens, sequence.1.copy(tokens))) }
+            fn copy(&self, sequence: &(usize, $model::Sequence), tokens: usize) -> Result<$copy, CardError> {
+                if tokens > sequence.0 { Err(CardError::TooLong) } else { Ok($copy(tokens, sequence.1.copy(tokens))) }
             }
             #[unconfined]
-            fn put_back(&mut self, sequence: &mut (usize, $model::Sequence), copy: &(usize, $model::Copy)) -> Result<(), CardError> {
+            fn put_back(&mut self, sequence: &mut (usize, $model::Sequence), copy: &$copy) -> Result<(), CardError> {
                 sequence.1.put_back(&self.model.config, &copy.1);
                 sequence.0 = copy.0;
                 Ok(())
@@ -124,6 +142,6 @@ macro_rules! on_host {
     };
 }
 
-on_host!(HostQwen4, qwen4);
-on_host!(HostNemoChonk, nemochonk);
-on_host!(HostMuseGlimmer, muse_glimmer);
+on_host!(HostQwen4, qwen4, HostQwen4Mark, HostQwen4Copy);
+on_host!(HostNemoChonk, nemochonk, HostNemoChonkMark, HostNemoChonkCopy);
+on_host!(HostMuseGlimmer, muse_glimmer, HostMuseGlimmerMark, HostMuseGlimmerCopy);

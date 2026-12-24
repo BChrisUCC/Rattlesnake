@@ -4,7 +4,9 @@
 //! row for each token, which later texts overwrite, and a state that can't go back. The scores always have to be those of the
 //! whole text, the bytes have to stay below the limit, and the usual ways to go on with a chat have to find their place.
 
-use reuse::{Memory, Reader};
+use reuse::{Disk, Memory, Out, Reader, Saved};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::time::Duration;
 
 const ROOM: usize = 60000;
 
@@ -32,9 +34,36 @@ fn expected(tokens: &[u32]) -> Vec<f32> {
     vec![(state >> 44) as f32, (sum >> 44) as f32]
 }
 
+struct State(usize, u64);
+struct Rows(Vec<u64>);
+
+fn bytes_of(words: &[u64]) -> Vec<u8> { words.iter().flat_map(|word| word.to_le_bytes()).collect() }
+fn words_of(bytes: &[u8]) -> Vec<u64> { bytes.chunks_exact(8).map(|part| part.iter().rev().fold(0, |word, &byte| word << 8 | byte as u64)).collect() }
+
+/// The state is in the parts, and in the numbers too.
+impl Saved for State {
+    fn numbers(&self) -> Vec<u64> { vec![!self.1] }
+    fn lengths(&self) -> Vec<usize> { vec![3, 5] }
+    fn write(&self, out: &mut Out) -> std::io::Result<()> { out.bytes(&self.1.to_le_bytes()) }
+    fn rebuild(tokens: usize, numbers: &[u64], parts: Vec<Vec<u8>>) -> Option<State> {
+        let state = words_of(&parts.concat())[0];
+        assert!(numbers == [!state].as_slice());
+        Some(State(tokens, state))
+    }
+}
+
+impl Saved for Rows {
+    fn lengths(&self) -> Vec<usize> { vec![self.0.len() * 8] }
+    fn write(&self, out: &mut Out) -> std::io::Result<()> { out.bytes(&bytes_of(&self.0)) }
+    fn rebuild(tokens: usize, _: &[u64], parts: Vec<Vec<u8>>) -> Option<Rows> {
+        assert!(parts.len() == 1 && parts[0].len() == tokens * 8);
+        Some(Rows(words_of(&parts[0])))
+    }
+}
+
 impl Reader for Model {
-    type Mark = (usize, u64);
-    type Copy = Vec<u64>;
+    type Mark = State;
+    type Copy = Rows;
     type Error = &'static str;
     fn read(&mut self, tokens: &[u32]) -> Result<(), &'static str> {
         assert!(!tokens.is_empty());
@@ -54,22 +83,25 @@ impl Reader for Model {
         Ok(())
     }
     fn scores(&self) -> &[f32] { &self.scores }
-    fn mark(&self) -> Result<(usize, u64), &'static str> { Ok((self.tokens, self.state)) }
-    fn go_back(&mut self, mark: &(usize, u64)) -> Result<(), &'static str> {
-        (self.tokens, self.state) = *mark;
+    fn mark(&self) -> Result<State, &'static str> { Ok(State(self.tokens, self.state)) }
+    fn go_back(&mut self, mark: &State) -> Result<(), &'static str> {
+        (self.tokens, self.state) = (mark.0, mark.1);
         self.scores = vec![-1.0];
         Ok(())
     }
-    fn copy(&self, tokens: usize) -> Result<Vec<u64>, &'static str> {
+    fn copy(&self, tokens: usize) -> Result<Rows, &'static str> {
         assert!(tokens <= self.tokens);
-        Ok(self.rows[..tokens].to_vec())
+        Ok(Rows(self.rows[..tokens].to_vec()))
     }
-    fn put_back(&mut self, copy: &Vec<u64>) -> Result<(), &'static str> {
-        self.rows[..copy.len()].copy_from_slice(copy);
+    fn put_back(&mut self, copy: &Rows) -> Result<(), &'static str> {
+        self.rows[..copy.0.len()].copy_from_slice(&copy.0);
         Ok(())
     }
     fn mark_bytes(&self) -> usize { 5000 }
     fn copy_bytes(&self, tokens: usize) -> usize { tokens * 8 }
+    fn vocabulary(&self) -> usize { 2 }
+    fn copy_lengths(&self, tokens: usize) -> Option<Vec<usize>> { Some(vec![tokens * 8]) }
+    fn mark_lengths(&self, _: &State, _: usize, numbers: &[u64]) -> Option<Vec<usize>> { if numbers.len() == 1 { Some(vec![3, 5]) } else { None } }
     fn batch(&self) -> usize { 512 }
     fn was_stopped(&self, error: &&'static str) -> bool { *error == "stopped" }
 }
@@ -110,7 +142,171 @@ impl Run {
     }
 }
 
+impl Run {
+    /// A program that starts with what is in the folder.
+    fn with_disk(limit: usize, folder: &str, most: u64, identity: &str) -> Run {
+        let mut run = Run::new(limit);
+        let disk = Disk::open(folder, most, identity).unwrap();
+        assert!(run.memory.save_to(&run.model, disk, ROOM));
+        run
+    }
+    /// What the server does while nobody asks.
+    fn rest(&mut self) {
+        while self.memory.save(&self.model).unwrap() { std::thread::sleep(Duration::from_millis(2)); }
+    }
+    fn end(self) { self.memory.finish(); }
+}
+
+/// The chats in the folder, by age.
+fn files(folder: &str) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path().to_string_lossy().to_string()).filter(|path| path.ends_with(".chat")).collect();
+    out.sort();
+    out
+}
+
+fn disk_tests(random: &mut Random, folder: &str) {
+    let (plenty, most) = (1 << 30, 1 << 30);
+    let start = |limit: usize| Run::with_disk(limit, folder, most, "model a");
+    let answer = random.text(40);
+    let (first, other) = (random.text(20000), [vec![9], random.text(3000)].concat());
+
+    // After a rest and a restart, the chat goes on from its last mark, or at its end without reading anything.
+    let mut run = start(plenty);
+    assert!(run.ask(&first, &answer, true) == Some(0));
+    run.rest();
+    assert!(run.memory.on_disk()[0] == 1);
+    run.rest();
+    assert!(files(folder).len() == 1);
+    assert!(Disk::open(folder, most, "model a").is_err(), "two programs in one folder");
+    run.end();
+    assert!(std::fs::metadata(folder).unwrap().mode() & 0o777 == 0o700);
+    assert!(std::fs::metadata(&files(folder)[0]).unwrap().mode() & 0o777 == 0o600);
+    let second = [&first[..], &random.text(500)].concat();
+    let mut run = start(plenty);
+    assert!(run.ask(&first, &answer, true) == Some(20000));
+    assert!(run.memory.on_disk()[2] == 1);
+    run.end();
+    let mut run = start(plenty);
+    assert!(run.ask(&other, &answer, true) == Some(0));
+    assert!(run.ask(&second, &answer, true) == Some(20000));
+    // An earlier mark is found too, and the present text isn't lost.
+    assert!(run.ask(&[&first[..17000], &[7]].concat(), &answer, true) == Some(16384));
+    assert!(run.ask(&other, &answer, true) == Some(other.len()));
+    // The longer text takes the place of its start. The other two are the edited one and the other chat.
+    let old = files(folder)[0].clone();
+    run.rest();
+    assert!(files(folder).len() == 3 && !files(folder).contains(&old), "{:?}", files(folder));
+    run.end();
+
+    // Of another model.
+    let mut run = Run::with_disk(plenty, folder, most, "model b");
+    assert!(run.ask(&second, &answer, true) == Some(0));
+    run.end();
+    assert!(files(folder).len() == 3);
+
+    // Damaged anywhere, or cut, before the start or after it: read as if it weren't there. Files that aren't ours stay as they are.
+    let whole: Vec<(String, Vec<u8>)> = files(folder).into_iter().map(|path| { let bytes = std::fs::read(&path).unwrap(); (path, bytes) }).collect();
+    for late in [false, true] {
+        for round in 0..60 {
+            let mut run = None;
+            if late { run = Some(start(plenty)); }
+            for (path, bytes) in &whole {
+                let mut bytes = bytes.clone();
+                let at = match round % 4 { 0 => random.below(200), 1 => bytes.len() - 1 - random.below(200), _ => random.below(bytes.len()) };
+                if round % 3 == 0 { bytes.truncate(at); } else { bytes[at] ^= 1 << random.below(8); }
+                std::fs::write(path, bytes).unwrap();
+            }
+            let mut run = run.unwrap_or_else(|| start(plenty));
+            // Late damage to a head doesn't matter, since it was read before.
+            let found = run.ask(&second, &answer, true);
+            assert!(found == Some(0) || late && round % 3 != 0 && (found == Some(second.len()) || found == Some(16384)), "{found:?} after damage in round {round}");
+            run.end();
+        }
+    }
+    for (path, bytes) in &whole { std::fs::write(path, bytes).unwrap(); }
+    let foreign = [format!("{folder}/rattlenode-0123456789abcdef.chat"), format!("{folder}/notes.chat"), format!("{folder}/notes.part")];
+    for path in &foreign { std::fs::write(path, "mine").unwrap(); }
+    let unfinished = format!("{folder}/rattlenode-0123456789abcdef.part");
+    std::fs::write(&unfinished, "rattc").unwrap();
+    let mut run = Run::with_disk(plenty, folder, 1, "model a");
+    assert!(run.memory.on_disk()[0] == 0 && run.ask(&second, &answer, true) == Some(0));
+    run.end();
+    assert!(!std::fs::exists(&unfinished).unwrap());
+    for path in &foreign {
+        assert!(std::fs::read(path).unwrap() == b"mine");
+        std::fs::remove_file(path).unwrap();
+    }
+    assert!(files(folder).is_empty());
+    println!("ok     chats on the disk: restarts, longer texts, damage and foreign files");
+
+    // RAM for about two texts, and a disk for three of about 240 KB. The one that wasn't used for the longest time goes.
+    let texts: Vec<Vec<u32>> = (0..5).map(|number| [vec![10 + number], random.text(20000)].concat()).collect();
+    let mut run = Run::with_disk(400000, folder, 800000, "model a");
+    for text in &texts[..4] {
+        assert!(run.ask(text, &answer, true) == Some(0));
+        while run.memory.save(&run.model).unwrap() { std::thread::sleep(Duration::from_millis(2)); }
+    }
+    assert!(run.memory.on_disk()[0] == 3 && run.memory.on_disk()[1] <= 800000);
+    run.end();
+    let mut run = Run::with_disk(400000, folder, 800000, "model a");
+    assert!(run.ask(&texts[1], &answer, true) == Some(20001));
+    assert!(run.ask(&texts[4], &answer, true) == Some(0));
+    run.rest();
+    run.end();
+    let mut run = Run::with_disk(400000, folder, 800000, "model a");
+    for (number, found) in [(0, 0), (2, 0), (1, 20001), (3, 20001), (4, 20001)] { assert!(run.ask(&texts[number], &[], true) == Some(found), "text {number}"); }
+    run.end();
+    println!("ok     the folder's limit");
+
+    // Without a rest, a text goes to the disk when RAM drops it. An error there doesn't matter to anybody.
+    for path in files(folder) { std::fs::remove_file(path).unwrap(); }
+    for fails in [false, true] {
+        let mut run = Run::with_disk(400000, folder, most, "model a");
+        if fails { std::fs::set_permissions(folder, PermissionsExt::from_mode(0o500)).unwrap(); }
+        for text in &texts {
+            assert!(run.ask(text, &answer, true).is_some());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !fails { assert!(run.memory.on_disk()[0] >= 2); }
+        if !fails { assert!(run.ask(&texts[0], &answer, true) == Some(20001)); }
+        run.rest();
+        run.end();
+        std::fs::set_permissions(folder, PermissionsExt::from_mode(0o700)).unwrap();
+        for path in files(folder) { std::fs::remove_file(path).unwrap(); }
+    }
+    assert!(Disk::open("/proc/nothing", most, "").is_err());
+    std::fs::set_permissions(folder, PermissionsExt::from_mode(0o755)).unwrap();
+    assert!(Disk::open(folder, most, "").is_err(), "others can look into the folder");
+    std::fs::set_permissions(folder, PermissionsExt::from_mode(0o700)).unwrap();
+    println!("ok     texts that RAM drops, and errors");
+
+    // Random chats, restarts and little room.
+    let (mut chats, mut found, mut loads) = (vec![random.text(3000)], 0, 0);
+    for round in 0..60 {
+        let mut run = Run::with_disk([100000, 400000, plenty][round % 3], folder, 1500000, "model a");
+        for _ in 0..12 {
+            let which = random.below(chats.len());
+            let mut prompt = chats[which].clone();
+            if random.below(4) == 0 { let end = 1 + random.below(prompt.len()); prompt.truncate(end); }
+            let more = random.below(4000);
+            prompt.extend(random.text(more));
+            prompt.truncate(ROOM - 1000);
+            found += run.ask(&prompt, &answer, true).unwrap();
+            if random.below(3) == 0 { run.rest(); }
+            if chats.len() < 8 && random.below(2) == 0 { chats.push(prompt); } else { chats[which] = prompt; }
+        }
+        loads += run.memory.on_disk()[2];
+        assert!(run.memory.on_disk()[1] <= 1500000);
+        run.end();
+    }
+    assert!(loads > 20 && found > 0);
+    println!("ok     random chats with restarts, {loads} texts read from the disk");
+}
+
 fn main() {
+    let folder = format!("{}/rattlenode-test-{}", std::env::temp_dir().display(), std::process::id());
+    disk_tests(&mut Random(2), &folder);
+    std::fs::remove_dir_all(&folder).unwrap();
     let mut random = Random(1);
     let plenty = 1 << 30;
     // A chat whose earlier answers lose their thoughts: what was found is the whole prompt before.

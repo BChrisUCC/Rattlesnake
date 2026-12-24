@@ -19,7 +19,9 @@ use muse_glimmer::{
     apply_post_norm_residual, apply_pre_norm, finish_logits, norm_embeddings,
 };
 use planner::Plan;
+use reuse::{Out, Saved};
 use shards::{Files, Trace};
+use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -587,7 +589,62 @@ struct Visit {
 pub struct MuseGlimmerCopy {
     tokens: usize,
     kv_bytes: Vec<(Vec<u8>, Vec<u8>)>,
+    /// From the disk, all blocks are in `kv_bytes`.
     cpu_states: Vec<Option<AttentionState>>,
+}
+
+fn pairs(parts: Vec<Vec<u8>>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::with_capacity(parts.len() / 2);
+    let mut parts = parts.into_iter();
+    while let (Some(keys), Some(values)) = (parts.next(), parts.next()) { out.push((keys, values)); }
+    out
+}
+
+/// The keys and the values of each block, in their order.
+impl Saved for MuseGlimmerMark {
+    fn numbers(&self) -> Vec<u64> { vec![self.base as u64] }
+    fn lengths(&self) -> Vec<usize> { self.windows.iter().flat_map(|(keys, values)| [keys.len(), values.len()]).collect() }
+    #[unconfined]
+    fn write(&self, out: &mut Out) -> io::Result<()> {
+        for (keys, values) in &self.windows {
+            out.bytes(keys)?;
+            out.bytes(values)?;
+        }
+        Ok(())
+    }
+    fn rebuild(tokens: usize, numbers: &[u64], parts: Vec<Vec<u8>>) -> Option<MuseGlimmerMark> {
+        Some(MuseGlimmerMark { tokens, base: *numbers.first()? as usize, windows: pairs(parts) })
+    }
+}
+
+impl Saved for MuseGlimmerCopy {
+    fn lengths(&self) -> Vec<usize> {
+        self.kv_bytes.iter().zip(&self.cpu_states).flat_map(|((keys, values), state)| match state {
+            Some(state) => [state.keys.len() * 4, state.values.len() * 4],
+            None => [keys.len(), values.len()],
+        }).collect()
+    }
+    #[unconfined]
+    fn write(&self, out: &mut Out) -> io::Result<()> {
+        for ((keys, values), state) in self.kv_bytes.iter().zip(&self.cpu_states) {
+            match state {
+                Some(state) => {
+                    out.floats(&state.keys)?;
+                    out.floats(&state.values)?;
+                }
+                None => {
+                    out.bytes(keys)?;
+                    out.bytes(values)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn rebuild(tokens: usize, _: &[u64], parts: Vec<Vec<u8>>) -> Option<MuseGlimmerCopy> {
+        let kv_bytes = pairs(parts);
+        let cpu_states = kv_bytes.iter().map(|_| None).collect();
+        Some(MuseGlimmerCopy { tokens, kv_bytes, cpu_states })
+    }
 }
 
 pub struct MuseGlimmer {
@@ -1538,6 +1595,11 @@ impl Engine for MuseGlimmer {
                 BlockState::Cpu(st) => {
                     if let Some(saved) = &copy.cpu_states[idx] {
                         st.put_back(saved);
+                    } else {
+                        let floats = |bytes: &[u8]| -> Vec<f32> { bytes.chunks_exact(4).map(|part| f32::from_le_bytes([part[0], part[1], part[2], part[3]])).collect() };
+                        let (kb, vb) = &copy.kv_bytes[idx];
+                        st.truncate(0);
+                        st.extend(&floats(kb), &floats(vb));
                     }
                 }
             }
@@ -1554,6 +1616,22 @@ impl Engine for MuseGlimmer {
     fn copy_bytes(&self, _: &MuseGlimmerSequence, tokens: usize) -> usize {
         let whole = (0..self.config.blocks).filter(|&number| self.places[number].device < 0 || !self.config.is_swa[number]).count();
         whole * tokens * self.config.kv_heads * self.config.head_size * 2 * 4
+    }
+
+    /// Windowed blocks on the cards are in the marks. On the CPU, all blocks keep all tokens.
+    fn copy_lengths(&self, _: &MuseGlimmerSequence, tokens: usize) -> Option<Vec<usize>> {
+        let len = tokens * self.config.kv_heads * self.config.head_size * 4;
+        Some((0..self.config.blocks).flat_map(|number| [if self.places[number].device < 0 || !self.config.is_swa[number] { len } else { 0 }; 2]).collect())
+    }
+
+    #[unconfined]
+    fn mark_lengths(&self, _: &MuseGlimmerMark, tokens: usize, numbers: &[u64]) -> Option<Vec<usize>> {
+        let &[base] = numbers else { return None };
+        let (window, base) = (self.config.sliding_window, base as usize);
+        let held = tokens.checked_sub(base)?;
+        if held > (window + BEYOND).min(self.context) || (base > 0 && held < window) { return None; }
+        let len = held * self.config.kv_heads * self.config.head_size * 4;
+        Some((0..self.config.blocks).flat_map(|number| [if self.places[number].device >= 0 && self.config.is_swa[number] { len } else { 0 }; 2]).collect())
     }
 
     #[unconfined]

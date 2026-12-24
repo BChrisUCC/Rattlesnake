@@ -8,6 +8,7 @@ use crate::block::CardError;
 use compute::Workers;
 use memory::Budget;
 use planner::{Needs, Plan};
+use reuse::Saved;
 use shards::{LoadError, Trace};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -151,11 +152,11 @@ pub trait Engine: Sized {
     /// One text, and what each block remembers of it.
     type Sequence;
     /// What it takes to bring a text back to an earlier place.
-    type Mark;
+    type Mark: Saved;
     /// Reusable snapshot for speculative rollback (on-card D2D on GPUs).
     type Snap;
     /// What attention remembers of a text's first tokens.
-    type Copy;
+    type Copy: Saved;
 
     /// Loads a model, and takes at most `ram` bytes of the computer's memory. `batch` is the most tokens at once, and
     /// `context` in a text. `kept` is the form of the keys and the values of earlier tokens. `LoadError::WrongModel` comes before anything is loaded.
@@ -191,6 +192,14 @@ pub trait Engine: Sized {
     /// About what `mark` and `copy` take of the computer's memory.
     fn mark_bytes(&self, sequence: &Self::Sequence) -> usize;
     fn copy_bytes(&self, sequence: &Self::Sequence, tokens: usize) -> usize;
+    /// The bytes of each part of a copy, or nothing if this model's texts can't go to the disk.
+    fn copy_lengths(&self, _sequence: &Self::Sequence, _tokens: usize) -> Option<Vec<usize>> { None }
+    /// The bytes of each part of a mark with these numbers, or nothing if no mark can have them. `start` is one before the first token.
+    #[unconfined]
+    fn mark_lengths(&self, start: &Self::Mark, _tokens: usize, numbers: &[u64]) -> Option<Vec<usize>> {
+        let fits = numbers.len() == start.numbers().len() && numbers.iter().all(|&token| token < self.vocabulary() as u64);
+        if fits { Some(start.lengths()) } else { None }
+    }
     /// Makes room in the workers for what a pass gives them.
     fn reserve(&self, workers: &mut Workers);
     /// Reads the next tokens of a text. `scores` then has those of all tokens, or only of the last one.
