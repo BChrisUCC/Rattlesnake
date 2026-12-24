@@ -1,0 +1,72 @@
+//! Python's `str.format` with plain fields: `{}`, `{0}` and `{name}`. Other ones are refused.
+
+use crate::trouble::{Out, failed, unsupported};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Field {
+    /// Text as it is, between these places.
+    Text(usize, usize),
+    Index(usize),
+    /// The name between these places.
+    Name(usize, usize),
+}
+
+/// Refuses a format that is known when the template is compiled.
+pub fn check(format: &[u8]) -> Out<()> {
+    match fields(format) { Ok(_) => Ok(()), Err(trouble) => unsupported(&trouble.about) }
+}
+
+pub fn fields(format: &[u8]) -> Out<Vec<Field>> {
+    let mut own: Vec<Field> = Vec::new();
+    let mut at: usize = 0;
+    let mut text: usize = 0;
+    let mut next_index: usize = 0;
+    let mut has_index = false;
+    while at < format.len() {
+        let byte = format.get(at).copied().unwrap_or(0);
+        let after = format.get(at.saturating_add(1)).copied().unwrap_or(0);
+        if byte != b'{' && byte != b'}' {
+            at += 1;
+            continue;
+        }
+        own.push(Field::Text(text, at));
+        if byte == after {
+            text = at.saturating_add(1);
+            at = at.saturating_add(2);
+            continue;
+        }
+        if byte == b'}' {
+            return failed(b"a format with a single }");
+        }
+        let start = at.saturating_add(1);
+        let mut end = start;
+        while end < format.len() && format.get(end).copied().unwrap_or(b'}') != b'}' {
+            let byte = format.get(end).copied().unwrap_or(0);
+            if !byte.is_ascii_alphanumeric() && byte != b'_' {
+                return unsupported(b"format with other fields than {}, {0} and {name}");
+            }
+            end += 1;
+        }
+        if end >= format.len() {
+            return failed(b"a format with a single {");
+        }
+        let name = format.get(start..end).unwrap_or(&[]);
+        if name.is_empty() {
+            own.push(Field::Index(next_index));
+            next_index = next_index.saturating_add(1);
+        } else if name.first().copied().unwrap_or(0).is_ascii_digit() {
+            let crate::numbers::Whole::Small(number) = crate::numbers::read_whole(name) else { return failed(b"a format's field") };
+            own.push(Field::Index(crate::numbers::unsigned(number)));
+            has_index = true;
+        } else {
+            own.push(Field::Name(start, end));
+        }
+        at = end.saturating_add(1);
+        text = at;
+    }
+    own.push(Field::Text(text, format.len()));
+    if has_index && next_index > 0 {
+        return failed(b"a format with numbered and other fields");
+    }
+    Ok(own)
+}

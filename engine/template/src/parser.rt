@@ -1,0 +1,1051 @@
+//! Reads the statements and expressions of a template. It follows jinja2's parser function by function.
+
+use crate::known::{Known, filter, filter_parameters, is_refused_method, test, test_parameters};
+use crate::lexer::{Lexer, Token, WORDS, sign};
+use crate::tree::{Each, Expr, Filter, For, Kids, Macro, Math, NOTHING, NO_KIDS, Order, Span, Stmt, Target, Test, Tree};
+use crate::trouble::{MOST_NESTED, MOST_PARTS, Out, Reason, TemplateError, syntax, unsupported, unsupported_name};
+
+#[derive(Drop)]
+pub struct Parser {
+    tokens: Vec<(Token, u32)>,
+    at: usize,
+    nested: usize,
+    /// How often `loop`, `caller`, `kwargs` and `varargs` are read so far.
+    uses: [usize; 4],
+    /// How many loops are around here that `break` can leave.
+    loops: usize,
+    pub tree: Tree,
+}
+
+const fn one(byte: u8) -> Token {
+    Token::Sign(sign(0, byte))
+}
+
+/// Whether the name with this number is this word.
+fn is(name: usize, word: &str) -> bool {
+    match WORDS.get(name) { Some(&own) => *own.as_bytes() == *word.as_bytes(), None => false }
+}
+
+/// The arguments of a call.
+#[derive(Drop)]
+struct Given {
+    plain: Vec<usize>,
+    /// A name and a value by turns.
+    named: Vec<usize>,
+}
+
+pub fn parse(text: &[u8]) -> Out<Tree> {
+    let (pool, names, tokens) = Lexer::read(text)?.taken();
+    let tree = Tree {
+        pool, names, exprs: Vec::new(), stmts: Vec::new(), lines: Vec::new(), kids: Vec::new(), bodies: Vec::new(), targets: Vec::new(),
+        fors: Vec::new(), macros: Vec::new(), loads: Vec::new(), body: NO_KIDS, scope: NO_KIDS, slots: 0,
+    };
+    let mut parser = Parser { tokens, at: 0, nested: 0, uses: [0; 4], loops: 0, tree };
+    match parser.body(&[]) {
+        Ok(body) => parser.tree.body = body,
+        Err(trouble) => return Err(trouble.at(parser.line())),
+    }
+    let Parser { tokens: _, at: _, nested: _, uses: _, loops: _, tree } = parser;
+    crate::names::resolve(tree)
+}
+
+impl Parser {
+    fn now(&self) -> Token {
+        match self.tokens.get(self.at) { Some(&(token, _)) => token, None => Token::End }
+    }
+
+    fn later(&self) -> Token {
+        match self.tokens.get(self.at.wrapping_add(1)) { Some(&(token, _)) => token, None => Token::End }
+    }
+
+    fn line(&self) -> u32 {
+        match self.tokens.get(self.at) { Some(&(_, line)) => line, None => 0 }
+    }
+
+    fn next(&mut self) {
+        self.at = self.at.saturating_add(1);
+    }
+
+    fn is_word(&self, word: &str) -> bool {
+        match self.now() { Token::Name(name) => is(name, word), _ => false }
+    }
+
+    fn skip_word(&mut self, word: &str) -> bool {
+        let found = self.is_word(word);
+        if found {
+            self.next();
+        }
+        found
+    }
+
+    fn skip(&mut self, token: Token) -> bool {
+        let found = self.now() == token;
+        if found {
+            self.next();
+        }
+        found
+    }
+
+    fn expect(&mut self, token: Token, about: &[u8]) -> Out<()> {
+        if self.skip(token) { Ok(()) } else { syntax(about) }
+    }
+
+    fn name(&mut self) -> Out<usize> {
+        let Token::Name(name) = self.now() else { return syntax(b"a name is missing") };
+        self.next();
+        Ok(name)
+    }
+
+    fn enter(&mut self) -> Out<()> {
+        if self.nested >= MOST_NESTED {
+            return Err(TemplateError::new(Reason::TooDeep, b""));
+        }
+        self.nested += 1;
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.nested = self.nested.saturating_sub(1);
+    }
+
+    fn expr(&mut self, expr: Expr) -> Out<usize> {
+        if self.tree.exprs.len() >= MOST_PARTS {
+            return Err(TemplateError::new(Reason::TooLarge, b"it has too many parts"));
+        }
+        self.tree.exprs.push(expr);
+        Ok(self.tree.exprs.len() - 1)
+    }
+
+    fn keep(&mut self, items: &[usize]) -> Kids {
+        let start = self.tree.kids.len();
+        self.tree.kids.extend_from_slice(items);
+        Kids { start, count: items.len() }
+    }
+
+    fn target_of(&mut self, target: Target) -> usize {
+        self.tree.targets.push(target);
+        self.tree.targets.len() - 1
+    }
+
+    // ---- Statements
+
+    /// Statements up to a tag that starts with one of these words, which is then the current token. Without words, it is all.
+    fn body(&mut self, ends: &[&str]) -> Out<Kids> {
+        self.enter()?;
+        let mut own: Vec<usize> = Vec::new();
+        while self.at < self.tokens.len() {
+            let line = self.line();
+            let stmt = match self.now() {
+                Token::Data(text) => {
+                    self.next();
+                    Stmt::Text(text)
+                }
+                Token::ShowStart => {
+                    self.next();
+                    let shown = self.tuple(true, false)?;
+                    self.expect(Token::ShowEnd, b"}} is missing")?;
+                    Stmt::Show(shown)
+                }
+                Token::BlockStart => {
+                    self.next();
+                    for &end in ends {
+                        if self.is_word(end) {
+                            self.leave();
+                            return Ok(self.keep(&own));
+                        }
+                    }
+                    let stmt = self.statement()?;
+                    self.expect(Token::BlockEnd, b"%} is missing")?;
+                    stmt
+                }
+                Token::End => break,
+                _ => return syntax(b"a token that is out of place"),
+            };
+            self.tree.stmts.push(stmt);
+            self.tree.lines.push(line);
+            own.push(self.tree.stmts.len() - 1);
+        }
+        if !ends.is_empty() {
+            return syntax(b"a block has no end");
+        }
+        self.leave();
+        Ok(self.keep(&own))
+    }
+
+    /// The statements after a tag's own part, up to one of these words.
+    fn inner(&mut self, ends: &[&str]) -> Out<Kids> {
+        self.skip(one(b':'));
+        self.expect(Token::BlockEnd, b"%} is missing")?;
+        self.body(ends)
+    }
+
+    /// The same up to this one word, which is skipped.
+    fn whole(&mut self, end: &str) -> Out<Kids> {
+        let body = self.inner(&[end])?;
+        self.next();
+        Ok(body)
+    }
+
+    fn statement(&mut self) -> Out<Stmt> {
+        let Token::Name(name) = self.now() else { return syntax(b"a tag has no name") };
+        self.next();
+        if is(name, "if") {
+            return self.choice();
+        }
+        if is(name, "for") {
+            return self.repeat();
+        }
+        if is(name, "set") {
+            return self.set();
+        }
+        if is(name, "with") {
+            return self.with();
+        }
+        if is(name, "macro") {
+            let name = self.name()?;
+            let parameters = self.parameters()?;
+            return Ok(Stmt::Macro { slot: NOTHING, which: self.callable(name, parameters, "endmacro")? });
+        }
+        if is(name, "call") {
+            let parameters = if self.now() == one(b'(') { self.parameters()? } else { NO_KIDS };
+            let call = self.expression(true)?;
+            let Some(&Expr::Call { .. }) = self.tree.exprs.get(call) else { return syntax(b"a call block needs a call") };
+            return Ok(Stmt::CallBlock { call, which: self.callable(name, parameters, "endcall")? });
+        }
+        if is(name, "generation") {
+            return Ok(Stmt::Generation(self.callable(name, NO_KIDS, "endgeneration")?));
+        }
+        if is(name, "filter") {
+            let held = self.expr(Expr::Held)?;
+            let first = self.one_filter(held)?;
+            let filter = self.filters(first)?;
+            let body = self.whole("endfilter")?;
+            return Ok(Stmt::FilterBlock { filter, body, scope: NO_KIDS });
+        }
+        if is(name, "break") || is(name, "continue") {
+            if self.loops == 0 {
+                return syntax(b"break or continue outside of a loop");
+            }
+            return Ok(if is(name, "break") { Stmt::Break } else { Stmt::Continue });
+        }
+        let own = self.tree.name(name).to_vec();
+        for word in ["print", "block", "extends", "include", "import", "from", "autoescape"] {
+            if is(name, word) {
+                return unsupported_name(b"the tag", &own);
+            }
+        }
+        let mut about: Vec<u8> = Vec::new();
+        about.extend_from_slice(b"an unknown or misplaced tag: ");
+        about.extend_from_slice(&own);
+        syntax(&about)
+    }
+
+    /// A macro, or the body of a call or generation block.
+    fn callable(&mut self, name: usize, parameters: Kids, end: &str) -> Out<usize> {
+        let (loops, before) = (self.loops, self.uses);
+        self.loops = 0;
+        let body = self.whole(end)?;
+        self.loops = loops;
+        let after = self.uses;
+        // The slots come later. Here it only matters which are needed.
+        let slot = |at: usize| if before.get(at) == after.get(at) { NOTHING } else { 0 };
+        self.tree.macros.push(Macro {
+            name, parameters, body, scope: NO_KIDS, caller: slot(1), named: slot(2), rest: slot(3), slots: 0,
+        });
+        Ok(self.tree.macros.len() - 1)
+    }
+
+    fn choice(&mut self) -> Out<Stmt> {
+        let mut arms: Vec<usize> = Vec::new();
+        while self.at < self.tokens.len() {
+            let test = self.tuple(false, false)?;
+            let body = self.inner(&["elif", "else", "endif"])?;
+            self.tree.bodies.push(body);
+            arms.push(test);
+            arms.push(self.tree.bodies.len() - 1);
+            if self.skip_word("elif") {
+                continue;
+            }
+            let otherwise = if self.skip_word("else") {
+                self.whole("endif")?
+            } else {
+                self.next();
+                NO_KIDS
+            };
+            return Ok(Stmt::If { arms: self.keep(&arms), otherwise });
+        }
+        syntax(b"an if has no end")
+    }
+
+    fn repeat(&mut self) -> Out<Stmt> {
+        let start = self.at;
+        let target = self.target(false)?;
+        // Its names are another scope's in the test.
+        self.at = start;
+        let test_target = self.target(false)?;
+        if !self.skip_word("in") {
+            return syntax(b"a for has no in");
+        }
+        let items = self.tuple(false, false)?;
+        let test = if self.skip_word("if") { self.expression(true)? } else { NOTHING };
+        let is_recursive = self.skip_word("recursive");
+        let (loops, [before, _, _, _]) = (self.loops, self.uses);
+        self.loops = if is_recursive { 1 } else { loops.saturating_add(1) };
+        let body = self.inner(&["endfor", "else"])?;
+        self.loops = if is_recursive { 0 } else { loops };
+        let [after, _, _, _] = self.uses;
+        let loop_slot = if is_recursive || after != before { 0 } else { NOTHING };
+        let has_otherwise = self.skip_word("else");
+        let otherwise = if has_otherwise {
+            self.whole("endfor")?
+        } else {
+            self.next();
+            NO_KIDS
+        };
+        self.loops = loops;
+        self.tree.fors.push(For {
+            target, items, body, otherwise, has_otherwise, test, test_target, is_recursive, loop_slot, scope: NO_KIDS,
+            test_scope: NO_KIDS, otherwise_scope: NO_KIDS, slots: 0,
+        });
+        Ok(Stmt::For(self.tree.fors.len() - 1))
+    }
+
+    fn set(&mut self) -> Out<Stmt> {
+        let target = self.target(true)?;
+        if self.skip(one(b'=')) {
+            let value = self.tuple(true, false)?;
+            return Ok(Stmt::Set { target, value });
+        }
+        let mut filter = NOTHING;
+        if self.now() == one(b'|') {
+            let held = self.expr(Expr::Held)?;
+            filter = self.filters(held)?;
+        }
+        let body = self.whole("endset")?;
+        Ok(Stmt::SetBlock { target, filter, body, scope: NO_KIDS })
+    }
+
+    fn with(&mut self) -> Out<Stmt> {
+        let mut sets: Vec<usize> = Vec::new();
+        while self.now() != Token::BlockEnd {
+            if !sets.is_empty() {
+                self.expect(one(b','), b"a comma is missing")?;
+            }
+            sets.push(self.target(false)?);
+            self.expect(one(b'='), b"= is missing")?;
+            sets.push(self.expression(true)?);
+        }
+        let sets = self.keep(&sets);
+        let body = self.whole("endwith")?;
+        Ok(Stmt::With { sets, body, scope: NO_KIDS })
+    }
+
+    /// The parameters of a macro: a name, its default and room for its slot, for each.
+    fn parameters(&mut self) -> Out<Kids> {
+        self.expect(one(b'('), b"( is missing")?;
+        let mut own: Vec<usize> = Vec::new();
+        let mut has_defaults = false;
+        while self.now() != one(b')') {
+            if !own.is_empty() {
+                self.expect(one(b','), b"a comma is missing")?;
+            }
+            let name = self.name()?;
+            self.check_assignable(name)?;
+            for i in 0..own.len() / 3 {
+                if own.get(i.saturating_mul(3)) == Some(&name) {
+                    return syntax(b"two parameters have the same name");
+                }
+            }
+            let mut default = NOTHING;
+            if self.skip(one(b'=')) {
+                default = self.expression(true)?;
+                has_defaults = true;
+            } else if has_defaults {
+                return syntax(b"a parameter without a default follows one with a default");
+            }
+            own.push(name);
+            own.push(default);
+            own.push(NOTHING);
+        }
+        self.next();
+        Ok(self.keep(&own))
+    }
+
+    fn check_assignable(&self, name: usize) -> Out<()> {
+        for word in ["true", "false", "none", "True", "False", "None"] {
+            if is(name, word) {
+                return syntax(b"a constant can't be assigned to");
+            }
+        }
+        Ok(())
+    }
+
+    /// What is assigned to.
+    fn target(&mut self, with_fields: bool) -> Out<usize> {
+        let mut own: Vec<usize> = Vec::new();
+        let mut is_tuple = false;
+        while self.at < self.tokens.len() {
+            if matches!(self.now(), Token::ShowEnd | Token::BlockEnd) || self.now() == one(b')') {
+                break;
+            }
+            own.push(self.one_target(with_fields)?);
+            if !self.skip(one(b',')) {
+                break;
+            }
+            is_tuple = true;
+        }
+        if own.is_empty() {
+            return syntax(b"a name is missing");
+        }
+        if is_tuple {
+            let kids = self.keep(&own);
+            return Ok(self.target_of(Target::Tuple(kids)));
+        }
+        match own.first() { Some(&only) => Ok(only), None => syntax(b"a name is missing") }
+    }
+
+    fn one_target(&mut self, with_fields: bool) -> Out<usize> {
+        if self.skip(one(b'(')) {
+            self.enter()?;
+            let inner = self.target(false)?;
+            self.leave();
+            self.expect(one(b')'), b") is missing")?;
+            return Ok(inner);
+        }
+        let name = self.name()?;
+        self.check_assignable(name)?;
+        if with_fields && self.skip(one(b'.')) {
+            let field = self.name()?;
+            return Ok(self.target_of(Target::Field { space: name, up: NOTHING, slot: NOTHING, name: field }));
+        }
+        Ok(self.target_of(Target::Name { name, slot: NOTHING }))
+    }
+
+    // ---- Expressions
+
+    /// Expressions with commas between them make a tuple. It ends at a bracket or a tag's end.
+    fn tuple(&mut self, with_if: bool, in_brackets: bool) -> Out<usize> {
+        let mut own: Vec<usize> = Vec::new();
+        let mut is_tuple = false;
+        while self.at < self.tokens.len() {
+            if matches!(self.now(), Token::ShowEnd | Token::BlockEnd) || self.now() == one(b')') {
+                break;
+            }
+            own.push(self.expression(with_if)?);
+            if !self.skip(one(b',')) {
+                break;
+            }
+            is_tuple = true;
+        }
+        if !is_tuple {
+            if let Some(&only) = own.first() {
+                return Ok(only);
+            }
+            if !in_brackets {
+                return syntax(b"an expression is missing");
+            }
+        }
+        let kids = self.keep(&own);
+        self.expr(Expr::Tuple(kids))
+    }
+
+    fn expression(&mut self, with_if: bool) -> Out<usize> {
+        self.enter()?;
+        let mut first = self.either()?;
+        while with_if && self.skip_word("if") {
+            let test = self.either()?;
+            let otherwise = if self.skip_word("else") { self.expression(true)? } else { NOTHING };
+            first = self.expr(Expr::If { test, then: first, otherwise })?;
+        }
+        self.leave();
+        Ok(first)
+    }
+
+    fn either(&mut self) -> Out<usize> {
+        let mut left = self.both()?;
+        while self.skip_word("or") {
+            let right = self.both()?;
+            left = self.expr(Expr::Or(left, right))?;
+        }
+        Ok(left)
+    }
+
+    fn both(&mut self) -> Out<usize> {
+        let mut left = self.negated()?;
+        while self.skip_word("and") {
+            let right = self.negated()?;
+            left = self.expr(Expr::And(left, right))?;
+        }
+        Ok(left)
+    }
+
+    fn negated(&mut self) -> Out<usize> {
+        if self.skip_word("not") {
+            self.enter()?;
+            let of = self.negated()?;
+            self.leave();
+            return self.expr(Expr::Not(of));
+        }
+        self.compared()
+    }
+
+    fn compared(&mut self) -> Out<usize> {
+        let first = self.sum()?;
+        let mut rest: Vec<usize> = Vec::new();
+        while self.at < self.tokens.len() {
+            let order = match self.now() {
+                Token::Sign(own) => {
+                    if own == sign(b'=', b'=') { Order::Same }
+                    else if own == sign(b'!', b'=') { Order::Other }
+                    else if own == sign(b'<', b'=') { Order::LessOrSame }
+                    else if own == sign(b'>', b'=') { Order::MoreOrSame }
+                    else if own == sign(0, b'<') { Order::Less }
+                    else if own == sign(0, b'>') { Order::More }
+                    else { break }
+                }
+                Token::Name(name) if is(name, "in") => Order::In,
+                Token::Name(name) if is(name, "not") => match self.later() {
+                    Token::Name(after) if is(after, "in") => {
+                        self.next();
+                        Order::NotIn
+                    }
+                    _ => break,
+                },
+                _ => break,
+            };
+            self.next();
+            rest.push(number_of(order));
+            rest.push(self.sum()?);
+        }
+        if rest.is_empty() {
+            return Ok(first);
+        }
+        let rest = self.keep(&rest);
+        self.expr(Expr::Compare { first, rest })
+    }
+
+    fn sum(&mut self) -> Out<usize> {
+        let mut left = self.joined()?;
+        while self.at < self.tokens.len() {
+            let now = self.now();
+            let how = if now == one(b'+') { Math::Add } else if now == one(b'-') { Math::Subtract } else { break };
+            self.next();
+            let right = self.joined()?;
+            left = self.expr(Expr::Math { how, left, right })?;
+        }
+        Ok(left)
+    }
+
+    fn joined(&mut self) -> Out<usize> {
+        let first = self.product()?;
+        if self.now() != one(b'~') {
+            return Ok(first);
+        }
+        let mut own: Vec<usize> = Vec::new();
+        own.push(first);
+        while self.skip(one(b'~')) {
+            own.push(self.product()?);
+        }
+        let kids = self.keep(&own);
+        self.expr(Expr::Join(kids))
+    }
+
+    fn product(&mut self) -> Out<usize> {
+        let mut left = self.signed(true)?;
+        while self.at < self.tokens.len() {
+            let how = match self.now() {
+                Token::Sign(own) => {
+                    if own == sign(0, b'*') { Math::Multiply }
+                    else if own == sign(0, b'/') { Math::Divide }
+                    else if own == sign(b'/', b'/') { Math::DivideDown }
+                    else if own == sign(0, b'%') { Math::Rest }
+                    else if own == sign(b'*', b'*') { return unsupported(b"the operator **") }
+                    else { break }
+                }
+                _ => break,
+            };
+            if how == Math::Rest && matches!(self.tree.exprs.get(left), Some(&Expr::Text(_))) {
+                return unsupported(b"the operator % on a text");
+            }
+            self.next();
+            let right = self.signed(true)?;
+            left = self.expr(Expr::Math { how, left, right })?;
+        }
+        Ok(left)
+    }
+
+    fn signed(&mut self, with_filters: bool) -> Out<usize> {
+        let now = self.now();
+        let first = if now == one(b'-') || now == one(b'+') {
+            self.next();
+            self.enter()?;
+            let of = self.signed(false)?;
+            self.leave();
+            self.expr(if now == one(b'-') { Expr::Minus(of) } else { Expr::Plus(of) })?
+        } else {
+            self.primary()?
+        };
+        let own = self.with_parts(first)?;
+        if with_filters { self.with_filters(own) } else { Ok(own) }
+    }
+
+    fn primary(&mut self) -> Out<usize> {
+        let token = self.now();
+        let expr = match token {
+            Token::Name(name) => {
+                if is(name, "true") || is(name, "True") { Expr::Bool(true) }
+                else if is(name, "false") || is(name, "False") { Expr::Bool(false) }
+                else if is(name, "none") || is(name, "None") { Expr::None }
+                else {
+                    for (i, word) in ["loop", "caller", "kwargs", "varargs"].into_iter().enumerate() {
+                        if is(name, word) {
+                            if let Some(count) = self.uses.get_mut(i) {
+                                *count = count.saturating_add(1);
+                            }
+                        }
+                    }
+                    Expr::Name { name, up: NOTHING, slot: NOTHING }
+                }
+            }
+            Token::Text(first) => {
+                self.next();
+                let mut own = first;
+                while let Token::Text(next) = self.now() {
+                    self.next();
+                    let mut both = self.tree.text(own).to_vec();
+                    both.extend_from_slice(self.tree.text(next));
+                    let start = self.tree.pool.len();
+                    self.tree.pool.extend_from_slice(&both);
+                    own = Span { start, end: self.tree.pool.len() };
+                }
+                return self.expr(Expr::Text(own));
+            }
+            Token::Int(number) => Expr::Int(number),
+            Token::Big(digits) => Expr::Big(digits),
+            Token::Float(bits) => Expr::Float(bits),
+            Token::Sign(own) => {
+                self.next();
+                if own == sign(0, b'(') {
+                    self.enter()?;
+                    let inner = self.tuple(true, true)?;
+                    self.leave();
+                    self.expect(one(b')'), b") is missing")?;
+                    return Ok(inner);
+                }
+                if own == sign(0, b'[') {
+                    return self.list();
+                }
+                if own == sign(0, b'{') {
+                    return self.dict();
+                }
+                return syntax(b"an expression is missing");
+            }
+            _ => return syntax(b"an expression is missing"),
+        };
+        self.next();
+        self.expr(expr)
+    }
+
+    fn list(&mut self) -> Out<usize> {
+        let mut own: Vec<usize> = Vec::new();
+        while self.now() != one(b']') {
+            if !own.is_empty() {
+                self.expect(one(b','), b"a comma or ] is missing")?;
+                if self.now() == one(b']') {
+                    break;
+                }
+            }
+            own.push(self.expression(true)?);
+        }
+        self.next();
+        let kids = self.keep(&own);
+        self.expr(Expr::List(kids))
+    }
+
+    fn dict(&mut self) -> Out<usize> {
+        let mut own: Vec<usize> = Vec::new();
+        while self.now() != one(b'}') {
+            if !own.is_empty() {
+                self.expect(one(b','), b"a comma or } is missing")?;
+                if self.now() == one(b'}') {
+                    break;
+                }
+            }
+            own.push(self.expression(true)?);
+            self.expect(one(b':'), b": is missing")?;
+            own.push(self.expression(true)?);
+        }
+        self.next();
+        let kids = self.keep(&own);
+        self.expr(Expr::Dict(kids))
+    }
+
+    /// The fields, items and calls after an expression.
+    fn with_parts(&mut self, first: usize) -> Out<usize> {
+        let mut own = first;
+        while self.at < self.tokens.len() {
+            let now = self.now();
+            if now == one(b'.') {
+                self.next();
+                own = match self.now() {
+                    Token::Name(name) => {
+                        if self.tree.name(name).starts_with(b"__") {
+                            return unsupported_name(b"the attribute", self.tree.name(name));
+                        }
+                        self.expr(Expr::Attr { of: own, name })?
+                    }
+                    Token::Int(number) => {
+                        let at = self.expr(Expr::Int(number))?;
+                        self.expr(Expr::Item { of: own, at })?
+                    }
+                    _ => return syntax(b"a name or a number is missing after a point"),
+                };
+                self.next();
+            } else if now == one(b'[') {
+                self.next();
+                own = self.item(own)?;
+            } else if now == one(b'(') {
+                own = self.call(own)?;
+            } else {
+                break;
+            }
+        }
+        Ok(own)
+    }
+
+    /// What follows `[` after an expression.
+    fn item(&mut self, of: usize) -> Out<usize> {
+        let mut own: Vec<usize> = Vec::new();
+        while self.now() != one(b']') {
+            if !own.is_empty() {
+                self.expect(one(b','), b"a comma or ] is missing")?;
+            }
+            let first = if self.now() == one(b':') { NOTHING } else { self.expression(true)? };
+            if self.now() != one(b':') {
+                own.push(first);
+                continue;
+            }
+            // A slice, which has to be alone.
+            let mut parts: Vec<usize> = Vec::new();
+            parts.push(first);
+            for _ in 0..2u32 {
+                let is_given = self.skip(one(b':')) && self.now() != one(b':') && self.now() != one(b']') && self.now() != one(b',');
+                parts.push(if is_given { self.expression(true)? } else { NOTHING });
+            }
+            if !own.is_empty() || self.now() == one(b',') {
+                return unsupported(b"a slice in a tuple");
+            }
+            self.expect(one(b']'), b"] is missing")?;
+            let parts = self.keep(&parts);
+            return self.expr(Expr::Cut { of, parts });
+        }
+        self.next();
+        let at = match own.first() {
+            Some(&only) if own.len() == 1 => only,
+            _ => {
+                let kids = self.keep(&own);
+                self.expr(Expr::Tuple(kids))?
+            }
+        };
+        self.expr(Expr::Item { of, at })
+    }
+
+    /// The arguments of a call, from its bracket on.
+    fn arguments(&mut self) -> Out<Given> {
+        self.expect(one(b'('), b"( is missing")?;
+        let mut given = Given { plain: Vec::new(), named: Vec::new() };
+        let mut needs_comma = false;
+        while self.now() != one(b')') {
+            if needs_comma {
+                self.expect(one(b','), b"a comma or ) is missing")?;
+                if self.now() == one(b')') {
+                    break;
+                }
+            }
+            needs_comma = true;
+            let now = self.now();
+            if now == one(b'*') || now == Token::Sign(sign(b'*', b'*')) {
+                return unsupported(b"* or ** in a call");
+            }
+            if let Token::Name(name) = now {
+                if self.later() == one(b'=') {
+                    self.next();
+                    self.next();
+                    for i in 0..given.named.len() / 2 {
+                        if given.named.get(i.saturating_mul(2)) == Some(&name) {
+                            return syntax(b"an argument is given twice");
+                        }
+                    }
+                    let value = self.expression(true)?;
+                    given.named.push(name);
+                    given.named.push(value);
+                    continue;
+                }
+            }
+            if !given.named.is_empty() {
+                return syntax(b"an argument without a name follows one with a name");
+            }
+            given.plain.push(self.expression(true)?);
+        }
+        self.next();
+        Ok(given)
+    }
+
+    fn call(&mut self, of: usize) -> Out<usize> {
+        let given = self.arguments()?;
+        if let Some(&Expr::Attr { of: owner, name }) = self.tree.exprs.get(of) {
+            let own = self.tree.name(name);
+            if is_refused_method(own) {
+                return unsupported_name(b"the method", own);
+            }
+            if *own == *b"format" {
+                if let Some(&Expr::Text(format)) = self.tree.exprs.get(owner) {
+                    crate::format::check(self.tree.text(format))?;
+                }
+            }
+        }
+        if let (Some(&Expr::Name { name, .. }), Some(&first)) = (self.tree.exprs.get(of), given.plain.first()) {
+            if *self.tree.name(name) == *b"strftime_now" {
+                if let Some(&Expr::Text(format)) = self.tree.exprs.get(first) {
+                    crate::dates::check(self.tree.text(format))?;
+                }
+            }
+        }
+        let plain = self.keep(&given.plain);
+        let named = self.keep(&given.named);
+        self.expr(Expr::Call { of, plain, named })
+    }
+
+    /// The filters, tests and calls after an expression.
+    fn with_filters(&mut self, first: usize) -> Out<usize> {
+        let mut own = first;
+        while self.at < self.tokens.len() {
+            if self.now() == one(b'|') {
+                own = self.filters(own)?;
+            } else if self.is_word("is") {
+                own = self.tested(own)?;
+            } else if self.now() == one(b'(') {
+                own = self.call(own)?;
+            } else {
+                break;
+            }
+        }
+        Ok(own)
+    }
+
+    fn filters(&mut self, first: usize) -> Out<usize> {
+        let mut own = first;
+        while self.skip(one(b'|')) {
+            own = self.one_filter(own)?;
+        }
+        Ok(own)
+    }
+
+    /// A name, which may have points in it. Those are of other programs' filters.
+    fn long_name(&mut self) -> Out<Vec<u8>> {
+        let name = self.name()?;
+        let mut own = self.tree.name(name).to_vec();
+        while self.skip(one(b'.')) {
+            let next = self.name()?;
+            own.push(b'.');
+            own.extend_from_slice(self.tree.name(next));
+        }
+        Ok(own)
+    }
+
+    fn optional_arguments(&mut self) -> Out<Given> {
+        if self.now() == one(b'(') { self.arguments() } else { Ok(Given { plain: Vec::new(), named: Vec::new() }) }
+    }
+
+    fn unknown(&mut self, name: &[u8]) -> Out<usize> {
+        let start = self.tree.pool.len();
+        self.tree.pool.extend_from_slice(name);
+        self.tree.names.push(Span { start, end: self.tree.pool.len() });
+        self.expr(Expr::Unknown(self.tree.names.len() - 1))
+    }
+
+    fn one_filter(&mut self, of: usize) -> Out<usize> {
+        let name = self.long_name()?;
+        let given = self.optional_arguments()?;
+        let which = match filter(&name) {
+            Known::Here(which) => which,
+            Known::Refused => return unsupported_name(b"the filter", &name),
+            Known::Unknown => return self.unknown(&name),
+        };
+        if matches!(which, Filter::Map | Filter::Select | Filter::Reject | Filter::SelectAttr | Filter::RejectAttr) {
+            return self.each(of, which, given);
+        }
+        let args = self.bind(which, &name, given, 0)?;
+        self.expr(Expr::Filter { of, which, args })
+    }
+
+    /// The arguments of a filter in the order of its parameters. The first `skipped` belong to another filter.
+    fn bind(&mut self, which: Filter, name: &[u8], given: Given, skipped: usize) -> Out<Kids> {
+        let (parameters, needed) = filter_parameters(which);
+        let mut own: Vec<usize> = Vec::new();
+        for i in skipped..given.plain.len() {
+            own.push(match given.plain.get(i) { Some(&value) => value, None => NOTHING });
+        }
+        if own.len() > parameters.len() {
+            return unsupported_name(b"more arguments than are known here of the filter", name);
+        }
+        while own.len() < parameters.len() {
+            own.push(NOTHING);
+        }
+        for i in 0..given.named.len() / 2 {
+            let (Some(&key), Some(&value)) = (given.named.get(i.saturating_mul(2)), given.named.get(i.saturating_mul(2).saturating_add(1))) else { continue };
+            let mut is_known = false;
+            for j in 0..parameters.len() {
+                if let (Some(&parameter), Some(slot)) = (parameters.get(j), own.get_mut(j)) {
+                    if *parameter.as_bytes() == *self.tree.name(key) && *slot == NOTHING {
+                        *slot = value;
+                        is_known = true;
+                    }
+                }
+            }
+            if !is_known {
+                let mut about: Vec<u8> = Vec::new();
+                about.extend_from_slice(b"the argument ");
+                about.extend_from_slice(self.tree.name(key));
+                about.extend_from_slice(b" of the filter");
+                return unsupported_name(&about, name);
+            }
+        }
+        for i in 0..needed {
+            if own.get(i) == Some(&NOTHING) {
+                return unsupported_name(b"too few arguments of the filter", name);
+            }
+        }
+        Ok(self.keep(&own))
+    }
+
+    /// The constant text that names the filter or test of a `map` or `select`.
+    fn inner_name(&self, at: Option<&usize>) -> Out<Vec<u8>> {
+        match at {
+            Some(&place) => match self.tree.exprs.get(place) {
+                Some(&Expr::Text(name)) => Ok(self.tree.text(name).to_vec()),
+                _ => unsupported(b"a filter or test whose name isn't constant"),
+            },
+            None => unsupported(b"map without a filter"),
+        }
+    }
+
+    /// `map`, `select` and the like, which take another filter or a test.
+    fn each(&mut self, of: usize, which: Filter, given: Given) -> Out<usize> {
+        if which == Filter::Map {
+            if given.plain.is_empty() {
+                let mut own: [usize; 2] = [NOTHING, NOTHING];
+                for i in 0..given.named.len() / 2 {
+                    let (Some(&key), Some(&value)) = (given.named.get(i.saturating_mul(2)), given.named.get(i.saturating_mul(2).saturating_add(1))) else { continue };
+                    let name = self.tree.name(key);
+                    if *name == *b"attribute" { own[0] = value } else if *name == *b"default" { own[1] = value } else {
+                        return unsupported_name(b"the argument of map", name);
+                    }
+                }
+                if own[0] == NOTHING {
+                    return unsupported(b"map without a filter or an attribute");
+                }
+                let args = self.keep(&own);
+                return self.expr(Expr::Each { of, how: Each::Attribute, args });
+            }
+            let name = self.inner_name(given.plain.first())?;
+            let Known::Here(inner) = filter(&name) else { return unsupported_name(b"the filter", &name) };
+            if matches!(inner, Filter::Map | Filter::Select | Filter::Reject | Filter::SelectAttr | Filter::RejectAttr) {
+                return unsupported_name(b"map with the filter", &name);
+            }
+            let args = self.bind(inner, &name, given, 1)?;
+            return self.expr(Expr::Each { of, how: Each::Filtered(inner), args });
+        }
+        let has_attribute = matches!(which, Filter::SelectAttr | Filter::RejectAttr);
+        let keeps = matches!(which, Filter::Select | Filter::SelectAttr);
+        if !given.named.is_empty() {
+            return unsupported(b"a named argument of a select or reject");
+        }
+        let mut own: Vec<usize> = Vec::new();
+        let mut at: usize = 0;
+        if has_attribute {
+            let Some(&attribute) = given.plain.first() else { return unsupported(b"selectattr or rejectattr without an attribute") };
+            own.push(attribute);
+            at = 1;
+        } else {
+            own.push(NOTHING);
+        }
+        let mut inner = Test::Truth;
+        if at < given.plain.len() {
+            let name = self.inner_name(given.plain.get(at))?;
+            let Known::Here(found) = test(&name) else { return unsupported_name(b"the test", &name) };
+            inner = found;
+            for i in at + 1..given.plain.len() {
+                own.push(match given.plain.get(i) { Some(&value) => value, None => NOTHING });
+            }
+        }
+        if own.len() != test_parameters(inner).saturating_add(1) {
+            return unsupported(b"a test with this number of arguments");
+        }
+        let args = self.keep(&own);
+        self.expr(Expr::Each { of, how: Each::Kept(inner, keeps), args })
+    }
+
+    /// `is` and what follows.
+    fn tested(&mut self, of: usize) -> Out<usize> {
+        self.next();
+        let is_negated = self.skip_word("not");
+        let name = self.long_name()?;
+        let mut given = Given { plain: Vec::new(), named: Vec::new() };
+        let has_operand = match self.now() {
+            Token::Name(next) => !is(next, "else") && !is(next, "or") && !is(next, "and"),
+            Token::Text(_) | Token::Int(_) | Token::Big(_) | Token::Float(_) => true,
+            Token::Sign(own) => own == sign(0, b'[') || own == sign(0, b'{'),
+            _ => false,
+        };
+        if self.now() == one(b'(') {
+            given = self.arguments()?;
+        } else if has_operand {
+            if self.is_word("is") {
+                return syntax(b"a test follows a test");
+            }
+            let first = self.primary()?;
+            let operand = self.with_parts(first)?;
+            given.plain.push(operand);
+        }
+        let own = match test(&name) {
+            Known::Here(which) => {
+                if !given.named.is_empty() || given.plain.len() != test_parameters(which) {
+                    return unsupported_name(b"these arguments of the test", &name);
+                }
+                let args = self.keep(&given.plain);
+                self.expr(Expr::Test { of, which, args })?
+            }
+            Known::Refused => return unsupported_name(b"the test", &name),
+            Known::Unknown => self.unknown(&name)?,
+        };
+        if is_negated { self.expr(Expr::Not(own)) } else { Ok(own) }
+    }
+}
+
+/// Orders as they stand among the places of a comparison.
+pub fn number_of(order: Order) -> usize {
+    match order {
+        Order::Same => 0,
+        Order::Other => 1,
+        Order::Less => 2,
+        Order::LessOrSame => 3,
+        Order::More => 4,
+        Order::MoreOrSame => 5,
+        Order::In => 6,
+        Order::NotIn => 7,
+    }
+}
+
+pub fn order_of(number: usize) -> Order {
+    match number {
+        0 => Order::Same,
+        1 => Order::Other,
+        2 => Order::Less,
+        3 => Order::LessOrSame,
+        4 => Order::More,
+        5 => Order::MoreOrSame,
+        6 => Order::In,
+        _ => Order::NotIn,
+    }
+}

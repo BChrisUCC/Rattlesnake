@@ -1,0 +1,561 @@
+//! Gives every name of a template its slot, as jinja2 does when it compiles one: which value a name means depends only on where it
+//! stands. A scope is a list of slots with their first values. A macro, a call block, a generation block and a loop that calls
+//! itself are functions, whose slots are theirs in every call.
+
+use crate::lexer::WORDS;
+use crate::tree::{Expr, Kids, Load, NOTHING, Stmt, Target, Tree};
+use crate::trouble::{Out, unsupported_name};
+
+#[derive(Drop)]
+struct Binding {
+    name: usize,
+    function: usize,
+    slot: usize,
+    load: Load,
+    is_stored: bool,
+    /// What the name meant before.
+    before: usize,
+}
+
+#[derive(Drop)]
+struct Names {
+    tree: Tree,
+    bindings: Vec<Binding>,
+    /// The binding that each name has now, or `NOTHING`.
+    latest: Vec<usize>,
+    /// Where the bindings of the scope begin.
+    start: usize,
+    /// The bindings of the scope that are stored to, in order.
+    stores: Vec<usize>,
+    /// How many slots each function around here has.
+    slots: Vec<usize>,
+    /// Whether an `if` is around here in the same scope. Only there jinja2 lets a filter or test pass that it doesn't know.
+    is_soft: bool,
+}
+
+pub fn resolve(tree: Tree) -> Out<Tree> {
+    let mut latest: Vec<usize> = Vec::new();
+    latest.resize(tree.names.len(), NOTHING);
+    let mut slots: Vec<usize> = Vec::new();
+    slots.push(0);
+    let body = tree.body;
+    let mut names = Names { tree, bindings: Vec::new(), latest, start: 0, stores: Vec::new(), slots, is_soft: false };
+    match names.root(body) {
+        Ok(()) => {
+            let Names { tree, bindings: _, latest: _, start: _, stores: _, slots: _, is_soft: _ } = names;
+            Ok(tree)
+        }
+        Err(trouble) => {
+            drop(names);
+            Err(trouble)
+        }
+    }
+}
+
+/// The number of a word that the lexer knows.
+fn word(own: &str) -> usize {
+    for (i, &other) in WORDS.iter().enumerate() {
+        if *other.as_bytes() == *own.as_bytes() {
+            return i;
+        }
+    }
+    NOTHING
+}
+
+impl Names {
+    fn root(&mut self, body: Kids) -> Out<()> {
+        self.scan(body)?;
+        self.body(body)?;
+        self.tree.scope = self.close((0, false));
+        self.tree.slots = self.slots.last().copied().unwrap_or(0);
+        Ok(())
+    }
+
+    fn function(&self) -> usize {
+        self.slots.len()
+    }
+
+    // ---- Scopes
+
+    fn open(&mut self) -> (usize, bool) {
+        let outer = (self.start, self.is_soft);
+        self.is_soft = false;
+        self.start = self.bindings.len();
+        self.stores.clear();
+        outer
+    }
+
+    /// Ends the scope and gives its slots with their loads.
+    fn close(&mut self, (outer, was_soft): (usize, bool)) -> Kids {
+        let start = self.tree.loads.len();
+        for i in self.start..self.bindings.len() {
+            if let Some(own) = self.bindings.get(i) {
+                self.tree.loads.push((own.slot, own.load));
+            }
+        }
+        while self.bindings.len() > self.start {
+            let Some(own) = self.bindings.pop() else { break };
+            if let Some(latest) = self.latest.get_mut(own.name) {
+                *latest = own.before;
+            }
+        }
+        self.start = outer;
+        self.is_soft = was_soft;
+        Kids { start, count: self.tree.loads.len().saturating_sub(start) }
+    }
+
+    fn find(&self, name: usize) -> usize {
+        self.latest.get(name).copied().unwrap_or(NOTHING)
+    }
+
+    fn define(&mut self, name: usize, load: Load, is_stored: bool) -> usize {
+        let slot = self.slots.last().copied().unwrap_or(0);
+        if let Some(count) = self.slots.last_mut() {
+            *count = slot.saturating_add(1);
+        }
+        let number = self.bindings.len();
+        self.bindings.push(Binding { name, function: self.slots.len(), slot, load, is_stored, before: self.find(name) });
+        if let Some(latest) = self.latest.get_mut(name) {
+            *latest = number;
+        }
+        if is_stored {
+            self.stores.push(number);
+        }
+        slot
+    }
+
+    fn load(&mut self, name: usize) -> Out<()> {
+        if self.find(name) != NOTHING {
+            return Ok(());
+        }
+        let own = self.tree.name(name);
+        for other in ["self", "lipsum", "cycler", "joiner"] {
+            if *other.as_bytes() == *own {
+                return unsupported_name(b"the variable", own);
+            }
+        }
+        self.define(name, Load::Global(name), false);
+        Ok(())
+    }
+
+    fn check_special(&self, name: usize) -> Out<()> {
+        for other in ["loop", "caller", "varargs", "kwargs"] {
+            if name == word(other) {
+                return unsupported_name(b"assigning to", self.tree.name(name));
+            }
+        }
+        Ok(())
+    }
+
+    fn store(&mut self, name: usize) -> Out<()> {
+        self.check_special(name)?;
+        let number = self.find(name);
+        if number != NOTHING && number >= self.start {
+            if let Some(own) = self.bindings.get_mut(number) {
+                if !own.is_stored {
+                    own.is_stored = true;
+                    self.stores.push(number);
+                }
+            }
+            return Ok(());
+        }
+        let load = match self.bindings.get(number) {
+            Some(own) => Load::Outer { up: self.function().saturating_sub(own.function), slot: own.slot },
+            None => Load::Missing,
+        };
+        self.define(name, load, true);
+        Ok(())
+    }
+
+    /// A name whose value the scope is given.
+    fn given(&mut self, name: usize) -> usize {
+        let number = self.find(name);
+        if number != NOTHING && number >= self.start {
+            if let Some(own) = self.bindings.get_mut(number) {
+                own.load = Load::Given;
+                return own.slot;
+            }
+        }
+        self.define(name, Load::Given, true)
+    }
+
+    // ---- Which names a scope has
+
+    /// Refuses a filter or test that neither jinja2 nor this crate knows, unless it stands in an `if`.
+    fn check_known(&self, place: usize) -> Out<()> {
+        if self.is_soft {
+            return Ok(());
+        }
+        let mut stack: Vec<usize> = Vec::new();
+        stack.push(place);
+        while let Some(place) = stack.pop() {
+            match self.tree.exprs.get(place) {
+                Some(&Expr::If { .. }) | None => {}
+                Some(&Expr::Unknown(name)) => return unsupported_name(b"the filter or test", self.tree.name(name)),
+                Some(&expr) => push_parts(&self.tree, expr, &mut stack),
+            }
+        }
+        Ok(())
+    }
+
+    /// The places of the names in an expression.
+    fn names_in(&self, place: usize) -> Vec<usize> {
+        let tree = &self.tree;
+        let mut found: Vec<usize> = Vec::new();
+        let mut stack: Vec<usize> = Vec::new();
+        stack.push(place);
+        while let Some(place) = stack.pop() {
+            match tree.exprs.get(place) {
+                Some(&Expr::Name { .. }) => found.push(place),
+                Some(&expr) => push_parts(tree, expr, &mut stack),
+                None => {}
+            }
+        }
+        found
+    }
+
+    fn uses(&mut self, place: usize) -> Out<()> {
+        for own in self.names_in(place) {
+            if let Some(&Expr::Name { name, .. }) = self.tree.exprs.get(own) {
+                self.load(name)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `is_given` for the targets of loops and `with`.
+    fn target(&mut self, place: usize, is_given: bool) -> Out<()> {
+        match self.tree.targets.get(place).copied() {
+            Some(Target::Name { name, .. }) => if is_given {
+                self.check_special(name)?;
+                self.given(name);
+                Ok(())
+            } else {
+                self.store(name)
+            },
+            Some(Target::Field { space, .. }) => self.load(space),
+            Some(Target::Tuple(kids)) => {
+                for i in 0..kids.count {
+                    self.target(self.tree.kid(kids, i), is_given)?;
+                }
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Finds the names of the scope, without those in the scopes inside.
+    fn scan(&mut self, body: Kids) -> Out<()> {
+        for i in 0..body.count {
+            let place = self.tree.kid(body, i);
+            let Some(&stmt) = self.tree.stmts.get(place) else { continue };
+            match stmt {
+                Stmt::Text(_) | Stmt::Break | Stmt::Continue | Stmt::Generation(_) => {}
+                Stmt::Show(own) => self.uses(own)?,
+                Stmt::If { arms, otherwise } => {
+                    let mark = self.stores.len();
+                    for j in 0..arms.count / 2 {
+                        self.uses(self.tree.kid(arms, j.saturating_mul(2)))?;
+                        self.scan(self.arm(arms, j))?;
+                    }
+                    self.scan(otherwise)?;
+                    // What only an arm stores is the variable of that name where the arm doesn't run.
+                    for j in mark..self.stores.len() {
+                        let number = self.stores.get(j).copied().unwrap_or(NOTHING);
+                        if let Some(own) = self.bindings.get_mut(number) {
+                            if own.load == Load::Missing {
+                                own.load = Load::Global(own.name);
+                            }
+                        }
+                    }
+                }
+                Stmt::For(which) => if let Some(&own) = self.tree.fors.get(which) {
+                    self.uses(own.items)?;
+                },
+                Stmt::Set { target, value } => {
+                    self.uses(value)?;
+                    self.target(target, false)?;
+                }
+                Stmt::SetBlock { target, .. } => self.target(target, false)?,
+                Stmt::With { sets, .. } => for j in 0..sets.count / 2 {
+                    self.uses(self.tree.kid(sets, j.saturating_mul(2).saturating_add(1)))?;
+                },
+                Stmt::FilterBlock { filter, .. } => self.uses(filter)?,
+                Stmt::Macro { which, .. } => if let Some(&own) = self.tree.macros.get(which) {
+                    self.store(own.name)?;
+                },
+                Stmt::CallBlock { call, .. } => self.uses(call)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn arm(&self, arms: Kids, number: usize) -> Kids {
+        let place = self.tree.kid(arms, number.saturating_mul(2).saturating_add(1));
+        self.tree.bodies.get(place).copied().unwrap_or(crate::tree::NO_KIDS)
+    }
+
+    // ---- Which slot each use has
+
+    fn place_of(&self, name: usize) -> (usize, usize) {
+        match self.bindings.get(self.find(name)) {
+            Some(own) => (self.function().saturating_sub(own.function), own.slot),
+            None => (NOTHING, NOTHING),
+        }
+    }
+
+    fn bind(&mut self, place: usize) -> Out<()> {
+        self.check_known(place)?;
+        for own in self.names_in(place) {
+            if let Some(&Expr::Name { name, .. }) = self.tree.exprs.get(own) {
+                let (up, slot) = self.place_of(name);
+                if let Some(expr) = self.tree.exprs.get_mut(own) {
+                    *expr = Expr::Name { name, up, slot };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_target(&mut self, place: usize) {
+        let bound = match self.tree.targets.get(place).copied() {
+            Some(Target::Name { name, .. }) => {
+                let (_, slot) = self.place_of(name);
+                Target::Name { name, slot }
+            }
+            Some(Target::Field { space, name, .. }) => {
+                let (up, slot) = self.place_of(space);
+                Target::Field { space, up, slot, name }
+            }
+            Some(Target::Tuple(kids)) => {
+                for i in 0..kids.count {
+                    self.bind_target(self.tree.kid(kids, i));
+                }
+                return;
+            }
+            None => return,
+        };
+        if let Some(target) = self.tree.targets.get_mut(place) {
+            *target = bound;
+        }
+    }
+
+    fn body(&mut self, body: Kids) -> Out<()> {
+        for i in 0..body.count {
+            let place = self.tree.kid(body, i);
+            let Some(&stmt) = self.tree.stmts.get(place) else { continue };
+            let line = self.tree.lines.get(place).copied().unwrap_or(0);
+            match self.stmt(stmt) {
+                Ok(bound) => if let Some(own) = self.tree.stmts.get_mut(place) {
+                    *own = bound;
+                },
+                Err(trouble) => return Err(trouble.at(line)),
+            }
+        }
+        Ok(())
+    }
+
+    fn stmt(&mut self, stmt: Stmt) -> Out<Stmt> {
+        match stmt {
+            Stmt::Text(_) | Stmt::Break | Stmt::Continue => {}
+            Stmt::Show(own) => self.bind(own)?,
+            Stmt::If { arms, otherwise } => {
+                let was_soft = self.is_soft;
+                self.is_soft = true;
+                for j in 0..arms.count / 2 {
+                    self.bind(self.tree.kid(arms, j.saturating_mul(2)))?;
+                    self.body(self.arm(arms, j))?;
+                }
+                self.body(otherwise)?;
+                self.is_soft = was_soft;
+            }
+            Stmt::For(which) => self.repeat(which)?,
+            Stmt::Set { target, value } => {
+                self.bind(value)?;
+                self.bind_target(target);
+            }
+            Stmt::SetBlock { target, filter, body, .. } => {
+                self.bind_target(target);
+                let outer = self.open();
+                self.scan(body)?;
+                for own in self.names_in(filter) {
+                    if let Some(&Expr::Name { name, .. }) = self.tree.exprs.get(own) {
+                        // jinja2 doesn't look for names there, and fails.
+                        if self.find(name) == NOTHING {
+                            return unsupported_name(b"a name that only the filter of a set block has:", self.tree.name(name));
+                        }
+                    }
+                }
+                self.body(body)?;
+                self.bind(filter)?;
+                return Ok(Stmt::SetBlock { target, filter, body, scope: self.close(outer) });
+            }
+            Stmt::With { sets, body, .. } => {
+                for j in 0..sets.count / 2 {
+                    self.bind(self.tree.kid(sets, j.saturating_mul(2).saturating_add(1)))?;
+                }
+                let outer = self.open();
+                for j in 0..sets.count / 2 {
+                    self.target(self.tree.kid(sets, j.saturating_mul(2)), true)?;
+                }
+                self.scan(body)?;
+                for j in 0..sets.count / 2 {
+                    self.bind_target(self.tree.kid(sets, j.saturating_mul(2)));
+                }
+                self.body(body)?;
+                return Ok(Stmt::With { sets, body, scope: self.close(outer) });
+            }
+            Stmt::FilterBlock { filter, body, .. } => {
+                let outer = self.open();
+                self.scan(body)?;
+                self.uses(filter)?;
+                self.body(body)?;
+                self.bind(filter)?;
+                return Ok(Stmt::FilterBlock { filter, body, scope: self.close(outer) });
+            }
+            Stmt::Macro { which, .. } => {
+                let name = self.tree.macros.get(which).map_or(NOTHING, |own| own.name);
+                let (_, slot) = self.place_of(name);
+                self.callable(which)?;
+                return Ok(Stmt::Macro { slot, which });
+            }
+            Stmt::CallBlock { call, which } => {
+                self.bind(call)?;
+                self.callable(which)?;
+            }
+            Stmt::Generation(which) => self.callable(which)?,
+        }
+        Ok(stmt)
+    }
+
+    fn repeat(&mut self, which: usize) -> Out<()> {
+        let Some(&found) = self.tree.fors.get(which) else { return Ok(()) };
+        let mut own = found;
+        self.bind(own.items)?;
+        if own.is_recursive {
+            self.slots.push(0);
+        }
+        let outer = self.open();
+        if own.loop_slot != NOTHING {
+            own.loop_slot = self.given(word("loop"));
+        }
+        self.target(own.target, true)?;
+        self.scan(own.body)?;
+        self.bind_target(own.target);
+        self.body(own.body)?;
+        own.scope = self.close(outer);
+        if own.test != NOTHING {
+            let outer = self.open();
+            self.target(own.test_target, true)?;
+            self.uses(own.test)?;
+            self.bind_target(own.test_target);
+            self.bind(own.test)?;
+            own.test_scope = self.close(outer);
+        }
+        if own.has_otherwise {
+            let outer = self.open();
+            self.scan(own.otherwise)?;
+            self.body(own.otherwise)?;
+            own.otherwise_scope = self.close(outer);
+        }
+        if own.is_recursive {
+            own.slots = self.slots.pop().unwrap_or(0);
+        }
+        if let Some(place) = self.tree.fors.get_mut(which) {
+            *place = own;
+        }
+        Ok(())
+    }
+
+    /// A macro or the body of a call or generation block.
+    fn callable(&mut self, which: usize) -> Out<()> {
+        let Some(&found) = self.tree.macros.get(which) else { return Ok(()) };
+        let mut own = found;
+        self.slots.push(0);
+        let outer = self.open();
+        for j in 0..own.parameters.count / 3 {
+            let name = self.tree.kid(own.parameters, j.saturating_mul(3));
+            self.check_special(name)?;
+            let slot = self.given(name);
+            if let Some(place) = self.tree.kids.get_mut(own.parameters.start.saturating_add(j.saturating_mul(3)).saturating_add(2)) {
+                *place = slot;
+            }
+        }
+        if own.caller != NOTHING {
+            own.caller = self.given(word("caller"));
+        }
+        if own.named != NOTHING {
+            own.named = self.given(word("kwargs"));
+        }
+        if own.rest != NOTHING {
+            own.rest = self.given(word("varargs"));
+        }
+        for j in 0..own.parameters.count / 3 {
+            self.uses(self.tree.kid(own.parameters, j.saturating_mul(3).saturating_add(1)))?;
+        }
+        self.scan(own.body)?;
+        for j in 0..own.parameters.count / 3 {
+            self.bind(self.tree.kid(own.parameters, j.saturating_mul(3).saturating_add(1)))?;
+        }
+        self.body(own.body)?;
+        own.scope = self.close(outer);
+        own.slots = self.slots.pop().unwrap_or(0);
+        if let Some(place) = self.tree.macros.get_mut(which) {
+            *place = own;
+        }
+        Ok(())
+    }
+}
+
+/// Adds the parts of an expression.
+fn push_parts(tree: &Tree, expr: Expr, stack: &mut Vec<usize>) {
+    match expr {
+        Expr::List(kids) | Expr::Tuple(kids) | Expr::Dict(kids) | Expr::Join(kids) => push_all(tree, kids, stack),
+        Expr::Attr { of, .. } => stack.push(of),
+        Expr::Item { of, at } => {
+            stack.push(of);
+            stack.push(at);
+        }
+        Expr::Cut { of, parts } => {
+            stack.push(of);
+            push_all(tree, parts, stack);
+        }
+        Expr::Call { of, plain, named } => {
+            stack.push(of);
+            push_all(tree, plain, stack);
+            push_second(tree, named, stack);
+        }
+        Expr::Filter { of, args, .. } | Expr::Test { of, args, .. } | Expr::Each { of, args, .. } => {
+            stack.push(of);
+            push_all(tree, args, stack);
+        }
+        Expr::Not(of) | Expr::Minus(of) | Expr::Plus(of) => stack.push(of),
+        Expr::And(left, right) | Expr::Or(left, right) | Expr::Math { left, right, .. } => {
+            stack.push(left);
+            stack.push(right);
+        }
+        Expr::Compare { first, rest } => {
+            stack.push(first);
+            push_second(tree, rest, stack);
+        }
+        Expr::If { test, then, otherwise } => {
+            stack.push(test);
+            stack.push(then);
+            stack.push(otherwise);
+        }
+        _ => {}
+    }
+}
+
+fn push_all(tree: &Tree, kids: Kids, stack: &mut Vec<usize>) {
+    for i in 0..kids.count {
+        stack.push(tree.kid(kids, i));
+    }
+}
+
+/// Of names or orders and expressions by turns, the expressions.
+fn push_second(tree: &Tree, kids: Kids, stack: &mut Vec<usize>) {
+    for i in 0..kids.count / 2 {
+        stack.push(tree.kid(kids, i.saturating_mul(2).saturating_add(1)));
+    }
+}

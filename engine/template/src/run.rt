@@ -1,0 +1,909 @@
+//! Runs a template: its statements, its expressions, its loops and its macros.
+
+use crate::dates;
+use crate::filters::argument;
+use crate::known::Method;
+use crate::lexer::WORDS;
+use crate::numbers::signed;
+use crate::tree::{Each, Expr, Kids, Load, Macro, NOTHING, Span, Stmt, Target, Tree};
+use crate::trouble::{MOST_DEEP, MOST_OUTPUT, Out, Reason, TemplateError, failed, unsupported};
+use crate::values::{Global, Heap, Ink, Part, Piece, Val, Walk};
+use crate::written::checked_range;
+use json::Value;
+
+/// How a statement ends.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+enum Flow {
+    On,
+    Break,
+    Continue,
+}
+
+/// The slots of one call of a function.
+#[derive(Drop)]
+struct Frame {
+    slots: Vec<Val>,
+    outer: usize,
+}
+
+#[derive(Drop)]
+struct Loop {
+    /// Its number in the template.
+    which: usize,
+    frame: usize,
+    walk: Walk,
+    /// Items that were taken early, for `loop.last` and the like.
+    ahead: Vec<Val>,
+    ahead_at: usize,
+    /// How many items it has begun.
+    count: usize,
+    before: Val,
+    current: Val,
+    length: Option<usize>,
+    changed: Val,
+    depth: i64,
+}
+
+#[derive(Drop)]
+pub struct Run<'a> {
+    tree: &'a Tree,
+    heap: Heap,
+    vars: usize,
+    now: i64,
+    frames: Vec<Frame>,
+    loops: Vec<Loop>,
+    /// Each macro's number and the frame that it was made in.
+    macros: Vec<(usize, usize)>,
+    /// How many macros and loops hold on to a frame.
+    holders: usize,
+    /// The text that a filter block or a set block gives to its filter.
+    held: Val,
+    deep: usize,
+    line: u32,
+}
+
+/// The named arguments of a call.
+type Named = Vec<(usize, Val)>;
+
+pub fn render(tree: &Tree, vars: &Value, now: i64) -> Out<Ink> {
+    let mut heap = Heap::new(&tree.pool);
+    let Value::Object(_) = vars else { return failed(b"the variables aren't an object") };
+    let Val::Dict(vars) = heap.take_over(vars, false, 0)? else { return failed(b"the variables aren't an object") };
+    let mut run = Run {
+        tree, heap, vars, now, frames: Vec::new(), loops: Vec::new(), macros: Vec::new(), holders: 0, held: Val::Missing, deep: 0, line: 0,
+    };
+    let mut out = Ink::new();
+    let ended = run.root(&mut out);
+    let line = run.line;
+    drop(run);
+    match ended { Ok(()) => Ok(out), Err(trouble) => Err(trouble.at(line)) }
+}
+
+fn is_word(name: usize, word: &str) -> bool {
+    match WORDS.get(name) { Some(&own) => *own.as_bytes() == *word.as_bytes(), None => false }
+}
+
+fn whole(val: Val) -> Out<i64> {
+    match val {
+        Val::Int(own) => Ok(own),
+        Val::Bool(own) => Ok(own as i64),
+        Val::Big(_) => unsupported(b"a number that is too large"),
+        _ => failed(b"a value that has to be a whole number"),
+    }
+}
+
+impl Run<'_> {
+    fn root(&mut self, out: &mut Ink) -> Out<()> {
+        let frame = self.frame(self.tree.slots, 0)?;
+        self.enter(self.tree.scope, frame)?;
+        self.body(self.tree.body, frame, out)?;
+        Ok(())
+    }
+
+    // ---- Names
+
+    fn frame(&mut self, slots: usize, outer: usize) -> Out<usize> {
+        self.heap.take(slots.saturating_mul(32).saturating_add(64))?;
+        let mut own: Vec<Val> = Vec::new();
+        own.resize(slots, Val::Missing);
+        self.frames.push(Frame { slots: own, outer });
+        Ok(self.frames.len() - 1)
+    }
+
+    fn read(&self, frame: usize, up: usize, slot: usize) -> Val {
+        let mut at = frame;
+        for _ in 0..up {
+            match self.frames.get(at) { Some(own) => at = own.outer, None => return Val::Missing }
+        }
+        match self.frames.get(at) { Some(own) => own.slots.get(slot).copied().unwrap_or(Val::Missing), None => Val::Missing }
+    }
+
+    fn write(&mut self, frame: usize, slot: usize, val: Val) {
+        if let Some(own) = self.frames.get_mut(frame) {
+            if let Some(place) = own.slots.get_mut(slot) {
+                *place = val;
+            }
+        }
+    }
+
+    /// The variable or global function with this name.
+    fn variable(&self, name: usize) -> Val {
+        let name = self.tree.name(name);
+        if let Some(own) = self.heap.named(self.vars, name) {
+            return own;
+        }
+        match name {
+            b"range" => Val::Global(Global::Range),
+            b"dict" => Val::Global(Global::Dict),
+            b"namespace" => Val::Global(Global::Namespace),
+            b"raise_exception" => Val::Global(Global::RaiseException),
+            b"strftime_now" => Val::Global(Global::StrftimeNow),
+            _ => Val::Missing,
+        }
+    }
+
+    /// Gives a scope's slots their first values.
+    fn enter(&mut self, scope: Kids, frame: usize) -> Out<()> {
+        self.heap.charge(scope.count)?;
+        for i in 0..scope.count {
+            let Some(&(slot, load)) = self.tree.loads.get(scope.start.saturating_add(i)) else { break };
+            let val = match load {
+                Load::Missing => Val::Missing,
+                Load::Given => continue,
+                Load::Global(name) => self.variable(name),
+                Load::Outer { up, slot } => self.read(frame, up, slot),
+            };
+            self.write(frame, slot, val);
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self, scope: Kids, frame: usize) {
+        for i in 0..scope.count {
+            let Some(&(slot, _)) = self.tree.loads.get(scope.start.saturating_add(i)) else { break };
+            self.write(frame, slot, Val::Missing);
+        }
+    }
+
+    fn assign(&mut self, target: usize, val: Val, frame: usize) -> Out<()> {
+        match self.tree.targets.get(target).copied() {
+            Some(Target::Name { slot, .. }) => self.write(frame, slot, val),
+            Some(Target::Field { up, slot, name, .. }) => {
+                let Val::Space(own) = self.read(frame, up, slot) else { return failed(b"a field is assigned to what isn't a namespace") };
+                let key = self.name(name);
+                self.heap.insert(own, key, val)?;
+            }
+            Some(Target::Tuple(kids)) => {
+                let items = self.heap.all(val)?;
+                if items.len() != kids.count {
+                    return failed(b"another number of items than names to assign them to");
+                }
+                for (i, &item) in items.iter().enumerate() {
+                    self.assign(self.tree.kid(kids, i), item, frame)?;
+                }
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn text(&self, span: Span) -> Val {
+        Val::Text(Piece { buffer: 0, start: span.start, end: span.end, safe: false })
+    }
+
+    fn name(&self, name: usize) -> Val {
+        match self.tree.names.get(name) { Some(&span) => self.text(span), None => Val::Missing }
+    }
+
+    // ---- Statements
+
+    fn deeper(&mut self) -> Out<()> {
+        if self.deep >= MOST_DEEP {
+            return Err(TemplateError::new(Reason::TooDeep, b""));
+        }
+        self.deep += 1;
+        self.heap.charge(1)
+    }
+
+    fn body(&mut self, body: Kids, frame: usize, out: &mut Ink) -> Out<Flow> {
+        self.deeper()?;
+        let mut flow = Flow::On;
+        for i in 0..body.count {
+            let place = self.tree.kid(body, i);
+            let Some(&stmt) = self.tree.stmts.get(place) else { continue };
+            self.line = self.tree.lines.get(place).copied().unwrap_or(0);
+            flow = self.stmt(stmt, frame, out)?;
+            if out.bytes.len() > MOST_OUTPUT {
+                return Err(TemplateError::new(Reason::TooMuchOutput, b""));
+            }
+            if flow != Flow::On {
+                break;
+            }
+        }
+        self.deep = self.deep.saturating_sub(1);
+        Ok(flow)
+    }
+
+    fn stmt(&mut self, stmt: Stmt, frame: usize, out: &mut Ink) -> Out<Flow> {
+        self.heap.charge(1)?;
+        match stmt {
+            Stmt::Text(span) => {
+                let Val::Text(piece) = self.text(span) else { return Ok(Flow::On) };
+                self.heap.put(piece, out)?;
+            }
+            Stmt::Show(own) => {
+                let val = self.eval(own, frame)?;
+                self.heap.show(val, out)?;
+            }
+            Stmt::If { arms, otherwise } => {
+                for i in 0..arms.count / 2 {
+                    let test = self.eval(self.tree.kid(arms, i.saturating_mul(2)), frame)?;
+                    if self.heap.truth(test) {
+                        let body = self.tree.kid(arms, i.saturating_mul(2).saturating_add(1));
+                        return self.body(self.tree.bodies.get(body).copied().unwrap_or(crate::tree::NO_KIDS), frame, out);
+                    }
+                }
+                return self.body(otherwise, frame, out);
+            }
+            Stmt::For(which) => {
+                let Some(&own) = self.tree.fors.get(which) else { return Ok(Flow::On) };
+                let items = self.eval(own.items, frame)?;
+                if own.is_recursive {
+                    self.holders = self.holders.wrapping_add(1);
+                    let inner = self.frame(own.slots, frame)?;
+                    self.repeat(which, items, inner, 0, out)?;
+                    return Ok(Flow::On);
+                }
+                return self.repeat(which, items, frame, 0, out);
+            }
+            Stmt::Set { target, value } => {
+                let val = self.eval(value, frame)?;
+                self.assign(target, val, frame)?;
+            }
+            Stmt::Macro { slot, which } => {
+                let own = self.macro_in(which, frame)?;
+                self.write(frame, slot, own);
+            }
+            Stmt::Generation(which) => {
+                let Some(&own) = self.tree.macros.get(which) else { return Ok(Flow::On) };
+                let inner = self.frame(own.slots, frame)?;
+                self.write(inner, own.caller, Val::Undefined);
+                self.call_body(own, inner, out)?;
+            }
+            Stmt::CallBlock { call, which } => {
+                let caller = self.macro_in(which, frame)?;
+                let Some(&Expr::Call { of, plain, named }) = self.tree.exprs.get(call) else { return Ok(Flow::On) };
+                let Val::Text(piece) = self.call(of, plain, named, caller, frame)? else { return failed(b"a call block's call doesn't give a text") };
+                self.heap.put(piece, out)?;
+            }
+            Stmt::Break => return Ok(Flow::Break),
+            Stmt::Continue => return Ok(Flow::Continue),
+            _ => return self.block(stmt, frame, out),
+        }
+        Ok(Flow::On)
+    }
+
+    /// The statements that only hold others.
+    fn block(&mut self, stmt: Stmt, frame: usize, out: &mut Ink) -> Out<Flow> {
+        match stmt {
+            Stmt::SetBlock { target, filter, body, scope } => {
+                self.enter(scope, frame)?;
+                let mut ink = Ink::new();
+                let flow = self.body(body, frame, &mut ink)?;
+                if flow == Flow::On {
+                    let mut val = Val::Text(self.heap.keep(ink)?);
+                    if filter != NOTHING {
+                        self.held = val;
+                        val = self.eval(filter, frame)?;
+                    }
+                    self.assign(target, val, frame)?;
+                }
+                self.leave(scope, frame);
+                Ok(flow)
+            }
+            Stmt::FilterBlock { filter, body, scope } => {
+                self.enter(scope, frame)?;
+                let mut ink = Ink::new();
+                let flow = self.body(body, frame, &mut ink)?;
+                if flow == Flow::On {
+                    self.held = Val::Text(self.heap.keep(ink)?);
+                    let Val::Text(piece) = self.eval(filter, frame)? else { return failed(b"a filter block's filter doesn't give a text") };
+                    self.heap.put(piece, out)?;
+                }
+                self.leave(scope, frame);
+                Ok(flow)
+            }
+            Stmt::With { sets, body, scope } => {
+                self.enter(scope, frame)?;
+                for i in 0..sets.count / 2 {
+                    let val = self.eval(self.tree.kid(sets, i.saturating_mul(2).saturating_add(1)), frame)?;
+                    self.assign(self.tree.kid(sets, i.saturating_mul(2)), val, frame)?;
+                }
+                let flow = self.body(body, frame, out)?;
+                self.leave(scope, frame);
+                Ok(flow)
+            }
+            _ => Ok(Flow::On),
+        }
+    }
+
+    // ---- Loops
+
+    fn repeat(&mut self, which: usize, items: Val, frame: usize, depth: i64, out: &mut Ink) -> Out<Flow> {
+        let Some(&own) = self.tree.fors.get(which) else { return Ok(Flow::On) };
+        self.heap.take(256)?;
+        self.loops.push(Loop {
+            which, frame, walk: Walk { of: items, at: 0 }, ahead: Vec::new(), ahead_at: 0, count: 0, before: Val::Missing, current: Val::Missing,
+            length: None, changed: Val::Missing, depth,
+        });
+        let this = self.loops.len() - 1;
+        let mut has_run = false;
+        while let Some(item) = self.pull(this)? {
+            self.assign(own.target, item, frame)?;
+            if own.loop_slot != NOTHING {
+                self.write(frame, own.loop_slot, Val::Loop(this));
+            }
+            self.enter(own.scope, frame)?;
+            match self.body(own.body, frame, out)? {
+                Flow::On => has_run = true,
+                Flow::Continue => {}
+                Flow::Break => break,
+            }
+        }
+        self.leave(own.scope, frame);
+        if has_run || !own.has_otherwise {
+            return Ok(Flow::On);
+        }
+        self.enter(own.otherwise_scope, frame)?;
+        let flow = self.body(own.otherwise, frame, out)?;
+        self.leave(own.otherwise_scope, frame);
+        Ok(flow)
+    }
+
+    /// The next item of a loop that its test lets through.
+    fn fetch(&mut self, this: usize) -> Out<Option<Val>> {
+        let Some(own) = self.loops.get(this) else { return Ok(None) };
+        let (which, frame, mut walk) = (own.which, own.frame, own.walk);
+        let Some(&found) = self.tree.fors.get(which) else { return Ok(None) };
+        while let Some(item) = self.heap.next(&mut walk)? {
+            if found.test != NOTHING {
+                self.assign(found.test_target, item, frame)?;
+                self.enter(found.test_scope, frame)?;
+                let fits = self.eval(found.test, frame)?;
+                self.leave(found.test_scope, frame);
+                if !self.heap.truth(fits) {
+                    continue;
+                }
+            }
+            if let Some(own) = self.loops.get_mut(this) {
+                own.walk = walk;
+            }
+            return Ok(Some(item));
+        }
+        if let Some(own) = self.loops.get_mut(this) {
+            own.walk = Walk { of: Val::Undefined, at: 0 };
+        }
+        Ok(None)
+    }
+
+    /// Begins the next item.
+    fn pull(&mut self, this: usize) -> Out<Option<Val>> {
+        let item = match self.peek(this)? { Some(item) => item, None => return Ok(None) };
+        if let Some(own) = self.loops.get_mut(this) {
+            own.ahead_at = own.ahead_at.saturating_add(1);
+            if own.ahead_at >= own.ahead.len() {
+                own.ahead.clear();
+                own.ahead_at = 0;
+            }
+            own.count = own.count.saturating_add(1);
+            own.before = own.current;
+            own.current = item;
+        }
+        Ok(Some(item))
+    }
+
+    /// The item after the one that has begun.
+    fn peek(&mut self, this: usize) -> Out<Option<Val>> {
+        if let Some(own) = self.loops.get(this) {
+            if let Some(&item) = own.ahead.get(own.ahead_at) {
+                return Ok(Some(item));
+            }
+        }
+        let Some(item) = self.fetch(this)? else { return Ok(None) };
+        if let Some(own) = self.loops.get_mut(this) {
+            own.ahead.push(item);
+        }
+        Ok(Some(item))
+    }
+
+    fn loop_length(&mut self, this: usize) -> Out<usize> {
+        let Some(own) = self.loops.get(this) else { return Ok(0) };
+        if let Some(length) = own.length {
+            return Ok(length);
+        }
+        let of = own.walk.of;
+        let has_test = match self.tree.fors.get(own.which) { Some(found) => found.test != NOTHING, None => false };
+        let length;
+        if has_test || matches!(of, Val::Stream(_) | Val::Undefined) {
+            // They have to be counted.
+            while let Some(item) = self.fetch(this)? {
+                self.heap.take(32)?;
+                if let Some(own) = self.loops.get_mut(this) {
+                    own.ahead.push(item);
+                }
+            }
+            length = match self.loops.get(this) { Some(own) => own.count.saturating_add(own.ahead.len()).saturating_sub(own.ahead_at), None => 0 };
+        } else {
+            length = self.heap.length(of)?;
+        }
+        if let Some(own) = self.loops.get_mut(this) {
+            own.length = Some(length);
+        }
+        Ok(length)
+    }
+
+    fn loop_field(&mut self, this: usize, name: &[u8]) -> Out<Val> {
+        let Some(own) = self.loops.get(this) else { return Ok(Val::Undefined) };
+        let (count, depth, before) = (signed(own.count), own.depth, own.before);
+        Ok(match name {
+            b"index" => Val::Int(count),
+            b"index0" => Val::Int(count.wrapping_sub(1)),
+            b"first" => Val::Bool(count == 1),
+            b"last" => Val::Bool(self.peek(this)?.is_none()),
+            b"length" => Val::Int(signed(self.loop_length(this)?)),
+            b"revindex" => Val::Int(signed(self.loop_length(this)?).wrapping_sub(count).wrapping_add(1)),
+            b"revindex0" => Val::Int(signed(self.loop_length(this)?).wrapping_sub(count)),
+            b"depth" => Val::Int(depth.wrapping_add(1)),
+            b"depth0" => Val::Int(depth),
+            b"previtem" => if count == 1 { Val::Undefined } else { before },
+            b"nextitem" => self.peek(this)?.unwrap_or(Val::Undefined),
+            b"cycle" | b"changed" => {
+                self.heap.take(64)?;
+                self.heap.methods.push((Val::Loop(this), if *name == *b"cycle" { Method::Cycle } else { Method::Changed }));
+                Val::Method(self.heap.methods.len() - 1)
+            }
+            _ => Val::Undefined,
+        })
+    }
+
+    // ---- Expressions
+
+    fn eval(&mut self, place: usize, frame: usize) -> Out<Val> {
+        self.deeper()?;
+        let val = self.expr(place, frame)?;
+        self.deep = self.deep.saturating_sub(1);
+        Ok(if val == Val::Missing { Val::Undefined } else { val })
+    }
+
+    fn eval_all(&mut self, kids: Kids, frame: usize) -> Out<Vec<Val>> {
+        let mut own: Vec<Val> = Vec::new();
+        for i in 0..kids.count {
+            let kid = self.tree.kid(kids, i);
+            own.push(if kid == NOTHING { Val::Missing } else { self.eval(kid, frame)? });
+        }
+        Ok(own)
+    }
+
+    fn expr(&mut self, place: usize, frame: usize) -> Out<Val> {
+        let mut place = place;
+        while let Some(&expr) = self.tree.exprs.get(place) {
+            self.heap.charge(1)?;
+            match expr {
+                Expr::If { test, then, otherwise } => {
+                    let own = self.eval(test, frame)?;
+                    place = if self.heap.truth(own) { then } else { otherwise };
+                    continue;
+                }
+                Expr::Name { up, slot, .. } => return Ok(self.read(frame, up, slot)),
+                Expr::Text(span) => return Ok(self.text(span)),
+                Expr::Attr { of, name } => {
+                    let own = self.eval(of, frame)?;
+                    return self.field(own, name);
+                }
+                Expr::Item { of, at } => {
+                    let own = self.eval(of, frame)?;
+                    let at = self.eval(at, frame)?;
+                    if let (Val::Loop(this), Val::Text(name)) = (own, at) {
+                        let name = self.heap.bytes(name).to_vec();
+                        return self.loop_field(this, &name);
+                    }
+                    return self.heap.item(own, at);
+                }
+                Expr::Call { of, plain, named } => return self.call(of, plain, named, Val::Missing, frame),
+                Expr::Filter { of, which, args } => {
+                    let own = self.eval(of, frame)?;
+                    let args = self.eval_all(args, frame)?;
+                    return self.heap.filter(which, own, &args);
+                }
+                Expr::Test { of, which, args } => {
+                    let own = self.eval(of, frame)?;
+                    let args = self.eval_all(args, frame)?;
+                    return Ok(Val::Bool(self.heap.test(which, own, &args)?));
+                }
+                Expr::Not(of) => {
+                    let own = self.eval(of, frame)?;
+                    return Ok(Val::Bool(!self.heap.truth(own)));
+                }
+                Expr::And(_, _) | Expr::Or(_, _) | Expr::Math { .. } => return self.chain(place, frame),
+                Expr::Compare { first, rest } => {
+                    let mut left = self.eval(first, frame)?;
+                    for i in 0..rest.count / 2 {
+                        let order = crate::parser::order_of(self.tree.kid(rest, i.saturating_mul(2)));
+                        let right = self.eval(self.tree.kid(rest, i.saturating_mul(2).saturating_add(1)), frame)?;
+                        if !self.heap.compare(order, left, right)? {
+                            return Ok(Val::Bool(false));
+                        }
+                        left = right;
+                    }
+                    return Ok(Val::Bool(true));
+                }
+                _ => return self.other(expr, frame),
+            }
+        }
+        // What an `if` without `else` gives.
+        Ok(Val::Undefined)
+    }
+
+    fn other(&mut self, expr: Expr, frame: usize) -> Out<Val> {
+        match expr {
+            Expr::None => Ok(Val::None),
+            Expr::Bool(own) => Ok(Val::Bool(own)),
+            Expr::Int(own) => Ok(Val::Int(own)),
+            Expr::Float(bits) => Ok(Val::Float(bits)),
+            Expr::Big(span) => match self.text(span) { Val::Text(piece) => Ok(Val::Big(piece)), own => Ok(own) },
+            Expr::Held => Ok(self.held),
+            Expr::List(kids) => {
+                let items = self.eval_all(kids, frame)?;
+                self.heap.list(items)
+            }
+            Expr::Tuple(kids) => {
+                let items = self.eval_all(kids, frame)?;
+                self.heap.tuple(items)
+            }
+            Expr::Dict(kids) => {
+                let items = self.eval_all(kids, frame)?;
+                let own = self.heap.dict(Vec::new())?;
+                for i in 0..items.len() / 2 {
+                    let at = i.saturating_mul(2);
+                    self.heap.insert(own, argument(&items, at), argument(&items, at.saturating_add(1)))?;
+                }
+                Ok(Val::Dict(own))
+            }
+            Expr::Cut { of, parts } => {
+                let own = self.eval(of, frame)?;
+                let parts = self.eval_all(parts, frame)?;
+                let part = |at: usize| if argument(&parts, at) == Val::Missing { Val::None } else { argument(&parts, at) };
+                self.heap.cut(own, part(0), part(1), part(2))
+            }
+            Expr::Join(kids) => {
+                let mut own = crate::values::EMPTY;
+                for i in 0..kids.count {
+                    let next = self.eval(self.tree.kid(kids, i), frame)?;
+                    let next = self.heap.text(next)?;
+                    own = if i == 0 { next } else { self.heap.joined(own, next)? };
+                }
+                Ok(Val::Text(own))
+            }
+            Expr::Each { of, how, args } => {
+                let own = self.eval(of, frame)?;
+                let args = self.eval_all(args, frame)?;
+                self.each(own, how, &args)
+            }
+            Expr::Minus(of) => {
+                let own = self.eval(of, frame)?;
+                self.heap.negated(own, true)
+            }
+            Expr::Plus(of) => {
+                let own = self.eval(of, frame)?;
+                self.heap.negated(own, false)
+            }
+            Expr::Unknown(name) => {
+                let mut about: Vec<u8> = Vec::new();
+                about.extend_from_slice(b"no filter or test is named ");
+                about.extend_from_slice(self.tree.name(name));
+                failed(&about)
+            }
+            _ => Ok(Val::Undefined),
+        }
+    }
+
+    /// Operators that lie in each other on the left, however many there are.
+    fn chain(&mut self, place: usize, frame: usize) -> Out<Val> {
+        let mut stack: Vec<Expr> = Vec::new();
+        let mut at = place;
+        while let Some(&expr) = self.tree.exprs.get(at) {
+            let (Expr::And(left, _) | Expr::Or(left, _) | Expr::Math { left, .. }) = expr else { break };
+            stack.push(expr);
+            at = left;
+        }
+        let mut val = self.eval(at, frame)?;
+        while let Some(expr) = stack.pop() {
+            self.heap.charge(1)?;
+            match expr {
+                Expr::And(_, right) => if self.heap.truth(val) {
+                    val = self.eval(right, frame)?;
+                },
+                Expr::Or(_, right) => if !self.heap.truth(val) {
+                    val = self.eval(right, frame)?;
+                },
+                Expr::Math { how, right, .. } => {
+                    let other = self.eval(right, frame)?;
+                    val = self.heap.calculate(how, val, other)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(val)
+    }
+
+    fn field(&mut self, of: Val, name: usize) -> Out<Val> {
+        let tree = self.tree;
+        match of {
+            Val::Loop(this) => self.loop_field(this, tree.name(name)),
+            _ => self.heap.field(of, tree.name(name)),
+        }
+    }
+
+    /// `map`, `select` and the like. Python does them when their items are taken, so what is wrong with an item is kept until then.
+    fn each(&mut self, of: Val, how: Each, args: &[Val]) -> Out<Val> {
+        let mut own: Vec<Val> = Vec::new();
+        if !self.heap.truth(of) {
+            return self.heap.stream(own, None);
+        }
+        let path = match how { Each::Attribute | Each::Kept(_, _) => self.heap.path(argument(args, 0))?, _ => Vec::new() };
+        let rest = args.get(1..args.len()).unwrap_or(&[]);
+        let mut walk = Walk { of, at: 0 };
+        loop {
+            match self.one(&mut walk, how, args, rest, &path) {
+                Ok(Some((item, is_kept))) => if is_kept {
+                    self.heap.take(32)?;
+                    own.push(item);
+                },
+                Ok(None) => return self.heap.stream(own, None),
+                Err(trouble) => {
+                    if matches!(trouble.reason, Reason::Failed | Reason::Unsupported | Reason::Raised) {
+                        return self.heap.stream(own, Some(trouble));
+                    }
+                    return Err(trouble);
+                }
+            }
+        }
+    }
+
+    fn one(&mut self, walk: &mut Walk, how: Each, args: &[Val], rest: &[Val], path: &[Val]) -> Out<Option<(Val, bool)>> {
+        let Some(item) = self.heap.next(walk)? else { return Ok(None) };
+        Ok(Some(match how {
+            Each::Filtered(which) => (self.heap.filter(which, item, args)?, true),
+            Each::Attribute => (self.heap.follow(item, path, argument(args, 1))?, true),
+            Each::Kept(which, wanted) => {
+                let of = self.heap.follow(item, path, Val::None)?;
+                (item, self.heap.test(which, of, rest)? == wanted)
+            }
+        }))
+    }
+
+    // ---- Calls
+
+    fn call(&mut self, of: usize, plain: Kids, named: Kids, caller: Val, frame: usize) -> Out<Val> {
+        let own = self.eval(of, frame)?;
+        let plain = self.eval_all(plain, frame)?;
+        let mut names: Named = Vec::new();
+        for i in 0..named.count / 2 {
+            let val = self.eval(self.tree.kid(named, i.saturating_mul(2).saturating_add(1)), frame)?;
+            names.push((self.tree.kid(named, i.saturating_mul(2)), val));
+        }
+        if caller != Val::Missing {
+            for (i, &word) in WORDS.iter().enumerate() {
+                if *word.as_bytes() == *b"caller" {
+                    names.push((i, caller));
+                }
+            }
+        }
+        match own {
+            Val::Macro(which) => self.call_macro(which, &plain, names),
+            Val::Global(which) => self.call_global(which, &plain, &names),
+            Val::Method(which) => {
+                let Some(&(of, method)) = self.heap.methods.get(which) else { return Ok(Val::Undefined) };
+                if let Val::Loop(this) = of {
+                    return self.call_loop_method(this, method, &plain, &names);
+                }
+                let mut texts: Vec<(Vec<u8>, Val)> = Vec::new();
+                for &(name, val) in &names {
+                    texts.push((self.tree.name(name).to_vec(), val));
+                }
+                self.heap.call_method(of, method, &plain, &texts)
+            }
+            Val::Loop(this) => self.call_loop(this, &plain, &names),
+            Val::Undefined => failed(b"a call of an undefined value"),
+            _ => failed(b"a call of a value that can't be called"),
+        }
+    }
+
+    fn macro_in(&mut self, which: usize, frame: usize) -> Out<Val> {
+        self.heap.take(16)?;
+        self.holders = self.holders.wrapping_add(1);
+        self.macros.push((which, frame));
+        Ok(Val::Macro(self.macros.len() - 1))
+    }
+
+    fn call_macro(&mut self, number: usize, plain: &[Val], named: Named) -> Out<Val> {
+        let Some(&(which, outer)) = self.macros.get(number) else { return Ok(Val::Undefined) };
+        let Some(&own) = self.tree.macros.get(which) else { return Ok(Val::Undefined) };
+        let count = own.parameters.count / 3;
+        let holders = self.holders;
+        let frame = self.frame(own.slots, outer)?;
+        let mut left = named;
+        for i in 0..count {
+            let (name, slot) = (self.tree.kid(own.parameters, i.saturating_mul(3)), self.tree.kid(own.parameters, i.saturating_mul(3).saturating_add(2)));
+            let val = match plain.get(i) { Some(&val) => val, None => pop_name(&mut left, |other| other == name) };
+            self.write(frame, slot, val);
+        }
+        if own.caller != NOTHING {
+            let caller = pop_name(&mut left, |other| is_word(other, "caller"));
+            self.write(frame, own.caller, if matches!(caller, Val::Missing | Val::None) { Val::Undefined } else { caller });
+        }
+        if own.named != NOTHING {
+            let dict = self.heap.dict(Vec::new())?;
+            for &(name, val) in &left {
+                let key = self.name(name);
+                self.heap.insert(dict, key, val)?;
+            }
+            self.write(frame, own.named, Val::Dict(dict));
+        } else if !left.is_empty() {
+            return failed(b"a macro gets a named argument that it doesn't have");
+        }
+        if own.rest != NOTHING {
+            let rest = self.heap.tuple(plain.get(count..plain.len()).unwrap_or(&[]).to_vec())?;
+            self.write(frame, own.rest, rest);
+        } else if plain.len() > count {
+            return failed(b"a macro gets too many arguments");
+        }
+        let line = self.line;
+        let mut ink = Ink::new();
+        self.call_body(own, frame, &mut ink)?;
+        self.line = line;
+        if holders == self.holders && self.frames.len() == frame.saturating_add(1) {
+            self.frames.pop();
+        }
+        Ok(Val::Text(self.heap.keep(ink)?))
+    }
+
+    /// Runs a macro whose arguments are in its slots.
+    fn call_body(&mut self, own: Macro, frame: usize, out: &mut Ink) -> Out<()> {
+        self.enter(own.scope, frame)?;
+        for i in 0..own.parameters.count / 3 {
+            let slot = self.tree.kid(own.parameters, i.saturating_mul(3).saturating_add(2));
+            if self.read(frame, 0, slot) == Val::Missing {
+                let default = self.tree.kid(own.parameters, i.saturating_mul(3).saturating_add(1));
+                let val = if default == NOTHING { Val::Undefined } else { self.eval(default, frame)? };
+                self.write(frame, slot, val);
+            }
+        }
+        self.body(own.body, frame, out)?;
+        Ok(())
+    }
+
+    fn call_loop(&mut self, this: usize, plain: &[Val], named: &[(usize, Val)]) -> Out<Val> {
+        let Some(own) = self.loops.get(this) else { return Ok(Val::Undefined) };
+        let (which, frame, depth) = (own.which, own.frame, own.depth);
+        let Some(&found) = self.tree.fors.get(which) else { return Ok(Val::Undefined) };
+        if !found.is_recursive {
+            return failed(b"a call of a loop that isn't recursive");
+        }
+        if plain.len() != 1 || !named.is_empty() {
+            return failed(b"a loop is called with one argument");
+        }
+        let outer = match self.frames.get(frame) { Some(own) => own.outer, None => 0 };
+        let inner = self.frame(found.slots, outer)?;
+        let line = self.line;
+        let mut ink = Ink::new();
+        self.repeat(which, argument(plain, 0), inner, depth.wrapping_add(1), &mut ink)?;
+        self.line = line;
+        Ok(Val::Text(self.heap.keep(ink)?))
+    }
+
+    fn call_loop_method(&mut self, this: usize, method: Method, plain: &[Val], named: &[(usize, Val)]) -> Out<Val> {
+        if !named.is_empty() {
+            return failed(b"a named argument of a loop's method");
+        }
+        let Some(own) = self.loops.get(this) else { return Ok(Val::Undefined) };
+        let (count, changed) = (own.count, own.changed);
+        if method == Method::Cycle {
+            if plain.is_empty() {
+                return failed(b"loop.cycle without items");
+            }
+            return Ok(argument(plain, count.wrapping_sub(1).checked_rem(plain.len()).unwrap_or(0)));
+        }
+        let now = self.heap.tuple(plain.to_vec())?;
+        if changed != Val::Missing && self.heap.same(changed, now, 0)? {
+            return Ok(Val::Bool(false));
+        }
+        if let Some(own) = self.loops.get_mut(this) {
+            own.changed = now;
+        }
+        Ok(Val::Bool(true))
+    }
+
+    fn call_global(&mut self, which: Global, plain: &[Val], named: &[(usize, Val)]) -> Out<Val> {
+        match which {
+            Global::Range => {
+                if plain.is_empty() || plain.len() > 3 || !named.is_empty() {
+                    return failed(b"range takes one to three numbers");
+                }
+                let first = whole(argument(plain, 0))?;
+                if plain.len() == 1 {
+                    return checked_range(0, first, 1);
+                }
+                let step = if plain.len() == 3 { whole(argument(plain, 2))? } else { 1 };
+                checked_range(first, whole(argument(plain, 1))?, step)
+            }
+            Global::Dict | Global::Namespace => {
+                if plain.len() > 1 {
+                    return failed(b"dict and namespace take one value");
+                }
+                let own = self.heap.dict(Vec::new())?;
+                if let Some(&from) = plain.first() {
+                    if from == Val::Undefined {
+                        return failed(b"dict of an undefined value");
+                    }
+                    if let Val::Dict(from) = from {
+                        for (key, val) in self.heap.entries(from).to_vec() {
+                            self.heap.insert(own, key, val)?;
+                        }
+                    } else {
+                        for pair in self.heap.all(from)? {
+                            let both = self.heap.all(pair)?;
+                            if both.len() != 2 {
+                                return failed(b"dict of what aren't pairs");
+                            }
+                            self.heap.insert(own, argument(&both, 0), argument(&both, 1))?;
+                        }
+                    }
+                }
+                for &(name, val) in named {
+                    let key = self.name(name);
+                    self.heap.insert(own, key, val)?;
+                }
+                Ok(if which == Global::Dict { Val::Dict(own) } else { Val::Space(own) })
+            }
+            Global::RaiseException => {
+                let message = self.only(plain, named, b"message")?;
+                let text = self.heap.text(message)?;
+                Err(TemplateError::new(Reason::Raised, self.heap.bytes(text)))
+            }
+            Global::StrftimeNow => {
+                let Val::Text(format) = self.only(plain, named, b"format")? else { return failed(b"strftime_now needs a text") };
+                let text = dates::write(self.heap.bytes(format), self.now)?;
+                self.heap.own(&text)
+            }
+        }
+    }
+
+    /// The one argument of a function.
+    fn only(&self, plain: &[Val], named: &[(usize, Val)], name: &[u8]) -> Out<Val> {
+        if plain.len().saturating_add(named.len()) != 1 {
+            return failed(b"another number of arguments than 1");
+        }
+        if let Some(&(own, val)) = named.first() {
+            return if *self.tree.name(own) == *name { Ok(val) } else { failed(b"a named argument that the function doesn't have") };
+        }
+        Ok(argument(plain, 0))
+    }
+}
+
+/// Takes the argument out whose name fits.
+fn pop_name<F: Fn(usize) -> bool + Unconditional + Drop>(named: &mut Named, fits: F) -> Val {
+    for i in 0..named.len() {
+        if let Some(&(name, val)) = named.get(i) {
+            if fits(name) {
+                named.remove(i);
+                return val;
+            }
+        }
+    }
+    Val::Missing
+}
+
+pub fn part_of(method: Method) -> Part {
+    match method { Method::Items => Part::Items, Method::Keys => Part::Keys, _ => Part::Values }
+}

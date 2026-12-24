@@ -44,6 +44,8 @@ plant pictures_endless_loop     pictures colour.rt  'while part >= of && of > 0 
 plant pictures_window_not_begun pictures resize.rt  'if window.start > y {' 'if window.start > y + 1 {'
 plant pictures_too_many_pixels  pictures lib.rt     'Some(count) if count <= most_pixels && own' 'Some(count) if own'
 plant pictures_text_of_padding  pictures base64.rt  'while padding < 2 && end > 0 &&' 'while padding < 2 &&'
+plant template_find_past_end template  chars.rt   'if bytes.len() - at < what.len() {' 'if bytes.len() < what.len() {'
+plant template_bad_count     template  numbers.rt 'if number > 0 { number as usize }' 'if number != 0 { number as usize }'
 targets=(); for name in "${names[@]}"; do targets+=("//$planted/$name"); done
 ref/bin/bazel build --keep_going --jobs=${JOBS:-4} --distdir="$PWD/ref/distdir" --disk_cache="$HOME/.cache/rattle-disk" \
   --color=no --curses=no "${targets[@]}" > logs/planted.log 2>&1 || true

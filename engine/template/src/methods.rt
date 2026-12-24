@@ -1,0 +1,310 @@
+//! The methods of texts, dicts and lists, as Python has them.
+
+use crate::chars;
+use crate::filters::{argument, index_of};
+use crate::format::{Field, fields};
+use crate::known::Method;
+use crate::numbers::{signed, unsigned};
+use crate::run::part_of;
+use crate::texts::{Case, Parts, Sort, find_last, is_all, lines, split, split_space};
+use crate::trouble::{Out, failed, unsupported};
+use crate::values::{Heap, Ink, Piece, Val};
+
+/// The most cuts of `split`, where a negative number is all.
+fn most(val: Val) -> Out<usize> {
+    match val {
+        Val::Missing => Ok(usize::MAX),
+        Val::Int(own) => Ok(if own < 0 { usize::MAX } else { unsigned(own) }),
+        Val::Bool(own) => Ok(own as usize),
+        _ => failed(b"a count that isn't a whole number"),
+    }
+}
+
+impl Heap {
+    pub fn call_method(&mut self, of: Val, method: Method, plain: &[Val], named: &[(Vec<u8>, Val)]) -> Out<Val> {
+        if method == Method::Refused {
+            return unsupported(b"this method of a value");
+        }
+        let mut args = plain.to_vec();
+        if !named.is_empty() && method != Method::Format {
+            // Only these have parameters with names.
+            let names: &[&[u8]] = match method {
+                Method::Split | Method::RightSplit => &[b"sep", b"maxsplit"],
+                Method::SplitLines => &[b"keepends"],
+                _ => return failed(b"a method gets a named argument that it doesn't have"),
+            };
+            args.resize(names.len().max(plain.len()), Val::Missing);
+            for (name, val) in named {
+                let mut is_known = false;
+                for (i, &own) in names.iter().enumerate() {
+                    if *own == **name && i >= plain.len() {
+                        if let Some(place) = args.get_mut(i) {
+                            *place = *val;
+                            is_known = true;
+                        }
+                    }
+                }
+                if !is_known {
+                    return failed(b"a method gets a named argument that it doesn't have");
+                }
+            }
+        }
+        match of {
+            Val::Text(text) => {
+                let (fewest, highest) = match method {
+                    Method::StartsWith | Method::EndsWith | Method::Find | Method::RightFind | Method::Count => (1, 3),
+                    Method::Replace => (2, 3),
+                    Method::Split | Method::RightSplit => (0, 2),
+                    Method::Strip | Method::LeftStrip | Method::RightStrip | Method::SplitLines => (0, 1),
+                    Method::Join | Method::Partition | Method::RightPartition | Method::RemovePrefix | Method::RemoveSuffix => (1, 1),
+                    Method::Format => (0, usize::MAX),
+                    _ => (0, 0),
+                };
+                if args.len() < fewest || args.len() > highest {
+                    return failed(b"a method gets another number of arguments than it takes");
+                }
+                if method == Method::Format { self.formatted(text, plain, named) } else { self.of_text(text, method, &args) }
+            }
+            Val::Dict(own) => self.of_dict(own, method, &args),
+            Val::List(own) | Val::Tuple(own) => self.of_list(of, own, method, &args),
+            _ => failed(b"a method of a value that has none"),
+        }
+    }
+
+    fn needed(&self, args: &[Val], at: usize) -> Out<Piece> {
+        match argument(args, at) { Val::Text(own) => Ok(own), _ => failed(b"a method needs a text") }
+    }
+
+    fn parts(&mut self, of: Piece, parts: Parts) -> Out<Val> {
+        let mut own: Vec<Val> = Vec::new();
+        for (start, end) in parts {
+            own.push(Val::Text(self.within(of, start, end)));
+        }
+        self.list(own)
+    }
+
+    /// The part of a text that `startswith` and the like look at, and how many characters lie in front of it. None if the
+    /// place where it starts lies behind the end.
+    fn window(&mut self, text: Piece, from: Val, to: Val) -> Out<Option<Piece>> {
+        if matches!(from, Val::Missing | Val::None) && matches!(to, Val::Missing | Val::None) {
+            return Ok(Some(text));
+        }
+        let none = |val: Val| if val == Val::Missing { Val::None } else { val };
+        let count = signed(self.length(Val::Text(text))?);
+        let start = match none(from) { Val::None => 0, Val::Int(own) => if own < 0 { own.saturating_add(count).max(0) } else { own }, _ => return failed(b"a place in a text that isn't a number") };
+        let Val::Text(own) = self.cut(Val::Text(text), none(from), none(to), Val::None)? else { return Ok(None) };
+        let end = match none(to) { Val::Int(own) => if own < 0 { own.saturating_add(count).max(0) } else { own.min(count) }, _ => count };
+        if start > end || start > count {
+            return Ok(None);
+        }
+        Ok(Some(own))
+    }
+
+    fn of_text(&mut self, text: Piece, method: Method, args: &[Val]) -> Out<Val> {
+        self.read(text.end.saturating_sub(text.start).saturating_add(16))?;
+        match method {
+            Method::Strip => return self.stripped(text, argument(args, 0), true, true),
+            Method::LeftStrip => return self.stripped(text, argument(args, 0), true, false),
+            Method::RightStrip => return self.stripped(text, argument(args, 0), false, true),
+            Method::Split | Method::RightSplit => {
+                let most = most(argument(args, 1))?;
+                let from_right = method == Method::RightSplit;
+                let parts = match argument(args, 0) {
+                    Val::Missing | Val::None => split_space(self.bytes(text), most, from_right),
+                    Val::Text(at) => {
+                        if at.start >= at.end {
+                            return failed(b"split at an empty text");
+                        }
+                        self.search(text, at)?;
+                        split(self.bytes(text), self.bytes(at), most, from_right)
+                    }
+                    _ => return failed(b"split at what isn't a text"),
+                };
+                return self.parts(text, parts);
+            }
+            Method::SplitLines => {
+                let parts = lines(self.bytes(text), self.truth(argument(args, 0)));
+                return self.parts(text, parts);
+            }
+            Method::StartsWith | Method::EndsWith => {
+                let Some(own) = self.window(text, argument(args, 1), argument(args, 2))? else { return Ok(Val::Bool(false)) };
+                let mut each: Vec<Val> = Vec::new();
+                match argument(args, 0) {
+                    Val::Tuple(items) => each.extend_from_slice(self.items(items)),
+                    other => each.push(other),
+                }
+                for i in 0..each.len() {
+                    let what = self.needed(&each, i)?;
+                    let (bytes, what) = (self.bytes(own), self.bytes(what));
+                    if if method == Method::StartsWith { bytes.starts_with(what) } else { bytes.ends_with(what) } {
+                        return Ok(Val::Bool(true));
+                    }
+                }
+                return Ok(Val::Bool(false));
+            }
+            Method::Lower => return self.in_case(text, Case::Lower),
+            Method::Upper => return self.in_case(text, Case::Upper),
+            Method::Capitalize => return self.in_case(text, Case::Capitalize),
+            Method::Title => return self.in_case(text, Case::Title),
+            Method::Replace => {
+                let (old, mut new) = (self.needed(args, 0)?, self.needed(args, 1)?);
+                let most = most(argument(args, 2))?;
+                if text.safe {
+                    new = self.escaped(new)?;
+                }
+                let own = self.replaced(text, old, new, most)?;
+                return Ok(Val::Text(Piece { buffer: own.buffer, start: own.start, end: own.end, safe: text.safe }));
+            }
+            Method::Join => {
+                if text.safe {
+                    return unsupported(b"join of a text that is marked as safe");
+                }
+                let items = self.all(argument(args, 0))?;
+                for &item in &items {
+                    let Val::Text(_) = item else { return failed(b"join of what aren't texts") };
+                }
+                let items = self.list(items)?;
+                return Ok(Val::Text(self.join(text, items)?));
+            }
+            _ => {}
+        }
+        match method {
+            Method::Find | Method::RightFind | Method::Count => {
+                let what = self.needed(args, 0)?;
+                self.search(text, what)?;
+                let Some(own) = self.window(text, argument(args, 1), argument(args, 2))? else {
+                    return Ok(Val::Int(if method == Method::Count { 0 } else { -1 }));
+                };
+                let (bytes, what) = (self.bytes(own), self.bytes(what));
+                if method == Method::Count {
+                    return Ok(Val::Int(signed(crate::texts::places(bytes, what, usize::MAX).len())));
+                }
+                let found = if method == Method::Find { chars::find(bytes, 0, what) } else { find_last(bytes, bytes.len(), what) };
+                let Some(at) = found else { return Ok(Val::Int(-1)) };
+                Ok(Val::Int(signed(index_of(self.bytes(text), own.start.saturating_sub(text.start).saturating_add(at)))))
+            }
+            Method::Partition | Method::RightPartition => {
+                let at = self.needed(args, 0)?;
+                if at.start >= at.end {
+                    return failed(b"partition at an empty text");
+                }
+                self.search(text, at)?;
+                let (bytes, what) = (self.bytes(text), self.bytes(at));
+                let found = if method == Method::Partition { chars::find(bytes, 0, what) } else { find_last(bytes, bytes.len(), what) };
+                let (whole, size) = (bytes.len(), what.len());
+                let mut own: Vec<Val> = Vec::new();
+                let nothing = Val::Text(Piece { buffer: 0, start: 0, end: 0, safe: text.safe });
+                match found {
+                    Some(place) => {
+                        let next = place.saturating_add(size);
+                        own.push(Val::Text(self.within(text, 0, place)));
+                        own.push(Val::Text(self.within(text, place, next)));
+                        own.push(Val::Text(self.within(text, next, whole)));
+                    }
+                    None => {
+                        if method == Method::RightPartition {
+                            own.push(nothing);
+                            own.push(nothing);
+                        }
+                        own.push(Val::Text(text));
+                        if method == Method::Partition {
+                            own.push(nothing);
+                            own.push(nothing);
+                        }
+                    }
+                }
+                self.tuple(own)
+            }
+            Method::RemovePrefix | Method::RemoveSuffix => {
+                let what = self.needed(args, 0)?;
+                let (bytes, other) = (self.bytes(text), self.bytes(what));
+                let (length, size) = (bytes.len(), other.len());
+                if method == Method::RemovePrefix {
+                    return Ok(Val::Text(if bytes.starts_with(other) { self.within(text, size, length) } else { text }));
+                }
+                Ok(Val::Text(if bytes.ends_with(other) { self.within(text, 0, length.saturating_sub(size)) } else { text }))
+            }
+            Method::IsSpace => Ok(Val::Bool(is_all(self.bytes(text), Sort::Space))),
+            Method::IsLower => Ok(Val::Bool(is_all(self.bytes(text), Sort::Lower))),
+            Method::IsUpper => Ok(Val::Bool(is_all(self.bytes(text), Sort::Upper))),
+            Method::IsDigit => {
+                if !self.bytes(text).is_ascii() {
+                    return unsupported(b"isdigit of a text outside of ASCII");
+                }
+                Ok(Val::Bool(is_all(self.bytes(text), Sort::Digits)))
+            }
+            _ => unsupported(b"this method of a text"),
+        }
+    }
+
+    fn formatted(&mut self, text: Piece, plain: &[Val], named: &[(Vec<u8>, Val)]) -> Out<Val> {
+        if text.safe {
+            return unsupported(b"format of a text that is marked as safe");
+        }
+        let mut ink = Ink::new();
+        for field in fields(self.bytes(text))? {
+            match field {
+                Field::Text(start, end) => self.put(self.within(text, start, end), &mut ink)?,
+                Field::Index(at) => match plain.get(at) {
+                    Some(&own) => self.show(own, &mut ink)?,
+                    None => return failed(b"a format with more fields than arguments"),
+                },
+                Field::Name(start, end) => {
+                    let name = self.bytes(self.within(text, start, end));
+                    let mut found = Val::Missing;
+                    for (own, val) in named {
+                        if **own == *name {
+                            found = *val;
+                        }
+                    }
+                    if found == Val::Missing {
+                        return failed(b"a format with a name that isn't given");
+                    }
+                    self.show(found, &mut ink)?;
+                }
+            }
+        }
+        Ok(Val::Text(self.keep(ink)?))
+    }
+
+    fn of_dict(&mut self, dict: usize, method: Method, args: &[Val]) -> Out<Val> {
+        if method == Method::Get {
+            if args.is_empty() || args.len() > 2 {
+                return failed(b"get takes a key and a default");
+            }
+            let found = self.value(dict, argument(args, 0))?;
+            return Ok(found.unwrap_or(if args.len() == 2 { argument(args, 1) } else { Val::None }));
+        }
+        if !args.is_empty() {
+            return failed(b"a method gets another number of arguments than it takes");
+        }
+        if method == Method::Copy {
+            let own = self.entries(dict).to_vec();
+            return Ok(Val::Dict(self.dict(own)?));
+        }
+        Ok(Val::View(dict, part_of(method)))
+    }
+
+    fn of_list(&mut self, of: Val, list: usize, method: Method, args: &[Val]) -> Out<Val> {
+        if method == Method::Copy {
+            if !args.is_empty() {
+                return failed(b"a method gets another number of arguments than it takes");
+            }
+            let own = self.items(list).to_vec();
+            return self.list(own);
+        }
+        if args.len() != 1 {
+            return if args.len() > 1 && method == Method::Index { unsupported(b"index with places") } else { failed(b"a method gets another number of arguments than it takes") };
+        }
+        let mut count: i64 = 0;
+        for (i, item) in self.all(of)?.into_iter().enumerate() {
+            if self.same(item, argument(args, 0), 0)? {
+                if method == Method::Index {
+                    return Ok(Val::Int(signed(i)));
+                }
+                count = count.saturating_add(1);
+            }
+        }
+        if method == Method::Index { failed(b"index of what isn't in the list") } else { Ok(Val::Int(count)) }
+    }
+}

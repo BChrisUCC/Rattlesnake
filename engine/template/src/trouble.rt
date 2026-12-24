@@ -1,0 +1,112 @@
+//! What can go wrong, and the limits.
+
+/// Bytes of a template.
+pub const MOST_SOURCE: usize = 1 << 20;
+/// Expressions, statements and names' uses that a template may have, together.
+pub const MOST_PARTS: usize = 400_000;
+/// Different names in a template.
+pub const MOST_NAMES: usize = 8192;
+/// How deep blocks, brackets and operators may lie in each other.
+pub const MOST_NESTED: usize = 100;
+/// How deep the parts that are being rendered may lie in each other, macros and loops that call themselves included.
+pub const MOST_DEEP: usize = 400;
+/// How deep the values may lie in each other that are written, compared or taken from the caller.
+pub const MOST_VALUE_DEEP: usize = 100;
+/// Parts that one rendering may run. Reading 16 bytes of text counts as one too.
+pub const MOST_STEPS: usize = 100_000_000;
+/// Bytes that one rendering may give.
+pub const MOST_OUTPUT: usize = 64 << 20;
+/// Bytes that one rendering may keep, its texts and lists together.
+pub const MOST_KEPT: usize = 256 << 20;
+/// Whole numbers in a `range`, as jinja2's sandbox has it.
+pub const MOST_RANGE: usize = 100_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+pub enum Reason {
+    /// The template or a text in the variables isn't UTF-8.
+    NotUtf8,
+    /// The template is over `MOST_SOURCE`, `MOST_PARTS` or `MOST_NAMES`.
+    TooLarge,
+    TooDeep,
+    TooManySteps,
+    TooMuchOutput,
+    TooMuchMemory,
+    /// It isn't the template language.
+    Syntax,
+    /// It is the template language, but this part of it isn't here. `about` names it.
+    Unsupported,
+    /// An operation that its values don't have, such as reading a field of an undefined value.
+    Failed,
+    /// The template called `raise_exception`. `about` is what it said, and may hold text of the messages.
+    Raised,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Drop)]
+pub struct TemplateError {
+    pub reason: Reason,
+    /// The line of the template, from 1, or 0 if it has none.
+    pub line: u32,
+    pub about: Vec<u8>,
+}
+
+pub type Out<T> = Result<T, TemplateError>;
+
+impl TemplateError {
+    pub fn new(reason: Reason, about: &[u8]) -> TemplateError {
+        TemplateError { reason, line: 0, about: about.to_vec() }
+    }
+
+    pub fn at(self, line: u32) -> TemplateError {
+        let line = if self.line == 0 { line } else { self.line };
+        TemplateError { reason: self.reason, line, about: self.about }
+    }
+
+    /// One line that says what is wrong and where.
+    pub fn message(&self) -> Vec<u8> {
+        let what: &[u8] = match self.reason {
+            Reason::NotUtf8 => b"not UTF-8",
+            Reason::TooLarge => b"the template is too large",
+            Reason::TooDeep => b"nested too deeply",
+            Reason::TooManySteps => b"the template runs too long",
+            Reason::TooMuchOutput => b"the template writes too much",
+            Reason::TooMuchMemory => b"the template keeps too much",
+            Reason::Syntax => b"template syntax",
+            Reason::Unsupported => b"the template needs a feature that isn't supported",
+            Reason::Failed => b"the template failed",
+            Reason::Raised => b"the template refused",
+        };
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(what);
+        if self.line > 0 {
+            out.extend_from_slice(b" (line ");
+            crate::numbers::write_unsigned(self.line as u64, &mut out);
+            out.push(b')');
+        }
+        if !self.about.is_empty() {
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(&self.about);
+        }
+        out
+    }
+}
+
+pub fn failed<T>(about: &[u8]) -> Out<T> {
+    Err(TemplateError::new(Reason::Failed, about))
+}
+
+pub fn unsupported<T>(about: &[u8]) -> Out<T> {
+    Err(TemplateError::new(Reason::Unsupported, about))
+}
+
+pub fn syntax<T>(about: &[u8]) -> Out<T> {
+    Err(TemplateError::new(Reason::Syntax, about))
+}
+
+/// The same with a name after the text.
+pub fn unsupported_name<T>(about: &[u8], name: &[u8]) -> Out<T> {
+    let mut all: Vec<u8> = Vec::new();
+    all.extend_from_slice(about);
+    all.push(b' ');
+    all.extend_from_slice(name);
+    Err(TemplateError { reason: Reason::Unsupported, line: 0, about: all })
+}

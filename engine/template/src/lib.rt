@@ -1,0 +1,79 @@
+//! Reads and renders the chat templates of model files, in the part of Jinja that they use. A template comes from a file and
+//! the messages from the network, so every read is proved to stay in its bytes, and nothing here can panic.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod chars;
+mod dates;
+mod filters;
+mod format;
+mod known;
+mod lexer;
+mod methods;
+mod names;
+mod numbers;
+mod parser;
+mod run;
+mod texts;
+mod tree;
+mod trouble;
+mod unprintable;
+mod values;
+mod written;
+
+pub use trouble::{Reason, TemplateError};
+pub use values::is_trusted;
+
+use json::Value;
+
+/// A template that was read and checked once, and can be rendered any number of times.
+#[derive(Clone, Debug, Drop)]
+pub struct Template {
+    tree: tree::Tree,
+}
+
+/// What a template gives.
+#[derive(Clone, PartialEq, Eq, Debug, Drop)]
+pub struct Rendered {
+    /// UTF-8.
+    pub text: Vec<u8>,
+    /// The start and end of each part of `text` that comes from the variables, in order and without touching each other.
+    pub untrusted: Vec<(usize, usize)>,
+}
+
+impl Template {
+    /// Reads a template. What it uses that isn't here is refused by name now, not while it is rendered.
+    pub fn compile(source: &[u8]) -> Result<Template, TemplateError> {
+        Ok(Template { tree: parser::parse(source)? })
+    }
+
+    /// Renders the template with an object of variables, such as `messages` and `tools`. `now` is the local time in seconds after
+    /// 1970 began, for `strftime_now`. The texts of variables whose names end in `_token` count as the template's, so fill those
+    /// only from the model file. Every other text counts as untrusted, also in JSON. Numbers and `true` or `false` aren't marked.
+    pub fn render(&self, vars: &Value, now: i64) -> Result<Rendered, TemplateError> {
+        let ink = run::render(&self.tree, vars, now)?;
+        let untrusted = parts(&ink.user);
+        Ok(Rendered { text: ink.bytes, untrusted })
+    }
+}
+
+/// The runs of bytes that are the caller's.
+fn parts(user: &[bool]) -> Vec<(usize, usize)> {
+    let mut own: Vec<(usize, usize)> = Vec::new();
+    let mut start: usize = 0;
+    let mut is_open = false;
+    for (i, &is_user) in user.iter().enumerate() {
+        if is_user && !is_open {
+            start = i;
+        }
+        if !is_user && is_open {
+            own.push((start, i));
+        }
+        is_open = is_user;
+    }
+    if is_open {
+        own.push((start, user.len()));
+    }
+    own
+}

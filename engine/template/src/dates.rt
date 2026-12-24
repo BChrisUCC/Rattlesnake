@@ -1,0 +1,167 @@
+//! Python's `strftime` for a time that the caller gives.
+
+use crate::numbers::{write_padded, write_unsigned};
+use crate::trouble::{Out, failed, unsupported_name};
+
+const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+const MONTHS: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Drop)]
+struct Moment {
+    year: u64,
+    /// From 0.
+    month: u64,
+    /// From 1.
+    day: u64,
+    /// From 1.
+    day_of_year: u64,
+    /// From Sunday.
+    weekday: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+}
+
+fn is_leap(year: u64) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn days_of(month: u64, year: u64) -> u64 {
+    match month { 3 | 5 | 8 | 10 => 30, 1 => if is_leap(year) { 29 } else { 28 }, _ => 31 }
+}
+
+/// The time so many seconds after 1970 began, in the years 1970 to 9999.
+fn moment(now: i64) -> Option<Moment> {
+    if now < 0 || now >= 253_402_300_800 {
+        return None;
+    }
+    let seconds = now as u64;
+    let days = seconds / 86400;
+    let rest = seconds % 86400;
+    let mut left = days;
+    let mut year: u64 = 1970;
+    while year < 10000 {
+        let length = if is_leap(year) { 366 } else { 365 };
+        if left < length {
+            break;
+        }
+        left -= length;
+        year += 1;
+    }
+    let day_of_year = left.saturating_add(1);
+    let mut month: u64 = 0;
+    while month < 11 {
+        let length = days_of(month, year);
+        if left < length {
+            break;
+        }
+        left -= length;
+        month += 1;
+    }
+    Some(Moment {
+        year, month, day: left.saturating_add(1), day_of_year, weekday: days.saturating_add(4) % 7, hour: rest / 3600,
+        minute: rest / 60 % 60, second: rest % 60,
+    })
+}
+
+/// Refuses a format with a code that isn't here.
+pub fn check(format: &[u8]) -> Out<()> {
+    match write(format, 0) { Ok(_) => Ok(()), Err(trouble) => Err(trouble) }
+}
+
+pub fn write(format: &[u8], now: i64) -> Out<Vec<u8>> {
+    let Some(own) = moment(now) else { return failed(b"a time outside of the years 1970 to 9999") };
+    let mut out: Vec<u8> = Vec::new();
+    let mut at: usize = 0;
+    while at < format.len() {
+        let byte = format.get(at).copied().unwrap_or(0);
+        at += 1;
+        if byte != b'%' {
+            out.push(byte);
+            continue;
+        }
+        let mut code = format.get(at).copied().unwrap_or(0);
+        let is_short = code == b'-';
+        if is_short {
+            at = at.saturating_add(1);
+            code = format.get(at).copied().unwrap_or(0);
+        }
+        at = at.saturating_add(1);
+        let is_known = code != 0 && (!is_short || matches!(code, b'd' | b'm' | b'H' | b'I' | b'M' | b'S' | b'j' | b'y' | b'e'));
+        if !is_known || !one(code, is_short, &own, &mut out) {
+            let mut name: Vec<u8> = Vec::new();
+            name.push(b'%');
+            if is_short {
+                name.push(b'-');
+            }
+            if code >= 32 && code < 127 {
+                name.push(code);
+            }
+            return unsupported_name(b"the time format", &name);
+        }
+    }
+    Ok(out)
+}
+
+fn put(number: u64, digits: usize, is_short: bool, out: &mut Vec<u8>) {
+    if is_short { write_unsigned(number, out) } else { write_padded(number, digits, out) }
+}
+
+fn put_all(codes: &[u8], own: &Moment, out: &mut Vec<u8>) {
+    for &code in codes {
+        if code.is_ascii_alphabetic() {
+            simple(code, false, own, out);
+        } else {
+            out.push(code);
+        }
+    }
+}
+
+fn one(code: u8, is_short: bool, own: &Moment, out: &mut Vec<u8>) -> bool {
+    match code {
+        b'F' => put_all(b"Y-m-d", own, out),
+        b'T' => put_all(b"H:M:S", own, out),
+        b'D' => put_all(b"m/d/y", own, out),
+        b'R' => put_all(b"H:M", own, out),
+        _ => return simple(code, is_short, own, out),
+    }
+    true
+}
+
+fn simple(code: u8, is_short: bool, own: &Moment, out: &mut Vec<u8>) -> bool {
+    let weekday = DAYS.get(own.weekday as usize).copied().unwrap_or("").as_bytes();
+    let month = MONTHS.get(own.month as usize).copied().unwrap_or("").as_bytes();
+    let hour = if own.hour % 12 == 0 { 12 } else { own.hour % 12 };
+    match code {
+        b'%' => out.push(b'%'),
+        b'Y' => write_unsigned(own.year, out),
+        b'y' => put(own.year % 100, 2, is_short, out),
+        b'm' => put(own.month.saturating_add(1), 2, is_short, out),
+        b'd' => put(own.day, 2, is_short, out),
+        b'e' => {
+            if own.day < 10 && !is_short {
+                out.push(b' ');
+            }
+            write_unsigned(own.day, out);
+        }
+        b'j' => put(own.day_of_year, 3, is_short, out),
+        b'H' => put(own.hour, 2, is_short, out),
+        b'I' => put(hour, 2, is_short, out),
+        b'M' => put(own.minute, 2, is_short, out),
+        b'S' => put(own.second, 2, is_short, out),
+        b'p' => out.extend_from_slice(if own.hour < 12 { b"AM" } else { b"PM" }),
+        b'f' => out.extend_from_slice(b"000000"),
+        b'z' | b'Z' => {}
+        b'w' => write_unsigned(own.weekday, out),
+        b'u' => write_unsigned(if own.weekday == 0 { 7 } else { own.weekday }, out),
+        b'A' => out.extend_from_slice(weekday),
+        b'a' => out.extend_from_slice(weekday.get(0..3).unwrap_or(&[])),
+        b'B' => out.extend_from_slice(month),
+        b'b' | b'h' => out.extend_from_slice(month.get(0..3).unwrap_or(&[])),
+        _ => return false,
+    }
+    true
+}
