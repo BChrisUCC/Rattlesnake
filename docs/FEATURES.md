@@ -1,37 +1,37 @@
 # Every feature of inference engines
 
-What the engines of others can do, and where Rattlesnake stands. As of 2026-12-23. This is the list that further work follows.
+What the engines of others can do, and where Rattlesnake stands. As of 2026-12-24. This is the list that further work follows.
 
 It comes from reading the descriptions of the 36 engines named in the tables. None of them was tried, and an engine without a name in a row can still have the feature. The state of Rattlesnake comes from its own code and checks.
 
-The rule stays: a field works and has a check, or it is refused with a clear message. None is ignored silently. Still open: fields that the server doesn't know are ignored (step 1 at the end).
+The rule stays: a field works and has a check, or it is refused with a clear message. None is ignored silently. Since 2026-12-24 a field that the server doesn't know is refused too.
 
 | State | Features | Meaning |
 |---|---|---|
-| Works | 82 | Here |
-| Partly | 10 | A part is here, the note says which |
-| Missing | 209 | Could be built |
-| Dropped | 4 | The owner decided against models that guess ahead on 2026-12-22, and asked for them on 2026-12-24. 7.7, 7.8, 7.10 and 7.11 weren't judged again |
+| Works | 139 | Here |
+| Partly | 14 | A part is here, the note says which |
+| Missing | 149 | Could be built |
+| Dropped | 3 | The owner decided against models that guess ahead on 2026-12-22, and asked for them on 2026-12-24. 7.7, 7.8, 7.10 and 7.11 weren't judged again |
 | Doesn't fit | 17 | Needs other hardware, several computers or another system than the specification names |
 
 ## Order of work
 A proposal. "Partly" and "Missing" features have the number of their group in the tables.
 
-| Group | What | Features | Why there |
-|---|---|---|---|
-| 1 | Fixed answer shapes | 7 | Many programs ask for JSON, it is refused today, and the grammar part for it exists |
-| 2 | Small request settings | 47 | Each is small, and most need no new math |
-| 3 | Chats on disk | 10 | Chats survive a restart since 2026-12-23. The rest is about sharing and choosing files |
-| 4 | Loading and switching models | 20 | Three models, and changing between them needs a restart |
-| 5 | Several requests at once | 11 | The largest change to the engine. Helps only when several programs ask at once |
-| 6 | Pictures, sound and embeddings | 20 | A new part for each model. Embeddings need a further model |
-| 7 | More models and formats | 28 | One at a time, each with the full accuracy checks |
-| 8 | Watching and running it | 18 | Useful once other people or computers use it |
-| 9 | Apps and tools | 22 | Not part of the engine itself. Other programs already do much of it |
-| 10 | Adapters | 8 | Only useful with adapters made for these three models, which nobody has looked for yet |
-| 11 | Speed trials | 27 | Beside the rest. Each stays only if it measures faster |
+| Group | What | Partly or missing | State | Why there |
+|---|---|---|---|---|
+| 1 | Fixed answer shapes | 2 | Done, but for some schema limits and grammar kinds | Many programs ask for JSON, and the grammar part for it existed |
+| 2 | Small request settings | 10 | Done, but for a few | Each is small, and most need no new math |
+| 3 | Chats on disk | 3 | Done, but for some | Chats survive a restart since 2026-12-23. The rest is about sharing and choosing files |
+| 4 | Loading and switching models | 14 | Partly | Three models, and changing between them needed a restart |
+| 5 | Several requests at once | 11 | Not begun | The largest change to the engine. Helps only when several programs ask at once |
+| 6 | Pictures, sound and embeddings | 20 | Not begun, but for the picture reader | A new part for each model. Embeddings need a further model |
+| 7 | More models and formats | 28 | Not begun | One at a time, each with the full accuracy checks |
+| 8 | Watching and running it | 17 | Not begun | Useful once other people or computers use it |
+| 9 | Apps and tools | 22 | Not begun | Not part of the engine itself. Other programs already do much of it |
+| 10 | Adapters | 8 | Not begun | Only useful with adapters made for these three models, which nobody has looked for yet |
+| 11 | Speed trials | 26 | Not begun | Beside the rest. Each stays only if it measures faster |
 
-`PROMPT.md` leaves out several of these today (free JSON answers, several answers at once, chats on disk, pictures, LoRA, formats other than GGUF, access from other computers). They need the owner's yes before they are built.
+`PROMPT.md` leaves out several of these today (several answers written at once, pictures, LoRA, formats other than GGUF, access from other computers). Several requests at once and pictures are planned. The others need the owner's yes before they are built.
 
 
 ## 1. Models it can run
@@ -88,10 +88,10 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 3.2 | Loading straight from the drive past Linux's cache (direct I/O) | llama.cpp | Missing | 11 |  |
 | 3.3 | Weights mapped into memory (`mmap`) | llama.cpp, KoboldCpp, Ollama, Frink | Missing | 4 | Weights are read into RAM. Mapping would only help restarts |
 | 3.4 | Locking memory so that it never swaps | llama.cpp, KoboldCpp, Ollama | Works |  |  |
-| 3.5 | A warm-up pass at start | llama.cpp, vLLM, SGLang | Missing | 2 |  |
+| 3.5 | A warm-up pass at start | llama.cpp, vLLM, SGLang | Works |  | `--no-warmup` leaves it out |
 | 3.6 | Download by name from Hugging Face or a URL | llama.cpp, Ollama, LM Studio, vLLM, Strata, LocalAI | Missing | 4 | The server never opens a connection to outside today |
 | 3.7 | Downloads that continue, with a checksum | Strata, Ollama, LM Studio | Missing | 4 |  |
-| 3.8 | Local list of models, with deleting | llama.cpp, Ollama, LM Studio | Missing | 4 |  |
+| 3.8 | Local list of models, with deleting | llama.cpp, Ollama, LM Studio | Partly | 4 | `GET /models` lists those of the `--models` file. No deleting |
 | 3.9 | Loading from cloud storage (S3 and others) | vLLM, SGLang | Doesn't fit |  | For data centers |
 | 3.10 | Loading from another machine's cards | vLLM, SGLang | Doesn't fit |  | For data centers |
 | 3.11 | Weights that stay on the card between restarts | vLLM | Missing | 4 |  |
@@ -114,8 +114,8 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 4.9 | A limit on the RAM it takes | Strata, Basalt | Works |  | `--ram-gib` |
 | 4.10 | Earlier tokens' keys and values partly in RAM | Strata, SGLang | Missing | 11 |  |
 | 4.11 | Memory for the context that grows when needed | Strata, Basalt, vLLM | Partly | 4 | On the 3060 Ti with Qwen4 and NemoChonk, whose experts have it until then. The P100 and Muse Glimmer reserve the whole context |
-| 4.12 | Giving card memory back while running | Strata, Basalt | Missing | 4 |  |
-| 4.13 | Sleep when idle, and wake on a request | llama.cpp, vLLM, Ollama | Missing | 4 |  |
+| 4.12 | Giving card memory back while running | Strata, Basalt | Works |  | With `--models`, by unloading the model |
+| 4.13 | Sleep when idle, and wake on a request | llama.cpp, vLLM, Ollama | Works |  | With `--models` and `--unload-after` |
 | 4.14 | Large token tables read from the drive row by row | llama.cpp | Works |  |  |
 | 4.15 | Layers streamed one at a time through a small card | AirLLM | Missing | 11 | Very slow |
 | 4.16 | Only the active neurons on the card | PowerInfer | Doesn't fit |  | Needs models with ReLU |
@@ -130,13 +130,13 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 5.2 | Several chats kept in RAM | llama.cpp, Strata, Basalt, KoboldCpp, oMLX | Works |  |  |
 | 5.3 | Return points for recurrent models | llama.cpp, Strata, SGLang | Works |  | At the end of each prompt, about every 8,192 tokens, and where a prompt parts from an earlier one after 1,024 shared tokens or more |
 | 5.4 | The oldest chat goes first when room is short | llama.cpp, vLLM, SGLang | Works |  |  |
-| 5.5 | Other orders of removal (by use, by priority) | SGLang, TensorRT-LLM, LMCache | Missing | 3 |  |
-| 5.6 | The user marks what to keep (`cache_control`) | vLLM, SGLang, Dynamo | Missing | 3 | Ignored today, since the reuse is automatic |
-| 5.7 | A separate cache for each client (`cache_salt`) | vLLM, SGLang, TensorRT-LLM | Missing | 3 |  |
+| 5.5 | Other orders of removal (by use, by priority) | SGLang, TensorRT-LLM, LMCache | Partly | 3 | By use: `--cache-order fewest`. No priorities |
+| 5.6 | The user marks what to keep (`cache_control`) | vLLM, SGLang, Dynamo | Works |  | Also `prompt_cache_retention` |
+| 5.7 | A separate cache for each client (`cache_salt`) | vLLM, SGLang, TensorRT-LLM | Works |  |  |
 | 5.8 | Chats on disk, that survive a restart | llama.cpp, ExLlamaV3, Basalt, KTransformers, oMLX, LMCache | Works |  | `--cache-disk`, `--cache-disk-gib`, only on the cards. `tools/check_disk.py` passes with all three models |
-| 5.9 | Saving, loading and deleting a chat by request | llama.cpp | Missing | 3 |  |
-| 5.10 | Emptying the cache by request | vLLM, SGLang | Missing | 3 |  |
-| 5.11 | A prompt saved as a file for later (`--prompt-cache`) | llama.cpp, MLX-LM | Partly | 3 | `--cache-disk` keeps prompts by itself. A file can't be chosen |
+| 5.9 | Saving, loading and deleting a chat by request | llama.cpp | Works |  | `--save-chats`, `/slots/0?action=save`, `restore` and `erase`, `GET` and `DELETE /chats` |
+| 5.10 | Emptying the cache by request | vLLM, SGLang | Works |  | `/slots/0?action=erase`, `/reset_prefix_cache` |
+| 5.11 | A prompt saved as a file for later (`--prompt-cache`) | llama.cpp, MLX-LM | Works |  | With `-p` or `-f` |
 | 5.12 | Encrypted chats on disk | Basalt | Missing | 3 |  |
 | 5.13 | Parts in the middle of a prompt reused | llama.cpp, LMCache | Missing | 11 | Can't be exact with recurrent layers |
 | 5.14 | Dropping the oldest text when the context is full | llama.cpp, KoboldCpp, MLX-LM | Missing | 3 | The answer ends today |
@@ -173,7 +173,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 7.1 | Guesses from earlier text (n-gram) | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, Basalt | Works |  | `--draft ngram`, on in the run script of Muse Glimmer |
 | 7.2 | Guess length that adapts | llama.cpp, Strata, Infernix, Basalt | Works |  |  |
 | 7.3 | Guesses from other requests and from saved files | llama.cpp, vLLM | Missing | 11 |  |
-| 7.4 | Guesses while a grammar limits the answer | llama.cpp, vLLM, Frink | Missing | 11 | Paused today |
+| 7.4 | Guesses while a grammar limits the answer | llama.cpp, vLLM, Frink | Works |  | `tools/check_shapes.py` also with `--draft model` |
 | 7.5 | Guesses that keep the same odds when drawing at random | llama.cpp, vLLM, SGLang, Strata | Works |  | A guess counts only if it is what would be drawn |
 | 7.6 | Counts of guesses that were right | llama.cpp, vLLM, SGLang, Basalt | Works |  | In `/metrics` |
 | 7.7 | A small second model | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, LM Studio | Dropped |  |  |
@@ -188,69 +188,69 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 |---|---|---|---|---|---|
 | 8.1 | `temperature`, `top_k`, `top_p`, `min_p`, `seed` | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Ollama | Works |  |  |
 | 8.2 | Repetition, presence and frequency penalties | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Ollama | Works |  |  |
-| 8.3 | How far back the penalty looks (`repeat_last_n`) | llama.cpp, KoboldCpp, Ollama, ExLlamaV3 | Missing | 2 |  |
+| 8.3 | How far back the penalty looks (`repeat_last_n`) | llama.cpp, KoboldCpp, Ollama, ExLlamaV3 | Works |  |  |
 | 8.4 | `logit_bias` | llama.cpp, vLLM, SGLang, KoboldCpp, ExLlamaV3 | Works |  |  |
 | 8.5 | The model's own recommended settings | llama.cpp, vLLM, MLX-LM, Ollama | Works |  | From the GGUF |
-| 8.6 | Typical sampling (`typical_p`) | llama.cpp, KoboldCpp, ExLlamaV3, Aphrodite | Missing | 2 |  |
-| 8.7 | `top_n_sigma` | llama.cpp, KoboldCpp | Missing | 2 |  |
+| 8.6 | Typical sampling (`typical_p`) | llama.cpp, KoboldCpp, ExLlamaV3, Aphrodite | Works |  |  |
+| 8.7 | `top_n_sigma` | llama.cpp, KoboldCpp | Works |  |  |
 | 8.8 | `top_a` | KoboldCpp, Aphrodite | Missing | 2 |  |
 | 8.9 | Tail-free sampling | KoboldCpp, Aphrodite | Missing | 2 |  |
-| 8.10 | XTC | llama.cpp, KoboldCpp, ExLlamaV3, Aphrodite | Missing | 2 |  |
-| 8.11 | DRY (against repeated phrases) | llama.cpp, KoboldCpp, ExLlamaV3, Aphrodite | Missing | 2 |  |
-| 8.12 | Adaptive-p | llama.cpp, ExLlamaV3, KoboldCpp | Missing | 2 |  |
-| 8.13 | Changing temperature (`dynatemp`) | llama.cpp, KoboldCpp, ExLlamaV3, Aphrodite | Missing | 2 |  |
+| 8.10 | XTC | llama.cpp, KoboldCpp, ExLlamaV3, Aphrodite | Works |  |  |
+| 8.11 | DRY (against repeated phrases) | llama.cpp, KoboldCpp, ExLlamaV3, Aphrodite | Works |  |  |
+| 8.12 | Adaptive-p | llama.cpp, ExLlamaV3, KoboldCpp | Works |  |  |
+| 8.13 | Changing temperature (`dynatemp`) | llama.cpp, KoboldCpp, ExLlamaV3, Aphrodite | Works |  |  |
 | 8.14 | Smoothing curves | KoboldCpp, ExLlamaV3, Aphrodite | Missing | 2 |  |
-| 8.15 | Mirostat 1 and 2 | llama.cpp, KoboldCpp, Ollama, Aphrodite | Missing | 2 |  |
+| 8.15 | Mirostat 1 and 2 | llama.cpp, KoboldCpp, Ollama, Aphrodite | Works |  |  |
 | 8.16 | Epsilon and eta cutoffs | Aphrodite | Missing | 2 |  |
-| 8.17 | Order of the samplers | llama.cpp, KoboldCpp, ExLlamaV3 | Missing | 2 |  |
-| 8.18 | At least N tokens (`min_tokens`) | vLLM, SGLang, TensorRT-LLM, ExLlamaV3 | Missing | 2 |  |
-| 8.19 | Going on after the end token (`ignore_eos`) | llama.cpp, vLLM, SGLang | Missing | 2 | Useful for speed tests |
+| 8.17 | Order of the samplers | llama.cpp, KoboldCpp, ExLlamaV3 | Works |  | `samplers` |
+| 8.18 | At least N tokens (`min_tokens`) | vLLM, SGLang, TensorRT-LLM, ExLlamaV3 | Works |  |  |
+| 8.19 | Going on after the end token (`ignore_eos`) | llama.cpp, vLLM, SGLang | Works |  |  |
 | 8.20 | Stop texts | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Ollama | Works |  |  |
-| 8.21 | Stop at token numbers | vLLM, SGLang, TensorRT-LLM | Missing | 2 |  |
-| 8.22 | Stop text left in the answer | vLLM, SGLang, TensorRT-LLM | Missing | 2 |  |
-| 8.23 | Banned words and tokens | vLLM, TensorRT-LLM, ExLlamaV3, KoboldCpp | Missing | 2 |  |
-| 8.24 | Only listed tokens allowed | vLLM, ExLlamaV3 | Missing | 2 |  |
-| 8.25 | Other settings for thoughts than for the answer | Basalt, vLLM | Missing | 2 |  |
+| 8.21 | Stop at token numbers | vLLM, SGLang, TensorRT-LLM | Works |  | `stop_token_ids` |
+| 8.22 | Stop text left in the answer | vLLM, SGLang, TensorRT-LLM | Works |  | `include_stop_str_in_output` |
+| 8.23 | Banned words and tokens | vLLM, TensorRT-LLM, ExLlamaV3, KoboldCpp | Works |  | `bad_words`, `banned_tokens` |
+| 8.24 | Only listed tokens allowed | vLLM, ExLlamaV3 | Works |  | `allowed_token_ids` |
+| 8.25 | Other settings for thoughts than for the answer | Basalt, vLLM | Works |  | `thinking_sampling` |
 | 8.26 | Guidance with a second prompt (CFG) | KoboldCpp, TextGen | Missing | 11 | Twice the work |
-| 8.27 | Repairing a token cut in two at the end of a prompt | ExLlamaV3 | Missing | 2 |  |
-| 8.28 | Stopping an answer that repeats itself | vLLM, Basalt, ExLlamaV3 | Missing | 2 |  |
+| 8.27 | Repairing a token cut in two at the end of a prompt | ExLlamaV3 | Works |  | `token_healing` |
+| 8.28 | Stopping an answer that repeats itself | vLLM, Basalt, ExLlamaV3 | Works |  | `repetition_detection` |
 | 8.29 | Own code that changes the odds | vLLM, SGLang, TensorRT-LLM, MLX-LM | Missing | 11 |  |
 | 8.30 | Named sets of settings | Ollama, LM Studio, TextGen, LocalAI | Missing | 9 |  |
 | 8.31 | Watermarks | vLLM, SGLang, TensorRT-LLM, TGI | Missing | 11 |  |
-| 8.32 | Best of several answers (`best_of`) | vLLM, llama.cpp | Missing | 2 |  |
+| 8.32 | Best of several answers (`best_of`) | vLLM, llama.cpp | Works |  | `best_of`, not as a stream |
 | 8.33 | Beam search | vLLM, TensorRT-LLM, CTranslate2 | Missing | 5 |  |
-| 8.34 | Same input, same answer | llama.cpp, Strata, Basalt, vLLM | Partly | 2 | Same bits on the same path. Not promised after the cache state changes |
+| 8.34 | Same input, same answer | llama.cpp, Strata, Basalt, vLLM | Partly | 2 | The same seed gives the same text, but the CPU and the cards round differently, so it depends on where the experts lie |
 
 ## 9. What comes back with an answer
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
 | 9.1 | Odds of written tokens (`logprobs`) | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp | Works |  |  |
-| 9.2 | Odds of thoughts | vLLM, SGLang | Missing | 2 |  |
-| 9.3 | Odds after the settings changed them | llama.cpp | Missing | 2 |  |
-| 9.4 | Odds of the prompt's tokens | vLLM, SGLang, TensorRT-LLM | Missing | 2 |  |
-| 9.5 | Prompt repeated in the answer (`echo`) | vLLM, SGLang, llama.cpp | Missing | 2 |  |
-| 9.6 | Token numbers in the answer | llama.cpp, vLLM, SGLang | Missing | 2 |  |
+| 9.2 | Odds of thoughts | vLLM, SGLang | Works |  | `thinking_logprobs` |
+| 9.3 | Odds after the settings changed them | llama.cpp | Works |  | `post_sampling_probs` |
+| 9.4 | Odds of the prompt's tokens | vLLM, SGLang, TensorRT-LLM | Works |  | `prompt_logprobs` |
+| 9.5 | Prompt repeated in the answer (`echo`) | vLLM, SGLang, llama.cpp | Works |  |  |
+| 9.6 | Token numbers in the answer | llama.cpp, vLLM, SGLang | Works |  | `return_token_ids` |
 | 9.7 | Raw scores or inner states | vLLM, SGLang, TensorRT-LLM | Missing | 11 |  |
-| 9.8 | Speeds of each request (`timings`) | llama.cpp, Ollama, KoboldCpp, LM Studio | Missing | 2 |  |
+| 9.8 | Speeds of each request (`timings`) | llama.cpp, Ollama, KoboldCpp, LM Studio | Works |  | `timings_per_token` |
 | 9.9 | Token counts, with cached and thought tokens | llama.cpp, vLLM, SGLang | Works |  |  |
-| 9.10 | Progress while a prompt is read | llama.cpp, LM Studio | Missing | 2 |  |
-| 9.11 | Request number in a header | vLLM, SGLang | Missing | 2 |  |
+| 9.10 | Progress while a prompt is read | llama.cpp, LM Studio | Works |  | `return_progress` |
+| 9.11 | Request number in a header | vLLM, SGLang | Works |  | `X-Request-Id` |
 | 9.12 | Answers in a stream | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Ollama, LM Studio | Works |  |  |
 | 9.13 | A broken stream that can be joined again | llama.cpp, Frink | Missing | 2 |  |
-| 9.14 | Choosing which fields come back | llama.cpp | Missing | 2 |  |
+| 9.14 | Choosing which fields come back | llama.cpp | Works |  | `response_fields`, not for a stream |
 
 ## 10. Fixed answer shapes
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
 | 10.1 | Tool arguments that follow a schema | llama.cpp, vLLM, SGLang, ExLlamaV3, Basalt | Works |  | `strict: true` |
-| 10.2 | Any answer as JSON (`json_object`) | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, Ollama, LM Studio | Missing | 1 | Refused today |
-| 10.3 | Any answer by a JSON schema | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, Ollama, LM Studio | Missing | 1 | Refused today |
-| 10.4 | All schema limits (`minLength`, `pattern`, `minItems` and others) | llama.cpp, vLLM, SGLang | Missing | 1 |  |
-| 10.5 | An answer from a list of choices | vLLM, SGLang, Infernix | Missing | 1 |  |
-| 10.6 | Regular expressions | vLLM, SGLang, TensorRT-LLM, ExLlamaV3, Infernix | Missing | 1 |  |
-| 10.7 | Own grammars (GBNF, EBNF, Lark) | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Frink | Missing | 1 |  |
-| 10.8 | Free text with fixed parts inside (structural tags) | vLLM, SGLang, TensorRT-LLM | Missing | 1 |  |
-| 10.9 | The shape only counts after the thoughts | llama.cpp, vLLM, SGLang | Works |  | For tools |
+| 10.2 | Any answer as JSON (`json_object`) | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, Ollama, LM Studio | Works |  | `response_format`, `guided_json_object` |
+| 10.3 | Any answer by a JSON schema | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, Ollama, LM Studio | Works |  | `response_format`, `json_schema`, `guided_json`, `--json-schema` |
+| 10.4 | All schema limits (`minLength`, `pattern`, `minItems` and others) | llama.cpp, vLLM, SGLang | Partly | 1 | `minLength`, `maxLength`, `pattern`, `format` (date, time, uuid, email), number limits and item counts hold. Refused: `not`, `if`, `dependencies`, `multipleOf`, `uniqueItems`, `contains`, `patternProperties`, `propertyNames` |
+| 10.5 | An answer from a list of choices | vLLM, SGLang, Infernix | Works |  | `guided_choice` |
+| 10.6 | Regular expressions | vLLM, SGLang, TensorRT-LLM, ExLlamaV3, Infernix | Works |  | `guided_regex` |
+| 10.7 | Own grammars (GBNF, EBNF, Lark) | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Frink | Partly | 1 | GBNF (`grammar`, `guided_grammar`, `--grammar`). No Lark or EBNF of other engines |
+| 10.8 | Free text with fixed parts inside (structural tags) | vLLM, SGLang, TensorRT-LLM | Works |  | `structural_tag`, with `triggers`; `at_least_one` and `stop_after_first` are refused |
+| 10.9 | The shape only counts after the thoughts | llama.cpp, vLLM, SGLang | Works |  | For tools and fixed shapes |
 
 ## 11. Tools and thoughts
 | Nr. | Feature | Seen in | Here | Group | Note |
@@ -259,14 +259,14 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 11.2 | Must call, may call, named tool, no tool | llama.cpp, vLLM, SGLang | Works |  |  |
 | 11.3 | Several calls at once | llama.cpp, vLLM, SGLang | Works |  |  |
 | 11.4 | Arguments in a stream | llama.cpp, vLLM, SGLang | Works |  |  |
-| 11.5 | Repairing broken calls | Infernix, Ollama | Missing | 2 |  |
+| 11.5 | Repairing broken calls | Infernix, Ollama | Partly | 2 | Calls of tools without `strict` are held so that they can be read (Qwen4, NemoChonk). Nothing is repaired afterwards, and Muse Glimmer's calls aren't held |
 | 11.6 | Tools loaded only when needed | Infernix, vLLM | Missing | 2 |  |
 | 11.7 | Thoughts apart from the answer | llama.cpp, vLLM, SGLang, Ollama, LM Studio | Works |  |  |
 | 11.8 | Thought levels | llama.cpp, vLLM, SGLang, Ollama | Works |  |  |
 | 11.9 | Limit on thoughts | llama.cpp, vLLM, SGLang, Basalt | Works |  |  |
 | 11.10 | A closing sentence when the limit is reached | llama.cpp, vLLM | Works |  | `--think-end`, with a limit of 128 tokens or more |
-| 11.11 | "Answer now" for a running request | llama.cpp, Basalt | Missing | 2 |  |
-| 11.12 | Choice to keep earlier thoughts in the chat | llama.cpp, vLLM, SGLang, Basalt | Missing | 2 | Follows each model's format today |
+| 11.11 | "Answer now" for a running request | llama.cpp, Basalt | Works |  | `POST /v1/chat/completions/control` |
+| 11.12 | Choice to keep earlier thoughts in the chat | llama.cpp, vLLM, SGLang, Basalt | Works |  | `preserve_thinking` |
 | 11.13 | Tools that the server runs itself (web search, code, files) | vLLM, LocalAI, llama.cpp, mistral.rs | Missing | 9 |  |
 | 11.14 | Client for MCP tool servers | LM Studio, llama.cpp, LocalAI, oMLX, mistral.rs | Missing | 9 |  |
 | 11.15 | The engine as an MCP tool server | Strata | Missing | 9 |  |
@@ -278,7 +278,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 12.1 | The three models' own formats | llama.cpp, vLLM, SGLang | Works |  | Written by hand and checked against the template |
 | 12.2 | Any chat template from the file (Jinja) | llama.cpp, vLLM, SGLang, KoboldCpp, LM Studio | Missing | 7 | Needed for many models |
 | 12.3 | Own template file and settings for it | llama.cpp, vLLM, SGLang | Missing | 7 | Only `enable_thinking` today |
-| 12.4 | Seeing the finished prompt (`/apply-template`) | llama.cpp, vLLM | Missing | 2 |  |
+| 12.4 | Seeing the finished prompt (`/apply-template`) | llama.cpp, vLLM | Works |  |  |
 | 12.5 | Going on with a started answer | llama.cpp, vLLM, SGLang | Works |  |  |
 | 12.6 | Plain text without the format | llama.cpp, Ollama | Works |  | `--raw`, `/v1/completions` |
 | 12.7 | Text between two parts (fill in the middle) | llama.cpp, KoboldCpp, Ollama, LM Studio | Missing | 2 | Only for models trained for it |
@@ -289,16 +289,16 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 |---|---|---|---|---|---|
 | 13.1 | OpenAI chat | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, Ollama, LM Studio | Works |  |  |
 | 13.2 | OpenAI completions | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, Ollama, LM Studio | Works |  |  |
-| 13.3 | OpenAI Responses | llama.cpp, vLLM, SGLang, Ollama, LM Studio | Partly | 3 | Without stored answers |
-| 13.4 | Stored answers (`previous_response_id`, get, delete, cancel, background) | vLLM, SGLang, LM Studio | Missing | 3 |  |
+| 13.3 | OpenAI Responses | llama.cpp, vLLM, SGLang, Ollama, LM Studio | Works |  | `conversation` and tools that OpenAI runs itself are refused |
+| 13.4 | Stored answers (`previous_response_id`, get, delete, cancel, background) | vLLM, SGLang, LM Studio | Works |  | Kept in RAM only (`--keep-answers`) |
 | 13.5 | Anthropic messages and token counts | llama.cpp, vLLM, SGLang, Ollama, LM Studio, Basalt | Works |  |  |
 | 13.6 | Splitting text into tokens and back | llama.cpp, vLLM, SGLang, ExLlamaV3, KoboldCpp | Works |  |  |
-| 13.7 | Ollama's form | Ollama, KoboldCpp, LocalAI | Missing | 2 | Some programs only speak this one |
+| 13.7 | Ollama's form | Ollama, KoboldCpp, LocalAI | Works |  | `/api/chat`, `generate`, `tags`, `ps`, `show`, `version`. No pulling, making or deleting of models, and no embeddings |
 | 13.8 | KoboldAI's form | KoboldCpp, ExLlamaV3 | Missing | 2 |  |
 | 13.9 | Batches in files (`/v1/batches`) | vLLM, LocalAI | Missing | 5 |  |
 | 13.10 | Message batches in Anthropic's form | llama.cpp | Missing | 5 |  |
-| 13.11 | Facts about the server and model (`/props`) | llama.cpp, Ollama | Missing | 2 |  |
-| 13.12 | List of running requests (`/slots`) | llama.cpp | Missing | 2 |  |
+| 13.11 | Facts about the server and model (`/props`) | llama.cpp, Ollama | Works |  |  |
+| 13.12 | List of running requests (`/slots`) | llama.cpp | Works |  |  |
 | 13.13 | Conversation that stays open (WebSocket, realtime) | vLLM, LocalAI | Missing | 6 |  |
 | 13.14 | gRPC | vLLM, SGLang, Dynamo | Missing | 8 |  |
 | 13.15 | Prompts as vectors (`prompt_embeds`) | vLLM, SGLang | Missing | 11 |  |
@@ -315,7 +315,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 14.5 | Fair turns | Strata, vLLM, SGLang, Basalt | Missing | 5 |  |
 | 14.6 | Priorities | vLLM, SGLang, TensorRT-LLM, Infernix | Missing | 5 |  |
 | 14.7 | Limit on waiting requests, with a retry time | vLLM, SGLang, TensorRT-LLM, Basalt | Partly | 8 | 32 connections, without a retry time |
-| 14.8 | Time limit for a request | llama.cpp, vLLM, TensorRT-LLM | Missing | 2 |  |
+| 14.8 | Time limit for a request | llama.cpp, vLLM, TensorRT-LLM | Works |  | `t_max_predict_ms`, `max_time` |
 | 14.9 | Slot chosen by the nearest earlier prompt | llama.cpp | Works |  | The longest known start is used |
 | 14.10 | Short decisions from token odds, before other work | Infernix, llama.cpp, Ollama | Missing | 5 |  |
 
@@ -331,7 +331,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 ## 16. Pictures, sound and video
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
-| 16.1 | Pictures in the prompt | llama.cpp, Strata, Basalt, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Ollama, LM Studio, Frink | Missing | 6 | Strata and Basalt do it with models that run here |
+| 16.1 | Pictures in the prompt | llama.cpp, Strata, Basalt, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Ollama, LM Studio, Frink | Missing | 6 | Strata and Basalt do it with models that run here. The PNG and JPEG reader (`engine/pictures`) is built and not used yet |
 | 16.2 | Several picture sizes and limits | llama.cpp, vLLM | Missing | 6 |  |
 | 16.3 | Remembered pictures | vLLM, SGLang, TensorRT-LLM, llama.cpp | Missing | 6 |  |
 | 16.4 | The picture part on another card or the processor | llama.cpp, Strata | Missing | 6 |  |
@@ -360,12 +360,12 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 ## 18. Several models
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
-| 18.1 | Changing the model without a restart | llama.cpp, Ollama, LM Studio, ExLlamaV3, LocalAI, Infernix | Missing | 4 |  |
-| 18.2 | Loading and unloading by request | llama.cpp, Ollama, LM Studio, ExLlamaV3 | Missing | 4 |  |
-| 18.3 | Loading when a request names the model | llama.cpp, Ollama, LM Studio, LocalAI | Missing | 4 |  |
+| 18.1 | Changing the model without a restart | llama.cpp, Ollama, LM Studio, ExLlamaV3, LocalAI, Infernix | Works |  | `--models` |
+| 18.2 | Loading and unloading by request | llama.cpp, Ollama, LM Studio, ExLlamaV3 | Works |  | `/models/load`, `/models/unload` |
+| 18.3 | Loading when a request names the model | llama.cpp, Ollama, LM Studio, LocalAI | Works |  |  |
 | 18.4 | Several models loaded at once | llama.cpp, Ollama, LM Studio, LocalAI | Missing | 4 | Hardly fits: each of the three nearly fills this computer |
-| 18.5 | Unloading after idle time | llama.cpp, Ollama, LM Studio | Missing | 4 |  |
-| 18.6 | Other names for a model | llama.cpp, vLLM, LocalAI | Missing | 2 |  |
+| 18.5 | Unloading after idle time | llama.cpp, Ollama, LM Studio | Works |  | `--unload-after` |
+| 18.6 | Other names for a model | llama.cpp, vLLM, LocalAI | Works |  | `--alias` |
 
 ## 19. Cards and computers
 | Nr. | Feature | Seen in | Here | Group | Note |
@@ -427,7 +427,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 22.7 | Limits on request size and depth | Basalt, Strata | Works |  |  |
 | 22.8 | Limits for each client | KoboldCpp, LocalAI | Missing | 8 |  |
 | 22.9 | Users, roles and quotas | LocalAI | Doesn't fit |  | For one person's computer |
-| 22.10 | Ending cleanly after running answers | vLLM, SGLang, Dynamo | Missing | 8 |  |
+| 22.10 | Ending cleanly after running answers | vLLM, SGLang, Dynamo | Works |  | `--end-after` |
 | 22.11 | Docker image | llama.cpp, vLLM, SGLang, Ollama, LocalAI | Missing | 8 |  |
 | 22.12 | Ready-made downloads and updates | llama.cpp, Ollama, LM Studio, KoboldCpp, Strata | Missing | 8 |  |
 | 22.13 | Proofs of the code that reads files and requests |  | Works |  | No other engine I read has this |
@@ -449,13 +449,15 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 23.12 | Damaged requests and files as a test | llama.cpp | Works |  |  |
 
 ## How the finished parts behave
+The steps below are records of 2026-12-22. What was built on 2026-12-24 (fixed shapes, the smaller settings, saved chats, kept answers, several models and Ollama's form) is described in `README.md` and checked by `tools/check_shapes.py`, `check_requests.py`, `check_chats.py`, `check_answers.py`, `check_router.py` and `check_models.py`. Where a step says that one of these is refused, that no longer holds.
+
 Command line and server, OpenAI's chat and completion forms and Anthropic's messages (whole or streamed), thoughts, tool calls with schemas, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `seed`, stop texts, token counts in answers, `/health`, `/metrics`, `/v1/models`, remembered chats in RAM, drafting by text lookup (`--draft ngram`).
 
 Step 1, done on 2026-12-22 and checked by `tools/check_features.py`:
 - The model stops when a client leaves, also while it waits, while its prompt is read, and in an unstreamed answer. The chat's last mark stays good.
 - A stream opens at once, and sends a comment after every 5 silent seconds.
 - Fields that change an answer and aren't supported are refused, and so are schema limits with `strict: true` that the grammar doesn't enforce (`minLength`, `pattern`, `minItems` and others). Values that change nothing are accepted.
-- Still ignored: `enable_thinking: false` for the two models that always think, and unknown fields.
+- Still ignored: `enable_thinking: false` for the two models that always think. Unknown fields were ignored until 2026-12-24 and are refused now.
 
 Step 2, done on 2026-12-22 and checked by `tools/check_sampling.py` and `tools/check_features.py`:
 - `presence_penalty` and `frequency_penalty` count what was written, thoughts included, and not the prompt. In the terminal: `--presence-penalty`, `--frequency-penalty`.

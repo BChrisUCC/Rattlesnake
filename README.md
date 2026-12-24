@@ -30,12 +30,27 @@ rattlenode -m MODEL-00001-of-00002.gguf -p "What does this do?" -f program.py
 rattlenode -m MODEL-00001-of-00002.gguf --chat
 rattlenode -m MODEL-00001-of-00002.gguf --serve
 ```
-Without `-p` and `-f`, the message comes from a pipe. In a `--chat`, each line is a message (one that ends with `\` goes on in the next line), `/new` begins
+`--models FILE` serves several models (below). Without `-p` and `-f`, the message comes from a pipe. In a `--chat`, each line is a message (one that ends with `\` goes on in the next line), `/new` begins
 another conversation, and `/quit` or Ctrl-D ends it. `--stop TEXT` ends an answer before that text, and `--think-most N` ends the thoughts after N tokens.
 With N from 128 on, the model gets a last sentence there that says it has to answer now. `--think-end TEXT` changes it, and an empty text leaves it out.
 
 The answer goes to standard output, the model's thoughts and the speeds to standard error. `--help` lists all options. The
 important ones are `--backend auto|cuda|cpu`, `--gpu N` for one card only, `--ctx-size`, `--ram-gib` and `--think`.
+
+Newer options:
+
+| Option | |
+|---|---|
+| `--json-schema FILE`, `--grammar FILE` | With `-p` or `-f`: the answer is JSON that fits the schema, or follows the GBNF rules |
+| `--prompt-cache FILE` | With `-p` or `-f`: goes on from the text in this file if the prompt begins with it, and saves the text there |
+| `--save-chats FOLDER`, `--save-chats-gib N` (20) | With `--serve`: clients can save chats under a name |
+| `--cache-order unused\|fewest` | Which chat goes first when the RAM for chats is full |
+| `--keep-answers MIB` (64) | RAM for answers of the Responses form that a client can come back to, 0 for none |
+| `--end-after SECONDS` (30), `--end-with-stdin` | How the server ends |
+| `--alias NAME`, `--no-warmup` | Another name for the model; no short text written at the start |
+| `--repeat-last-n`, `--dry-*`, `--xtc-*`, `--typical-p`, `--top-n-sigma`, `--dynatemp-*`, `--adaptive-*`, `--mirostat*`, `--samplers` | Further ways to draw tokens, as in llama.cpp. All are off by default |
+| `--models FILE`, `--unload-after SEC` | Several models, one at a time |
+| `RATTLENODE_API_KEY` (in the environment) | A key that clients have to send, beside those of `--api-key-file` |
 
 `--cores all-fast|fast|any` says where the threads may run. `--cache-type-k` and `--cache-type-v` choose how the cards keep
 the keys and values of earlier tokens: `f32`, `f16` or `q8_0`. **`f32` (the default) is the v1-certified format for full
@@ -62,7 +77,7 @@ If 15 GB more are free, Qwen4 also reads its lookup table once after the start, 
 ./run-nemochonk.sh
 ./run-muse-glimmer.sh
 ```
-Run one at a time, since each takes both cards. It is ready once it prints `listening`. Ctrl+C stops it.
+Run one at a time, since each takes both cards. It is ready once it prints `listening`. Ctrl+C or SIGTERM stops it: running answers may finish for `--end-after` seconds (30), and a second signal ends it at once.
 
 | | |
 |---|---|
@@ -103,16 +118,22 @@ in between. Nothing has to be switched on. Without `--cache-disk` it stays in RA
 
 ## Server
 It listens on `http://127.0.0.1:8080`, only for programs on this computer. With `--api-key-file F`, clients also have to send one of the keys in that file (one a line), as
-`Authorization: Bearer KEY` or `X-Api-Key: KEY`. Only `/health` stays open.
+`Authorization: Bearer KEY` or `X-Api-Key: KEY`. Only `/health` stays open. The key in `RATTLENODE_API_KEY` counts too.
 
 | Path | |
 |---|---|
 | `POST /v1/chat/completions` | OpenAI's form, also as a stream. Thoughts are in `reasoning_content`; full tool calling (`auto`, `none`, `required`, named, `parallel_tool_calls`, `strict: true`, incremental SSE) |
-| `POST /v1/responses` | OpenAI's newer form, also as a stream, with items for thoughts, texts and calls of functions. Nothing is stored, so `input` needs the whole conversation. `/v1/responses/input_tokens` counts |
+| `POST /v1/responses` | OpenAI's newer form, also as a stream, with items for thoughts, texts and calls of functions. Answers are kept in RAM, so a request can go on with `previous_response_id`; `store: false` keeps none. `background: true` writes while nobody listens (16 at once at most). `/v1/responses/input_tokens` counts |
 | `POST /v1/completions` | Continues a text, without the chat format. `prompt` can also be a list of token numbers, or a list of prompts |
 | `POST /v1/messages` | Anthropic's form, also as a stream, with blocks for thoughts, text, `tool_use`, and `tool_result` (`is_error`, `auto`/`none`/`any`/named, `disable_parallel_tool_use`, `strict: true`, incremental SSE) |
 | `POST /v1/messages/count_tokens` | How many tokens a message has, in Anthropic's form |
 | `POST /tokenize`, `/detokenize` | llama.cpp's: `{"content": "text"}` gives `{"tokens": [..]}`, and back |
+| `GET`, `DELETE /v1/responses/ID`, `GET .../input_items`, `POST .../cancel` | For kept answers. A background stream can be read again with `?stream=true&starting_after=N` |
+| `POST /slots/0?action=save`, `restore`, `erase` | llama.cpp's: saved chats (below). `POST /reset_prefix_cache` is vLLM's way to empty |
+| `GET /chats`, `DELETE /chats/NAME` | The saved chats, both with `?cache_salt=` for a client's own |
+| `POST /api/chat`, `/api/generate`, `/api/show`, `GET /api/tags`, `/api/ps`, `/api/version` | Ollama's form (below) |
+| `POST /v1/chat/completions/control` | `{"action": "reasoning_end", "id": ID}` ends the thoughts of a running answer |
+| `POST /apply-template`, `GET /props`, `/slots` | The finished prompt, facts about the server, and the running requests |
 | `GET /v1/models`, `/health`, `/metrics` | `/metrics` is in Prometheus' form |
 
 It understands `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `seed`, `max_tokens`, `stop` (or
@@ -123,11 +144,76 @@ If the last message is an answer, the model goes on with it, and only the new te
 Thoughts end after `thinking.budget_tokens` tokens in Anthropic's form, or `thinking_token_budget` in OpenAI's. With 128 or more, the closing sentence of `--think-end` counts among them.
 One answer is written at a time, and others wait. If a client leaves, the model stops for it: within about a batch while its prompt is read, and at once while it waits or its answer is written. A client that closes only its sending side counts as gone.
 A stream opens at once, and sends a comment (`: still at work`) after every 5 silent seconds while a long prompt is read.
-`logprobs` gives how likely the model found each token of the answer's text, before the settings above changed that, and `top_logprobs` up to 20 of the likeliest ones (chat and completions, whole or streamed). Thoughts and tool calls come without.
-What isn't supported is refused with status 400 and not ignored: images, `response_format`, llama.cpp's `grammar`, and
-limits such as `minLength` or `pattern` in a tool with `strict: true`. Unknown fields are ignored. `docs/FEATURES.md` lists what is missing.
+`logprobs` gives how likely the model found each token of the answer's text, before the settings above changed that, and `top_logprobs` up to 20 of the likeliest ones (chat and completions, whole or streamed). Thoughts come with them if `thinking_logprobs` asks, and `post_sampling_probs` gives the odds after the settings.
+What isn't supported is refused with status 400 and not ignored: images, fields that the server doesn't know, and some schema limits (below). `docs/FEATURES.md` lists what is missing.
 In CLI mode, `--tools FILE --tool-choice auto|none|required|<name>` enables tool calling and emits structured JSON on stdout.
 NemoChonk and Muse Glimmer can't stop thinking. A request to turn it off is refused with status 400, except for `enable_thinking`, which they ignore.
+
+### Further request fields
+With llama.cpp's or vLLM's names:
+
+- Drawing: `repeat_last_n`, `dry_*`, `xtc_probability`, `xtc_threshold`, `typical_p`, `top_n_sigma`, `dynatemp_*`, `adaptive_*`, `mirostat*`, `samplers`, and `thinking_sampling` for the thoughts.
+- Limits: `min_tokens`, `ignore_eos`, `stop_token_ids`, `include_stop_str_in_output`, `bad_words`, `banned_tokens`, `allowed_token_ids`, `repetition_detection`, `t_max_predict_ms`, `max_time`, `token_healing`, `best_of`.
+- What comes back: `echo`, `prompt_logprobs`, `return_token_ids`, `timings_per_token`, `return_progress`, `response_fields`, and the header `X-Request-Id`. `preserve_thinking` keeps earlier thoughts in the chat.
+
+### Answers of a fixed shape
+`response_format` (`json_object`, `json_schema`, `structural_tag`), `text.format` in the Responses form, Anthropic's `output_config.format`, vLLM's `guided_json`, `guided_regex`,
+`guided_choice`, `guided_grammar`, `guided_json_object`, `structured_outputs` and `structural_tag`, and llama.cpp's `json_schema` and `grammar` (GBNF). Only one of them a request.
+The shape holds for the answer, not for the thoughts before it.
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "Name a river and its length in km."}],
+  "response_format": {"type": "json_schema", "json_schema": {"schema": {"type": "object",
+    "properties": {"name": {"type": "string"}, "km": {"type": "integer", "minimum": 1}},
+    "required": ["name", "km"], "additionalProperties": false}}}}'
+```
+A schema with a limit that the grammar can't hold is refused: `not`, `if`, `dependencies`, `dependentRequired`, `dependentSchemas`, `multipleOf`, `uniqueItems`, `contains`,
+`patternProperties` and `propertyNames`. A reference to another address is refused too.
+
+### Saved chats
+```sh
+./run-qwen4.sh --save-chats ~/chats
+# After an answer: save the last text under a name, and load it again later, also after a restart.
+curl -X POST 'http://127.0.0.1:8080/slots/0?action=save' -H 'Content-Type: application/json' -d '{"filename": "rivers"}'
+curl -X POST 'http://127.0.0.1:8080/slots/0?action=restore' -H 'Content-Type: application/json' -d '{"filename": "rivers"}'
+```
+With `messages` or `prompt` in the body, `save` is about that text. `erase` empties the RAM for chats, and with `{"disk": true}` also the folder of `--cache-disk`.
+A name has 1 to 128 of `A-Z a-z 0-9 . _ -` and doesn't start with a dot. The files aren't encrypted (`SECURITY.md`). Saved chats need the cards.
+A request with `cache_salt` only ever gets what was read with the same salt. `cache_control` (`ephemeral`, `ttl` `5m` or `1h`) and `prompt_cache_retention` (`in_memory`, `24h`) say what to keep longer.
+
+### Several models
+```ini
+# Lines before the first section hold for all models. Keys are the flags without dashes.
+ctx-size = 32768
+
+[qwen]
+model = /mnt/Models/.../Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+alias = default
+load-on-start = true
+
+[muse]
+model = /mnt/Models/.../Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
+
+# A set: another name for a model, with fields that a request gets if it has none. The values are JSON.
+[brief]
+base = qwen
+max_tokens = 200
+```
+```sh
+rattlenode --models models.ini --unload-after 600
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{"model": "brief", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+Only `--host`, `--port`, `--api-key-file`, `--end-with-stdin` and `--unload-after` go with `--models`. A request loads the model that it names. One model is loaded at a time,
+each in a program of its own, so that everything it took is free when it ends. Requests wait in one line, and a change waits until the running answers are finished.
+`GET /models` shows the states, and `POST /models/load` and `/models/unload` (`{"model": "muse"}`) change them.
+
+### Ollama's form
+For programs that only speak it, with one model or several. Answers are streamed as lines of JSON unless `"stream": false`.
+```sh
+curl http://127.0.0.1:8080/api/chat -d '{"model": "qwen", "messages": [{"role": "user", "content": "Hello"}], "stream": false}'
+```
+`format` (`"json"` or a schema), `think`, `tools` and most `options` work. `keep_alive: 0` without a text unloads the model (only with `--models`).
+Model files can't be pulled, made or deleted through it (status 501), and there are no embeddings.
 
 ## Speed
 Both cards, without drafts, measured on 2026-12-23 and 24. Tokens a second, with the run scripts' context for Qwen4 and NemoChonk, and with a shorter one:

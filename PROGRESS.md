@@ -101,20 +101,28 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-24 | Muse Glimmer drafts with its `dflash` model (`--draft model`, off by default) | **Done** merged into `main` 2026-12-24 | Six questions at 28 to 35 instead of 25 tok/s, the same answers. Chats up to 98,304 tokens |
 | 2026-12-24 | Faster passes of 2 to 5 tokens for Qwen4 and NemoChonk | **Done** merged into `main` 2026-12-24 | 2 tokens 21.9 → 17.2 ms and 40.9 → 31.7. Qwen4 gives back changed code at 119 instead of 89 tok/s. Accuracy gates pass |
 | 2026-12-24 | Qwen4 drafts with its own extra layer (`--draft model`, on in `run-qwen4.sh`) | **Done** merged into `main` 2026-12-24 | Six questions at 101 instead of 80 tok/s on average, the same answers, the whole context |
+| 2026-12-24 | Answers of a fixed shape, smaller request settings, saved chats and kept answers | **Done**, branch `features-2026-12-24` | Every answer fits its schema on all three models, at about the same speed |
+| 2026-12-24 | Several models with `--models`, and Ollama's form | **Built**, branch `features-2026-12-24` | `check_router.py` 133 checks with programs that act as models. Real models: TO FILL |
+| 2026-12-24 | Reader for PNG and JPEG (`engine/pictures`) | **Done** as a crate, not used by the program | Proved |
 
-## Open issues / blockers (2026-12-23)
+## Open issues / blockers (2026-12-24)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - **KV cache in `f16` and `q8_0`:** kernel-exact (`tests/gpu:kv` 0 diffs) and all four keep prompt perplexity well below 1%, but even under the tie rule their `1e-3`–`1e-2` rounding flips downstream MoE routing choices vs an FP32-KV reference (and at 16K context on Qwen4, `f32` decode is faster: 56.5 vs 49.2 tok/s). Decision: `f32` is the v1-certified default; `f16`/`q8_0` remain opt-in with a startup warning.
 - **Qwen4's top token agrees at 99.47% (rerun 2026-12-21, batch 1024), and the limit is 99%.** It was 99.27% on 2026-12-20 and 100% with batches of 32. Any change to the rounding needs the gates again.
 - **Muse Glimmer passes the model gates on both cards (2026-12-21, 24 prompts again 2026-12-22).** On the cards with a context of 32,768: `check_tools.py` 22 of 22, `check_server.py` 44 of 44 in one run, `check_muse_glimmer_server.py` 6 of 6 (2026-12-22, and again 2026-12-23 with the 4-bit file).
 - **NemoChonk CPU-only 10,000-token perplexity** was not run on the CPU backend (~18 min); CPU 24-prompt gates, CPU 24/24 greedy 32-token texts (0 allocs), and dual-GPU 10k perplexity (+0.00588% at `batch=1024`) all pass.
 - **Tool calls (Phases 1–6 complete and live-verified 2026-12-20; `allow_bits` + `repetition_penalty` sampling bug fixed 2026-12-21):** Full OpenAI & Anthropic tool calling is implemented across `engine/json`, `engine/grammar` (AnTT-proved), `engine/sampling`, `engine/serve`, and `app/src/main.rt`. All offline and live GPU gates pass on both **Qwen4-35B-A3B** and **NemoChonk-Nano-95B-A7B**: `tools/check_tools.py` **22/22** on both models, `tools/check_server.py` **44/44** on both models (0 swap delta), and CLI `--tools --tool-choice required` smoke tests pass.
+- Checks of 2026-12-24 that are still open: see the entry of that day, marked TO FILL.
 - The CPU reached 99 to 100 degrees within seconds under load on 2026-12-18, also after the fan repair. It reached 91 degrees in short runs on 2026-12-22.
 - Rattle refuses `mmap`, `madvise`, `mlock` and `sched_setaffinity`, and has no AVX-VNNI or F16C. No verdict covers a program with both CUDA and an `asm fn`.
   The accepted ways around this are in `docs/MISMATCH.md`, part A.
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-24)
+Rounds 2 to 4 of the feature plan are built on `features-2026-12-24`, and the first part of round 5 (groups 1 to 4 of `docs/FEATURES.md`). Next: close the checks marked TO FILL in the last entry, then the rest of loading and switching models, several answers at once, and pictures.
+
+Before that day:
+
 The four branches of 2026-12-23 and 24 (advanced techniques, drafting, short passes, Qwen4's own drafter) were merged into `main` on 2026-12-24 (owner). Next: rounds 2 to 9 of the feature plan, see `docs/FEATURES.md`.
 
 All three models pass the model gates. The speed, kernel and memory branches are merged into `main`, which was pushed to GitHub on 2026-12-23. The owner asked for a list of every feature of all inference engines, to work from: `docs/FEATURES.md`, with a proposed order in 11 groups. Open, for the owner to decide:
@@ -869,3 +877,31 @@ The runs of 2026-12-22 wrote more slowly than those of 2026-12-20 (Qwen4 43 to 4
 - **Checks** (`--draft model`): `check_server.py` 44 of 44 and `check_tools.py` all pass (`--ctx-size 32768`), `check_disk.py` all fine, `check_ffi.py` 79 of 79. One token a pass: the top token is the same 1,200 times. The scores aren't bit for bit those of the branch before, since the planner gives card 0 three slots fewer (7,752 instead of 7,755) and other experts are then computed on the processor.
 - **Muse Glimmer with its drafter** and the corrected chances: 27.2 to 34.2 tok/s (27.7 to 35.0 before), the same answers as before.
 - **Not run:** the accuracy gates again (the kernels of the big model didn't change), texts near 262,144 tokens, text in other scripts, and the model with one card.
+
+### Fixed shapes, small settings, saved chats, several models (2026-12-24)
+Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part does is in `README.md`, the rows in `docs/FEATURES.md`.
+
+**Built:**
+- **Fixed shapes:** `response_format`, `text.format`, the `guided_*` fields, `structural_tag`, `grammar`, `json_schema`, `--json-schema`, `--grammar`. `engine/grammar` has schemas, patterns and GBNF rules, with higher caps (depth 96, 32,768 nodes, stack 256, 512 cursors and branches).
+- **Small settings:** llama.cpp's further samplers in `engine/sampling`, limits, what comes back, `/props`, `/slots`, `/apply-template`, warm-up, `--alias`. Unknown fields are refused now.
+- **Chats and answers:** `--save-chats`, `/slots/0`, `/chats`, `cache_salt`, `cache_control`, `--cache-order`, `--prompt-cache`, kept and background answers of the Responses form (`--keep-answers`), a clean ending (`--end-after`), `RATTLENODE_API_KEY`.
+- **Several models:** the crate `engine/router` (memory safety proved, four functions in C), `--models`, `--unload-after`, and Ollama's form in `engine/serve/src/ollama.rt`.
+- **Pictures, first step:** the crate `engine/pictures`, proved. Not used by the program.
+
+**Faults found and fixed:**
+- For tools without `strict`, the first build of fixed shapes held Qwen4's `<parameter=NAME>` calls to an object without parameters, so that arguments were lost. `tools/check_tools.py` found it. `Grammar::any_parameters` now lets any readable parameters through.
+- Under a shape, NemoChonk opened its thoughts again after the limit on thoughts.
+- After a request that failed, the memory of texts was not set back, so that a failure in drafting could leave it out of step. It is set back after every failure now.
+
+**Checks:**
+- `tools/check_shapes.py`: all ok on Qwen4, NemoChonk and Muse Glimmer. Speeds in `docs/BENCHMARKS.md`.
+- Qwen4: `tools/check_tools.py`, `check_answers.py` (28 s), `check_chats.py` (59 s) and `check_features.py` all pass.
+- `tools/check_requests.py`: all ok on Qwen4 (54 s) and Muse Glimmer. On NemoChonk one check failed once (at temperature 2 it made no call at all); rerun: TO FILL.
+- `tools/check_chats.py` on NemoChonk: TO FILL. On Muse Glimmer: TO FILL.
+- `tools/check_router.py`: 133 checks, 37 settings files (7 s).
+- `tools/check_models.py` (Qwen4 and Muse Glimmer): TO FILL.
+- `tests/grammar:check` and `tests/serve:tools` pass. `tools/check_planted.sh grammar`: its planted bugs are refused.
+- `tests/reuse`: of 1,555 damaged files every one was refused.
+- `tools/check_sampling.py`: TO FILL. `tools/check_pictures.py`: TO FILL. `tools/check_server.py`: TO FILL. `tools/check_ffi.py`: TO FILL. Proof build of the whole program (`tools/build.sh //app:rattlenode`) and the commit: TO FILL.
+
+**Not done:** of loading and switching models, showing the placement without loading (3.14), a context chosen from the free memory (3.15), placement by hand (4.6) and checking weights (2.21).

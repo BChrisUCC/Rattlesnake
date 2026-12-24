@@ -1,6 +1,6 @@
 # Exact build commands
 
-The probes, Rattle and CUDA sections were run on 2026-12-18. The others were added with the work they belong to, up to 2026-12-23. `PROGRESS.md` says what was run last and with what result.
+The probes, Rattle and CUDA sections were run on 2026-12-18. The others were added with the work they belong to, up to 2026-12-24. `PROGRESS.md` says what was run last and with what result.
 The scripts write to `logs/` and `logs/speed/`, which aren't in git: `mkdir -p logs/speed` once in a new checkout.
 
 ## Probes
@@ -219,12 +219,24 @@ tools/capped.sh 36G python3 tools/check_tools.py bazel-bin/app/rattlenode "$MODE
 tools/capped.sh 36G python3 tools/check_server.py bazel-bin/app/rattlenode "$MODEL"
 ```
 
+## Fixed shapes, settings, chats, several models and pictures (2026-12-24)
+Each script starts its own server, except where noted. `MODEL` is the first file of a model; further options of the program can follow.
+```sh
+tools/build.sh //app:rattlenode
+tools/capped.sh 57G python3 tools/check_shapes.py bazel-bin/app/rattlenode MODEL        # every answer fits its shape, and the speed with and without
+tools/capped.sh 57G python3 tools/check_requests.py bazel-bin/app/rattlenode MODEL      # the smaller fields of a request
+tools/capped.sh 57G python3 tools/check_answers.py bazel-bin/app/rattlenode MODEL       # kept answers of the Responses form
+tools/capped.sh 57G python3 tools/check_chats.py bazel-bin/app/rattlenode MODEL NEW_FOLDER   # saved chats; the folder is deleted at the end
+tools/build.sh //tests/router/... && tools/capped.sh 4G python3 tools/check_router.py   # programs act as models
+tools/capped.sh 57G python3 tools/check_models.py bazel-bin/app/rattlenode QWEN4_SHARD1 MUSE_GLIMMER.gguf   # two real models, and nvidia-smi
+tools/build.sh //engine/pictures //tests/pictures:check && python3 tools/check_pictures.py bazel-bin/tests/pictures/check   # needs numpy, libturbojpeg, cjpeg
+```
+
 ## Other checks and tools
 ```sh
 $PY tools/check_tokenizer.py bazel-bin/tests/tokenizer/tokens NEMOCHONK_SHARD1 gguf  # NemoChonk's tokenizer
 $PY tools/check_chat_nemochonk.py bazel-bin/tests/chat/turns NEMOCHONK_SHARD1      # chat format against the GGUF's own template
 $PY tools/check_web.py bazel-bin/tests/web/web      # the readers of JSON and HTTP
-tools/capped.sh 4G python3 tools/check_router.py    # the server for several models, with programs that act as models (//tests/router/...), 8 s
 $PY tools/check_bad_models.py bazel-bin/app/rattlenode SHARD1 SHARD2 WORK_FOLDER   # damaged model files
 $PY tools/check_greedy.py TEXTS_JSON GOLDEN_FOLDER WORK_FOLDER                     # the last step of the check_generation scripts
 tools/check_unsloth.py [ADDRESS]                 # a running server through Unsloth's own client; run it with Unsloth's Python

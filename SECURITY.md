@@ -1,8 +1,9 @@
 # Security
 
-**Status: v1.0 + post-v1.0 (2026-12-23).** `tools/check_server.py` checks the rules for the network on the running server,
+**Status: v1.0 + post-v1.0 (2026-12-24).** `tools/check_server.py` checks the rules for the network on the running server,
 `tools/check_tools.py` checks OpenAI/Anthropic tool-calling validation and refusals,
 `tools/check_features.py` checks the API key, that a client that leaves doesn't keep the model busy, and that unsupported fields are refused,
+`tools/check_chats.py`, `check_answers.py`, `check_shapes.py` and `check_router.py` check saved chats, kept answers, fixed shapes and the server for several models,
 `tools/fuzz_server.py` sends it damaged requests, and `tools/check_bad_models.py` gives the program damaged model files.
 
 - **Research preview.** Rattle and AnTT are unaudited, and may have soundness holes. Don't expose this engine to a
@@ -10,16 +11,18 @@
 - **Network:** the server only binds to this computer, and refuses any other address. It refuses a `Host` or `Origin` that
   isn't local (against DNS rebinding and web pages), heads over 16 KiB, bodies over 16 MiB, JSON nested deeper than 64,
   and more than 32 connections. It never fetches a URL. Without `--api-key-file` any local user can connect. With it, each path but
-  `/health` needs one of the keys, which are compared in a time that doesn't tell where they differ. The connection is not encrypted.
+  `/health` needs one of the keys, which are compared in a time that doesn't tell where they differ. The connection is not encrypted. The key can also come from the environment variable `RATTLENODE_API_KEY`,
+  so that it isn't seen in the list of programs.
 - **Model files are untrusted input.** The parser refuses truncated, overlapping, out-of-range or oversized headers
   before it allocates, and names any unsupported quant type. Parsers get proofs and fuzzing.
 - **Chat input and tool payloads are untrusted text.** They must never turn into control tokens. Qwen4's official encoder and
   NemoChonk's Tekken encoder separate control tokens from data, and Muse Glimmer's format breaks up `<|` in them as its template does; the names of declared tools and in `tool_choice` are restricted to `[A-Za-z0-9_.-]{1,128}` and
   duplicates are rejected (names in earlier calls aren't checked, and are written as data); tool declarations, tool arguments, and tool results are parsed through the AnTT-proven
   `engine/json` parser (nesting cap 64) and serialized as data text rather than control tokens.
-  `strict: true` tool schemas are compiled through the AnTT-proven `engine/grammar` crate with hard caps (depth 32,
-  nodes 4096, stack 64, cursors 64, branches 32; local `#/$defs/`/`#/definitions/` refs only, no remote `$ref`).
-  A schema with a limit that the grammar can't hold the model to, such as `maxLength`, is refused.
+  Schemas, patterns, GBNF grammars and structural tags are compiled through the AnTT-proven `engine/grammar` crate with hard caps
+  (depth 96, 32,768 nodes, stack 256, 512 cursors, 512 branches; patterns nest at most 32 deep and repeat at most 2,000 times; a grammar
+  nests at most 32 deep and has at most 2,048 rules). References stay inside the schema, so nothing is fetched.
+  A schema with a limit that the grammar can't hold the model to, such as `multipleOf`, is refused.
   The server does not execute tools locally — it only parses and returns structured tool-call requests to the client.
   The exception is on purpose: `/v1/completions` takes a prompt of token numbers, which can be control tokens.
 - **Chats on the disk (`--cache-disk`, off by default)** are not encrypted: a file has the tokens of a chat, which anybody who can read it can
@@ -27,6 +30,22 @@
   look into is refused. Deleted files aren't overwritten. When they are read, they are untrusted input: all lengths are compared with the file's size and with
   what the model expects before memory is taken, the tokens are compared one by one, and a damaged file is ignored. The checksum finds damage and
   not forgery, so somebody who can write to the folder can change what the model remembers. Only files with our names and our first 8 bytes are deleted.
+- **Saved chats (`--save-chats`, `--prompt-cache`, off by default)** are not encrypted either, and have the same kind of files: mode 0600, a folder
+  that others can look into is refused, written beside and then renamed, with a checksum, and checked as above when read. A name has 1 to 128 of
+  `A-Z a-z 0-9 . _ -` and doesn't start with a dot, so it can't leave the folder. A file that isn't ours is never written over. `--prompt-cache` takes
+  any path, given on the command line only.
+- **`cache_salt`** (1 to 1,024 bytes) parts clients: what was read with a salt is only used for, listed to, loaded by and deleted by requests with
+  the same one, in RAM, on the disk and in saved chats. Only its SHA-256 hash is kept. It is no access control: all clients use the same keys.
+  `erase` (and `/reset_prefix_cache`) empties what is known for everybody.
+- **Kept answers of the Responses form** are only in RAM (`--keep-answers`). They are not parted by salt or key: anybody who may use the server and
+  knows or guesses an id can read, go on from or delete an answer. The ids are made from the time and a count, so they are not secrets.
+  `store: false` keeps nothing.
+- **Several models (`--models`):** the router starts its own program once for each loaded model, listening on 127.0.0.1 on a port that Linux
+  chooses, with a fresh random key of 128 bits that goes in its environment. A client's keys are not passed on. The router checks `Host`, `Origin`
+  and keys as the server does, with the same limits on bodies and connections. A program that doesn't end in time is killed with its group. The
+  C code that starts it passes on no open files but its input and errors. The settings file (at most 1 MiB) is trusted: it says which files and
+  flags are used.
+- **Pictures:** `engine/pictures` is proved, but the program doesn't use it yet, and requests with pictures are refused.
 - **Foreign code:** CUDA and the C shim can break every guarantee. All lengths, alignments and budgets are checked in
   Rattle before a call.
 - **Unproved builds** (`--unproved`, `proved = False`) don't check bounds or overflow at all. Use them for speed tests

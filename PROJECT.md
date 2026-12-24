@@ -1,6 +1,6 @@
 # The Rattlesnake project
 
-An overview, as of 2026-12-23. `PROGRESS.md` has the measurements and decisions behind it, `PROMPT.md` the full specification, `AGENTS.md` the AI workflow and documentation sync rules, and `README.md` how to use the program.
+An overview, as of 2026-12-24. `PROGRESS.md` has the measurements and decisions behind it, `PROMPT.md` the full specification, `AGENTS.md` the AI workflow and documentation sync rules, and `README.md` how to use the program.
 
 ## What we are working towards
 Rattlesnake is one program, `rattlenode`, that runs large language models on this computer, without llama.cpp or another engine in it:
@@ -8,7 +8,7 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 - It is written in Anthropic's language Rattle. What reads untrusted data or checks sizes is proved with AnTT, and the rest is tested against reference code.
 - It reads GGUF files and runs three models from Unsloth: **Qwen4-35B-A3B** (`UD-Q4_K_M`, 33 GiB), **NemoChonk-Nano-95B-A7B-Preview** (`UD-Q4_K_XL`, 50 GiB), and **Muse-Glimmer-1.5-30B** (`UD-Q4_K_XL`, 14.6 GiB, before 2026-12-22 `UD-Q6_K_XL`).
 - It spreads a model over the RTX 3060 Ti (8 GB), the Tesla P100 (12 GB) and RAM, and never uses swap.
-- It has a command line, and a server on this computer that speaks OpenAI's and Anthropic's API.
+- It has a command line, and a server on this computer that speaks OpenAI's and Anthropic's API and Ollama's form. One server can change between several models.
 - Its answers have to agree with the official code within fixed limits, the gates in `PROMPT.md`.
 
 ## Where it stands
@@ -70,9 +70,21 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Passes of 2 to 5 tokens (2026-12-24, branch `qwen4-short-2026-12-24`) | Checking drafts costs less: 2 tokens take 17.2 instead of 21.9 ms on Qwen4 and 31.7 instead of 40.9 on NemoChonk. Qwen4 gives back changed code at 119 instead of 89 tokens/s |
 | Qwen4 drafts with its own extra layer (2026-12-24, branch `qwen4-mtp-2026-12-24`) | Ordinary text at 101 instead of 80 tokens/s on average, with the same answers, and no limit on the chat. On in `run-qwen4.sh` |
 
+**Built on 2026-12-24, after `v1.0`** (`docs/FEATURES.md`, `README.md`):
+
+| | |
+|---|---|
+| Fixed shapes | JSON, JSON schemas, patterns, choices, GBNF grammars and structural tags, for a whole answer. Every answer fitted its schema on all three models, and writing was about as fast as without |
+| Small settings | llama.cpp's and vLLM's further request fields: samplers, limits, what comes back, and the pages about the server. Unknown fields are refused |
+| Chats and answers | Chats saved under a name, `cache_salt`, `cache_control`, kept and background answers of the Responses form, a clean ending |
+| Several models | `--models FILE`: one model at a time, each in a program of its own. Not yet checked with real models: TO FILL (`tools/check_models.py`) |
+| Pictures, first step | `engine/pictures` reads PNG and JPEG and resizes, and is proved. The program doesn't use it yet |
+
 ## Still to do
 **Optional next, not decided**
-- `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 82 are here, 10 partly, and 209 are missing and could be built, in 11 groups with a proposed order. What `PROMPT.md` leaves out needs the owner's yes.
+- `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 139 are here, 14 partly, and 149 are missing and could be built, in 11 groups with a proposed order.
+- The rest of loading and switching models (showing the placement without loading, context from the free memory, placement by hand, checking weights).
+- Planned, see `docs/FEATURES.md`: several answers written at once, and pictures in the prompt.
 - A license for the public repository.
 - Run updated `tools/check_unsloth.py` against Unsloth Studio's Python environment (`check_server.py` passes 44 of 44 on all three models with the run scripts' contexts, 2026-12-23).
 - Draft models for all three models: the owner wants them in the plan since 2026-12-24 (before, on 2026-12-22, they were ruled out). Qwen4's and Muse Glimmer's are built. NemoChonk's would gain nothing (calculated, `docs/SPEEDUPS.md`).
@@ -81,13 +93,13 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 
 **Version 2, by `PROMPT.md`:** DeepSeek-V4.1-Flash with its Engram file and experts read from the SSD, and NemoChonk-Flash-422B.
 
-**Not planned for v1:** images, LoRA, general free-form `response_format` JSON mode, MCP, a chat cache on disk, several answers at once, Vulkan, formats other than GGUF.
+**Not in the program today:** pictures and several answers written at once (both planned in `docs/FEATURES.md`), LoRA, MCP, Vulkan, formats other than GGUF.
 
 ## What is in this folder
 | Path | |
 |---|---|
 | `run-qwen4.sh`, `run-nemochonk.sh`, `run-muse-glimmer.sh` | Start the server with one model |
-| `app/` | The program `rattlenode`: command line and start of the server |
+| `app/` | The program `rattlenode`: command line, and start of the server or of the router for several models |
 | `engine/` | The parts of the engine, see below |
 | `tests/` | Test programs. `tests/golden/` has the prompts and the results of the official code |
 | `tools/` | Scripts to build, check and measure. `tools/reference/` runs the official math for comparison, `tools/probe/` measured the computer and tried out kernels |
@@ -109,7 +121,8 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | The models on the CPU | `qwen4`, `nemochonk`, `muse_glimmer`, `host` |
 | Decide what goes where | `planner`, `cache` |
 | Text to tokens and back, choosing the next one | `tokenizer`, `chat`, `sampling` |
-| Server, tool schemas, and remembered chats | `http`, `json`, `grammar`, `serve`, `reuse` |
+| Server, fixed shapes and tool schemas, remembered and saved chats | `http`, `json`, `grammar`, `serve`, `reuse` |
 | Several models behind one port, one loaded at a time | `router` (C code in `router/shim` starts their programs) |
+| Reading PNG and JPEG pictures and resizing them (not used by the program yet) | `pictures` |
 
 The model files are outside of this folder, in `/mnt/Models/hub` (NVMe; old `/mnt/Stuff/Models/hub` paths symlink to them), and Rattle is in `/mnt/Stuff/rattle`.

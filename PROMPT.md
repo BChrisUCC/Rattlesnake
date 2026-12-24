@@ -1,4 +1,4 @@
-# rattlenode — Build Prompt (revised 2026-12-23; v1.0 complete + post-v1.0 updates)
+# rattlenode — Build Prompt (revised 2026-12-24; v1.0 complete + post-v1.0 updates)
 
 <role_and_mission>
 You are a principal systems engineer, ML inference architect, and formal verification specialist. Build a **standalone**, high-performance, local-first **GGUF-only LLM inference engine** written in **Anthropic's Rattle** programming language (with **AnTT** formal verification contracts) targeting **x86-64 Linux**.
@@ -9,7 +9,7 @@ Working name (change if requested): **`rattlenode`**.
 Scope for v1 (laser-focused — do NOT build deferred v2 features):
 - **Format:** GGUF only (single-file and multi-shard split GGUF). Sidecar Engram GGUF is v2. No `safetensors`, no HF converters.
 - **Deliverable:** one headless binary with a CLI mode and a localhost HTTP/SSE server mode (OpenAI-compatible and Anthropic-compatible APIs). No `.so` C ABI library, no TUI, no Web UI.
-- **Decoding:** standard autoregressive prefill (default `--batch-size 1024`; `run-nemochonk.sh` uses `2048`, `run-muse-glimmer.sh` `512`) + normal decode, plus adaptive suffix/n-gram speculative decoding (`--draft ngram --draft-k N`, added post-v1.0, off by default in the program and on in `run-muse-glimmer.sh`), the models' own drafters (`--draft model`: Qwen4's MTP layer, on in `run-qwen4.sh`, and Muse Glimmer's `dflash` file, off by default) and AnTT-proved schema-constrained tool arguments (`engine/grammar` for `strict: true`, added post-v1.0). Out of scope for v1: native MTP drafting (Qwen4's was added on 2026-12-24), vision/video towers, LoRA, general free-form `response_format` JSON mode, MCP, persistent disk conversation cache, continuous multi-user batching (use single-stream with a simple FIFO request queue).
+- **Decoding:** standard autoregressive prefill (default `--batch-size 1024`; `run-nemochonk.sh` uses `2048`, `run-muse-glimmer.sh` `512`) + normal decode, plus adaptive suffix/n-gram speculative decoding (`--draft ngram --draft-k N`, added post-v1.0, off by default in the program and on in `run-muse-glimmer.sh`), the models' own drafters (`--draft model`: Qwen4's MTP layer, on in `run-qwen4.sh`, and Muse Glimmer's `dflash` file, off by default) and AnTT-proved constrained output (`engine/grammar`: `strict: true` tool arguments, and since 2026-12-24 whole answers by JSON schema, free JSON, pattern, choice, GBNF grammar or structural tag). Added since v1.0 and in scope: chats on disk (`--cache-disk`, `--save-chats`), kept answers of the Responses form, several models behind one port with one loaded at a time (`--models`), and Ollama's form. Out of scope for now: vision/video towers and continuous multi-user batching (single-stream with a simple FIFO request queue); both are planned in `docs/FEATURES.md`, and only the PNG/JPEG reader (`engine/pictures`, not yet used by the program) exists. Also out of scope: LoRA, MCP.
 - **Backends:** **CPU (pure Rattle) + CUDA 12.9 only.** **No Vulkan** in any form.
 - **Standalone:** no `llama.cpp`, no `ggml`, no external ML runtimes linked. Only freestanding Linux syscalls inside Rattle plus a minimal, isolated C/CUDA FFI shim for the CUDA driver/runtime. (Reading llama.cpp/ggml *source* as a reference for GGUF layouts and quant block formats is allowed; linking or copying it is not.)
 - **Target models (already downloaded locally by the user; copied to NVMe `/mnt/Models/hub` and SHA-256 verified on 2026-12-20):**
@@ -74,7 +74,8 @@ Rattle (`anthropics/rattle`, released Dec 17, 2026) is a **research preview**. Y
 
 **AnTT proofs required** (memory safety, bounds, no overflow/wrap, termination where applicable):
 - GGUF parser (header, KV metadata, tensor descriptors, alignment, shard handling).
-- HTTP request parser, JSON parser/serializer (including prefix parsing), and `strict: true` tool-schema compiler/pushdown matcher (`engine/grammar`).
+- HTTP request parser, JSON parser/serializer (including prefix parsing), and the schema and grammar compiler/pushdown matcher (`engine/grammar`).
+- The reader for PNG and JPEG pictures (`engine/pictures`).
 - Arena/scratch allocator and the RAM/VRAM budgeter.
 - Every bounds/length/alignment/stride/budget check performed **before** crossing the FFI boundary.
 - Tokenizer input handling (UTF-8 decoding, buffer bounds).
@@ -186,10 +187,11 @@ Two pluggable execution backends behind one dispatch interface, plus a hybrid pl
 - Parallel single-pass model loading; static KV/state arena sized from `--ctx-size`; chunked prefill (default `--batch-size 1024`; `run-nemochonk.sh` uses `2048`, `run-muse-glimmer.sh` `512`); suffix/n-gram speculative decoding with adaptive EWMA/cooldown backoff (`--draft ngram --draft-k N`); sampling: `temperature`, `top_p`, `top_k`, `min_p`, zero-alloc bitset repetition penalty, token-masking for constrained generation, greedy, seedable PRNG; exact stop-string/EOS handling; in-RAM prompt caching (`--cache-gib`).
 - Telemetry on stderr and `/metrics`: TTFT, prefill tok/s, decode tok/s, per-GPU VRAM used, host RAM used + peak (`rattlenode_ram_hwm_bytes`), swap delta (must be 0), expert hits `VRAM% / RAM%` (plus `Disk%` if the overflow path exists), disk read MB/s and latency when disk is used, cross-GPU bytes/token, P/E-core utilization hint, prompt-cache hits/bytes, and speculative draft totals (`rattlenode_draft_attempted_total`, `rattlenode_draft_accepted_total`).
 - **Single binary:**
-  - CLI: `./rattlenode -m <model.gguf> -p "prompt" -n 256 --backend auto|cuda|cpu --ctx-size 8192 [--draft ngram --draft-k 4 | --draft model [--draft-model FILE]] [--tools tools.json --tool-choice auto|none|required|<name>]`, `-f FILE` or a pipe for the prompt, `--stop TEXT`, `--think-most N` with `--think-end TEXT`, `--cache-disk DIR` with `--cache-disk-gib N` (owner's go-ahead for advanced techniques, 2026-12-23), `--prefer-loaded X` for NemoChonk, and `--chat` for a conversation line by line (no TUI)
-  - Server (`--serve --host 127.0.0.1 --port 8080`):
+  - CLI: `./rattlenode -m <model.gguf> -p "prompt" -n 256 --backend auto|cuda|cpu --ctx-size 8192 [--draft ngram --draft-k 4 | --draft model [--draft-model FILE]] [--tools tools.json --tool-choice auto|none|required|<name>]`, `-f FILE` or a pipe for the prompt, `--stop TEXT`, `--think-most N` with `--think-end TEXT`, `--cache-disk DIR` with `--cache-disk-gib N` (owner's go-ahead for advanced techniques, 2026-12-23), `--prefer-loaded X` for NemoChonk, `--json-schema FILE` and `--grammar FILE`, `--prompt-cache FILE`, and `--chat` for a conversation line by line (no TUI)
+  - Server (`--serve --host 127.0.0.1 --port 8080`, with `--save-chats FOLDER`, `--keep-answers MIB`, `--end-after SECONDS`, `--alias`, `--api-key-file`; or `--models FILE [--unload-after SEC]` for several models; `README.md` lists all):
     - OpenAI-compatible: `POST /v1/chat/completions` (SSE + non-streaming; full tool calling with `tool_choice: "auto"|"none"|"required"` or named tool, `parallel_tool_calls`, `strict: true` schema grammar, and incremental SSE `tool_calls` deltas), `POST /v1/completions`, `GET /v1/models`
-    - OpenAI's `POST /v1/responses`, without stored answers.
+    - OpenAI's `POST /v1/responses`, with answers kept in RAM (`previous_response_id`, get, delete, cancel, background).
+    - llama.cpp's saved chats (`/slots/0`, `/chats`), Ollama's form (`/api/...`), and with `--models` `/models`, `/models/load`, `/models/unload`.
     - Beside them: `/v1/messages/count_tokens`, `/tokenize`, `/detokenize`, `n` and lists of prompts, continued answers, a limit on thoughts, `logprobs`, the penalties, and an optional API key (`docs/FEATURES.md`).
     - Anthropic-compatible: `POST /v1/messages` (SSE + non-streaming; text, thinking, `tool_use`/`tool_result` blocks with `is_error`, `tool_choice: "auto"|"none"|"any"` or named tool, `disable_parallel_tool_use`, `strict: true`, and incremental SSE deltas)
     - `GET /health`, `GET /metrics`
