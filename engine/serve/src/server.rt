@@ -3,13 +3,14 @@
 
 use crate::api::{Aside, Ask, Form, failure, field, quoted, string, understand, write_json};
 use crate::limits::Limits;
+use crate::ollama::{self, Turned, Turner};
 use crate::constrain::Constraint;
 use crate::output::{Output, Piece, ToolCall};
 use crate::line::{Next, events};
 use crate::stored::{Entry, MOST_BACKGROUND, Store, page};
 use crate::run::{End, Event, Job, Numbers, Scored, TextsAsk, Times, Work};
 use crate::responses::Story;
-use crate::speaker::Speaker;
+use crate::speaker::{Family, Speaker};
 use sampling::Chance;
 use http::{Head, Read as Request, bytes_of, is_local, is_word, read};
 use std::collections::VecDeque;
@@ -261,6 +262,36 @@ fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>)
             } else if let Some(own) = path.strip_prefix("/v1/responses/").filter(|_| aside.is_none()) {
                 if head.length > 0 && !receive_body(stream, &mut bytes, &head) { return Ok(()); }
                 match kept(stream, shared, &method, own, &asked(query_of(&bytes, &head)))? { Some(answer) => answer, None => return Ok(()) }
+            } else if let Some(what) = path.strip_prefix("/api/") {
+                match (method.as_str(), what) {
+                    ("GET", "version") => (200, ollama::version()),
+                    ("GET", "tags" | "ps") => {
+                        let names: Vec<&str> = [&shared.speaker.name].into_iter().chain(&shared.speaker.aliases).map(|name| name.as_str()).collect();
+                        (200, ollama::models(&names, architecture(&shared.speaker), shared.speaker.context, unix(), what == "ps"))
+                    }
+                    ("POST", "show" | "chat" | "generate") => {
+                        // Ollama's own clients don't always name the kind of the body. A page of another address is refused above.
+                        if !receive_body(stream, &mut bytes, &head) { return Ok(()); }
+                        let own = &bytes[head.body..head.body + head.length];
+                        if what == "show" { return respond(stream, 200, "application/json", &ollama::show(architecture(&shared.speaker), shared.speaker.context, shared.speaker.tokenizer.len(), false)); }
+                        if shared.ending.load(Ordering::SeqCst) { return respond(stream, 503, "application/json", &ollama::failure("the server is ending")); }
+                        let generates = what == "generate";
+                        let asked = match ollama::turn(own, generates, shared.speaker.context) {
+                            Ok(Turned::Ask(form, body)) => understand(form, &body, &shared.speaker, &shared.stored),
+                            Ok(Turned::Loads) => return respond(stream, 200, "application/json", &ollama::loaded(&shared.speaker.name, unix(), generates)),
+                            Err(message) => Err(message),
+                        };
+                        match asked {
+                            Ok(ask) => {
+                                let (id, now) = numbered_now(shared, ask.form);
+                                return write(Goes::Ollama(stream, Turner::new(generates)), shared, jobs, ask, id, now);
+                            }
+                            Err(message) => (400, ollama::failure(&message)),
+                        }
+                    }
+                    ("POST" | "DELETE" | "HEAD", "pull" | "push" | "create" | "copy" | "delete" | "embed" | "embeddings") => (501, ollama::failure("this server doesn't load, change or delete model files, and has no embeddings")),
+                    _ => (404, ollama::failure("nothing here")),
+                }
             } else if let Some(name) = path.strip_prefix("/chats/").filter(|_| method == "DELETE") {
                 match crate::api::salt(&salt_of(query_of(&bytes, &head))) {
                     Ok(salt) => texts(shared, jobs, TextsAsk::Delete { name: String::from(name), salt }),
@@ -333,6 +364,8 @@ fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>)
     respond(stream, status, "application/json", &body)
 }
 
+fn architecture(speaker: &Speaker) -> &'static str { match speaker.family { Family::Qwen4 => "qwen4exp", Family::NemoChonk => "nemochonk", Family::MuseGlimmer => "muse-glimmer" } }
+
 /// Facts about the server and the model, with llama.cpp's names.
 fn props(shared: &Shared) -> String {
     let speaker = &shared.speaker;
@@ -348,8 +381,8 @@ fn props(shared: &Shared) -> String {
     format!(
         "{{\"default_generation_settings\":{{\"n_ctx\":{},\"params\":{params}}},\"total_slots\":1,\"model_alias\":{},\"model_aliases\":[{}],\"architecture\":\"{}\",\"vocabulary\":{},\"modalities\":{{\"vision\":false,\"audio\":false}},\"thinking_can_be_off\":{}}}",
         speaker.context, quoted(&speaker.name), aliases.join(","),
-        match speaker.family { crate::speaker::Family::Qwen4 => "qwen4exp", crate::speaker::Family::NemoChonk => "nemochonk", crate::speaker::Family::MuseGlimmer => "muse-glimmer" },
-        speaker.tokenizer.len(), speaker.family == crate::speaker::Family::Qwen4,
+        architecture(speaker),
+        speaker.tokenizer.len(), speaker.family == Family::Qwen4,
     )
 }
 
@@ -504,14 +537,14 @@ fn kept(stream: &mut TcpStream, shared: &Shared, method: &str, own: &str, query:
 }
 
 /// The head of a stream.
-fn stream_head(id: &str) -> String {
-    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}Connection: close\r\n\r\n", numbered(id))
+fn stream_head(kind: &str, id: &str) -> String {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}Connection: close\r\n\r\n", numbered(id))
 }
 
 /// Sends the events of an answer that is written in the background, from a number on, until it ends or the client leaves. The writing goes on then.
 #[unconfined]
 fn follow(stream: &mut TcpStream, entry: &Entry, mut from: usize) -> std::io::Result<()> {
-    stream.write_all(stream_head(&entry.id).as_bytes())?;
+    stream.write_all(stream_head("text/event-stream", &entry.id).as_bytes())?;
     let mut spoke = Instant::now();
     loop {
         let (events, is_over) = entry.events(from, Duration::from_millis(LOOKS));
@@ -532,18 +565,30 @@ fn follow(stream: &mut TcpStream, entry: &Entry, mut from: usize) -> std::io::Re
 /// Where an answer goes: to the client that waits for it, or into the store.
 enum Goes<'a> {
     Client(&'a mut TcpStream),
+    /// A client that speaks Ollama's form.
+    Ollama(&'a mut TcpStream, Turner),
     Kept(&'a Entry),
 }
 
 impl Goes<'_> {
     /// Something that only a waiting client needs.
     #[unconfined]
-    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> { match self { Goes::Client(stream) => stream.write_all(bytes), Goes::Kept(_) => Ok(()) } }
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> { match self { Goes::Client(stream) => stream.write_all(bytes), _ => Ok(()) } }
+
+    #[unconfined]
+    fn head(&mut self, id: &str) -> std::io::Result<()> {
+        match self {
+            Goes::Client(stream) => stream.write_all(stream_head("text/event-stream", id).as_bytes()),
+            Goes::Ollama(stream, _) => stream.write_all(stream_head("application/x-ndjson", id).as_bytes()),
+            Goes::Kept(_) => Ok(()),
+        }
+    }
 
     #[unconfined]
     fn event(&mut self, text: &str) -> std::io::Result<()> {
         match self {
             Goes::Client(stream) => stream.write_all(text.as_bytes()),
+            Goes::Ollama(stream, turner) => stream.write_all(turner.event(text).as_bytes()),
             Goes::Kept(entry) => {
                 entry.tell(text);
                 Ok(())
@@ -552,10 +597,16 @@ impl Goes<'_> {
     }
 
     #[unconfined]
-    fn has_left(&mut self) -> bool { match self { Goes::Client(stream) => has_left(stream), Goes::Kept(entry) => entry.is_cancelled() } }
+    fn has_left(&mut self) -> bool { match self { Goes::Client(stream) | Goes::Ollama(stream, _) => has_left(stream), Goes::Kept(entry) => entry.is_cancelled() } }
 
     #[unconfined]
-    fn respond(&mut self, status: u16, id: &str, body: &str) -> std::io::Result<()> { match self { Goes::Client(stream) => respond_as(stream, status, "application/json", id, body), Goes::Kept(_) => Ok(()) } }
+    fn respond(&mut self, status: u16, id: &str, body: &str) -> std::io::Result<()> { 
+        match self {
+            Goes::Client(stream) => respond_as(stream, status, "application/json", id, body),
+            Goes::Ollama(stream, turner) => respond_as(stream, status, "application/json", id, &turner.whole(body)),
+            Goes::Kept(_) => Ok(()),
+        }
+    }
 }
 
 #[unconfined]
@@ -707,7 +758,7 @@ impl Teller<'_> {
     /// The head of a stream. It goes out before the prompt is read, which can take long.
     #[unconfined]
     fn head(&mut self) -> std::io::Result<()> {
-        self.stream.write_all(stream_head(&self.id).as_bytes())
+        self.stream.head(&self.id)
     }
 
     /// How far the prompt is read, as llama.cpp tells it.
@@ -946,11 +997,20 @@ fn chosen(body: &str, parts: &[String]) -> String {
 }
 
 #[unconfined]
-fn answer(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>, ask: Ask) -> std::io::Result<()> {
+fn unix() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
+
+/// A new id for an answer, and the time.
+#[unconfined]
+fn numbered_now(shared: &Shared, form: Form) -> (String, Duration) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let number = shared.answers.fetch_add(1, Ordering::SeqCst);
-    let kind = match ask.form { Form::Chat => "chatcmpl", Form::Completion => "cmpl", Form::Messages => "msg", Form::Responses => "resp" };
-    let id = format!("{kind}_{:x}{number:x}", now.as_micros());
+    let kind = match form { Form::Chat => "chatcmpl", Form::Completion => "cmpl", Form::Messages => "msg", Form::Responses => "resp" };
+    (format!("{kind}_{:x}{number:x}", now.as_micros()), now)
+}
+
+#[unconfined]
+fn answer(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>, ask: Ask) -> std::io::Result<()> {
+    let (id, now) = numbered_now(shared, ask.form);
     if !ask.keeps.background { return write(Goes::Client(stream), shared, jobs, ask, id, now); }
     if shared.stored.counts().1 >= MOST_BACKGROUND {
         return respond(stream, 503, "application/json", &failure(ask.form, &format!("{MOST_BACKGROUND} answers are being written in the background already"), true));

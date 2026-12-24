@@ -241,6 +241,37 @@ impl Grammar {
         Self::checked(made.nodes, start, Target::Json)
     }
 
+    /// Any parameters in Qwen4's form, so that a call can be read whatever they are: `<parameter=NAME>\nTEXT\n</parameter>\n ... </function>`. A name
+    /// is one of `names`, or any other of plain ASCII characters.
+    pub fn any_parameters(names: &[Vec<u8>]) -> Result<Grammar, CompileError> {
+        if names.len() > MAX_BRANCHES {
+            return Err(CompileError::TooManyBranches);
+        }
+        let mut nodes: Vec<Node> = Vec::new();
+        let accept = push_node(&mut nodes, Node::Accept)?;
+        let start = door(&mut nodes)?;
+        let after = push_node(&mut nodes, Node::Lit { bytes: b"\n</parameter>\n".to_vec(), next: start })?;
+        let text = push_node(&mut nodes, Node::XmlString { next: after })?;
+        let named = push_node(&mut nodes, Node::Lit { bytes: b">\n".to_vec(), next: text })?;
+        let more = door(&mut nodes)?;
+        // From '!' to '~', without '<' and '>'.
+        let letter = push_node(&mut nodes, Node::Byte { set: [0xaffffffe00000000, 0x7fffffffffffffff, 0, 0], next: more })?;
+        let rest = push_node(&mut nodes, Node::Alt { a: letter, b: named })?;
+        lead(&mut nodes, more, rest);
+        let mut all: Vec<usize> = vec![letter];
+        for name in names {
+            if !name.is_empty() {
+                all.push(push_node(&mut nodes, Node::Lit { bytes: name.clone(), next: named })?);
+            }
+        }
+        let name = any(&mut nodes, all)?;
+        let open = push_node(&mut nodes, Node::Lit { bytes: b"<parameter=".to_vec(), next: name })?;
+        let close = push_node(&mut nodes, Node::Lit { bytes: b"</function>".to_vec(), next: accept })?;
+        let either = push_node(&mut nodes, Node::Alt { a: open, b: close })?;
+        lead(&mut nodes, start, either);
+        Self::checked(nodes, start, Target::Qwen4Xml)
+    }
+
     /// One of these texts.
     pub fn choice(texts: &[Vec<u8>]) -> Result<Grammar, CompileError> {
         if texts.is_empty() {

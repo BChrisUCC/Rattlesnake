@@ -1,0 +1,281 @@
+#![dialect(Rust)]
+//! Ollama's form. Its requests are turned into OpenAI's chat form (or the older one for raw prompts), and what comes back in that form is turned into
+//! Ollama's lines, so that both do the same.
+
+use crate::api::{Form, field, quoted, string, write_json};
+use json::Value;
+
+/// The version of Ollama whose form this is. Clients look at it to know what they may ask for.
+const VERSION: &str = "0.13.0";
+
+fn text(own: &str) -> Value { Value::Text(own.as_bytes().to_vec()) }
+
+fn pair(name: &str, value: Value) -> (Vec<u8>, Value) { (name.as_bytes().to_vec(), value) }
+
+fn number(own: &Value) -> Option<f64> { std::str::from_utf8(own.number()?).ok()?.parse().ok() }
+
+/// Settings for loading a model. The server's own hold here, so these change nothing.
+const LOADING: [&str; 12] = ["num_batch", "num_gpu", "main_gpu", "use_mmap", "use_mlock", "num_thread", "num_keep", "low_vram", "numa", "vocab_only", "f16_kv", "logits_all"];
+
+/// `options` as fields of a request. The context can't be longer than the server's.
+fn options(own: &Value, context: usize, out: &mut Vec<(Vec<u8>, Value)>) -> Result<(), String> {
+    let Value::Object(fields) = own else { return Err(String::from("`options` has to be an object")) };
+    for (name, value) in fields {
+        let word = String::from_utf8_lossy(name).into_owned();
+        if matches!(value, Value::Null) || LOADING.contains(&word.as_str()) { continue; }
+        match word.as_str() {
+            "num_ctx" => if number(value).is_none_or(|own| own > context as f64) {
+                return Err(format!("`options.num_ctx` can't be more than the server's context of {context}. It is set when the server starts, with --ctx-size"));
+            },
+            // Below 0 means without a limit.
+            "num_predict" => match number(value) {
+                Some(own) if own < 0.0 => {}
+                _ => out.push(pair("max_tokens", value.clone())),
+            },
+            "seed" | "stop" | "temperature" | "top_k" | "top_p" | "min_p" | "typical_p" | "repeat_last_n" | "repeat_penalty" | "presence_penalty" | "frequency_penalty"
+            | "mirostat" | "mirostat_tau" | "mirostat_eta" => out.push(pair(&word, value.clone())),
+            _ => return Err(format!("`options.{word}` isn't supported")),
+        }
+    }
+    Ok(())
+}
+
+/// Messages in OpenAI's form. There, calls have ids, and their arguments are a text.
+fn messages(own: &Value) -> Result<Value, String> {
+    let list = own.list().ok_or("`messages` has to be a list")?;
+    let mut out = Vec::with_capacity(list.len());
+    // The calls that have no result yet, by id and name.
+    let mut open: Vec<(String, String)> = Vec::new();
+    let mut count = 0;
+    for message in list {
+        let word = |name: &str| field(message, name).and_then(string);
+        let role = word("role").ok_or("a message has no `role`")?;
+        let mut fields = vec![pair("role", text(&role)), pair("content", text(&word("content").unwrap_or_default()))];
+        if let Some(images) = field(message, "images").and_then(|own| own.list()).filter(|own| !own.is_empty()) {
+            let mut parts = vec![Value::Object(vec![pair("type", text("text")), pair("text", text(&word("content").unwrap_or_default()))])];
+            for image in images {
+                let data = string(image).ok_or("`images` has to be a list of pictures in base64")?;
+                // Which kind it is, the reader finds out itself.
+                parts.push(Value::Object(vec![pair("type", text("image_url")), pair("image_url", Value::Object(vec![pair("url", text(&format!("data:image/*;base64,{data}")))]))]));
+            }
+            fields[1].1 = Value::List(parts);
+        }
+        if let Some(thoughts) = word("thinking") { fields.push(pair("reasoning_content", text(&thoughts))); }
+        if let Some(calls) = field(message, "tool_calls").and_then(|own| own.list()) {
+            let mut made = Vec::with_capacity(calls.len());
+            for call in calls {
+                let function = field(call, "function").ok_or("a call has no `function`")?;
+                let name = field(function, "name").and_then(string).ok_or("a call has no `name`")?;
+                let arguments = field(function, "arguments").map_or(String::from("{}"), write_json);
+                let id = field(call, "id").and_then(string).unwrap_or_else(|| format!("call_{count}"));
+                count += 1;
+                open.push((id.clone(), name.clone()));
+                let function = Value::Object(vec![pair("name", text(&name)), pair("arguments", text(&arguments))]);
+                made.push(Value::Object(vec![pair("id", text(&id)), pair("type", text("function")), pair("function", function)]));
+            }
+            fields.push(pair("tool_calls", Value::List(made)));
+        }
+        if role == "tool" {
+            // By its id, else by the tool's name, else the first one that has no result yet.
+            let (id, name) = (word("tool_call_id"), word("tool_name").or(word("name")));
+            let at = open.iter().position(|own| id.as_ref().is_some_and(|id| *id == own.0)).or_else(|| open.iter().position(|own| name.as_ref().is_some_and(|name| *name == own.1)))
+                .or(if open.is_empty() { None } else { Some(0) }).ok_or("a message with the role `tool` answers no call")?;
+            fields.push(pair("tool_call_id", text(&open.remove(at).0)));
+        }
+        out.push(Value::Object(fields));
+    }
+    Ok(Value::List(out))
+}
+
+/// What a request becomes.
+pub enum Turned {
+    /// A request in one of OpenAI's forms.
+    Ask(Form, Vec<u8>),
+    /// Nothing to write: it only wants the model to be loaded, which it is.
+    Loads,
+}
+
+/// `generates` is for `/api/generate`, which has a prompt in place of messages.
+pub fn turn(body: &[u8], generates: bool, context: usize) -> Result<Turned, String> {
+    let body = json::parse(body).filter(|body| matches!(body, Value::Object(_))).ok_or("the body has to be a JSON object")?;
+    let Value::Object(fields) = &body else { return Err(String::from("the body has to be an object")) };
+    let word = |name: &str| field(&body, name).and_then(string);
+    let raw = matches!(field(&body, "raw"), Some(Value::Bool(true)));
+    let mut out = Vec::new();
+    // Ollama streams unless it is told not to.
+    out.push(pair("stream", field(&body, "stream").cloned().unwrap_or(Value::Bool(true))));
+    for (name, value) in fields {
+        let name = String::from_utf8_lossy(name).into_owned();
+        if matches!(value, Value::Null) { continue; }
+        match name.as_str() {
+            "stream" | "raw" | "system" | "prompt" | "messages" | "images" | "keep_alive" => {}
+            "model" => out.push(pair("model", value.clone())),
+            "options" => options(value, context, &mut out)?,
+            "tools" if !generates => out.push(pair("tools", value.clone())),
+            "format" => match value {
+                Value::Text(own) if own.is_empty() => {}
+                Value::Text(own) if own.as_slice() == b"json" => out.push(pair("response_format", Value::Object(vec![pair("type", text("json_object"))]))),
+                Value::Object(_) => out.push(pair("guided_json", value.clone())),
+                _ => return Err(String::from("`format` has to be json or a JSON schema")),
+            },
+            "think" => match value {
+                Value::Bool(own) => out.push(pair("enable_thinking", Value::Bool(*own))),
+                Value::Text(_) => out.push(pair("reasoning_effort", value.clone())),
+                _ => return Err(String::from("`think` has to be true, false, or low, medium or high")),
+            },
+            // What an earlier version gave back to go on from. An empty one is common.
+            "context" if value.list().is_some_and(|own| own.is_empty()) => {}
+            "suffix" | "template" | "context" if value.text().is_some_and(|own| own.is_empty()) => {}
+            _ => return Err(format!("`{name}` isn't supported")),
+        }
+    }
+    if raw && generates {
+        out.retain(|(name, _)| !matches!(name.as_slice(), b"enable_thinking" | b"reasoning_effort"));
+        let prompt = word("prompt").filter(|own| !own.is_empty()).ok_or("`prompt` is missing")?;
+        if !out.iter().any(|(name, _)| name.as_slice() == b"max_tokens") { out.push(pair("max_tokens", Value::Number(context.to_string().into_bytes()))); }
+        out.push(pair("prompt", text(&prompt)));
+        return Ok(Turned::Ask(Form::Completion, write_json(&Value::Object(out)).into_bytes()));
+    }
+    let own = if generates {
+        let prompt = word("prompt").unwrap_or_default();
+        if prompt.is_empty() { return Ok(Turned::Loads); }
+        let mut own = Vec::new();
+        if let Some(system) = word("system").filter(|own| !own.is_empty()) { own.push(Value::Object(vec![pair("role", text("system")), pair("content", text(&system))])); }
+        let mut message = vec![pair("role", text("user")), pair("content", text(&prompt))];
+        if let Some(images) = field(&body, "images") { message.push(pair("images", images.clone())); }
+        own.push(Value::Object(message));
+        Value::List(own)
+    } else {
+        let own = field(&body, "messages").cloned().unwrap_or(Value::List(Vec::new()));
+        if own.list().is_some_and(|own| own.is_empty()) { return Ok(Turned::Loads); }
+        own
+    };
+    out.push(pair("messages", messages(&own)?));
+    Ok(Turned::Ask(Form::Chat, write_json(&Value::Object(out)).into_bytes()))
+}
+
+/// A time as RFC 3339 has it. `seconds` since 1970, days counted as in the Gregorian calendar.
+pub fn date(seconds: u64) -> String {
+    let (days, rest) = (seconds / 86400 + 719468, seconds % 86400);
+    // The year begins in March here, so that the leap day is its last one.
+    let era = days / 146097;
+    let day = days % 146097;
+    let year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
+    let of_year = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * of_year + 2) / 153;
+    let (of_month, month) = (of_year - (153 * month + 2) / 5 + 1, if month < 10 { month + 3 } else { month - 9 });
+    let year = year + era * 400 + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{of_month:02}T{:02}:{:02}:{:02}Z", rest / 3600, rest / 60 % 60, rest % 60)
+}
+
+/// Turns answers in OpenAI's form into Ollama's.
+pub struct Turner {
+    generates: bool,
+    /// The calls so far: name and arguments. Ollama tells each one whole.
+    calls: Vec<(String, String)>,
+}
+
+impl Turner {
+    pub fn new(generates: bool) -> Turner { Turner { generates, calls: Vec::new() } }
+
+    /// The fields that each line begins with.
+    fn start(&self, own: &Value) -> String {
+        let created = field(own, "created").and_then(number).unwrap_or(0.0) as u64;
+        format!("\"model\":{},\"created_at\":\"{}\"", field(own, "model").map_or(String::from("\"\""), write_json), date(created))
+    }
+
+    fn said(&self, content: &str, thoughts: &str, calls: &[(String, String)]) -> String {
+        let thoughts = if thoughts.is_empty() { String::new() } else { format!(",\"thinking\":{}", quoted(thoughts)) };
+        if self.generates { return format!("\"response\":{}{thoughts}", quoted(content)); }
+        let calls: Vec<String> = calls.iter().map(|(name, arguments)| {
+            // They are whole JSON, unless the answer was cut inside of them.
+            let arguments = if json::parse(arguments.as_bytes()).is_some() { arguments.as_str() } else { "{}" };
+            format!("{{\"function\":{{\"name\":{},\"arguments\":{arguments}}}}}", quoted(name))
+        }).collect();
+        let calls = if calls.is_empty() { String::new() } else { format!(",\"tool_calls\":[{}]", calls.join(",")) };
+        format!("\"message\":{{\"role\":\"assistant\",\"content\":{}{thoughts}{calls}}}", quoted(content))
+    }
+
+    /// The fields of the last line. Times are in nanoseconds.
+    fn end(&self, own: &Value, reason: &str) -> String {
+        let of = |name: &str| field(own, "timings").and_then(|own| field(own, name)).and_then(number).unwrap_or(0.0);
+        let (reading, writing) = (of("prompt_ms") * 1e6, of("predicted_ms") * 1e6);
+        format!(
+            "\"done\":true,\"done_reason\":\"{}\",\"total_duration\":{:.0},\"load_duration\":0,\"prompt_eval_count\":{:.0},\"prompt_eval_cached_count\":{:.0},\"prompt_eval_duration\":{reading:.0},\"eval_count\":{:.0},\"eval_duration\":{writing:.0}",
+            if reason == "length" { "length" } else { "stop" }, reading + writing, of("prompt_n") + of("cache_n"), of("cache_n"), of("predicted_n"),
+        )
+    }
+
+    /// The lines for one event of a stream, which has the form `data: JSON`.
+    pub fn event(&mut self, event: &str) -> String {
+        let Some(own) = event.trim_end().strip_prefix("data: ").and_then(|own| json::parse(own.as_bytes())) else { return String::new() };
+        if let Some(error) = field(&own, "error") { return format!("{}\n", failure(&field(error, "message").and_then(string).unwrap_or_default())); }
+        let Some(choice) = field(&own, "choices").and_then(|own| own.list()).and_then(|own| own.first()) else { return String::new() };
+        let empty = Value::Null;
+        let delta = field(choice, "delta").unwrap_or(&empty);
+        let word = |own: &Value, name: &str| field(own, name).and_then(string).unwrap_or_default();
+        for call in field(delta, "tool_calls").and_then(|own| own.list()).unwrap_or(&[]) {
+            let Some(function) = field(call, "function") else { continue };
+            if let Some(name) = field(function, "name").and_then(string) { self.calls.push((name, String::new())); }
+            if let Some(last) = self.calls.last_mut() { last.1.push_str(&word(function, "arguments")); }
+        }
+        let content = if self.generates && field(choice, "text").is_some() { word(choice, "text") } else { word(delta, "content") };
+        let thoughts = word(delta, "reasoning_content");
+        let start = self.start(&own);
+        let mut out = String::new();
+        if !content.is_empty() || !thoughts.is_empty() { out.push_str(&format!("{{{start},{},\"done\":false}}\n", self.said(&content, &thoughts, &[]))); }
+        if let Some(reason) = field(choice, "finish_reason").and_then(string) {
+            let calls = std::mem::take(&mut self.calls);
+            if !calls.is_empty() { out.push_str(&format!("{{{start},{},\"done\":false}}\n", self.said("", "", &calls))); }
+            out.push_str(&format!("{{{start},{},{}}}\n", self.said("", "", &[]), self.end(&own, &reason)));
+        }
+        out
+    }
+
+    /// A whole answer, or an error.
+    pub fn whole(&self, body: &str) -> String {
+        let Some(own) = json::parse(body.as_bytes()) else { return String::from(body) };
+        if let Some(error) = field(&own, "error") { return failure(&field(error, "message").and_then(string).unwrap_or_default()); }
+        let Some(choice) = field(&own, "choices").and_then(|own| own.list()).and_then(|own| own.first()) else { return String::from(body) };
+        let word = |own: Option<&Value>, name: &str| own.and_then(|own| field(own, name)).and_then(string).unwrap_or_default();
+        let message = field(choice, "message");
+        let content = if message.is_some() { word(message, "content") } else { word(Some(choice), "text") };
+        let calls: Vec<(String, String)> = message.and_then(|own| field(own, "tool_calls")).and_then(|own| own.list()).unwrap_or(&[]).iter()
+            .map(|call| (word(field(call, "function"), "name"), word(field(call, "function"), "arguments"))).collect();
+        format!("{{{},{},{}}}", self.start(&own), self.said(&content, &word(message, "reasoning_content"), &calls), self.end(&own, &word(Some(choice), "finish_reason")))
+    }
+}
+
+/// An error in Ollama's form.
+pub fn failure(message: &str) -> String { format!("{{\"error\":{}}}", quoted(message)) }
+
+/// The answer to a request that only wants the model to be loaded.
+pub fn loaded(name: &str, now: u64, generates: bool) -> String {
+    let empty = if generates { "\"response\":\"\"" } else { "\"message\":{\"role\":\"assistant\",\"content\":\"\"}" };
+    format!("{{\"model\":{},\"created_at\":\"{}\",{empty},\"done\":true,\"done_reason\":\"load\"}}", quoted(name), date(now))
+}
+
+pub fn version() -> String { format!("{{\"version\":\"{VERSION}\"}}") }
+
+/// What is known of a model without its file.
+fn details(architecture: &str) -> String {
+    format!("{{\"parent_model\":\"\",\"format\":\"gguf\",\"family\":\"{architecture}\",\"families\":[\"{architecture}\"],\"parameter_size\":\"\",\"quantization_level\":\"\"}}")
+}
+
+/// The models, for `/api/tags` and `/api/ps`.
+pub fn models(names: &[&str], architecture: &str, context: usize, now: u64, runs: bool) -> String {
+    let more = if runs { format!(",\"expires_at\":\"2100-01-01T00:00:00Z\",\"size_vram\":0,\"context_length\":{context}") } else { format!(",\"modified_at\":\"{}\"", date(now)) };
+    let all: Vec<String> = names.iter().map(|name| {
+        let name = quoted(name);
+        format!("{{\"name\":{name},\"model\":{name},\"size\":0,\"digest\":\"\",\"details\":{}{more}}}", details(architecture))
+    }).collect();
+    format!("{{\"models\":[{}]}}", all.join(","))
+}
+
+/// For `/api/show`.
+pub fn show(architecture: &str, context: usize, vocabulary: usize, sees: bool) -> String {
+    format!(
+        "{{\"modelfile\":\"\",\"parameters\":\"num_ctx {context}\",\"template\":\"\",\"details\":{},\"model_info\":{{\"general.architecture\":\"{architecture}\",\"{architecture}.context_length\":{context},\"{architecture}.vocab_size\":{vocabulary}}},\"capabilities\":[\"completion\",\"tools\",\"thinking\"{}]}}",
+        details(architecture), if sees { ",\"vision\"" } else { "" },
+    )
+}
