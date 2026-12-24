@@ -228,7 +228,7 @@ __global__ void delta_product(const float *queries, const float *keys, const flo
 // The experts with the highest sums of sigmoid and bias, the best first, and the lower number if two are equal. The bias
 // doesn't count for the shares, which add up to `scale`.
 __global__ void route_biased(const float *scores, const float *bias, const uint32_t *map, uint32_t *chosen, uint32_t *slots, float *shares,
-                             int experts, int used, float scale) {
+                             int experts, int used, float scale, float near) {
     __shared__ uint64_t top[8];
     __shared__ uint32_t keys[512];
     __shared__ float sigs[512];
@@ -238,7 +238,7 @@ __global__ void route_biased(const float *scores, const float *bias, const uint3
     if (use_cache) {
         for (int e = tid; e < experts; e += blockDim.x) {
             float s = sigmoid(own[e]);
-            float ranked = s + bias[e];
+            float ranked = s + bias[e] + (map[e] != ~0u ? near : 0.0f);
             uint32_t bits = __float_as_uint(isnan(ranked) ? -INFINITY : ranked);
             keys[e] = bits >> 31 ? ~bits : bits | 0x80000000u;
             sigs[e] = s;
@@ -255,7 +255,7 @@ __global__ void route_biased(const float *scores, const float *bias, const uint3
             if (use_cache) {
                 key = keys[e];
             } else {
-                float ranked = sigmoid(own[e]) + bias[e];
+                float ranked = sigmoid(own[e]) + bias[e] + (map[e] != ~0u ? near : 0.0f);
                 uint32_t bits = __float_as_uint(isnan(ranked) ? -INFINITY : ranked);
                 key = bits >> 31 ? ~bits : bits | 0x80000000u;
             }
@@ -333,10 +333,10 @@ uint32_t shim_delta_product(const Allocation *queries, const Allocation *keys, c
 }
 
 uint32_t shim_route_biased(const Allocation *scores, const Allocation *bias, const Allocation *map, const Allocation *chosen,
-                           const Allocation *slots, const Allocation *shares, uint32_t n, uint32_t experts, uint32_t used, float scale) {
+                           const Allocation *slots, const Allocation *shares, uint32_t n, uint32_t experts, uint32_t used, float scale, float near) {
     REFUSE_IF(used > 256 || used > experts)
     START(scores)
-    route_biased<<<n, 256>>>(F(scores), F(bias), U(map), U(chosen), U(slots), F(shares), experts, used, scale);
+    route_biased<<<n, 256>>>(F(scores), F(bias), U(map), U(chosen), U(slots), F(shares), experts, used, scale, near);
     return cudaGetLastError();
 }
 

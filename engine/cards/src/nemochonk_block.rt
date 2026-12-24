@@ -265,6 +265,8 @@ impl Dense {
 /// What the routed experts need besides their own matrices.
 pub struct Routing {
     router: Matrix,
+    /// How much more an expert with a slot counts while a text is written. 0 is the model's own choice.
+    near: f32,
     bias: Buffer,
     down: Matrix,
     norm: Buffer,
@@ -278,6 +280,7 @@ impl Routing {
         let (hidden, latent) = (config.hidden, config.latent);
         Ok(Routing {
             router: loader.matrix(&name("ffn_gate_inp.weight"), hidden, config.experts)?,
+            near: std::env::var("RATTLE_NEAR").ok().and_then(|text| text.parse().ok()).unwrap_or(0.0),
             bias: loader.numbers(&name("exp_probs_b.bias"), config.experts, 1)?,
             down: loader.matrix(&name("ffn_latent_down.weight"), hidden, latent)?,
             norm: loader.numbers(&name("ffn_routed_norm.weight"), latent, 1)?,
@@ -291,7 +294,7 @@ impl Routing {
         self.router.multiply(&s.early, 0, &mut s.router, 0, n as u64)?;
         kernels::route_biased(
             &s.router, &self.bias, map, &s.experts, &s.slots, &s.shares, n as u32, config.experts as u32, config.experts_used as u32,
-            config.expert_scale,
+            config.expert_scale, if n == 1 { self.near } else { 0.0 },
         )?;
         self.down.multiply(&s.early, 0, &mut s.small, 0, n as u64)?;
         Ok(())
