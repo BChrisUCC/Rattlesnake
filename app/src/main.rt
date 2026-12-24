@@ -8,7 +8,7 @@ use compute::Workers;
 use host::{HostMuseGlimmer, HostNemoChonk, HostQwen4};
 use planner::Plan;
 use sampling::{Nudges, Settings};
-use serve::{Constraint, Disk, Draft, End, Event, Eyes, Family, Job, Keeping, Limits, Looker, Numbers, Order, Output, Piece, Seen, Speaker, Tower, TextsAsk, ToolSpec, Wanted, Wishes, Work, events, listen, work_with_draft};
+use serve::{Constraint, Disk, Draft, Embeds, Ranks, End, Event, Eyes, Family, Job, Keeping, Limits, Looker, Numbers, Order, Output, Piece, Seen, Speaker, Tower, TextsAsk, ToolSpec, Wanted, Wishes, Work, events, listen, work_with_draft};
 use shards::Files;
 use watch::{Level, LogFile};
 use std::io::{IsTerminal, Read, Write};
@@ -61,6 +61,9 @@ rattlenode completion bash|zsh|fish              prints a script that completes 
       --slots N           at most N experts of each block on its card
       --chat-template F   writes chats with the template in the file F, or with `own`, the model file's, not the built-in one
       --mmproj FILE       lets the model see pictures, with the picture part that belongs to it
+      --embeddings FILE   answers /v1/embeddings with this Qwen3-Embedding model
+      --rerank FILE       answers /v1/rerank with this Qwen3-Reranker model
+      --embeddings-max-tokens N  the longest text for these two, which decides their room on the card (default 4096)
       --mmproj-device D   what looks at pictures: auto, cpu or the number of a card (default auto: the first card that the model uses)
       --image FILE        with -p, -f or --chat: a PNG or JPEG picture for the first message. Can be given several times. In a chat,
                           `/image FILE` adds one to the next message
@@ -150,6 +153,11 @@ struct Options {
     eyes_on: String,
     /// The bytes of a card that its work takes for a moment.
     eyes_room: u64,
+    /// The files of the models for vectors and for scores, the most tokens of a text for them, and their room on the card.
+    embeds: Option<String>,
+    ranks: Option<String>,
+    beside_most: usize,
+    beside_room: u64,
     images: Vec<String>,
     batch: usize,
     ram: Option<u64>,
@@ -208,7 +216,7 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 
 fn options() -> Options {
     let mut out = Options {
-        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, template: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, chooses: false, shows_plan: false, first_blocks: None, slots: None, spare: 0, eyes: None, eyes_most: 576, eyes_on: String::from("auto"), eyes_room: 0, images: Vec::new(), batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, saves: None, saves_most: 20 << 30, order: Order::LongestUnused, prompt_cache: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
+        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, template: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, chooses: false, shows_plan: false, first_blocks: None, slots: None, spare: 0, eyes: None, eyes_most: 576, eyes_on: String::from("auto"), eyes_room: 0, embeds: None, ranks: None, beside_most: 4096, beside_room: 0, images: Vec::new(), batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, saves: None, saves_most: 20 << 30, order: Order::LongestUnused, prompt_cache: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
         serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None, models: None, unload_after: None, log_file: None, log_prompts: None, crash_folder: None,
     };
     // A key in the environment isn't seen in the list of programs, as one on the command line would be.
@@ -263,6 +271,9 @@ fn options() -> Options {
             "--slots" => out.slots = Some(parsed(&name, value)),
             "--spare-mib" => out.spare = parsed::<u64>(&name, value).saturating_mul(1 << 20),
             "--mmproj" => out.eyes = Some(value),
+            "--embeddings" => out.embeds = Some(value),
+            "--rerank" => out.ranks = Some(value),
+            "--embeddings-max-tokens" => out.beside_most = parsed::<usize>(&name, value).clamp(64, 32768),
             "--mmproj-device" => out.eyes_on = value,
             "--image" => out.images.push(value),
             "--image-max-tokens" => out.eyes_most = parsed::<usize>(&name, value).clamp(64, 4096),
@@ -572,7 +583,37 @@ fn told(paths: &[String], what: &str) -> u64 {
 
 /// The card that looks at pictures, if there is a picture part and it isn't the processor's work.
 fn sight_on(options: &Options) -> Option<i32> {
-    if options.eyes.is_none() || options.eyes_on == "cpu" || options.backend == "cpu" { return None; }
+    if options.eyes.is_none() || options.eyes_on == "cpu" { return None; }
+    beside_on(options)
+}
+
+/// A small model beside the one that writes.
+struct Beside {
+    own: embed::Model,
+    most: usize,
+}
+
+fn parts(texts: &[Vec<u32>]) -> Vec<&[u32]> { texts.iter().map(|text| text.as_slice()).collect() }
+
+impl Embeds for Beside {
+    fn width(&self) -> usize { self.own.width }
+    fn most(&self) -> usize { self.most }
+    fn tokens(&self, text: &str) -> Vec<u32> { self.own.text(text) }
+    fn checks(&self, tokens: &[u32]) -> bool { self.own.knows(tokens) }
+    #[unconfined]
+    fn embed(&mut self, texts: &[Vec<u32>]) -> Result<Vec<Vec<f32>>, String> { self.own.vectors(&parts(texts), &mut |_| ()).map_err(|error| format!("{error:?}")) }
+}
+
+impl Ranks for Beside {
+    fn most(&self) -> usize { self.most }
+    fn tokens(&self, instruction: Option<&str>, query: &str, document: &str) -> Vec<u32> { self.own.ask(instruction, query, document) }
+    #[unconfined]
+    fn rank(&mut self, asks: &[Vec<u32>]) -> Result<Vec<f32>, String> { self.own.scores(&parts(asks)).map_err(|error| format!("{error:?}")) }
+}
+
+/// The card for all that works beside the model, unless the processor does it.
+fn beside_on(options: &Options) -> Option<i32> {
+    if (options.eyes.is_none() && options.embeds.is_none() && options.ranks.is_none()) || options.eyes_on == "cpu" || options.backend == "cpu" { return None; }
     let cards: Vec<i32> = gpu::cards().ok()?.iter().map(|card| card.device).collect();
     if options.eyes_on == "auto" { return options.gpu.or(cards.first().copied()); }
     let own = options.eyes_on.parse::<i32>().ok().filter(|own| cards.contains(own));
@@ -581,7 +622,7 @@ fn sight_on(options: &Options) -> Option<i32> {
 }
 
 fn split_of(options: &Options) -> Split {
-    Split::Planned(Wish { only: options.gpu, first: options.first_blocks, slots: options.slots, spare: options.spare, sight: sight_on(options).map(|device| (device, options.eyes_room)) })
+    Split::Planned(Wish { only: options.gpu, first: options.first_blocks, slots: options.slots, spare: options.spare, sight: beside_on(options).map(|device| (device, options.eyes_room + options.beside_room)) })
 }
 
 /// The RAM that the model may take.
@@ -653,6 +694,9 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     let start = Instant::now();
     let mut options = options.clone();
     if options.eyes.is_some() { options.eyes_room = Tower::needs(speaker.family, options.eyes_most); }
+    for path in [&options.embeds, &options.ranks].into_iter().flatten() {
+        match embed::needs(path, options.beside_most) { Some(bytes) => options.beside_room += bytes, None => stop(&format!("{path} isn't a Qwen3-Embedding or Qwen3-Reranker model")) }
+    }
     if options.chooses {
         options.context = choose_context::<E>(&options, paths);
         speaker.context = options.context;
@@ -696,6 +740,21 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
         Ok(tower) => Looker::new(tower, options.threads, sight_on(options)),
         Err(error) => stop(&format!("can't load the picture part: {error:?}")),
     });
+    let beside = |path: &String, ranks: bool| match embed::Model::open(path, beside_on(options), options.threads) {
+        Ok(own) if own.is_reranker() == ranks => own,
+        Ok(_) => stop(if ranks { "--rerank needs a reranker, and this file is a model for vectors" } else { "--embeddings needs a model for vectors, and this file is a reranker" }),
+        Err(error) => stop(&format!("can't load {path}: {error:?}")),
+    };
+    if let Some(path) = &options.embeds {
+        let own = beside(path, false);
+        speaker.embeds_name = own.name.clone();
+        speaker.embeds = Some(Arc::new(Mutex::new(Box::new(Beside { most: own.context.min(options.beside_most), own }))));
+    }
+    if let Some(path) = &options.ranks {
+        let own = beside(path, true);
+        speaker.ranks_name = own.name.clone();
+        speaker.ranks = Some(Arc::new(Mutex::new(Box::new(Beside { most: own.context.min(options.beside_most), own }))));
+    }
     let holds = cpu::available_memory().unwrap_or(0).saturating_sub(4 << 30).saturating_sub(cache).min(cache) as usize;
     if let Some(disk) = &mut disk { disk.hold(holds); }
     let files = if options.saves.is_some() || options.prompt_cache.is_some() { Some((own, holds, options.saves.clone().map(|folder| (folder, options.saves_most)))) } else { None };

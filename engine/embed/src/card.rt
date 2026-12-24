@@ -12,11 +12,19 @@ pub(crate) const STEP: usize = 512;
 /// Matrices start at multiples of this, which some kernels need.
 const EVEN: usize = 256;
 
+/// Where a matrix starts, and what it is.
+struct Place {
+    at: usize,
+    quant: Quant,
+    columns: usize,
+    rows: usize,
+    is_split: bool,
+}
+
 /// The weights of one layer, one after another.
 struct Packed {
     bytes: Vec<u8>,
-    places: [usize; 7],
-    is_split: [bool; 7],
+    parts: Vec<Place>,
 }
 
 pub(crate) struct Card {
@@ -38,18 +46,12 @@ impl Card {
     pub(crate) fn new(device: i32, layers: &mut [Layer]) -> Result<Card, Refused> {
         let mut packed = Vec::with_capacity(layers.len());
         for layer in layers.iter_mut() {
-            let mut own = Packed { bytes: Vec::new(), places: [0; 7], is_split: [false; 7] };
-            let mut place = |bytes: &[u8], all: &mut Vec<u8>| {
-                all.resize(all.len().next_multiple_of(EVEN), 0);
-                let at = all.len();
-                all.extend_from_slice(bytes);
-                at
-            };
-            for (number, matrix) in layer.parts.iter_mut().enumerate() {
+            let mut own = Packed { bytes: Vec::new(), parts: Vec::new() };
+            for matrix in std::mem::take(&mut layer.parts) {
                 let halves = if matrix.quant() == Quant::Q8_0 && matrix.columns % 128 == 0 { split(matrix.bytes(), matrix.columns / 32) } else { None };
-                own.is_split[number] = halves.is_some();
-                own.places[number] = place(halves.as_deref().unwrap_or(matrix.bytes()), &mut own.bytes);
-                *matrix = Arc::new(compute::Matrix::new(matrix.quant(), matrix.columns, matrix.rows, Vec::new()));
+                own.bytes.resize(own.bytes.len().next_multiple_of(EVEN), 0);
+                own.parts.push(Place { at: own.bytes.len(), quant: matrix.quant(), columns: matrix.columns, rows: matrix.rows, is_split: halves.is_some() });
+                own.bytes.extend_from_slice(halves.as_deref().unwrap_or(matrix.bytes()));
             }
             packed.push(own);
         }
@@ -80,9 +82,9 @@ impl Model {
             put(&card.room, &packed.bytes)?;
             for (to, from) in weights.iter().zip([&layer.first, &layer.query_norm, &layer.key_norm, &layer.second]) { put(to, &raw(from))?; }
             let matrix = |number: usize| -> Result<Matrix, Refused> {
-                let own = &layer.parts[number];
-                let made = Matrix::new(card.room.clone(), packed.places[number] as u64, own.quant(), own.columns as u64, own.rows as u64);
-                made.and_then(|made| if packed.is_split[number] { made.is_split() } else { Some(made) }).ok_or(Refused::Place("the embedding model"))
+                let own = &packed.parts[number];
+                let made = Matrix::new(card.room.clone(), own.at as u64, own.quant, own.columns as u64, own.rows as u64);
+                made.and_then(|made| if own.is_split { made.is_split() } else { Some(made) }).ok_or(Refused::Place("the embedding model"))
             };
             let all = n as u64;
             norm(&x, &weights[0], &none, &normed, n as u32, width as u32, epsilon)?;
