@@ -35,6 +35,8 @@ rattlenode -m MODEL.gguf --serve [options]       serves on this computer
                           from -2 to 2: makes tokens that were already written less likely, once or for each time (default 0)
       --stop TEXT         ends the answer before this text. Can be given several times
       --think-most N      ends the thoughts after N tokens
+      --think-end TEXT    the last words of thoughts that a limit of 128 tokens or more ends, so that the model knows it has to
+                          answer now (an empty one for none)
       --backend B         auto, cuda or cpu (default auto: the cards, if there are any)
       --gpu N             only this card
       --ctx-size N        the most tokens in a text, a multiple of 128 (default 8192)
@@ -66,6 +68,7 @@ struct Options {
     chats: bool,
     stops: Vec<String>,
     think_most: Option<usize>,
+    think_end: Option<String>,
     most: usize,
     effort: Effort,
     temperature: Option<f32>,
@@ -107,7 +110,7 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 
 fn options() -> Options {
     let mut out = Options {
-        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, most: 1024, effort: Effort::High, temperature: None, top_k: None, top_p: None,
+        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, most: 1024, effort: Effort::High, temperature: None, top_k: None, top_p: None,
         min_p: None, penalty: None, presence: 0.0, frequency: 0.0, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, threads: 8, pins: None, draft: String::from("none"), draft_k: 4, tools_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
         serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None,
     };
@@ -131,6 +134,7 @@ fn options() -> Options {
             "-f" | "--file" => file = Some(value),
             "--stop" => out.stops.push(value),
             "--think-most" => out.think_most = Some(parsed(&name, value)),
+            "--think-end" => out.think_end = Some(value),
             "--system" => out.system = Some(value),
             "-n" | "--predict" => out.most = parsed(&name, value),
             "--think" => out.effort = match value.as_str() {
@@ -237,10 +241,11 @@ fn shards(first: &str) -> Vec<String> {
 fn main() {
     let options = options();
     let paths = shards(&options.model);
-    let speaker = {
+    let mut speaker = {
         let files = match Files::open(&paths) { Ok(files) => files, Err(error) => stop(&format!("can't open the model: {error:?}")) };
         match Speaker::new(files.header(), options.context) { Some(speaker) => speaker, None => stop("this model isn't supported. Only Qwen4-35B-A3B, NemoChonk-Nano-95B-A7B, and Muse-Glimmer-1.5-30B are") }
     };
+    if let Some(text) = &options.think_end { speaker.end_thoughts_with(text); }
     let on_cards = match options.backend.as_str() {
         "cpu" => false,
         "cuda" => true,

@@ -23,6 +23,9 @@ enum Stage {
     GrammarArgs { idx: usize, cursors: Vec<Cursor> },
 }
 
+/// With fewer tokens of thoughts than this, they end without last words, which would take too many of them.
+const WORDS_FROM: usize = 128;
+
 /// Ends the model's thoughts after so many tokens.
 struct Limit {
     speaker: Arc<Speaker>,
@@ -34,6 +37,8 @@ struct Limit {
     ended: usize,
     at: usize,
     close: Vec<u32>,
+    /// The first time, last words come before `close`, so that the model knows that it has to answer now.
+    words: Vec<u32>,
     /// For a model that begins to think again and again: this also begins the answer.
     answer: Vec<u32>,
 }
@@ -49,10 +54,15 @@ impl Limit {
             answer.push(speaker.closes);
         }
         let header = if is_muse && !continues { Some(String::new()) } else { None };
-        Limit { speaker: speaker.clone(), left: most, thinking, header, ended: 0, at: 0, close, answer }
+        let mut words = Vec::new();
+        // They count as thoughts too.
+        if most >= WORDS_FROM && speaker.last_words.len() <= most / 2 { words.extend_from_slice(&speaker.last_words); }
+        let left = most - words.len();
+        words.extend_from_slice(&close);
+        Limit { speaker: speaker.clone(), left, words, thinking, header, ended: 0, at: 0, close, answer }
     }
 
-    fn marks(&self) -> &[u32] { if self.ended >= 2 { &self.answer } else { &self.close } }
+    fn marks(&self) -> &[u32] { match self.ended { 0 => &self.words, 1 => &self.close, _ => &self.answer } }
 
     fn forced(&self) -> Option<u32> {
         if self.at > 0 || self.thinking && self.left == 0 { self.marks().get(self.at).copied() } else { None }
