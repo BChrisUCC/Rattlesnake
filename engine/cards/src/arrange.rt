@@ -2,7 +2,6 @@
 //! Lets the planner choose where each block goes, from what is free on the cards right now.
 
 use crate::block::CardError;
-use crate::elastic;
 use crate::engine::Place;
 use gguf::Gguf;
 use gpu::CudaError;
@@ -13,20 +12,15 @@ pub const SPARE: u64 = 128 << 20;
 /// What each block takes beyond its numbers, since CUDA hands out small buffers in pieces of 2 MiB. Measured: 6 MiB with Qwen4.
 const ROUNDING: u64 = 8 << 20;
 
-/// The blocks are placed so that a text of so many tokens is the fastest. A text of the whole context fits too.
-pub const SHORT: usize = 16384;
-
-/// The places, and the plan that they come from. `states` has the bytes that each block remembers of a text of the whole
-/// context, and of a `SHORT` one. `scratch`
+/// The places, and the plan that they come from. `states` has the bytes that each block remembers of a text, `scratch`
 /// makes the room for the values between the kernels on a card, and `scores` is what the scores of a batch take. `ram` is
 /// the most that the engine may take of the computer's memory.
 pub fn arrange<S>(
-    headers: &[&Gguf], states: [&[u64]; 2], context: usize, scores: u64, ram: u64, only: Option<i32>, scratch: impl Fn(i32) -> Result<S, CudaError>,
+    headers: &[&Gguf], states: &[u64], context: usize, scores: u64, ram: u64, only: Option<i32>, scratch: impl Fn(i32) -> Result<S, CudaError>,
 ) -> Result<(Vec<Place>, Plan), CardError> {
     let Some(mut needs) = needs(headers, context as u64) else { return Err(CardError::Place("a plan for this model")) };
-    for (block, (&state, &short)) in needs.blocks.iter_mut().zip(states[0].iter().zip(states[1])) {
+    for (block, &state) in needs.blocks.iter_mut().zip(states) {
         block.state = state + ROUNDING;
-        block.short = if elastic::is_on() { short + ROUNDING } else { block.state };
     }
     let mut gpus = Vec::new();
     let mut devices = Vec::new();
