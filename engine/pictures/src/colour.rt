@@ -1,0 +1,240 @@
+//! From the channels of a JPEG picture to rows of red, green and blue, as libjpeg does it.
+
+use core::simd::prelude::*;
+use crate::scans::Channel;
+
+/// What a picture's channels stand for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Colours {
+    Grey,
+    Rgb,
+    /// Brightness, and two differences.
+    Ycc,
+    /// Ink, where 0 is the most, as Adobe's programs write it.
+    Cmyk,
+    /// The same, with its first three channels as in `Ycc`.
+    Ycck,
+}
+
+/// How a channel comes to the picture's size.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// It has that size.
+    Same,
+    /// It is stretched to twice its width, its height or both, with weights of 3 and 1 for the two nearest samples.
+    Wide,
+    High,
+    Both,
+    /// Each sample is repeated, `across` and `down` times in each `of_across` and `of_down`.
+    Repeat { across: usize, of_across: usize, down: usize, of_down: usize },
+}
+
+/// libjpeg's choice for a channel with these factors, where `most_across` and `most_down` are the picture's greatest.
+pub fn way(channel: &Channel, most_across: usize, most_down: usize) -> Way {
+    let (across, down) = (channel.across, channel.down);
+    let is_wide = across.saturating_mul(2) == most_across;
+    let is_high = down.saturating_mul(2) == most_down;
+    if across == most_across && down == most_down {
+        Way::Same
+    } else if is_wide && down == most_down && channel.width > 2 {
+        Way::Wide
+    } else if across == most_across && is_high {
+        Way::High
+    } else if is_wide && is_high && channel.width > 2 {
+        Way::Both
+    } else {
+        Way::Repeat { across, of_across: most_across, down, of_down: most_down }
+    }
+}
+
+/// One row of a channel's own samples.
+fn own_row(channel: &Channel, row: usize) -> &[u8] {
+    let row = if row < channel.height { row } else { channel.height.saturating_sub(1) };
+    let start = row.saturating_mul(channel.wide).saturating_mul(8);
+    channel.samples.get(start..start.saturating_add(channel.width)).unwrap_or(&[])
+}
+
+/// Room for one row of a channel in the picture's size.
+#[derive(Drop)]
+pub struct Stretch {
+    pub way: Way,
+    /// Sums of samples, with the first and the last once more at the ends.
+    sums: Vec<u16>,
+    row: Vec<u8>,
+}
+
+impl Stretch {
+    pub fn new(way: Way, channel: &Channel, width: usize) -> Stretch {
+        let has_sums = way == Way::Wide || way == Way::Both;
+        Stretch {
+            way,
+            sums: if has_sums { Vec::zeroed(channel.width.saturating_add(2)) } else { Vec::new() },
+            row: if way == Way::Same { Vec::new() } else { Vec::zeroed(width.saturating_add(1)) },
+        }
+    }
+
+    /// A channel's samples for one row of the picture.
+    pub fn row<'a>(&'a mut self, channel: &'a Channel, row: usize) -> &'a [u8] {
+        match self.way {
+            Way::Same => return own_row(channel, row),
+            Way::Wide => {
+                let near = own_row(channel, row);
+                self.gather(near, near, 1, 0);
+                stretch(&self.sums, &mut self.row, 1, 2, 2);
+            }
+            Way::High => {
+                let (near, far) = nearest_rows(channel, row);
+                let bias = if row % 2 == 0 { 1 } else { 2 };
+                for ((own, &a), &b) in self.row.iter_mut().zip(near).zip(far) {
+                    *own = ((a as u32 * 3 + b as u32 + bias >> 2) & 255) as u8;
+                }
+            }
+            Way::Both => {
+                let (near, far) = nearest_rows(channel, row);
+                self.gather(near, far, 3, 1);
+                stretch(&self.sums, &mut self.row, 8, 7, 4);
+            }
+            Way::Repeat { across, of_across, down, of_down } => {
+                let near = own_row(channel, row.saturating_mul(down).checked_div(of_down).unwrap_or(0));
+                repeat(near, &mut self.row, across, of_across);
+            }
+        }
+        &self.row
+    }
+
+    /// Sums up two rows with these weights.
+    fn gather(&mut self, near: &[u8], far: &[u8], weight: u16, far_weight: u16) {
+        let Some((first, inner)) = self.sums.split_first_mut() else { return };
+        for ((sum, &a), &b) in inner.iter_mut().zip(near).zip(far) {
+            *sum = (a as u16).wrapping_mul(weight).wrapping_add((b as u16).wrapping_mul(far_weight));
+        }
+        if let Some(&own) = inner.first() {
+            *first = own;
+        }
+        let end = near.len();
+        if let Some(&own) = inner.get(end.wrapping_sub(1)) {
+            if let Some(after) = inner.get_mut(end) {
+                *after = own;
+            }
+        }
+    }
+}
+
+/// The row of a channel with half the picture's height that is nearest, and the next one to it.
+fn nearest_rows(channel: &Channel, row: usize) -> (&[u8], &[u8]) {
+    let near = row / 2;
+    let far = if row % 2 == 0 { near.saturating_sub(1) } else { near + 1 };
+    (own_row(channel, near), own_row(channel, far))
+}
+
+/// Makes two samples of each sum: three parts of it, and one of that before or after it.
+fn stretch(sums: &[u16], out: &mut [u8], before: u16, after: u16, shift: u32) {
+    let (pairs, _) = out.as_chunks_mut::<2>();
+    for (pair, near) in pairs.iter_mut().zip(sums.windows(3)) {
+        let &[left, own, right] = near else { return };
+        let own = own.wrapping_mul(3);
+        *pair = [
+            ((own.wrapping_add(left).wrapping_add(before) >> (shift & 15)) & 255) as u8,
+            ((own.wrapping_add(right).wrapping_add(after) >> (shift & 15)) & 255) as u8,
+        ];
+    }
+}
+
+fn repeat(near: &[u8], out: &mut [u8], across: usize, of: usize) {
+    let mut place = 0usize;
+    let mut part = 0usize;
+    for own in out {
+        *own = near.get(place).copied().unwrap_or(0);
+        part = part.saturating_add(across);
+        while part >= of && of > 0 {
+            part -= of;
+            place = place.saturating_add(1);
+        }
+    }
+}
+
+/// Red, green and blue of eight pixels, each from 0 to 255.
+#[inline(always)]
+fn from_ycc(y: i32x8, cb: i32x8, cr: i32x8) -> (i32x8, i32x8, i32x8) {
+    let middle = i32x8::splat(128);
+    let half = i32x8::splat(1 << 15);
+    let by = i32x8::splat(16);
+    let (cb, cr) = (cb - middle, cr - middle);
+    let r = y + ((cr * i32x8::splat(91881) + half) >> by);
+    let g = y + ((half - cb * i32x8::splat(22554) - cr * i32x8::splat(46802)) >> by);
+    let b = y + ((cb * i32x8::splat(116130) + half) >> by);
+    let within = |own: i32x8| own.simd_max(i32x8::splat(0)).simd_min(i32x8::splat(255));
+    (within(r), within(g), within(b))
+}
+
+#[inline(always)]
+fn wide(own: &[u8; 8]) -> i32x8 {
+    u8x8::from_array(*own).cast::<i32>()
+}
+
+/// Eight pixels' bytes.
+#[inline(always)]
+fn woven(r: i32x8, g: i32x8, b: i32x8, out: &mut [u8; 24]) {
+    let (r, g, b) = (r.cast::<u8>().to_array(), g.cast::<u8>().to_array(), b.cast::<u8>().to_array());
+    let (pixels, _) = out.as_chunks_mut::<3>();
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        *pixel = [r[i & 7], g[i & 7], b[i & 7]];
+    }
+}
+
+/// The product of two samples as parts of 255.
+#[inline(always)]
+fn product(a: i32x8, b: i32x8) -> i32x8 {
+    let sum = a * b + i32x8::splat(128);
+    (sum + (sum >> i32x8::splat(8))) >> i32x8::splat(8)
+}
+
+/// Eight pixels of any kind.
+#[inline(always)]
+fn eight(colours: Colours, a: &[u8; 8], b: &[u8; 8], c: &[u8; 8], d: &[u8; 8], out: &mut [u8; 24]) {
+    let most = i32x8::splat(255);
+    let (r, g, b) = match colours {
+        Colours::Grey => (wide(a), wide(a), wide(a)),
+        Colours::Rgb => (wide(a), wide(b), wide(c)),
+        Colours::Ycc => from_ycc(wide(a), wide(b), wide(c)),
+        Colours::Cmyk => (product(wide(a), wide(d)), product(wide(b), wide(d)), product(wide(c), wide(d))),
+        Colours::Ycck => {
+            let (r, g, b) = from_ycc(wide(a), wide(b), wide(c));
+            (product(most - r, wide(d)), product(most - g, wide(d)), product(most - b, wide(d)))
+        }
+    };
+    woven(r, g, b, out);
+}
+
+/// The first bytes of what is left of a row.
+fn padded(row: &[u8]) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    for (own, &byte) in out.iter_mut().zip(row) {
+        *own = byte;
+    }
+    out
+}
+
+/// One row of the picture. A row that isn't needed may be empty.
+pub fn convert(colours: Colours, rows: [&[u8]; 4], out: &mut [u8]) {
+    let [a, b, c, d] = rows;
+    let count = out.len() / 24;
+    let (whole, rest) = out.as_chunks_mut::<24>();
+    let none = [0u8; 8];
+    let at = |row: &[[u8; 8]], i: usize| match row.get(i) { Some(own) => *own, None => none };
+    let (a8, b8, c8, d8) = (a.as_chunks::<8>().0, b.as_chunks::<8>().0, c.as_chunks::<8>().0, d.as_chunks::<8>().0);
+    let mut i = 0usize;
+    for own in whole {
+        eight(colours, &at(a8, i), &at(b8, i), &at(c8, i), &at(d8, i), own);
+        i = i.wrapping_add(1);
+    }
+    if !rest.is_empty() {
+        let start = count * 8;
+        let last = |row: &[u8]| padded(row.get(start..).unwrap_or(&[]));
+        let mut own = [0u8; 24];
+        eight(colours, &last(a), &last(b), &last(c), &last(d), &mut own);
+        for (to, &byte) in rest.iter_mut().zip(&own) {
+            *to = byte;
+        }
+    }
+}

@@ -1,0 +1,144 @@
+//! Turns the bytes of a PNG or JPEG file into pixels, and brings them to the size that a model wants.
+//! The bytes come from the network, so every function here is proved to end, never to panic and to stay in its slices.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod base64;
+mod codes;
+mod colour;
+mod idct;
+mod inflate;
+mod jpeg;
+mod png;
+mod resize;
+mod scans;
+mod sums;
+
+pub use base64::base64;
+pub use resize::{Filter, resize};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Png,
+    Jpeg,
+}
+
+/// Why a picture isn't read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refused {
+    NotAPicture,
+    TooLarge,
+    NoPixels,
+    Short,
+    Damaged,
+    Checksum,
+    TooMuchData,
+    UnknownPart,
+    PngKind,
+    NoPalette,
+    Arithmetic,
+    Lossless,
+    Hierarchical,
+    Precision,
+    LateHeight,
+    Components,
+    ManyScans,
+}
+
+impl Refused {
+    /// What to tell the person who sent the picture.
+    pub fn text(self) -> &'static str {
+        match self {
+            Refused::NotAPicture => "the data is neither a PNG nor a JPEG picture",
+            Refused::TooLarge => "the picture has too many pixels",
+            Refused::NoPixels => "the picture has no pixels",
+            Refused::Short => "the picture's data ends too early",
+            Refused::Damaged => "the picture's data is damaged",
+            Refused::Checksum => "a checksum in the picture doesn't match its data",
+            Refused::TooMuchData => "the PNG picture has more data than its size allows",
+            Refused::UnknownPart => "the PNG picture has a required part that isn't known",
+            Refused::PngKind => "the PNG picture's color type, bit depth or method isn't one of the standard's",
+            Refused::NoPalette => "the PNG picture has no palette, but needs one",
+            Refused::Arithmetic => "JPEG pictures with arithmetic coding aren't supported",
+            Refused::Lossless => "lossless JPEG pictures aren't supported",
+            Refused::Hierarchical => "hierarchical JPEG pictures aren't supported",
+            Refused::Precision => "only JPEG pictures with 8 bits per sample are supported",
+            Refused::LateHeight => "JPEG pictures whose height comes after their data aren't supported",
+            Refused::Components => "the JPEG picture has a number of color channels that isn't supported",
+            Refused::ManyScans => "the JPEG picture has too many scans",
+        }
+    }
+}
+
+/// Rows from the top, each with red, green and blue for every pixel from the left.
+#[derive(Clone, PartialEq, Eq, Debug, Drop)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+}
+
+/// The kind of picture that these bytes start.
+pub fn kind(bytes: &[u8]) -> Option<Kind> {
+    if bytes.starts_with(&png::START) {
+        Some(Kind::Png)
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some(Kind::Jpeg)
+    } else {
+        None
+    }
+}
+
+/// The width and the height that `read` would give, from the header alone. The data after it may still be refused.
+pub fn size(bytes: &[u8]) -> Result<(u32, u32), Refused> {
+    match kind(bytes) {
+        Some(Kind::Png) => png::size(bytes),
+        Some(Kind::Jpeg) => jpeg::size(bytes),
+        None => Err(Refused::NotAPicture),
+    }
+}
+
+/// The pixels, if there are at most `most_pixels`. Nothing is allocated for them before that is known.
+pub fn read(bytes: &[u8], most_pixels: usize) -> Result<Picture, Refused>
+    ensures {
+        (own : _) → result ≡ Ok own
+        → (length own.rgb ≡ own.width * own.height * 3) × (own.width * own.height ≤ most_pixels)
+    }
+{
+    let picture = match kind(bytes) {
+        Some(Kind::Png) => png::read(bytes, most_pixels),
+        Some(Kind::Jpeg) => jpeg::read(bytes, most_pixels),
+        None => Err(Refused::NotAPicture),
+    };
+    let own = match picture {
+        Ok(own) => own,
+        Err(why) => return Err(why),
+    };
+    // Both readers see to this. It is checked again, so that a caller has it proved.
+    match pixels(own.width, own.height) {
+        Some(count) if count <= most_pixels && own.rgb.len() / 3 == count && own.rgb.len() % 3 == 0 => Ok(own),
+        _ => Err(Refused::Damaged),
+    }
+}
+
+/// How many pixels a picture of this size has.
+pub(crate) fn pixels(width: u32, height: u32) -> Option<usize>
+    ensures { (count : ℕ) → result ≡ Some count → count ≡ width * height }
+{
+    (width as usize).checked_mul(height as usize)
+}
+
+/// Three times the pixels, which is the length of `rgb`.
+pub(crate) fn room(width: u32, height: u32, most_pixels: usize) -> Result<usize, Refused> {
+    if width == 0 || height == 0 {
+        return Err(Refused::NoPixels);
+    }
+    match pixels(width, height) {
+        Some(count) if count <= most_pixels => match count.checked_mul(3) {
+            Some(room) => Ok(room),
+            None => Err(Refused::TooLarge),
+        },
+        _ => Err(Refused::TooLarge),
+    }
+}

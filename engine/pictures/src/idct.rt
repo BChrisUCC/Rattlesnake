@@ -1,0 +1,95 @@
+//! The inverse cosine transform of JPEG's blocks, with the integers of libjpeg's "islow", so that the pixels are the same.
+
+use core::simd::prelude::*;
+
+const BITS: i32 = 13;
+
+#[inline(always)]
+fn times(row: i32x8, factor: i32) -> i32x8 {
+    row * i32x8::splat(factor)
+}
+
+/// One pass over eight columns at once. `SHIFT` takes away what the factors, and in the last pass both passes, add.
+#[inline(always)]
+fn pass<const SHIFT: i32>(rows: [i32x8; 8]) -> [i32x8; 8] {
+    let [r0, r1, r2, r3, r4, r5, r6, r7] = rows;
+    let z1 = times(r2 + r6, 4433);
+    let t2 = z1 - times(r6, 15137);
+    let t3 = z1 + times(r2, 6270);
+    let half = i32x8::splat(1i32.wrapping_shl((SHIFT.wrapping_sub(1)).cast_unsigned()));
+    // The rounding is added once, to what goes into every sum.
+    let t0 = ((r0 + r4) << i32x8::splat(BITS)) + half;
+    let t1 = ((r0 - r4) << i32x8::splat(BITS)) + half;
+    let (e0, e3, e1, e2) = (t0 + t3, t0 - t3, t1 + t2, t1 - t2);
+
+    let z5 = times(r7 + r3 + r5 + r1, 9633);
+    let z1 = times(r7 + r1, -7373);
+    let z2 = times(r5 + r3, -20995);
+    let z3 = times(r7 + r3, -16069) + z5;
+    let z4 = times(r5 + r1, -3196) + z5;
+    let o0 = times(r7, 2446) + z1 + z3;
+    let o1 = times(r5, 16819) + z2 + z4;
+    let o2 = times(r3, 25172) + z2 + z3;
+    let o3 = times(r1, 12299) + z1 + z4;
+
+    let by = i32x8::splat(SHIFT);
+    [
+        (e0 + o3) >> by,
+        (e1 + o2) >> by,
+        (e2 + o1) >> by,
+        (e3 + o0) >> by,
+        (e3 - o0) >> by,
+        (e2 - o1) >> by,
+        (e1 - o2) >> by,
+        (e0 - o3) >> by,
+    ]
+}
+
+/// Rows become columns.
+#[inline(always)]
+fn turned(rows: [i16x8; 8]) -> [i16x8; 8] {
+    let [r0, r1, r2, r3, r4, r5, r6, r7] = rows;
+    let ((a0, a1), (a2, a3), (a4, a5), (a6, a7)) =
+        (r0.interleave(r4), r1.interleave(r5), r2.interleave(r6), r3.interleave(r7));
+    let ((b0, b1), (b2, b3), (b4, b5), (b6, b7)) =
+        (a0.interleave(a4), a1.interleave(a5), a2.interleave(a6), a3.interleave(a7));
+    let ((c0, c1), (c2, c3), (c4, c5), (c6, c7)) =
+        (b0.interleave(b4), b1.interleave(b5), b2.interleave(b6), b3.interleave(b7));
+    [c0, c1, c2, c3, c4, c5, c6, c7]
+}
+
+/// The lanes with 16 bits, as far as they fit.
+#[inline(always)]
+fn narrow(row: i32x8) -> i16x8 {
+    row.simd_max(i32x8::splat(-32768)).simd_min(i32x8::splat(32767)).cast::<i16>()
+}
+
+/// A block's samples from its coefficients, both by rows.
+pub fn block(coefficients: &[i16; 64], steps: &[i16; 64]) -> [[u8; 8]; 8] {
+    let (own, _) = coefficients.as_chunks::<8>();
+    let (by, _) = steps.as_chunks::<8>();
+    let (&[c0, c1, c2, c3, c4, c5, c6, c7], &[s0, s1, s2, s3, s4, s5, s6, s7]) = (own, by) else { return [[0; 8]; 8] };
+    let row = |own: [i16; 8], by: [i16; 8]| (i16x8::from_array(own) * i16x8::from_array(by)).cast::<i32>();
+    let first = pass::<11>([
+        row(c0, s0), row(c1, s1), row(c2, s2), row(c3, s3), row(c4, s4), row(c5, s5), row(c6, s6), row(c7, s7),
+    ]);
+    let [f0, f1, f2, f3, f4, f5, f6, f7] = first;
+    let [g0, g1, g2, g3, g4, g5, g6, g7] =
+        turned([narrow(f0), narrow(f1), narrow(f2), narrow(f3), narrow(f4), narrow(f5), narrow(f6), narrow(f7)]);
+    let second = pass::<18>([
+        g0.cast(), g1.cast(), g2.cast(), g3.cast(), g4.cast(), g5.cast(), g6.cast(), g7.cast(),
+    ]);
+    let [h0, h1, h2, h3, h4, h5, h6, h7] = second;
+    let [k0, k1, k2, k3, k4, k5, k6, k7] =
+        turned([narrow(h0), narrow(h1), narrow(h2), narrow(h3), narrow(h4), narrow(h5), narrow(h6), narrow(h7)]);
+    let bytes = |row: i16x8| {
+        (row.simd_max(i16x8::splat(-128)).simd_min(i16x8::splat(127)) + i16x8::splat(128)).cast::<u8>().to_array()
+    };
+    [bytes(k0), bytes(k1), bytes(k2), bytes(k3), bytes(k4), bytes(k5), bytes(k6), bytes(k7)]
+}
+
+/// The one sample of a block that has only its first coefficient.
+pub fn flat(coefficient: i16, step: i16) -> u8 {
+    let value = (coefficient.wrapping_mul(step) as i32 + 4 >> 3) + 128;
+    if value < 0 { 0 } else if value > 255 { 255 } else { (value & 255) as u8 }
+}

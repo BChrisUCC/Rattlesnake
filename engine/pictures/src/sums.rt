@@ -1,0 +1,64 @@
+//! The two checksums of a PNG file.
+
+/// The tables for CRC-32, eight bytes at a time.
+#[derive(Drop)]
+pub struct Crc {
+    tables: [[u32; 256]; 8],
+}
+
+impl Crc {
+    pub fn new() -> Crc {
+        let mut tables = [[0u32; 256]; 8];
+        for i in 0..256usize {
+            let mut sum = i as u32;
+            for _ in 0..8 {
+                sum = if sum & 1 == 1 { sum >> 1 ^ 0xedb8_8320 } else { sum >> 1 };
+            }
+            tables[0][i] = sum;
+        }
+        for i in 0..256usize {
+            let mut sum = tables[0][i];
+            for step in 1..8usize {
+                sum = sum >> 8 ^ tables[0][(sum & 255) as usize];
+                tables[step][i] = sum;
+            }
+        }
+        Crc { tables }
+    }
+
+    /// The checksum of these bytes.
+    pub fn of(&self, bytes: &[u8]) -> u32 {
+        let t = &self.tables;
+        let mut sum = u32::MAX;
+        let (eights, rest) = bytes.as_chunks::<8>();
+        for eight in eights {
+            let word = u64::from_le_bytes(*eight) ^ sum as u64;
+            sum = t[7][(word & 255) as usize]
+                ^ t[6][(word >> 8 & 255) as usize]
+                ^ t[5][(word >> 16 & 255) as usize]
+                ^ t[4][(word >> 24 & 255) as usize]
+                ^ t[3][(word >> 32 & 255) as usize]
+                ^ t[2][(word >> 40 & 255) as usize]
+                ^ t[1][(word >> 48 & 255) as usize]
+                ^ t[0][(word >> 56) as usize];
+        }
+        for &byte in rest {
+            sum = sum >> 8 ^ t[0][((sum ^ byte as u32) & 255) as usize];
+        }
+        !sum
+    }
+}
+
+/// The checksum at the end of a zlib stream.
+pub fn adler(bytes: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for run in bytes.chunks(5552) {
+        for &byte in run {
+            a = a.wrapping_add(byte as u32);
+            b = b.wrapping_add(a);
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    b << 16 | a
+}

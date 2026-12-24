@@ -35,6 +35,15 @@ plant tokenizer_control_len  tokenizer vocabulary.rt ' && own.len() <= text.len(
 plant grammar_depth_cap      grammar   lib.rt     'if depth >= MAX_DEPTH {' 'if false {'
 plant grammar_sub_overflow   grammar   lib.rt     'if let Some(nxt_sub) = cur.sub.checked_add(1) {' 'let nxt_sub = cur.sub + 1; if true {'
 plant grammar_bad_bit_shift  grammar   lib.rt     'let bit = token & 63;' 'let bit = token;'
+plant pictures_copy_past_end    pictures inflate.rt 'at > out.len() || count > out.len() - at' 'at > out.len() || count > out.len()'
+plant pictures_wide_copy_room   pictures inflate.rt 'out.len() - at >= 272' 'out.len() - at >= 256'
+plant pictures_place_past_block pictures scans.rt   '(ZIGZAG[at] & 63) as usize' 'ZIGZAG[at] as usize + 1'
+plant pictures_place_unchecked  pictures scans.rt   'if at > 63 {' 'if at > 64 {'
+plant pictures_wild_factor      pictures jpeg.rt    ' || across > 4 ||' ' ||'
+plant pictures_endless_loop     pictures colour.rt  'while part >= of && of > 0 {' 'while part >= of {'
+plant pictures_window_not_begun pictures resize.rt  'if window.start > y {' 'if window.start > y + 1 {'
+plant pictures_too_many_pixels  pictures lib.rt     'Some(count) if count <= most_pixels && own' 'Some(count) if own'
+plant pictures_text_of_padding  pictures base64.rt  'while padding < 2 && end > 0 &&' 'while padding < 2 &&'
 targets=(); for name in "${names[@]}"; do targets+=("//$planted/$name"); done
 ref/bin/bazel build --keep_going --jobs=${JOBS:-4} --distdir="$PWD/ref/distdir" --disk_cache="$HOME/.cache/rattle-disk" \
   --color=no --curses=no "${targets[@]}" > logs/planted.log 2>&1 || true

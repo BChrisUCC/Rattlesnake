@@ -1,0 +1,49 @@
+//! Base64, in which pictures come in requests.
+
+/// A digit's value, or 255.
+fn value(byte: u8) -> u8 {
+    match byte {
+        b'A'..=b'Z' => byte - b'A',
+        b'a'..=b'z' => byte - b'a' + 26,
+        b'0'..=b'9' => byte - b'0' + 52,
+        b'+' | b'-' => 62,
+        b'/' | b'_' => 63,
+        _ => 255,
+    }
+}
+
+/// The bytes that this text stands for. It takes the standard and the URL alphabet, with or without `=` at the end,
+/// and nothing else, so also no line breaks.
+pub fn base64(text: &[u8]) -> Option<Vec<u8>> {
+    let mut end = text.len();
+    let mut padding = 0;
+    while padding < 2 && end > 0 && text.get(end - 1) == Some(&b'=') {
+        end -= 1;
+        padding += 1;
+    }
+    if end % 4 == 1 || padding > 0 && (end % 4) + padding != 4 {
+        return None;
+    }
+    let mut values = [0u8; 256];
+    for i in 0..256usize {
+        values[i] = value((i & 255) as u8);
+    }
+    let (fours, rest) = text.get(..end)?.as_chunks::<4>();
+    let mut out: Vec<u8> = Vec::with_capacity(end / 4 * 3 + 3);
+    let mut seen = 0;
+    for &[a, b, c, d] in fours {
+        let (a, b, c, d) = (values[a as usize], values[b as usize], values[c as usize], values[d as usize]);
+        seen |= a | b | c | d;
+        out.extend_from_slice(&[a << 2 | b >> 4, b << 4 | c >> 2, c << 6 | d]);
+    }
+    let last = |i: usize| match rest.get(i) { Some(&byte) => values[byte as usize], None => 0 };
+    let (a, b, c) = (last(0), last(1), last(2));
+    seen |= a | b | c;
+    if rest.len() > 1 {
+        out.push(a << 2 | b >> 4);
+    }
+    if rest.len() > 2 {
+        out.push(b << 4 | c >> 2);
+    }
+    if seen > 63 { None } else { Some(out) }
+}

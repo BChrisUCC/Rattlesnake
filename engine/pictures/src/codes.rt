@@ -1,0 +1,275 @@
+//! The bits of a JPEG scan, and its Huffman codes.
+
+use crate::Refused;
+
+/// Codes of up to so many bits are found with one look.
+const FAST: usize = 10;
+
+/// The bits that are still to come, highest first. The word may hold more of them than `count` says.
+#[derive(Clone, Copy)]
+pub struct Bits<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    word: u64,
+    /// It falls below 0 if more bits are taken than there are before the next marker. Those are zeros.
+    count: i32,
+}
+
+impl<'a> Bits<'a> {
+    pub fn new(bytes: &'a [u8], at: usize) -> Bits<'a> {
+        Bits { bytes, at, word: 0, count: 0 }
+    }
+
+    /// Where the bytes start that aren't in the word yet. A marker is never passed.
+    pub fn place(&self) -> usize {
+        self.at
+    }
+
+    /// Whether bits were taken that weren't there.
+    #[inline(always)]
+    pub fn is_short(&self) -> bool {
+        self.count < 0
+    }
+
+    /// Gets at least 32 bits, if there are so many before the next marker.
+    #[inline(always)]
+    pub fn fill(&mut self) {
+        if self.count >= 32 {
+            return;
+        }
+        if let Some(rest) = self.bytes.get(self.at..) {
+            if let Some(next) = rest.first_chunk::<8>() {
+                let next = u64::from_be_bytes(*next);
+                // This bit is set in a byte of 255, and in some others.
+                let full = (!next).wrapping_sub(0x0101_0101_0101_0101) & next & 0x8080_8080_8080_8080;
+                if full == 0 && self.count >= 0 {
+                    let held = self.count.cast_unsigned() & 63;
+                    self.word |= next >> held;
+                    let more = (63 - held) >> 3;
+                    self.at = self.at.wrapping_add(more as usize);
+                    self.count = ((held + more * 8) & 127).cast_signed();
+                    return;
+                }
+            }
+        }
+        self.fill_slowly();
+    }
+
+    /// A byte of 255 is followed by a 0. Otherwise a marker starts there.
+    #[inline(never)]
+    fn fill_slowly(&mut self) {
+        if self.count < 0 {
+            return;
+        }
+        for _ in 0..8 {
+            let held = self.count.cast_unsigned() & 127;
+            if held > 56 {
+                return;
+            }
+            let Some(&byte) = self.bytes.get(self.at) else { return };
+            if byte == 255 {
+                if self.bytes.get(self.at.wrapping_add(1)) != Some(&0) {
+                    return;
+                }
+                self.at = self.at.wrapping_add(1);
+            }
+            self.at = self.at.wrapping_add(1);
+            self.word |= (byte as u64) << (56 - held);
+            self.count = (held + 8).cast_signed();
+        }
+    }
+
+    #[inline(always)]
+    fn skip(&mut self, count: u32) {
+        self.word <<= count & 63;
+        self.count = self.count.wrapping_sub((count & 63).cast_signed());
+    }
+
+    /// Takes one bit. Call `fill` before each 32 bits.
+    #[inline(always)]
+    pub fn bit(&mut self) -> bool {
+        let is_set = self.word >> 63 == 1;
+        self.skip(1);
+        is_set
+    }
+
+    /// Takes so many bits, from 0 to 15, as a number.
+    #[inline(always)]
+    pub fn number(&mut self, count: u32) -> u32 {
+        let value = (self.word >> 1 >> (63 - (count & 15))) & 0xffff;
+        self.skip(count & 15);
+        value as u32
+    }
+
+    /// Takes so many bits, from 0 to 15, as a coefficient. Those that start with a 0 are negative.
+    #[inline(always)]
+    pub fn signed(&mut self, count: u32) -> i32 {
+        let count = count & 15;
+        let is_negative = (!self.word >> 63) as u32;
+        let least = (1u32 << count).wrapping_sub(1);
+        let value = self.number(count);
+        value.wrapping_sub(least & is_negative.wrapping_neg()).cast_signed()
+    }
+
+    /// Goes on after the restart marker of this number. It is false if another marker comes first.
+    pub fn restart(&mut self, number: u8) -> bool {
+        let Some((marker, next)) = marker(self.bytes, self.at) else { return false };
+        *self = Bits::new(self.bytes, next);
+        marker == 0xd0 | number & 7
+    }
+}
+
+/// The next marker from here on, and the place after it.
+pub fn marker(bytes: &[u8], from: usize) -> Option<(u8, usize)> {
+    let mut at = from;
+    let mut is_after = false;
+    for &byte in bytes.get(from..)? {
+        at = at.wrapping_add(1);
+        if is_after && byte != 0 && byte != 255 {
+            return Some((byte, at));
+        }
+        is_after = byte == 255;
+    }
+    None
+}
+
+/// A Huffman code. Each entry of `fast` has a code's length above eight bits for its symbol, or is 0.
+#[derive(Clone, Drop)]
+pub struct Code {
+    fast: [u16; 1 << FAST],
+    /// For each length, where the codes of up to that length end, as 16 bits.
+    ends: [u32; 17],
+    /// What to add to a code of each length to get its place in `symbols`.
+    shifts: [u32; 17],
+    symbols: [u8; 256],
+}
+
+impl Code {
+    /// The code with so many symbols of each length from 1 on.
+    pub fn new(counts: &[u8; 16], all: &[u8]) -> Option<Code> {
+        let mut own = Code { fast: [0; 1 << FAST], ends: [0; 17], shifts: [0; 17], symbols: [0; 256] };
+        let (mut code, mut place) = (0u32, 0u32);
+        for i in 0..16usize {
+            let len = i + 1;
+            code = code.wrapping_mul(2);
+            own.shifts[len] = place.wrapping_sub(code);
+            for _ in 0..counts[i] {
+                let Some(&symbol) = all.get(place as usize) else { return None };
+                if let Some(to) = own.symbols.get_mut(place as usize) {
+                    *to = symbol;
+                }
+                if len <= FAST {
+                    let first = (code << (FAST - len)) as usize;
+                    let entry = ((len & 31) as u16) << 8 | symbol as u16;
+                    for more in 0..1usize << (FAST - len) {
+                        if let Some(to) = own.fast.get_mut(first | more) {
+                            *to = entry;
+                        }
+                    }
+                }
+                place = place.wrapping_add(1);
+                code = code.wrapping_add(1);
+            }
+            if code > 1 << len {
+                return None;
+            }
+            own.ends[len] = code << (16 - len);
+        }
+        Some(own)
+    }
+
+    /// Takes the next symbol. `None` if the bits start with no code.
+    #[inline(always)]
+    pub fn symbol(&self, bits: &mut Bits<'_>) -> Option<u8> {
+        let entry = self.fast[(bits.word >> (64 - FAST)) as usize];
+        if entry == 0 {
+            return self.long_symbol(bits);
+        }
+        bits.skip((entry >> 8) as u32);
+        Some((entry & 255) as u8)
+    }
+
+    #[inline(never)]
+    fn long_symbol(&self, bits: &mut Bits<'_>) -> Option<u8> {
+        let code = (bits.word >> 48) as u32;
+        for len in FAST + 1..17 {
+            if code < self.ends[len] {
+                bits.skip(len as u32);
+                let place = (code >> (16 - len)).wrapping_add(self.shifts[len]);
+                return self.symbols.get(place as usize).copied();
+            }
+        }
+        None
+    }
+}
+
+/// The codes and the numbers for quantization that a file has given so far.
+#[derive(Drop)]
+pub struct Tables {
+    /// Four codes for the first coefficient of a block, and four for the others.
+    pub codes: [Option<Box<Code>>; 8],
+    /// In the order of a block's rows.
+    pub steps: [Option<[i16; 64]>; 4],
+}
+
+/// Where each coefficient in the file's order is in a block's rows.
+pub static ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55,
+    62, 63,
+];
+
+impl Tables {
+    pub fn new() -> Tables {
+        Tables { codes: [None, None, None, None, None, None, None, None], steps: [None; 4] }
+    }
+
+    /// Takes in a segment of Huffman codes.
+    pub fn take_codes(&mut self, segment: &[u8]) -> Result<(), Refused> {
+        let mut rest = segment;
+        // Each code takes at least 17 bytes.
+        for _ in 0..segment.len() {
+            let Some((&kind, after)) = rest.split_first() else { return Ok(()) };
+            let Some((counts, after)) = after.split_first_chunk::<16>() else { return Err(Refused::Damaged) };
+            let mut total = 0usize;
+            for &count in counts {
+                total = total.wrapping_add(count as usize);
+            }
+            if kind & 0xec != 0 || total > 256 {
+                return Err(Refused::Damaged);
+            }
+            let Some((symbols, after)) = after.split_at_checked(total) else { return Err(Refused::Damaged) };
+            let Some(code) = Code::new(counts, symbols) else { return Err(Refused::Damaged) };
+            self.codes[((kind >> 4) * 4 + (kind & 3)) as usize & 7] = Some(Box::new(code));
+            rest = after;
+        }
+        if rest.is_empty() { Ok(()) } else { Err(Refused::Damaged) }
+    }
+
+    /// Takes in a segment of numbers for quantization, with 8 or 16 bits each.
+    pub fn take_steps(&mut self, segment: &[u8]) -> Result<(), Refused> {
+        let mut rest = segment;
+        for _ in 0..segment.len() {
+            let Some((&kind, after)) = rest.split_first() else { return Ok(()) };
+            if kind & 0xec != 0 {
+                return Err(Refused::Damaged);
+            }
+            let mut steps = [0i16; 64];
+            if kind >> 4 == 0 {
+                let Some((all, after)) = after.split_first_chunk::<64>() else { return Err(Refused::Damaged) };
+                for (&step, &place) in all.iter().zip(&ZIGZAG) {
+                    steps[(place & 63) as usize] = step as i16;
+                }
+                rest = after;
+            } else {
+                let Some((all, after)) = after.split_first_chunk::<128>() else { return Err(Refused::Damaged) };
+                for (&pair, &place) in all.as_chunks::<2>().0.iter().zip(&ZIGZAG) {
+                    steps[(place & 63) as usize] = i16::from_be_bytes(pair);
+                }
+                rest = after;
+            }
+            self.steps[(kind & 3) as usize] = Some(steps);
+        }
+        if rest.is_empty() { Ok(()) } else { Err(Refused::Damaged) }
+    }
+}

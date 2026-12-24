@@ -1,0 +1,218 @@
+//! Runs `engine/pictures` for tools/check_pictures.py.
+//!
+//! check pack IN OUT           does each job of a file, and writes what comes out
+//! check damage IN COUNT SEED  reads copies of a file's pictures that are damaged at random
+//! check time FILE TIMES       times one picture
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use pictures::{Filter, Picture, Refused};
+use std::time::Instant;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn pick(&mut self, n: usize) -> usize {
+        if n == 0 { 0 } else { (self.next() >> 11) as usize % n }
+    }
+}
+
+fn fail(why: &str) -> ! {
+    eprintln!("FAILED: {why}");
+    std::process::exit(1)
+}
+
+fn number(bytes: &[u8], at: usize) -> usize {
+    match bytes.get(at..at + 4) {
+        Some(four) => u32::from_le_bytes([four[0], four[1], four[2], four[3]]) as usize,
+        None => fail("a job ends too early"),
+    }
+}
+
+/// Jobs are: a byte for the kind, two numbers for it, a length and so many bytes.
+struct Job<'a> { kind: u8, one: usize, two: usize, body: &'a [u8] }
+
+fn jobs(bytes: &[u8]) -> Vec<Job<'_>> {
+    let mut all = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let len = number(bytes, at + 9);
+        all.push(Job { kind: bytes[at], one: number(bytes, at + 1), two: number(bytes, at + 5), body: &bytes[at + 13..at + 13 + len] });
+        at += 13 + len;
+    }
+    all
+}
+
+/// Answers are: 1, two numbers and a length with so many bytes, or 0 and a text's length and bytes.
+fn put(out: &mut Vec<u8>, answer: Result<(u32, u32, Vec<u8>), &str>) {
+    match answer {
+        Ok((width, height, bytes)) => {
+            out.push(1);
+            for n in [width, height, bytes.len() as u32] { out.extend_from_slice(&n.to_le_bytes()); }
+            out.extend_from_slice(&bytes);
+        }
+        Err(text) => {
+            out.push(0);
+            out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            out.extend_from_slice(text.as_bytes());
+        }
+    }
+}
+
+fn own(picture: Picture) -> (u32, u32, Vec<u8>) {
+    (picture.width, picture.height, picture.rgb)
+}
+
+fn pack(from: &str, to: &str) {
+    let bytes = std::fs::read(from).unwrap();
+    let mut out: Vec<u8> = Vec::new();
+    for job in jobs(&bytes) {
+        let answer: Result<(u32, u32, Vec<u8>), &str> = match job.kind {
+            // A picture, with the most pixels it may have.
+            0 => {
+                let read = pictures::read(job.body, job.one);
+                if let Ok(own) = &read {
+                    if pictures::size(job.body) != Ok((own.width, own.height)) { fail("size and read differ"); }
+                }
+                read.map(own).map_err(|why| why.text())
+            }
+            1 => pictures::size(job.body).map(|(w, h)| (w, h, Vec::new())).map_err(|why| why.text()),
+            2 => pictures::base64(job.body).map(|bytes| (0, 0, bytes)).ok_or("not base64"),
+            // Pixels after their width and height, and the new size.
+            3 | 4 => {
+                let filter = if job.kind == 3 { Filter::Bilinear } else { Filter::Bicubic };
+                let old = Picture {
+                    width: number(job.body, 0) as u32, height: number(job.body, 4) as u32, rgb: job.body[8..].to_vec(),
+                };
+                pictures::resize(&old, job.one as u32, job.two as u32, filter).map(own).ok_or("not resized")
+            }
+            _ => fail("unknown job"),
+        };
+        put(&mut out, answer);
+    }
+    std::fs::write(to, &out).unwrap();
+}
+
+/// Changes a file at random: bytes, bits, its end, and runs that are cut out, repeated or moved.
+fn damaged(rng: &mut Rng, whole: &[u8], other: &[u8]) -> Vec<u8> {
+    let mut bytes = whole.to_vec();
+    for _ in 0..1 + rng.pick(4) {
+        if bytes.is_empty() { return bytes; }
+        let at = if rng.pick(3) == 0 { rng.pick(bytes.len().min(700)) } else { rng.pick(bytes.len()) };
+        let end = (at + 1 + rng.pick(40)).min(bytes.len());
+        match rng.pick(10) {
+            0 | 1 | 2 => bytes[at] = rng.next() as u8,
+            3 | 4 => bytes[at] ^= 1 << rng.pick(8),
+            5 => bytes[at] = [0, 255, 1, 0x7f, 0x80][rng.pick(5)],
+            6 => bytes.truncate(at),
+            7 => { bytes.drain(at..end); }
+            8 => {
+                let run = bytes[at..end].to_vec();
+                let mut rest = bytes.split_off(at);
+                bytes.extend_from_slice(&run);
+                bytes.append(&mut rest);
+            }
+            _ => {
+                let from = rng.pick(other.len());
+                for (own, &byte) in bytes[at..end].iter_mut().zip(&other[from..]) { *own = byte; }
+            }
+        }
+    }
+    bytes
+}
+
+fn crc(bytes: &[u8]) -> u32 {
+    let mut sum = u32::MAX;
+    for &byte in bytes {
+        sum ^= byte as u32;
+        for _ in 0..8 { sum = if sum & 1 == 1 { sum >> 1 ^ 0xedb8_8320 } else { sum >> 1 }; }
+    }
+    !sum
+}
+
+/// Makes a damaged PNG file's checksums right again, so that the damage gets further.
+fn mend(bytes: &mut [u8]) {
+    let mut at = 8;
+    while at + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize;
+        if len > bytes.len() - at - 12 { return; }
+        let sum = crc(&bytes[at + 4..at + 8 + len]);
+        bytes[at + 8 + len..at + 12 + len].copy_from_slice(&sum.to_be_bytes());
+        at += 12 + len;
+    }
+}
+
+const MOST: usize = 1 << 18;
+
+fn damage(from: &str, count: usize, seed: u64) {
+    let bytes = std::fs::read(from).unwrap();
+    let all = jobs(&bytes);
+    let mut rng = Rng(seed | 1);
+    let mut whys: Vec<(Refused, usize)> = Vec::new();
+    let (mut read, mut slowest) = (0usize, 0.0f64);
+    for i in 0..count {
+        let whole = all[i % all.len()].body;
+        let other = all[rng.pick(all.len())].body;
+        let mut own = damaged(&mut rng, whole, other);
+        if own.len() > 8 && own[0] == 0x89 && rng.pick(8) != 0 { mend(&mut own); }
+        let start = Instant::now();
+        let size = pictures::size(&own);
+        match pictures::read(&own, MOST) {
+            Ok(picture) => {
+                read += 1;
+                let pixels = picture.width as usize * picture.height as usize;
+                if picture.rgb.len() != pixels * 3 || pixels > MOST { fail("a picture has the wrong size"); }
+                if size != Ok((picture.width, picture.height)) { fail("size and read differ"); }
+            }
+            Err(why) => {
+                if why.text().is_empty() { fail("no text"); }
+                match whys.iter_mut().find(|own| own.0 == why) {
+                    Some(own) => own.1 += 1,
+                    None => whys.push((why, 1)),
+                }
+            }
+        }
+        slowest = slowest.max(start.elapsed().as_secs_f64());
+    }
+    whys.sort_by(|a, b| b.1.cmp(&a.1));
+    println!("{count} damaged files: {read} read, {} refused, the slowest in {:.1} ms", count - read, slowest * 1000.0);
+    for (why, count) in &whys { println!("  {count:6} {why:?}"); }
+}
+
+fn time(path: &str, times: usize) {
+    let bytes = std::fs::read(path).unwrap();
+    let mut best = f64::MAX;
+    for _ in 0..times {
+        let start = Instant::now();
+        let picture = pictures::read(&bytes, 1 << 28);
+        best = best.min(start.elapsed().as_secs_f64());
+        if picture.is_err() { fail("not read"); }
+    }
+    let Ok(picture) = pictures::read(&bytes, 1 << 28) else { fail("not read") };
+    let mut best_resize = f64::MAX;
+    for _ in 0..times {
+        let start = Instant::now();
+        if pictures::resize(&picture, 1024, 576, Filter::Bicubic).is_none() { fail("not resized"); }
+        best_resize = best_resize.min(start.elapsed().as_secs_f64());
+    }
+    println!("{}x{} {:.2} {:.2}", picture.width, picture.height, best * 1000.0, best_resize * 1000.0);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let words: Vec<&str> = args.iter().map(|it| &it[..]).collect();
+    match &words[1..] {
+        ["pack", from, to] => pack(from, to),
+        ["damage", from, count, seed] => damage(from, count.parse().unwrap(), seed.parse().unwrap()),
+        ["time", path, times] => time(path, times.parse().unwrap()),
+        _ => fail("wrong arguments"),
+    }
+}

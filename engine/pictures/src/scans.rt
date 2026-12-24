@@ -1,0 +1,494 @@
+//! The scans of a JPEG file: Huffman-coded coefficients, and what they are turned into.
+
+use crate::Refused;
+use crate::codes::{Bits, Code, Tables, ZIGZAG};
+use crate::idct;
+use core::slice::chunk_at_mut;
+
+/// One of a picture's channels.
+#[derive(Drop)]
+pub struct Channel {
+    pub id: u8,
+    /// How many blocks across and down it has in each group of an interleaved scan, from 1 to 4.
+    pub across: usize,
+    pub down: usize,
+    /// The number of its table for quantization, and that table, once a scan has needed it.
+    pub table: u8,
+    pub steps: Option<[i16; 64]>,
+    /// The size in samples, and then in blocks with those that only fill up groups.
+    pub width: usize,
+    pub height: usize,
+    pub wide: usize,
+    pub high: usize,
+    /// The samples of all blocks, with `wide * 8` in each row.
+    pub samples: Vec<u8>,
+    /// Only for a progressive picture: the blocks' coefficients, each block's in rows.
+    pub blocks: Vec<[i16; 64]>,
+}
+
+/// What a scan's header says of one of its channels.
+#[derive(Clone, Copy)]
+pub struct Part {
+    pub channel: usize,
+    pub first_code: usize,
+    pub other_code: usize,
+}
+
+/// What a scan's header says of all.
+#[derive(Clone, Copy)]
+pub struct Scan {
+    pub parts: [Option<Part>; 4],
+    /// The first and the last coefficient in the file's order.
+    pub start: usize,
+    pub end: usize,
+    /// The number of low bits that are left for later scans, and what it was in the scan before.
+    pub low: u32,
+    pub high: u32,
+    /// How many groups there are between restart markers, or 0.
+    pub restart: usize,
+}
+
+/// The whole picture in groups of blocks.
+#[derive(Clone, Copy)]
+pub struct Groups {
+    pub across: usize,
+    pub down: usize,
+}
+
+/// Counts groups, and passes the markers between them.
+#[derive(Clone, Copy)]
+struct Restarts {
+    every: usize,
+    left: usize,
+    number: u8,
+}
+
+impl Restarts {
+    fn new(every: usize) -> Restarts {
+        Restarts { every, left: every, number: 0 }
+    }
+
+    /// Whether a marker is due before the next group.
+    #[inline(always)]
+    fn is_due(&mut self) -> bool {
+        if self.every == 0 {
+            return false;
+        }
+        if self.left == 0 {
+            self.left = self.every - 1;
+            return true;
+        }
+        self.left -= 1;
+        false
+    }
+
+    /// Passes the marker.
+    fn pass(&mut self, bits: &mut Bits<'_>) -> Result<(), Refused> {
+        let number = self.number;
+        self.number = number.wrapping_add(1);
+        if bits.is_short() {
+            return Err(Refused::Short);
+        }
+        if bits.restart(number) { Ok(()) } else { Err(Refused::Damaged) }
+    }
+}
+
+/// Reads a block of a picture that isn't progressive. `block` has to be zero before.
+/// It gives the last place in the file's order that isn't zero.
+#[inline(always)]
+fn whole_block(
+    bits: &mut Bits<'_>,
+    first: &Code,
+    others: &Code,
+    last: &mut i32,
+    block: &mut [i16; 64],
+) -> Result<usize, Refused> {
+    bits.fill();
+    let size = match first.symbol(bits) {
+        Some(size) if size < 16 => size,
+        _ => return Err(Refused::Damaged),
+    };
+    *last = last.wrapping_add(bits.signed(size as u32));
+    block[0] = low_half(*last);
+    let mut at = 0usize;
+    for _ in 1..64usize {
+        bits.fill();
+        let Some(symbol) = others.symbol(bits) else { return Err(Refused::Damaged) };
+        let size = (symbol & 15) as u32;
+        let skipped = (symbol >> 4) as usize;
+        if size == 0 {
+            if skipped < 15 {
+                break;
+            }
+            at += 16;
+            if at > 63 {
+                return Err(Refused::Damaged);
+            }
+            continue;
+        }
+        at += skipped + 1;
+        if at > 63 {
+            return Err(Refused::Damaged);
+        }
+        block[(ZIGZAG[at] & 63) as usize] = low_half(bits.signed(size));
+        if at == 63 {
+            break;
+        }
+    }
+    Ok(at)
+}
+
+/// The low 16 bits.
+#[inline(always)]
+fn low_half(value: i32) -> i16 {
+    ((value.cast_unsigned() & 0xffff) as u16).cast_signed()
+}
+
+/// Puts a block's samples at the row and column of blocks that are given. It is false if they aren't there.
+#[inline(always)]
+fn put(samples: &mut [u8], wide: usize, row: usize, column: usize, block: &[[u8; 8]; 8]) -> bool {
+    let stride = wide.saturating_mul(8);
+    let start = row.saturating_mul(8).saturating_mul(stride).saturating_add(column.saturating_mul(8));
+    let Some(own) = samples.get_mut(start..) else { return false };
+    if stride > 0xffff_ffff || own.len() < stride * 7 + 8 {
+        return false;
+    }
+    for i in 0..8usize {
+        *chunk_at_mut::<u8, 8>(own, stride * i) = block[i];
+    }
+    true
+}
+
+/// The code of this number, if the file has given it.
+fn code(tables: &Tables, number: usize) -> Result<&Code, Refused> {
+    match tables.codes.get(number) {
+        Some(Some(code)) => Ok(&**code),
+        _ => Err(Refused::Damaged),
+    }
+}
+
+/// Reads one channel's block of a picture that isn't progressive, and puts its samples in their place.
+#[inline(always)]
+fn draw_block(
+    bits: &mut Bits<'_>,
+    codes: (&Code, &Code),
+    last: &mut i32,
+    channel: &mut Channel,
+    row: usize,
+    column: usize,
+) -> Result<(), Refused> {
+    let Some(steps) = &channel.steps else { return Err(Refused::Damaged) };
+    let mut block = [0i16; 64];
+    let end = whole_block(bits, codes.0, codes.1, last, &mut block)?;
+    let samples = if end == 0 { [[idct::flat(block[0], steps[0]); 8]; 8] } else { idct::block(&block, steps) };
+    if put(&mut channel.samples, channel.wide, row, column, &samples) { Ok(()) } else { Err(Refused::Damaged) }
+}
+
+/// Reads a scan of a picture that isn't progressive. It gives the place after its data.
+pub fn read_whole(
+    bytes: &[u8],
+    from: usize,
+    scan: &Scan,
+    groups: Groups,
+    tables: &Tables,
+    channels: &mut [Channel],
+) -> Result<usize, Refused> {
+    let mut bits = Bits::new(bytes, from);
+    let mut restarts = Restarts::new(scan.restart);
+    let mut lasts = [0i32; 4];
+    if let [Some(part), None, ..] = scan.parts {
+        let Some(channel) = channels.get_mut(part.channel) else { return Err(Refused::Damaged) };
+        let codes = (code(tables, part.first_code)?, code(tables, part.other_code)?);
+        for row in 0..channel.height.div_ceil(8) {
+            for column in 0..channel.width.div_ceil(8) {
+                if restarts.is_due() {
+                    restarts.pass(&mut bits)?;
+                    lasts = [0; 4];
+                }
+                draw_block(&mut bits, codes, &mut lasts[0], channel, row, column)?;
+            }
+            if bits.is_short() {
+                return Err(Refused::Short);
+            }
+        }
+        return Ok(bits.place());
+    }
+    for group_row in 0..groups.down {
+        for group_column in 0..groups.across {
+            if restarts.is_due() {
+                restarts.pass(&mut bits)?;
+                lasts = [0; 4];
+            }
+            for i in 0..4usize {
+                let Some(part) = scan.parts[i] else { break };
+                let Some(channel) = channels.get_mut(part.channel) else { return Err(Refused::Damaged) };
+                let codes = (code(tables, part.first_code)?, code(tables, part.other_code)?);
+                let (across, down) = (channel.across, channel.down);
+                for y in 0..down {
+                    for x in 0..across {
+                        let row = group_row.saturating_mul(down).saturating_add(y);
+                        let column = group_column.saturating_mul(across).saturating_add(x);
+                        draw_block(&mut bits, codes, &mut lasts[i], channel, row, column)?;
+                    }
+                }
+            }
+        }
+        if bits.is_short() {
+            return Err(Refused::Short);
+        }
+    }
+    Ok(bits.place())
+}
+
+/// Reads a scan of a progressive picture. It gives the place after its data.
+pub fn read_progressive(
+    bytes: &[u8],
+    from: usize,
+    scan: &Scan,
+    groups: Groups,
+    tables: &Tables,
+    channels: &mut [Channel],
+) -> Result<usize, Refused> {
+    let mut bits = Bits::new(bytes, from);
+    let mut restarts = Restarts::new(scan.restart);
+    if let [Some(part), None, ..] = scan.parts {
+        let Some(channel) = channels.get_mut(part.channel) else { return Err(Refused::Damaged) };
+        let mut state = State { last: 0, empty: 0 };
+        let (first, others) = needed(scan, part, tables)?;
+        for row in 0..channel.height.div_ceil(8) {
+            for column in 0..channel.width.div_ceil(8) {
+                if restarts.is_due() {
+                    restarts.pass(&mut bits)?;
+                    state = State { last: 0, empty: 0 };
+                }
+                let at = row.saturating_mul(channel.wide).saturating_add(column);
+                let Some(block) = channel.blocks.get_mut(at) else { return Err(Refused::Damaged) };
+                if scan.start == 0 {
+                    first_place(&mut bits, scan, first, &mut state.last, block)?;
+                } else if let Some(others) = others {
+                    if scan.high == 0 {
+                        other_places(&mut bits, scan, others, &mut state.empty, block)?;
+                    } else {
+                        refine(&mut bits, scan, others, &mut state.empty, block)?;
+                    }
+                }
+            }
+            if bits.is_short() {
+                return Err(Refused::Short);
+            }
+        }
+        return Ok(bits.place());
+    }
+    if scan.start != 0 {
+        return Err(Refused::Damaged);
+    }
+    let mut lasts = [0i32; 4];
+    for group_row in 0..groups.down {
+        for group_column in 0..groups.across {
+            if restarts.is_due() {
+                restarts.pass(&mut bits)?;
+                lasts = [0; 4];
+            }
+            for i in 0..4usize {
+                let Some(part) = scan.parts[i] else { break };
+                let Some(channel) = channels.get_mut(part.channel) else { return Err(Refused::Damaged) };
+                let (first, _) = needed(scan, part, tables)?;
+                for y in 0..channel.down {
+                    for x in 0..channel.across {
+                        let row = group_row.saturating_mul(channel.down).saturating_add(y);
+                        let column = group_column.saturating_mul(channel.across).saturating_add(x);
+                        let at = row.saturating_mul(channel.wide).saturating_add(column);
+                        let Some(block) = channel.blocks.get_mut(at) else { return Err(Refused::Damaged) };
+                        first_place(&mut bits, scan, first, &mut lasts[i], block)?;
+                    }
+                }
+            }
+        }
+        if bits.is_short() {
+            return Err(Refused::Short);
+        }
+    }
+    Ok(bits.place())
+}
+
+#[derive(Clone, Copy)]
+struct State {
+    /// The last first coefficient.
+    last: i32,
+    /// How many more blocks have nothing in this scan.
+    empty: u32,
+}
+
+/// The codes that a progressive scan uses, for the first coefficients or for the others.
+fn needed<'a>(scan: &Scan, part: Part, tables: &'a Tables) -> Result<(Option<&'a Code>, Option<&'a Code>), Refused> {
+    if scan.start > 0 {
+        return Ok((None, Some(code(tables, part.other_code)?)));
+    }
+    if scan.high > 0 {
+        return Ok((None, None));
+    }
+    Ok((Some(code(tables, part.first_code)?), None))
+}
+
+/// The first coefficient of a block, or its next bit if there is no code.
+#[inline(always)]
+fn first_place(
+    bits: &mut Bits<'_>,
+    scan: &Scan,
+    code: Option<&Code>,
+    last: &mut i32,
+    block: &mut [i16; 64],
+) -> Result<(), Refused> {
+    bits.fill();
+    let low = scan.low & 15;
+    let Some(code) = code else {
+        if bits.bit() {
+            block[0] |= low_half(1 << low);
+        }
+        return Ok(());
+    };
+    let size = match code.symbol(bits) {
+        Some(size) if size < 16 => size,
+        _ => return Err(Refused::Damaged),
+    };
+    *last = last.wrapping_add(bits.signed(size as u32));
+    block[0] = low_half(last.wrapping_shl(low));
+    Ok(())
+}
+
+/// How many blocks end here, from the high half of a symbol whose low half is 0.
+#[inline(always)]
+fn run(bits: &mut Bits<'_>, kind: u32) -> u32 {
+    let kind = kind & 15;
+    (1u32 << kind).wrapping_add(bits.number(kind))
+}
+
+/// The first bits of some of a block's other coefficients.
+#[inline(always)]
+fn other_places(
+    bits: &mut Bits<'_>,
+    scan: &Scan,
+    code: &Code,
+    empty: &mut u32,
+    block: &mut [i16; 64],
+) -> Result<(), Refused> {
+    if *empty > 0 {
+        *empty -= 1;
+        return Ok(());
+    }
+    let low = scan.low & 15;
+    let mut at = scan.start;
+    for _ in 0..64usize {
+        if at > scan.end {
+            break;
+        }
+        bits.fill();
+        let Some(symbol) = code.symbol(bits) else { return Err(Refused::Damaged) };
+        let size = (symbol & 15) as u32;
+        let skipped = (symbol >> 4) as usize;
+        if size == 0 {
+            if skipped < 15 {
+                *empty = run(bits, skipped as u32).wrapping_sub(1);
+                break;
+            }
+            at = at.wrapping_add(16);
+            continue;
+        }
+        at = at.wrapping_add(skipped);
+        if at > scan.end || at > 63 {
+            return Err(Refused::Damaged);
+        }
+        block[(ZIGZAG[at] & 63) as usize] = low_half(bits.signed(size).wrapping_shl(low));
+        at += 1;
+    }
+    Ok(())
+}
+
+/// The next bit of a coefficient that isn't zero.
+#[inline(always)]
+fn refine_one(bits: &mut Bits<'_>, low: u32, own: &mut i16) {
+    let bit = low_half(1 << (low & 15));
+    if bits.bit() && *own & bit == 0 {
+        *own = if *own >= 0 { own.wrapping_add(bit) } else { own.wrapping_sub(bit) };
+    }
+}
+
+/// The next bits of some of a block's other coefficients.
+fn refine(
+    bits: &mut Bits<'_>,
+    scan: &Scan,
+    code: &Code,
+    empty: &mut u32,
+    block: &mut [i16; 64],
+) -> Result<(), Refused> {
+    let mut at = scan.start;
+    if *empty == 0 {
+        for _ in 0..64usize {
+            if at > scan.end {
+                break;
+            }
+            bits.fill();
+            let Some(symbol) = code.symbol(bits) else { return Err(Refused::Damaged) };
+            let mut zeros = (symbol >> 4) as u32;
+            let mut own = 0i16;
+            if symbol & 15 != 0 {
+                own = low_half((if bits.bit() { 1i32 } else { -1 }).wrapping_shl(scan.low & 15));
+            } else if zeros < 15 {
+                *empty = run(bits, zeros);
+                break;
+            }
+            // Passes so many zeros, and gives each coefficient on the way that isn't zero its bit.
+            for _ in 0..64usize {
+                if at > scan.end || at > 63 {
+                    break;
+                }
+                let place = &mut block[(ZIGZAG[at] & 63) as usize];
+                if *place != 0 {
+                    bits.fill();
+                    refine_one(bits, scan.low, place);
+                } else if zeros == 0 {
+                    *place = own;
+                    at += 1;
+                    break;
+                } else {
+                    zeros -= 1;
+                }
+                at += 1;
+            }
+        }
+    }
+    if *empty > 0 {
+        for _ in 0..64usize {
+            if at > scan.end || at > 63 {
+                break;
+            }
+            let place = &mut block[(ZIGZAG[at] & 63) as usize];
+            if *place != 0 {
+                bits.fill();
+                refine_one(bits, scan.low, place);
+            }
+            at += 1;
+        }
+        *empty -= 1;
+    }
+    Ok(())
+}
+
+/// Turns a progressive picture's coefficients into samples, once all scans are read.
+pub fn draw_all(channel: &mut Channel) -> Result<(), Refused> {
+    let Some(steps) = &channel.steps else { return Err(Refused::Damaged) };
+    let wide = channel.wide;
+    let (mut row, mut column) = (0usize, 0usize);
+    for block in &channel.blocks {
+        let samples = idct::block(block, steps);
+        if !put(&mut channel.samples, wide, row, column, &samples) {
+            return Err(Refused::Damaged);
+        }
+        column = column.wrapping_add(1);
+        if column >= wide {
+            column = 0;
+            row = row.wrapping_add(1);
+        }
+    }
+    Ok(())
+}
