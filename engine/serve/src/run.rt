@@ -43,7 +43,7 @@ pub enum Draft {
     Model { most: usize },
 }
 
-/// With a drafter, so many tokens have to be the same as earlier ones before the text itself gives the draft.
+/// With a drafter, or if a wrong draft costs a second pass, so many tokens have to be the same as earlier ones before the text itself gives the draft.
 const REPEATS: usize = 8;
 /// The draft then has so many tokens, since they are nearly always right.
 const REPEATED: usize = 6;
@@ -367,6 +367,8 @@ fn answer<'a, E: Engine>(
         Draft::Ngram { most: k } | Draft::Model { most: k } => k.min(8),
     };
     let own = matches!(draft, Draft::Model { .. });
+    // Otherwise a wrong token costs a second pass over the right ones before it, so only text that surely repeats is drafted.
+    let cuts = present.engine.cuts();
     // For tests: all drafted tokens are read, as llama.cpp does it.
     let whole = own && std::env::var("RATTLE_DRAFT_WHOLE").as_deref() == Ok("1");
     let mut chances: Vec<f32> = Vec::with_capacity(8);
@@ -409,7 +411,7 @@ fn answer<'a, E: Engine>(
             effective_k.min(most - written)
         };
         if max_k > 0 {
-            let (same, count) = if own { (REPEATS, REPEATED.min(most - written)) } else { (3, max_k) };
+            let (same, count) = if own { (REPEATS, REPEATED.min(most - written)) } else if cuts { (3, max_k) } else { (REPEATS, max_k) };
             suffix_draft(&text, same, count, draft_buf);
             if own && draft_buf.is_empty() {
                 if let Err(error) = present.engine.draft(present.workers, &present.sequence, t0, max_k, draft_buf, &mut chances) {

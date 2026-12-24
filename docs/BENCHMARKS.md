@@ -301,6 +301,26 @@ Code given back with a change (700 tokens, `--ctx-size 32768`): 55.7, and 50.6 w
 Loads in 3.4 s from the page cache, 2.9 s without borrowed blocks. Memory without them: card 0 7,768 MiB, card 1 8,438 MiB after 8,000 tokens, the program's own RAM 0.4 to 1.0 GiB.
 The `Q6_K_XL` file wrote 4.6 tok/s after 300 tokens on the same day and read about 114, since 9 of its blocks were on the processor.
 
+## Passes of a few tokens — 2026-12-24
+Branch `qwen4-short-2026-12-24`, context 262,144, 1,200 tokens of text, all scores (`SCORES=only FEED=N`, `tests/cards:check`), ms a pass:
+
+| Tokens in a pass | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| Qwen4 before | 12.7 | 21.9 | | 32.9 |
+| Qwen4 after | 12.7 | **17.2** | | **26.0** |
+| NemoChonk before | 21.5 | 40.9 | 53.0 | |
+| NemoChonk after | 21.7 | **31.7** | **40.8** | |
+
+Qwen4 through the server, `--draft ngram --draft-k 4`, greedy, always the same texts as without drafts, tok/s:
+
+| Question | Without | Before | Faster passes | And only after 8 equal tokens |
+|---|---|---|---|---|
+| Code given back with a change, 700 tokens | 78.8 | 89.3 | 115.7 | **118.7** |
+| Explain code and quote it, 600 | 79.6 | | 90.2 | **94.0** |
+| Find a mistake in code, 600 | 76.2 | | 75.6 | **81.8** |
+| Arithmetic, 160 | 80.4 | 62.8 | 67.7 | **80.5** |
+| Code, explanation, story, JSON, German, 160 | 79–83 | 71–80 | 73–78 | 75–84 |
+
 ## Muse Glimmer 1.5 (30B, `UD-Q6_K_XL`, 24.44 GiB) — 2026-12-21
 
 **Note (2026-12-23):** the run script has used the `UD-Q4_K_XL` file above since 2026-12-22, from the NVMe drive.

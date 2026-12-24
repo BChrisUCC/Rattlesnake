@@ -68,7 +68,7 @@ trust.
 - Muse Glimmer's guests overwrite the memory of card 0's last 4 blocks while kernels run. That no kernel reads them too early or too late depends on the order of the calls in
   `Guests` (`engine/cards/src/muse_glimmer_pass.rt`). It is tested through the model's gates and `tests/cards:back`, not proved. The same holds when the guests
   are card 1's blocks. Their keys and values are then in RAM for one read (`Visit`), and `end_visits` writes them to card 1, also after a stop or an error.
-- **Joined kernels for single tokens** (`shim_mix_down`, `shim_mix_down_last`, `shim_mix_up`, `shim_inject_norm`, `shim_route_gate`, and `shim_store` and
+- **Joined kernels for one or a few tokens** (`shim_mix_down`, `shim_mix_down_last`, `shim_mix_up`, `shim_inject_norm`, `shim_route_gate`, and `shim_store` and
   `shim_group_keys` from a place inside a buffer): the contracts cover the devices and sizes. That they give the bits of the kernels that they
   replace follows from the same operations in the same order, and is neither proved nor covered by a kernel test yet.
   `tools/probe/` compares the bits of the kernels of 2026-12-22 with the ones before, on both cards.
@@ -77,6 +77,7 @@ trust.
   results. `tools/probe/{q4kprobe,fewprobe,tileprobe,attnprobe}.cu` compare them with FP64 sums or the old kernels' bits, with sizes that don't fill a tile, and
   the model's gates run them. When both cards work at once without guests, that no buffer is overwritten too early depends on the order of the calls in
   `read` (`engine/cards/src/muse_glimmer_pass.rt`). It is tested by equal scores with `RATTLE_OVERLAP=0`, not proved.
+- **`Q8_0` products of 2 to 5 vectors** (`multiply_q80split_few`): the contracts are those of `shim_multiply`. `tools/probe/fewq8probe.cu` finds the bits of one vector at a time on both cards, in six shapes.
 - **Muse Glimmer's drafter** (`shim_draft_*`, `engine/gpu/shim/muse_draft.cu`): the contracts cover devices and sizes. The attention may also overwrite the rest of `out` behind the results.
   There is no kernel test. A wrong draft can only cost time, since the big model checks each token. That it drafts well is measured (about as many right tokens as llama.cpp), not proved.
 - **Copies that start early** (`shim_early_begin`, `shim_early_copy`, `shim_early_end`, `shim_early_floats`; `Buffer::start_read` and the like):

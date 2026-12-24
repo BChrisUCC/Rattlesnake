@@ -19,6 +19,7 @@ tools/speed.sh qwen4|nemochonk|muse LABEL                     # the run scripts'
   -o /tmp/copyload tools/probe/copyload.cu                    # expertprobe, deltaprobe and farprobe too, and vmmprobe with -lcuda at the end
 # The same command builds the kernel tests of 2026-12-22, which time new kernels beside the old ones and compare every bit. CARD is 0 or 1:
 #   rowprobe, attentionprobe, mixprobe [CARD]; smallprobe, copyprobe, lastprobe CARD; readerprobe CARD Q4_K|Q5_K|MXFP4 [EXPERTS_ON_THE_CARD]
+#   fewq8probe [CARD]: Q8_0 products of 2 to 5 vectors, likewise
 #   fewprobe [CARD]: Q4_K products of 2 to 16 vectors, with the bits of one vector at a time
 #   q4kprobe, tileprobe, attnprobe [CARD]: Muse Glimmer's products and attention, with the error against FP64
 nsys profile -t cuda -s none -o FILE PROGRAM && nsys export --type sqlite FILE.nsys-rep && python3 tools/probe/card_time.py FILE.sqlite 1
@@ -179,7 +180,7 @@ works with the planner's split and a long context, so check it with one, with te
 tools/capped.sh 40G bazel-bin/tests/cards/back MODEL-00001-of-00002.gguf MODEL-00002-of-00002.gguf IDS 1024 65536   # two texts of 8,000 tokens
 CONTEXT=65536 BATCH=1024 tools/capped.sh 40G bazel-bin/tests/cards/check check MODEL-00001-of-00002.gguf MODEL-00002-of-00002.gguf IDS OUT   # reads the slots back
 ```
-With 262,144 instead of 65,536, both cards share their memory between chats and experts. `SCORES=only FEED=1` with `tests/cards:check` reads token by token as fast as
+With 262,144 instead of 65,536, both cards share their memory between chats and experts. `TIMER=1` prints how long each part of a pass takes (the parts then wait for the cards). `SCORES=only FEED=1` with `tests/cards:check` reads token by token as fast as
 while writing, and leaves only `top.txt`, whose last column is the logarithm of the next token's probability.
 
 Chats on the disk (`--cache-disk`) with a real model: known after a restart with another context, and the same answer as from reading everything again. The folder

@@ -99,6 +99,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-23 | Run scripts with a context of 262,144 tokens (Muse Glimmer 163,840) | **Done**, in `main` | After 300 to 8,000 tokens Qwen4 writes 72–80 and NemoChonk 44–48 tok/s, against 79–83 and 48–54 with 65,536. 8 GiB more RAM for each. The accuracy check on 24 prompts and the server check pass |
 | 2026-12-24 | Advanced techniques: flexible memory on both cards, `--cache-disk`, `--think-end`, `--prefer-loaded` | **Done** on branch `advanced-2026-12-23`, not merged | With 262,144 tokens Qwen4 reads 8,000 tokens at 707 instead of 532 tok/s and writes 6% faster; NemoChonk reads 7% faster. Accuracy gates and 44 of 44 server checks pass on both |
 | 2026-12-24 | Muse Glimmer drafts with its `dflash` model (`--draft model`, off by default) | **Done** on branch `drafting-2026-12-24`, not merged | Six questions at 28 to 35 instead of 25 tok/s, the same answers. Chats up to 98,304 tokens |
+| 2026-12-24 | Faster passes of 2 to 5 tokens for Qwen4 and NemoChonk | **Done** on branch `qwen4-short-2026-12-24`, not merged | 2 tokens 21.9 → 17.2 ms and 40.9 → 31.7. Qwen4 gives back changed code at 119 instead of 89 tok/s. Accuracy gates pass |
 
 ## Open issues / blockers (2026-12-23)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -113,7 +114,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-24)
-The branch `advanced-2026-12-23` and `drafting-2026-12-24`, which builds on it, wait for the owner's yes to be merged and pushed. Next: faster passes of 2 to 4 tokens for Qwen4, so that drafts can pay there.
+The branch `advanced-2026-12-23` `drafting-2026-12-24` and `qwen4-short-2026-12-24`, each on top of the one before, wait for the owner's yes to be merged and pushed. Next: Qwen4's own drafting layer.
 
 All three models pass the model gates. The speed, kernel and memory branches are merged into `main`, which was pushed to GitHub on 2026-12-23. The owner asked for a list of every feature of all inference engines, to work from: `docs/FEATURES.md`, with a proposed order in 11 groups. Open, for the owner to decide:
 1. Whether to add the first groups to `PROMPT.md`, which leaves them out today, and build them: fixed answer shapes (JSON), small request settings, chats on disk.
@@ -852,3 +853,9 @@ The runs of 2026-12-22 wrote more slowly than those of 2026-12-20 (Qwen4 43 to 4
 - **Checks** (`tools/capped.sh`, `--ctx-size 98304`): `check_server.py` 44 of 44. Two chats of three turns that alternate, one of 7,445 tokens, give the same six answers with and without the drafter. `tools/check_ffi.py` 77 of 77. The server check and the chats ran before the last change, which only makes drafts from repeated text 6 tokens long; the six questions and the code ran after it.
 - **With the last build:** `check_disk.py` all fine (a saved chat of 4,943 tokens gives the same answer after a restart), `check_tools.py` all pass.
 - **Not run:** texts near 98,304 tokens, and Muse Glimmer's accuracy gates.
+
+### Faster passes of a few tokens for Qwen4 and NemoChonk (2026-12-24)
+- **Why:** checking drafts was too slow to pay. Branch `qwen4-short-2026-12-24`, from `drafting-2026-12-24`. What was tried is in `docs/KERNEL_PLAN.md`, section 0c, the speeds in `docs/BENCHMARKS.md`.
+- **Drafts from earlier text on Qwen4** had slowed down ordinary answers by up to 22% (arithmetic 80.4 → 62.8 tok/s), since a wrong one costs a second pass. They now need 8 equal tokens instead of 3 on models that can't forget a token (`Engine::cuts`). Muse Glimmer keeps 3.
+- **Checks:** one token a pass gives the same scores as before, bit for bit, on both models. `tools/check_qwen4.py` with `FEED=2 CONTEXT=262144`: Qwen4 top token 3,549 of 3,559 (99.72%), perplexity +0.0215%; NemoChonk 3,306 of 3,306, +0.0067%. `check_server.py` 44 of 44 on Qwen4 (`--draft ngram`, before the rule of 8 tokens) and on NemoChonk. `tools/check_ffi.py` 77 of 77. `fewq8probe`: all bits the same on both cards.
+- **Not run:** `check_tools.py`, and Muse Glimmer again (its 4-bit file has no `Q8_0` matrices).

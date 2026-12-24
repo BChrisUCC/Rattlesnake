@@ -42,8 +42,8 @@ the keys and values of earlier tokens: `f32`, `f16` or `q8_0`. **`f32` (the defa
 FP32-reference parity.** `f16` and `q8_0` are available opt-in (they keep prompt perplexity within 1%, though rounding flips
 MoE routing choices vs FP32 KV, so a startup warning is printed). The CPU backend doesn't have them.
 
-`--draft ngram --draft-k 4` turns on adaptive suffix-lookup speculative decoding (default `none`). On Qwen4 it reached 91 to 98 tok/s on
-verbatim code/text repetition (2026-12-20 and 21, before the later speed work) with exact output parity and automatic cooldown backoff on free text; it uses ~62 MiB extra VRAM lazily.
+`--draft ngram --draft-k 4` turns on adaptive suffix-lookup speculative decoding (default `none`). On Qwen4 it gave back changed code at 119 instead of
+79 tok/s, with the same text (2026-12-24). It only drafts there where 8 tokens repeat, so other text is written about as fast as without. It uses ~62 MiB extra VRAM lazily.
 Muse Glimmer gives back changed code at about 40 instead of 25 tok/s, with the same text, and writes other text as fast as without.
 `--draft model --draft-model FILE` lets Muse Glimmer draft with its `dflash` file (only this model has one that works here). Six short questions were written at 28 to 35 instead of
 25 tok/s, with the same answers. It is off by default: it takes about 1.7 GB on the cards, so `DRAFT=model ./run-muse-glimmer.sh` limits chats to 98,304 tokens, and prompts are read about 12% slower. `--draft-k` is the most

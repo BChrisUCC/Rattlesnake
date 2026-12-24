@@ -137,6 +137,20 @@ The limit is arithmetic, not loading: with all loads left out it takes nearly as
 arrive before they are needed, so that a guest costs 9.1 instead of 11.7 ms: an estimated 5% for reading, 1.2 GB more RAM, and less than 3% for a
 question of 2,000 tokens with an answer of 300. That isn't built.
 
+## 0c. Passes of a few tokens for Qwen4 and NemoChonk (2026-12-24, measured)
+
+A pass of 2 tokens took 1.7 times as long as one of 1 on Qwen4 and 1.9 times on NemoChonk. The kernels and the paths made for a single token weren't used.
+
+| Tried | Result | |
+|---|---|---|
+| `Q8_0` products of 2 to 5 vectors with the number known to the compiler (`multiply_q80split_few`) | scores of 2 vectors on the P100 1,884 to 1,285 us, one vector 1,269. 5 vectors on the 3060 Ti 1.1 ms, with Tensor Cores 5.0 | **Kept**, the bits of one vector |
+| The card fetches some of the missing experts, as for one token | with the row above, 21.9 to 18.6 ms for 2 tokens | **Kept** |
+| Joined mixers and the shared expert's kernels for a few tokens, attention one token after another up to 3 | 18.6 to 18.1 ms | **Kept**, the same bits |
+| Scores copied while the card makes the others | 18.1 to 17.2 ms | **Kept**, the same bits |
+| Experts grouped as for 64 tokens | 45 ms | **Dropped** |
+
+**What is left** of the 4.5 ms that a second token costs: about 2.1 ms are its experts on the cards, and 1 ms those on the processor.
+
 ## 1. Baseline (measured)
 
 - Commit `17a4850`, program `logs/resume/final` in `Engine-speed`. Speeds without recording, from `docs/BENCHMARKS.md`:
