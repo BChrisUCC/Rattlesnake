@@ -3,7 +3,8 @@
 //! `trial DIR` checks each aid with files that it writes into DIR, and ends with 0 if all is right. `trial DIR weights FILE`
 //! checks the weights of a model, and `trial DIR show TOPIC [WORDS]` prints what an aid says.
 
-use aids::{check_weights, completion, model, shards};
+use aids::{cards, check_weights, completion, describe, doctor, model, shards};
+use gpu::Card;
 
 /// A tensor of a made file: its name, its type, the numbers in its one row, and its bytes.
 struct Made {
@@ -173,6 +174,27 @@ fn completions(dir: &str, source: &str) {
     println!("completion: ok");
 }
 
+/// The cards are made up here, so that none is touched.
+fn computer(dir: &str) {
+    let card = |device, capability, free: u64| Card { device, free: free << 30, total: 8 << 30, capability };
+    let names = [String::from("NVIDIA GeForce RTX 3060 Ti"), String::from("Tesla P100-PCIE-12GB")];
+    let said = describe(&[card(0, 86, 7), card(1, 60, 6), card(2, 75, 5)], &names);
+    let line = |number: usize| said.lines().nth(number).unwrap();
+    assert!(line(1).contains("3060 Ti") && line(1).contains("7.0 GiB") && line(1).contains("tensor cores"), "{said}");
+    assert!(line(2).contains("P100") && line(2).contains("blocks and experts"), "{said}");
+    assert!(line(3).contains("name not known") && line(3).contains("7.5"), "{said}");
+    // The tests run with no card to be seen.
+    assert!(!cards().is_empty());
+
+    let path = format!("{dir}/doctor-00001-of-00002.gguf");
+    for (model, wanted) in [(None, "port 8080"), (Some(path.as_str()), "Get the file again")] {
+        let said = doctor(model);
+        assert!(said.lines().all(|line| line.starts_with("ok    ") || line.starts_with("note  ") || line.starts_with("bad   ")), "{said}");
+        assert!(said.contains(wanted) && said.contains("of RAM are free") && said.contains("saved chats"), "{said}");
+    }
+    println!("cards and doctor: ok");
+}
+
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let dir = words.first().expect("trial DIR");
@@ -191,6 +213,9 @@ fn main() {
             let paths: Vec<String> = words[3..].iter().flat_map(|path| shards(path)).collect();
             print!("{}", model(&paths).unwrap_or_else(|why| why));
         }
+        Some("show") if words.get(2).map(|word| word.as_str()) == Some("doctor") => {
+            print!("{}", doctor(words.get(3).map(|word| word.as_str())));
+        }
         Some("show") if words.get(2).map(|word| word.as_str()) == Some("completion") => {
             print!("{}", completion(&words[3], &help(&words[4])).unwrap());
         }
@@ -198,6 +223,7 @@ fn main() {
             completions(dir, words.get(1).expect("trial DIR app/src/main.rt"));
             weights(dir);
             models(dir);
+            computer(dir);
         }
     }
 }
