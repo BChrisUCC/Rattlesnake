@@ -110,6 +110,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Decide what goes where | `planner`, `cache` |
 | Text to tokens and back, choosing the next one | `tokenizer`, `chat`, `sampling` |
 | Server, tool schemas, and remembered chats | `http`, `json`, `grammar`, `serve`, `reuse` |
+| The log, the report of a crash, the live page and the description of the server | `watch` (C code in `watch/shim` writes the report) |
 | Several models behind one port, one loaded at a time | `router` (C code in `router/shim` starts their programs) |
 
 The model files are outside of this folder, in `/mnt/Models/hub` (NVMe; old `/mnt/Stuff/Models/hub` paths symlink to them), and Rattle is in `/mnt/Stuff/rattle`.

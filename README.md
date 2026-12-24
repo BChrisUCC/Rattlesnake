@@ -103,7 +103,7 @@ in between. Nothing has to be switched on. Without `--cache-disk` it stays in RA
 
 ## Server
 It listens on `http://127.0.0.1:8080`, only for programs on this computer. With `--api-key-file F`, clients also have to send one of the keys in that file (one a line), as
-`Authorization: Bearer KEY` or `X-Api-Key: KEY`. Only `/health` stays open.
+`Authorization: Bearer KEY` or `X-Api-Key: KEY`. Only `/health` and the live page stay open, and the page shows nothing without the key.
 
 | Path | |
 |---|---|
@@ -114,6 +114,9 @@ It listens on `http://127.0.0.1:8080`, only for programs on this computer. With 
 | `POST /v1/messages/count_tokens` | How many tokens a message has, in Anthropic's form |
 | `POST /tokenize`, `/detokenize` | llama.cpp's: `{"content": "text"}` gives `{"tokens": [..]}`, and back |
 | `GET /v1/models`, `/health`, `/metrics` | `/metrics` is in Prometheus' form |
+| `GET /` | A page to look at in a browser, see below |
+| `GET /numbers`, `/experts` | What that page shows, as JSON |
+| `GET /openapi.json` | All paths and the fields of requests, in OpenAPI's form |
 
 It understands `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `seed`, `max_tokens`, `stop` (or
 `stop_sequences`), `reasoning_effort`, and Anthropic's `thinking` switch. From llama.cpp it also knows `repeat_penalty` and
@@ -128,6 +131,16 @@ What isn't supported is refused with status 400 and not ignored: images, `respon
 limits such as `minLength` or `pattern` in a tool with `strict: true`. Unknown fields are ignored. `docs/FEATURES.md` lists what is missing.
 In CLI mode, `--tools FILE --tool-choice auto|none|required|<name>` enables tool calling and emits structured JSON on stdout.
 NemoChonk and Muse Glimmer can't stop thinking. A request to turn it off is refused with status 400, except for `enable_thinking`, which they ignore.
+
+### Watching it
+Open `http://127.0.0.1:8080/` in a browser. The page shows what the server does now, the speeds of the last five minutes, waiting requests, memory, load, heat and power of each card, and
+how often each block found its experts on a card. It never shows prompts or answers. If the server has a key, the page asks for it and forgets it when you close it.
+- `--log-level error|warn|info|debug` chooses what is told (default `info`). `--log-file FILE` writes the same lines to a file, with the time. After 16 MiB it is renamed to `FILE.1`.
+- `--log-prompts FILE` writes each request's prompt and answer to a file, as a line of JSON. It is off unless you ask for it, grows without a limit, and **isn't encrypted**.
+- If the program crashes, it writes a report without prompts and answers into `~/.local/state/rattlenode` (`--crash-folder DIR` for another one) and tells its path.
+- If more than 32 connections are open, the server answers with status 503 and `Retry-After`, the seconds until another try makes sense.
+
+With `--models`, `--log-level`, `--log-file` and `--crash-folder` are for the program that starts the others. As lines in the settings file they are for a model.
 
 ## Speed
 Both cards, without drafts, measured on 2026-12-23 and 24. Tokens a second, with the run scripts' context for Qwen4 and NemoChonk, and with a shorter one:

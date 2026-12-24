@@ -869,3 +869,10 @@ The runs of 2026-12-22 wrote more slowly than those of 2026-12-20 (Qwen4 43 to 4
 - **Checks** (`--draft model`): `check_server.py` 44 of 44 and `check_tools.py` all pass (`--ctx-size 32768`), `check_disk.py` all fine, `check_ffi.py` 79 of 79. One token a pass: the top token is the same 1,200 times. The scores aren't bit for bit those of the branch before, since the planner gives card 0 three slots fewer (7,752 instead of 7,755) and other experts are then computed on the processor.
 - **Muse Glimmer with its drafter** and the corrected chances: 27.2 to 34.2 tok/s (27.7 to 35.0 before), the same answers as before.
 - **Not run:** the accuracy gates again (the kernels of the big model didn't change), texts near 262,144 tokens, text in other scripts, and the model with one card.
+
+### Watching the server (2026-12-24)
+- **Built:** branch `watch-2026-12-24`, from 1120274. The new crate `engine/watch`, `engine/serve/src/watching.rt` and `engine/gpu/shim/nvml.cu` (2 bindings): the live page, `/numbers`, `/experts`, `/openapi.json`, load, heat and power of the cards, `--log-level`, `--log-file`, `--log-prompts`, `--crash-folder`, `Retry-After` and waiting times (`docs/FEATURES.md` 13.16, 14.7, 20.4, 21.4, 21.5, 21.6, 21.9, 21.10).
+- **What it costs:** the thread of the model only adds two numbers for each block and pass, and copies them after an answer. Another thread asks the cards once a second while somebody looks, else every 10 s. The speed wasn't measured.
+- **Crash reports** come from a signal handler in C, since Rattle's hook for panics misses bad indexes and overflows, which then have no message. The place is an address for `addr2line`.
+- **Checks without a model:** `tools/check_watch_parts.py`, `tools/check_watch.py` without a model, `tools/check_router.py` (147), `tools/check_openapi.py` (36 paths, 137 fields) and `tools/check_ffi.py` (83 of 83) all pass. The page was looked at in Chromium with made-up numbers: light, dark, narrow, and with a key.
+- **Not run:** `tools/check_watch.py` with a model, and so `/numbers`, `/experts`, `--log-prompts` and the waiting times on a real server.

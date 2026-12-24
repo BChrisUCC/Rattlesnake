@@ -10,7 +10,7 @@
 - **Network:** the server only binds to this computer, and refuses any other address. It refuses a `Host` or `Origin` that
   isn't local (against DNS rebinding and web pages), heads over 16 KiB, bodies over 16 MiB, JSON nested deeper than 64,
   and more than 32 connections. It never fetches a URL. Without `--api-key-file` any local user can connect. With it, each path but
-  `/health` needs one of the keys, which are compared in a time that doesn't tell where they differ. The connection is not encrypted.
+  `/health` and the live page (`/`, `/page`), which has no numbers in it, needs one of the keys, which are compared in a time that doesn't tell where they differ. The connection is not encrypted.
 - **Model files are untrusted input.** The parser refuses truncated, overlapping, out-of-range or oversized headers
   before it allocates, and names any unsupported quant type. Parsers get proofs and fuzzing.
 - **Chat input and tool payloads are untrusted text.** They must never turn into control tokens. Qwen4's official encoder and
@@ -27,6 +27,12 @@
   look into is refused. Deleted files aren't overwritten. When they are read, they are untrusted input: all lengths are compared with the file's size and with
   what the model expects before memory is taken, the tokens are compared one by one, and a damaged file is ignored. The checksum finds damage and
   not forgery, so somebody who can write to the folder can change what the model remembers. Only files with our names and our first 8 bytes are deleted.
+- **The live page** is one text in the program and names no other address. Its `Content-Security-Policy` allows only its own script and style, by a new random
+  number each time, and requests only to this server. It writes all it gets as text, never as HTML, and keeps the key only in its own memory. `/numbers` and `/experts` have no text of a request.
+- **Logs:** `--log-file` has no prompts, answers or keys. `--log-prompts` (off by default, with a warning at the start) has all prompts and answers as plain text. The server's own keys are
+  replaced in it, but other secrets that somebody writes into a prompt aren't. Both files get mode 0600.
+- **The report of a crash** (mode 0600) has the flags without the texts among them, the names of the model files, the cards, the memory and the last 50 lines of the log. The message of a panic is cut before a
+  value that it would print. Nothing sends it anywhere.
 - **Foreign code:** CUDA and the C shim can break every guarantee. All lengths, alignments and budgets are checked in
   Rattle before a call.
 - **Unproved builds** (`--unproved`, `proved = False`) don't check bounds or overflow at all. Use them for speed tests

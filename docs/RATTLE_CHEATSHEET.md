@@ -35,6 +35,8 @@ folder (`rattle/tests/outside`, our `MODULE.bazel`). C
 - `f32`/`f64` operators must be proved not to give NaN. Use `MaybeNan<f32>` or `Simd` where NaN may occur.
 - Types are linear by default. Write `#[derive(Drop)]`, or `T: Drop` on a parameter.
 - A panic kills the process with SIGILL and runs no destructor. A stack overflow is SIGTRAP.
+- `std::panic::set_hook` works, but its hook only runs for `panic!`, `assert!`, `expect` and `Result::unwrap` in the Rust dialect, not for a bad index, an overflow or `Option::unwrap` (C). A signal handler in C sees them all (`engine/watch/shim/crash.c`).
+- `include_str!("file")` works for files under `src/`, `include_bytes!` doesn't exist. A static can't hold a `std::fs::File`, also not within a `Mutex`: "a type here has ghost parameters" (C).
 - `usize` may have 32 bits unless the crate has `#![targets("x86_64-linux")]`.
 - `#![dialect(Rust)]` or a `.rs` file gives panicking arithmetic and an unconfined default.
 - Missing: `static mut`, `union`, `repr(packed)`, `asm!`, `core::arch`, `include_bytes!`, procedural macros, build
