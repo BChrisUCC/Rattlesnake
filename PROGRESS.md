@@ -850,4 +850,5 @@ The runs of 2026-12-22 wrote more slowly than those of 2026-12-20 (Qwen4 43 to 4
 - **Attention over the full ring** was slow at first (blocks 17.4 ms on the P100). With shared key loads and 8 parts it takes 11.0.
 - **Tried and not kept:** the drafter on the 3060 Ti (reads at 194 instead of 291 tok/s), a most of 3, 4 or 6 drafted tokens on ordinary text.
 - **Checks** (`tools/capped.sh`, `--ctx-size 98304`): `check_server.py` 44 of 44. Two chats of three turns that alternate, one of 7,445 tokens, give the same six answers with and without the drafter. `tools/check_ffi.py` 77 of 77. The server check and the chats ran before the last change, which only makes drafts from repeated text 6 tokens long; the six questions and the code ran after it.
-- **Not run:** `check_disk.py` and `check_tools.py` with the drafter, texts near 98,304 tokens, and Muse Glimmer's accuracy gates.
+- **With the last build:** `check_disk.py` all fine (a saved chat of 4,943 tokens gives the same answer after a restart), `check_tools.py` all pass.
+- **Not run:** texts near 98,304 tokens, and Muse Glimmer's accuracy gates.
