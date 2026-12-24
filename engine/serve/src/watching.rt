@@ -8,7 +8,7 @@ use gpu::CardState;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use watch::{Lasts, Waits};
 
 /// For so many seconds, the speeds of each second are kept.
@@ -209,17 +209,66 @@ pub struct Noted {
     pub answers: Vec<(Vec<u32>, &'static str)>,
     pub read: usize,
     pub known: usize,
+    /// When the request came, since 1970.
+    pub came: Duration,
+    /// The address that was asked and what was sent to it, so that it can be sent again.
+    pub path: String,
+    pub body: Vec<u8>,
+    /// Seconds that it waited for its turn, that the prompt took, and that writing took.
+    pub waited: f64,
+    pub reading: f64,
+    pub writing: f64,
+    /// Whether the first prompt is known to be read, and whether the end of its first answer gave the exact time.
+    pub was_read: bool,
+    pub was_timed: bool,
+    /// Since when an answer is written whose end didn't come yet.
+    pub writes_since: Option<Instant>,
 }
 
 impl Noted {
+    /// The first prompt is read: `since` seconds after the request came, of which it waited `waited`.
+    #[unconfined]
+    pub fn wrote(&mut self, since: f64, waited: f64) {
+        if !self.was_read { (self.waited, self.reading, self.was_read) = (waited, (since - waited).max(0.0), true); }
+        self.writes_since = Some(Instant::now());
+    }
+
+    /// The model told how long an answer took.
+    pub fn ended(&mut self, reading: f64, writing: f64) {
+        if self.was_timed {
+            self.reading += reading;
+        } else {
+            // The model's own time of reading is exact. What passed before it, was waiting.
+            let all = self.waited + self.reading;
+            self.reading = reading.min(all);
+            self.waited = all - self.reading;
+            self.was_timed = true;
+        }
+        self.writing += writing;
+        self.writes_since = None;
+    }
+
     /// A line of JSON. With several prompts or answers, those are lists. The server's keys are taken out, if a text has one.
+    #[unconfined]
     pub fn line(&self, time: &str, id: &str, keys: &[String], text: impl Fn(&[u32]) -> String) -> String {
-        let clean = |own: &str| quoted(&keys.iter().filter(|key| !key.is_empty()).fold(String::from(own), |own, key| own.replace(key.as_str(), "(key)")));
+        let without = |own: String| keys.iter().filter(|key| !key.is_empty()).fold(own, |own, key| {
+            let written = quoted(key);
+            own.replace(key.as_str(), "(key)").replace(&written[1..written.len() - 1], "(key)")
+        });
+        let clean = |own: &str| quoted(&without(String::from(own)));
         let list = |own: Vec<String>| if own.len() == 1 { own.concat() } else { format!("[{}]", own.join(",")) };
+        // The body was read as JSON, in which a line's end can only stand between two values.
+        let body = without(String::from_utf8_lossy(&self.body).replace(['\n', '\r'], " "));
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        // A request that was left before its prompt was read has waited or read all the time.
+        let reading = if self.was_read { self.reading } else { (now.saturating_sub(self.came).as_secs_f64() - self.waited).max(0.0) };
+        let writing = self.writing + self.writes_since.map_or(0.0, |since| since.elapsed().as_secs_f64());
         format!(
-            "{{\"time\":\"{time}\",\"id\":{},\"form\":\"{}\",\"prompt\":{},\"answer\":{},\"prompt_tokens\":{},\"known_tokens\":{},\"answer_tokens\":{},\"end\":{}}}\n",
+            "{{\"time\":\"{time}\",\"id\":{},\"form\":\"{}\",\"prompt\":{},\"answer\":{},\"prompt_tokens\":{},\"known_tokens\":{},\"answer_tokens\":{},\"end\":{},\
+            \"came\":{:.3},\"waited_ms\":{:.0},\"reading_ms\":{:.0},\"writing_ms\":{:.0},\"request\":{{\"path\":{},\"body\":{body}}}}}\n",
             quoted(id), self.form, list(self.prompts.iter().map(|own| clean(own)).collect()), list(self.answers.iter().map(|own| clean(&text(&own.0))).collect()), self.read, self.known,
             self.answers.iter().map(|own| own.0.len()).sum::<usize>(), list(self.answers.iter().map(|own| format!("\"{}\"", own.1)).collect()),
+            self.came.as_secs_f64(), self.waited * 1e3, reading * 1e3, writing * 1e3, clean(&self.path),
         )
     }
 }

@@ -270,7 +270,12 @@ Model files can't be pulled, made or deleted through it (status 501).
 Open `http://127.0.0.1:8080/` in a browser. The page shows what the server does now, the speeds of the last five minutes, waiting requests, memory, load, heat and power of each card, and
 how often each block found its experts on a card. It never shows prompts or answers. If the server has a key, the page asks for it and forgets it when you close it.
 - `--log-level error|warn|info|debug` chooses what is told (default `info`). `--log-file FILE` writes the same lines to a file, with the time. After 16 MiB it is renamed to `FILE.1`.
-- `--log-prompts FILE` writes each request's prompt and answer to a file, as a line of JSON. It is off unless you ask for it, grows without a limit, and **isn't encrypted**.
+- `--log-prompts FILE` writes a line of JSON for each request: its prompt and answer, when it came (`came`, seconds since 1970), how long it waited, read and wrote
+  (`waited_ms`, `reading_ms`, `writing_ms`), its counts of tokens (`prompt_tokens`, `known_tokens`, `answer_tokens`), and under `request` the address and body that were sent,
+  without the server's key. It is off unless you ask for it, only you can read the file, and it **isn't encrypted**. Before it grows past 256 MiB (`--log-prompts-mib N`)
+  it becomes `FILE.1`, in place of the one before.
+- `tools/replay.py FILE [--server ADDRESS] [--at-pace] [--limit N]` sends those requests again and compares the times, the tokens and the text. The text is only
+  expected to be the same with temperature 0 or a seed.
 - If the program crashes, it writes a report without prompts and answers into `~/.local/state/rattlenode` (`--crash-folder DIR` for another one) and tells its path.
 - If more than 32 connections are open, the server answers with status 503 and `Retry-After`, the seconds until another try makes sense.
 

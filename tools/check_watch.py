@@ -93,6 +93,9 @@ def without_model(home):
     check("a level that isn't there is refused", refused.returncode != 0 and "--log-level is error, warn, info or debug" in refused.stderr, refused.stderr)
     refused = subprocess.run([PROGRAM, "-m", "x.gguf", "-p", "x", "--log-prompts", f"{home}/none"], capture_output=True, text=True)
     check("--log-prompts only goes with --serve", refused.returncode != 0 and "--log-prompts" in refused.stderr and not os.path.exists(f"{home}/none"), refused.stderr)
+    for more, words in ((["--log-prompts-mib", "1"], "--log-prompts-mib needs --log-prompts"), (["--log-prompts", f"{home}/none", "--log-prompts-mib", "0"], "at least 1")):
+        refused = subprocess.run([PROGRAM, "-m", "x.gguf", "--serve", *more], capture_output=True, text=True)
+        check(f"refused: {words}", refused.returncode != 0 and words in refused.stderr and not os.path.exists(f"{home}/none"), refused.stderr)
     open(f"{home}/model.gguf", "w").close(); open(f"{home}/settings", "w").write(f"[a]\nmodel = {home}/model.gguf\n")
     server = Server("--models", f"{home}/settings", "--log-level", "error", "--log-file", f"{home}/router.log", "--crash-folder", f"{home}/router")
     try:
@@ -107,7 +110,7 @@ def without_model(home):
 
 def with_model(home):
     prompts, crashes, log = f"{home}/prompts.jsonl", f"{home}/crashes", f"{home}/log"
-    server = Server("-m", MODEL, "--serve", "--log-level", "debug", "--log-file", log, "--log-prompts", prompts, "--crash-folder", crashes, *OPTIONS)
+    server = Server("-m", MODEL, "--serve", "--log-level", "debug", "--log-file", log, "--log-prompts", prompts, "--log-prompts-mib", "1", "--crash-folder", crashes, *OPTIONS)
     try:
         check("the user is warned of the log of prompts", any("warning" in line and prompts in line for line in server.log), server.log)
         check_page()
@@ -178,6 +181,17 @@ def with_model(home):
         check("the time of each", all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", own["time"]) for own in lines), lines[0]["time"])
         check("one that its client left", lines[-1]["end"] == "left" and lines[-1]["form"] == "completion" and 0 < lines[-1]["answer_tokens"] < 2000, str(lines[-1])[:400])
         check("no key is in it", KEY not in text and any("(key)" in own["prompt"] for own in lines), text[-900:])
+        timed = all(abs(own["came"] - time.time()) < 3600 and all(own[name] >= 0 for name in ("waited_ms", "reading_ms", "writing_ms")) for own in lines)
+        check("when it came, and how long it waited, read and wrote", timed and lines[0]["reading_ms"] > 0 and lines[0]["writing_ms"] > 0 and lines[2]["waited_ms"] > 1000 and lines[-1]["writing_ms"] > 0,
+              [{name: own[name] for name in ("came", "waited_ms", "reading_ms", "writing_ms")} for own in lines])
+        sent = [own["request"] for own in lines]
+        check("what is needed to send it again", sent[0]["path"] == "/v1/chat/completions" and "PLUMBAGO" in sent[0]["body"]["messages"][0]["content"] and sent[0]["body"]["temperature"] == 0 and sent[0]["body"]["max_tokens"] == 60
+              and sent[-1]["path"] == "/v1/completions" and sent[-1]["body"] == json.loads(body), sent[0])
+        # A request with more than a MiB of blanks in it takes the file past its size.
+        padded = json.dumps(dict(prompt="Four,", max_tokens=1, temperature=0))[:-1] + " " * (1 << 20) + "}"
+        wide = http.client.HTTPConnection("127.0.0.1", PORT, timeout=600); wide.request("POST", "/v1/completions", padded, {"Content-Type": "application/json", **LOCKED}); wide.getresponse().read()
+        until(lambda: os.path.exists(prompts + ".1") and open(prompts).read().endswith("\n"))
+        check("past its size the file becomes FILE.1", os.path.exists(prompts + ".1") and open(prompts + ".1").read() == text and open(prompts).read().count("\n") == 1 and mode(prompts) == mode(prompts + ".1") == 0o600)
         numbers = raw("GET", "/numbers")[2] + raw("GET", "/experts")[2] + raw("GET", "/metrics")[2]
         check("the numbers have no text of a request", "PLUMBAGO" not in numbers and "Danube" not in numbers)
 
