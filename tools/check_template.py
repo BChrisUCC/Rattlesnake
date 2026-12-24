@@ -85,6 +85,13 @@ def conversations(rng):
         for prompt in (False, True):
             for more in rng.sample(flags, 2) if i % 3 else flags[:3]:
                 own.append(variables(messages, tools, prompt, more, i % 2 == 0))
+    # What single templates want: a translator's languages, functions as a text, and a voice.
+    for prompt in (False, True):
+        for kind in ('text', 'image'):
+            asked = {'role': 'user', 'content': [{'type': kind, 'source_lang_code': 'de_DE', 'target_lang_code': 'en', 'text': ' ' + u()}]}
+            own.append(variables([asked, a(u()), asked], None, prompt, {}, True))
+        for messages, tools in talks[:9]:
+            own.append(variables(messages, tools, prompt, {'functions': json.dumps(tools), 'datetime': '24 December 2025', 'voice': 'zf_xiaobei'}, True))
     return own
 
 def variables(messages, tools, prompt, more, with_tokens):
@@ -389,7 +396,7 @@ def main():
     jobs += [(options.program, 'random', small[i:i + 250]) for i in range(0, len(small), 250)]
     broken = [(f'damaged {i}', damaged(rng, rng.choice(small)[1]), [small_variables(rng)]) for i in range(20000 // share)]
     jobs += [(options.program, 'damaged', broken[i:i + 250]) for i in range(0, len(broken), 250)]
-    counts, wrong, bad = collections.defaultdict(collections.Counter), [], set()
+    counts, wrong, bad, idle = collections.defaultdict(collections.Counter), [], set(), []
     with multiprocessing.Pool(WORKERS) as pool:
         with tempfile.NamedTemporaryFile('w', suffix='.jsonl', encoding='utf-8') as file:
             for source in found.values(): file.write(json.dumps({'template': source}, ensure_ascii=False) + '\n')
@@ -398,6 +405,7 @@ def main():
             breaking = subprocess.Popen([options.program, 'damage', file.name, str(300_000 // share)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             for job, (own, trouble) in zip(jobs, pool.imap(compare, jobs)):
                 counts[job[1]].update(own); wrong += trouble
+                if job[1] == 'conversation' and not own['same']: idle.append(job[2][0][0])
                 if job[1] == 'conversation' and trouble: bad.add(job[2][0][0])
             said = breaking.communicate()[0]; print(said.strip()); failed |= breaking.returncode != 0
     for kind, own in counts.items():
@@ -410,6 +418,7 @@ def main():
         print(f'\n[{kind}] {name}: {trouble}'); print('  ' + repr(source[:400]))
         if variables is not None: print('  ' + json.dumps(variables, ensure_ascii=False)[:500])
     for name in sorted({one[1] for one in wrong if one[0] == 'unsupported' and not one[1].startswith(('random', 'damaged'))}): bad.add(name); print('unsupported:', name)
+    if idle: print(f'{len(idle)} templates fail in both with every conversation, so nothing is compared: ' + ', '.join(idle))
     print(f'{len(found) - len(bad)} of {len(found)} templates agree in every conversation' + (f'; not {", ".join(sorted(bad))}' if bad else ''))
     failed |= bool(real) or bool(bad)
     print('FAILED' if failed else 'passed', f'({len(real)} differences)')
