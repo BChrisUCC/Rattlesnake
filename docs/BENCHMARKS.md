@@ -245,7 +245,7 @@ Two loads of `main` and one of the branch as it is now, in the order `main`, new
 | Writing after 8,000 | 72.0–75.7 | **78.4–78.9** | 46.1–47.3 | 46.9–47.4 |
 | Experts with a slot on the P100 | 2,246 | 4,352 (all) | 2,061 | 2,660 |
 
-LONGROW
+A text of 100,000 tokens, Qwen4, one load each: read at 602.6 instead of 501.2 tok/s (first token after 166 instead of 200 s), then written at 67.2 instead of 66.4.
 With 65,536 tokens the plan, the slots and so the speeds are those of before.
 
 ## 2026-12-24: experts on the cards preferred, and chats on the drive
