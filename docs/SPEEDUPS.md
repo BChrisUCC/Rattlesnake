@@ -256,3 +256,9 @@ The owner wants drafting for all models in the plan since 2026-12-24. This is th
 - **Muse Glimmer** is the best case: a pass of 2 tokens takes 1.2 times as long as one of 1. With its `dflash` file, the same six questions and llama.cpp, a pass gives 1.68 to 1.82 tokens with 1 drafted token
   (mean 1.75), 2.05 to 2.46 with 2 (2.33) and 2.42 to 3.56 with 4 (2.90). With our passes of 39, 47, 58 and 87 ms and a drafter that takes 8 to 12 ms (a guess), that makes ×1.24, ×1.36 and ×1.14. So 2 drafted tokens
   should be best: about 33 instead of 25 tok/s (calculated).
+
+## Trials of 2026-12-24
+- **A saved profile of the busy experts (feature 4.7): not built.** The same question, first after a start and again after two others: Qwen4 wrote 73.3 and 79.9 tok/s (first token after 0.32 and 0.20 s), NemoChonk 46.6 and 48.4 tok/s (0.63 and 0.57 s). A profile could gain a part of that, once per start.
+- **Remembered token numbers (6.14): not built.** Making 87,135 tokens from 270,000 characters takes 29 ms with the request. Reading as many takes about two minutes.
+- **Drawing the token on the card (6.8): not built.** It was estimated at under 3% before, and not measured.
+- **Pictures:** calculating each share of the attention once instead of once per number of a head changed nothing (Qwen4, 576 rows: 1.33 s before and after, on the 3060 Ti). The time grows only a little faster than the picture, so the matrix products of the layers seem to take most of it (not measured apart). NemoChonk takes 1.8 s for 240 rows of a picture and 8.8 s for 1,055, Muse Glimmer 5.9 s for 1,024 (P100: 2.3, 9.0 and 8.1 s). A faster product for BF16 and FP16 matrices with thousands of rows at once would be the next thing to try.

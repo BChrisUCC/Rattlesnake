@@ -10,8 +10,8 @@ The rule stays: a field works and has a check, or it is refused with a clear mes
 |---|---|---|
 | Works | 164 | Here |
 | Partly | 15 | A part is here, the note says which |
-| Missing | 123 | Could be built |
-| Dropped | 3 | The owner decided against models that guess ahead on 2026-12-22, and asked for them on 2026-12-24. 7.7, 7.8, 7.10 and 7.11 weren't judged again |
+| Missing | 121 | Could be built |
+| Dropped | 5 | The owner decided against models that guess ahead on 2026-12-22, and asked for them on 2026-12-24. 7.7, 7.8, 7.10 and 7.11 weren't judged again. 4.7 and 6.14 were measured and gain almost nothing |
 | Doesn't fit | 17 | Needs other hardware, several computers or another system than the specification names |
 
 ## Order of work
@@ -29,7 +29,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 8 | Watching and running it | 10 | Partly: the live page, logs, crash reports and numbers | Useful once other people or computers use it |
 | 9 | Apps and tools | 16 | Partly: the commands `doctor`, `cards`, `model`, `check`, `setup`, `service` and `completion` | Not part of the engine itself. Other programs already do much of it |
 | 10 | Adapters | 8 | Not begun | Only useful with adapters made for these three models, which nobody has looked for yet |
-| 11 | Speed trials | 26 | Not begun | Beside the rest. Each stays only if it measures faster |
+| 11 | Speed trials | 24 | Two were measured and dropped | Beside the rest. Each stays only if it measures faster |
 
 `PROMPT.md` leaves out several of these today (several answers written at once, LoRA, formats other than GGUF, access from other computers). Several requests at once are planned. The others need the owner's yes before they are built.
 
@@ -109,7 +109,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 4.4 | The processor computes experts that aren't on a card | llama.cpp, Strata, Basalt, KTransformers | Works |  |  |
 | 4.5 | Whole blocks on the processor | llama.cpp, KoboldCpp, Ollama, LM Studio | Works |  | Muse Glimmer's `UD-Q6_K_XL` file. `UD-Q4_K_XL` fits on the cards |
 | 4.6 | The user chooses the place of each layer or tensor | llama.cpp, KoboldCpp, LM Studio | Partly | 4 | `--first-blocks N` says how many blocks the first of two cards has. Not single tensors |
-| 4.7 | A saved profile of the busy experts for the next start | Strata, Basalt | Missing | 11 | Would make the first minutes faster |
+| 4.7 | A saved profile of the busy experts for the next start | Strata, Basalt | Dropped |  | Measured on 2026-12-24: the first answer after a start is at most a tenth slower than later ones, and 0.1 s later |
 | 4.8 | Expert prefetch from a guess of the next layer | Strata, KTransformers | Missing | 11 |  |
 | 4.9 | A limit on the RAM it takes | Strata, Basalt | Works |  | `--ram-gib` |
 | 4.10 | Earlier tokens' keys and values partly in RAM | Strata, SGLang | Missing | 11 |  |
@@ -164,7 +164,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 6.11 | AVX-512 and AMX | llama.cpp, KTransformers, ik_llama.cpp | Doesn't fit |  | This processor has neither |
 | 6.12 | AVX-VNNI on the processor | llama.cpp, KTransformers | Missing | 11 | This processor has it |
 | 6.13 | Approximate attention that skips parts of a prompt | TensorRT-LLM, vLLM | Missing | 11 | Changes answers |
-| 6.14 | Remembered token numbers of earlier text | vLLM, Dynamo | Missing | 11 |  |
+| 6.14 | Remembered token numbers of earlier text | vLLM, Dynamo | Dropped |  | Measured on 2026-12-24: 87,135 tokens are made in 0.03 s |
 | 6.15 | Kernels compiled or tuned at start | vLLM, TensorRT-LLM, Infernix | Missing | 11 |  |
 
 ## 7. Guessing tokens ahead

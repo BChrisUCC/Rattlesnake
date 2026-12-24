@@ -953,3 +953,8 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
 - **Scores:** the same text and the same scores to the last printed digit (a millionth) for Qwen4, NemoChonk and Muse Glimmer 1.5. The branch ran with `--no-warmup`, because the pass that the server makes before the first request changes which experts are on the cards, and the last bits with them (seen in Qwen4: scores differ by 5 millionths). So the long accuracy checks weren't run again.
 - **Speeds** (read, written tokens/s; `main` then branch, one run each): Qwen4 641 and 72.7, 641 and 69.8 (72.4 and 69.7 in two other runs, `main` 72.5 and 72.0); NemoChonk 428 and 40.9, 428 and 47.7; Muse Glimmer 311 and 24.2, 310 and 24.0.
 - **Not run:** perplexity over 10,000 tokens and the check against the official code.
+
+### Speed trials, and the live checks after merging (2026-12-24)
+- **Trials:** a saved profile of the busy experts and remembered token numbers would gain almost nothing, so neither is built. Numbers in `docs/SPEEDUPS.md`, "Trials of 2026-12-24".
+- **Checks with Qwen4 on both cards:** `check_terminal.py` all ok; `--json-schema` and `--grammar` in the terminal give the asked shape; `check_layout.py` and `check_seeing.py` all ok; `check_planted.sh` 30 bugs refused; `check_ffi.py` 88 of 88.
+- **`check_disk.py`:** it failed first, since the answer after a restart parted from the one without saved chats after 36 tokens. The two tokens there are as good (-1.4113 and -1.4117), and before that the scores differ by 0.005 at most, because other experts are on the cards. The check now compares the scores, and allows the answers to part only at such a tie. All fine.
