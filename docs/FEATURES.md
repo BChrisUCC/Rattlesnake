@@ -4,13 +4,13 @@ What the engines of others can do, and where Rattlesnake stands. As of 2026-12-2
 
 It comes from reading the descriptions of the 36 engines named in the tables. None of them was tried, and an engine without a name in a row can still have the feature. The state of Rattlesnake comes from its own code and checks.
 
-The rule stays: a field works and has a check, or it is refused with a clear message. None is ignored silently.
+The rule stays: a field works and has a check, or it is refused with a clear message. None is ignored silently. Still open: fields that the server doesn't know are ignored (step 1 at the end).
 
 | State | Features | Meaning |
 |---|---|---|
-| Works | 79 | Here |
+| Works | 80 | Here |
 | Partly | 8 | A part is here, the note says which |
-| Missing | 213 | Could be built |
+| Missing | 212 | Could be built |
 | Dropped | 5 | The owner decided against models that guess ahead on 2026-12-22 |
 | Doesn't fit | 17 | Needs other hardware, several computers or another system than the specification names |
 
@@ -29,7 +29,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 8 | Watching and running it | 18 | Useful once other people or computers use it |
 | 9 | Apps and tools | 22 | Not part of the engine itself. Other programs already do much of it |
 | 10 | Adapters | 8 | Only useful with adapters made for these three models, which nobody has looked for yet |
-| 11 | Speed trials | 28 | Beside the rest. Each stays only if it measures faster |
+| 11 | Speed trials | 27 | Beside the rest. Each stays only if it measures faster |
 
 `PROMPT.md` leaves out several of these today (free JSON answers, several answers at once, chats on disk, pictures, LoRA, formats other than GGUF, access from other computers). They need the owner's yes before they are built.
 
@@ -113,7 +113,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 4.8 | Expert prefetch from a guess of the next layer | Strata, KTransformers | Missing | 11 |  |
 | 4.9 | A limit on the RAM it takes | Strata, Basalt | Works |  | `--ram-gib` |
 | 4.10 | Earlier tokens' keys and values partly in RAM | Strata, SGLang | Missing | 11 |  |
-| 4.11 | Memory for the context that grows when needed | Strata, Basalt, vLLM | Missing | 4 |  |
+| 4.11 | Memory for the context that grows when needed | Strata, Basalt, vLLM | Partly | 4 | On the 3060 Ti with Qwen4 and NemoChonk, whose experts have it until then. The P100 and Muse Glimmer reserve the whole context |
 | 4.12 | Giving card memory back while running | Strata, Basalt | Missing | 4 |  |
 | 4.13 | Sleep when idle, and wake on a request | llama.cpp, vLLM, Ollama | Missing | 4 |  |
 | 4.14 | Large token tables read from the drive row by row | llama.cpp | Works |  |  |
@@ -128,7 +128,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 |---|---|---|---|---|---|
 | 5.1 | Reuse of the same start of a prompt | llama.cpp, Strata, Basalt, vLLM, SGLang, TensorRT-LLM, ExLlamaV3 | Works |  | `--cache-gib` |
 | 5.2 | Several chats kept in RAM | llama.cpp, Strata, Basalt, KoboldCpp, oMLX | Works |  |  |
-| 5.3 | Return points for recurrent models | llama.cpp, Strata, SGLang | Works |  | At the end of each prompt and every 8,192 tokens |
+| 5.3 | Return points for recurrent models | llama.cpp, Strata, SGLang | Works |  | At the end of each prompt, about every 8,192 tokens, and where a prompt parts from an earlier one after 1,024 shared tokens or more |
 | 5.4 | The oldest chat goes first when room is short | llama.cpp, vLLM, SGLang | Works |  |  |
 | 5.5 | Other orders of removal (by use, by priority) | SGLang, TensorRT-LLM, LMCache | Missing | 3 |  |
 | 5.6 | The user marks what to keep (`cache_control`) | vLLM, SGLang, Dynamo | Missing | 3 | Ignored today, since the reuse is automatic |
@@ -153,7 +153,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 |---|---|---|---|---|---|
 | 6.1 | Long prompts in parts | llama.cpp, vLLM, SGLang, TensorRT-LLM | Works |  | `--batch-size` |
 | 6.2 | Reading that stops when the client leaves | llama.cpp, vLLM, SGLang | Works |  |  |
-| 6.3 | Integer Tensor Cores | Strata, Basalt, Frink | Partly | 11 | MXFP4 is done, Q4_K and Q5_K are open |
+| 6.3 | Integer Tensor Cores | Strata, Basalt, Frink | Works |  | While reading, on the 3060 Ti: Q8_0 and Q4_K matrices, and experts in MXFP4, Q4_K and Q5_K. Experts in IQ4_XS and Q6_K use FP32 |
 | 6.4 | Attention without a stored table of scores | llama.cpp, vLLM, SGLang, ExLlamaV3 | Works |  |  |
 | 6.5 | Recorded command lists for the card (CUDA graphs) | llama.cpp, vLLM, SGLang, TensorRT-LLM, NInfer | Missing | 11 |  |
 | 6.6 | Next step prepared while the card works | vLLM, SGLang, TensorRT-LLM | Partly | 11 | Copies overlap, but not the scheduling |

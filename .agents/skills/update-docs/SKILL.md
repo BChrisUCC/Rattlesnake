@@ -26,7 +26,11 @@ Check every change in `git status -sb` and `git diff` against the project's docu
    - Update `SECURITY.md` if parser caps, grammar limits, tool validation, or network checks changed.
 4. **If CLI/server capabilities, scope, or build/test commands changed:**
    - Update `PROMPT.md` (`<role_and_mission>`, `<verification_policy>`, `<performance_and_serving_requirements>`, `<phased_milestones>` status line) and `docs/BUILD.md`.
-5. **If new Rattle/AnTT syntax or compiler workarounds were verified:**
+5. **If a feature was added, refused or dropped:** Update its row in `docs/FEATURES.md`, and the counts there and in `PROJECT.md`.
+6. **If a card kernel or a speed idea was tried:** Update `docs/KERNEL_PLAN.md` or `docs/PERFORMANCE_PLAN.md` with the result, also if it was dropped.
+7. **If a memory path was measured or a memory idea was tried, or a run script's context changed:** Update `docs/MEMORY_INSTRUCTIONS.md`.
+8. **If a model file changed, or a difference to the specification was found:** Update `docs/MISMATCH.md` or `docs/MISMATCH_MUSE_GLIMMER.md`.
+9. **If new Rattle/AnTT syntax or compiler workarounds were verified:**
    - Update `docs/RATTLE_CHEATSHEET.md` (mark compiled patterns `C`).
 
 ## Step 2: Delegate or run a cross-file consistency audit

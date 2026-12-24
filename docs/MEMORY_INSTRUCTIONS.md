@@ -29,7 +29,7 @@ So the same byte costs about 1 unit in card 0's memory, 1.3 in card 1's, 15 in R
 
 1. Check that nothing else uses the cards (`nvidia-smi`), that no swap is in use by the program, and note the power mode (`powerprofilesctl get`).
    Changing it needs the owner's yes, and `powerprofilesctl launch` doesn't bring power-saver back by itself: set it again and look.
-2. Run the program as it is: `TOKENS=128 tools/speed.sh MODEL LABEL`. Leave the first answer out, since it starts with cold caches.
+2. Run the program as it is: `TOKENS=128 tools/speed.sh MODEL LABEL`. It uses the contexts of before 2026-12-23, see section 6. Leave the first answer out, since it starts with cold caches.
 3. **Bound the gain before you build.** Remove the suspected cost in the cheapest way and measure. For example, `--ctx-size 4096 --batch-size 512` shows
    what more room for experts is worth. If the bound is under 3%, stop and write it down.
 4. Split a token's time into: kernels on card 0, kernels on card 1, the processor's experts, copies, and waiting (`tests/cards:write ... time`, `nsys`).
@@ -89,12 +89,15 @@ So the same byte costs about 1 unit in card 0's memory, 1.3 in card 1's, 15 in R
 - **Qwen4:** 94 to 97% of the experts that a token uses are on the cards. More room can give at most about 2 tok/s more. Its time is now in the cards' kernels.
 - **NemoChonk:** 59 to 61% (54 to 57% before experts came during card 1's turn), and more after some prompts. With far more room it wrote 49.9 instead of 46.0 tok/s, and elastic memory gives a good part of that.
   The rest is the processor reading experts from RAM. Smaller experts or faster RAM would help, not more copying.
-- **Muse Glimmer:** wholly on the cards. Memory management has nothing to give there.
+- **Muse Glimmer:** wholly on the cards, up to a context of about 180,000 tokens. Memory management has nothing to give there.
 - **Open:** a saved list of the busiest experts would only speed up the first answers after a start.
 - **Qwen4's lookup table:** after loading, a thread on the slow cores reads it once, so that Linux keeps it in free memory (`RATTLE_TABLE_AHEAD=0` turns it
   off). A new text needs rows that no text before had: from the drive they cost about 14% of the writing speed, not the 4% that stood here before. That
   number came from texts that had been read before.
-- **RAM:** experts that stay on a card have no second copy in RAM since then: 8 GiB less for Qwen4 and NemoChonk each.
+- **Context:** the run scripts have had 262,144 tokens since the evening of 2026-12-23 (Muse Glimmer 163,840). The numbers in this section are from 65,536 (Muse Glimmer 32,768),
+  which `tools/speed.sh` still uses, so that they stay comparable. Add `--ctx-size 262144` to measure what the scripts do. What that costs is in `docs/BENCHMARKS.md`.
+- **RAM:** experts of blocks that lie on the P100 as a whole have no second copy in RAM: with 65,536 tokens 8 GiB less for Qwen4 and NemoChonk each. With 262,144 the P100 has no
+  room for all experts of its blocks, so RAM holds them all, and the plans are 19.1 and 45.4 GiB again.
 - **NemoChonk's copies:** the link to card 0 is free while card 1 works (6.5 of 22 ms a token). The experts for the next tokens are brought in then, up to 40,
   chosen by the last 16 and 256 tokens (`RATTLE_BRING=0` turns it off). With that, a quarter more slots bring 2 to 3%, and
   a third more 3.9%.

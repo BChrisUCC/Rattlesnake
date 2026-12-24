@@ -14,20 +14,22 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 ## Where it stands
 **Version 1.0 is complete and tagged (`v1.0`).** Qwen4, NemoChonk and, since then, Muse Glimmer run from the command line and as a server (including for Unsloth, with OpenAI and Anthropic tool calling), loaded from NVMe with `MXFP4` INT8 Tensor Cores on the 3060 Ti, default `--batch-size 1024`, and suffix-lookup speculative decoding (`--draft ngram`, which the run scripts of Qwen4 and Muse Glimmer switch on). The speed, kernel and memory work of 2026-12-22 and 2026-12-23 is in `main`.
 
-| Both cards (NVMe, `batch=1024`) | Qwen4 | NemoChonk |
+The run scripts have a context of 262,144 tokens (Muse Glimmer 163,840) since 2026-12-23. Where a row has two values, the first is with 262,144 and the second with 65,536, both of 2026-12-23 (`docs/BENCHMARKS.md`).
+
+| Both cards (NVMe, `batch=1024`, NemoChonk `2048`) | Qwen4 | NemoChonk |
 |---|---|---|
 | Cold load time (parallel single-pass) | **5.9–6.2 s** (was 20.7 s) | **12.0–12.1 s** (was 23.2 s) |
-| Reading a prompt of 2,200 tokens | 511.0 tokens/s | 342.1 tokens/s |
-| Reading a prompt of 8,000 tokens | 615.5 tokens/s | 370.7 tokens/s |
-| The same since 2026-12-22 (NemoChonk with `batch=2048`) | 667–714 tokens/s | 507 tokens/s |
-| Writing (`--draft none`, after 300 to 2,048 tokens) | 64 tokens/s, 76–77 tokens/s with the kernel work, **80–82 tokens/s** since the memory work | 39–43 tokens/s, 45–49 tokens/s with the kernel work, **47–54 tokens/s** now |
-| Writing (verbatim code repeat, `--draft ngram --draft-k 4`) | 91–98 tokens/s (adaptive) | 37.8 tokens/s |
+| Reading a prompt of 2,048 tokens | **423** / 638 tokens/s | **326** / 456 tokens/s |
+| Reading a prompt of 8,000 tokens | **535** / 764 tokens/s | **504** / 524 tokens/s |
+| Writing (`--draft none`, after 300 to 8,000 tokens) | **72–80** / 79–83 tokens/s | **44–48** / 48–54 tokens/s |
+| RAM while running, without earlier chats | **19.6** / 11.5 GiB | **46.2** / 37.9 GiB |
+| Writing (verbatim code repeat, `--draft ngram --draft-k 4`, 2026-12-20 and 21) | 91–98 tokens/s (adaptive) | 37.8 tokens/s |
 | First word of the next answer in a long chat | 0.7 s (10,000 tokens) | 0.8 s (7,300 tokens) |
 | Same most likely token as the official math (at least 99%) | 99.47% (99.79% w/ 10k sample) | 100% (99.99% w/ 10k sample) |
 | Perplexity on 10,000 tokens (within 1%) | +0.032% | +0.008% |
 | Same first 32 tokens (at least 90% of prompts) | 24 of 24 | 24 of 24 |
 
-Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies on the cards as a whole. `run-muse-glimmer.sh` uses 163,840, the other two 262,144:
+Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies on the cards as a whole. With the 163,840 of `run-muse-glimmer.sh` it writes 24.4 and reads 217 tokens/s after 300 tokens; longer prompts weren't measured with that:
 
 | Muse Glimmer 1.5, both cards | |
 |---|---|
@@ -59,15 +61,15 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Muse Glimmer 1.5 in long chats (2026-12-22) | Writing after 3,000 tokens: 2.8 → 3.9 tokens/s, with a faster attention on the cards and on all threads |
 | Muse Glimmer 1.5 with 4-bit weights (2026-12-22) | The `UD-Q4_K_XL` file fits on the two cards. With new kernels it writes 25.3 tokens/s after 300 tokens and 24.1 after 8,000, and reads 256 to 343 tokens/s. With drafts from earlier text, on by default, it gives back changed code at 39.9 tokens/s (`docs/BENCHMARKS.md`) |
 | Memory for long chats holds experts until a chat needs it (2026-12-23) | The 3060 Ti has room for 3,103 instead of 2,240 of Qwen4's experts and 1,054 instead of 762 of NemoChonk's while a chat is short. Writing is 5 to 6% faster after 300 tokens on both. `docs/MEMORY_INSTRUCTIONS.md` has the rules for more work on memory |
-| Memory, second round (2026-12-23) | Qwen4 reads its lookup table into free memory after the start, and writes new text at 81 instead of 71 tokens/s. NemoChonk gets experts while the P100 works: 46.9 → 48.6 tokens/s. Experts that stay on the P100 leave RAM: 8 GiB less for each model. New chats with a known system prompt don't read it again |
+| Memory, second round (2026-12-23) | Qwen4 reads its lookup table into free memory after the start, and writes new text at 81 instead of 71 tokens/s. NemoChonk gets experts while the P100 works: 46.9 → 48.6 tokens/s. Experts of blocks that lie on the P100 as a whole leave RAM: 8 GiB less for each model with a context of 65,536, nothing with 262,144. New chats with a known system prompt don't read it again |
+| Run scripts with long contexts (2026-12-23) | 262,144 tokens for Qwen4 and NemoChonk, 163,840 for Muse Glimmer. The accuracy check on 24 prompts passes for the first two at that size. It costs 8 GiB of RAM each and some speed, see the table above |
 
 ## Still to do
 **Optional next, not decided**
-- `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 79 are here, 8 partly, and 213 are missing and could be built, in 11 groups with a proposed order. What `PROMPT.md` leaves out needs the owner's yes.
+- `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 80 are here, 8 partly, and 212 are missing and could be built, in 11 groups with a proposed order. What `PROMPT.md` leaves out needs the owner's yes.
 - A license for the public repository.
-- Run updated `tools/check_unsloth.py` against Unsloth Studio's Python environment (all live `check_tools.py` 22/22 and `check_server.py` 44/44 gates pass on both models as of 2026-12-20).
+- Run updated `tools/check_unsloth.py` against Unsloth Studio's Python environment (`check_server.py` passes 44 of 44 on all three models with the run scripts' contexts, 2026-12-23).
 - Draft models (`dflash`, Qwen4's MTP layer) won't be built (owner, 2026-12-22).
-- Q4_K / Q5_K INT8 Tensor Core grouped MoE kernels on the 3060 Ti (see `docs/SPEEDUPS.md` #4).
 - NemoChonk CPU-only 10,000-token perplexity (~18 min; CPU 24-prompt gates, CPU 24/24 greedy, and dual-GPU 10k perplexity all pass).
 - Thermal / run-to-run variance investigation (CPU reached 99–100 °C under load on 2026-12-18).
 
@@ -82,9 +84,9 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | `app/` | The program `rattlenode`: command line and start of the server |
 | `engine/` | The parts of the engine, see below |
 | `tests/` | Test programs. `tests/golden/` has the prompts and the results of the official code |
-| `tools/` | Scripts to build, check and measure. `tools/reference/` runs the official math for comparison, `tools/probe/` measured the computer |
+| `tools/` | Scripts to build, check and measure. `tools/reference/` runs the official math for comparison, `tools/probe/` measured the computer and tried out kernels |
 | `bench/` | The first speed test of Rattle's CPU code |
-| `docs/` | `BUILD.md` how to build and run each check, `BENCHMARKS.md` speeds, `MISMATCH.md` and `MISMATCH_MUSE_GLIMMER.md` where the models differ from the specification, `FORMATS.md` weight formats, `FEASIBILITY.md` first estimates, `HOST_PROBE.md` the computer, `RATTLE_CHEATSHEET.md` the language, `SPEEDUPS.md` ideas and what became of them, `PERFORMANCE_PLAN.md` and `KERNEL_PLAN.md` where the time goes and what was tried, `FEATURES.md` every feature of inference engines, and which are here, `inventory/` the tensors of the model files |
+| `docs/` | `BUILD.md` how to build and run each check, `BENCHMARKS.md` speeds, `MISMATCH.md` and `MISMATCH_MUSE_GLIMMER.md` where the models differ from the specification, `FORMATS.md` weight formats, `FEASIBILITY.md` first estimates, `HOST_PROBE.md` the computer, `RATTLE_CHEATSHEET.md` the language, `SPEEDUPS.md` ideas and what became of them, `PERFORMANCE_PLAN.md` and `KERNEL_PLAN.md` where the time goes and what was tried, `MEMORY_INSTRUCTIONS.md` rules for work on memory and transfers, `FEATURES.md` every feature of inference engines, and which are here, `inventory/` the tensors of the model files |
 | `PROMPT.md`, `PROGRESS.md` | The specification, and the log of results and decisions |
 | `AGENTS.md`, `CLAUDE.md`, `.agents/` | AI agent rules, subagent workflow, and `.md` sync skill (`tools/check_docs.py` verifies consistency) |
 | `TRUST.md`, `SECURITY.md` | What is proved, tested or only trusted, and the rules for the network |

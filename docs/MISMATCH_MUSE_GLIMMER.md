@@ -5,6 +5,7 @@ Model snapshot: `/mnt/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snap
 
 **Since 2026-12-22 the engine's file is `UD-Q4_K_XL`** (14.61 GiB, `docs/inventory/muse_glimmer_q4.txt`). Its architecture, tokenizer and chat template need nothing new. All its matrices are
 `Q4_K`, so M6 and the sizes in H1 and H2 only hold for the older `UD-Q6_K_XL` file, for which this report was made.
+The draft model of section D isn't built: the owner decided against draft models on 2026-12-22.
 
 Sources (in priority order):
 1. Actual GGUF v3 headers and tensor descriptors in `Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf`, `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`, and `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` (`docs/inventory/muse_glimmer_unsloth.txt`).

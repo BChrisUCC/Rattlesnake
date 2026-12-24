@@ -21,6 +21,7 @@ The project and its repository are called **Rattlesnake** (owner, 2026-12-20). T
 - SSD streaming is not a v1 requirement: bounded `pread64` overflow only if Milestone 3 shows a model exceeds the VRAM + RAM cap. Qwen4's lookup table may live in RAM or on disk.
 - Models are on `/mnt/Models/hub/` (NVMe, verified by SHA-256 on 2026-12-20). The 4 backing blobs under `/mnt/Stuff/Models/hub/blobs/` were replaced with symlinks to `/mnt/Models/hub/` (freed 83 GiB on `/mnt/Stuff`, 124G free then, 16G on 2026-12-23).
 - **No draft models (owner, 2026-12-22):** neither `dflash` nor Qwen4's MTP layer. Drafts from earlier text (`--draft ngram`) stay, and are on in the run scripts of Qwen4 and Muse Glimmer.
+- **Context of the run scripts (owner, 2026-12-23):** 262,144 tokens for Qwen4 and NemoChonk. Muse Glimmer has 163,840, since it doesn't fit on the cards with more than about 180,000.
 - **Muse Glimmer runs from `UD-Q4_K_XL` (owner, 2026-12-22)** instead of `UD-Q6_K_XL`. NVFP4 isn't wanted for now.
 - **Mismatch report accepted (owner, 2026-12-18)**, see `docs/MISMATCH.md`:
   - Weights are read with `pread64`. `mlock` and thread pinning go in the C shim.
@@ -94,7 +95,8 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-22 | Muse Glimmer 1.5 with 4-bit weights | **Done**, merged into `main` 2026-12-23 | `UD-Q4_K_XL` on the two cards alone, with kernels for `Q4_K` and a new attention: after 300 tokens writing 9.2 → 25.3 tok/s and reading 85 → 256, after 8,000 tokens 6.7 → 24.1 and 68 → 287. While reading, the 3060 Ti does 9 of the P100's blocks. `docs/KERNEL_PLAN.md`, section 0b |
 | 2026-12-23 | Muse Glimmer 1.5 — passes of a few tokens, drafts | **Done**, merged into `main` 2026-12-23 | A pass of 5 tokens takes 87 ms instead of 175. With drafts from earlier text, now on by default, changed code is given back at 39.9 instead of 25.1 tok/s, other text as before |
 | 2026-12-23 | Memory for long chats holds experts until a chat needs it | **Done**, merged into `main` 2026-12-23 | Writing after 300 tokens: Qwen4 77.7 → 82.0 tok/s, NemoChonk 44.4 → 47.2. Accuracy gates of both pass with a context of 65,536. New: `docs/MEMORY_INSTRUCTIONS.md` |
-| 2026-12-23 | Memory, second round | **Done**, merged into `main` 2026-12-23 | Qwen4 writes new text at 81 instead of 71 tok/s with an empty file cache. NemoChonk 46.9 → 48.6 tok/s after 300 tokens. 8 GiB less RAM for each. Chats with the same system prompt go on from it |
+| 2026-12-23 | Memory, second round | **Done**, merged into `main` 2026-12-23 | Qwen4 writes new text at 81 instead of 71 tok/s with an empty file cache. NemoChonk 46.9 → 48.6 tok/s after 300 tokens. 8 GiB less RAM for each with a context of 65,536. Chats with the same system prompt go on from it |
+| 2026-12-23 | Run scripts with a context of 262,144 tokens (Muse Glimmer 163,840) | **Done**, in `main` | After 300 to 8,000 tokens Qwen4 writes 72–80 and NemoChonk 44–48 tok/s, against 79–83 and 48–54 with 65,536. 8 GiB more RAM for each. The accuracy check on 24 prompts and the server check pass |
 
 ## Open issues / blockers (2026-12-23)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -810,3 +812,17 @@ The runs of 2026-12-22 wrote more slowly than those of 2026-12-20 (Qwen4 43 to 4
 - **Accuracy at 262,144:** Qwen4 top token 3,540 of 3,559 (99.4661%, limit 99%; 3,546 with 65,536), perplexity +0.0809%, all gates pass with the full check. With `--final`, which leaves out no proven ties, the worst cosine is under the limit at 262,144 (0.901) and at 65,536 (0.978) alike, all of it in one text. NemoChonk 3,306 of 3,306, +0.0062%, all gates pass. No slot has wrong bytes (5,309 and 3,217).
 - **Server:** `check_server.py` 44 of 44 on all three models with the new sizes.
 - **Not run:** a text longer than 100,000 tokens, and accuracy at such lengths.
+
+### All documents compared with the code again (2026-12-23)
+- **Asked for by the owner.** Branch `docs-2026-12-23`, from `main`. No model was run and the cards weren't used. Every `.md` file but the backups was read in full.
+- Documents checked against 7c23773bbb42e456ff430910cbc4008f9db4c379
+- **Run scripts:** `README.md`, `PROJECT.md`, `docs/MEMORY_INSTRUCTIONS.md` and `docs/FEASIBILITY.md` gave the speeds and the RAM of a context of 65,536 (Muse Glimmer 32,768) as those of the run scripts, which have had 262,144 (163,840) since `7c23773`. They now name the context with each number, from `docs/BENCHMARKS.md`. "8 GiB less RAM" from the second memory round only holds with 65,536: with 262,144 the P100 has no room for all experts of its blocks.
+- **`docs/SPEEDUPS.md`:** Tensor Cores for `Q4_K` and `Q5_K` experts were listed as open. They are built (`4a40c68`, `engine/gpu/shim/grouped.cu`). `IQ4_XS` and `Q6_K` experts still use FP32. `PROJECT.md` listed the same work as left.
+- **`docs/FEATURES.md`:** 4.11 is now "Partly" and 6.3 "Works", so 80 work, 8 partly and 212 are missing (counted from the tables).
+- **`docs/BUILD.md`:** the command given for `vmmprobe` didn't link. It needs `-lcuda` (compiled with it, and `farprobe` without). Added: the folders in `logs/` that the scripts expect, NemoChonk's tokenizer check, `RATTLE_PROFILE`, and five tools that no build command named.
+- **`docs/RATTLE_CHEATSHEET.md`:** what the engine compiles is now marked C. `TRUST.md` says which test programs are proved, and `SECURITY.md` which tool names are restricted.
+- **Dated notes** at the top of `docs/HOST_PROBE.md`, `docs/MISMATCH.md`, `docs/MISMATCH_MUSE_GLIMMER.md`, `docs/PERFORMANCE_PLAN.md` and `docs/KERNEL_PLAN.md`. Their text stays as it was.
+- **`tools/check_docs.py`** now also fails if a file in `docs/` is missing from the map in `AGENTS.md`.
+- **Checks:** `tools/check_docs.py` OK, `tools/check_ffi.py` 72 of 72.
+- **Not checked:** numbers of tests and times of builds (nothing was run again), what `docs/FEATURES.md` says about other engines, and most of its rows for missing features, which were only searched for in the code.
+- **Seen in the code, not changed:** `tools/build.sh`, `tools/dev.sh` and `tools/speed.sh` fail in a new checkout, since they don't make `logs/` and `logs/speed/`. The server ignores unknown fields of a request without a word, though the rule in `docs/FEATURES.md` is to refuse what isn't supported. The comment above `Allocation` in `engine/gpu/src/lib.rt` says that every address has allocated memory behind it, which isn't so for `Buffer::reserved`.

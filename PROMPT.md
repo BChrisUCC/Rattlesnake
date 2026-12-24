@@ -119,7 +119,7 @@ Two pluggable execution backends behind one dispatch interface, plus a hybrid pl
 
 1. **CPU SIMD backend (pure Rattle):**
    - Runtime `cpuid` dispatch: `AVX2 + FMA + F16C` (+ `AVX-VNNI` integer dot-product path when detected), with a scalar fallback.
-   - Hybrid-core-aware thread pool (P-cores first; tunable `--threads`, `--pin-pcores`).
+   - Hybrid-core-aware thread pool (P-cores first; tunable `--threads`, `--cores`).
    - Jobs: fallback execution, parallel execution of RAM-resident MoE experts while GPUs compute VRAM-resident experts, and orchestration of bounded disk reads where used.
 
 2. **CUDA 12.9 backend (minimal-TCB FFI shim):**

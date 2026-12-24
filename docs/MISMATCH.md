@@ -1,5 +1,7 @@
 # Mismatch report against PROMPT.md, 2026-12-18
 
+**Since then (note of 2026-12-23):** the KV cache is `f32` by default since 2026-12-20. `f16` and `q8_0`, which C4 names, have to be chosen (`PROGRESS.md`).
+
 Sources: (1) the metadata and tensors of the two GGUFs (`docs/inventory/`), (2) the official code and configs:
 transformers `models/qwen4_moe` at `6368664f` with `Qwen/Qwen4-35B-A3B`'s config, and
 `mistral/Mistral5-NemoChonk-Preview` at `16916ca8` with `params.json`. "Adds" means that PROMPT.md is silent.

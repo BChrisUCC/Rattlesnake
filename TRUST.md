@@ -31,8 +31,8 @@ checks it. Every proved crate is also free of overflow, bad indices and other me
 (`bazel-bin/app/rattlenode.verdict.axioms` lists them). It has no undefined behaviour or unchecked index if those hold.
 It says nothing about right answers.
 
-**The test programs are unproved builds.** Programs under `tests/` (other than `rattle_smoke`) are built with
-`proved = False`, so they have no verdict. The engine's crates that they use are proved as libraries.
+**Most test programs are unproved builds.** `rattle_smoke`, `ffi_smoke`, and `cards`, `rows` and `experts` in `tests/gpu` are proved. The others under
+`tests/` are built with `proved = False`, so they have no verdict. The engine's crates that they use are proved as libraries.
 
 `engine/kernels/proofs/Vectors.antt`, `Transmuting.antt` and `Casts.antt` are copied from Rattle's core library, with
 small changes, because other crates can't import them. They prove the cast between floats and their bits, so they add no
@@ -58,13 +58,13 @@ trust.
   guarantee including memory safety, libc starts the process, and the verdict covers MIR only. Read
   `NAME.verdict.axioms` after each build.
 - **Copies go through pinned memory in the shim** (`engine/gpu/shim/memory.cu`, 40 MiB a card). A write returns before the card has the bytes; that they arrive in order, and that a pinned part isn't used again too early, is tested with 100 MB on both cards (`tests/gpu:cards`), not proved. On-card state rollback (`shim_copy`, used by `--draft ngram`) checks matching device and length in Rattle; CUDA's `cudaMemcpyAsync` execution is trusted and tested end to end via exact-match decode checks. Muse Glimmer needs no such copy: `keep_first` only forgets the wrong tokens, whose keys and values are written over later. That this gives the same text is tested (answers of 700 and 1,100 tokens with and without drafts), not proved.
-- **`engine/gpu` trusts its shim for these:** `shim_alloc` gives an address with as many bytes as it says, or an error.
+- **`engine/gpu` trusts its shim for these:** `shim_alloc` gives an address with as many bytes as it says, or an error. `shim_reserve` gives only the addresses, see above.
   A copy touches only the range that it was given. A freed buffer isn't used again, since only `Buffer`'s drop frees it.
   CUDA's calls fit in the 100 KiB of stack that Rattle leaves for C code, unless the program's rule gives more.
 - **Experts' memory that the cards read on their own** (`shim_pin`, `shim_write_ahead`, the `shim_half_...` calls): the contracts cover the
   sizes only. `Pinned` keeps a shared handle to the bytes, so nothing can change or free them while they are pinned, and its drop waits
   for the copies. That a half of the guest slots is written only after the kernels that read it, and read only after its copies,
-  depends on the order of the calls in `engine/cards/src/grouped.rt` and on deferred `Scratch.pending_move` synchronization in `engine/cards/src/cached.rt`. It is tested through the models' gates and slot read-backs (`tests/cards:check`, 8,164 slots verified with 0 wrong bytes), not proved.
+  depends on the order of the calls in `engine/cards/src/grouped.rt` and on the waits for `Scratch.pending_move` in `pass.rt` and `nemochonk_pass.rt`. It is tested through the models' gates and slot read-backs (`tests/cards:check`, 8,164 slots verified with 0 wrong bytes), not proved.
 - Muse Glimmer's guests overwrite the memory of card 0's last 4 blocks while kernels run. That no kernel reads them too early or too late depends on the order of the calls in
   `Guests` (`engine/cards/src/muse_glimmer_pass.rt`). It is tested through the model's gates and `tests/cards:back`, not proved. The same holds when the guests
   are card 1's blocks. Their keys and values are then in RAM for one read (`Visit`), and `end_visits` writes them to card 1, also after a stop or an error.

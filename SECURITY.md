@@ -14,8 +14,8 @@
 - **Model files are untrusted input.** The parser refuses truncated, overlapping, out-of-range or oversized headers
   before it allocates, and names any unsupported quant type. Parsers get proofs and fuzzing.
 - **Chat input and tool payloads are untrusted text.** They must never turn into control tokens. Qwen4's official encoder and
-  NemoChonk's Tekken encoder separate control tokens from data, and Muse Glimmer's format breaks up `<|` in them as its template does; tool names are restricted to `[A-Za-z0-9_.-]{1,128}` and
-  duplicates are rejected; tool declarations, tool arguments, and tool results are parsed through the AnTT-proven
+  NemoChonk's Tekken encoder separate control tokens from data, and Muse Glimmer's format breaks up `<|` in them as its template does; the names of declared tools and in `tool_choice` are restricted to `[A-Za-z0-9_.-]{1,128}` and
+  duplicates are rejected (names in earlier calls aren't checked, and are written as data); tool declarations, tool arguments, and tool results are parsed through the AnTT-proven
   `engine/json` parser (nesting cap 64) and serialized as data text rather than control tokens.
   `strict: true` tool schemas are compiled through the AnTT-proven `engine/grammar` crate with hard caps (depth 32,
   nodes 4096, stack 64, cursors 64, branches 32; local `#/$defs/`/`#/definitions/` refs only, no remote `$ref`).

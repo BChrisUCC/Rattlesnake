@@ -40,6 +40,8 @@ Every user-visible, architectural, proof, or performance change **must** update 
 | `docs/MISMATCH.md`, `docs/MISMATCH_MUSE_GLIMMER.md` | Where the models differ from the specification | A model file changes, or a difference is found |
 | `docs/FEATURES.md` | Every feature of inference engines, which are here, and the order of work | A feature is added, refused or dropped |
 | `docs/BUILD.md` | Exact build, proof, and gate commands | A new test target, checker script (`tools/check_*.py`), or build flag is added |
+| `docs/FORMATS.md` | The block layouts of the weight formats | A weight format is added |
+| `docs/FEASIBILITY.md`, `docs/HOST_PROBE.md`, `docs/inventory/` | Records of a date: first estimates, the computer, the tensors of the model files (written by a tool) | Hardware or a model file changes. Otherwise only add a dated note |
 | `docs/RATTLE_CHEATSHEET.md` | Verified Rattle & AnTT syntax notes | New Rattle/AnTT patterns or workarounds are compiled (upgrade `D` entries to `C`) |
 
 *(Do **not** edit historical snapshot backups `*.bak-*`.)*

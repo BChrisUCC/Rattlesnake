@@ -2,7 +2,8 @@
 """Verify markdown documentation consistency across the Rattlesnake repository.
 
 Checks:
-1. Required markdown and AI rule/skill files exist and are non-empty.
+1. Required markdown and AI rule/skill files exist and are non-empty, and each
+   file in `docs/` is in the list here and in the map of `AGENTS.md`.
 2. Every crate directory under `engine/` is documented in both `PROJECT.md`
    ("The parts of the engine") and `TRUST.md` (verification table).
 3. `PROGRESS.md` keeps its required top-level sections in canonical order and
@@ -34,9 +35,14 @@ REQUIRED_FILES = [
     "docs/BENCHMARKS.md",
     "docs/BUILD.md",
     "docs/FEASIBILITY.md",
+    "docs/FEATURES.md",
     "docs/FORMATS.md",
     "docs/HOST_PROBE.md",
+    "docs/KERNEL_PLAN.md",
+    "docs/MEMORY_INSTRUCTIONS.md",
     "docs/MISMATCH.md",
+    "docs/MISMATCH_MUSE_GLIMMER.md",
+    "docs/PERFORMANCE_PLAN.md",
     "docs/RATTLE_CHEATSHEET.md",
     "docs/SPEEDUPS.md",
 ]
@@ -64,6 +70,14 @@ def check_required_files(errors: list[str]) -> None:
             fail(errors, f"missing required doc/rule file: {rel}")
         elif path.stat().st_size == 0:
             fail(errors, f"empty doc/rule file: {rel}")
+
+    agents_text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    for path in sorted((ROOT / "docs").glob("*.md")):
+        rel = f"docs/{path.name}"
+        if rel not in REQUIRED_FILES:
+            fail(errors, f"{rel} is missing from REQUIRED_FILES in tools/check_docs.py")
+        if f"`{rel}`" not in agents_text:
+            fail(errors, f"{rel} is missing from the documentation map in AGENTS.md")
 
     agents_size = (ROOT / "AGENTS.md").stat().st_size if (ROOT / "AGENTS.md").is_file() else 0
     if agents_size > 24_000:

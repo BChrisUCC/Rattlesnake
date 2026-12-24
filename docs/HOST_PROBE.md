@@ -1,5 +1,8 @@
 # Host probe, 2026-12-18
 
+**Since then (note of 2026-12-23):** the models are on the NVMe drive, `/mnt/Models/hub`, since 2026-12-20. More threads can help after all: Muse Glimmer's blocks on the
+processor took 224 ms with 16 threads and 254 with 8 (`PROGRESS.md`). Newer speeds of RAM, cards and drive are in `docs/MEMORY_INSTRUCTIONS.md`.
+
 ## Machine
 | Item | Value | Source |
 |---|---|---|

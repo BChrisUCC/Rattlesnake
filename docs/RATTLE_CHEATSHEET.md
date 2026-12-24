@@ -12,7 +12,7 @@ Our own compiled example is `tests/rattle_smoke`. Run `tools/check_rattle.sh` to
 | Recheck while editing | `bazel run //PACKAGE:NAME.dev -- --only PREFIX` (no verdict, skips tests) | same |C |
 | Tests | `bazel test //PACKAGE:NAME_test` | `rattle/README.md` |C |
 | Build without proofs | `build/rattle build --unproved --crate-name N --output OUT --library-crates core,os,access,heap,global,alloc,std C=PATH.rti... N=src/main.rt,core,std`. Also `-O3`, `--incremental`, `--watch` | `rattle/README.md`, "Building without proofs" |C |
-| Fast binary | in the rule: `o3 = True, whole_program = True` | `rattle/bazel/rules.bzl` | D |
+| Fast binary | in the rule: `o3 = True, whole_program = True` | `rattle/bazel/rules.bzl`, `app/BUILD.bazel` | C |
 | Check AnTT alone | `antt check src` (0 accepted, 1 refused, 2 wrong call, 3 limit). `--allow-holes FILE` while working, `--no-cache` for a full check | `skills/antt/SKILL.md`, `tools/check_antt.sh` | C |
 
 An unproved build checks **no** index, overflow or bounds, so even safe code can corrupt memory. Never ship or
@@ -28,9 +28,9 @@ BUILD.bazel                   load("@rattle//bazel:rules.bzl", "rattle_binary")
                               rattle_binary(name = "program", deps = ["@rattle//library/std"])
 ```
 Our own module needs `MODULE.bazel` with `bazel_dep(name = "rattle")` and a `local_path_override` to the `rattle/`
-folder (`rattle/tests/outside`). D
+folder (`rattle/tests/outside`, our `MODULE.bazel`). C
 
-## Language, where it differs from Rust (`rattle/docs/GUIDE.md`) D
+## Language, where it differs from Rust (`rattle/docs/GUIDE.md`) D, and C for `wrapping_add`, `#[derive(Drop)]` and `#![targets(..)]`
 - `+ - * / % << >> a[i] as` are proof goals and have **no run-time check**. Use `wrapping_add` and the like to opt out.
 - `f32`/`f64` operators must be proved not to give NaN. Use `MaybeNan<f32>` or `Simd` where NaN may occur.
 - Types are linear by default. Write `#[derive(Drop)]`, or `T: Drop` on a parameter.
@@ -41,7 +41,7 @@ folder (`rattle/tests/outside`). D
   scripts, a package manager, and in the standard library `mmap` and `io_uring`.
 - `thread_local!`, or a static like `AtomicUsize::new(0)`, needs `const_eval = True` in the rule. So does a constant of type `Duration`: keep a number and convert it where it is used (C).
 
-## Contracts (`rattle/docs/GUIDE.md`, `skills/rattle/SKILL.md`) D
+## Contracts (`rattle/docs/GUIDE.md`, `skills/rattle/SKILL.md`) C (`engine/tokenizer`, `engine/gguf`, `engine/files`), but D for `#[total]`, `prove!` and IO claims
 ```rattle
 #[total]
 pub fn max(x: u8, y: u8) -> u8
@@ -60,7 +60,7 @@ pub fn max(x: u8, y: u8) -> u8
 can promise nothing). `prove! { .. };` states a fact inside a body. Type invariants are `ghost name: { .. }` fields.
 IO claims use `requires io`, `always io`, `ensures io` (`rattle/tests/programs/cat/src/main.rt`).
 
-## Proof files C (`tests/rattle_smoke/proofs`, except the measure and the label)
+## Proof files C (`tests/rattle_smoke/proofs`, measures in `engine/gguf/proofs/Invariants.antt`)
 ```antt
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where          -- `mod invariants` in Invariants.antt
@@ -90,7 +90,7 @@ induction over lists with its recursive call given to `omega`. The checker is
 - `?name` is a hole. `_` is not.
 - Exit 3 (a limit) says nothing against the text.
 
-## SIMD (`rattle/library/core/src/simd`) D
+## SIMD (`rattle/library/core/src/simd`) D, and C for `from_slice`, `mul_add`, `reduce_sum`, `swizzle_dyn`, `load_or` and `simd_eq`
 `use core::simd::prelude::*;` gives `Simd<T, N>` with N a power of two up to 64, such as `u8x16`.
 `from_slice`, `splat`, `to_array`, `swizzle`, `swizzle_dyn`, `simd_eq`, `to_bitmask`, `cast`, `mul_add`,
 `reduce_sum`, `sqrt`, `exp`, `ln`, `load_or`, `gather_or`. Integer lanes wrap and float lanes may be NaN, with no goals.
@@ -123,18 +123,18 @@ asm fn name(to: &mut [u32], from: &[u32]) requires { .. } ensures { .. }
   (`rattle/compiler/backend/abi/ffi/README.md`, line 172). Such a binary has to be `proved = False`, and an unproved
   build runs the reference body. So `asm fn` kernels can't run in a binary that links CUDA.
 
-## Threads and atomics D
+## Threads and atomics C (`engine/cards`, `engine/math`), but D for `Leveled`
 `std::thread::join(|| .., || ..)` over disjoint slices is the cheapest to prove. `thread::spawn(f).join()`,
 `Mutex<T>` (may deadlock) and `Mutex<T, Leveled>` (proved not to). `Relaxed` acts like acquire or release.
 Example: `rattle/tests/programs/counter/src/main.rt`.
 
-## System calls (`rattle/library/std/src/os/linux.rt`) D
+## System calls (`rattle/library/std/src/os/linux.rt`) D, and C for `pread64`, `fadvise64` (`engine/files`) and sockets
 Wrapped: `openat`, `pread64`, `fstat`, `fadvise64`, `readahead`, `clock_gettime`, `sched_getaffinity`, sockets, `epoll_*`.
 **Refused on purpose** (`rattle/logic/linux/calls/src/Calls.antt`, `left_out`): `mmap`, `munmap`, `madvise`, `mlock`,
 `mprotect`, `clone`, `futex`, `sched_setaffinity`, `setrlimit`, `seccomp`, `kill`. The runtime makes some of these itself.
 The heap asks for huge pages for blocks that fill a 2 MiB segment (`rattle/library/heap/README.md`).
 
-## C and CUDA (`rattle/compiler/backend/abi/ffi/README.md`) D, and C where `tests/ffi_smoke` does it
+## C and CUDA (`rattle/compiler/backend/abi/ffi/README.md`) C (`tests/ffi_smoke`, `engine/gpu`)
 ```rattle
 unsafe extern "C" {
     #[link_name = "htons"]
@@ -175,4 +175,4 @@ Seen here (C):
 ## Samples built here, for copying from
 `tests/programs/cat` (IO contracts), `tests/programs/counter` (threads) and `examples/ray_tracer/lanes` (`Simd`) build with
 proofs. `tests/ffi/libc` and `tests/ffi/arguments` (C calls) pass their tests but are `proved = False`. A proved
-binary with a foreign axiom builds and runs (`tests/ffi_smoke`), and a C `cc_library` works as its `cc_deps`. All are under `rattle/`. Snippets above that are marked D are still only copied from the docs.
+binary with a foreign axiom builds and runs (`tests/ffi_smoke`), and a C `cc_library` works as its `cc_deps`. All are under `rattle/`. What is marked D above is still only copied from the docs.

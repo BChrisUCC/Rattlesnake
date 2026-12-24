@@ -1,6 +1,7 @@
 # Exact build commands
 
-Everything below was run on 2026-12-18 unless it says otherwise. Updated 2026-12-23 for v1.0, post-v1.0, and documentation checks.
+The probes, Rattle and CUDA sections were run on 2026-12-18. The others were added with the work they belong to, up to 2026-12-23. `PROGRESS.md` says what was run last and with what result.
+The scripts write to `logs/` and `logs/speed/`, which aren't in git: `mkdir -p logs/speed` once in a new checkout.
 
 ## Probes
 ```sh
@@ -12,10 +13,10 @@ python3 tools/probe/feasibility.py /tmp/qwen4.json qwen4
 
 ### Speed (2026-12-22)
 ```sh
-tools/speed.sh qwen4|nemochonk|muse LABEL                     # reads and writes with the run scripts' settings, BIN= for another build
+tools/speed.sh qwen4|nemochonk|muse LABEL                     # the run scripts' settings, but contexts of 65,536 (Muse Glimmer 32,768) unless --ctx-size N follows. BIN= for another build
 /usr/local/cuda-12.9/bin/nvcc -O3 -std=c++17 -fmad=false -Wno-deprecated-gpu-targets -ccbin /usr/bin/g++-14 \
   -gencode arch=compute_60,code=sm_60 -gencode arch=compute_86,code=sm_86 -Iengine/gpu/shim \
-  -o /tmp/copyload tools/probe/copyload.cu                    # expertprobe, deltaprobe and vmmprobe too
+  -o /tmp/copyload tools/probe/copyload.cu                    # expertprobe, deltaprobe and farprobe too, and vmmprobe with -lcuda at the end
 # The same command builds the kernel tests of 2026-12-22, which time new kernels beside the old ones and compare every bit. CARD is 0 or 1:
 #   rowprobe, attentionprobe, mixprobe [CARD]; smallprobe, copyprobe, lastprobe CARD; readerprobe CARD Q4_K|Q5_K|MXFP4 [EXPERTS_ON_THE_CARD]
 #   fewprobe [CARD]: Q4_K products of 2 to 16 vectors, with the bits of one vector at a time
@@ -60,7 +61,7 @@ python3 tools/check_ffi.py                       # 1:1 parameter count and type 
 python3 tools/check_docs.py                      # crate-table completeness, PROGRESS.md chronology, and cross-file markdown sync
 python3 tools/features_page.py OUT.html          # a page to search and filter from the tables of docs/FEATURES.md
 bazel-bin/tests/grammar/check                    # engine/grammar unit + negative/positive fuzz suite
-bazel-bin/tests/serve/tools                      # tool-call parser + json::parse_prefix unit + 20,000 fuzz inputs
+bazel-bin/tests/serve/tools                      # tool-call parser + json::parse_prefix unit + 10,000 random texts for each of the two parsers
 PY=ref/.venv/bin/python
 $PY tools/check_gguf.py bazel-bin/tests/gguf/dump bazel-bin/tests/gguf/fuzz 300000 QWEN4_SHARDS -- NEMOCHONK_SHARDS
 $PY tools/check_kernels.py bazel-bin/tests/kernels/rows [--speed] SHARDS
@@ -110,13 +111,13 @@ tools/capped.sh 20G tools/build.sh //engine/cards //tests/cards:all //tests/gpu:
 tools/write.sh tests/golden/greedy/ids 32 plan 0 0 512 4096 > logs/cards_written
 python3 tools/check_written.py logs/cards_written tests/golden/greedy/texts.json
 # How long each kernel takes: split, slots on card 0 and on card 1.
-tools/gpu_profile.sh 21 150 250
+tools/gpu_profile.sh 21 150 250   # with //tests/cards:write built and a text as token numbers in logs/one_ids
 ```
 
 The kernels alone, on card 0 or 1 (`DEVICE`). `SPLIT` stores Q8_0 as the engine does. `CLOSE` allows that several vectors at once
 round differently (by 1e-6 of the products' sizes), which the 3060 Ti's Tensor Cores, the P100's kernels for many vectors and for Q6_K, and the kernel for one vector and Q4_K need. `RATTLE_TENSOR=0` turns those off, in
 the engine too. `RATTLE_TILES=0` turns the kernels for many vectors off, and `1` uses them for small matrices too, for tests.
-`RATTLE_OVERLAP=0` makes the two cards take turns. `RATTLE_GUESTS=0` leaves each of Muse Glimmer's blocks where it is also while many tokens are read, and with all blocks on the cards `RATTLE_GUESTS=N` lets card 0 do N of card 1's then (9). `SCORES=FILE` lets `tests/cards:write` save the scores, to compare two runs, and
+`RATTLE_OVERLAP=0` makes the two cards take turns. `RATTLE_GUESTS=0` leaves each of Muse Glimmer's blocks where it is also while many tokens are read, and with all blocks on the cards `RATTLE_GUESTS=N` lets card 0 do N of card 1's then (9). `RATTLE_PROFILE=1` prints where Muse Glimmer's time goes. `SCORES=FILE` lets `tests/cards:write` save the scores, to compare two runs, and
 `BATCH` sets the batch of `tests/cards:check`:
 ```sh
 tools/build.sh //tests/gpu:rows //tests/gpu:experts
@@ -151,7 +152,7 @@ tools/capped.sh 57G python3 tools/check_features.py bazel-bin/app/rattlenode MOD
 tools/capped.sh 57G python3 tools/check_terminal.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf
 # Damaged requests, here 400 of them:
 tools/capped.sh 57G python3 tools/fuzz_server.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf 400
-# Suffix-lookup speculative decoding (Qwen4 reaches ~91 tok/s on verbatim repeats):
+# Suffix-lookup speculative decoding (Qwen4 wrote a verbatim repeat at 91.1 tok/s on 2026-12-20 and 98.3 on 2026-12-21):
 tools/capped.sh 28G python3 tools/check_server.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf --draft ngram --draft-k 4
 ```
 
@@ -209,6 +210,7 @@ tools/capped.sh 36G python3 tools/check_server.py bazel-bin/app/rattlenode "$MOD
 
 ## Other checks and tools
 ```sh
+$PY tools/check_tokenizer.py bazel-bin/tests/tokenizer/tokens NEMOCHONK_SHARD1 gguf  # NemoChonk's tokenizer
 $PY tools/check_chat_nemochonk.py bazel-bin/tests/chat/turns NEMOCHONK_SHARD1      # chat format against the GGUF's own template
 $PY tools/check_web.py bazel-bin/tests/web/web      # the readers of JSON and HTTP
 $PY tools/check_bad_models.py bazel-bin/app/rattlenode SHARD1 SHARD2 WORK_FOLDER   # damaged model files
@@ -220,6 +222,10 @@ ref/.venv/bin/python tools/make_classes.py       # writes engine/tokenizer/src/c
 ```
 `tools/explain_partings.py`, `explain_nemochonk.py`, `explain_kv.py` and `explain_kv_nemochonk.py` look for the reason where a run parts from the official code or
 from an FP32 cache. Each says at its top which folders it takes. `tools/serve.sh` is the common part of the three run scripts.
+
+Used once, for one question each: `tools/probe/router_margin.py` (how close a choice of experts was), `tools/probe/mxfp4_scales.py` (the scales in MXFP4 blocks),
+`tools/probe/compare_m0.py` (passes over Milestone 0's 26 tokens). `tools/reference/nemochonk_prompts.py MODEL_SHARD TEXT_FILE OUT.json` makes NemoChonk's prompts, and
+`tools/reference/muse_glimmer_ref.py --smoke MODEL.gguf` runs the reference for Muse Glimmer on one prompt.
 
 ## AnTT proof check
 ```sh

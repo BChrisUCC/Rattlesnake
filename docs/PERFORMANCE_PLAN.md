@@ -1,7 +1,8 @@
 # Performance plan (2026-12-22)
 
 **Finished.** The card kernels went on in `docs/KERNEL_PLAN.md`, and the newest speeds are in `docs/BENCHMARKS.md`. Muse Glimmer's numbers here are for its older `UD-Q6_K_XL` file.
-Its `UD-Q4_K_XL` file is on the NVMe drive (idea 9) and fits on the cards.
+Its `UD-Q4_K_XL` file is on the NVMe drive (idea 9) and fits on the cards. Idea 17 was built in another form on 2026-12-23: a mark where a prompt parts from an earlier one
+(`docs/SPEEDUPS.md`, 39). "The run scripts' settings" are those of that day, with the contexts in the table below.
 
 Where the time goes in each model, how fast it could be on this computer, and what to try, best value first. "Measured" means on this
 computer. "Estimate" is worked out from those measurements. Claims from papers are theirs, on their hardware.

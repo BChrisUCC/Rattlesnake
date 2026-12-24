@@ -1,7 +1,12 @@
 # Benchmarks (2026-12-19, updated 2026-12-23)
 
-The sections are in the order of their dates, and a later one replaces the speeds of an earlier one. The newest for writing with Qwen4 and NemoChonk are under
-"memory for long chats holds experts", for reading under "Qwen4 and NemoChonk read faster", and for Muse Glimmer under its `UD-Q4_K_XL` file.
+The sections are in the order of their dates, but for Muse Glimmer's two at the end, and a later one replaces the speeds of an earlier one.
+Since the evening of 2026-12-23 the run scripts have a context of 262,144 tokens, and 163,840 for Muse Glimmer. In all sections but "what a context of 262,144 tokens costs",
+"the run scripts' settings" are those of before: 65,536, and 32,768 for Muse Glimmer.
+
+- **Qwen4 and NemoChonk with the scripts of today:** "what a context of 262,144 tokens costs".
+- **The same with 65,536 tokens:** that section too. For writing, "second round" and "memory for long chats holds experts" have more runs, and for reading, "Qwen4 and NemoChonk read faster".
+- **Muse Glimmer:** the section on its `UD-Q4_K_XL` file, measured with 32,768. Its writing speed with larger contexts is under "what a context of 262,144 tokens costs".
 
 ## 2026-12-19, first table
 
@@ -224,7 +229,7 @@ The third answer is the same as with `"cache_prompt": false`, which reads the wh
 | RAM while running | 11.5 GiB | 19.6 GiB | 37.9 GiB | 46.2 GiB |
 
 The P100 no longer has room for all experts of its blocks then, so RAM holds them too. Muse Glimmer has no experts to give up: it writes 24.8 tok/s with 65,536, 24.5 with 131,072, 24.4 with 163,840, 24.3 with 180,224,
-16.6 with 196,608 and 11.3 with 262,144, where some blocks go to the processor. `run-muse-glimmer.sh` uses 163,840, the other two 262,144.
+16.6 with 196,608 and 11.3 with 262,144, where some blocks go to the processor. It reads a text of 300 tokens at 239 tok/s with 65,536, 224 with 131,072 and 217 with 163,840. `run-muse-glimmer.sh` uses 163,840, the other two 262,144.
 
 ## Muse Glimmer 1.5 (30B, `UD-Q4_K_XL`, 14.61 GiB) — 2026-12-22 and 2026-12-23
 
@@ -257,6 +262,8 @@ Loads in 3.4 s from the page cache, 2.9 s without borrowed blocks. Memory withou
 The `Q6_K_XL` file wrote 4.6 tok/s after 300 tokens on the same day and read about 114, since 9 of its blocks were on the processor.
 
 ## Muse Glimmer 1.5 (30B, `UD-Q6_K_XL`, 24.44 GiB) — 2026-12-21
+
+**Note (2026-12-23):** the run script has used the `UD-Q4_K_XL` file above since 2026-12-22, from the NVMe drive.
 
 Measured with `tools/capped.sh 36G` (`MemorySwapMax=0`, 16 P-core threads `--cores all-fast`):
 
