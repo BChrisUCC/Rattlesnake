@@ -1,0 +1,132 @@
+//! Proved CUDA FFI bindings for Muse Glimmer's drafter.
+
+use crate::layers::{fits1, fits2, fits3};
+use crate::{Buffer, Refused, started};
+
+mod shim {
+    use crate::Allocation;
+
+    unsafe extern "C" {
+        pub safe fn shim_draft_gather(
+            src: &Allocation, dst: &Allocation, n: u32, taps: u32, most: u32, hidden: u32,
+        ) -> u32
+            requires {
+                (dst.now.device ≡ src.now.device)
+                × ((taps * (most * hidden)) * 4 ≤ src.now.len)
+                × ((n * (taps * hidden)) * 4 ≤ dst.now.len)
+                × (n ≤ most)
+            };
+
+        pub safe fn shim_draft_turn(
+            x: &Allocation, w: &Allocation, w_off: u32, n: u32, heads: u32, size: u32, start: u32, eps: f32, base: f32,
+        ) -> u32
+            requires {
+                (w.now.device ≡ x.now.device)
+                × ((n * (heads * size)) * 4 ≤ x.now.len)
+                × ((w_off + size) * 4 ≤ w.now.len)
+            };
+
+        pub safe fn shim_draft_ring(
+            src: &Allocation, ring: &Allocation, n: u32, start: u32, width: u32, room: u32,
+        ) -> u32
+            requires {
+                (ring.now.device ≡ src.now.device)
+                × ((n * width) * 4 ≤ src.now.len)
+                × ((room * width) * 4 ≤ ring.now.len)
+                × (n ≤ room)
+            };
+
+        pub safe fn shim_draft_mix(
+            x: &Allocation, by: &Allocation, base: &Allocation, out: &Allocation, n: u32, groups: u32, size: u32, side: u32,
+        ) -> u32
+            requires {
+                (by.now.device ≡ x.now.device)
+                × (base.now.device ≡ x.now.device)
+                × (out.now.device ≡ x.now.device)
+                × ((n * (groups * size)) * 4 ≤ x.now.len)
+                × ((n * (4 * groups)) * 4 ≤ by.now.len)
+                × ((4 * (groups * size)) * 4 ≤ base.now.len)
+                × ((n * (groups * size)) * 4 ≤ out.now.len)
+            };
+
+        pub safe fn shim_draft_attend(
+            q: &Allocation, k: &Allocation, v: &Allocation, ring_k: &Allocation, ring_v: &Allocation, out: &Allocation,
+            n: u32, start: u32, first: u32, heads: u32, kv_heads: u32, size: u32, window: u32, room: u32,
+        ) -> u32
+            requires {
+                (k.now.device ≡ q.now.device)
+                × (v.now.device ≡ q.now.device)
+                × (ring_k.now.device ≡ q.now.device)
+                × (ring_v.now.device ≡ q.now.device)
+                × (out.now.device ≡ q.now.device)
+                × ((n * (heads * size)) * 4 ≤ q.now.len)
+                × ((n * (kv_heads * size)) * 4 ≤ k.now.len)
+                × ((n * (kv_heads * size)) * 4 ≤ v.now.len)
+                × ((room * (kv_heads * size)) * 4 ≤ ring_k.now.len)
+                × ((room * (kv_heads * size)) * 4 ≤ ring_v.now.len)
+                × ((n * (heads * size)) * 4 ≤ out.now.len)
+            };
+    }
+}
+
+/// Puts the states after several blocks, `taps` runs of `most` tokens in `src`, side by side for each of the first `n` tokens.
+pub fn gather(src: &Buffer, dst: &Buffer, n: u32, taps: u32, most: u32, hidden: u32) -> Result<(), Refused> {
+    let fits = fits3(&src.it, src.it.device, taps as u64, most as u64, hidden as u64)
+        && fits3(&dst.it, src.it.device, n as u64, taps as u64, hidden as u64)
+        && n <= most;
+    if !fits {
+        return Err(Refused::Place("draft_gather"));
+    }
+    started(shim::shim_draft_gather(&src.it, &dst.it, n, taps, most, hidden))
+}
+
+/// Normalizes the heads of queries or keys, and turns them by their places from `start` on.
+pub fn turn(x: &Buffer, w: &Buffer, w_off: u32, n: u32, heads: u32, size: u32, start: u32, eps: f32, base: f32) -> Result<(), Refused> {
+    let fits = fits3(&x.it, x.it.device, n as u64, heads as u64, size as u64)
+        && fits1(&w.it, x.it.device, (w_off as u64) + (size as u64));
+    if !fits {
+        return Err(Refused::Place("draft_turn"));
+    }
+    started(shim::shim_draft_turn(&x.it, &w.it, w_off, n, heads, size, start, eps, base))
+}
+
+/// Writes the rows of the tokens from `start` on to a ring of `room` rows.
+pub fn ring_write(src: &Buffer, ring: &Buffer, n: u32, start: u32, width: u32, room: u32) -> Result<(), Refused> {
+    let fits = fits2(&src.it, src.it.device, n as u64, width as u64)
+        && fits2(&ring.it, src.it.device, room as u64, width as u64)
+        && n <= room;
+    if !fits {
+        return Err(Refused::Place("draft_ring"));
+    }
+    started(shim::shim_draft_ring(&src.it, &ring.it, n, start, width, room))
+}
+
+/// Mixes each token with the one before. `side` is 0 for what goes into a layer, and 1 for what comes out of it.
+pub fn mix(x: &Buffer, by: &Buffer, base: &Buffer, out: &Buffer, n: u32, groups: u32, size: u32, side: u32) -> Result<(), Refused> {
+    let fits = fits3(&x.it, x.it.device, n as u64, groups as u64, size as u64)
+        && fits3(&by.it, x.it.device, n as u64, 4, groups as u64)
+        && fits3(&base.it, x.it.device, 4, groups as u64, size as u64)
+        && fits3(&out.it, x.it.device, n as u64, groups as u64, size as u64);
+    if !fits {
+        return Err(Refused::Place("draft_mix"));
+    }
+    started(shim::shim_draft_mix(&x.it, &by.it, &base.it, &out.it, n, groups, size, side))
+}
+
+/// Attention of `n` tokens from `start` on to each other and to those of the ring from `first` on.
+pub fn attend(
+    q: &Buffer, k: &Buffer, v: &Buffer, ring_k: &Buffer, ring_v: &Buffer, out: &Buffer,
+    n: u32, start: u32, first: u32, heads: u32, kv_heads: u32, size: u32, window: u32, room: u32,
+) -> Result<(), Refused> {
+    let on = q.it.device;
+    let fits = fits3(&q.it, on, n as u64, heads as u64, size as u64)
+        && fits3(&k.it, on, n as u64, kv_heads as u64, size as u64)
+        && fits3(&v.it, on, n as u64, kv_heads as u64, size as u64)
+        && fits3(&ring_k.it, on, room as u64, kv_heads as u64, size as u64)
+        && fits3(&ring_v.it, on, room as u64, kv_heads as u64, size as u64)
+        && fits3(&out.it, on, n as u64, heads as u64, size as u64);
+    if !fits {
+        return Err(Refused::Place("draft_attend"));
+    }
+    started(shim::shim_draft_attend(&q.it, &k.it, &v.it, &ring_k.it, &ring_v.it, &out.it, n, start, first, heads, kv_heads, size, window, room))
+}

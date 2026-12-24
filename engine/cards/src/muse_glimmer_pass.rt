@@ -7,6 +7,7 @@
 use crate::arrange::SPARE;
 use crate::block::{CardError, put};
 use crate::engine::{Counts, Engine, Place, Split};
+use crate::muse_drafter::{Drafter, MOST, Past, needs};
 use crate::room::{Room, Sizes, add_scores, get_floats, put_floats};
 use compute::{Matrix as CpuMatrix, Workers, factors};
 use gguf::Quant;
@@ -20,7 +21,7 @@ use muse_glimmer::{
 };
 use planner::Plan;
 use reuse::{Out, Saved};
-use shards::{Files, Trace};
+use shards::{Files, LoadError, Trace};
 use std::io;
 use std::sync::Arc;
 use std::time::Instant;
@@ -59,7 +60,7 @@ fn split_q8_0(bytes: &[u8], blocks: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-struct StagedMatrix {
+pub(crate) struct StagedMatrix {
     quant: Quant,
     is_split: bool,
     cols: u64,
@@ -74,7 +75,7 @@ struct StagedGpuBlock {
 }
 
 #[unconfined]
-fn stage_matrix(files: &Files, name: &str, cols: usize, rows: usize) -> Result<StagedMatrix, CardError> {
+pub(crate) fn stage_matrix(files: &Files, name: &str, cols: usize, rows: usize) -> Result<StagedMatrix, CardError> {
     let (quant, mut bytes) = files.packed(name, cols, rows, 1)?;
     let split = if quant == Quant::Q8_0 { split_q8_0(&bytes, cols / 32) } else { None };
     let is_split = split.is_some();
@@ -82,6 +83,17 @@ fn stage_matrix(files: &Files, name: &str, cols: usize, rows: usize) -> Result<S
         bytes = s;
     }
     Ok(StagedMatrix { quant, is_split, cols: cols as u64, rows: rows as u64, bytes })
+}
+
+/// Puts a matrix on a card, in a buffer of its own.
+#[unconfined]
+pub(crate) fn matrix_on(device: i32, staged: StagedMatrix) -> Result<GpuMatrix, CardError> {
+    let room = Arc::new(Buffer::new(device, staged.bytes.len() as u64)?);
+    if !room.write(0, &staged.bytes)? {
+        return Err(CardError::Place("a matrix"));
+    }
+    let matrix = GpuMatrix::new(room, 0, staged.quant, staged.cols, staged.rows);
+    (if staged.is_split { matrix.and_then(|x| x.is_split()) } else { matrix }).ok_or(CardError::Place("a matrix"))
 }
 
 /// The matrix that makes the scores, on a card, for models whose blocks all lie on cards.
@@ -101,15 +113,8 @@ impl Head {
 
     #[unconfined]
     fn load(files: &Files, config: &Config, device: i32, batch: usize, vocabulary: usize) -> Result<Head, CardError> {
-        let staged = stage_matrix(files, "output.weight", config.hidden, vocabulary)?;
-        let room = Arc::new(Buffer::new(device, staged.bytes.len() as u64)?);
-        if !room.write(0, &staged.bytes)? {
-            return Err(CardError::Place("output matrix"));
-        }
-        let output = GpuMatrix::new(room, 0, staged.quant, staged.cols, staged.rows);
-        let output = (if staged.is_split { output.and_then(|x| x.is_split()) } else { output }).ok_or(CardError::Place("output matrix"))?;
         Ok(Head {
-            output,
+            output: matrix_on(device, stage_matrix(files, "output.weight", config.hidden, vocabulary)?)?,
             x: Buffer::floats(device, (batch * config.hidden) as u64)?,
             scores: Buffer::floats(device, (AT_ONCE as usize * vocabulary) as u64)?,
         })
@@ -570,6 +575,8 @@ pub struct MuseGlimmerSequence {
     /// The token at the start of the windowed blocks' memory on the cards.
     base: usize,
     states: Vec<BlockState>,
+    /// What the drafter remembers, if there is one. Texts that come back from RAM or the disk don't have it, and it grows again with the next tokens.
+    past: Option<Past>,
     /// While tokens are read with borrowed blocks: their keys and values, in the order of the guests. What the second card has of them is old then.
     visits: Vec<Visit>,
 }
@@ -667,10 +674,13 @@ pub struct MuseGlimmer {
     guests: Option<Guests>,
     /// Hidden states of the next batch on their way between the cards.
     next: Vec<f32>,
+    drafter: Option<Drafter>,
+    /// The output matrix's scores for a draft.
+    guesses: Vec<f32>,
 }
 
 #[unconfined]
-fn weight_bytes(files: &Files, wanted: impl Fn(&[u8]) -> bool) -> u64 {
+pub(crate) fn weight_bytes(files: &Files, wanted: impl Fn(&[u8]) -> bool) -> u64 {
     let mut total = 0u64;
     for header in files.headers() {
         for tensor in header.tensors() {
@@ -742,6 +752,7 @@ impl MuseGlimmer {
     /// Forgets the tokens from `tokens` on.
     fn cut(&self, sequence: &mut MuseGlimmerSequence, tokens: usize) {
         sequence.tokens = tokens;
+        if let Some(past) = &mut sequence.past { past.cut(tokens); }
         for state in &mut sequence.states {
             if let BlockState::Cpu(cpu_st) = state {
                 if tokens <= cpu_st.tokens {
@@ -844,11 +855,11 @@ impl MuseGlimmer {
 
     /// Where the hidden states of a batch are when a run of blocks starts and ends: on a card, or for -1 in `room.found`.
     /// Runs `blocks` for the `n` tokens from `start_pos` on. With `visit`, the processor's blocks are guests on a card, and the
-    /// first of them come as soon as the blocks that lend their memory have run.
+    /// first of them come as soon as the blocks that lend their memory have run. With `taps`, the drafter keeps what it wants to see in that set.
     #[unconfined]
     fn run_blocks(
         &mut self, workers: &mut Workers, sequence: &mut MuseGlimmerSequence, blocks: std::ops::Range<usize>, n: usize, start_pos: usize,
-        visit: bool, on_device: &mut i32, times: &mut Times, trace: &mut impl Trace,
+        visit: bool, taps: Option<usize>, on_device: &mut i32, times: &mut Times, trace: &mut impl Trace,
     ) -> Result<(), CardError> {
         let prof = times.on;
         let hidden = self.config.hidden;
@@ -858,6 +869,7 @@ impl MuseGlimmer {
             if visit {
                 if let Some(i) = sequence.visits.iter().position(|it| it.number == number) {
                     self.run_visit(&mut sequence.visits, i, n, start_pos, *on_device, times, trace)?;
+                    self.tap(number, taps, n, *on_device)?;
                     continue;
                 }
             }
@@ -988,8 +1000,20 @@ impl MuseGlimmer {
                 }
                 _ => panic!("mismatched block placement and state"),
             }
+            self.tap(number, taps, n, *on_device)?;
         }
         Ok(())
+    }
+
+    /// Keeps what came out of a block for the drafter, if it wants to see that. The states are on a card, or for -1 in `room.found`.
+    #[unconfined]
+    fn tap(&mut self, block: usize, taps: Option<usize>, n: usize, on_device: i32) -> Result<(), CardError> {
+        let (Some(set), Some(drafter)) = (taps, &mut self.drafter) else { return Ok(()) };
+        let Some(tap) = drafter.tap_after(block) else { return Ok(()) };
+        match self.scratches.iter().find(|s| s.device == on_device) {
+            Some(s) => drafter.keep(set, tap, &s.hidden, n),
+            None => drafter.keep_floats(set, tap, &self.room.found[..n * self.config.hidden]),
+        }
     }
 
     /// The first card gets its lent blocks back, if it has done borrowed ones, and nothing else has to go there soon.
@@ -1055,6 +1079,10 @@ impl MuseGlimmer {
         let room = kv_room_windowed(&self.config, self.context);
         let ends = self.two_parts(borrowing);
         let mut ahead = false;
+        // The drafter only sees the last tokens. The cards may work on two batches at once, so each second one has a set of its own.
+        let window = self.drafter.as_ref().map_or(0, |drafter| drafter.window());
+        let taps = |chunk: usize| if tokens.len() < ((chunk + 1) * self.batch).saturating_add(window) && window > 0 { Some(chunk % 2) } else { None };
+        let taps: Vec<Option<usize>> = (0..total_chunks).map(taps).collect();
         for (chunk_idx, &part) in parts.iter().enumerate() {
             if trace.stops() { return Err(CardError::Stopped); }
             let t_chunk = Instant::now();
@@ -1086,13 +1114,13 @@ impl MuseGlimmer {
             if let (Some((first, second)), Some(next)) = (ends, parts.get(chunk_idx + 1)) {
                 let after = start_pos + n;
                 if n >= least && next.len() >= least && !trace.watches() && after - sequence.base + next.len() <= room {
-                    self.run_blocks(workers, sequence, done..second, n, start_pos, borrowing, &mut on_device, &mut times, trace)?;
+                    self.run_blocks(workers, sequence, done..second, n, start_pos, borrowing, taps[chunk_idx], &mut on_device, &mut times, trace)?;
                     done = second;
                     let other = on_device;
                     self.embed(next)?;
                     let mut next_on = -1i32;
                     let visit = borrowing || next.len() >= from;
-                    self.run_blocks(workers, sequence, 0..first, next.len(), after, visit, &mut next_on, &mut times, trace)?;
+                    self.run_blocks(workers, sequence, 0..first, next.len(), after, visit, taps[chunk_idx + 1], &mut next_on, &mut times, trace)?;
                     self.fetch_hidden(next.len(), &mut next_on, &mut times)?;
                     if chunk_idx + 2 == total_chunks {
                         self.return_borrowed()?;
@@ -1103,11 +1131,11 @@ impl MuseGlimmer {
                     let s = self.scratches.iter_mut().find(|s| s.device == other).unwrap();
                     put_floats(&mut s.hidden, &self.next, &mut self.room.bytes)?;
                     let mut next_on = other;
-                    self.run_blocks(workers, sequence, first..second, next.len(), after, visit, &mut next_on, &mut times, trace)?;
+                    self.run_blocks(workers, sequence, first..second, next.len(), after, visit, taps[chunk_idx + 1], &mut next_on, &mut times, trace)?;
                     ahead = true;
                 }
             }
-            self.run_blocks(workers, sequence, done..self.config.blocks, n, start_pos, borrowing || n >= from, &mut on_device, &mut times, trace)?;
+            self.run_blocks(workers, sequence, done..self.config.blocks, n, start_pos, borrowing || n >= from, taps[chunk_idx], &mut on_device, &mut times, trace)?;
             if !ahead {
                 self.return_borrowed()?;
             }
@@ -1135,6 +1163,10 @@ impl MuseGlimmer {
                     self.room.scores.extend_from_slice(&workers.multiply(output, &factors(last, hidden)));
                 }
                 finish_logits(&mut self.room.scores[made..], self.config.logit_scale, self.config.softcap);
+            }
+            // The card does this while the next token is chosen.
+            if let (Some(set), Some(drafter), Some(past)) = (taps[chunk_idx], &mut self.drafter, &mut sequence.past) {
+                drafter.learn(past, set, n, start_pos)?;
             }
             if prof && (n > 1 || start_pos < 53 || start_pos % 8 == 0) {
                 let ms_cpu = times.cpu_attn + times.cpu_ffn + times.cpu_norm;
@@ -1187,6 +1219,13 @@ impl Engine for MuseGlimmer {
     fn open(
         paths: &[String], split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64,
     ) -> Result<(MuseGlimmer, Option<Plan>), CardError> {
+        MuseGlimmer::open_drafting(paths, None, split, batch, context, kept, ram)
+    }
+
+    #[unconfined]
+    fn open_drafting(
+        paths: &[String], drafter: Option<&str>, split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64,
+    ) -> Result<(MuseGlimmer, Option<Plan>), CardError> {
         if kept != [Kept::F32; 2] {
             return Err(CardError::Place("Muse Glimmer currently requires F32 KV cache"));
         }
@@ -1210,6 +1249,21 @@ impl Engine for MuseGlimmer {
             if let Some(card) = cards.iter().find(|c| c.device == dev) {
                 let usable = card.free.saturating_sub(spare + scratch_bytes);
                 free_vram.push((dev, usable));
+            }
+        }
+
+        // The drafter lies on the last card, beside the output matrix, and takes its part of the memory first.
+        let drafter = match drafter { Some(path) => Some(Files::open(&[String::from(path)])?), None => None };
+        let drafts_on = match std::env::var("RATTLE_DRAFTER_CARD").ok().and_then(|value| value.parse().ok()) {
+            Some(device) if devices.contains(&device) => device,
+            _ => devices.last().copied().unwrap_or(-1),
+        };
+        if let Some(files) = &drafter {
+            let (own, other) = needs(files, batch)?;
+            for (device, usable) in &mut free_vram {
+                let wanted = if *device == drafts_on { own } else { other };
+                if *usable < wanted { return Err(CardError::Place("no room for the drafter on the cards")); }
+                *usable -= wanted;
             }
         }
 
@@ -1376,10 +1430,12 @@ impl Engine for MuseGlimmer {
             })
         };
 
-        let (r_gpu0, r_gpu1, r_other, r_cpu, r_pinned, r_head) = std::thread::scope(|s| {
+        let away = devices.iter().copied().find(|&device| device != drafts_on);
+        let (r_gpu0, r_gpu1, r_other, r_cpu, r_pinned, r_head, r_drafter) = std::thread::scope(|s| {
             let cfg_ref = &config;
             let files_ref = &files;
             let hh = s.spawn(move || head_on.map(|dev| Head::load(files_ref, cfg_ref, dev, batch, vocabulary)).transpose());
+            let hd = s.spawn(move || drafter.map(|files| Drafter::load(files, drafts_on, away, batch)).transpose());
             let h0 = s.spawn(|| load_gpu_pipelined(0, gpu0_ids));
             let h1 = s.spawn(|| load_gpu_pipelined(1, gpu1_ids));
             let ho = s.spawn(move || -> Result<Vec<(usize, PlacedBlock)>, CardError> {
@@ -1412,12 +1468,14 @@ impl Engine for MuseGlimmer {
                 let mine = one();
                 (mine, other.join().unwrap())
             });
-            (h0.join().unwrap(), h1.join().unwrap(), ho.join().unwrap(), hc.join().unwrap(), pinned, hh.join().unwrap())
+            (h0.join().unwrap(), h1.join().unwrap(), ho.join().unwrap(), hc.join().unwrap(), pinned, hh.join().unwrap(), hd.join().unwrap())
         });
         let (v0, t_gpu0, st0, up0) = r_gpu0?;
         let (v1, t_gpu1, st1, up1) = r_gpu1?;
         let vo = r_other?;
         let head = r_head?;
+        let drafter = r_drafter?;
+        if drafter.as_ref().is_some_and(|drafter| !drafter.fits(config.hidden, config.blocks, vocabulary)) { return Err(CardError::Load(LoadError::WrongModel)); }
         let (vc, t_cpu) = r_cpu?;
 
         let mut slots: Vec<Option<PlacedBlock>> = (0..config.blocks).map(|_| None).collect();
@@ -1473,6 +1531,8 @@ impl Engine for MuseGlimmer {
                 crossing,
                 guests,
                 next: Vec::new(),
+                drafter,
+                guesses: Vec::new(),
             },
             None,
         ))
@@ -1503,7 +1563,8 @@ impl Engine for MuseGlimmer {
                 states.push(BlockState::Cpu(AttentionState::new(&self.config, self.context)));
             }
         }
-        Ok(MuseGlimmerSequence { tokens: 0, base: 0, states, visits: Vec::new() })
+        let past = match &self.drafter { Some(drafter) => Some(drafter.past()?), None => None };
+        Ok(MuseGlimmerSequence { tokens: 0, base: 0, states, past, visits: Vec::new() })
     }
 
     #[unconfined]
@@ -1583,6 +1644,7 @@ impl Engine for MuseGlimmer {
     #[unconfined]
     fn put_back(&mut self, sequence: &mut MuseGlimmerSequence, copy: &MuseGlimmerCopy) -> Result<(), CardError> {
         sequence.tokens = copy.tokens;
+        if let Some(past) = &mut sequence.past { past.cut(0); }
         for (idx, state) in sequence.states.iter_mut().enumerate() {
             match state {
                 BlockState::Gpu(kv) => {
@@ -1650,6 +1712,38 @@ impl Engine for MuseGlimmer {
         // Also after a stop or an error: the text may go on from the tokens that were read.
         let ended = self.end_visits(sequence);
         read.and(ended)
+    }
+
+    fn has_drafter(&self) -> bool { self.drafter.is_some() }
+
+    #[unconfined]
+    fn draft(
+        &mut self, workers: &mut Workers, sequence: &MuseGlimmerSequence, last: u32, most: usize, out: &mut Vec<u32>, chances: &mut Vec<f32>,
+    ) -> Result<(), CardError> {
+        out.clear();
+        chances.clear();
+        let hidden = self.config.hidden;
+        let (Some(drafter), Some(past)) = (&mut self.drafter, &sequence.past) else { return Ok(()) };
+        let count = most.min(MOST).min(self.context.saturating_sub(sequence.tokens + 1));
+        if count == 0 || !past.ready(sequence.tokens) { return Ok(()); }
+        self.room.rows.clear();
+        self.room.rows.push(last as u64);
+        self.room.rows.resize(count + 1, drafter.mask() as u64);
+        self.room.found.clear();
+        // Unlike the big model's own, these embeddings have no norm.
+        self.files.add_rows("token_embd.weight", hidden, &self.room.rows, &mut self.room.bytes, &mut self.room.found)?;
+        drafter.guess(past, &self.room.found)?;
+        self.room.x.clear();
+        drafter.states(count + 1, &mut self.room.x)?;
+        self.guesses.clear();
+        let states = &self.room.x[hidden..];
+        if let Some(head) = &mut self.head {
+            put_floats(&mut head.x, states, &mut self.room.bytes)?;
+            add_scores(&head.output, &head.x, count, count, hidden, self.vocabulary, &mut head.scores, &mut self.guesses, &mut self.room.bytes)?;
+        } else if let Some(output) = &self.output {
+            self.guesses.extend_from_slice(&workers.multiply(output, &factors(states, hidden)));
+        }
+        drafter.choose(last, &self.guesses, self.vocabulary, out, chances)
     }
 
     #[unconfined]

@@ -1,0 +1,403 @@
+#![dialect(Rust)]
+//! Muse Glimmer's drafter: a small model with 5 blocks that guesses the next tokens from the big model's hidden states, all of them in one pass.
+//! It is a DFlash2 model. What it computes follows llama.cpp's `dflash.cpp`, `dflash2.cpp` and `speculative.cpp` (MIT licence, Copyright (c) 2023-2026
+//! The ggml authors). It has no embeddings and no output matrix of its own, and takes the big model's.
+
+use crate::block::{CardError, bytes_of, put};
+use crate::muse_glimmer_pass::{matrix_on, stage_matrix, weight_bytes};
+use crate::room::{add_floats, put_floats};
+use gguf::Gguf;
+use gpu::{Buffer, Matrix, layers, muse_draft as kernels, muse_glimmer as shared};
+use shards::{Files, LoadError};
+
+/// The most tokens that one pass drafts.
+pub(crate) const MOST: usize = 8;
+/// What of the big model's hidden states a block remembers, in tokens beyond the window. So many can be taken back without a loss.
+const BEYOND: usize = 64;
+
+struct Shape {
+    blocks: usize,
+    hidden: usize,
+    ffn_size: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_size: usize,
+    epsilon: f32,
+    rope_base: f32,
+    window: usize,
+    /// Runs of so many numbers share what mixes a token with the one before.
+    group: usize,
+    rank: usize,
+    choices: usize,
+    /// It sees the hidden states that go into these blocks of the big model.
+    taps: Vec<usize>,
+    /// Stands for a token that isn't known yet.
+    mask: u32,
+}
+
+impl Shape {
+    fn read(file: &Gguf) -> Option<Shape> {
+        match file.text(b"general.architecture") {
+            Some(span) if file.bytes(span) == b"dflash" => {}
+            _ => return None,
+        }
+        let size = |key: &str| file.number(format!("dflash.{key}").as_bytes()).filter(|&value| value > 0 && value <= 1 << 20).map(|value| value as usize);
+        let taps = file.words(b"dflash.target_layers")?.into_iter().map(|tap| tap as usize).collect::<Vec<usize>>();
+        let shape = Shape {
+            blocks: size("block_count")?,
+            hidden: size("embedding_length")?,
+            ffn_size: size("feed_forward_length")?,
+            heads: size("attention.head_count")?,
+            kv_heads: size("attention.head_count_kv")?,
+            head_size: size("attention.key_length")?,
+            epsilon: file.float(b"dflash.attention.layer_norm_rms_epsilon")?,
+            rope_base: file.float(b"dflash.rope.freq_base")?,
+            window: size("attention.sliding_window")?,
+            group: size("conv_group_size")?,
+            rank: size("selector_rank")?,
+            choices: size("selector_top_k")?,
+            taps,
+            mask: file.number(b"tokenizer.ggml.mask_token_id")? as u32,
+        };
+        // The kernels mix a token with one other, and a block has to see all of a draft.
+        let fits = size("conv_kernel_size")? == 2 && size("attention.value_length")? == shape.head_size && shape.heads % shape.kv_heads == 0
+            && shape.hidden % shape.group == 0 && size("block_size")? > MOST && !shape.taps.is_empty() && shape.taps.windows(2).all(|two| two[0] < two[1]) && shape.taps[0] > 0;
+        if fits { Some(shape) } else { None }
+    }
+
+    fn ring(&self) -> usize { self.window + BEYOND }
+    fn kv_width(&self) -> usize { self.kv_heads * self.head_size }
+    fn q_width(&self) -> usize { self.heads * self.head_size }
+}
+
+struct Block {
+    attn_mix: Matrix,
+    q: Matrix,
+    k: Matrix,
+    v: Matrix,
+    output: Matrix,
+    ffn_mix: Matrix,
+    gate: Matrix,
+    up: Matrix,
+    down: Matrix,
+    attn_base: Buffer,
+    ffn_base: Buffer,
+}
+
+/// What a text's drafts need of its earlier tokens: for each block the keys and values, in rings. Token `t` is at `t % ring`.
+pub(crate) struct Past {
+    rings: Vec<(Buffer, Buffer)>,
+    /// The tokens that are there, up to `end`.
+    first: usize,
+    end: usize,
+}
+
+impl Past {
+    /// Whether a draft can go on after so many tokens.
+    pub fn ready(&self, tokens: usize) -> bool { self.end == tokens && self.first < self.end }
+
+    /// Forgets the tokens from `tokens` on.
+    pub fn cut(&mut self, tokens: usize) {
+        self.end = self.end.min(tokens);
+        self.first = self.first.min(self.end);
+    }
+}
+
+/// Where the hidden states before a block of the big model are.
+#[derive(Clone, Copy, PartialEq)]
+enum Tapped {
+    Nowhere,
+    /// Already with the drafter.
+    Here,
+    /// On the big model's other card.
+    Away,
+}
+
+pub(crate) struct Drafter {
+    files: Files,
+    shape: Shape,
+    pub device: i32,
+    batch: usize,
+    blocks: Vec<Block>,
+    /// For each block the norms before attention and the FFN and those of queries and keys. Then the one after `join`, and the last one.
+    norms: Buffer,
+    join: Matrix,
+    gates: Matrix,
+    /// The big model's hidden states of a batch, for each tap `batch` rows. There are two, since both cards may work on a batch of their own.
+    taps: [Buffer; 2],
+    /// The same on the other card.
+    away: Option<[Buffer; 2]>,
+    tapped: [Vec<Tapped>; 2],
+    wide: Buffer,
+    hidden: Buffer,
+    sum: Buffer,
+    normed: Buffer,
+    mixed: Buffer,
+    by: Buffer,
+    q: Buffer,
+    k: Buffer,
+    v: Buffer,
+    seen: Buffer,
+    gate: Buffer,
+    up: Buffer,
+    gated: Buffer,
+    bytes: Vec<u8>,
+    rows: Vec<f32>,
+    /// For each drafted token the likeliest ones, and their scores.
+    best: Vec<(u32, f32)>,
+}
+
+/// Bytes on the drafter's card and on the other one, with what one text needs.
+#[unconfined]
+pub(crate) fn needs(files: &Files, batch: usize) -> Result<(u64, u64), CardError> {
+    let shape = Shape::read(files.header()).ok_or(CardError::Load(LoadError::WrongModel))?;
+    let weights = weight_bytes(files, |name| !name.starts_with(b"selector_predecessor") && !name.starts_with(b"selector_successor"));
+    let taps = 2 * batch * shape.taps.len() * shape.hidden * 4;
+    let rows = batch * (shape.taps.len() * shape.hidden + 2 * shape.hidden + 2 * shape.kv_width())
+        + (MOST + 1) * (2 * shape.hidden + 4 * shape.hidden / shape.group + 2 * shape.q_width() + 2 * shape.ffn_size + shape.rank);
+    let rings = shape.blocks * 2 * shape.ring() * shape.kv_width() * 4;
+    // CUDA gives whole pieces of 2 MiB for large buffers.
+    Ok((weights + (taps + rows * 4 + rings) as u64 + (48 << 20), taps as u64 + (4 << 20)))
+}
+
+impl Drafter {
+    #[unconfined]
+    pub fn load(files: Files, device: i32, other: Option<i32>, batch: usize) -> Result<Drafter, CardError> {
+        let shape = Shape::read(files.header()).ok_or(CardError::Load(LoadError::WrongModel))?;
+        let (hidden, q_width, kv_width, taps) = (shape.hidden, shape.q_width(), shape.kv_width(), shape.taps.len());
+        let mixes = 4 * hidden / shape.group;
+        let matrix = |name: &str, columns: usize, rows: usize| -> Result<Matrix, CardError> { matrix_on(device, stage_matrix(&files, name, columns, rows)?) };
+        let base = |name: &str| -> Result<Buffer, CardError> {
+            let (quant, bytes) = files.packed(name, hidden, 2, 2)?;
+            let buffer = Buffer::floats(device, (4 * hidden) as u64)?;
+            if quant != gguf::Quant::F32 || !buffer.write(0, &bytes)? { return Err(CardError::Place("a drafter's mix")); }
+            Ok(buffer)
+        };
+        let (mut blocks, mut norms) = (Vec::new(), Vec::new());
+        for number in 0..shape.blocks {
+            let b = format!("blk.{number}.");
+            for (name, size) in [("attn_norm", hidden), ("ffn_norm", hidden), ("attn_q_norm", shape.head_size), ("attn_k_norm", shape.head_size)] {
+                norms.extend_from_slice(&files.numbers(&format!("{b}{name}.weight"), size, 1)?);
+            }
+            blocks.push(Block {
+                attn_mix: matrix(&format!("{b}attn_conv_proj.weight"), hidden, mixes)?,
+                q: matrix(&format!("{b}attn_q.weight"), hidden, q_width)?,
+                k: matrix(&format!("{b}attn_k.weight"), hidden, kv_width)?,
+                v: matrix(&format!("{b}attn_v.weight"), hidden, kv_width)?,
+                output: matrix(&format!("{b}attn_output.weight"), q_width, hidden)?,
+                ffn_mix: matrix(&format!("{b}ffn_conv_proj.weight"), hidden, mixes)?,
+                gate: matrix(&format!("{b}ffn_gate.weight"), hidden, shape.ffn_size)?,
+                up: matrix(&format!("{b}ffn_up.weight"), hidden, shape.ffn_size)?,
+                down: matrix(&format!("{b}ffn_down.weight"), shape.ffn_size, hidden)?,
+                attn_base: base(&format!("{b}attn_conv_base"))?,
+                ffn_base: base(&format!("{b}ffn_conv_base"))?,
+            });
+        }
+        norms.extend_from_slice(&files.numbers("enc.output_norm.weight", hidden, 1)?);
+        norms.extend_from_slice(&files.numbers("output_norm.weight", hidden, 1)?);
+        let mut all = Buffer::floats(device, norms.len() as u64)?;
+        put(&mut all, &norms)?;
+        let join = matrix("fc.weight", taps * hidden, hidden)?;
+        let gates = matrix("selector_hidden.weight", hidden, shape.rank)?;
+        let floats = |count: usize| Buffer::floats(device, count as u64);
+        let pair = |device: i32| -> Result<[Buffer; 2], CardError> {
+            let size = (taps * batch * hidden) as u64;
+            Ok([Buffer::floats(device, size)?, Buffer::floats(device, size)?])
+        };
+        let few = MOST + 1;
+        Ok(Drafter {
+            taps: pair(device)?,
+            away: match other { Some(other) => Some(pair(other)?), None => None },
+            tapped: [vec![Tapped::Nowhere; taps], vec![Tapped::Nowhere; taps]],
+            wide: floats(batch * taps * hidden)?,
+            hidden: floats(few * hidden)?,
+            sum: floats(batch.max(few) * hidden)?,
+            normed: floats(batch.max(few) * hidden)?,
+            mixed: floats(few * hidden)?,
+            by: floats(few * mixes)?,
+            q: floats(few * q_width)?,
+            k: floats(batch.max(few) * kv_width)?,
+            v: floats(batch.max(few) * kv_width)?,
+            seen: floats(few * q_width)?,
+            gate: floats(few * shape.ffn_size)?,
+            up: floats(few * shape.ffn_size)?,
+            gated: floats(few * shape.rank)?,
+            norms: all,
+            bytes: Vec::new(),
+            rows: Vec::new(),
+            best: Vec::new(),
+            files, shape, device, batch, blocks, join, gates,
+        })
+    }
+
+    pub fn fits(&self, hidden: usize, blocks: usize, vocabulary: usize) -> bool {
+        self.shape.hidden == hidden && self.shape.taps.iter().all(|&tap| tap < blocks) && (self.shape.mask as usize) < vocabulary && self.shape.choices <= vocabulary
+    }
+
+    pub fn mask(&self) -> u32 { self.shape.mask }
+    pub fn window(&self) -> usize { self.shape.window }
+
+    #[unconfined]
+    pub fn past(&self) -> Result<Past, CardError> {
+        let size = (self.shape.ring() * self.shape.kv_width()) as u64;
+        let mut rings = Vec::with_capacity(self.shape.blocks);
+        for _ in 0..self.shape.blocks { rings.push((Buffer::floats(self.device, size)?, Buffer::floats(self.device, size)?)); }
+        Ok(Past { rings, first: 0, end: 0 })
+    }
+
+    /// Which tap sees what comes out of a block of the big model.
+    pub fn tap_after(&self, block: usize) -> Option<usize> {
+        self.shape.taps.iter().position(|&tap| tap == block + 1)
+    }
+
+    /// Keeps the first `n` rows of `from`, on whichever card they are.
+    #[unconfined]
+    pub fn keep(&mut self, set: usize, tap: usize, from: &Buffer, n: usize) -> Result<(), CardError> {
+        let here = from.device() == self.device;
+        let to = if here { &self.taps[set] } else {
+            match &self.away { Some(away) => &away[set], None => return Err(CardError::Place("a tap on another card")) }
+        };
+        shared::kv_write(from, to, n as u32, (tap * self.batch) as u32, self.shape.hidden as u32, (self.shape.taps.len() * self.batch) as u32)?;
+        self.tapped[set][tap] = if here { Tapped::Here } else { Tapped::Away };
+        Ok(())
+    }
+
+    /// The same for rows in the computer's memory.
+    #[unconfined]
+    pub fn keep_floats(&mut self, set: usize, tap: usize, from: &[f32]) -> Result<(), CardError> {
+        if from.len() > self.batch * self.shape.hidden || !self.taps[set].write((tap * self.batch * self.shape.hidden * 4) as u64, &bytes_of(from))? {
+            return Err(CardError::Place("a tap from the computer"));
+        }
+        self.tapped[set][tap] = Tapped::Here;
+        Ok(())
+    }
+
+    /// Reads what the taps kept of `n` tokens from `start` on.
+    #[unconfined]
+    pub fn learn(&mut self, past: &mut Past, set: usize, n: usize, start: usize) -> Result<(), CardError> {
+        let shape = &self.shape;
+        let (hidden, taps, kv_width) = (shape.hidden, shape.taps.len(), shape.kv_width());
+        for tap in 0..taps {
+            match (self.tapped[set][tap], &self.away) {
+                (Tapped::Here, _) => {}
+                (Tapped::Away, Some(away)) => {
+                    let at = (tap * self.batch * hidden * 4) as u64;
+                    self.bytes.resize(n * hidden * 4, 0);
+                    if !away[set].read(at, &mut self.bytes)? || !self.taps[set].write(at, &self.bytes)? { return Err(CardError::Place("a tap's way")); }
+                }
+                _ => return Err(CardError::Place("a tap without states")),
+            }
+            self.tapped[set][tap] = Tapped::Nowhere;
+        }
+        let per_block = 2 * hidden + 2 * shape.head_size;
+        kernels::gather(&self.taps[set], &self.wide, n as u32, taps as u32, self.batch as u32, hidden as u32)?;
+        self.join.multiply(&self.wide, 0, &mut self.sum, 0, n as u64)?;
+        shared::rms_norm_weighted(&self.sum, &self.norms, (shape.blocks * per_block) as u32, &self.normed, n as u32, hidden as u32, shape.epsilon)?;
+        for (number, (block, (keys, values))) in self.blocks.iter().zip(&past.rings).enumerate() {
+            block.k.multiply(&self.normed, 0, &mut self.k, 0, n as u64)?;
+            block.v.multiply(&self.normed, 0, &mut self.v, 0, n as u64)?;
+            let norm = number * per_block + 2 * hidden + shape.head_size;
+            kernels::turn(&self.k, &self.norms, norm as u32, n as u32, shape.kv_heads as u32, shape.head_size as u32, start as u32, shape.epsilon, shape.rope_base)?;
+            kernels::ring_write(&self.k, keys, n as u32, start as u32, kv_width as u32, shape.ring() as u32)?;
+            kernels::ring_write(&self.v, values, n as u32, start as u32, kv_width as u32, shape.ring() as u32)?;
+        }
+        if past.end != start { past.first = start; }
+        past.end = start + n;
+        past.first = past.first.max(past.end.saturating_sub(shape.ring()));
+        Ok(())
+    }
+
+    /// Guesses at the places from `past.end` on. `embeddings` are those of the last token, which the big model hasn't read, and then of the mask.
+    /// The states before the output matrix are then in `states`, and the choice's gates are ready.
+    #[unconfined]
+    pub fn guess(&mut self, past: &Past, embeddings: &[f32]) -> Result<(), CardError> {
+        let shape = &self.shape;
+        let (hidden, start) = (shape.hidden, past.end as u32);
+        let n = embeddings.len() / hidden;
+        if n == 0 || n > MOST + 1 { return Err(CardError::Place("a draft's length")); }
+        put_floats(&mut self.hidden, embeddings, &mut self.bytes)?;
+        let (rows, wide, count, eps) = (n as u32, hidden as u32, n as u64, shape.epsilon);
+        let (heads, kv_heads, size) = (shape.heads as u32, shape.kv_heads as u32, shape.head_size as u32);
+        let (group, groups) = (shape.group as u32, (hidden / shape.group) as u32);
+        let per_block = 2 * wide + 2 * size;
+        for (number, (block, (keys, values))) in self.blocks.iter().zip(&past.rings).enumerate() {
+            let norm = number as u32 * per_block;
+            shared::rms_norm_weighted(&self.hidden, &self.norms, norm, &self.normed, rows, wide, eps)?;
+            block.attn_mix.multiply(&self.normed, 0, &mut self.by, 0, count)?;
+            kernels::mix(&self.normed, &self.by, &block.attn_base, &self.mixed, rows, groups, group, 0)?;
+            block.q.multiply(&self.mixed, 0, &mut self.q, 0, count)?;
+            block.k.multiply(&self.mixed, 0, &mut self.k, 0, count)?;
+            block.v.multiply(&self.mixed, 0, &mut self.v, 0, count)?;
+            kernels::turn(&self.q, &self.norms, norm + 2 * wide, rows, heads, size, start, eps, shape.rope_base)?;
+            kernels::turn(&self.k, &self.norms, norm + 2 * wide + size, rows, kv_heads, size, start, eps, shape.rope_base)?;
+            kernels::attend(&self.q, &self.k, &self.v, keys, values, &self.seen, rows, start, past.first as u32, heads, kv_heads, size, shape.window as u32, shape.ring() as u32)?;
+            block.output.multiply(&self.seen, 0, &mut self.sum, 0, count)?;
+            kernels::mix(&self.sum, &self.by, &block.attn_base, &self.mixed, rows, groups, group, 1)?;
+            layers::add(&self.hidden, &self.mixed, rows * wide)?;
+
+            shared::rms_norm_weighted(&self.hidden, &self.norms, norm + wide, &self.normed, rows, wide, eps)?;
+            block.ffn_mix.multiply(&self.normed, 0, &mut self.by, 0, count)?;
+            kernels::mix(&self.normed, &self.by, &block.ffn_base, &self.mixed, rows, groups, group, 0)?;
+            block.gate.multiply(&self.mixed, 0, &mut self.gate, 0, count)?;
+            block.up.multiply(&self.mixed, 0, &mut self.up, 0, count)?;
+            shared::silu_mul(&self.gate, &self.up, count * shape.ffn_size as u64)?;
+            block.down.multiply(&self.gate, 0, &mut self.sum, 0, count)?;
+            kernels::mix(&self.sum, &self.by, &block.ffn_base, &self.mixed, rows, groups, group, 1)?;
+            layers::add(&self.hidden, &self.mixed, rows * wide)?;
+        }
+        shared::rms_norm_weighted(&self.hidden, &self.norms, shape.blocks as u32 * per_block + wide, &self.normed, rows, wide, eps)?;
+        self.gates.multiply(&self.normed, 0, &mut self.gated, 0, count)?;
+        Ok(())
+    }
+
+    /// Adds the last states of all `n` places to a list.
+    #[unconfined]
+    pub fn states(&mut self, n: usize, out: &mut Vec<f32>) -> Result<(), CardError> {
+        add_floats(&self.normed, n * self.shape.hidden, out, &mut self.bytes)
+    }
+
+    /// Chooses the drafted tokens one after another. `scores` are the output matrix's for the places after the first, and `last` is the token before.
+    /// Each comes with how likely the drafter finds it.
+    #[unconfined]
+    pub fn choose(&mut self, last: u32, scores: &[f32], vocabulary: usize, out: &mut Vec<u32>, chances: &mut Vec<f32>) -> Result<(), CardError> {
+        let (rank, choices) = (self.shape.rank, self.shape.choices);
+        let count = scores.len() / vocabulary;
+        let mut gated = Vec::with_capacity((count + 1) * rank);
+        add_floats(&self.gated, (count + 1) * rank, &mut gated, &mut self.bytes)?;
+        let mut before = last;
+        for (scores, gate) in scores.chunks_exact(vocabulary).zip(gated[rank..].chunks_exact(rank)) {
+            likeliest(scores, choices, &mut self.best);
+            let wanted: Vec<u64> = self.best.iter().map(|&(token, _)| token as u64).collect();
+            self.rows.clear();
+            self.files.add_rows("selector_predecessor.weight", rank, &[before as u64], &mut self.bytes, &mut self.rows)?;
+            self.files.add_rows("selector_successor.weight", rank, &wanted, &mut self.bytes, &mut self.rows)?;
+            let (own, next) = self.rows.split_at(rank);
+            for ((_, score), row) in self.best.iter_mut().zip(next.chunks_exact(rank)) {
+                *score += own.iter().zip(gate).zip(row).map(|((a, b), c)| a * b * c).sum::<f32>();
+            }
+            let Some(&(token, top)) = self.best.iter().max_by(|a, b| a.1.total_cmp(&b.1)) else { break };
+            if !top.is_finite() { break; }
+            chances.push(1.0 / self.best.iter().map(|&(_, score)| (score - top).exp()).sum::<f32>());
+            out.push(token);
+            before = token;
+        }
+        Ok(())
+    }
+}
+
+/// The `count` largest scores, in no order.
+fn likeliest(scores: &[f32], count: usize, best: &mut Vec<(u32, f32)>) {
+    best.clear();
+    let mut least = f32::NEG_INFINITY;
+    for (token, &score) in scores.iter().enumerate() {
+        if best.len() < count {
+            best.push((token as u32, score));
+        } else if score > least {
+            let at = best.iter().position(|one| one.1 == least).unwrap_or(0);
+            best[at] = (token as u32, score);
+        } else {
+            continue;
+        }
+        if best.len() == count { least = best.iter().fold(f32::INFINITY, |least, one| least.min(one.1)); }
+    }
+}

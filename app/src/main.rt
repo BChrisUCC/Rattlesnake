@@ -52,8 +52,9 @@ rattlenode -m MODEL.gguf --serve [options]       serves on this computer
       --threads N         threads that compute (default 8)
       --cores KIND        all-fast: on the fast cores. fast: only on the first thread of each. any: where Linux wants
                           (default all-fast, if it has enough threads)
-      --draft KIND        none or ngram: suffix-lookup speculative decoding (default none)
-      --draft-k N         tokens drafted per speculative step, 1 to 8 (default 4)
+      --draft KIND        none, ngram: suffix-lookup speculative decoding, or model: the drafter in --draft-model (default none)
+      --draft-k N         most tokens drafted per speculative step, 1 to 8 (default 4)
+      --draft-model FILE  the GGUF file of Muse Glimmer's dflash drafter. It takes about 1.9 GB on the cards
       --tools FILE        JSON file with an OpenAI-format tools array (CLI mode)
       --tool-choice MODE  auto, none, required, or a tool name (default auto when --tools is set)
       --serve             starts the server
@@ -96,6 +97,7 @@ struct Options {
     pins: Option<String>,
     draft: String,
     draft_k: usize,
+    draft_model: Option<String>,
     tools_file: Option<String>,
     keys: Vec<String>,
     tool_choice: String,
@@ -104,6 +106,16 @@ struct Options {
     host: String,
     port: u16,
     bench: Option<String>,
+}
+
+impl Options {
+    fn drafts(&self) -> Draft {
+        match self.draft.as_str() {
+            "ngram" => Draft::Ngram { most: self.draft_k },
+            "model" => Draft::Model { most: self.draft_k },
+            _ => Draft::None,
+        }
+    }
 }
 
 fn stop(message: &str) -> ! {
@@ -118,7 +130,7 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 fn options() -> Options {
     let mut out = Options {
         model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, most: 1024, effort: Effort::High, temperature: None, top_k: None, top_p: None,
-        min_p: None, penalty: None, presence: 0.0, frequency: 0.0, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: 4, tools_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
+        min_p: None, penalty: None, presence: 0.0, frequency: 0.0, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: 4, draft_model: None, tools_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
         serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None,
     };
     let mut file: Option<String> = None;
@@ -196,6 +208,7 @@ fn options() -> Options {
             "--cores" => out.pins = Some(value),
             "--draft" => out.draft = value,
             "--draft-k" => out.draft_k = parsed(&name, value),
+            "--draft-model" => out.draft_model = Some(value),
             "--tools" => out.tools_file = Some(value),
             "--tool-choice" => out.tool_choice = value,
             "--host" => out.host = value,
@@ -227,7 +240,8 @@ fn options() -> Options {
     if out.context == 0 || out.context % 128 != 0 || out.context > 1 << 20 { stop("--ctx-size has to be a multiple of 128, up to 1048576"); }
     if out.batch == 0 || out.batch > 2048 { stop("--batch-size goes from 1 to 2048"); }
     if out.threads == 0 || out.threads > 64 { stop("--threads goes from 1 to 64"); }
-    if !["none", "ngram"].contains(&out.draft.as_str()) { stop("--draft is none or ngram"); }
+    if !["none", "ngram", "model"].contains(&out.draft.as_str()) { stop("--draft is none, ngram or model"); }
+    if (out.draft == "model") != out.draft_model.is_some() { stop("--draft model and --draft-model FILE go together"); }
     if out.draft_k == 0 || out.draft_k > 8 { stop("--draft-k goes from 1 to 8"); }
     if !["127.0.0.1", "::1", "localhost"].contains(&out.host.as_str()) { stop("--host can only be this computer: 127.0.0.1, ::1 or localhost"); }
     out
@@ -332,7 +346,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
     if options.kept != [Kept::F32; 2] && options.backend != "cpu" {
         eprintln!("warning: only f32 KV cache is certified for full FP32-reference parity; f16/q8_0 pass the 1% perplexity gate but drift on MoE routing");
     }
-    let (mut engine, plan) = match E::open(paths, Split::Planned { only: options.gpu }, options.batch, options.context, options.kept, ram) {
+    let (mut engine, plan) = match E::open_drafting(paths, options.draft_model.as_deref(), Split::Planned { only: options.gpu }, options.batch, options.context, options.kept, ram) {
         Ok(opened) => opened,
         Err(error) => stop(&format!("can't load the model: {error:?}")),
     };
@@ -370,7 +384,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
         std::thread::spawn(move || listen(listener, port, speaker, jobs, shown, keys));
         keep_to_cores(options);
         let mut workers = Workers::new(options.threads);
-        let draft = if options.draft == "ngram" { Draft::Ngram { most: options.draft_k } } else { Draft::None };
+        let draft = options.drafts();
         if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, cache as usize, draft, disk) { stop(&format!("no room for a text: {error:?}")); }
         return;
     }
@@ -418,7 +432,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
             }
             failed
         });
-        let draft = if options.draft == "ngram" { Draft::Ngram { most: options.draft_k } } else { Draft::None };
+        let draft = options.drafts();
         if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting_rx, numbers.clone(), options.batch, 0, draft, None) { stop(&format!("no room for a text: {error:?}")); }
         if let Ok(Some(message)) = drainer.join() {
             stop(&format!("--bench failed: {message}"));
@@ -431,7 +445,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], speaker: Speaker) {
         return;
     }
 
-    let draft = if options.draft == "ngram" { Draft::Ngram { most: options.draft_k } } else { Draft::None };
+    let draft = options.drafts();
     if options.chats {
         let talker = Talker { speaker: speaker.clone(), jobs, settings, seed, options: options.clone() };
         let printer = std::thread::spawn(move || converse(&talker));
