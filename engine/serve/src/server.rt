@@ -21,7 +21,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const MOST_BODY: usize = 16 << 20;
+const MOST_BODY: usize = 64 << 20;
 const MOST_CONNECTIONS: usize = 32;
 /// How often to look whether the client is still there, in milliseconds.
 const LOOKS: u64 = 500;
@@ -273,7 +273,7 @@ fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>)
                         // Ollama's own clients don't always name the kind of the body. A page of another address is refused above.
                         if !receive_body(stream, &mut bytes, &head) { return Ok(()); }
                         let own = &bytes[head.body..head.body + head.length];
-                        if what == "show" { return respond(stream, 200, "application/json", &ollama::show(architecture(&shared.speaker), shared.speaker.context, shared.speaker.tokenizer.len(), false)); }
+                        if what == "show" { return respond(stream, 200, "application/json", &ollama::show(architecture(&shared.speaker), shared.speaker.context, shared.speaker.tokenizer.len(), shared.speaker.eyes.is_some())); }
                         if shared.ending.load(Ordering::SeqCst) { return respond(stream, 503, "application/json", &ollama::failure("the server is ending")); }
                         let generates = what == "generate";
                         let asked = match ollama::turn(own, generates, shared.speaker.context) {
@@ -379,10 +379,10 @@ fn props(shared: &Shared) -> String {
         more.adaptive_target, more.adaptive_decay, more.mirostat, more.mirostat_tau, more.mirostat_eta,
     );
     format!(
-        "{{\"default_generation_settings\":{{\"n_ctx\":{},\"params\":{params}}},\"total_slots\":1,\"model_alias\":{},\"model_aliases\":[{}],\"architecture\":\"{}\",\"vocabulary\":{},\"modalities\":{{\"vision\":false,\"audio\":false}},\"thinking_can_be_off\":{}}}",
+        "{{\"default_generation_settings\":{{\"n_ctx\":{},\"params\":{params}}},\"total_slots\":1,\"model_alias\":{},\"model_aliases\":[{}],\"architecture\":\"{}\",\"vocabulary\":{},\"modalities\":{{\"vision\":{},\"audio\":false}},\"thinking_can_be_off\":{}}}",
         speaker.context, quoted(&speaker.name), aliases.join(","),
         architecture(speaker),
-        speaker.tokenizer.len(), speaker.family == Family::Qwen4,
+        speaker.tokenizer.len(), speaker.eyes.is_some(), speaker.family == Family::Qwen4,
     )
 }
 
@@ -1128,7 +1128,7 @@ fn one(
     if ask.wanted.endless { ends.clear(); }
     let job = Job {
         wishes: ask.wishes, constraint, nudges: ask.nudges.clone(), chances: ask.chances.or(if competes { Some(0) } else { None }), drawn_chances: ask.drawn_chances,
-        thought_settings: ask.thought_settings, extra: ask.extra.clone(), limits, scored: if is_first { ask.scored } else { None }, tells: true,
+        thought_settings: ask.thought_settings, extra: ask.extra.clone(), limits, seen: ask.seen.clone(), scored: if is_first { ask.scored } else { None }, tells: true,
         ..Job::new(tokens.to_vec(), ask.settings, seed, most, ends, events)
     };
     running.writes.store(false, Ordering::Relaxed);

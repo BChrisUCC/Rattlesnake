@@ -37,6 +37,8 @@ pub struct Message {
     pub role: Role,
     /// Each part is made into tokens by itself.
     pub content: Vec<String>,
+    /// Tokens of pictures, each with the number of the part that it comes before.
+    pub pictures: Vec<(usize, Vec<u32>)>,
     pub reasoning: String,
     pub calls: Vec<Call>,
     /// For a tool's result, the call that it answers.
@@ -89,16 +91,12 @@ pub fn encode(
         match message.role {
             Role::System | Role::User => {
                 out.marks(if message.role == Role::User { "<|im_start|>user\n" } else { "<|im_start|>system\n" });
-                for part in &message.content {
-                    out.data(part);
-                }
+                content(&mut out, message);
                 out.marks("<|im_end|>\n");
             }
             Role::Tool => {
                 out.marks("<|im_start|>tool\n");
-                for part in &message.content {
-                    out.data(part);
-                }
+                content(&mut out, message);
                 out.marks("\n<|im_end|>\n");
             }
             Role::Assistant => answer(&mut out, message, keep_reasoning || at >= last_user),
@@ -112,6 +110,14 @@ pub fn encode(
         }
     }
     out.tokens
+}
+
+/// The parts of a message, with its pictures between them.
+fn content(out: &mut Writer, message: &Message) {
+    for at in 0..=message.content.len() {
+        for (_, tokens) in message.pictures.iter().filter(|own| own.0 == at) { out.tokens.extend_from_slice(tokens); }
+        if let Some(part) = message.content.get(at) { out.data(part); }
+    }
 }
 
 fn answer(out: &mut Writer, message: &Message, with_reasoning: bool) {

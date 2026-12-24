@@ -5,6 +5,7 @@ use crate::api::quoted;
 use crate::constrain::Constraint;
 use crate::limits::Limits;
 use crate::line::{Events, Listener};
+use crate::seen::{Looker, Seen};
 use cards::{CardError, Engine};
 use compute::Workers;
 use reuse::{Disk, Emptied, Loaded, Memory, Order, Reader, Refusal, Salt, Stored, Wishes};
@@ -20,6 +21,8 @@ const QUIET: u64 = 20;
 
 pub struct Job {
     pub tokens: Vec<u32>,
+    /// The pictures whose tokens it has.
+    pub seen: Vec<Seen>,
     pub settings: Settings,
     pub seed: u64,
     /// The most tokens to write.
@@ -53,7 +56,7 @@ impl Job {
     /// Without anything special.
     pub fn new(tokens: Vec<u32>, settings: Settings, seed: u64, most: usize, ends: Vec<u32>, events: Events) -> Job {
         Job {
-            tokens, settings, seed, most, ends, wishes: Wishes { reuses: false, ..Wishes::default() }, constraint: Constraint::none(), nudges: Nudges::default(), chances: None, drawn_chances: false,
+            tokens, seen: Vec::new(), settings, seed, most, ends, wishes: Wishes { reuses: false, ..Wishes::default() }, constraint: Constraint::none(), nudges: Nudges::default(), chances: None, drawn_chances: false,
             thought_settings: None, extra: Extra::default(), limits: Limits::none(), scored: None, tells: false, quiet: false, events,
         }
     }
@@ -89,10 +92,12 @@ pub struct Keeping {
     pub disk: Option<Disk>,
     /// If they may go to files that a request names: what decides whether a file fits, the RAM for that, and the folder with its limit.
     pub files: Option<(String, usize, Option<(String, u64)>)>,
+    /// The model's picture part.
+    pub looker: Option<Looker>,
 }
 
 impl Keeping {
-    pub fn none() -> Keeping { Keeping { limit: 0, order: Order::LongestUnused, disk: None, files: None } }
+    pub fn none() -> Keeping { Keeping { limit: 0, order: Order::LongestUnused, disk: None, files: None, looker: None } }
 }
 
 /// So many tokens of a prompt are read at once if all of them need their scores, which take a megabyte each.
@@ -472,6 +477,7 @@ pub fn work_with_draft<E: Engine>(
             if let Err(refusal) = memory.open_names(&present, folder, *most) { eprintln!("the folder for saved chats can't be used: {refusal}"); }
         }
     }
+    let mut looker = keeping.looker;
     let mut saves = false;
     if let Some(disk) = keeping.disk {
         saves = memory.save_to(&present, disk, room);
@@ -497,7 +503,7 @@ pub fn work_with_draft<E: Engine>(
             }
             Work::End => break,
         };
-        let failed = match answer(&mut present, &mut memory, &mut sampler, &mut job, &numbers, draft, &mut snap, &mut draft_buf, &mut verify_buf, &mut allow_mask) {
+        let failed = match answer(&mut present, &mut memory, &mut sampler, &mut looker, &mut job, &numbers, draft, &mut snap, &mut draft_buf, &mut verify_buf, &mut allow_mask) {
             Ok(()) => 0,
             Err(reason) => {
                 eprintln!("a request failed: {reason}");
@@ -597,6 +603,7 @@ fn read_scored<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<
         let all = present.engine.scores();
         for (at, &token) in part.iter().enumerate() {
             let own = if at == 0 { &last[..] } else { &all[(at - 1) * vocabulary..at * vocabulary] };
+            let token = cards::plain(token);
             let score = own[token as usize];
             let Some(chance) = chance(own, token, most) else { continue };
             out.push(Scored { at: place + at, token, chance, likelier: own.iter().filter(|&&other| other > score).count() });
@@ -633,7 +640,7 @@ fn ending(job: &Job, token: u32) -> Option<End> {
 
 #[unconfined]
 fn answer<'a, E: Engine>(
-    present: &mut Present<'a, E>, memory: &mut Memory<Present<'a, E>>, sampler: &mut Sampler, job: &mut Job, numbers: &Arc<Mutex<Numbers>>,
+    present: &mut Present<'a, E>, memory: &mut Memory<Present<'a, E>>, sampler: &mut Sampler, looker: &mut Option<Looker>, job: &mut Job, numbers: &Arc<Mutex<Numbers>>,
     draft: Draft, snap: &mut Option<E::Snap>, draft_buf: &mut Vec<u32>, verify_buf: &mut Vec<u32>, allow_mask: &mut [u64],
 ) -> Result<(), String> {
     if !job.events.has_listener() {
@@ -644,6 +651,21 @@ fn answer<'a, E: Engine>(
     let start = Instant::now();
     let until = job.limits.wanted.time.map(|time| start + time);
     present.waiting = Some(Waiting { listener: job.events.listener(), until, tells: job.tells, since: start, known: 0, done: 0 });
+    let mut found_rows = Vec::new();
+    if !job.seen.is_empty() {
+        let Some(looker) = looker else { return Err(String::from("there is no picture part")) };
+        let goes_on = || job.events.has_listener() && until.is_none_or(|until| Instant::now() < until);
+        match looker.look(present.workers, &job.tokens, &job.seen, &goes_on) {
+            Some(rows) => found_rows = rows,
+            None if goes_on() => return Err(String::from("a picture has no rows")),
+            None => {
+                job.events.send(Event::Known(0));
+                job.events.send(Event::End(End::Late, Times { reading: start.elapsed().as_secs_f64(), ..Times::default() }));
+                return Ok(());
+            }
+        }
+    }
+    if !present.engine.show(found_rows) { return Err(String::from("this model can't see pictures on the processor alone")); }
     let found = match job.scored {
         Some(most) => read_scored(present, memory, job, most).map(|scores| (0, Some(scores))),
         None => memory.read_with(present, &job.tokens, &job.wishes).map(|found| (found.reused, found.scores)),
@@ -694,7 +716,8 @@ fn answer<'a, E: Engine>(
     let most = job.most.min(present.engine.context().saturating_sub(job.tokens.len()));
     // From here on, no token needs new memory.
     let mut text = Vec::with_capacity(job.tokens.len() + most);
-    text.extend_from_slice(&job.tokens);
+    // The penalties and drafts know the model's own tokens only.
+    text.extend(job.tokens.iter().map(|&token| cards::plain(token)));
     sampler.reserve(vocab, job.tokens.len() + most);
     job.nudges.reserve(vocab, most);
     let mut written = 0usize;

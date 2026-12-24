@@ -9,7 +9,7 @@
 - **Research preview.** Rattle and AnTT are unaudited, and may have soundness holes. Don't expose this engine to a
   network or to untrusted users on the strength of its proofs. See `TRUST.md`.
 - **Network:** the server only binds to this computer, and refuses any other address. It refuses a `Host` or `Origin` that
-  isn't local (against DNS rebinding and web pages), heads over 16 KiB, bodies over 16 MiB, JSON nested deeper than 64,
+  isn't local (against DNS rebinding and web pages), heads over 16 KiB, bodies over 64 MiB, JSON nested deeper than 64,
   and more than 32 connections. It never fetches a URL. Without `--api-key-file` any local user can connect. With it, each path but
   `/health` needs one of the keys, which are compared in a time that doesn't tell where they differ. The connection is not encrypted. The key can also come from the environment variable `RATTLENODE_API_KEY`,
   so that it isn't seen in the list of programs.

@@ -66,6 +66,9 @@ pub fn keeps(body: &Value, store: &Store) -> Result<Keeps, String> {
     Ok(Keeps { stores, background, before, items })
 }
 
+/// A part with text, in the form of a chat.
+fn written(own: &str) -> Value { Value::Object(vec![pair("type", text("text")), pair("text", text(own))]) }
+
 fn messages(body: &Value, keeps: &Keeps) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     if let Some(own) = field(body, "instructions") {
@@ -80,13 +83,21 @@ fn messages(body: &Value, keeps: &Keeps) -> Result<Vec<Value>, String> {
         match word("type").as_deref() {
             None | Some("message") => {
                 let role = word("role").ok_or("a message has no `role`")?;
-                let own = parts(field(item, "content"), &TEXTS)?;
                 if role == "assistant" {
+                    let own = parts(field(item, "content"), &TEXTS)?;
                     if turn.content.is_some() || !turn.calls.is_empty() { turn.end(&mut out); }
                     turn.content = Some(own.concat());
                 } else {
                     turn.end(&mut out);
-                    let list = own.iter().map(|part| Value::Object(vec![pair("type", text("text")), pair("text", text(part))])).collect();
+                    let mut list = Vec::new();
+                    match field(item, "content") {
+                        // Pictures go on as they are.
+                        Some(Value::List(all)) => for part in all {
+                            if field(part, "type").and_then(string).as_deref() == Some("input_image") { list.push(part.clone()); continue; }
+                            for own in parts(Some(&Value::List(vec![part.clone()])), &TEXTS)? { list.push(written(&own)); }
+                        },
+                        other => for own in parts(other, &TEXTS)? { list.push(written(&own)); },
+                    }
                     out.push(Value::Object(vec![pair("role", text(&role)), pair("content", Value::List(list))]));
                 }
             }

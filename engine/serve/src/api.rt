@@ -2,6 +2,7 @@
 //! Requests and answers in the forms of OpenAI and Anthropic.
 
 use crate::constrain::{ToolChoice, refusal};
+use crate::seen::{self, Seen, Sent};
 use crate::speaker::{Family, Speaker};
 use chat::{Call, Effort, Message, Role};
 use grammar::{CompileError, Grammar, Target as GrammarTarget};
@@ -125,6 +126,8 @@ pub struct Ask {
     pub keeps: Keeps,
     /// The prompts, each with the most tokens that may be written. Only the older form can have several.
     pub prompts: Vec<(Vec<u32>, usize)>,
+    /// The pictures of the prompt.
+    pub seen: Vec<Seen>,
     /// How many answers each prompt gets.
     pub copies: usize,
     /// Whether the text ends inside an answer that the model shall go on with.
@@ -443,9 +446,19 @@ pub fn parse_tool_choice(body: &Value) -> Result<(ToolChoice, bool), String> {
     }
 }
 
-/// The parts of a message: its text, thoughts, assistant tool calls, and Anthropic tool results.
-fn content(value: Option<&Value>) -> Result<(Vec<String>, String, Vec<Call>, Vec<(String, Vec<String>)>), String> {
-    let (mut texts, mut thoughts, mut calls, mut results) = (Vec::new(), String::new(), Vec::new(), Vec::new());
+#[derive(Default)]
+struct Content {
+    texts: Vec<String>,
+    pictures: Vec<Sent>,
+    thoughts: String,
+    calls: Vec<Call>,
+    /// Of tools, each with its call.
+    results: Vec<(String, Vec<String>, Vec<Sent>)>,
+}
+
+/// The parts of a message: its text, pictures, thoughts, assistant tool calls, and Anthropic tool results.
+fn content(value: Option<&Value>) -> Result<Content, String> {
+    let Content { mut texts, mut pictures, mut thoughts, mut calls, mut results } = Content::default();
     match value {
         None | Some(Value::Null) => {}
         Some(Value::Text(_)) => texts.push(string(value.unwrap()).ok_or("a text isn't UTF-8")?),
@@ -454,6 +467,8 @@ fn content(value: Option<&Value>) -> Result<(Vec<String>, String, Vec<Call>, Vec
                 let part = |name: &str| field(item, name).and_then(string);
                 match part("type").as_deref() {
                     Some("text") => texts.push(part("text").ok_or("a text part has no `text`")?),
+                    Some("image_url" | "input_image") => pictures.push((texts.len(), seen::bytes(field(item, "image_url").ok_or("a picture has no `image_url`")?)?)),
+                    Some("image") => pictures.push((texts.len(), seen::bytes(field(item, "source").ok_or("an `image` part has no `source`")?)?)),
                     Some("thinking") => thoughts.push_str(&part("thinking").ok_or("a thinking part has no `thinking`")?),
                     Some("tool_use") => {
                         let name = part("name").ok_or("a `tool_use` part has no `name`")?;
@@ -468,30 +483,34 @@ fn content(value: Option<&Value>) -> Result<(Vec<String>, String, Vec<Call>, Vec
                     Some("tool_result") => {
                         let call_id = part("tool_use_id").ok_or("a `tool_result` part has no `tool_use_id`")?;
                         let is_error = truth(item, "is_error")?;
-                        let (mut res_texts, _, _, _) = content(field(item, "content"))?;
+                        let Content { texts: mut res_texts, pictures: mut res_pictures, .. } = content(field(item, "content"))?;
                         if is_error {
                             let joined = res_texts.join("\n");
                             res_texts = vec![format!("{{\"is_error\":true,\"content\":{}}}", quoted(&joined))];
+                            for own in &mut res_pictures { own.0 = 1; }
                         }
-                        results.push((call_id, res_texts));
+                        results.push((call_id, res_texts, res_pictures));
                     }
-                    Some(kind) => return Err(format!("parts of the type `{kind}` aren't supported, only text")),
+                    Some(kind) => return Err(format!("parts of the type `{kind}` aren't supported, only text and pictures")),
                     None => return Err(String::from("a part of `content` has no `type`")),
                 }
             }
         }
         _ => return Err(String::from("`content` has to be a string or a list of parts")),
     }
-    Ok((texts, thoughts, calls, results))
+    Ok(Content { texts, pictures, thoughts, calls, results })
 }
 
-fn conversation(body: &Value) -> Result<Vec<Message>, String> {
-    let message = |role: Role, content: Vec<String>, reasoning: String, calls: Vec<Call>, call_id: Option<String>| {
-        Message { role, content, reasoning, calls, call_id }
+fn conversation(body: &Value, speaker: &Speaker, seen: &mut Vec<Seen>) -> Result<Vec<Message>, String> {
+    let mut message = |role: Role, content: Vec<String>, sent: Vec<Sent>, reasoning: String, calls: Vec<Call>, call_id: Option<String>| -> Result<Message, String> {
+        if role == Role::Assistant && !sent.is_empty() { return Err(String::from("an answer can't have pictures")); }
+        let pictures = sent.into_iter().map(|(at, bytes)| Ok((at, seen::take(speaker, &bytes, seen)?))).collect::<Result<_, String>>()?;
+        Ok(Message { role, content, pictures, reasoning, calls, call_id })
     };
     let mut all = Vec::new();
     if let Some(system) = field(body, "system") {
-        all.push(message(Role::System, content(Some(system))?.0, String::new(), Vec::new(), None));
+        let own = content(Some(system))?;
+        all.push(message(Role::System, own.texts, own.pictures, String::new(), Vec::new(), None)?);
     }
     let Some(items) = field(body, "messages").and_then(|value| value.list()) else { return Err(String::from("`messages` has to be a list")) };
     for item in items {
@@ -503,7 +522,7 @@ fn conversation(body: &Value) -> Result<Vec<Message>, String> {
             Some(other) => return Err(format!("the role `{other}` isn't supported")),
             None => return Err(String::from("a message has no `role`")),
         };
-        let (texts, mut thoughts, mut calls, results) = content(item.get(b"content"))?;
+        let Content { texts, pictures, mut thoughts, mut calls, results } = content(item.get(b"content"))?;
         if let Some(raw_calls) = field(item, "tool_calls") {
             match raw_calls {
                 Value::Null => {}
@@ -543,14 +562,14 @@ fn conversation(body: &Value) -> Result<Vec<Message>, String> {
         }
         let call_id = if role == Role::Tool { field(item, "tool_call_id").and_then(string) } else { None };
         if role == Role::User && !results.is_empty() {
-            for (res_id, res_texts) in results {
-                all.push(message(Role::Tool, res_texts, String::new(), Vec::new(), Some(res_id)));
+            for (res_id, res_texts, res_pictures) in results {
+                all.push(message(Role::Tool, res_texts, res_pictures, String::new(), Vec::new(), Some(res_id))?);
             }
-            if !texts.is_empty() {
-                all.push(message(Role::User, texts, thoughts, Vec::new(), None));
+            if !texts.is_empty() || !pictures.is_empty() {
+                all.push(message(Role::User, texts, pictures, thoughts, Vec::new(), None)?);
             }
         } else {
-            all.push(message(role, texts, thoughts, calls, call_id));
+            all.push(message(role, texts, pictures, thoughts, calls, call_id)?);
         }
     }
     match all.last() {
@@ -825,6 +844,7 @@ const MOST_ANSWERS: usize = 32;
 
 struct Prompt {
     texts: Vec<Vec<u32>>,
+    seen: Vec<Seen>,
     thinking: bool,
     continues: bool,
     tool_specs: Vec<ToolSpec>,
@@ -847,7 +867,7 @@ fn prompt(form: Form, body: &Value, speaker: &Speaker) -> Result<Prompt, String>
             None => None,
         };
         let Some(texts) = texts else { return Err(String::from("`prompt` has to be a string, a list of this model's token numbers, or a list of those")) };
-        Ok(Prompt { texts, thinking: false, continues: false, tool_specs: Vec::new(), allow_parallel: true, tool_choice: ToolChoice::None, strict_grammars: Vec::new() })
+        Ok(Prompt { texts, seen: Vec::new(), thinking: false, continues: false, tool_specs: Vec::new(), allow_parallel: true, tool_choice: ToolChoice::None, strict_grammars: Vec::new() })
     } else {
         let (tool_choice, disable_parallel_choice) = parse_tool_choice(body)?;
         let parallel_field = match field(body, "parallel_tool_calls") {
@@ -867,7 +887,8 @@ fn prompt(form: Form, body: &Value, speaker: &Speaker) -> Result<Prompt, String>
             }
             _ => {}
         }
-        let mut messages = conversation(body)?;
+        let mut seen = Vec::new();
+        let mut messages = conversation(body, speaker, &mut seen)?;
         let effort = effort(form, body, speaker.family)?;
         let keeps = keeps_thoughts(body)?;
         if keeps == Some(false) {
@@ -883,7 +904,7 @@ fn prompt(form: Form, body: &Value, speaker: &Speaker) -> Result<Prompt, String>
         let tokens = if continues { speaker.continued(&messages, &tools, effort, keeps) } else { speaker.conversation(&messages, &tools, effort, keeps) };
         let tokens = tokens.ok_or("the model can't be asked like that")?;
         let thinking = !continues && speaker.starts_thinking(&tokens);
-        Ok(Prompt { texts: vec![tokens], thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars })
+        Ok(Prompt { texts: vec![tokens], seen, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars })
     }
 }
 
@@ -971,7 +992,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker, store: &Store) -> 
     if matches!(form, Form::Messages | Form::Responses) && copies != 1 {
         return Err(String::from("`n` isn't supported here"));
     }
-    let Prompt { mut texts, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars } = prompt(form, body, speaker)?;
+    let Prompt { mut texts, seen, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars } = prompt(form, body, speaker)?;
     let mut begins = Vec::new();
     if truth(body, "token_healing")? {
         // The prompt's last token may be a part of a longer one, so the model writes it once more, now with what follows.
@@ -1039,6 +1060,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker, store: &Store) -> 
         repeats,
         keeps: kept,
         prompts,
+        seen,
         copies: copies as usize,
         continues,
         thoughts,

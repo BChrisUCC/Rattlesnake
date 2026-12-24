@@ -1,0 +1,123 @@
+#![dialect(Rust)]
+//! The pictures of requests: what a client may send, the tokens that stand for them in a text, and the rows that the model's picture part makes.
+//!
+//! Only pictures that are in the request itself are read. The server never opens an address or a file for a client.
+
+use crate::speaker::Speaker;
+use cards::{PICTURES, Sight};
+use compute::Workers;
+use json::Value;
+use pictures::Picture;
+use sight::{STEP, Tower};
+use std::sync::Arc;
+
+/// The most pixels of one picture, and pictures in one request.
+const MOST_PIXELS: usize = 50_000_000;
+const MOST_PICTURES: usize = 64;
+/// The most bytes of rows that are remembered.
+const MOST_BYTES: usize = 256 << 20;
+
+/// What the model can see.
+#[derive(Clone)]
+pub struct Eyes {
+    /// The most rows, so tokens, for a picture.
+    pub most: usize,
+    /// What tells this picture part from others, since known texts depend on it.
+    pub identity: Vec<u8>,
+}
+
+/// A picture that a text has, in the size that the model sees.
+#[derive(Clone)]
+pub struct Seen {
+    /// Its first token. The others follow from the same hash.
+    tokens: Vec<u32>,
+    key: [u8; 32],
+    picture: Arc<Picture>,
+}
+
+/// A picture's place among the parts of a message, and its bytes.
+pub type Sent = (usize, Vec<u8>);
+
+/// The bytes of a picture that a request has in one of the usual forms, given the field that has it.
+pub fn bytes(value: &Value) -> Result<Vec<u8>, String> {
+    let word = |own: &Value, name: &[u8]| own.get(name).and_then(|own| own.text()).map(|own| own.to_vec());
+    let data = match value {
+        // Anthropic's form.
+        Value::Object(_) if value.get(b"data").is_some() => match word(value, b"type").as_deref() {
+            Some(b"base64") => word(value, b"data").ok_or("a picture's `data` has to be a string")?,
+            _ => return Err(String::from("a picture has to come as base64, since the server opens no addresses")),
+        },
+        _ => {
+            let url = value.text().map(|own| own.to_vec()).or_else(|| word(value, b"url")).ok_or("a picture has to come as `data:image/png;base64,...`")?;
+            let comma = url.iter().take(100).position(|&byte| byte == b',');
+            match comma {
+                Some(at) if url.starts_with(b"data:") && url[..at].ends_with(b";base64") => url[at + 1..].to_vec(),
+                _ => return Err(String::from("a picture has to come as `data:image/png;base64,...`, since the server opens no addresses")),
+            }
+        }
+    };
+    pictures::base64(&data).ok_or_else(|| String::from("a picture isn't valid base64"))
+}
+
+/// Reads a picture and gives its tokens, with the marks around them.
+pub fn take(speaker: &Speaker, bytes: &[u8], all: &mut Vec<Seen>) -> Result<Vec<u32>, String> {
+    let Some(eyes) = &speaker.eyes else { return Err(String::from("this model can't see pictures here: the server was started without --mmproj")) };
+    if all.len() >= MOST_PICTURES { return Err(format!("a request can have {MOST_PICTURES} pictures at most")); }
+    let own = pictures::read(bytes, MOST_PIXELS).map_err(|refused| String::from(refused.text()))?;
+    let own = sight::fitted(&own, eyes.most).ok_or("a picture is more than 200 times as long as wide, or the other way round")?;
+    let (high, wide) = (own.height as usize / STEP, own.width as usize / STEP);
+    let key = reuse::sha256(&[b"rattlenode picture\n", &eyes.identity[..], &own.width.to_le_bytes(), &own.height.to_le_bytes(), &own.rgb].concat());
+    let mut tokens = Vec::with_capacity(high * wide);
+    let mut part = 0u32;
+    while tokens.len() < high * wide {
+        for word in reuse::sha256(&[&key[..], &part.to_le_bytes()].concat()).chunks_exact(4) {
+            if tokens.len() < high * wide { tokens.push(PICTURES | u32::from_le_bytes([word[0], word[1], word[2], word[3]])); }
+        }
+        part += 1;
+    }
+    let mut out = Vec::with_capacity(tokens.len() + 2);
+    speaker.tokenizer.encode("<|vision_start|>", true, &mut out);
+    out.extend_from_slice(&tokens);
+    speaker.tokenizer.encode("<|vision_end|>", true, &mut out);
+    all.push(Seen { tokens, key, picture: Arc::new(own) });
+    Ok(out)
+}
+
+/// Makes the rows of pictures, and remembers the latest.
+pub struct Looker {
+    tower: Tower,
+    threads: usize,
+    /// The last used one is the last.
+    known: Vec<([u8; 32], Arc<Vec<f32>>)>,
+}
+
+impl Looker {
+    pub fn new(tower: Tower, threads: usize) -> Looker { Looker { tower, threads, known: Vec::new() } }
+
+    /// The pictures of a text where they stand in it. None if `goes_on` said no, or one can't be found.
+    #[unconfined]
+    pub fn look(&mut self, workers: &mut Workers, text: &[u32], all: &[Seen], goes_on: impl Fn() -> bool) -> Option<Vec<Sight>> {
+        let (mut out, mut at) = (Vec::new(), 0);
+        while at < text.len() {
+            if text[at] < PICTURES { at += 1; continue; }
+            let own = all.iter().find(|own| text[at..].starts_with(&own.tokens))?;
+            let rows = match self.known.iter().position(|(key, _)| *key == own.key) {
+                Some(place) => {
+                    let known = self.known.remove(place);
+                    let rows = known.1.clone();
+                    self.known.push(known);
+                    rows
+                }
+                None => {
+                    let rows = Arc::new(self.tower.rows(workers, self.threads, &own.picture, |_, _| goes_on())?);
+                    self.known.push((own.key, rows.clone()));
+                    while self.known.len() > 1 && self.known.iter().map(|(_, rows)| rows.len() * 4).sum::<usize>() > MOST_BYTES { self.known.remove(0); }
+                    rows
+                }
+            };
+            out.push(Sight { start: at, high: own.picture.height as usize / STEP, wide: own.picture.width as usize / STEP, rows });
+            at += own.tokens.len();
+        }
+        Some(out)
+    }
+}

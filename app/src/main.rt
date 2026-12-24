@@ -8,8 +8,9 @@ use compute::Workers;
 use host::{HostMuseGlimmer, HostNemoChonk, HostQwen4};
 use planner::Plan;
 use sampling::{Nudges, Settings};
-use serve::{Constraint, Disk, Draft, End, Event, Family, Job, Keeping, Limits, Numbers, Order, Output, Piece, Speaker, TextsAsk, ToolSpec, Wanted, Wishes, Work, events, listen, work_with_draft};
+use serve::{Constraint, Disk, Draft, End, Event, Eyes, Family, Job, Keeping, Limits, Looker, Numbers, Order, Output, Piece, Speaker, TextsAsk, ToolSpec, Wanted, Wishes, Work, events, listen, work_with_draft};
 use shards::Files;
+use sight::Tower;
 use std::io::{IsTerminal, Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +52,8 @@ rattlenode --models FILE [options]               serves several models, one at a
       --show-plan         shows where the parts of the model would go, without loading it
       --first-blocks N    so many of the model's blocks on the first of two cards (default: what should be fastest)
       --slots N           at most N experts of each block on its card
+      --mmproj FILE       lets the model see pictures, with the picture part that belongs to it (Qwen4 only)
+      --image-max-tokens N  the most tokens for a picture, at least 64 (default 576). More show finer detail, but take longer
       --spare-mib N       leaves so much memory of each card free for other programs
       --ctx-size N        the most tokens in a text, a multiple of 128 (default 8192), or auto: as many as the model knows and the memory
                           holds, if writing should be at most a tenth slower than with 8192
@@ -125,6 +128,8 @@ struct Options {
     first_blocks: Option<usize>,
     slots: Option<usize>,
     spare: u64,
+    eyes: Option<String>,
+    eyes_most: usize,
     batch: usize,
     ram: Option<u64>,
     cache: u64,
@@ -179,7 +184,7 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 
 fn options() -> Options {
     let mut out = Options {
-        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, chooses: false, shows_plan: false, first_blocks: None, slots: None, spare: 0, batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, saves: None, saves_most: 20 << 30, order: Order::LongestUnused, prompt_cache: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
+        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, chooses: false, shows_plan: false, first_blocks: None, slots: None, spare: 0, eyes: None, eyes_most: 576, batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, saves: None, saves_most: 20 << 30, order: Order::LongestUnused, prompt_cache: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
         serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None, models: None, unload_after: None,
     };
     // A key in the environment isn't seen in the list of programs, as one on the command line would be.
@@ -232,6 +237,8 @@ fn options() -> Options {
             "--first-blocks" => out.first_blocks = Some(parsed(&name, value)),
             "--slots" => out.slots = Some(parsed(&name, value)),
             "--spare-mib" => out.spare = parsed::<u64>(&name, value).saturating_mul(1 << 20),
+            "--mmproj" => out.eyes = Some(value),
+            "--image-max-tokens" => out.eyes_most = parsed::<usize>(&name, value).clamp(64, 4096),
             "--ctx-size" if value == "auto" => out.chooses = true,
             "--ctx-size" => out.context = parsed(&name, value),
             "--batch-size" => out.batch = parsed(&name, value),
@@ -365,6 +372,12 @@ fn main() {
         let files = match Files::open(&paths) { Ok(files) => files, Err(error) => stop(&format!("can't open the model: {error:?}")) };
         match Speaker::new(files.header(), options.context) { Some(speaker) => speaker, None => stop("this model isn't supported. Only Qwen4-35B-A3B, NemoChonk-Nano-95B-A7B, and Muse-Glimmer-1.5-30B are") }
     };
+    if let Some(path) = &options.eyes {
+        let fits = Files::open(&[path.clone()]).is_ok_and(|own| own.rows_of("mm.2.weight").is_ok_and(|wide| wide as u64 == told(&paths, "embedding_length")));
+        if speaker.family != Family::Qwen4 || !fits { stop("the file for --mmproj doesn't belong to this model, or pictures aren't supported for it"); }
+        let size = std::fs::metadata(path).map_or(0, |own| own.len());
+        speaker.eyes = Some(Eyes { most: options.eyes_most, identity: format!("{path} {size}").into_bytes() });
+    }
     if let Some(text) = &options.think_end { speaker.end_thoughts_with(text); }
     if let Err(error) = serve::load_cli_settings(options.drawn.clone(), &mut speaker) { stop(&error); }
     if !options.aliases.is_empty() {
@@ -438,12 +451,15 @@ fn watch(ending: Arc<AtomicBool>, watches_input: bool) {
 }
 
 /// The longest text that the model was trained with, as its file says.
-fn trained(paths: &[String]) -> usize {
+fn trained(paths: &[String]) -> usize { told(paths, "context_length").min(1 << 20) as usize }
+
+/// A number that the model's file has for it, or 0.
+fn told(paths: &[String], what: &str) -> u64 {
     let Ok(files) = Files::open(paths) else { return 0 };
     let file = files.header();
     let Some(name) = file.text(b"general.architecture") else { return 0 };
-    let key = format!("{}.context_length", String::from_utf8_lossy(file.bytes_if_in(name).unwrap_or(b"")));
-    file.number(key.as_bytes()).unwrap_or(0).min(1 << 20) as usize
+    let key = format!("{}.{what}", String::from_utf8_lossy(file.bytes_if_in(name).unwrap_or(b"")));
+    file.number(key.as_bytes()).unwrap_or(0)
 }
 
 fn split_of(options: &Options) -> Split {
@@ -557,10 +573,14 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     };
     if options.prefer > 0.0 && !engine.prefer_loaded(options.prefer) { eprintln!("--prefer-loaded does nothing with this model"); }
     // Chats that wait to be written take RAM beside those that are kept, but only of what is free now.
+    let looker = options.eyes.as_ref().map(|path| match Tower::open(path) {
+        Ok(tower) => Looker::new(tower, options.threads),
+        Err(error) => stop(&format!("can't load the picture part: {error:?}")),
+    });
     let holds = cpu::available_memory().unwrap_or(0).saturating_sub(4 << 30).saturating_sub(cache).min(cache) as usize;
     if let Some(disk) = &mut disk { disk.hold(holds); }
     let files = if options.saves.is_some() || options.prompt_cache.is_some() { Some((own, holds, options.saves.clone().map(|folder| (folder, options.saves_most)))) } else { None };
-    let keeping = Keeping { limit: cache as usize, order: options.order, disk, files };
+    let keeping = Keeping { limit: cache as usize, order: options.order, disk, files, looker };
     eprintln!("{} loaded in {:.1} s, at most {} tokens in a text", speaker.name, start.elapsed().as_secs_f64(), options.context);
     if let Some(plan) = &plan {
         // The plan in bytes. What it calls states is the KV cache and what the recurrent blocks remember.
@@ -704,7 +724,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
 const ALWAYS_THINKS: &str = "this model always thinks. Use --think low, medium, high or max";
 
 fn message(role: Role, text: &str) -> Message {
-    Message { role, content: vec![String::from(text)], reasoning: String::new(), calls: Vec::new(), call_id: None }
+    Message { role, content: vec![String::from(text)], pictures: Vec::new(), reasoning: String::new(), calls: Vec::new(), call_id: None }
 }
 
 /// Asks the model, and shows its answers in the terminal.
