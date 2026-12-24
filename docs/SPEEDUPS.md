@@ -208,7 +208,7 @@ Our engine takes 185 ms for the blocks of 1 token, 345 ms for 4 and 503 ms for 8
 
 **With the `Q4_K` file (2026-12-23)** the numbers above are out of date: a pass takes 39 ms for 1 token, 47 for 2, 58 for 3, 87 for 5 and 161 for 9, and card 1 has about 4 GB
 free with a context of 32,768 (not measured with the 163,840 of the run script), so that the draft would displace nothing. **Estimate, not a measurement:** if 4 drafted tokens give 2.6 to 3 tokens for each check and the draft itself takes
-10 to 15 ms, ordinary text would go from 25 to about 26 to 31 tok/s, and arithmetic further. The draft model is a program part of its own. It stays dropped (item 9) unless the owner decides otherwise.
+10 to 15 ms, ordinary text would go from 25 to about 26 to 31 tok/s, and arithmetic further. The draft model is a program part of its own. The owner wants it in the plan since 2026-12-24.
 
 ## What drafting can gain with Qwen4 and NemoChonk (2026-12-24)
 The owner wants drafting for all models in the plan since 2026-12-24. This is the measurement before building. It needs two numbers: what a pass of several tokens takes, and how many of its tokens are right.
@@ -233,4 +233,6 @@ The owner wants drafting for all models in the plan since 2026-12-24. This is th
 
 - **NemoChonk:** it would write slower on every question, even with a free drafter. Not worth building unless passes of two tokens get much faster.
 - **Qwen4:** the drafts are good, but a pass of 2 tokens takes 1.7 times as long as one of 1. That has to come down first. For example, at 1.25 times and 1.5 ms for the drafter, code would gain about 25% (calculated). The same would help `--draft ngram`.
-- **Muse Glimmer** is the best case: a pass of 2 tokens takes 1.2 times as long as one of 1, see "Drafting for Muse Glimmer".
+- **Muse Glimmer** is the best case: a pass of 2 tokens takes 1.2 times as long as one of 1. With its `dflash` file, the same six questions and llama.cpp, a pass gives 1.68 to 1.82 tokens with 1 drafted token
+  (mean 1.75), 2.05 to 2.46 with 2 (2.33) and 2.42 to 3.56 with 4 (2.90). With our passes of 39, 47, 58 and 87 ms and a drafter that takes 8 to 12 ms (a guess), that makes ×1.24, ×1.36 and ×1.14. So 2 drafted tokens
+  should be best: about 33 instead of 25 tok/s (calculated).
