@@ -427,7 +427,7 @@ fn place(
                 arrange(&files.headers(), &states, context, scores, ram, wish, |device| Scratch::new(config, device, batch, context))?;
             let rows: Vec<u64> = states.iter().zip(&config.is_recurrent).map(|(&state, &recurrent)| if recurrent { 0 } else { state }).collect();
             // With a limit for the slots, none come from the memory for long texts. A mere plan mustn't take that memory.
-            if loads && wish.slots.is_none() { elastic = elastic::prepare(&files.headers(), &mut places, &rows, config.experts)?; }
+            if wish.slots.is_none() { elastic = if loads { elastic::prepare(&files.headers(), &mut places, &rows, config.experts)? } else { elastic::expected(&places, &rows, config.experts) }; }
             (places, Some(plan))
         }
     };
@@ -488,7 +488,10 @@ impl Engine for NemoChonk {
         paths: &[String], _drafter: Option<&str>, split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64,
     ) -> Result<(Vec<Place>, Option<Plan>), CardError> {
         let model = Model::open(paths)?;
-        let (places, plan, _) = place(&model.config, &model.files, model.vocabulary(), split, batch, context, kept, ram, false)?;
+        let Some(needs) = needs(&model.files.headers(), context as u64) else { return Err(CardError::Place("a plan for this model")) };
+        let (places, plan, elastic) = place(&model.config, &model.files, model.vocabulary(), split, batch, context, kept, ram, false)?;
+        // As for loading, so that no plan is given that can't be used.
+        reserve_experts(&needs, &places, elastic, &mut Budget::new(ram as usize))?;
         Ok((places, plan))
     }
 

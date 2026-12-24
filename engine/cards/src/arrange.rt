@@ -1,11 +1,11 @@
 #![dialect(Rust)]
 //! Lets the planner choose where each block goes, from what is free on the cards right now.
 
-use crate::block::CardError;
+use crate::block::{CardError, Short};
 use crate::engine::{Place, Wish};
 use gguf::Gguf;
 use gpu::CudaError;
-use planner::{Gpu, Machine, Plan, needs, plan};
+use planner::{Gpu, Machine, Plan, Refusal, needs, plan};
 
 /// Stays free on each card for the driver, which also needs tables for the memory that the card reads on its own.
 pub const SPARE: u64 = 128 << 20;
@@ -22,6 +22,8 @@ pub fn arrange<S>(
     for (block, &state) in needs.blocks.iter_mut().zip(states) {
         block.state = state + ROUNDING;
     }
+    let refused = |refusal: Refusal| CardError::Room(match refusal { Refusal::RamTooSmall { missing } => Short::Ram(missing), Refusal::GpusTooSmall { missing } => Short::Cards(missing) });
+    let machine = |gpus: Vec<Gpu>| Machine { gpus, ram, ram_speed: 39.3e9, hop: 50e-6, table_in_ram: false, first: wish.first, most: wish.slots.unwrap_or(usize::MAX) };
     let mut gpus = Vec::new();
     let mut devices = Vec::new();
     for card in gpu::cards()? {
@@ -31,20 +33,24 @@ pub fn arrange<S>(
         if wish.only.map_or(false, |only| only != card.device) {
             continue;
         }
-        // The real room for the values between the kernels: made once to see what it takes.
-        let made = scratch(card.device)?;
-        let left = gpu::cards()?.iter().find(|other| other.device == card.device).map_or(0, |card| card.free);
-        drop(made);
         // Speeds from docs/HOST_PROBE.md.
         let speed = if card.capability >= 86 { 580e9 } else { 454e9 };
-        gpus.push(Gpu { name: format!("card {}", card.device), free: card.free, scratch: card.free.saturating_sub(left) + scores + SPARE + wish.spare + wish.sight.filter(|own| own.0 == card.device).map_or(0, |own| own.1), speed });
+        gpus.push(Gpu { name: format!("card {}", card.device), free: card.free, scratch: scores + SPARE + wish.spare + wish.sight.filter(|own| own.0 == card.device).map_or(0, |own| own.1), speed });
         devices.push(card.device);
     }
     if gpus.is_empty() {
         return Err(CardError::Place("a card"));
     }
-    let machine = Machine { gpus, ram, ram_speed: 39.3e9, hop: 50e-6, table_in_ram: false, first: wish.first, most: wish.slots.unwrap_or(usize::MAX) };
-    let Ok(plan) = plan(&needs, &machine) else { return Err(CardError::Place("the model on these cards")) };
+    // What doesn't even fit without the room for the values between the kernels is refused before anything is made on a card.
+    plan(&needs, &machine(gpus.clone())).map_err(refused)?;
+    for (card, &device) in gpus.iter_mut().zip(&devices) {
+        // The real room for them: made once to see what it takes.
+        let made = scratch(device)?;
+        let left = gpu::cards()?.iter().find(|other| other.device == device).map_or(0, |card| card.free);
+        drop(made);
+        card.scratch += card.free.saturating_sub(left);
+    }
+    let plan = plan(&needs, &machine(gpus)).map_err(refused)?;
     let places = plan.gpu.iter().zip(&plan.slots).map(|(&card, &slots)| Place { device: devices[card], slots }).collect();
     Ok((places, plan))
 }

@@ -2,7 +2,7 @@
 #![dialect(Rust)]
 //! `rattlenode`: answers one prompt, or serves OpenAI's and Anthropic's interfaces on this computer.
 
-use cards::{Engine, Kept, MuseGlimmer, NemoChonk, Place, Qwen4, Split, Wish};
+use cards::{CardError, Engine, Kept, MuseGlimmer, NemoChonk, Place, Qwen4, Short, Split, Wish};
 use chat::{Effort, Message, Role};
 use compute::Workers;
 use host::{HostMuseGlimmer, HostNemoChonk, HostQwen4};
@@ -670,9 +670,58 @@ fn ram_for(options: &Options) -> u64 {
 type Planned = (Vec<Place>, Option<Plan>);
 
 #[unconfined]
-fn planned<E: Engine>(options: &Options, paths: &[String], context: usize) -> Result<Planned, cards::CardError> {
+fn planned<E: Engine>(options: &Options, paths: &[String], context: usize) -> Result<Planned, CardError> {
     let drafter = if options.draft == "model" { Some(options.draft_model.as_deref().unwrap_or("")) } else { None };
     E::planned(paths, drafter, split_of(options), options.batch, context, options.kept, ram_for(options))
+}
+
+/// The longest context below this one with which the model has room, to about an eighth. Only the files' headers are read.
+#[unconfined]
+fn shorter<E: Engine>(options: &Options, paths: &[String], context: usize) -> Option<usize> {
+    let fits = |context: usize| planned::<E>(options, paths, context).is_ok();
+    let mut above = context;
+    let mut best = loop {
+        let next = above / 2 / 128 * 128;
+        if next < 1024 { return None; }
+        if fits(next) { break next; }
+        above = next;
+    };
+    while above - best > (best / 8).max(128) {
+        let middle = (best + above) / 2 / 128 * 128;
+        if fits(middle) { best = middle; } else { above = middle; }
+    }
+    Some(best)
+}
+
+/// Ends the program, since the model can't be loaded with a context of so many tokens. If it is too large, that is told with what would fit.
+#[unconfined]
+fn refused<E: Engine>(options: &Options, paths: &[String], context: usize, error: &CardError) -> ! {
+    let Some(short) = error.short() else { stop(&format!("can't load the model: {error}")) };
+    let gib = |bytes: u64| format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64);
+    let lacks = |bytes: u64| if bytes == 0 { String::from("Some") } else if bytes < 100 << 20 { format!("At least {} MiB", (bytes >> 20) + 1) } else { format!("At least {}", gib(bytes)) };
+    let chats = if options.serves || options.chats || options.prompt_cache.is_some() { options.cache } else { 0 };
+    let (what, else_what) = match short {
+        Short::Ram(missing) => (
+            format!(
+                "there is too little RAM. {} more would be needed: the model may take {}, which is {}{}", lacks(missing), gib(ram_for(options)),
+                if options.ram.is_some() { "what --ram-gib allows" } else { "what is free now, less 4 GiB for other programs" },
+                if chats > 0 { format!(", less {} for earlier chats (--cache-gib)", gib(chats)) } else { String::new() },
+            ),
+            if options.ram.is_some() { "A larger --ram-gib or a smaller file of the model can help" } else { "Ending other programs or a smaller file of the model can help" },
+        ),
+        Short::Cards(missing) => (
+            format!("{} too little free memory. {} more would be needed for the weights that have to be there and a text of {context} tokens", if options.gpu.is_some() { "the card has" } else { "the cards have" }, lacks(missing)),
+            "Ending other programs that use the cards, a smaller --batch-size or a smaller file of the model can help",
+        ),
+    };
+    // A model on the processor is never planned, so nothing is known of other contexts there.
+    let is_planned = planned::<E>(options, paths, context).map_or(true, |own| !own.0.is_empty());
+    let way = match if is_planned { shorter::<E>(options, paths, context) } else { None } {
+        Some(fits) => format!("With --ctx-size {fits} it should fit"),
+        None if is_planned => format!("A shorter --ctx-size wouldn't be enough. {else_what}"),
+        None => String::from(else_what),
+    };
+    stop(&format!("the model doesn't fit: {what}. {way}"))
 }
 
 /// The longest context that costs little speed. Where there is no estimate, no more blocks may go to the processor.
@@ -683,7 +732,7 @@ fn choose_context<E: Engine>(options: &Options, paths: &[String]) -> usize {
     let first = loop {
         match planned::<E>(options, paths, start) {
             Ok(own) => break own,
-            Err(error) if start == 1024 => stop(&format!("the model has no room: {error:?}")),
+            Err(error) if start == 1024 || error.short().is_none() => refused::<E>(options, paths, start, &error),
             Err(_) => start /= 2,
         }
     };
@@ -740,7 +789,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     }
     let options = &options;
     if options.shows_plan {
-        match planned::<E>(options, paths, options.context) { Ok(own) => show_plan(&speaker.name, options.context, &own), Err(error) => stop(&format!("no plan: {error:?}")) }
+        match planned::<E>(options, paths, options.context) { Ok(own) => show_plan(&speaker.name, options.context, &own), Err(error) => refused::<E>(options, paths, options.context, &error) }
         return;
     }
     // The port first, so that a taken one is known before the model is loaded.
@@ -768,7 +817,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     let drafter = if options.draft == "model" { Some(options.draft_model.as_deref().unwrap_or("")) } else { None };
     let (mut engine, plan) = match E::open_drafting(paths, drafter, split_of(options), options.batch, options.context, options.kept, ram) {
         Ok(opened) => opened,
-        Err(error) => stop(&format!("can't load the model: {error:?}")),
+        Err(error) => refused::<E>(options, paths, options.context, &error),
     };
     if options.prefer > 0.0 && !engine.prefer_loaded(options.prefer) { watch::warn("--prefer-loaded does nothing with this model"); }
     // Chats that wait to be written take RAM beside those that are kept, but only of what is free now.

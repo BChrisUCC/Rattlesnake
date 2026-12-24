@@ -59,10 +59,10 @@ pub struct Plan {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// The dense weights and the states don't fit on the GPUs.
-    GpusTooSmall,
+    /// The dense weights and the states don't fit on the GPUs. So many bytes are missing there with the split that needs the fewest more.
+    GpusTooSmall { missing: u64 },
     /// Not even the token embedding fits.
-    RamTooSmall,
+    RamTooSmall { missing: u64 },
 }
 
 /// GPU buffers start at multiples of this.
@@ -76,6 +76,22 @@ fn take(budget: &mut Budget, bytes: u64) -> bool {
     budget.reserve(bytes as usize)
 }
 
+/// The bytes of a GPU that hold the dense weights and the states of these blocks. The last block's GPU also makes the scores.
+fn fixed(needs: &Needs, own: &[usize]) -> (u64, u64) {
+    let output = if own.last().is_some_and(|&block| block + 1 == needs.blocks.len()) { rounded(needs.output) } else { 0 };
+    (own.iter().map(|&block| rounded(needs.blocks[block].dense)).sum::<u64>() + output, own.iter().map(|&block| rounded(needs.blocks[block].state)).sum())
+}
+
+/// How many bytes the GPUs lack for what has to be there, if the second one starts at block `split`.
+fn lack(needs: &Needs, machine: &Machine, split: usize) -> u64 {
+    let blocks = needs.blocks.len();
+    machine.gpus.iter().enumerate().map(|(which, card)| {
+        let own: Vec<usize> = if which == 0 { (0..split).collect() } else { (split..blocks).collect() };
+        let (dense, state) = fixed(needs, &own);
+        (card.scratch + dense + state).saturating_sub(card.free)
+    }).sum()
+}
+
 /// The plan whose second GPU starts at block `split`.
 fn with_split(needs: &Needs, machine: &Machine, split: usize) -> Option<Plan> {
     let blocks = needs.blocks.len();
@@ -85,12 +101,7 @@ fn with_split(needs: &Needs, machine: &Machine, split: usize) -> Option<Plan> {
     for (which, card) in machine.gpus.iter().enumerate() {
         let own: Vec<usize> = (0..blocks).filter(|&block| gpu[block] == which).collect();
         let mut budget = Budget::new(card.free as usize);
-        let mut dense: u64 = own.iter().map(|&block| rounded(needs.blocks[block].dense)).sum();
-        // The last block's GPU also makes the scores.
-        if gpu.last() == Some(&which) {
-            dense += rounded(needs.output);
-        }
-        let state: u64 = own.iter().map(|&block| rounded(needs.blocks[block].state)).sum();
+        let (dense, state) = fixed(needs, &own);
         if !take(&mut budget, card.scratch) || !take(&mut budget, dense) || !take(&mut budget, state) {
             return None;
         }
@@ -160,10 +171,11 @@ fn with_split(needs: &Needs, machine: &Machine, split: usize) -> Option<Plan> {
 pub fn plan(needs: &Needs, machine: &Machine) -> Result<Plan, Refusal> {
     assert!(machine.gpus.len() == 1 || machine.gpus.len() == 2, "a plan is for one or two GPUs");
     if needs.embedding > machine.ram {
-        return Err(Refusal::RamTooSmall);
+        return Err(Refusal::RamTooSmall { missing: needs.embedding - machine.ram });
     }
     let blocks = needs.blocks.len();
     let mut best: Option<Plan> = None;
+    let mut missing = u64::MAX;
     for split in 0..=blocks {
         if machine.gpus.len() == 1 && split < blocks {
             continue;
@@ -179,7 +191,9 @@ pub fn plan(needs: &Needs, machine: &Machine) -> Result<Plan, Refusal> {
             if better {
                 best = Some(plan);
             }
+        } else {
+            missing = missing.min(lack(needs, machine, split));
         }
     }
-    best.ok_or(Refusal::GpusTooSmall)
+    best.ok_or(Refusal::GpusTooSmall { missing })
 }

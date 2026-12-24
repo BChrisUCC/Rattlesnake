@@ -5,7 +5,7 @@
 //! and runs the remaining blocks + output head on CPU in RAM (strict zero-swap budget). If all blocks fit on the cards, the output head does too.
 
 use crate::arrange::SPARE;
-use crate::block::{CardError, put};
+use crate::block::{CardError, Short, put};
 use crate::engine::{Counts, Engine, Place, Split};
 /// See `Engine::costs`.
 const COSTS: [f32; 9] = [1.31, 1.56, 1.9, 2.45, 2.9, 3.4, 3.9, 4.4, 4.9];
@@ -1273,7 +1273,7 @@ fn place(
         let (own, other) = needs(files, batch)?;
         for (device, usable) in &mut free_vram {
             let wanted = if *device == drafts_on { own } else { other };
-            if *usable < wanted { return Err(CardError::Place("no room for the drafter on the cards")); }
+            if *usable < wanted { return Err(CardError::Room(Short::Cards(wanted - *usable))); }
             *usable -= wanted;
         }
     }
@@ -1336,10 +1336,15 @@ impl Engine for MuseGlimmer {
 
     #[unconfined]
     fn planned(
-        paths: &[String], drafter: Option<&str>, split: Split, batch: usize, context: usize, _kept: [Kept; 2], _ram: u64,
+        paths: &[String], drafter: Option<&str>, split: Split, batch: usize, context: usize, _kept: [Kept; 2], ram: u64,
     ) -> Result<(Vec<Place>, Option<Plan>), CardError> {
         let model = CpuModel::open(paths)?;
-        Ok((place(&model.config, &model.files, model.vocabulary(), drafter, split, batch, context)?.places, None))
+        let placed = place(&model.config, &model.files, model.vocabulary(), drafter, split, batch, context)?;
+        // As for loading. Without a card for the scores, their matrix is in RAM.
+        let output = if placed.head_on.is_none() { weight_bytes(&model.files, |name| name == b"output.weight") } else { 0 };
+        let wanted = placed.cpu_ram_needed + output;
+        if wanted > ram { return Err(CardError::Room(Short::Ram(wanted - ram))); }
+        Ok((placed.places, None))
     }
 
     #[unconfined]
@@ -1360,7 +1365,7 @@ impl Engine for MuseGlimmer {
 
         let mut budget = Budget::new(ram as usize);
         if !budget.reserve(cpu_ram_needed as usize) {
-            return Err(CardError::Place("not enough RAM for CPU overflow blocks and output weights"));
+            return Err(CardError::Room(Short::Ram(cpu_ram_needed - budget.left() as u64)));
         }
 
         // The first card's last blocks lend their memory to the computer's blocks. All of them are then in RAM a second time.

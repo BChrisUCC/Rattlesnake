@@ -2,7 +2,7 @@
 //! The pass through all blocks, on one or more cards.
 
 use crate::arrange::arrange;
-use crate::block::{Attention, CardError, Loader, Mixer, REDO, Recurrent, State, Table, get};
+use crate::block::{Attention, CardError, Short, Loader, Mixer, REDO, Recurrent, State, Table, get};
 use crate::cached::{Cached, Source};
 use crate::elastic::{self, Elastic, Stretch};
 use crate::grouped::{FEW_TOKENS, FROM, moves};
@@ -749,7 +749,7 @@ fn place(
                 })?;
             let rows: Vec<u64> = states.iter().zip(&config.is_recurrent).map(|(&state, &recurrent)| if recurrent { 0 } else { state }).collect();
             // With a limit for the slots, none come from the memory for long texts. A mere plan mustn't take that memory.
-            if loads && wish.slots.is_none() { elastic = elastic::prepare(&model.files.headers(), &mut places, &rows, config.experts)?; }
+            if wish.slots.is_none() { elastic = if loads { elastic::prepare(&model.files.headers(), &mut places, &rows, config.experts)? } else { elastic::expected(&places, &rows, config.experts) }; }
             (places, Some(plan))
         }
     };
@@ -843,7 +843,9 @@ impl Engine for Qwen4 {
     ) -> Result<(Vec<Place>, Option<Plan>), CardError> {
         let model = Model::open(paths)?;
         let Some(needs) = needs(&model.files.headers(), context as u64) else { return Err(CardError::Place("a plan for this model")) };
-        let (places, plan, _) = place(&model, drafter.is_some(), split, batch, context, kept, ram, needs.skipped, false)?;
+        let (places, plan, elastic) = place(&model, drafter.is_some(), split, batch, context, kept, ram, needs.skipped, false)?;
+        // As for loading, so that no plan is given that can't be used.
+        reserve_experts(&needs, &places, elastic, &mut Budget::new(ram.saturating_sub(needs.embedding) as usize))?;
         Ok((places, plan))
     }
 
@@ -859,7 +861,7 @@ impl Engine for Qwen4 {
         let Some(needs) = needs(&model.files.headers(), context as u64) else { return Err(CardError::Place("a plan for this model")) };
         let mut budget = Budget::new(ram as usize);
         if !budget.reserve(needs.embedding as usize) {
-            return Err(CardError::Load(LoadError::TooLarge { block: 0, needs: needs.embedding, left: budget.left() as u64 }));
+            return Err(CardError::Room(Short::Ram(needs.embedding - budget.left() as u64)));
         }
         let (places, plan, elastic) = place(&model, drafter.is_some(), split, batch, context, kept, ram, needs.skipped, true)?;
         reserve_experts(&needs, &places, elastic, &mut budget)?;
