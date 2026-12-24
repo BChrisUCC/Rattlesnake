@@ -20,6 +20,7 @@ const HELP: &str = "\
 rattlenode -m MODEL.gguf -p PROMPT [options]     answers one prompt
 rattlenode -m MODEL.gguf --chat [options]        talks with you in the terminal
 rattlenode -m MODEL.gguf --serve [options]       serves on this computer
+rattlenode --models FILE [options]               serves several models, one at a time
 
   -m, --model FILE        the first file of the model. The others are found by their numbers
   -p, --prompt TEXT       the user's message
@@ -77,6 +78,10 @@ rattlenode -m MODEL.gguf --serve [options]       serves on this computer
       --end-with-stdin    also ends once its standard input is closed, for a program that starts this one
       --keep-answers MIB  RAM for the answers of the Responses form that a client can come back to, 0 for none (default 64)
       --no-warmup         without the short text that the server writes for itself at the start, so that the first answer isn't slower
+      --models FILE       the models that the server can change between, each with its flags: `[NAME]`, `model = FILE.gguf`, `ctx-size = 32768` and
+                          so on, a line for each. A request loads the one it names. See README.md. Only --host, --port, --api-key-file,
+                          --end-with-stdin and --unload-after go with it
+      --unload-after SEC  with --models: unloads a model that nobody has used for so long
       --host ADDRESS      127.0.0.1, ::1 or localhost. Others are refused
       --port N            (default 8080)
       --api-key-file F    clients of the server have to send one of the keys in this file, which has one a line, or the
@@ -133,6 +138,9 @@ struct Options {
     host: String,
     port: u16,
     bench: Option<String>,
+    /// The settings file for several models.
+    models: Option<String>,
+    unload_after: Option<u64>,
 }
 
 impl Options {
@@ -160,7 +168,7 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 fn options() -> Options {
     let mut out = Options {
         model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, think_end: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, saves: None, saves_most: 20 << 30, order: Order::LongestUnused, prompt_cache: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
-        serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None,
+        serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None, models: None, unload_after: None,
     };
     // A key in the environment isn't seen in the list of programs, as one on the command line would be.
     if let Ok(key) = std::env::var("RATTLENODE_API_KEY") { if !key.is_empty() { out.keys.push(key); } }
@@ -238,9 +246,24 @@ fn options() -> Options {
             "--api-key-file" => out.keys = keys_of(&value),
             "--port" => out.port = parsed(&name, value),
             "--bench" => out.bench = Some(value),
+            "--models" => out.models = Some(value),
+            "--unload-after" => out.unload_after = Some(parsed(&name, value)),
             _ => stop(&format!("{name} isn't known. See --help")),
         }
     }
+    if out.models.is_some() {
+        // The rest belongs into the file, so a flag that is given here would do nothing.
+        let others = ["--host", "--port", "--api-key-file", "--unload-after", "--models"];
+        let mut args = std::env::args().skip(1);
+        while let Some(name) = args.next() {
+            if name == "--serve" || name == "--end-with-stdin" { continue; }
+            if !others.contains(&name.as_str()) { stop(&format!("{name} doesn't go with --models. Flags for the models are lines in that file, such as `ctx-size = 32768`")); }
+            let _ = args.next();
+        }
+        if !["127.0.0.1", "::1", "localhost"].contains(&out.host.as_str()) { stop("--host can only be this computer: 127.0.0.1, ::1 or localhost"); }
+        return out;
+    }
+    if out.unload_after.is_some() { stop("--unload-after only goes with --models"); }
     if out.model.is_empty() { stop("which model? See --help"); }
     if let Some(path) = file {
         let Ok(text) = std::fs::read_to_string(&path) else { stop(&format!("{path} can't be read as text")) };
@@ -301,8 +324,25 @@ fn shards(first: &str) -> Vec<String> {
     vec![String::from(first)]
 }
 
+/// Serves several models. Each one runs in a program of its own, so that everything it took is free once it ends.
+#[unconfined]
+fn serve_models(options: &Options, path: &str) {
+    let text = match std::fs::read_to_string(path) { Ok(text) => text, Err(error) => stop(&format!("can't read {path}: {error}")) };
+    let settings = match router::settings(&text) { Ok(settings) => settings, Err(error) => stop(&format!("{path}: {error}")) };
+    for model in &settings.models {
+        if !std::path::Path::new(&model.path).is_file() { stop(&format!("{path}: [{}] has the model {}, which isn't there", model.name, model.path)); }
+    }
+    let program = match std::env::current_exe() { Ok(own) => own.display().to_string(), Err(error) => stop(&format!("can't find this program's own file: {error}")) };
+    let listener = match TcpListener::bind((options.host.as_str(), options.port)) { Ok(listener) => listener, Err(error) => stop(&format!("can't listen on port {}: {error}", options.port)) };
+    let ending = Arc::new(AtomicBool::new(false));
+    watch(ending.clone(), options.watches_input);
+    let idle = options.unload_after.filter(|own| *own > 0).map(Duration::from_secs);
+    router::serve(listener, router::Options { program, host: options.host.clone(), port: options.port, keys: options.keys.clone(), idle, settings }, ending);
+}
+
 fn main() {
     let options = options();
+    if let Some(path) = &options.models { return serve_models(&options, path); }
     let paths = shards(&options.model);
     let mut speaker = {
         let files = match Files::open(&paths) { Ok(files) => files, Err(error) => stop(&format!("can't open the model: {error:?}")) };

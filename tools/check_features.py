@@ -124,7 +124,7 @@ try:
     if call:
         then = dict(brief, input=first['input'] + a['output'] + [dict(type='function_call_output', call_id=call[0]['call_id'], output='Hail, 3 degrees')], tools=tools, max_output_tokens=200); a = json.loads(ask('/v1/responses', then)[1])
         check('and read its result', any(i['type'] == 'message' and 'hail' in i['content'][0]['text'].lower() for i in a.get('output', [])), a)
-    for more in (dict(previous_response_id='resp_1'), dict(background=True), dict(text=dict(format=dict(type='sonnet'))), dict(tools=[dict(type='web_search')]), dict(input=[dict(type='item_reference', id='x')]), dict(input=[dict(role='user', content=[dict(type='input_image', image_url='x')])]), dict(n=2), dict(input=None)):
+    for more in (dict(background=True, store=False), dict(text=dict(format=dict(type='sonnet'))), dict(tools=[dict(type='web_search')]), dict(input=[dict(type='item_reference', id='x')]), dict(input=[dict(role='user', content=[dict(type='input_image', image_url='x')])]), dict(n=2), dict(input=None)):
         s, t = ask('/v1/responses', dict(dict(input='Hi', max_output_tokens=1), **more)); check(f'responses refuse {more}', s == 400 and 'error' in json.loads(t), (s, t))
     # Refused, not ignored.
     base = dict(messages=user('Hi'), max_tokens=1)

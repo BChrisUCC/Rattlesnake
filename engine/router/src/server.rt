@@ -48,6 +48,7 @@ impl Drop for Open {
 enum Form {
     OpenAi,
     Anthropic,
+    Ollama,
 }
 
 /// An answer of the router's own.
@@ -68,7 +69,7 @@ fn good(body: String) -> Answer { Answer { status: 200, kind: "application/json"
 fn refuse(form: Form, status: u16, message: &str) -> Answer {
     let message = quoted(message);
     let kind = if status >= 500 { if form == Form::Anthropic { "api_error" } else { "server_error" } } else { "invalid_request_error" };
-    let body = if form == Form::Anthropic {
+    let body = if form == Form::Ollama { format!("{{\"error\":{message}}}") } else if form == Form::Anthropic {
         format!("{{\"type\":\"error\",\"error\":{{\"type\":\"{}\",\"message\":{message}}}}}", if status == 404 { "not_found_error" } else { kind })
     } else {
         format!("{{\"error\":{{\"message\":{message},\"type\":\"{kind}\",\"param\":null,\"code\":null}}}}")
@@ -221,7 +222,7 @@ fn connection(stream: &mut TcpStream, shared: &Shared) -> Option<Answer> {
     if !host || !origin { return Some(refuse(Form::OpenAi, 403, "only for programs on this computer")); }
     let method = String::from_utf8_lossy(bytes_of(&bytes, head.method)).into_owned();
     let path = String::from_utf8_lossy(bytes_of(&bytes, head.path)).into_owned();
-    let form = if path == "/v1/messages" || path.starts_with("/v1/messages/") { Form::Anthropic } else { Form::OpenAi };
+    let form = if path == "/v1/messages" || path.starts_with("/v1/messages/") { Form::Anthropic } else if path.starts_with("/api/") { Form::Ollama } else { Form::OpenAi };
     let given = match (head.key, head.login) {
         (Some(key), _) => Some(bytes_of(&bytes, key)),
         (None, Some(login)) => {
@@ -240,6 +241,8 @@ fn connection(stream: &mut TcpStream, shared: &Shared) -> Option<Answer> {
         ("/health" | "/models" | "/v1/models", _) => return Some(refuse(form, 405, "nothing here for this method")),
         ("/models/load" | "/models/unload", "POST") => {}
         ("/models/load" | "/models/unload", _) => return Some(refuse(form, 405, "use POST here")),
+        ("/api/version", "GET") => return Some(good(String::from("{\"version\":\"0.13.0\"}"))),
+        ("/api/tags" | "/api/ps", "GET") => return Some(good(ollama_list(shared, path == "/api/ps"))),
         (_, "POST") if !is_about_answer => {}
         _ => {
             if head.length > 0 && !receive_body(stream, &mut bytes, &head) { return None; }
@@ -252,7 +255,8 @@ fn connection(stream: &mut TcpStream, shared: &Shared) -> Option<Answer> {
         kind.end = kind.start + own[..end].trim_ascii_end().len();
         is_word(&bytes, kind, b"application/json")
     });
-    if !is_json { return Some(refuse(form, 415, "the Content-Type has to be application/json")); }
+    // Ollama's own clients don't always name the kind.
+    if !is_json && form != Form::Ollama { return Some(refuse(form, 415, "the Content-Type has to be application/json")); }
     if !receive_body(stream, &mut bytes, &head) { return None; }
     let Some(body) = json::parse(&bytes[head.body..]) else { return Some(refuse(form, 400, "the body isn't JSON")) };
     let name = match body.get(b"model") {
@@ -262,7 +266,8 @@ fn connection(stream: &mut TcpStream, shared: &Shared) -> Option<Answer> {
     };
     let found = match name.as_deref() {
         None => None,
-        Some(name) => match shared.settings.find(name) {
+        // Ollama's clients add the version `latest` to a name without one.
+        Some(name) => match shared.settings.find(name).or_else(|| if form == Form::Ollama { shared.settings.find(name.strip_suffix(":latest")?) } else { None }) {
             Some(found) => Some(found),
             None => return Some(refuse(form, 404, &unknown(&shared.settings, name))),
         },
@@ -275,6 +280,14 @@ fn connection(stream: &mut TcpStream, shared: &Shared) -> Option<Answer> {
         let is_there = shared.keeper.order_unload(found.map(|own| own.0));
         return Some(if is_there { good(String::from("{\"success\":true}")) } else { refuse(form, 400, if found.is_some() { "the model isn't running" } else { "no model is running" }) });
     }
+    // In Ollama's form, a request without a text loads the model or unloads it, as `keep_alive` says.
+    if form == Form::Ollama && matches!(path.as_str(), "/api/chat" | "/api/generate") && body.get(b"keep_alive").is_some_and(is_nothing) {
+        let has_text = body.get(b"messages").and_then(|own| own.list()).is_some_and(|own| !own.is_empty()) || body.get(b"prompt").and_then(|own| own.text()).is_some_and(|own| !own.is_empty());
+        if !has_text {
+            let _ = shared.keeper.order_unload(found.map(|own| own.0));
+            return Some(good(format!("{{\"model\":{},\"created_at\":\"1970-01-01T00:00:00Z\",\"response\":\"\",\"message\":{{\"role\":\"assistant\",\"content\":\"\"}},\"done\":true,\"done_reason\":\"unload\"}}", quoted(name.as_deref().unwrap_or("")))));
+        }
+    }
     // Only the text is kept while the request waits, since what was read of it can take many times as much.
     let filled = found.and_then(|(model, set)| set.map(|set| fill(body, set, &shared.settings.models[model].name)));
     if let Some(filled) = filled {
@@ -282,6 +295,30 @@ fn connection(stream: &mut TcpStream, shared: &Shared) -> Option<Answer> {
         bytes.extend_from_slice(&filled);
     }
     ask(stream, shared, &bytes, &head, form, found.map(|own| own.0))
+}
+
+/// Whether a time to keep a model is none: 0, "0", "0s" and the like.
+fn is_nothing(own: &Value) -> bool {
+    let text = match own { Value::Text(text) => text, Value::Number(text) => text, _ => return false };
+    let digits: Vec<u8> = text.iter().copied().take_while(|byte| byte.is_ascii_digit() || *byte == b'.').collect();
+    !digits.is_empty() && digits.iter().all(|byte| matches!(byte, b'0' | b'.')) && text[digits.len()..].iter().all(|byte| byte.is_ascii_lowercase())
+}
+
+/// The names in Ollama's form: all of them, or those of the loaded model.
+fn ollama_list(shared: &Shared, only_loaded: bool) -> String {
+    let states = shared.keeper.states();
+    let mut names: Vec<(&str, usize)> = Vec::new();
+    for (number, model) in shared.settings.models.iter().enumerate() {
+        names.push((&model.name, number));
+        names.extend(model.aliases.iter().map(|alias| (alias.as_str(), number)));
+    }
+    names.extend(shared.settings.sets.iter().map(|set| (set.name.as_str(), set.base)));
+    let all: Vec<String> = names.iter().filter(|(_, number)| !only_loaded || states[*number].0 == "loaded").map(|(name, _)| {
+        let name = quoted(name);
+        let time = if only_loaded { "\"expires_at\":\"2100-01-01T00:00:00Z\",\"size_vram\":0" } else { "\"modified_at\":\"1970-01-01T00:00:00Z\"" };
+        format!("{{\"name\":{name},\"model\":{name},\"size\":0,\"digest\":\"\",\"details\":{{\"parent_model\":\"\",\"format\":\"gguf\",\"family\":\"\",\"families\":[],\"parameter_size\":\"\",\"quantization_level\":\"\"}},{time}}}")
+    }).collect();
+    format!("{{\"models\":[{}]}}", all.join(","))
 }
 
 /// Says which names there are.
