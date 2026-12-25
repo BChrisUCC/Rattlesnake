@@ -79,6 +79,27 @@ fn self_test() {
     let mut fresh = Sampler::new(hot, 3);
     assert!(picks.iter().all(|&pick| pick == fresh.pick(&scores, &[])), "reset leaves settings behind");
     same_as_plain();
+    // With the model's own scores, a drafter that draws alike guesses each coming token, and the draws stay the same.
+    let near: Vec<(u32, f32)> = scores.iter().enumerate().rev().map(|(token, &score)| (token as u32, score)).collect();
+    for (top_k, top_p, min_p) in [(20, 0.95, 0.0), (14, 0.95, 0.0), (0, 0.9, 0.05), (0, 1.0, 0.0), (0, 1.0, 0.02), (20, 1.0, 0.02)] {
+        for temperature in [0.6, 1.0, 3.0] {
+            for seed in 0..200 {
+                let settings = Settings { repetition_penalty: 1.0, temperature, top_k, top_p, min_p };
+                let (mut one, mut other) = (Sampler::new(settings, seed), Sampler::new(settings, seed));
+                let coming = one.coming().unwrap();
+                for place in 0..8 {
+                    let (token, chance) = coming.guess(place, &near).unwrap();
+                    let picked = one.pick(&scores, &[]);
+                    assert_eq!(picked, Some(token), "the drafter draws another token at place {place}");
+                    assert_eq!(picked, other.pick(&scores, &[]), "looking ahead changes the draws");
+                    assert!(chance > 0.0 && chance <= 1.0, "a chance of {chance}");
+                }
+                assert!(coming.guess(8, &near).is_none());
+            }
+        }
+    }
+    sampler.reset(settings, 3);
+    assert!(sampler.coming().is_none(), "temperature 0 has no draws");
     println!("self_test ok");
 }
 
