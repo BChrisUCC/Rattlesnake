@@ -1,10 +1,12 @@
 #![dialect(Rust)]
 //! Texts go when the computer itself gets short of RAM, in the cache's order, and answers stay as they are.
 
-use crate::{Random, Run};
+use crate::{HOLDS, Random, Run, files};
 use reuse::{Emptied, Order, Salt, Wishes};
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 const PLENTY: usize = 1 << 30;
 const FLOOR: u64 = 1 << 31;
@@ -77,6 +79,49 @@ pub fn tests(folder: &str) {
     run.ask(&texts[1], &[], true);
     assert!(run.memory.others() == 0 && run.ask(&texts[0], &[1], true) == Some(2000));
     run.end();
+    let _ = std::fs::remove_dir_all(folder);
+
+    // A text that is still being written is on its way out, so no other one goes for the same lack. If it stays in RAM too, that frees nothing.
+    for is_saved in [false, true] {
+        let (mut run, free) = (Run::with_disk(PLENTY, folder, 1 << 30, "short"), Rc::new(Cell::new(u64::MAX)));
+        let own = free.clone();
+        run.memory.watch_free(FLOOR, Box::new(move || Some(own.get())));
+        for text in &texts { run.ask(text, &[], true); }
+        HOLDS.store(true, Ordering::Relaxed);
+        if is_saved { assert!(run.memory.save(&run.model) == Ok(true)); }
+        free.set(FLOOR - 1);
+        for _ in 0..4 {
+            run.memory.relieve();
+            assert!(run.memory.others() == 3, "{} texts are left", run.memory.others());
+        }
+        free.set(FLOOR - TEXT - 1);
+        run.memory.relieve();
+        assert!(run.memory.others() == 2);
+        HOLDS.store(false, Ordering::Relaxed);
+        // Once they are written, they don't count any more.
+        free.set(FLOOR - 1);
+        for _ in 0..1000 {
+            if run.memory.others() < 2 { break; }
+            std::thread::sleep(Duration::from_millis(2));
+            run.memory.relieve();
+        }
+        assert!(run.memory.others() == 1);
+        run.end();
+        assert!(files(folder).len() == 3, "{:?}", files(folder));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    // Without RAM for a copy, none is made for the disk either.
+    let mut run = Run::with_disk(PLENTY, folder, 1 << 30, "short");
+    let free = Rc::new(Cell::new(u64::MAX));
+    let own = free.clone();
+    run.memory.watch_free(FLOOR, Box::new(move || Some(own.get())));
+    run.ask_with(&texts[0], &[], Some(&wishes(Some(3600), 0)), true);
+    run.ask(&texts[1], &[], true);
+    free.set(FLOOR + 6000);
+    assert!(run.ask(&texts[2], &[1], true) == Some(0) && run.memory.others() == 1);
+    run.end();
+    assert!(files(folder).is_empty(), "{:?}", files(folder));
     let _ = std::fs::remove_dir_all(folder);
 
     // Whatever is free, no answer changes.

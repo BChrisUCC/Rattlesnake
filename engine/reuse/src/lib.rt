@@ -254,8 +254,11 @@ impl<R: Reader> Memory<R> {
     fn relieve_for(&mut self, more: usize, about: Option<&About>) -> bool {
         let Some(own) = &self.free else { return true };
         let wanted = own.least.saturating_add(more as u64);
+        // What went to the disk before is free soon, so nothing else has to go for that.
+        let stay: Vec<(&[u32], Salt)> = self.texts.iter().map(|text| (&text.tokens[..], text.about.salt)).collect();
+        let leaving = match &self.disk { Some(disk) => disk.leaving(&stay) as u64, None => 0 };
         // Without a number from Linux, nothing is known to be short.
-        let lack = || (own.now)().map_or(0, |free| wanted.saturating_sub(free));
+        let lack = || (own.now)().map_or(0, |free| wanted.saturating_sub(free.saturating_add(leaving)));
         let mut left = lack();
         if left == 0 { return true; }
         if self.texts.is_empty() { return false; }
@@ -439,7 +442,10 @@ impl<R: Reader> Memory<R> {
         let bytes = reader.copy_bytes(end);
         let about = self.about;
         // Its marks are counted already.
-        if self.make_room_for(bytes, &about) && self.relieve_for(bytes, Some(&about)) {
+        let has_room = self.make_room_for(bytes, &about);
+        // If the computer is short of RAM, there is none for a copy that goes to the disk either.
+        if has_room && !self.relieve_for(bytes, Some(&about)) { return Ok(()); }
+        if has_room {
             let copy = reader.copy(end)?;
             self.texts.push(Text { tokens: self.tokens[..end].to_vec(), places: self.places.clone(), copy: Arc::new(copy), bytes, about });
             self.places.clear();
