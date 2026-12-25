@@ -71,6 +71,7 @@ python3 tools/check_grammar.py bazel-bin/tests/grammar/check   # the same crate 
 ref/.venv/bin/python tools/check_template.py bazel-bin/tests/template/check [--quick] [--seed N]   # engine/template against jinja2
 bazel-bin/tests/aids/trial DIR                   # the commands such as doctor and model, with files that it writes into DIR
 bazel-bin/tests/serve/tools                      # tool-call parser + json::parse_prefix unit + 10,000 random texts for each of the two parsers
+bazel-bin/tests/serve/calls ALL_SHARDS_OF_A_MODEL   # whether a model can write its tool calls in its own tokens while they are held to a form. Reads the vocabulary only
 CUDA_VISIBLE_DEVICES= bazel-bin/tests/serve/beside  # /v1/embeddings, /api/embed and /v1/rerank of a running server, with models that only pretend
 PY=ref/.venv/bin/python
 $PY tools/check_gguf.py bazel-bin/tests/gguf/dump bazel-bin/tests/gguf/fuzz 300000 QWEN4_SHARDS -- NEMOCHONK_SHARDS

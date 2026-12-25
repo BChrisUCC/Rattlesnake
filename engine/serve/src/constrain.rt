@@ -136,7 +136,7 @@ pub struct Constraint {
     prefix: Vec<u32>,
     /// The tokens before the name of a call that the model begins by itself. Empty if its calls aren't watched.
     opening: Vec<u32>,
-    /// Target byte strings for `NameChoice` (Qwen4: `"{name}>"`, NemoChonk: `"{name}"`).
+    /// Target byte strings for `NameChoice` (Qwen4: `"={name}>"`, NemoChonk: `"{name}"`, Muse Glimmer: `"{name}\">"`).
     targets: Vec<Vec<u8>>,
     /// Bytes emitted so far during `NameChoice` or `WatchToolName` (pre-allocated to 128 bytes).
     name_buf: Vec<u8>,
@@ -154,8 +154,8 @@ pub struct Constraint {
     shape: Option<Arc<Grammar>>,
     /// Whether the model may also call a tool in place of the answer.
     has_tools: bool,
-    /// The places of a grammar whose masks are known, the last used at the end.
-    masks: Vec<(Vec<Cursor>, Vec<u64>)>,
+    /// The places of a tool's grammar, or of the answer's for None, whose masks are known, the last used at the end.
+    masks: Vec<(Option<usize>, Vec<Cursor>, Vec<u64>)>,
 }
 
 impl Constraint {
@@ -284,9 +284,12 @@ impl Constraint {
         let mut targets = Vec::with_capacity(tool_names.len());
         match speaker.family {
             Family::Qwen4 => {
-                speaker.tokenizer.encode("\n<function=", false, &mut prefix);
+                // `=` belongs to the name: in the model's own tokens it is often one with the name's start, as in `=read`. After a `=` alone, such a
+                // name looks wrong to it, and it takes another tool.
+                speaker.tokenizer.encode("\n<function", false, &mut prefix);
                 for name in tool_names {
-                    let mut t = Vec::with_capacity(name.len() + 1);
+                    let mut t = Vec::with_capacity(name.len() + 2);
+                    t.push(b'=');
                     t.extend_from_slice(name.as_bytes());
                     t.push(b'>');
                     targets.push(t);
@@ -515,9 +518,11 @@ impl Constraint {
         let Some(speaker) = self.speaker.clone() else { return false };
         // What may come only depends on the place, but for the marks at the start of an answer.
         let first = matches!(self.stage, Stage::Answer { begun: false, .. });
-        if let Some(at) = self.masks.iter().position(|(known, _)| *known == cursors && !first) {
+        // The same place in another tool's grammar is another one.
+        let whose = match &self.stage { Stage::GrammarArgs { idx, .. } => Some(*idx), _ => None };
+        if let Some(at) = self.masks.iter().position(|(owner, known, _)| *owner == whose && *known == cursors && !first) {
             let found = self.masks.remove(at);
-            mask.copy_from_slice(&found.1);
+            mask.copy_from_slice(&found.2);
             self.masks.push(found);
             return true;
         }
@@ -559,7 +564,7 @@ impl Constraint {
         if mask.iter().all(|&word| word == 0) { for &end in &self.ends { set_bit(mask, end as usize); } }
         if !first {
             if self.masks.len() >= MASKS { self.masks.remove(0); }
-            self.masks.push((cursors, mask.to_vec()));
+            self.masks.push((whose, cursors, mask.to_vec()));
         }
         true
     }
@@ -618,7 +623,7 @@ impl Constraint {
                 self.name_buf.extend_from_slice(&tb[..take]);
                 if self.family == Family::Qwen4 {
                     let found = self.targets.iter().find(|tgt| self.name_buf.len() >= tgt.len() && self.name_buf[..tgt.len()] == tgt[..])
-                        .and_then(|tgt| String::from_utf8(tgt[..tgt.len().saturating_sub(1)].to_vec()).ok());
+                        .and_then(|tgt| String::from_utf8(tgt[1..tgt.len() - 1].to_vec()).ok());
                     if let Some(name) = found {
                         self.name_buf.clear();
                         self.matched_name = Some(name.clone());

@@ -1,0 +1,77 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! `calls MODEL.gguf [MORE SHARDS]`: whether a model can write its tool calls in its own tokens while they are held to a form. Reads the vocabulary only.
+//! What is forced has to be what the model would write itself: after other tokens for the same text, it takes another tool.
+
+use grammar::{Grammar, Target};
+use serve::{Constraint, Family, Speaker, ToolChoice};
+use shards::Files;
+use std::sync::Arc;
+
+fn fail(message: &str) -> ! {
+    eprintln!("FAILED: {message}");
+    std::process::exit(1)
+}
+
+/// Names whose start joins the character before it into one token in Qwen4's vocabulary, and names whose start doesn't.
+const NAMES: [&str; 14] = ["read_file", "list_files", "create_event", "grep", "search", "get_weather", "run_command", "edit_file", "calculator", "Bash", "Read", "Glob", "mcp__files__read", "x"];
+
+/// A call as the chat template writes it, and what ends it.
+fn call(speaker: &Speaker, name: &str, field: &str) -> Vec<u32> {
+    let text = match speaker.family {
+        Family::Qwen4 => format!("<tool_call>\n<function={name}>\n<parameter={field}>\nnotes.txt\n</parameter>\n</function>\n</tool_call>"),
+        Family::NemoChonk => format!("[TOOL_CALLS]{name}[ARGS]{{\"{field}\": \"notes.txt\"}}"),
+        Family::MuseGlimmer => format!("<|start|>assistant to={name}<|message|><atem:function_calls>\n<atem:invoke name=\"{name}\">\n<atem:parameter name=\"{field}\">notes.txt</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>"),
+    };
+    let mut out = Vec::new();
+    speaker.tokenizer.encode(&text, true, &mut out);
+    out
+}
+
+/// Has the constraint see these tokens as the model's choice. Gives how many of them were forced.
+fn walk(speaker: &Speaker, constraint: &mut Constraint, tokens: &[u32], what: &str) -> usize {
+    let mut mask = vec![0u64; speaker.tokenizer.len().div_ceil(64)];
+    let mut forced = 0;
+    for (at, &token) in tokens.iter().enumerate() {
+        let shown = |token: u32| String::from_utf8_lossy(speaker.tokenizer.bytes(token)).into_owned();
+        let place = || format!("{what}, token {at} {:?} after {:?}", shown(token), tokens[..at].iter().map(|&own| shown(own)).collect::<Vec<_>>());
+        match constraint.next_forced() {
+            Some(own) if own == token => forced += 1,
+            Some(own) => fail(&format!("{}: {:?} is forced", place(), shown(own))),
+            None => {
+                if constraint.allows(token) == Some(false) { fail(&format!("{}: not allowed", place())); }
+                if constraint.fill_mask(&mut mask) && mask[token as usize / 64] >> (token % 64) & 1 == 0 { fail(&format!("{}: not in the mask", place())); }
+            }
+        }
+        constraint.observe(token);
+    }
+    forced
+}
+
+fn main() {
+    let paths: Vec<String> = std::env::args().skip(1).collect();
+    let Ok(files) = Files::open(&paths) else { fail("the model can't be opened") };
+    let Some(speaker) = Speaker::new(files.header(), 4096) else { fail("an unknown model") };
+    let speaker = Arc::new(speaker);
+    let target = match speaker.family { Family::Qwen4 => Target::Qwen4Xml, Family::NemoChonk => Target::Json, Family::MuseGlimmer => Target::AtemXml };
+    let names: Vec<String> = NAMES.iter().map(|name| String::from(*name)).collect();
+    let schema = |field: &str| json::parse(format!("{{\"type\":\"object\",\"properties\":{{\"{field}\":{{\"type\":\"string\"}}}},\"required\":[\"{field}\"],\"additionalProperties\":false}}").as_bytes()).unwrap();
+    let free = |name: &str| match speaker.family {
+        Family::Qwen4 => Grammar::any_parameters(&[b"path".to_vec()]),
+        Family::NemoChonk => Grammar::compile(&json::parse(b"{\"type\":\"object\"}").unwrap(), target),
+        Family::MuseGlimmer => Grammar::any_call(name.as_bytes(), &[b"path".to_vec()]),
+    }.unwrap_or_else(|_| fail("a grammar"));
+    let mut forced = 0;
+    // Any arguments, one call after the other.
+    for name in NAMES {
+        let grammars = NAMES.iter().map(|name| (String::from(*name), free(name))).collect();
+        let mut constraint = Constraint::build(&speaker, &ToolChoice::Auto, &names, grammars, false);
+        for _ in 0..2 { forced += walk(&speaker, &mut constraint, &call(&speaker, name, "path"), name); }
+    }
+    // Two tools whose grammars have the same shape, but other names of parameters.
+    let grammars = [("read_file", "path"), ("get_weather", "city")].map(|(name, field)| (String::from(name), Grammar::compile(&schema(field), target).unwrap_or_else(|_| fail("a strict grammar")))).to_vec();
+    let two: Vec<String> = grammars.iter().map(|own| own.0.clone()).collect();
+    let mut constraint = Constraint::build(&speaker, &ToolChoice::Auto, &two, grammars, false);
+    for (name, field) in [("read_file", "path"), ("get_weather", "city"), ("read_file", "path")] { forced += walk(&speaker, &mut constraint, &call(&speaker, name, field), &format!("strict {name}")); }
+    println!("calls: ok, {forced} tokens forced");
+}
