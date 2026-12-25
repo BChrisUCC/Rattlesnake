@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::simd::StdFloat;
 use std::simd::prelude::*;
 
 /// The filters apply in the order of the fields, as in Hugging Face's library.
@@ -24,6 +25,7 @@ pub struct Settings {
 pub fn probabilities(settings: &Settings, scores: &[f32], before: &[u32]) -> Vec<(u32, f64)> {
     let mut room = Room::default();
     choose(settings, scores, before, None, &mut room);
+    room.list();
     room.kept
 }
 
@@ -34,6 +36,109 @@ struct Room {
     seen_bits: Vec<u64>,
     seen_touched: Vec<usize>,
     kept: Vec<(u32, f64)>,
+    /// If `is_whole`, this stands for `kept`: a weight for each score, not yet divided by `total`. `ABSENT` marks a token that can't come.
+    weights: Vec<f64>,
+    total: f64,
+    is_whole: bool,
+}
+
+/// Adding or subtracting it changes no sum, and `exp` never gives it.
+const ABSENT: f64 = -0.0;
+
+fn is_absent(weight: f64) -> bool { weight == 0.0 && weight.is_sign_negative() }
+
+impl Room {
+    /// Writes `kept` if only the weights are there.
+    fn list(&mut self) {
+        if !self.is_whole { return; }
+        self.is_whole = false;
+        self.kept.clear();
+        for (token, &weight) in self.weights.iter().enumerate() {
+            if !is_absent(weight) { self.kept.push((token as u32, weight / self.total)); }
+        }
+    }
+
+    /// The token at this place, from 0 to 1, of the probabilities one after another.
+    fn at(&self, mut rest: f64) -> Option<u32> {
+        if self.is_whole {
+            for (token, &weight) in self.weights.iter().enumerate() {
+                let probability = weight / self.total;
+                if rest < probability { return Some(token as u32); }
+                rest -= probability;
+            }
+            return self.weights.iter().rposition(|&weight| !is_absent(weight)).map(|token| token as u32);
+        }
+        for &(token, probability) in &self.kept {
+            if rest < probability { return Some(token); }
+            rest -= probability;
+        }
+        self.kept.last().map(|&(token, _)| token)
+    }
+}
+
+/// Fills `weights` with e^((score - best) * inv_temp), four at a time, and gives their sum, added one by one in the order of the tokens.
+/// `f64x4::exp` promises the bits of `f64::exp`. Weights below `least` are absent, as are scores that are no number or minus infinity.
+fn weigh_all(scores: &[f32], best: f64, inv_temp: f64, least: f64, weights: &mut Vec<f64>) -> f64 {
+    if weights.len() != scores.len() { weights.resize(scores.len(), ABSENT); }
+    let (bests, factor, leasts) = (f64x4::splat(best), f64x4::splat(inv_temp), f64x4::splat(least));
+    let mut total = 0.0;
+    let parts = scores.chunks_exact(4);
+    let rest = parts.remainder();
+    let whole = scores.len() - rest.len();
+    for (part, to) in parts.zip(weights.chunks_exact_mut(4)) {
+        let some = f64x4::from_array([part[0] as f64, part[1] as f64, part[2] as f64, part[3] as f64]);
+        let is_there = some.simd_gt(f64x4::splat(f64::NEG_INFINITY));
+        let values = ((is_there.select(some, bests) - bests) * factor).exp();
+        let values = (is_there & values.simd_ge(leasts)).select(values, f64x4::splat(ABSENT));
+        values.copy_to_slice(to);
+        for value in values.to_array() { total += value; }
+    }
+    for (&score, to) in rest.iter().zip(weights[whole..].iter_mut()) {
+        let value = if score > f32::NEG_INFINITY { ((score as f64 - best) * inv_temp).exp() } else { ABSENT };
+        *to = if value >= least { value } else { ABSENT };
+        total += *to;
+    }
+    total
+}
+
+/// Lists all scores that are at least the `count`th greatest, and a few others. Those that are no number or minus infinity are left out.
+/// If more than `count` scores are left, so are they in the list.
+fn list_best(scores: &[f32], count: usize, left: &mut Vec<(u32, f32)>) {
+    // At least `count` listed scores are this great.
+    let mut bound = f32::NEG_INFINITY;
+    let mut most = count.saturating_mul(4).max(128);
+    let parts = scores.chunks_exact(32);
+    let rest = parts.remainder();
+    for (number, part) in parts.enumerate() {
+        let bounds = f32x8::splat(bound);
+        let great = [0, 8, 16, 24].map(|at| f32x8::from_slice(&part[at..at + 8]).simd_ge(bounds));
+        if !(great[0] | great[1] | great[2] | great[3]).any() { continue; }
+        for (eight, mask) in great.into_iter().enumerate() {
+            let mut bits = mask.to_bitmask();
+            while bits != 0 {
+                let at = 8 * eight + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if part[at] != f32::NEG_INFINITY { left.push(((32 * number + at) as u32, part[at])); }
+            }
+        }
+        if left.len() >= most {
+            bound = keep_best(left, count);
+            // Many equal scores can stay. Then the next time comes later, so that all these times together stay short.
+            most = most.max(left.len().saturating_mul(2));
+        }
+    }
+    let start = scores.len() - rest.len();
+    for (at, &score) in rest.iter().enumerate() {
+        if score >= bound && score != f32::NEG_INFINITY { left.push(((start + at) as u32, score)); }
+    }
+}
+
+/// Keeps the `count` greatest and those that equal the last of them, which it gives. `count` is from 1 to below the list's length.
+fn keep_best(left: &mut Vec<(u32, f32)>, count: usize) -> f32 {
+    let (_, last, _) = left.select_nth_unstable_by(count - 1, |a, b| b.1.total_cmp(&a.1));
+    let least = last.1;
+    left.retain(|&(_, score)| score >= least);
+    least
 }
 
 fn is_allowed(bits: &[u64], token: usize) -> bool {
@@ -50,8 +155,8 @@ fn clear_seen(seen_bits: &mut [u64], seen_touched: &mut Vec<usize>) {
     seen_touched.clear();
 }
 
-/// The first of the greatest scores, 32 at a time. Nothing if none is a number above minus infinity.
-fn first_best(scores: &[f32]) -> Option<u32> {
+/// The greatest score, 32 at a time. Minus infinity if none is a number.
+fn greatest(scores: &[f32]) -> f32 {
     let mut bests = [f32x8::splat(f32::NEG_INFINITY); 4];
     let parts = scores.chunks_exact(32);
     let mut best = f32::NEG_INFINITY;
@@ -70,6 +175,12 @@ fn first_best(scores: &[f32]) -> Option<u32> {
             if score > best { best = score; }
         }
     }
+    best
+}
+
+/// The first of the greatest scores. Nothing if none is a number above minus infinity.
+fn first_best(scores: &[f32]) -> Option<u32> {
+    let best = greatest(scores);
     if best == f32::NEG_INFINITY { return None; }
     let wanted = f32x8::splat(best);
     let mut at = 0;
@@ -79,15 +190,27 @@ fn first_best(scores: &[f32]) -> Option<u32> {
     scores[at..].iter().position(|&score| score == best).map(|more| (at + more) as u32)
 }
 
-/// Puts what `probabilities` gives into `room.kept`, optionally restricting candidates to `allow_bits`.
+/// Puts what `probabilities` gives into `room`, optionally restricting candidates to `allow_bits`.
 fn choose(settings: &Settings, scores: &[f32], before: &[u32], allow_bits: Option<&[u64]>, room: &mut Room) {
-    let Room { left, seen_bits, seen_touched, kept } = room;
+    let Room { left, seen_bits, seen_touched, kept, weights, total: whole_total, is_whole } = room;
+    *is_whole = false;
     left.clear();
     kept.clear();
     let apply_penalty = settings.repetition_penalty.is_finite()
         && settings.repetition_penalty > 0.0
         && settings.repetition_penalty != 1.0
         && !before.is_empty();
+    let is_plain = allow_bits.is_none() && !apply_penalty && settings.temperature > 0.0;
+    if is_plain && settings.top_k == 0 && !(settings.top_p < 1.0) {
+        let best = greatest(scores);
+        // Infinite scores are rare, and the code below has them.
+        if best.is_finite() {
+            let min_p = if settings.min_p.is_nan() { 0.0 } else { settings.min_p.clamp(0.0, 1.0) };
+            *whole_total = weigh_all(scores, best as f64, 1.0 / settings.temperature as f64, min_p as f64, weights);
+            *is_whole = true;
+            return;
+        }
+    }
     if apply_penalty {
         let words = (scores.len() + 63) >> 6;
         if seen_bits.len() < words {
@@ -111,7 +234,14 @@ fn choose(settings: &Settings, scores: &[f32], before: &[u32], allow_bits: Optio
 
     let mut best = (0u32, f32::NEG_INFINITY);
     let need_left = settings.top_k > 0;
-    for (token, &raw) in scores.iter().enumerate() {
+    let lists_best = is_plain && need_left;
+    if lists_best {
+        list_best(scores, settings.top_k, left);
+        for &(token, score) in left.iter() {
+            if score > best.1 { best = (token, score); }
+        }
+    }
+    for (token, &raw) in scores.iter().enumerate().take(if lists_best { 0 } else { scores.len() }) {
         if let Some(bits) = allow_bits {
             if !is_allowed(bits, token) {
                 continue;
@@ -180,9 +310,7 @@ fn choose(settings: &Settings, scores: &[f32], before: &[u32], allow_bits: Optio
         }
         if settings.top_k < left.len() {
             // Tokens with the same score as the last one stay too.
-            let (_, last, _) = left.select_nth_unstable_by(settings.top_k - 1, |a, b| b.1.total_cmp(&a.1));
-            let least = last.1;
-            left.retain(|&(_, score)| score >= least);
+            keep_best(left, settings.top_k);
         }
         for &(token, score) in left.iter() {
             kept.push((token, ((score as f64 - best.1 as f64) / temp as f64).exp()));
@@ -708,6 +836,7 @@ impl Sampler {
     pub fn reserve(&mut self, scores: usize, tokens: usize) {
         self.room.left.reserve(scores);
         self.room.kept.reserve(scores);
+        self.room.weights.reserve(scores);
         let words = (scores + 63) >> 6;
         if self.room.seen_bits.len() < words {
             self.room.seen_bits.resize(words, 0);
@@ -747,7 +876,10 @@ impl Sampler {
     pub fn is_greedy(&self) -> bool { !self.slow && !(self.settings.temperature > 0.0) }
 
     /// What the last token was drawn from, with the probabilities. Not set where temperature 0 just took the best token.
-    pub fn drawn_from(&self) -> &[(u32, f64)] { &self.room.kept }
+    pub fn drawn_from(&mut self) -> &[(u32, f64)] {
+        self.room.list();
+        &self.room.kept
+    }
 
     /// The next token, or nothing if no score is a number.
     pub fn pick(&mut self, scores: &[f32], before: &[u32]) -> Option<u32> {
@@ -781,21 +913,15 @@ impl Sampler {
             return best.map(|(token, _)| token);
         }
         choose(&self.settings, scores, before, allow_bits, &mut self.room);
-        let mut rest = draw(&mut self.state);
-        let left = &self.room.kept;
-        for &(token, probability) in left {
-            if rest < probability {
-                return Some(token);
-            }
-            rest -= probability;
-        }
-        left.last().map(|&(token, _)| token)
+        let place = draw(&mut self.state);
+        self.room.at(place)
     }
 
     /// The same with every setting of `Extra`. Mirostat and adaptive-p learn from the token that is picked.
     fn pick_slowly(&mut self, scores: &[f32], before: &[u32], allow_bits: Option<&[u64]>) -> Option<u32> {
         let Sampler { settings, extra, course, state, room, slow_room, .. } = self;
         let SlowRoom { open, marks, same } = slow_room;
+        room.is_whole = false;
         let kept = &mut room.kept;
         kept.clear();
         open.clear();
