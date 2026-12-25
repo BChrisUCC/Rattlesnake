@@ -197,14 +197,10 @@ impl Constraint {
         let Some(shape) = shape else { return self };
         if matches!(self.stage, Stage::ForcePrefix { .. }) { return self; }
         let cursors = shape.initial_cursors();
-        let mut prefix = Vec::new();
-        // This model's thoughts are followed by an empty line, which isn't a part of the answer.
-        if thinking && speaker.family == Family::Qwen4 { speaker.tokenizer.encode("\n\n", false, &mut prefix); }
         let stage = if !raw && speaker.family == Family::MuseGlimmer { Stage::WatchAnswer { header: Some(String::new()) } }
-            else if !prefix.is_empty() { Stage::ForcePrefix { pos: 0 } }
             else { Stage::Answer { cursors, begun: false } };
         Constraint {
-            speaker: Some(speaker.clone()), wait_think_close: thinking, think_close: speaker.closes, stage, prefix, shape: Some(shape), has_tools,
+            speaker: Some(speaker.clone()), wait_think_close: thinking, think_close: speaker.closes, stage, prefix: Vec::new(), shape: Some(shape), has_tools,
             name_buf: Vec::with_capacity(160), tool_open: speaker.tool_open, tool_close: speaker.tool_close, ends: speaker.ends.clone(),
             family: speaker.family, ..self
         }
@@ -248,7 +244,8 @@ impl Constraint {
             Family::NemoChonk => {
                 speaker.tokenizer.encode(name, false, &mut prefix);
                 prefix.push(speaker.tool_close);
-                speaker.tokenizer.encode("{", false, &mut prefix);
+                // With a grammar, the model writes the brace itself: its own token is often `{"`.
+                if !strict_grammars.iter().any(|(own, _)| own == name) { speaker.tokenizer.encode("{", false, &mut prefix); }
             }
             Family::MuseGlimmer => {
                 prefix.clear();
@@ -302,13 +299,12 @@ impl Constraint {
             }
             Family::MuseGlimmer => {
                 prefix.clear();
-                speaker.tokenizer.encode(" to=user", false, &mut prefix);
-                prefix.push(speaker.closes);
-                speaker.tokenizer.encode("<atem:function_calls>\n<atem:invoke name=\"", false, &mut prefix);
+                // The model's own calls go to the tool's name, and `=` can be one token with its start.
+                speaker.tokenizer.encode(" to", false, &mut prefix);
                 for name in tool_names {
-                    let mut t = Vec::with_capacity(name.len() + 2);
+                    let mut t = Vec::with_capacity(name.len() + 1);
+                    t.push(b'=');
                     t.extend_from_slice(name.as_bytes());
-                    t.extend_from_slice(b"\">");
                     targets.push(t);
                 }
             }
@@ -398,11 +394,16 @@ impl Constraint {
     fn begin_message(&mut self, header: &str) -> Stage {
         let to = header.split_once("to=").map_or("", |(_, to)| to.trim());
         let Some(idx) = self.strict_grammars.iter().position(|(name, _)| name == to) else { return self.watch_on() };
-        let Some(speaker) = self.speaker.clone() else { return Stage::Inactive };
         let g = &self.strict_grammars[idx].1;
         let cursors = g.initial_cursors();
         // The grammar of a tool that isn't strict begins with the whole call, so the model writes it in its own tokens.
         if !g.advance_bytes(&cursors, CALL_HEAD).is_empty() { return Stage::GrammarArgs { idx, cursors }; }
+        self.force_head(to)
+    }
+
+    /// The start of Muse Glimmer's call of a tool.
+    fn force_head(&mut self, to: &str) -> Stage {
+        let Some(speaker) = self.speaker.clone() else { return Stage::Inactive };
         let name = String::from(to);
         self.prefix.clear();
         speaker.tokenizer.encode(&format!("{}{name}\">\n", String::from_utf8_lossy(CALL_HEAD)), false, &mut self.prefix);
@@ -476,8 +477,8 @@ impl Constraint {
         }
         let mut any = false;
         let cur = &self.name_buf;
-        if self.family == Family::NemoChonk && self.targets.iter().any(|t| t == cur) {
-            set_bit(mask, self.tool_close as usize);
+        if self.family != Family::Qwen4 && self.targets.iter().any(|t| t == cur) {
+            set_bit(mask, if self.family == Family::MuseGlimmer { speaker.closes } else { self.tool_close } as usize);
             any = true;
         }
         let mut seen_first = [false; 256];
@@ -499,7 +500,7 @@ impl Constraint {
                     let rem = &tgt[cur.len()..];
                     if tb.len() <= rem.len() {
                         rem[..tb.len()] == tb[..]
-                    } else if self.family == Family::Qwen4 || self.family == Family::MuseGlimmer {
+                    } else if self.family == Family::Qwen4 {
                         tb[..rem.len()] == rem[..] && tb[rem.len()..].iter().all(|c| *c == b'\n' || *c == b' ' || *c == b'\r')
                     } else {
                         false
@@ -589,10 +590,9 @@ impl Constraint {
                 if self.prefix.get(pos) == Some(&token) {
                     let next = pos + 1;
                     if next >= self.prefix.len() {
-                        // With a shape, the line before the answer is forced too, and not only what opens a call.
-                        if self.targets.is_empty() || self.shape.is_some() && self.prefix != self.opening {
+                        if self.targets.is_empty() {
                             if let Some(name) = self.matched_name.clone() {
-                                self.stage = self.activate_grammar(&name, true, b"\n");
+                                self.stage = self.activate_grammar(&name, self.prefix.last() != Some(&self.tool_close), b"\n");
                             } else if self.shape.is_some() {
                                 self.stage = self.begin_answer();
                             } else {
@@ -617,6 +617,13 @@ impl Constraint {
                     return;
                 }
                 let Some(speaker) = &self.speaker else { return };
+                if self.family == Family::MuseGlimmer && token == speaker.closes {
+                    let name = String::from_utf8(self.name_buf.get(1..).unwrap_or_default().to_vec()).unwrap_or_default();
+                    self.name_buf.clear();
+                    let has_grammar = self.strict_grammars.iter().any(|(own, _)| *own == name);
+                    self.stage = if has_grammar { self.begin_message(&format!("to={name}")) } else { self.force_head(&name) };
+                    return;
+                }
                 let tb = speaker.tokenizer.bytes(token);
                 let avail = self.name_buf.capacity().saturating_sub(self.name_buf.len());
                 let take = tb.len().min(avail);
@@ -628,16 +635,6 @@ impl Constraint {
                         self.name_buf.clear();
                         self.matched_name = Some(name.clone());
                         self.stage = self.activate_grammar(&name, false, b"");
-                        return;
-                    }
-                } else if self.family == Family::MuseGlimmer {
-                    let found = self.targets.iter().find(|tgt| self.name_buf.len() >= tgt.len() && self.name_buf[..tgt.len()] == tgt[..])
-                        .and_then(|tgt| String::from_utf8(tgt[..tgt.len().saturating_sub(2)].to_vec()).ok());
-                    if let Some(name) = found {
-                        let rest = self.name_buf[name.len() + 2..].to_vec();
-                        self.name_buf.clear();
-                        self.matched_name = Some(name.clone());
-                        self.stage = self.activate_grammar(&name, false, &rest);
                         return;
                     }
                 }
