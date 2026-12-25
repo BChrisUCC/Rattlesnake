@@ -688,6 +688,10 @@ pub struct MuseGlimmer {
     both: Option<usize>,
     /// The tokens of the text that is read next.
     coming: usize,
+    /// Until the next `expect`, the drafter stays away: the text was long once, or the drafter couldn't come back.
+    stays_long: bool,
+    /// Whether it was said that the drafter couldn't come back.
+    is_told: bool,
     /// The output matrix's scores for a draft.
     guesses: Vec<f32>,
 }
@@ -719,19 +723,9 @@ impl MuseGlimmer {
         !self.config.is_swa[number] && self.drafter.as_ref().is_some_and(|drafter| self.places[number].device == drafter.device)
     }
 
-    /// Shares the memory out for a text that gets so many tokens: a long one takes the drafter's, and the drafter comes back for a short one.
+    /// Puts memory behind the shared keys and values from byte `first` on, or takes it away.
     #[unconfined]
-    fn fit(&mut self, sequence: &mut MuseGlimmerSequence, tokens: usize) -> Result<(), CardError> {
-        let (Some(both), Some(is_here)) = (self.both, self.drafter.as_ref().map(|drafter| drafter.is_here())) else { return Ok(()) };
-        let is_long = tokens.max(self.coming) > both;
-        if is_long != is_here { return Ok(()); }
-        let _span = Span::new("share memory out");
-        let began = Instant::now();
-        let first = (both * self.config.kv_heads * self.config.head_size * 4) as u64;
-        if let (true, Some(drafter)) = (is_long, &mut self.drafter) {
-            drafter.leave()?;
-            if let Some(past) = &mut sequence.past { past.cut(0); }
-        }
+    fn share(&self, sequence: &MuseGlimmerSequence, first: u64, is_long: bool) -> Result<(), CardError> {
         for number in 0..self.config.blocks {
             let BlockState::Gpu(kv) = &sequence.states[number] else { continue };
             if !self.is_shared(number) { continue; }
@@ -740,7 +734,34 @@ impl MuseGlimmer {
                 if !(if is_long { buffer.back(first, rest)? } else { buffer.unback(first, rest)? }) { return Err(CardError::Place("a long text's part of the card's stock")); }
             }
         }
-        if let (false, Some(drafter)) = (is_long, &mut self.drafter) { drafter.come_back()?; }
+        Ok(())
+    }
+
+    /// Shares the memory out for a text that gets so many tokens: a long one takes the drafter's, and the drafter comes back for a short one.
+    #[unconfined]
+    fn fit(&mut self, sequence: &mut MuseGlimmerSequence, tokens: usize) -> Result<(), CardError> {
+        let (Some(both), Some(is_here)) = (self.both, self.drafter.as_ref().map(|drafter| drafter.is_here())) else { return Ok(()) };
+        let is_long = self.stays_long || tokens.max(self.coming) > both;
+        if is_long != is_here { return Ok(()); }
+        let _span = Span::new("share memory out");
+        let began = Instant::now();
+        let first = (both * self.config.kv_heads * self.config.head_size * 4) as u64;
+        if let (true, Some(drafter)) = (is_long, &mut self.drafter) {
+            drafter.leave()?;
+            if let Some(past) = &mut sequence.past { past.cut(0); }
+        }
+        self.share(sequence, first, is_long)?;
+        if let (false, Some(drafter)) = (is_long, &mut self.drafter) {
+            if let Err(error) = drafter.come_back() {
+                // Without the drafter, all has to be as for a long text. The next text tries again.
+                drafter.leave()?;
+                self.share(sequence, first, true)?;
+                self.stays_long = true;
+                if !self.is_told { eprintln!("warning: the drafter can't come back, so nothing is drafted: {error}"); }
+                self.is_told = true;
+                return Ok(());
+            }
+        }
         if prof_open() { eprintln!("[profile fit] {} for {tokens} tokens in {:.0} ms", if is_long { "the drafter left" } else { "the drafter came back" }, began.elapsed().as_secs_f64() * 1e3); }
         Ok(())
     }
@@ -1675,6 +1696,8 @@ impl Engine for MuseGlimmer {
                 drafter,
                 both: shared.map(|own| own.0),
                 coming: 0,
+                stays_long: false,
+                is_told: false,
                 guesses: Vec::new(),
             },
             None,
@@ -1857,6 +1880,8 @@ impl Engine for MuseGlimmer {
         }
         let _span = Span::read(tokens.len(), all);
         self.fit(sequence, sequence.tokens + tokens.len())?;
+        // Refused drafts can make it shorter again, but coming back takes as long as many tokens. Not in `fit`, since `put_back` may bring a longer text than this one.
+        self.stays_long = self.drafter.as_ref().is_some_and(|drafter| !drafter.is_here());
         let borrowing = self.guests.as_ref().is_some_and(|guests| guests.borrowed && tokens.len() >= guests.from);
         if !borrowing {
             return self.read_parts(workers, sequence, tokens, all, trace, false);
@@ -1875,7 +1900,10 @@ impl Engine for MuseGlimmer {
     }
     fn plain(&self, token: u32) -> u32 { if token < PICTURES { token } else { PATCH } }
     fn has_drafter(&self) -> bool { self.drafter.is_some() }
-    fn expect(&mut self, tokens: usize) { self.coming = tokens; }
+    fn expect(&mut self, tokens: usize) {
+        self.coming = tokens;
+        self.stays_long = false;
+    }
     fn costs(&self) -> &'static [f32; 9] { &COSTS }
 
     #[unconfined]
