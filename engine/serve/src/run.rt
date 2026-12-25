@@ -201,6 +201,8 @@ pub struct Numbers {
     /// What is known of earlier texts: its bytes, and how many texts beside the last one.
     pub kept_bytes: u64,
     pub kept_texts: u64,
+    /// Earlier texts that went since the computer was short of RAM.
+    pub relieved: u64,
     /// Texts on the disk, their bytes, and how many were read from there.
     pub on_disk: [u64; 3],
     /// Bytes that each token takes from one card to another.
@@ -291,6 +293,7 @@ struct Until<'a> {
 impl Trace for Until<'_> {
     fn watches(&self) -> bool { false }
     fn stops(&self) -> bool {
+        watch::beat();
         let Some(waiting) = self.waiting else { return false };
         let before = self.asked.replace(self.asked.get() + 1);
         if before > 0 && before * self.batch < self.most { waiting.tell(before * self.batch); }
@@ -411,8 +414,15 @@ fn next<'a, E: Engine>(present: &Present<'a, E>, memory: &mut Memory<Present<'a,
         numbers.lock().unwrap().on_disk = memory.on_disk();
         if !goes_on { break; }
         wait = 1;
+        relieve(memory, numbers);
     }
-    jobs.recv().ok()
+    loop {
+        match jobs.recv_timeout(Duration::from_secs(LOOKS_AT_FREE)) {
+            Ok(job) => return Some(job),
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) => relieve(memory, numbers),
+        }
+    }
 }
 
 /// Does something with the texts that are known. The answers have llama.cpp's names, where it has the same.
@@ -473,6 +483,7 @@ pub fn work_with_draft<E: Engine>(
     let mut present = Present { engine, workers, sequence, batch, waiting: None };
     let mut memory = Memory::new(&present, room, keeping.limit)?;
     memory.set_order(keeping.order);
+    memory.watch_free(LEAST_FREE, Box::new(cpu::available_memory));
     if let Some((identity, holds, folder)) = &keeping.files {
         if !memory.allow_files(&present, identity, *holds) { watch::warn(&format!("this model's texts can't go to files")); }
         else if let Some((folder, most)) = folder {
@@ -495,6 +506,7 @@ pub fn work_with_draft<E: Engine>(
     let mut draft_buf: Vec<u32> = Vec::with_capacity(16);
     let mut verify_buf: Vec<u32> = Vec::with_capacity(16);
     while let Some(work) = next(&present, &mut memory, &jobs, &numbers, saves) {
+        watch::beat();
         let mut job = match work {
             Work::Answer(job) => job,
             Work::Texts(ask, answer) => {
@@ -502,6 +514,7 @@ pub fn work_with_draft<E: Engine>(
                 let mut numbers = numbers.lock().unwrap();
                 (numbers.kept_bytes, numbers.kept_texts) = (memory.used() as u64, memory.others() as u64);
                 numbers.on_disk = memory.on_disk();
+                watch::rest();
                 continue;
             }
             Work::End => break,
@@ -516,6 +529,8 @@ pub fn work_with_draft<E: Engine>(
                 1
             }
         };
+        watch::rest();
+        relieve(&mut memory, &numbers);
         if job.quiet { continue; }
         let blocks = present.engine.busy();
         let counts = present.engine.counts();
@@ -531,11 +546,34 @@ pub fn work_with_draft<E: Engine>(
     Ok(())
 }
 
+/// So much of the computer's RAM stays free, or else earlier texts go. The model and the texts were given at most what was free at the start less 4 GiB.
+const LEAST_FREE: u64 = 2 << 30;
+/// Seconds between two looks at that while there is nothing to do.
+const LOOKS_AT_FREE: u64 = 10;
+
+/// Lets earlier texts go if the computer is short of RAM.
+#[unconfined]
+fn relieve<'a, E: Engine>(memory: &mut Memory<Present<'a, E>>, numbers: &Arc<Mutex<Numbers>>) {
+    memory.relieve();
+    let Some(gone) = memory.relieved() else { return };
+    watch::info(&format!("less than {} GiB of RAM were free, so {} earlier texts with {} MiB went", LEAST_FREE >> 30, gone.texts, gone.bytes >> 20));
+    let mut numbers = numbers.lock().unwrap();
+    numbers.relieved += gone.texts as u64;
+    (numbers.kept_bytes, numbers.kept_texts) = (memory.used() as u64, memory.others() as u64);
+}
+
 /// The next token, with its probability if the job wants that. The second one says whether the answer is over with it.
 fn pick_constrained(
     sampler: &mut Sampler, scores: &[f32], text: &[u32], job: &mut Job, allow_mask: &mut [u64],
 ) -> Option<(u32, Option<Box<Chance>>)> {
     let _span = Span::new("choose a token");
+    watch::beat();
+    let odd = sampling::not_numbers(scores);
+    if odd > 0 {
+        let before = watch::add_bad_scores();
+        // Once, and then ever more rarely.
+        if before == 0 || before.is_power_of_two() { watch::warn(&format!("{odd} of {} scores for a token aren't numbers. The model's file may be damaged, or a card's memory faulty", scores.len())); }
+    }
     let Job { constraint, nudges, chances, limits, drawn_chances, .. } = job;
     let mut is_forced = false;
     let token = match constraint.next_forced() {
@@ -668,7 +706,10 @@ fn answer<'a, E: Engine>(
     let mut found_rows = Vec::new();
     if !job.seen.is_empty() {
         let Some(looker) = looker else { return Err(String::from("there is no picture part")) };
-        let goes_on = || job.events.has_listener() && until.is_none_or(|until| Instant::now() < until);
+        let goes_on = || {
+            watch::beat();
+            job.events.has_listener() && until.is_none_or(|until| Instant::now() < until)
+        };
         match looker.look(present.workers, &job.tokens, &job.seen, &goes_on) {
             Some(rows) => found_rows = rows,
             None if goes_on() => return Err(String::from("a picture has no rows")),

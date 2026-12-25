@@ -1,0 +1,83 @@
+#![dialect(Rust)]
+//! Whether the model still gets on with its work, and what systemd is told of it. A step that hangs, such as one that waits for a card that
+//! never answers, leaves a server that takes requests and never ends one. systemd's watchdog then starts the program again.
+
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// A step that takes so many seconds hangs. The slowest ones, such as 2,048 tokens on a busy processor, take less than a tenth of that.
+const HANGS: u64 = 300;
+
+static BEGIN: OnceLock<Instant> = OnceLock::new();
+/// When the last step ended, in milliseconds since `BEGIN` and 1 more. 0 while there is nothing to do.
+static LAST: AtomicU64 = AtomicU64::new(0);
+
+#[unconfined]
+fn now() -> u64 { BEGIN.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1 }
+
+/// The work goes on: a step ended, or the first one begins.
+#[unconfined]
+pub fn beat() { LAST.store(now(), Ordering::Relaxed); }
+
+/// There is nothing to do.
+pub fn rest() { LAST.store(0, Ordering::Relaxed); }
+
+/// For how many seconds the present step has hung, if it does. For tests, RATTLE_HANGS sets another number of milliseconds from which one does.
+#[unconfined]
+pub fn hangs() -> Option<u64> {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    let most = *MOST.get_or_init(|| std::env::var("RATTLE_HANGS").ok().and_then(|text| text.parse().ok()).unwrap_or(HANGS * 1000));
+    let last = LAST.load(Ordering::Relaxed);
+    let since = now().saturating_sub(last);
+    if last > 0 && since >= most { Some(since / 1000) } else { None }
+}
+
+/// Whether systemd means this program, and not the one that started it.
+#[unconfined]
+fn is_meant() -> bool { std::env::var("WATCHDOG_PID").map_or(true, |own| own == std::process::id().to_string()) }
+
+/// Sends systemd a message, if it started this program and wants any.
+#[unconfined]
+fn tell(text: &str) {
+    let Ok(path) = std::env::var("NOTIFY_SOCKET") else { return };
+    let Ok(socket) = UnixDatagram::unbound() else { return };
+    let _ = match path.strip_prefix('@') {
+        Some(name) => SocketAddr::from_abstract_name(name).and_then(|own| socket.send_to_addr(text.as_bytes(), &own)),
+        None => socket.send_to(text.as_bytes(), &path),
+    };
+}
+
+/// The server takes requests from now on.
+#[unconfined]
+pub fn ready() { if is_meant() { tell("READY=1"); } }
+
+/// If systemd watches this program, tells it again and again that all is well, as long as that is so.
+#[unconfined]
+pub fn keep_telling() {
+    let Some(most) = std::env::var("WATCHDOG_USEC").ok().and_then(|text| text.parse::<u64>().ok()).filter(|&most| most > 0 && is_meant()) else { return };
+    let _ = std::thread::Builder::new().spawn(move || {
+        let mut is_told = false;
+        loop {
+            match hangs() {
+                None => { tell("WATCHDOG=1"); is_told = false; }
+                Some(seconds) if !is_told => {
+                    crate::error(&format!("a step of the model hasn't ended for {seconds} s, so systemd is no longer told that all is well and will start the server again"));
+                    is_told = true;
+                }
+                Some(_) => {}
+            }
+            std::thread::sleep(Duration::from_micros((most / 4).max(1000)));
+        }
+    });
+}
+
+/// Tokens for which some of the model's scores weren't numbers.
+static BAD: AtomicU64 = AtomicU64::new(0);
+
+/// Counts one more, and gives how many there were before.
+pub fn add_bad_scores() -> u64 { BAD.fetch_add(1, Ordering::Relaxed) }
+
+pub fn bad_scores() -> u64 { BAD.load(Ordering::Relaxed) }

@@ -436,7 +436,10 @@ fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>)
                 refuse(if matches!(path.as_str(), "/health" | "/metrics" | "/v1/models" | "/props" | "/slots" | "/" | "/page" | "/numbers" | "/experts" | "/openapi.json") { 405 } else { 404 }, "nothing here for this method")
             } else {
                 match path.as_str() {
-                    "/health" => (200, String::from("{\"status\":\"ok\"}")),
+                    "/health" => match watch::hangs() {
+                        None => (200, String::from("{\"status\":\"ok\"}")),
+                        Some(seconds) => (503, failure(Form::Chat, &format!("a step of the model hasn't ended for {seconds} s"), true)),
+                    },
                     "/" | "/page" => return match watch::page() {
                         Ok((headers, body)) => respond_with(stream, 200, "text/html; charset=utf-8", "", &headers, &body),
                         Err(_) => respond(stream, 500, "application/json", &failure(Form::Chat, "Linux gives no random numbers", true)),
@@ -548,6 +551,8 @@ fn metrics(numbers: &Arc<Mutex<Numbers>>) -> String {
     };
     line("requests_total", "counter", "Answers, also those that failed", own.requests.to_string());
     line("requests_failed_total", "counter", "Answers that failed", own.failed.to_string());
+    line("bad_scores_total", "counter", "Tokens for which the model gave scores that aren't numbers. Should be 0", watch::bad_scores().to_string());
+    line("known_texts_relieved_total", "counter", "Earlier texts that went since the computer was short of RAM", own.relieved.to_string());
     line("prompt_tokens_total", "counter", "Tokens read", own.read.to_string());
     line("prompt_tokens_known_total", "counter", "Tokens of prompts that were known from earlier texts", own.known.to_string());
     line("known_texts_bytes", "gauge", "RAM for what is known of earlier texts", own.kept_bytes.to_string());
