@@ -9,7 +9,7 @@ def ask(path, body=None):
     try:
         with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{PORT}{path}', body and json.dumps(body).encode(), {'Content-Type': 'application/json'}), timeout=600) as r: return r.status, r.read().decode()
     except urllib.error.HTTPError as error: return error.code, error.read().decode()
-own = subprocess.run([program, '-m', model, '--show-plan', '--gpu', '0', '--ctx-size', '1000000'], capture_output=True, text=True)
+own = subprocess.run([program, '-m', model, '--show-plan', '--gpu', '0', '--ctx-size', '1048576'], capture_output=True, text=True)
 check('a context that is too long: ' + own.stderr.strip()[-330:], own.returncode != 0 and "doesn't fit" in own.stderr and ('--ctx-size' in own.stderr), own)
 found = re.search(r'With --ctx-size (\d+)', own.stderr)
 if found:

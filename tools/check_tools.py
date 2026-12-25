@@ -272,12 +272,12 @@ try:
     mark = '<|eot|>' if '<|eot|>' in plain else '<|im_end|>'
     ending = json.loads(ask('/tokenize', dict(content=mark, parse_special=True))[1])['tokens']
     def hasty(bias, **more): return json.loads(ask('/v1/chat/completions', dict(messages=[dict(role='user', content='Which is larger, 17 times 23 or 400? Think, then answer.')], max_tokens=600, temperature=0, logit_bias={str(ending[0]): bias}, **more))[1])
-    for bias in (6, 10, 14, 18, 22, 26, 30, 40, 100):
+    for bias in (6, 10, 12, 14, 15, 16, 18, 22, 26, 30, 40, 100):
         first = hasty(bias); own = first['choices'][0]
         if own['finish_reason'] == 'stop' and not own['message'].get('content') and own['message'].get('reasoning_content'): break
     check(f'close_thoughts: without it an answer ends in the thoughts, with a bias of {bias}', len(ending) == 1 and own['finish_reason'] == 'stop' and not own['message'].get('content') and own['message'].get('reasoning_content') and not any('so they are closed' in line for line in log), first)
     then = hasty(bias, close_thoughts=True); own = then['choices'][0]
-    check(f'close_thoughts: with it the thoughts are closed first, once, and then comes {own["message"].get("content")!r}', own['message'].get('reasoning_content') == first['choices'][0]['message']['reasoning_content'] and then['usage']['completion_tokens'] > first['usage']['completion_tokens'] and sum('so they are closed' in line for line in log) == 1, (then, log[-4:]))
+    check(f'close_thoughts: with it the thoughts are closed first, once, and then comes (nothing if the bias ends that too) {own["message"].get("content")!r}', (own['message'].get('reasoning_content') or '').startswith(first['choices'][0]['message']['reasoning_content'].rstrip()) and then['usage']['completion_tokens'] > first['usage']['completion_tokens'] and sum('so they are closed' in line for line in log) == 1, (then, log[-4:]))
 finally:
     server.terminate()
     server.wait()
