@@ -3,9 +3,11 @@
 //!
 //! Requests stand in one line. The first one goes ahead if its model is loaded, so requests for the same model run at the same time. If it
 //! needs another model, it waits until all that run have ended, and so does everybody behind it: nobody can pass, so everybody gets a turn.
-//! One thread alone starts and ends the models' programs. The lock is never held while it waits for one of them.
+//! One thread alone starts and ends the models' programs. The lock is never held while it waits for one of them. Another one only ends a program
+//! by force if a step of its model hangs, and to the first that is as if it had ended by itself.
 
 use crate::child::{Child, Start};
+use crate::pass::hangs;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -18,6 +20,8 @@ const LOOKS: u64 = 500;
 const MOST_END: u64 = 60;
 /// One that is still loading has nothing to save.
 const MOST_END_LOADING: u64 = 5;
+/// How often to ask the loaded model's program whether a step hangs, in milliseconds.
+const ASKS: u64 = 10_000;
 
 pub fn looks() -> Duration { Duration::from_millis(LOOKS) }
 
@@ -168,6 +172,31 @@ impl Keeper {
                     self.set_empty();
                     return;
                 }
+            }
+        }
+    }
+
+    /// Ends the loaded model's program if a step of it hangs, until all shall end. systemd only watches this program, and that one would take
+    /// requests and never end one. The next request starts it again. For tests, RATTLE_ASKS sets another number of milliseconds between two looks.
+    #[unconfined]
+    pub fn watch(&self) {
+        let time = Duration::from_millis(std::env::var("RATTLE_ASKS").ok().and_then(|text| text.parse().ok()).unwrap_or(ASKS));
+        // The program that was well once. One that never was may not be able to tell.
+        let mut well: Option<Arc<Child>> = None;
+        while !self.ending.load(Ordering::SeqCst) {
+            std::thread::sleep(time);
+            let Some((child, port)) = self.now() else {
+                well = None;
+                continue;
+            };
+            match hangs(port) {
+                Some(false) => well = Some(child),
+                Some(true) if well.as_ref().is_some_and(|own| Arc::ptr_eq(own, &child)) => {
+                    watch::error("a step of the model hangs, so its program is ended. The next request starts it again");
+                    child.kill();
+                    while !child.wait_end(Duration::from_secs(MOST_END)) { watch::error("the program of a model that hangs still hasn't ended"); }
+                }
+                _ => {}
             }
         }
     }

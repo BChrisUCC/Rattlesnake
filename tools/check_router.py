@@ -13,7 +13,7 @@ import json, os, socket, sys, threading, time
 args = sys.argv[1:]
 names = [args[i + 1] for i, word in enumerate(args) if word == "--alias"]
 path, key, home = args[args.index("-m") + 1], os.environ["RATTLENODE_API_KEY"], os.path.dirname(os.path.abspath(__file__))
-lock, running = threading.Lock(), [0]
+lock, running, health = threading.Lock(), [0], [""]
 def note(*what):
     with open(home + "/log", "a") as log: log.write(json.dumps([time.monotonic(), names[0], os.getpid(), *what]) + "\n")
 def say(text): os.write(2, (text + "\n").encode())
@@ -29,8 +29,14 @@ def answer(own):
     head, body = data.split(b"\r\n\r\n", 1)
     first, *lines = head.decode().split("\r\n")
     heads = {line.split(":", 1)[0].lower(): line.split(":", 1)[1].strip() for line in lines}
+    if first.startswith("GET /health "):
+        note("health", heads.get("host") == "127.0.0.1:%d" % port)
+        text = json.dumps({"error": {"message": health[0]}} if health[0] else {"status": "ok"}).encode()
+        own.sendall(b"HTTP/1.1 %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % (b"503 Service Unavailable" if health[0] else b"200 OK", len(text)) + text)
+        return
     while len(body) < int(heads.get("content-length", 0)): body += own.recv(1 << 20)
     asked = json.loads(body) if body else {}
+    health[0] = asked.get("health", health[0])
     tag = asked.get("tag", first)
     note("begin", tag)
     right = heads.get("authorization") == "Bearer " + key and heads.get("host") == "127.0.0.1:%d" % port and "x-api-key" not in heads and "origin" not in heads
@@ -109,13 +115,13 @@ def until(what, test, seconds=5):
 class Router:
     """The router with the fake program, in a folder of its own."""
 
-    def __init__(self, home, idle="", key="", settings=SETTINGS):
+    def __init__(self, home, idle="", key="", settings=SETTINGS, asks="10000"):
         self.home = tempfile.mkdtemp(dir=home)
         with open(f"{self.home}/model", "w") as file: file.write(FAKE)
         os.chmod(f"{self.home}/model", 0o700)
         with open(f"{self.home}/settings", "w") as file: file.write(settings)
         self.errors = []
-        self.own = subprocess.Popen([f"{BIN}/trial", f"{self.home}/model", f"{self.home}/settings", "0", idle or "0", key], stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.own = subprocess.Popen([f"{BIN}/trial", f"{self.home}/model", f"{self.home}/settings", "0", idle or "0", key], stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=dict(os.environ, RATTLE_ASKS=asks))
         self.port = int(self.own.stderr.readline().rsplit(":", 1)[1])
         threading.Thread(target=lambda: self.errors.extend(self.own.stderr), daemon=True).start()
 
@@ -307,6 +313,34 @@ def check_crashes(home):
     line.close()
 
 
+def check_hanging(home):
+    own = Router(home, asks="100")
+    hangs = "a step of the model hasn't ended for 300 s"
+    asked = lambda pid: [one[4] for one in own.log("health") if one[2] == pid]
+    first = own.chat("a")[2]["pid"]
+    until("the model's program is asked for its health", lambda: len(asked(first)) > 1)
+    check(all(asked(first)), "with the Host that it takes")
+    check(own.chat("a", wait=1, health="too many connections")[2]["pid"] == first, "one that is only busy isn't ended")
+    own.chat("a", health="")
+    count = len(asked(first))
+    until("it is well again", lambda: len(asked(first)) > count + 1)
+    status, _, answer = own.chat("a", wait=9, health=hangs)
+    check(status == 502 and "ended before it answered" in answer["error"]["message"], "one whose step hangs is ended, and who waits is told")
+    status, _, answer = own.chat("a")
+    check(status == 200 and answer["pid"] != first and own.living() == [answer["pid"]], "the next request starts it again")
+    check(any("a step of the model hangs" in line for line in own.errors), "the log tells it")
+    # One that is loading isn't asked, and one that hangs while nobody waits comes back too.
+    check(own.chat("slow")[0] == 200, "a model that loads slowly")
+    slow = own.log("start")[-1][2]
+    until("it is asked once it is there", lambda: len(asked(slow)) > 1)
+    own.chat("slow", health=hangs)
+    until("it is ended without a request", lambda: not own.living())
+    check(own.chat("b")[2]["by"] == "b", "another model comes after it")
+    # Its programs die without a word, so `end` can't count them.
+    own.own.stdin.close()
+    check(own.own.wait(20) == 0 and not own.living(), "the router ends after that as ever")
+
+
 def check_watching(home):
     own = Router(home, key="secret")
     bearer = {"Authorization": "Bearer secret"}
@@ -356,7 +390,7 @@ def main():
     start = time.monotonic()
     subprocess.run([f"{BIN}/settings"], check=True)
     with tempfile.TemporaryDirectory() as home:
-        for part in (check_plain, check_turns, check_orders, check_crashes, check_watching, check_key_and_idle): part(home)
+        for part in (check_plain, check_turns, check_orders, check_crashes, check_hanging, check_watching, check_key_and_idle): part(home)
     print(f"{done} checks of the router are right, in {time.monotonic() - start:.1f} s")
 
 
