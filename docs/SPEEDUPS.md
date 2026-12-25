@@ -163,6 +163,21 @@ Same verify loop as 2, without a model: find the last few tokens earlier in the 
 
 It helps with code edits and quoting, and does little for free text.
 
+**The whole text since 2026-12-25** (`engine/serve/src/lookup.rt`, not yet timed with a model). Before, only the last 4,096 tokens were searched, so a longer file that
+was given back found nothing. `Lookup` keeps the latest place of each run of 3 to 8, 16 and 32 tokens (8, 16 and 32 where 8 have to be equal). The longest run up to 8 with the
+latest place counts, as before, and a run of 16 or 32 further back than 4,096 tokens goes first.
+Played without a model (`tests/serve:lookup`: a file from this repository's history, then its next version, Qwen4's vocabulary, `--draft ngram --draft-k 4`), accepted tokens for each pass:
+
+| Text at the end | Version | Before | Whole text, runs up to 8 | Now | Passes before, now |
+|---|---|---|---|---|---|
+| 3,932 tokens | `speaker.rt` `d1fc0d8` | 2.56 | 2.56 | 2.56 | 574, 574 |
+| 12,118 | `block.rt` `0f31172` | 0.38 | 3.52 | 3.89 | 4,399, 1,241 |
+| 47,076 | `server.rt` `66bad7b` | 0.21 | 2.98 | 3.18 | 20,061, 5,808 |
+| 47,431 | `muse_glimmer_pass.rt` `9c73353` | 0.28 | 3.28 | 3.59 | 18,623, 5,206 |
+
+A search took 0.5 to 9 us instead of 9 to 44, beside a video conversion. The first one of an answer also takes in the prompt: 2 ms for 6,053 tokens, 16 to 32 ms for 23,000, 0.27 s for 298,000.
+Memory: 4 MiB for 47,000 tokens and 16 for 262,144, or 1.5 and 6 where 8 tokens have to be equal. Real answers only gain where the model does copy.
+
 ## 4. Integer Tensor Cores for the experts
 
 `engine/gpu/shim/grouped.cu` multiplies expert tiles in FP32. Q4_K and Q5_K weights are `scale * q - min` for each run of 32,

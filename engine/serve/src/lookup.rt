@@ -1,0 +1,92 @@
+#![dialect(Rust)]
+//! Drafts from the text itself: where its last tokens stood before, and what followed them there.
+
+/// Runs of so many tokens are looked for, the longest first.
+const LENGTHS: [usize; 8] = [3, 4, 5, 6, 7, 8, 16, 32];
+/// Up to this length, the latest place counts, wherever it is. Longer runs only count beyond the last `NEAR` tokens, the only ones that were
+/// searched until 2026-12-25: a file far back is then not left for a shorter run in what was just written.
+const SHORT: usize = 8;
+const NEAR: usize = 4096;
+
+/// The latest place of each run of tokens in a text that only grows. A search costs the same in a long text as in a short one.
+pub struct Lookup {
+    /// A table for each length: where the latest run ends that has this hash, or a later slot if another run has taken it. 0 is empty.
+    tables: Vec<(usize, Vec<u32>)>,
+    /// The runs that end here or before are in the tables.
+    done: usize,
+    /// The tables have slots for so many tokens.
+    room: usize,
+}
+
+impl Lookup {
+    /// For a text of at most `room` tokens, whose drafts need `least` (1 to 8) equal tokens. Takes 8 to 16 bytes for each token and length.
+    pub fn new(least: usize, room: usize) -> Lookup {
+        let slots = (2 * room).next_power_of_two().max(16);
+        let tables = LENGTHS.iter().filter(|&&length| length >= least).map(|&length| (length, vec![0; slots])).collect();
+        Lookup { tables, done: 0, room }
+    }
+    pub fn bytes(&self) -> usize { self.tables.iter().map(|own| own.1.len() * 4).sum() }
+    /// Puts up to `most` tokens into `out` that may follow `text`: those after the latest place of its longest run that stood there before.
+    pub fn draft(&mut self, text: &[u32], most: usize, out: &mut Vec<u32>) {
+        out.clear();
+        if most == 0 || text.len() < 3 { return; }
+        // A run that ends at the last token but one has only the last token after it, which is no news.
+        let last = (text.len() - 2).min(self.room);
+        if last < self.done {
+            // The text went back.
+            for (_, table) in &mut self.tables { table.fill(0); }
+            self.done = 0;
+        }
+        while self.done < last {
+            self.done += 1;
+            self.add(text, self.done);
+        }
+        let mut found = [0usize; LENGTHS.len()];
+        let mut hash = 0;
+        let mut at = 0;
+        for (place, (length, table)) in self.tables.iter().enumerate() {
+            if *length > text.len() { break; }
+            while at < *length {
+                at += 1;
+                hash = mix(hash, text[text.len() - at]);
+            }
+            let end = table[slot(table, hash, text, text.len(), *length)] as usize;
+            // A longer run has no earlier place either.
+            if end == 0 { break; }
+            found[place] = end;
+        }
+        let near = text.len().saturating_sub(NEAR);
+        for (place, (length, _)) in self.tables.iter().enumerate().rev() {
+            let end = found[place];
+            if end == 0 || *length > SHORT && end >= near + SHORT { continue; }
+            out.extend_from_slice(&text[end..(end + most).min(text.len() - 1)]);
+            return;
+        }
+    }
+    /// Takes note of the runs that end before `end`.
+    fn add(&mut self, text: &[u32], end: usize) {
+        let mut hash = 0;
+        let mut at = 0;
+        for (length, table) in &mut self.tables {
+            if *length > end { break; }
+            while at < *length {
+                at += 1;
+                hash = mix(hash, text[end - at]);
+            }
+            let slot = slot(table, hash, text, end, *length);
+            table[slot] = end as u32;
+        }
+    }
+}
+
+fn mix(hash: u64, token: u32) -> u64 { (hash.rotate_left(5) ^ (token as u64 + 1)).wrapping_mul(0x9e37_79b9_7f4a_7c15) }
+
+/// The slot of the run of `length` tokens that ends before `end`, or the empty one where it belongs. At least half of the slots are empty.
+fn slot(table: &[u32], hash: u64, text: &[u32], end: usize, length: usize) -> usize {
+    let mut slot = (hash >> (64 - table.len().trailing_zeros())) as usize;
+    loop {
+        let own = table[slot] as usize;
+        if own == 0 || text[own - length..own] == text[end - length..end] { return slot; }
+        slot = (slot + 1) & (table.len() - 1);
+    }
+}

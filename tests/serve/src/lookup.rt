@@ -1,0 +1,163 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! `lookup`: whether `Lookup` finds what a plain search of the whole text finds.
+//! `lookup MODEL.gguf[,MORE SHARDS] OLD NEW [OLD NEW]...`: plays writing the files NEW after a prompt with the files OLD, with drafts from the
+//! text as `serve` takes them, once with the search of the last 4,096 tokens that it had before and once with `Lookup`. Reads the vocabulary only.
+
+use serve::{Lookup, Speaker};
+use shards::Files;
+use std::time::Instant;
+
+fn fail(message: &str) -> ! {
+    eprintln!("FAILED: {message}");
+    std::process::exit(1)
+}
+
+/// The search as it was until 2026-12-25, but `window` was always 4,096.
+fn suffix_draft(history: &[u32], window: usize, min_match: usize, max_draft: usize, out: &mut Vec<u32>) -> usize {
+    out.clear();
+    let len = history.len();
+    if max_draft == 0 || len < min_match + 1 {
+        return 0;
+    }
+    let max_n = 8.min(len - 1);
+    let search_start = len.saturating_sub(window);
+    for n in (min_match..=max_n).rev() {
+        let needle = &history[len - n..len];
+        let mut pos = len - n;
+        while pos > search_start {
+            pos -= 1;
+            if &history[pos..pos + n] == needle {
+                let start = pos + n;
+                let end = (start + max_draft).min(len - 1);
+                if end > start {
+                    out.extend_from_slice(&history[start..end]);
+                    return start;
+                }
+            }
+        }
+    }
+    0
+}
+
+/// What `Lookup` has to find: a run of 32 or 16 whose latest place is beyond the window, or else what the plain search finds in the whole text.
+fn plain(text: &[u32], least: usize, most: usize, out: &mut Vec<u32>) {
+    let len = text.len();
+    for n in [32, 16] {
+        if len < n + 2 { continue; }
+        if let Some(end) = (n..=len - 2).rev().find(|&end| text[end - n..end] == text[len - n..]) {
+            if end < len.saturating_sub(4096) + 8 {
+                out.clear();
+                out.extend_from_slice(&text[end..(end + most).min(len - 1)]);
+                return;
+            }
+        }
+    }
+    suffix_draft(text, len, least, most, out);
+}
+
+fn compare() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 20) as usize % below
+    };
+    let (mut searches, mut drafts, mut changed) = (0, 0, 0);
+    for round in 0..60 {
+        let kinds = [2, 5, 40, 3000][round % 4];
+        let long = if round % 3 == 0 { 9000 } else { 300 };
+        let least = [3, 8][round / 4 % 2];
+        let mut lookup = Lookup::new(least, long);
+        let mut text: Vec<u32> = Vec::new();
+        let (mut own, mut right, mut old) = (Vec::new(), Vec::new(), Vec::new());
+        while text.len() < long {
+            // New tokens, or a piece of the text again.
+            if text.len() < 10 || next(4) == 0 {
+                for _ in 0..next(20) + 1 { text.push(next(kinds) as u32); }
+            } else {
+                let start = next(text.len());
+                let end = (start + next(60) + 1).min(text.len());
+                for at in start..end { text.push(text[at]); }
+            }
+            text.truncate(long);
+            if round % 5 == 4 && next(400) == 0 { text.truncate(text.len() / 2); }
+            let most = next(8) + 1;
+            lookup.draft(&text, most, &mut own);
+            plain(&text, least, most, &mut right);
+            if own != right { fail(&format!("round {round}, {} tokens: {own:?} instead of {right:?}", text.len())); }
+            suffix_draft(&text, 4096, least, most, &mut old);
+            searches += 1;
+            drafts += (!own.is_empty()) as usize;
+            changed += (own != old) as usize;
+        }
+    }
+    println!("lookup: ok, {searches} searches, {drafts} drafts, {changed} of them not as before");
+}
+
+#[derive(Default)]
+struct Played { passes: usize, drafted: usize, accepted: usize, searches: usize, seconds: f64, first: f64, slowest: f64 }
+
+/// Writes `text[prompt..]` as `answer` in `run.rt` does. `adapts` is `--draft ngram`, and otherwise the drafts have `most` tokens, as beside a drafter.
+fn play(text: &[u32], prompt: usize, most: usize, adapts: bool, search: &mut dyn FnMut(&[u32], usize, &mut Vec<u32>)) -> Played {
+    let mut played = Played::default();
+    let mut draft = Vec::with_capacity(16);
+    let (mut now, mut ewma, mut cooldown) = (most, 0.5f64, 0);
+    let mut at = prompt + 1;
+    while at < text.len() {
+        let count = if cooldown > 0 { cooldown -= 1; 0 } else { now.min(text.len() - at) };
+        draft.clear();
+        if count > 0 {
+            let start = Instant::now();
+            search(&text[..at], count, &mut draft);
+            let took = start.elapsed().as_secs_f64();
+            // The first one also takes note of the prompt.
+            if played.searches == 0 { played.first = took; } else { played.seconds += took; played.slowest = played.slowest.max(took); }
+            played.searches += 1;
+        }
+        played.passes += 1;
+        if draft.is_empty() { at += 1; continue; }
+        let right = draft.iter().zip(&text[at..]).take_while(|(a, b)| a == b).count();
+        played.drafted += draft.len();
+        played.accepted += right;
+        at += right + 1;
+        if !adapts { continue; }
+        ewma = 0.7 * ewma + 0.3 * right as f64 / draft.len() as f64;
+        if ewma < 0.25 {
+            if now <= 1 && right == 0 { cooldown = 4; } else { now = (now / 2).max(1); }
+        } else if ewma > 0.65 && now < most {
+            now += 1;
+        }
+    }
+    played
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() { return compare(); }
+    let paths: Vec<String> = args[0].split(',').map(String::from).collect();
+    let Ok(files) = Files::open(&paths) else { fail("the model can't be opened") };
+    let Some(speaker) = Speaker::new(files.header(), 4096) else { fail("an unknown model") };
+    for pair in args[1..].chunks(2) {
+        let [old, new] = pair else { fail("a file without its other version") };
+        let read = |path: &String| std::fs::read_to_string(path).unwrap_or_else(|_| fail(path));
+        let mut text = Vec::new();
+        speaker.tokenizer.encode(&format!("Here is a file:\n```\n{}```\nGive back the whole file with the changes that we spoke of.\n", read(old)), false, &mut text);
+        let prompt = text.len();
+        speaker.tokenizer.encode(&format!("```\n{}```\n", read(new)), false, &mut text);
+        println!("{new}: {prompt} tokens in the prompt, {} written", text.len() - prompt);
+        for (what, least, most, adapts) in [("ngram, cuts", 3, 4, true), ("ngram, no cuts", 8, 4, true), ("beside a drafter", 8, 6, false)] {
+            let mut lookup = Lookup::new(least, text.len());
+            let bytes = lookup.bytes();
+            let before = play(&text, prompt, most, adapts, &mut |text, count, out| { suffix_draft(text, 4096, least, count, out); });
+            let far = play(&text, prompt, most, adapts, &mut |text, count, out| { suffix_draft(text, text.len(), least, count, out); });
+            let after = play(&text, prompt, most, adapts, &mut |text, count, out| lookup.draft(text, count, out));
+            for (name, own) in [("old", before), ("whole, up to 8", far), ("new", after)] {
+                println!("  {what:16} {name:14} {:6} passes, {:6} of {:6} accepted, {:.2} a pass, {:7.2} us a search, slowest {:7.1}, first {:8.1}", own.passes, own.accepted, own.drafted,
+                    own.accepted as f64 / own.passes as f64, own.seconds * 1e6 / (own.searches.max(2) - 1) as f64, own.slowest * 1e6, own.first * 1e6);
+            }
+            println!("  {what:16} index of {:.2} MiB", bytes as f64 / 1048576.0);
+        }
+    }
+}
