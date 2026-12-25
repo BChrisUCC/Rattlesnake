@@ -1,0 +1,72 @@
+#![dialect(Rust)]
+//! A drafter that draws with the same random numbers as the model agrees with it more often than one that takes its likeliest token.
+
+use crate::all::Settings;
+
+/// How many places ahead the random numbers are known.
+pub(crate) const AHEAD: usize = 8;
+/// How far the places of the model's tokens in the draw may lie from the drafter's, as a logistic distribution's scale on the logit of the
+/// random number. From a simulation (2026-12-25), not from a model.
+const BLUR: f64 = 0.6;
+
+/// How the next tokens will be drawn: the settings, and the random number of each place if every place takes one.
+#[derive(Clone, Copy)]
+pub struct Coming {
+    pub(crate) settings: Settings,
+    pub(crate) numbers: [f64; AHEAD],
+}
+
+impl Coming {
+    /// The token that the draw for a place would take if the model had a drafter's scores, and about how likely the model takes it too.
+    /// `likely` are the drafter's likeliest tokens in any order. `None` if the place is too far or the best score isn't a finite number.
+    pub fn guess(&self, place: usize, likely: &[(u32, f32)]) -> Option<(u32, f32)> {
+        let number = *self.numbers.get(place)?;
+        let settings = &self.settings;
+        let mut left = likely.to_vec();
+        left.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let best = left.first()?.1;
+        if !best.is_finite() { return None; }
+        if settings.top_k > 0 && settings.top_k < left.len() {
+            // Tokens with the same score as the last one stay too, as for the model.
+            let least = left[settings.top_k - 1].1;
+            left.retain(|one| one.1 >= least);
+        }
+        // The same filters as the model's, on the few tokens that are here.
+        let mut kept: Vec<(u32, f64)> = left.iter().map(|&(token, score)| (token, ((score as f64 - best as f64) / settings.temperature as f64).exp())).collect();
+        if settings.top_p < 1.0 {
+            let enough = settings.top_p as f64 * kept.iter().map(|one| one.1).sum::<f64>();
+            let (mut sum, mut count) = (0.0, 0);
+            for one in kept.iter() {
+                if count > 0 && sum >= enough { break; }
+                sum += one.1;
+                count += 1;
+            }
+            kept.truncate(count);
+        }
+        if settings.min_p > 0.0 { kept.retain(|one| one.1 >= settings.min_p.min(1.0) as f64); }
+        // Without top_k and top_p, the model adds the probabilities up in the order of the tokens' numbers.
+        if settings.top_k == 0 && !(settings.top_p < 1.0) { kept.sort_unstable_by_key(|one| one.0); }
+        let total: f64 = kept.iter().map(|one| one.1).sum();
+        let last = kept.len().checked_sub(1)?;
+        let mut start = 0.0;
+        for (at, &(token, value)) in kept.iter().enumerate() {
+            let end = start + value / total;
+            if number < end || at == last {
+                let below = if at == 0 { 0.0 } else { share_below(start, number) };
+                let above = if at == last { 1.0 } else { share_below(end, number) };
+                return Some((token, (above - below) as f32));
+            }
+            start = end;
+        }
+        None
+    }
+}
+
+/// How likely the model's place for this border is above the random number.
+fn share_below(border: f64, number: f64) -> f64 {
+    let logit = |x: f64| {
+        let x = x.clamp(1e-9, 1.0 - 1e-9);
+        (x / (1.0 - x)).ln()
+    };
+    1.0 / (1.0 + ((logit(number) - logit(border)) / BLUR).exp())
+}

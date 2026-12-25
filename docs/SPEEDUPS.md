@@ -229,6 +229,40 @@ free with a context of 32,768 (not measured with the 163,840 of the run script),
 - The drafter is on the P100. On the 3060 Ti it is faster itself, but the P100 then gets 32 instead of 26 blocks, and 3,900 tokens are read at 194 instead of 291 tok/s.
 - Chats that come back from RAM or the drive start with an empty drafter memory. It fills again with the new tokens.
 
+## Drafts drawn with the model's own random numbers (2026-12-25)
+**Built, off by default, not yet run on a model** (`RATTLE_SHARED_DRAW=1`, `engine/sampling/src/coming.rt`). Above temperature 0, the drafters proposed their likeliest token, while the model draws.
+Each token takes one random number, and the generator (SplitMix64) can be run ahead on a copy. So the drafter filters its 16 likeliest tokens as the model would, and draws with the number of that place.
+The model's own draws aren't touched. Both drafters have these scores on the processor already, so nothing more is fetched. It does nothing with a repetition penalty or with most of `Extra`.
+
+**A simulation with made-up distributions, not a measurement:** temperature 1, `top_p` 0.95, `top_k` 20 (Qwen4) or 64 (Muse Glimmer), and as much noise as makes the two best tokens equal in about 80% of the places, as
+llama.cpp measured with Qwen4 at temperature 0. "Mixed" is a drafter that is close in most places and far off in 15%. The ranges are over three sharpnesses of the distributions, with up to 2 drafted tokens and `worth`:
+
+| | First token right, likeliest → shared | Accepted tokens for each written one | Tokens in the same time |
+|---|---|---|---|
+| Qwen4, mixed | 0.59–0.75 → 0.65–0.78 | +4 to +12% | +1.5 to +3.5% |
+| Qwen4, the same noise everywhere | 0.62–0.76 → 0.63–0.75 | +1 to +6% | -0.6 to +1.1% |
+| Muse Glimmer, mixed | 0.58–0.76 → 0.62–0.78 | +2 to +8% | +2.0 to +4.5% |
+| Muse Glimmer, the same noise everywhere | 0.59–0.75 → 0.61–0.75 | +0.5 to +5% | +0.1 to +2.7% |
+
+- The closer the drafter, the more it gains: 5 to 11% more right first tokens for Qwen4 where the best tokens agree in 86 to 92% of the places. Where they agree in less than about 72%, the likeliest token is as good or better.
+- **The order in the draw matters most.** The model adds up from the likeliest token on, and the drafter only knows its own order. With the model's order it would be right in 0.71 to 0.76 instead of 0.63 to 0.69 (same noise, Qwen4).
+- **If the model itself drew in the order of the tokens' numbers**, both would have the same order: 0.72 to 0.77 instead of 0.61 to 0.68 for the likeliest token, so 12 to 18% more. That keeps the probabilities but changes the text of every seed, so it isn't built.
+
+**The test that is still to be run** (Qwen4; for Muse Glimmer `DRAFT=model ./run-muse-glimmer.sh`). The texts of a seed must be the same, and the server's log says `draft A/B accepted` and tok/s for each answer:
+```sh
+for on in 0 1; do
+  RATTLE_SHARED_DRAW=$on PORT=8099 ./run-qwen4.sh 2> /tmp/shared$on.log & pid=$!
+  until curl -sf localhost:8099/health > /dev/null; do sleep 2; done
+  for seed in 1 2 3 4 5 6; do
+    curl -s localhost:8099/v1/chat/completions -d '{"messages":[{"role":"user","content":"Write a story about a lighthouse, then explain how its lamp works."}],"temperature":1,"top_k":20,"top_p":0.95,"seed":'$seed',"max_tokens":600}' | jq -r '.choices[0].message' > /tmp/shared$on-$seed.txt
+  done
+  kill $pid; wait $pid
+done
+for seed in 1 2 3 4 5 6; do cmp /tmp/shared0-$seed.txt /tmp/shared1-$seed.txt && echo same; done
+grep -h accepted /tmp/shared0.log; echo; grep -h accepted /tmp/shared1.log
+```
+If a text differs, compare `DRAFT=none` too: passes of other lengths may round differently, which a draw close to a border can show.
+
 ## What drafting can gain with Qwen4 and NemoChonk (2026-12-24)
 The owner wants drafting for all models in the plan since 2026-12-24. This is the measurement before building. It needs two numbers: what a pass of several tokens takes, and how many of its tokens are right.
 

@@ -9,6 +9,7 @@ use crate::scratch::Scratch;
 use gpu::layers::Kept;
 use gpu::{Buffer, Experts, Matrix, layers};
 use math::Rope;
+use sampling::Coming;
 use qwen4::{Config, Files, Sights, plain};
 
 /// Of a longer text that is read at once, the drafter reads so many of the last tokens.
@@ -126,6 +127,8 @@ pub struct Drafter {
     rare: f32,
     guessed: Vec<f32>,
     best: Vec<(u32, f32)>,
+    /// How the model will draw its next tokens, if the drafter is to draw likewise.
+    pub(crate) coming: Option<Coming>,
 }
 
 impl Drafter {
@@ -161,6 +164,7 @@ impl Drafter {
             rare: 0.0,
             guessed: Vec::new(),
             best: Vec::with_capacity(CHOICES),
+            coming: None,
         })
     }
 
@@ -318,6 +322,8 @@ impl Drafter {
             let Some(&(token, top)) = self.best.iter().max_by(|a, b| a.1.total_cmp(&b.1)) else { break };
             if !top.is_finite() { break; }
             let chance = 1.0 / self.best.iter().map(|&(_, score)| (score - top).exp()).sum::<f32>();
+            let drawn = self.coming.as_ref().and_then(|coming| coming.guess(step, &self.best));
+            let (token, chance) = drawn.unwrap_or((token, chance));
             out.push(token);
             chances.push(chance);
             right *= chance;

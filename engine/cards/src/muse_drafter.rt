@@ -8,6 +8,7 @@ use crate::muse_glimmer_pass::{StagedMatrix, stage_matrix, weight_bytes};
 use crate::room::{add_floats, put_floats};
 use gguf::Gguf;
 use gpu::{Buffer, Matrix, layers, muse_draft as kernels, muse_glimmer as shared};
+use sampling::Coming;
 use shards::{Files, LoadError};
 use std::sync::Arc;
 
@@ -182,6 +183,8 @@ pub(crate) struct Drafter {
     rows: Vec<f32>,
     /// For each drafted token the likeliest ones, and their scores.
     best: Vec<(u32, f32)>,
+    /// How the model will draw its next tokens, if the drafter is to draw likewise.
+    pub(crate) coming: Option<Coming>,
 }
 
 /// Bytes on the drafter's card and on the other one, with what one text needs. The third number is how many of the first are the matrices.
@@ -303,6 +306,7 @@ impl Drafter {
             bytes: Vec::new(),
             rows: Vec::new(),
             best: Vec::new(),
+            coming: None,
             files, shape, device, batch, blocks, join, gates, room, parts: places, is_here: true,
         })
     }
@@ -476,7 +480,10 @@ impl Drafter {
             }
             let Some(&(token, top)) = self.best.iter().max_by(|a, b| a.1.total_cmp(&b.1)) else { break };
             if !top.is_finite() { break; }
-            chances.push(1.0 / self.best.iter().map(|&(_, score)| (score - top).exp()).sum::<f32>());
+            let chance = 1.0 / self.best.iter().map(|&(_, score)| (score - top).exp()).sum::<f32>();
+            let drawn = self.coming.as_ref().and_then(|coming| coming.guess(out.len(), &self.best));
+            let (token, chance) = drawn.unwrap_or((token, chance));
+            chances.push(chance);
             out.push(token);
             before = token;
         }
