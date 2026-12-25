@@ -71,6 +71,28 @@ pub fn has_left(client: &mut TcpStream) -> bool {
     }
 }
 
+/// What /health of a model's program says, besides the seconds, if a step hangs. It has other reasons for the same status, such as too many connections.
+const HANGS: &[u8] = b"a step of the model hasn't ended for ";
+
+/// Asks /health of the program at this port whether a step of its model hangs. None if that isn't known: it said something else, or nothing soon.
+#[unconfined]
+pub fn hangs(port: u16) -> Option<bool> {
+    let patience = Duration::from_secs(5);
+    let mut program = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), patience).ok()?;
+    program.set_write_timeout(Some(patience)).ok()?;
+    program.set_read_timeout(Some(patience)).ok()?;
+    program.write_all(format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).ok()?;
+    let (mut text, mut part, since) = (Vec::new(), [0u8; 4096], Instant::now());
+    loop {
+        let count = program.read(&mut part).ok()?;
+        if count == 0 { break; }
+        text.extend_from_slice(&part[..count]);
+        if text.len() > 1 << 16 || since.elapsed() > patience { return None; }
+    }
+    if text.starts_with(b"HTTP/1.1 200 ") { return Some(false); }
+    if text.starts_with(b"HTTP/1.1 503 ") && text.windows(HANGS.len()).any(|own| own == HANGS) { Some(true) } else { None }
+}
+
 fn is_nothing_yet(kind: ErrorKind) -> bool { matches!(kind, ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) }
 
 /// Sends a request to the program at this port, and gives the answer to the client as it comes. `bytes` are the client's head and the body.
