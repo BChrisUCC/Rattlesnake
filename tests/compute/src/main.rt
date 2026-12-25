@@ -1,13 +1,17 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
-//! `experts THREADS COUNT SECONDS`: experts with random Q4_K weights, as large as Qwen4's. Compares the dispatcher with a
-//! plain loop, then measures how long a token's experts take when 1 to 8 of them are computed on the CPU, and the same for experts
-//! with MXFP4 weights as large as NemoChonk's.
+//! `experts THREADS COUNT SECONDS [TASKS,...]`: experts with random Q4_K weights, as large as Qwen4's, and with random MXFP4 weights, as
+//! large as NemoChonk's. Compares the dispatcher with a plain loop, and every bit of it with the old dispatcher for each number of tasks a
+//! thread (6, 12 and 16 if none are given). Then measures how long a token's experts take when 1 to 8 of them are computed on the CPU,
+//! with the old one and each number of tasks in turn. SECONDS is for each of them, and 0 measures nothing.
+
+mod old;
 
 use compute::{Expert, Matrix, Workers};
 use gguf::Quant;
+use old::Old;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn random(state: &mut u64) -> u64 {
     *state ^= *state << 13;
@@ -38,26 +42,113 @@ fn small_floats(state: &mut u64, columns: usize, rows: usize, count: usize) -> V
     Matrix::several(Quant::Mxfp4, columns, rows, count, bytes)
 }
 
-/// How long it takes when 1 to 8 experts are missing. No expert is used twice until all were.
-fn measure(workers: &mut Workers, experts: &[Arc<Expert>], x: &[f32], seconds: f64) {
+/// The old dispatcher, or the new one with a number of tasks for each thread.
+enum Way {
+    Old(Old),
+    New(usize, Workers),
+}
+
+impl Way {
+    fn add(&mut self, experts: &[Arc<Expert>], uses: &[(usize, usize, f32)], x: &[f32], out: &mut [f32], width: usize) {
+        let pick = |number: usize| -> Result<Arc<Expert>, ()> { Ok(experts[number % experts.len()].clone()) };
+        match self {
+            Way::Old(old) => old.add_chosen(uses, pick, x, out, width).unwrap(),
+            Way::New(_, workers) => workers.add_chosen(uses, pick, x, out, width).unwrap(),
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Way::Old(_) => "old".to_string(),
+            Way::New(tasks, _) => format!("{tasks} tasks a thread"),
+        }
+    }
+}
+
+/// Compares every bit of what each way gives, for a token, some tokens and a prompt, one after another in the same memory.
+fn same(ways: &mut [Way], experts: &[Arc<Expert>], state: &mut u64, scale: f32, rounds: usize) -> bool {
+    let width = experts[0].up.columns;
+    let mut wrong = vec![0usize; ways.len()];
+    let mut numbers = 0;
+    for round in 0..rounds {
+        let inputs = [1, 1, 3, 40][round % 4];
+        let x: Vec<f32> = (0..inputs * width).map(|_| ((random(state) % 2001) as f32 - 1000.0) * scale).collect();
+        let mut uses: Vec<(usize, usize, f32)> = Vec::new();
+        for number in 0..1 + random(state) as usize % 8 {
+            for input in 0..inputs {
+                // Most experts are chosen by some of the tokens only.
+                if inputs == 1 || random(state) % 3 == 0 {
+                    uses.push((number, input, (random(state) % 1000) as f32 * 1e-3));
+                }
+            }
+        }
+        let mut want: Vec<u32> = Vec::new();
+        for (at, way) in ways.iter_mut().enumerate() {
+            let mut out = vec![0.0f32; inputs * width];
+            way.add(experts, &uses, &x, &mut out, width);
+            let bits: Vec<u32> = out.iter().map(|value| value.to_bits()).collect();
+            if at == 0 {
+                numbers += bits.len();
+                // Zeros or infinities everywhere would prove nothing.
+                if !uses.is_empty() && !out.iter().any(|&value| value != 0.0 && value.is_finite()) {
+                    wrong[0] += 1;
+                }
+                want = bits;
+            } else if bits != want {
+                wrong[at] += 1;
+            }
+        }
+    }
+    for (way, &wrong) in ways.iter().zip(&wrong) {
+        println!("{}: {}, {wrong} of {rounds} rounds differ from the old bits ({numbers} numbers)", if wrong == 0 { "ok" } else { "FAILED" }, way.name());
+    }
+    wrong.iter().all(|&wrong| wrong == 0)
+}
+
+/// How long it takes when 1 to 8 experts are missing. No expert is used twice until all were. The ways take turns, so that a change
+/// of the computer's speed meets all of them, and the median and the best turn count.
+fn measure(ways: &mut [Way], experts: &[Arc<Expert>], x: &[f32], seconds: f64) {
+    const TURNS: usize = 15;
+    if seconds <= 0.0 {
+        return;
+    }
     let hidden = x.len();
-    let pick = |number: usize| -> Result<Arc<Expert>, ()> { Ok(experts[number % experts.len()].clone()) };
     let first = &experts[0];
     let matrices = if first.gate.is_some() { 3 } else { 2 };
+    let mut at = 0;
     for missing in [1, 2, 4, 8] {
-        let start = Instant::now();
-        let mut rounds = 0;
-        let mut at = 0;
+        let mut times: Vec<Vec<f64>> = ways.iter().map(|_| Vec::new()).collect();
         let mut out = vec![0.0f32; hidden];
-        while start.elapsed().as_secs_f64() < seconds {
-            let uses: Vec<(usize, usize, f32)> = (at..at + missing).map(|number| (number, 0, 0.1)).collect();
-            workers.add_chosen(&uses, pick, x, &mut out, hidden).unwrap();
-            at += missing;
-            rounds += 1;
+        for turn in 0..TURNS {
+            for place in 0..ways.len() {
+                // Another one begins each turn.
+                let number = (place + turn) % ways.len();
+                // The helpers of the way before look for work for about a millisecond.
+                std::thread::sleep(Duration::from_millis(5));
+                let mut start = Instant::now();
+                let mut rounds = 0;
+                // The first round wakes the helpers and doesn't count.
+                while rounds < 2 || start.elapsed().as_secs_f64() < seconds / TURNS as f64 {
+                    let uses: Vec<(usize, usize, f32)> = (at..at + missing).map(|number| (number, 0, 0.1)).collect();
+                    ways[number].add(experts, &uses, x, &mut out, hidden);
+                    at += missing;
+                    rounds += 1;
+                    if rounds == 1 {
+                        start = Instant::now();
+                    }
+                }
+                times[number].push(start.elapsed().as_secs_f64() / (rounds - 1) as f64);
+            }
         }
-        let each = start.elapsed().as_secs_f64() / rounds as f64;
         let weights = (matrices * hidden * first.up.rows * missing) as f64;
-        println!("    {missing} experts: {:.0} microseconds, {:.1} billion weights/s", each * 1e6, weights / each / 1e9);
+        for (way, times) in ways.iter().zip(&mut times) {
+            times.sort_by(|a, b| a.total_cmp(b));
+            let (median, best) = (times[TURNS / 2], times[0]);
+            println!(
+                "    {missing} experts, {}: median {:.1} microseconds, best {:.1}, {:.1} billion weights/s",
+                way.name(), median * 1e6, best * 1e6, weights / median / 1e9,
+            );
+        }
     }
 }
 
@@ -74,6 +165,7 @@ fn main() {
     let threads: usize = args[1].parse().unwrap();
     let count: usize = args[2].parse().unwrap();
     let seconds: f64 = args[3].parse().unwrap();
+    let tasks: Vec<usize> = args.get(4).map_or("6,12,16", |list| list.as_str()).split(',').map(|each| each.parse().unwrap()).collect();
     let (hidden, size) = (2048, 512);
     let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
     let gates = matrices(&mut state, hidden, size, count);
@@ -114,12 +206,29 @@ fn main() {
         std::process::exit(1);
     }
 
-    measure(&mut workers, &experts, &x[..hidden], seconds);
+    drop(workers);
+
+    let mut ways = vec![Way::Old(Old::new(threads))];
+    for &each in &tasks {
+        let mut workers = Workers::new(threads);
+        workers.set_expert_tasks(each);
+        // As much as a token needs, so that both memory from here and new memory are tried.
+        workers.reserve(8, 8, 1, hidden, size);
+        ways.push(Way::New(each, workers));
+    }
+    let rounds = 200;
+    println!("Q4_K, {hidden} times {size}:");
+    let mut good = same(&mut ways, &experts, &mut state, 1e-9, rounds);
+    measure(&mut ways, &experts, &x[..hidden], seconds);
 
     let (latent, size) = (768, 4096);
     let ups = small_floats(&mut state, latent, size, count / 2);
     let downs = small_floats(&mut state, size, latent, count / 2);
     let experts: Vec<Arc<Expert>> = ups.into_iter().zip(downs).map(|(up, down)| Arc::new(Expert { gate: None, up, down })).collect();
     println!("MXFP4, {latent} times {size}:");
-    measure(&mut workers, &experts, &vec![0.01; latent], seconds);
+    good &= same(&mut ways, &experts, &mut state, 1e-3, rounds);
+    measure(&mut ways, &experts, &vec![0.01; latent], seconds);
+    if !good {
+        std::process::exit(1);
+    }
 }
