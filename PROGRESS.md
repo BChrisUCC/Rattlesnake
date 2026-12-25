@@ -112,8 +112,9 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-24 | Vectors for texts and rerank (`--embeddings`, `--rerank`) | **Done**, merged into `main` 2026-12-24 | At most 2.9e-7 off the official code on both cards |
 | 2026-12-24 | Faster large pictures | **Done**, merged into `main` 2026-12-24 | 896x896 on the 3060 Ti: 8.7 to 2.7 s (NemoChonk), 5.9 to 2.6 (Muse Glimmer), 2.1 to 0.7 (Qwen4) |
 | 2026-12-24 | Six rounds of features | Built on `plan2-2026-12-24`, speeds to be measured | Coding programs, tool calls, watchdog, prompt log with replay, `rattlenode chat`, and Muse Glimmer's drafter with 163,840 tokens |
+| 2026-12-25 | Review of the six rounds, and Qwen4's tool calls | On `review-2026-12-25`, **not run on a model** | The engine forced a lone `=` before a tool's name, which kept Qwen4 from names such as `read_file`. It writes `=` itself now |
 
-## Open issues / blockers (2026-12-24)
+## Open issues / blockers (2026-12-25)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - **KV cache in `f16` and `q8_0`:** kernel-exact (`tests/gpu:kv` 0 diffs) and all four keep prompt perplexity well below 1%, but even under the tie rule their `1e-3`–`1e-2` rounding flips downstream MoE routing choices vs an FP32-KV reference (and at 16K context on Qwen4, `f32` decode is faster: 56.5 vs 49.2 tok/s). Decision: `f32` is the v1-certified default; `f16`/`q8_0` remain opt-in with a startup warning.
 - **Qwen4's top token agrees at 99.02% (3,524 of 3,559, 2026-12-24, context 65,536), and the limit is 99%.** It was 99.47% on 2026-12-21 and 99.27% on 2026-12-20, and 100% with batches of 32. A proven tie in one long text decides it, so a later change to the rounding can miss the limit without being wrong. Such a change needs the gates again.
@@ -125,7 +126,11 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
   The accepted ways around this are in `docs/MISMATCH.md`, part A.
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
-## Next step (2026-12-24)
+## Next step (2026-12-25)
+**Local branches, nothing merged or pushed, the owner said to wait:** `plan2-2026-12-24`, on it `docs-2026-12-25`, on it `review-2026-12-25` (fixes). On that, each alone: `graphs-2026-12-25` and `fill-2026-12-25`, two speed experiments that are off by default.
+
+**First when the cards are free, for `review-2026-12-25`:** `tools/score_calls.py bazel-bin/app/rattlenode QWEN4` (15 of 33 before) and `tools/check_tools.py` with Qwen4. Then `HOST=127.0.0.1 tools/serve.sh` once. The experiments' tests are in their own branches' last entries.
+
 **On `plan2-2026-12-24`** (from `main` at `690ba97`): six rounds of features. Not merged or pushed, the owner is asked.
 
 **Postponed until the owner's video conversion has ended** (from 2026-12-25 02:27 UTC). First check that no `ffmpeg`, HandBrake or similar runs. Speeds measured before that are not results:
@@ -1032,3 +1037,14 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
 - **Checks:** `tools/check_docs.py` OK, `tools/check_ffi.py` 92 of 92.
 - **Not checked:** results of tests and speeds (nothing was run again), other engines in `docs/FEATURES.md`, and its missing features beyond a search of the code.
 - **Seen in the code, not changed:** `tools/serve.sh` uses `HOST` to look whether the port is taken, but doesn't pass it to the program, so `HOST=::1` changes nothing. `--help` says that Muse Glimmer's drafter takes about 1.9 GB, `run-muse-glimmer.sh` and `README.md` 1.7. `tools/build.sh`, `tools/dev.sh` and `tools/speed.sh` still don't make the folders in `logs/`.
+
+### Review of the six rounds, and why Qwen4 took the wrong tools (2026-12-25)
+- **Asked for by the owner.** Branch `review-2026-12-25`, from `docs-2026-12-25`. The owner's video conversion ran all the time, so no model was run and the cards weren't used. **All of this is untested on a model.**
+- **Qwen4's tool calls (15 of 33 right on 2026-12-24): the cause is in the engine, not in the model.** After `<tool_call>`, the engine forced `\n<function=` with `=` as a token of its own, and then only let names follow. In Qwen4's vocabulary, `=` is one token with the start of many names (`=read`, `=list`, `=create`,
+  `=get`, `=search`, `=g`, `=b`, `=B`, `=G`), but not of `run`, `write`, `edit`, `calculator`, `convert` or `Read`. After a lone `=`, the first kind looks wrong to the model, so it took a tool of the second kind where one could do the job. That fits the recorded answers: it thought "I'll list the events" and called `calculator`.
+  It concerns Claude Code's `Bash`, `Grep` and `Glob` too. The entry of 2026-12-24 took it for a preference for commands. Now `\n<function` is forced, and `=NAME>` is written by the model under the mask. NemoChonk and Muse Glimmer have no such place.
+- **Rule for later:** never force text that ends where the model's own token would go on.
+- **Also fixed:** the kept masks of one tool's grammar were used for another tool's at the same place (also in `main`), which could forbid the right parameter names with `strict`. A remote server's error text could be waited for without end and without Ctrl+C. `tools/settings.py`: `--draft-model` for all groups, switches without a value, `--draft-k` as the run scripts have it, and the reason when the cards are in use. `tools/serve.sh` passes `HOST` on.
+- **Drafter of Muse Glimmer:** about 2.2 GB on the cards, 1.7 GB of it weights, in all places. Calculated from `needs` in `muse_drafter.rt` with a batch of 512, not measured.
+- **Checks:** `tests/serve:calls` (new, vocabulary only) walks the models' own tokens of 28 calls and three strict ones through the constraint: ok with all three models, and with the old `constrain.rt` it fails at `=read` after `function`. `tests/serve:tools` ok. The program builds with its proofs. `tools/settings.py` was tried with a stand-in for `tools/speed.sh`, and `tools/serve.sh` only with `bash -n`.
+- **Seen, not changed:** if the stock of memory runs out in the middle of `fit` of Muse Glimmer, a later long text would write where no memory is, which is an error of the card. The stock is counted beforehand, so it shouldn't happen. `write-awkward` in `score_calls.py` holds `</parameter>` in its text, which Qwen4's form can't carry.

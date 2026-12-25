@@ -91,7 +91,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | | |
 |---|---|
 | Coding programs | `setup` writes the length that the server allows, and `setup --check` tries it. A prompt that is too long is refused in words that such programs know |
-| Tool calls | Muse Glimmer's calls are held to a readable form. `close_thoughts` and `note_repeats`, off by default. `tools/score_calls.py`: 33 tasks |
+| Tool calls | Muse Glimmer's calls are held to a readable form. `close_thoughts` and `note_repeats`, off by default. `tools/score_calls.py`: 33 tasks. Qwen4 had 15 right because of a fault in the engine, fixed on `review-2026-12-25` and not run on the model yet |
 | Staying up | A model that doesn't fit names a context that would. Old chats go when RAM is short. `/health` and systemd's watchdog know of a hung step |
 | Records | `--log-prompts` with times and a size limit, `tools/replay.py`, `tools/report.sh`, `tools/settings.py`, `tools/timeline.sh` |
 | Terminal | `rattlenode chat` talks with a running server. A line editor, `/back`, and Ctrl+C ends an answer |
