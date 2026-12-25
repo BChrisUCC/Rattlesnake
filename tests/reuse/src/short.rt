@@ -1,0 +1,99 @@
+#![dialect(Rust)]
+//! Texts go when the computer itself gets short of RAM, in the cache's order, and answers stay as they are.
+
+use crate::{Random, Run};
+use reuse::{Emptied, Order, Salt, Wishes};
+use std::cell::Cell;
+use std::rc::Rc;
+
+const PLENTY: usize = 1 << 30;
+const FLOOR: u64 = 1 << 31;
+/// Of a text of 2,000 tokens in RAM with one mark that has scores.
+const TEXT: u64 = 2000 * 8 + 5008;
+
+fn wishes(keep: Option<u64>, priority: i32) -> Wishes { Wishes { salt: Salt::none(), keep, priority, ..Wishes::default() } }
+
+/// With a number that stands for the computer's free RAM.
+fn watched() -> (Run, Rc<Cell<u64>>) {
+    let mut run = Run::new(PLENTY);
+    let free = Rc::new(Cell::new(u64::MAX));
+    let own = free.clone();
+    run.memory.watch_free(FLOOR, Box::new(move || Some(own.get())));
+    (run, free)
+}
+
+pub fn tests(folder: &str) {
+    let mut random = Random(5);
+    let texts: Vec<Vec<u32>> = (10..15).map(|first| [vec![first], random.text(1999)].concat()).collect();
+    let end = [vec![99], random.text(1999)].concat();
+    // Just enough is free, then a byte less, then as much less as a text and a byte have.
+    let (mut run, free) = watched();
+    for text in texts.iter().chain([&end]) { assert!(run.ask(text, &[1, 2], true) == Some(0)); }
+    assert!(run.memory.others() == 5 && run.memory.relieved().is_none());
+    for (now, left) in [(FLOOR, 5), (FLOOR - 1, 4), (FLOOR - TEXT - 1, 2)] {
+        free.set(now);
+        run.memory.relieve();
+        assert!(run.memory.others() == left);
+    }
+    // All of it is told once.
+    assert!(run.memory.relieved() == Some(Emptied { texts: 3, bytes: 3 * TEXT }) && run.memory.relieved().is_none());
+    free.set(u64::MAX);
+    // Those that weren't used for the longest time went, and nothing else is forgotten.
+    let found: Vec<usize> = [&end, &texts[4], &texts[3], &texts[2], &texts[1], &texts[0]].iter().map(|text| run.ask(text, &[3], true).unwrap()).collect();
+    assert!(found == [2000, 2000, 2000, 0, 0, 0], "{found:?}");
+
+    // The one that is marked to be kept goes last, although it is the oldest, and before it those with a low priority.
+    for order in [Order::LongestUnused, Order::LeastUsed] {
+        for (count, left) in [(1, vec![0, 1, 2]), (2, vec![0, 1]), (3, vec![0]), (4, vec![])] {
+            let (mut run, free) = watched();
+            run.memory.set_order(order);
+            for (text, own) in texts.iter().zip([wishes(Some(3600), 0), wishes(None, 5), wishes(None, 0), wishes(None, -1)]) { run.ask_with(text, &[], Some(&own), true); }
+            run.ask(&end, &[], true);
+            free.set(FLOOR - 1 - (count - 1) * TEXT);
+            run.memory.relieve();
+            free.set(u64::MAX);
+            assert!(run.memory.others() == 4 - count as usize);
+            let found: Vec<usize> = (0..4).filter(|&which| run.ask(&texts[which], &[], true) == Some(2000)).collect();
+            assert!(found == left, "{found:?}");
+        }
+    }
+
+    // A new copy doesn't push out one that is kept, and isn't made if it has no room. The present text stays in any case.
+    let (mut run, free) = watched();
+    run.ask_with(&texts[0], &[], Some(&wishes(Some(3600), 0)), true);
+    run.ask(&texts[1], &[], true);
+    // Room for a mark, but not for a copy too.
+    free.set(FLOOR + 6000);
+    assert!(run.ask(&texts[2], &[1], true) == Some(0) && run.memory.others() == 1 && run.memory.relieved().is_none());
+    assert!(run.ask(&texts[2], &[], true) == Some(2000) && run.ask(&texts[0], &[], true) == Some(2000));
+    free.set(u64::MAX);
+    assert!(run.ask(&texts[1], &[], true) == Some(0));
+
+    // What goes is written to the disk, and is found there.
+    let mut run = Run::with_disk(PLENTY, folder, 1 << 30, "short");
+    run.memory.watch_free(FLOOR, Box::new(|| Some(0)));
+    run.ask(&texts[0], &[], true);
+    run.rest();
+    run.ask(&texts[1], &[], true);
+    assert!(run.memory.others() == 0 && run.ask(&texts[0], &[1], true) == Some(2000));
+    run.end();
+    let _ = std::fs::remove_dir_all(folder);
+
+    // Whatever is free, no answer changes.
+    let (mut found, mut gone) = (0, 0);
+    for _ in 0..40 {
+        let (mut run, free) = watched();
+        let mut chats: Vec<Vec<u32>> = (0..4).map(|_| random.text(600)).collect();
+        for _ in 0..40 {
+            free.set(FLOOR + random.below(80000) as u64 - 20000);
+            let which = random.below(4);
+            let more = 1 + random.below(700);
+            chats[which].extend(random.text(more));
+            found += run.ask(&chats[which], &[1, 0, 2], true).unwrap();
+            if random.below(3) == 0 { run.memory.relieve(); }
+            gone += run.memory.relieved().map_or(0, |own| own.texts);
+        }
+    }
+    assert!(found > 100000 && gone > 100);
+    println!("ok     texts go when the computer is short of RAM: {gone} in random chats, with the same scores");
+}

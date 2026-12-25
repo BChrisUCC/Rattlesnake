@@ -131,16 +131,27 @@ pub fn prepare(headers: &[&Gguf], places: &mut [Place], states: &[u64], count: u
     Ok(found)
 }
 
+/// Whether a card gets a stock. `states` as for `prepare`.
+fn shares(places: &[Place], states: &[u64], count: usize, device: i32) -> bool {
+    places.iter().any(|place| place.device == device && place.slots > 0 && place.slots < count)
+        && places.iter().zip(states).filter(|(place, _)| place.device == device).map(|(_, state)| state).sum::<u64>() >= LEAST
+}
+
+/// The cards that `prepare` would give, without taking anything there.
+pub fn expected(places: &[Place], states: &[u64], count: usize) -> Elastic {
+    let mut found = Elastic::default();
+    if !is_on() { return found; }
+    for device in [0, 1] {
+        if shares(places, states, count, device) { found.cards[device as usize] = Some(device); }
+    }
+    found
+}
+
 /// The same for one card. False if it stays as it was planned.
 fn prepare_card(headers: &[&Gguf], places: &mut [Place], states: &[u64], count: usize, device: i32) -> Result<bool, CardError> {
-    if !places.iter().any(|place| place.device == device && place.slots > 0 && place.slots < count) {
-        return Ok(false);
-    }
+    if !shares(places, states, count, device) { return Ok(false); }
     let own: Vec<usize> = (0..places.len()).filter(|&block| places[block].device == device && places[block].slots > 0).collect();
     let state: u64 = (0..places.len()).filter(|&block| places[block].device == device).map(|block| states[block]).sum();
-    if state < LEAST {
-        return Ok(false);
-    }
     let blocks: Vec<(Vec<u64>, usize)> = own.iter().map(|&block| (expert_sizes(headers, block, count), count)).collect();
     let slots: u64 = own.iter().zip(&blocks).map(|(&block, (sizes, _))| sizes.iter().sum::<u64>() * places[block].slots as u64).sum();
     let room = gpu::stock(device, slots + state)?;

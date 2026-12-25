@@ -78,6 +78,7 @@ The default `--batch-size` is `1024` and the most is `2048`, which `run-nemochon
 
 The first run has to read the model from the disk, 15 to 50 GB (about 6 s for Qwen4 and 12 s for NemoChonk from NVMe; Muse Glimmer takes 3.4 s once Linux has the file in memory).
 The program takes at most as much RAM as is free, less 4 GB. `--ram-gib` sets another limit. Without earlier chats and with the run scripts' context, Qwen4 needs about 21 GB, NemoChonk 50 GB and Muse Glimmer 4 GB. With its 2 GiB for earlier chats, `run-nemochonk.sh` starts only if about 55 GB are free.
+A model that doesn't fit is refused before it is read, with what is too small (the RAM or the cards' memory), how much is missing at least, and a `--ctx-size` that would fit if there is one. `--show-plan` tells the same.
 If 15 GB more are free, Qwen4 also reads its lookup table once after the start, so that Linux keeps it in memory. Other programs can take that memory back at any time.
 
 ## Serve a model, for Unsloth and others

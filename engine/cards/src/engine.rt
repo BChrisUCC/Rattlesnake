@@ -4,13 +4,13 @@
 use crate::elastic::Elastic;
 use crate::grouped::FROM;
 use gpu::layers::Kept;
-use crate::block::CardError;
+use crate::block::{CardError, Short};
 use compute::Workers;
 use memory::Budget;
 use planner::{Needs, Plan};
 use qwen4::{Sight, plain};
 use reuse::Saved;
-use shards::{LoadError, Trace};
+use shards::Trace;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -170,12 +170,8 @@ pub(crate) fn stays(place: &Place, count: usize, elastic: Elastic) -> bool {
 
 /// Takes the bytes of the experts that the computer's memory holds from the budget, so that a model that doesn't fit is refused before it is read.
 pub(crate) fn reserve_experts(needs: &Needs, places: &[Place], elastic: Elastic, budget: &mut Budget) -> Result<(), CardError> {
-    for (block, (need, place)) in needs.blocks.iter().zip(places).enumerate() {
-        if !stays(place, need.count, elastic) && !budget.reserve(need.experts as usize) {
-            return Err(CardError::Load(LoadError::TooLarge { block, needs: need.experts, left: budget.left() as u64 }));
-        }
-    }
-    Ok(())
+    let all: u64 = needs.blocks.iter().zip(places).filter(|(need, place)| !stays(place, need.count, elastic)).map(|(need, _)| need.experts).sum();
+    if budget.reserve(all as usize) { Ok(()) } else { Err(CardError::Room(Short::Ram(all - budget.left() as u64))) }
 }
 
 /// The order in which the blocks are loaded: each card's blocks are spread evenly over it. In their own order, those of the last card

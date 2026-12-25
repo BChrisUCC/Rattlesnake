@@ -41,13 +41,14 @@ for model in sys.argv[2:]:
                     out = subprocess.run([sys.argv[1], *map(str, (context, ram, *gpus, 512)), where, *shards], capture_output=True, text=True, check=True).stdout
                     runs += 1; what = (name, context, ram, gpus, where)
                     if out.startswith('refused'):
-                        if 'RamTooSmall' in out: check(embed > ram * MIB, 'refused for no reason', *what)
+                        missing = int(re.search(r'missing: (\d+)', out)[1])
+                        if 'RamTooSmall' in out: check(embed > ram * MIB and missing == embed - ram * MIB, 'refused for no reason', *what)
                         else:  # no split of the blocks fits
-                            fits = False; cards = [g * MIB - 512 * MIB for g in gpus if g]
+                            fits = False; lacks = []; cards = [g * MIB - 512 * MIB for g in gpus if g]
                             for k in range(main + 1) if len(cards) == 2 else [main]:
                                 need = [sum(up(dense[b]) + up(state(b, context)) for b in r) for r in (range(k), range(k, main))]
-                                need[0 if k == main else 1] += up(output); fits |= all(n <= c for n, c in zip(need, cards))
-                            check(not fits, 'refused for no reason', *what)
+                                need[0 if k == main else 1] += up(output); fits |= all(n <= c for n, c in zip(need, cards)); lacks.append(sum(max(0, n - c) for n, c in zip(need, cards)))
+                            check(not fits, 'refused for no reason', *what); check(missing == min(lacks), 'another number of missing bytes', missing, min(lacks), *what)
                         continue
                     rows = {l.split()[0]: l.split()[1:] for l in out.split('\n') if l}; split = int(rows['split'][0]); slots = list(map(int, rows['slots']))
                     cached = sum(slots[b] * (experts[b] // count) for b in range(main)); left = sum(experts) - cached

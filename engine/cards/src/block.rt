@@ -18,8 +18,50 @@ pub enum CardError {
     /// A kernel would have left its buffers. That is a mistake in this crate.
     Place(&'static str),
     TooLong,
+    /// The model needs more memory than there is.
+    Room(Short),
     /// Nobody needed the result any more. The text has to go back to a mark.
     Stopped,
+}
+
+/// The memory that is too small, and how many bytes it lacks at least. 0 if that isn't known.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Short {
+    Ram(u64),
+    Cards(u64),
+}
+
+impl CardError {
+    /// What is too small, if that is why it failed.
+    pub fn short(&self) -> Option<Short> {
+        match self {
+            CardError::Room(short) => Some(*short),
+            CardError::Load(LoadError::TooLarge { needs, left, .. }) => Some(Short::Ram(needs.saturating_sub(*left))),
+            // CUDA's number for too little memory.
+            CardError::Cuda(CudaError(2)) => Some(Short::Cards(0)),
+            _ => None,
+        }
+    }
+}
+
+/// For the user.
+impl std::fmt::Display for CardError {
+    fn fmt(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            CardError::Load(LoadError::CantOpen(path)) => write!(out, "{path} can't be opened, or isn't a GGUF file"),
+            CardError::Load(LoadError::BadShards) => write!(out, "the model's files don't belong together, or one is missing"),
+            CardError::Load(LoadError::WrongModel) => write!(out, "the file is for another model, or has something that this program can't do"),
+            CardError::Load(LoadError::Missing(name)) => write!(out, "the model's files don't have {name}"),
+            CardError::Load(LoadError::WrongShape(name)) => write!(out, "{name} has another shape in the model's files than it should have"),
+            CardError::Load(LoadError::CantRead(name)) => write!(out, "{name} can't be read from the model's files"),
+            CardError::Load(LoadError::TooLarge { .. }) | CardError::Room(Short::Ram(_)) => write!(out, "there is too little RAM"),
+            CardError::Cuda(CudaError(2)) | CardError::Room(Short::Cards(_)) => write!(out, "the cards have too little memory"),
+            CardError::Cuda(CudaError(number)) => write!(out, "a card failed with CUDA's error {number}"),
+            CardError::Place(what) => write!(out, "this isn't possible: {what}"),
+            CardError::TooLong => write!(out, "the text is longer than the context"),
+            CardError::Stopped => write!(out, "it was stopped"),
+        }
+    }
 }
 
 impl From<LoadError> for CardError {
