@@ -268,13 +268,16 @@ try:
     check('note_repeats: a note after the third same result', 'the same call' not in plain and noted.count('the same call has now given this same result 3 times') == 1, noted)
     check('note_repeats: the text before it stays', noted.startswith(plain[:plain.rindex('no') + 2]), (plain, noted))
     check('note_repeats: other chats stay as they are', text_of(other, note_repeats=True) == text_of(other) and text_of(same[:5], note_repeats=True) == text_of(same[:5]) and text_of(same, note_repeats=False) == plain)
-    # A bias makes the model end its answer at once, inside its thoughts.
+    # With a bias for the token that ends an answer, the model ends some answers inside its thoughts. The first bias that does so is taken.
     mark = '<|eot|>' if '<|eot|>' in plain else '<|im_end|>'
     ending = json.loads(ask('/tokenize', dict(content=mark, parse_special=True))[1])['tokens']
-    hasty = dict(messages=[dict(role='user', content='Say hello.')], max_tokens=50, temperature=0, logit_bias={str(ending[0]): 100})
-    ends = [json.loads(ask('/v1/chat/completions', dict(hasty, **more))[1]) for more in ({}, dict(close_thoughts=True))]
-    check('close_thoughts: without it the answer ends in the thoughts', len(ending) == 1 and ends[0]['choices'][0]['finish_reason'] == 'stop', ends[0])
-    check('close_thoughts: with it the thoughts are closed first, once', ends[1]['choices'][0]['finish_reason'] == 'stop' and ends[1]['usage']['completion_tokens'] > ends[0]['usage']['completion_tokens'] and sum('so they are closed' in line for line in log) == 1, (ends, log[-4:]))
+    def hasty(bias, **more): return json.loads(ask('/v1/chat/completions', dict(messages=[dict(role='user', content='Which is larger, 17 times 23 or 400? Think, then answer.')], max_tokens=600, temperature=0, logit_bias={str(ending[0]): bias}, **more))[1])
+    for bias in (6, 10, 14, 18, 22, 26, 30, 40, 100):
+        first = hasty(bias); own = first['choices'][0]
+        if own['finish_reason'] == 'stop' and not own['message'].get('content') and own['message'].get('reasoning_content'): break
+    check(f'close_thoughts: without it an answer ends in the thoughts, with a bias of {bias}', len(ending) == 1 and own['finish_reason'] == 'stop' and not own['message'].get('content') and own['message'].get('reasoning_content') and not any('so they are closed' in line for line in log), first)
+    then = hasty(bias, close_thoughts=True); own = then['choices'][0]
+    check(f'close_thoughts: with it the thoughts are closed first, once, and then comes {own["message"].get("content")!r}', own['message'].get('reasoning_content') == first['choices'][0]['message']['reasoning_content'] and then['usage']['completion_tokens'] > first['usage']['completion_tokens'] and sum('so they are closed' in line for line in log) == 1, (then, log[-4:]))
 finally:
     server.terminate()
     server.wait()

@@ -122,7 +122,7 @@ in between. Nothing has to be switched on. Without `--cache-disk` it stays in RA
   Chats that share a start of 1,024 tokens or more, such as a system prompt, go on from there from the third one on.
   What is after that place is read again.
 - `CACHE=4 ./run-qwen4.sh` sets how many GiB of RAM it may take (`--cache-gib`, 0 for none). The scripts allow 8 for Qwen4 and 2 for
-  NemoChonk and Muse Glimmer. If it is full, the chats that weren't used for the longest time go first.
+  NemoChonk and Muse Glimmer. If it is full, the chats that weren't used for the longest time go first. They also go when the computer has less than 2 GiB of RAM free.
 - `CACHE_DISK=DIR ./run-qwen4.sh` also keeps chats of 1,024 tokens or more in files in that folder, so that they are known after a restart
   (`--cache-disk DIR`, with `--serve` or `--chat`, and only on the cards). `CACHE_DISK_GIB=N` is the most that all files take (`--cache-disk-gib`, default 20).
   The ones not used for the longest time are deleted first. A chat is written when RAM has no room for it any more, and after 20 seconds without a request,
@@ -168,6 +168,8 @@ One answer is written at a time, and others wait. If a client leaves, the model 
 A stream opens at once, and sends a comment (`: still at work`) after every 5 silent seconds while a long prompt is read.
 `logprobs` gives how likely the model found each token of the answer's text, before the settings above changed that, and `top_logprobs` up to 20 of the likeliest ones (chat and completions, whole or streamed). Thoughts come with them if `thinking_logprobs` asks, and `post_sampling_probs` gives the odds after the settings.
 What isn't supported is refused with status 400 and not ignored: fields that the server doesn't know, and some schema limits (below). `docs/FEATURES.md` lists what is missing.
+Two settings for programs that work in many steps are off by default, as they change answers. `close_thoughts` closes the thoughts once if the model ends its answer inside them, and lets it go on.
+`note_repeats` tells the model when the same tool call gave the same result three times. Both can be set in a request, or for all with `--close-thoughts` and `--note-repeats`.
 In CLI mode, `--tools FILE --tool-choice auto|none|required|<name>` enables tool calling and emits structured JSON on stdout.
 NemoChonk and Muse Glimmer can't stop thinking. A request to turn it off is refused with status 400, except for `enable_thinking`, which they ignore.
 
@@ -285,6 +287,11 @@ how often each block found its experts on a card. It never shows prompts or answ
 - `tools/replay.py FILE [--server ADDRESS] [--at-pace] [--limit N]` sends those requests again and compares the times, the tokens and the text. The text is only
   expected to be the same with temperature 0 or a seed.
 - If the program crashes, it writes a report without prompts and answers into `~/.local/state/rattlenode` (`--crash-folder DIR` for another one) and tells its path.
+- `/health` answers with status 503 if a step of the model takes more than 5 minutes. `rattlenode service` prints a systemd unit with a watchdog, so that systemd then starts the server again.
+  With `--models`, only the program that starts the others tells systemd, so a model that hangs there shows only at its own `/health`.
+- `/metrics` counts tokens for which the model gave scores that aren't numbers (`rattlenode_bad_scores_total`), which the log tells too. They point to a broken file or card.
+- `tools/timeline.sh 40G OUT.json bazel-bin/app/rattlenode ...` records what each card and the processor do, for https://ui.perfetto.dev. It needs `nsys` of CUDA 12.9.
+- `tools/report.sh` measures the speeds of all three models, and compares them with the last report.
 - If more than 32 connections are open, the server answers with status 503 and `Retry-After`, the seconds until another try makes sense.
 
 With `--models`, `--log-level`, `--log-file` and `--crash-folder` are for the program that starts the others. As lines in the settings file they are for a model.

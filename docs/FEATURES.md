@@ -8,9 +8,9 @@ The rule stays: a field works and has a check, or it is refused with a clear mes
 
 | State | Features | Meaning |
 |---|---|---|
-| Works | 167 | Here |
-| Partly | 17 | A part is here, the note says which |
-| Missing | 116 | Could be built |
+| Works | 168 | Here |
+| Partly | 18 | A part is here, the note says which |
+| Missing | 114 | Could be built |
 | Dropped | 5 | The owner decided against models that guess ahead on 2026-12-22, and asked for them on 2026-12-24. 7.7, 7.8, 7.10 and 7.11 weren't judged again. 4.7 and 6.14 were measured and gain almost nothing |
 | Doesn't fit | 17 | Needs other hardware, several computers or another system than the specification names |
 
@@ -259,7 +259,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 11.2 | Must call, may call, named tool, no tool | llama.cpp, vLLM, SGLang | Works |  |  |
 | 11.3 | Several calls at once | llama.cpp, vLLM, SGLang | Works |  |  |
 | 11.4 | Arguments in a stream | llama.cpp, vLLM, SGLang | Works |  |  |
-| 11.5 | Repairing broken calls | Infernix, Ollama | Partly | 2 | Calls of tools without `strict` are held so that they can be read (Qwen4, NemoChonk). Nothing is repaired afterwards, and Muse Glimmer's calls aren't held |
+| 11.5 | Repairing broken calls | Infernix, Ollama | Partly | 2 | Calls of tools without `strict` are held so that they can be read (all three models). Nothing is repaired afterwards |
 | 11.6 | Tools loaded only when needed | Infernix, vLLM | Missing | 2 |  |
 | 11.7 | Thoughts apart from the answer | llama.cpp, vLLM, SGLang, Ollama, LM Studio | Works |  |  |
 | 11.8 | Thought levels | llama.cpp, vLLM, SGLang, Ollama | Works |  |  |
@@ -385,18 +385,18 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
 | 20.1 | One prompt from the terminal, a file or a pipe | llama.cpp, Ollama, Strata | Works |  |  |
-| 20.2 | Chat in the terminal | llama.cpp, Ollama, Strata, Basalt | Works |  |  |
+| 20.2 | Chat in the terminal | llama.cpp, Ollama, Strata, Basalt | Works |  | `--chat`, or `rattlenode chat` with a server that runs. With a line editor |
 | 20.3 | Chat page in the browser | llama.cpp, KoboldCpp, Ollama, LM Studio, TextGen, Basalt | Missing | 9 |  |
 | 20.4 | Page with live numbers | llama.cpp, Basalt, oMLX, Infernix | Works |  | At `/` |
 | 20.5 | Desktop app | LM Studio, Ollama, KoboldCpp, oMLX | Missing | 9 |  |
 | 20.6 | Guided first start | Strata, Ollama, FastLLM | Missing | 9 | The three run scripts have the settings |
 | 20.7 | Check of the computer with advice (`doctor`) | Strata, LocalAI | Works |  | `rattlenode doctor` |
-| 20.8 | Set-up of coding programs (Claude Code, Codex and others) | Ollama, Strata, oMLX | Works |  | `rattlenode setup PROGRAM` prints the settings, and changes no file |
+| 20.8 | Set-up of coding programs (Claude Code, Codex and others) | Ollama, Strata, oMLX | Works |  | `rattlenode setup PROGRAM` prints the settings, with the length that the running server allows, and changes no file. `--check` tries the server |
 | 20.9 | Settings file and environment variables | llama.cpp, vLLM, KoboldCpp, ExLlamaV3 | Partly | 9 | The file of `--models` has the flags of each model |
 | 20.10 | Completion of commands in the shell | llama.cpp | Works |  | `rattlenode completion bash\|zsh\|fish` |
 | 20.11 | Run as a background service | Ollama, Strata, oMLX | Works |  | `rattlenode service` prints a systemd unit, and installs nothing |
 | 20.12 | List of cards | llama.cpp | Works |  | `rattlenode cards` |
-| 20.13 | Going back, changing and branching a chat | llama.cpp, LM Studio, TextGen, KoboldCpp | Missing | 9 |  |
+| 20.13 | Going back, changing and branching a chat | llama.cpp, LM Studio, TextGen, KoboldCpp | Partly | 9 | `/back` in the terminal takes the last question back. No branches |
 | 20.14 | Characters and story tools | KoboldCpp, TextGen | Missing | 9 |  |
 | 20.15 | Questions about own documents (RAG) | LM Studio, LocalAI, TextGen | Missing | 9 |  |
 | 20.16 | Libraries for Python, TypeScript or C | llama.cpp, vLLM, LM Studio, Ollama, mistral.rs | Missing | 9 | OpenAI's and Anthropic's own libraries can talk to it |
@@ -405,13 +405,13 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
 | 21.1 | Numbers for Prometheus | llama.cpp, vLLM, SGLang, TensorRT-LLM, Basalt | Works |  |  |
-| 21.2 | Health check | llama.cpp, vLLM, SGLang | Works |  |  |
+| 21.2 | Health check | llama.cpp, vLLM, SGLang | Works |  | Status 503 if a step of the model takes more than 5 minutes. `rattlenode service` prints a unit with a watchdog, which then starts the server again |
 | 21.3 | Speeds in the terminal after an answer | llama.cpp, Strata, Basalt | Works |  |  |
 | 21.4 | Card load, heat and power | Basalt, Strata | Works |  | On the page, in `/numbers` and `/metrics`, and in the report of a crash |
 | 21.5 | Log levels and log files | llama.cpp, vLLM, SGLang | Works |  | `--log-level`, `--log-file` |
-| 21.6 | Log of prompts and answers | llama.cpp, vLLM, TextGen | Works |  | `--log-prompts`, off by default |
+| 21.6 | Log of prompts and answers | llama.cpp, vLLM, TextGen | Works |  | `--log-prompts`, off by default, with times and a limit on its size. `tools/replay.py` sends its requests again |
 | 21.7 | Tracing (OpenTelemetry) | vLLM, SGLang, TensorRT-LLM, Dynamo | Missing | 8 |  |
-| 21.8 | Timeline of each step for a viewer | Basalt, vLLM, TensorRT-LLM | Missing | 8 |  |
+| 21.8 | Timeline of each step for a viewer | Basalt, vLLM, TensorRT-LLM | Works |  | `tools/timeline.sh`, with NVIDIA's `nsys`, for Perfetto |
 | 21.9 | Map of busy experts | Strata, Basalt | Works |  | `/experts`, and on the page. Blocks whose experts all lie on a card tell no uses |
 | 21.10 | Report when it crashes | vLLM, Basalt | Works |  | `--crash-folder` |
 

@@ -195,6 +195,10 @@ def look(files, name, args):
         try: wanted = re.compile(str(args.get('pattern')), re.I if args.get('ignore_case') else 0)
         except re.error as error: return f'error: {error}'
         return '\n'.join(f'{k}:{n}:{line}' for k, v in inside.items() for n, line in enumerate(v.split('\n'), 1) if wanted.search(line)) or '(nothing found)'
+    if name == 'run_command':
+        # Many look with a command instead. One that names no file of the task does something that says nothing, such as mkdir. A file isn't written by one.
+        command = str(args.get('command'))
+        return None if any(mark in command for mark in ('write', '<<', 'tee ')) or re.search(r'>\s*[\w./]', command) else '\n'.join(v for k, v in files.items() if k in command)
     return None
 
 
