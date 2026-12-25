@@ -14,6 +14,9 @@ python3 tools/probe/feasibility.py /tmp/qwen4.json qwen4
 ### Speed (2026-12-22)
 ```sh
 tools/speed.sh qwen4|nemochonk|muse LABEL                     # the run scripts' settings, but contexts of 65,536 (Muse Glimmer 32,768) unless --ctx-size N follows. BIN= for another build
+tools/report.sh [qwen4|nemochonk|muse|all] [LABEL]             # a whole report with the run scripts' settings: medians, load, memory, heat and versions, against the report before, in logs/report/
+tools/score_calls.py bazel-bin/app/rattlenode MODEL.gguf      # the share of right tool calls on 33 tasks; or --server ADDRESS. --strict, --only NAME, --out FILE
+tools/replay.py LOGFILE [--server ADDRESS] [--at-pace]         # sends the requests of a --log-prompts file again and compares
 /usr/local/cuda-12.9/bin/nvcc -O3 -std=c++17 -fmad=false -Wno-deprecated-gpu-targets -ccbin /usr/bin/g++-14 \
   -gencode arch=compute_60,code=sm_60 -gencode arch=compute_86,code=sm_86 -Iengine/gpu/shim \
   -o /tmp/copyload tools/probe/copyload.cu                    # expertprobe, deltaprobe and farprobe too, and vmmprobe with -lcuda at the end

@@ -30,6 +30,9 @@ const LOOKS: u64 = 500;
 /// A stream that has nothing to say for so many seconds sends a comment, so that nobody takes it for dead.
 const SILENCE: u64 = 5;
 
+/// The address that a request asked and its body, for the log of prompts.
+type Sent = (String, Vec<u8>);
+
 /// A request that is waiting or being answered.
 struct Running {
     id: String,
@@ -126,6 +129,9 @@ impl Drop for Busy<'_> {
 enum BesideAsk { Embeddings, OllamaEmbed, Rerank }
 
 impl Shared {
+    /// The address and the body of a request, which only the log of prompts needs.
+    fn sent(&self, path: &str, body: &[u8]) -> Sent { if self.prompts.is_some() { (String::from(path), body.to_vec()) } else { Sent::default() } }
+
     fn waiting(&self) -> usize { self.running.lock().unwrap().iter().filter(|own| !own.begun.load(Ordering::Relaxed)).count() }
 
     /// The header for a client that is refused since too many wait.
@@ -366,7 +372,8 @@ fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>)
                         match asked {
                             Ok(ask) => {
                                 let (id, now) = numbered_now(shared, ask.form);
-                                return write(Goes::Ollama(stream, Turner::new(generates)), shared, jobs, ask, id, now);
+                                let sent = shared.sent(&path, own);
+                                return write(Goes::Ollama(stream, Turner::new(generates)), shared, jobs, ask, id, now, sent);
                             }
                             Err(message) => (400, ollama::failure(&message)),
                         }
@@ -421,7 +428,7 @@ fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>)
                     }
                 } else {
                     match understand(form, &bytes[head.body..head.body + head.length], &shared.speaker, &shared.stored) {
-                        Ok(ask) => return answer(stream, shared, jobs, ask),
+                        Ok(ask) => return answer(stream, shared, jobs, ask, shared.sent(&path, &bytes[head.body..head.body + head.length])),
                         Err(message) => (400, failure(form, &message, false)),
                     }
                 }
@@ -1170,9 +1177,9 @@ fn numbered_as(shared: &Shared, kind: &str) -> (String, Duration) {
 }
 
 #[unconfined]
-fn answer(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>, ask: Ask) -> std::io::Result<()> {
+fn answer(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>, ask: Ask, sent: Sent) -> std::io::Result<()> {
     let (id, now) = numbered_now(shared, ask.form);
-    if !ask.keeps.background { return write(Goes::Client(stream), shared, jobs, ask, id, now); }
+    if !ask.keeps.background { return write(Goes::Client(stream), shared, jobs, ask, id, now, sent); }
     if shared.stored.counts().1 >= MOST_BACKGROUND {
         return respond_with(stream, 503, "application/json", "", &shared.retry(), &failure(ask.form, &format!("{MOST_BACKGROUND} answers are being written in the background already"), true));
     }
@@ -1180,7 +1187,7 @@ fn answer(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>, ask
     let streams = ask.streams;
     let entry = shared.stored.begin(&id, body.clone(), true, streams);
     let (own_shared, own_jobs, own_entry, own_id) = (shared.clone(), jobs.clone(), entry.clone(), id.clone());
-    let begun = std::thread::Builder::new().spawn(move || { let _ = write(Goes::Kept(&own_entry), &own_shared, &own_jobs, ask, own_id, now); });
+    let begun = std::thread::Builder::new().spawn(move || { let _ = write(Goes::Kept(&own_entry), &own_shared, &own_jobs, ask, own_id, now, sent); });
     if begun.is_err() {
         shared.stored.delete(&id);
         return respond(stream, 503, "application/json", &failure(Form::Responses, "no thread is left for this", true));
@@ -1190,11 +1197,13 @@ fn answer(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>, ask
 
 /// Has the model write all that a request asked for, and writes it down if the user wants that.
 #[unconfined]
-fn write(stream: Goes, shared: &Shared, jobs: &Sender<Work>, ask: Ask, id: String, now: Duration) -> std::io::Result<()> {
+fn write(stream: Goes, shared: &Shared, jobs: &Sender<Work>, ask: Ask, id: String, now: Duration, sent: Sent) -> std::io::Result<()> {
     watch::debug(&format!("request {id}: {}, {} tokens to read, at most {} to write", form_name(ask.form), ask.prompts.iter().map(|own| own.0.len()).sum::<usize>(), ask.prompts.iter().map(|own| own.1).sum::<usize>()));
     let Some(file) = &shared.prompts else { return write_noted(stream, shared, jobs, ask, id, now, None) };
     let prompts = ask.prompts.iter().map(|(tokens, _)| text_of(&shared.speaker, tokens, &[])).collect();
-    let mut noted = Noted { form: form_name(ask.form), prompts, answers: Vec::new(), read: ask.prompts.iter().map(|own| own.0.len()).sum(), known: 0 };
+    let mut noted = Noted { form: form_name(ask.form), prompts, answers: Vec::new(), read: ask.prompts.iter().map(|own| own.0.len()).sum(), known: 0,
+        came: now, path: sent.0, body: sent.1, waited: 0.0, reading: 0.0, writing: 0.0, was_read: false, was_timed: false, writes_since: None,
+    };
     let result = write_noted(stream, shared, jobs, ask, id.clone(), now, Some(&mut noted));
     let line = noted.line(&watch::stamp(now), &id, &shared.keys, |tokens| text_of(&shared.speaker, tokens, &[]));
     if let Err(error) = file.lock().unwrap().add(&line) { watch::error(&format!("the log of prompts can't be written: {error}")); }
@@ -1357,6 +1366,7 @@ fn one(
             Event::Reading { done, known, seconds } => {
                 if let (Goes::Kept(entry), false) = (&teller.stream, running.begun.load(Ordering::Relaxed)) { entry.set(teller.story.whole("in_progress", "null", "null")); }
                 running.begin(shared);
+                if let Some(noted) = teller.noted.as_mut().filter(|noted| !noted.was_read) { noted.waited = running.waited.load(Ordering::Relaxed) as f64 / 1e3; }
                 shared.watch.read.fetch_add((done.saturating_sub(known).saturating_sub(counted)) as u64, Ordering::Relaxed);
                 counted = counted.max(done.saturating_sub(known));
                 running.done.store(done, Ordering::Relaxed);
@@ -1373,6 +1383,7 @@ fn one(
             }
             Event::Known(known) => {
                 running.begin(shared);
+                if let Some(noted) = &mut teller.noted { noted.wrote(running.since.elapsed().as_secs_f64(), running.waited.load(Ordering::Relaxed) as f64 / 1e3); }
                 // The last batch isn't told as read by itself.
                 shared.watch.read.fetch_add(tokens.len().saturating_sub(known).saturating_sub(counted) as u64, Ordering::Relaxed);
                 running.writes.store(true, Ordering::Relaxed);
@@ -1410,6 +1421,7 @@ fn one(
             }
             Event::End(how, times) => {
                 end = how;
+                if let Some(noted) = &mut teller.noted { noted.ended(times.reading, times.writing); }
                 teller.times = Times { reading: teller.times.reading + times.reading, written: earlier.written + times.written, writing: earlier.writing + times.writing,
                     drafted: teller.times.drafted + times.drafted, accepted: teller.times.accepted + times.accepted, ..teller.times };
                 is_timed = true;
