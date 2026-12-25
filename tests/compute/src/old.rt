@@ -1,0 +1,210 @@
+//! The dispatcher of `engine/compute` as it was until commit a646e24, to compare the new one with: 6 tasks a thread, and one thread
+//! gathers the inner values. Only the reading of a row is new, since a matrix keeps its rows to itself.
+
+use compute::{Expert, Factor, Matrix};
+use kernels::multiply;
+use math::{clamped_square, silu};
+use pool::{Pool, Work};
+use std::sync::{Arc, Mutex, RwLock};
+
+fn times(matrix: &Matrix, row: usize, x: &Factor) -> f32 {
+    let bytes = matrix.bytes();
+    let size = bytes.len() / matrix.rows;
+    multiply(matrix.quant(), &bytes[row * size..(row + 1) * size], x).expect("a row and a vector have different lengths")
+}
+
+/// Some rows of one expert.
+#[derive(Clone, Copy)]
+struct Part {
+    share: usize,
+    first: usize,
+    end: usize,
+}
+
+/// The work of some experts. It is kept from pass to pass, so that a new token needs no new memory.
+#[derive(Default)]
+struct Kept {
+    /// Each expert, with the place of its uses in the list.
+    experts: Vec<(Arc<Expert>, usize, usize)>,
+    /// The input and the weight of each use.
+    uses: Vec<(usize, f32)>,
+    inputs: Vec<Factor>,
+    /// The inner values of each use, once they are known.
+    inner: Vec<Factor>,
+    parts: Vec<Part>,
+    /// Whether the parts are of the outputs, and not of the inner values.
+    outer: bool,
+}
+
+impl Kept {
+    /// Cuts the rows of all experts so that the threads finish at about the same time, even if there is only one expert.
+    fn cut(&mut self, threads: usize) {
+        self.parts.clear();
+        let outer = self.outer;
+        let rows = |expert: &Expert| if outer { expert.down.rows } else { expert.up.rows };
+        let all: usize = self.experts.iter().map(|(expert, from, to)| rows(expert) * (to - from)).sum();
+        let most = (all / (threads * 6)).max(1);
+        for (share, (expert, from, to)) in self.experts.iter().enumerate() {
+            let rows = rows(expert);
+            let at_once = most.div_ceil(to - from).max(8);
+            let mut first = 0;
+            while first < rows {
+                let end = (first + at_once).min(rows);
+                self.parts.push(Part { share, first, end });
+                first = end;
+            }
+        }
+    }
+
+    fn compute(&self, task: usize, result: &mut Vec<f32>) {
+        let Part { share, first, end } = self.parts[task];
+        let (expert, from, to) = &self.experts[share];
+        let own = &self.uses[*from..*to];
+        result.clear();
+        if self.outer {
+            for row in first..end {
+                for (&(_, weight), x) in own.iter().zip(&self.inner[*from..*to]) {
+                    result.push(times(&expert.down, row, x) * weight);
+                }
+            }
+            return;
+        }
+        let matrix = expert.gate.as_ref().unwrap_or(&expert.up);
+        for row in first..end {
+            for &(input, _) in own {
+                result.push(times(matrix, row, &self.inputs[input]));
+            }
+        }
+        if expert.gate.is_none() {
+            clamped_square(result);
+            return;
+        }
+        silu(result);
+        let mut at = 0;
+        for row in first..end {
+            for &(input, _) in own {
+                result[at] *= times(&expert.up, row, &self.inputs[input]);
+                at += 1;
+            }
+        }
+    }
+}
+
+/// Fills the first factors with the rows of `x`. The list only grows.
+fn refill(factors: &mut Vec<Factor>, x: &[f32], width: usize) {
+    for (at, x) in x.chunks_exact(width).enumerate() {
+        match factors.get_mut(at) {
+            Some(factor) => factor.refill(x),
+            None => factors.push(Factor::new(x.to_vec())),
+        }
+    }
+}
+
+type Results = RwLock<Vec<Mutex<Vec<f32>>>>;
+
+struct Job {
+    kept: RwLock<Kept>,
+    results: Results,
+}
+
+impl Work for Job {
+    fn run(&self, task: usize) {
+        self.kept.read().unwrap().compute(task, &mut self.results.read().unwrap()[task].lock().unwrap());
+    }
+}
+
+pub struct Old {
+    pool: Pool<Job>,
+    threads: usize,
+    experts: Arc<Job>,
+    inner: Vec<f32>,
+}
+
+/// Makes sure that there is a list for each task.
+fn widen(results: &Results, tasks: usize) {
+    let mut results = results.write().unwrap();
+    while results.len() < tasks {
+        results.push(Mutex::new(Vec::new()));
+    }
+}
+
+/// Puts results that were made row by row into one vector for each input.
+fn turn(result: &[f32], count: usize, first: usize, mut put: impl FnMut(usize, usize, f32)) {
+    for (i, values) in result.chunks_exact(count).enumerate() {
+        for (input, &value) in values.iter().enumerate() {
+            put(input, first + i, value);
+        }
+    }
+}
+
+impl Old {
+    pub fn new(threads: usize) -> Old {
+        let experts = Arc::new(Job { kept: RwLock::new(Kept::default()), results: RwLock::new(Vec::new()) });
+        Old { pool: Pool::new(threads), threads: threads.max(1), experts, inner: Vec::new() }
+    }
+
+    pub fn add_chosen<E>(
+        &mut self, uses: &[(usize, usize, f32)], mut expert: impl FnMut(usize) -> Result<Arc<Expert>, E>, x: &[f32], out: &mut [f32], width: usize,
+    ) -> Result<(), E> {
+        let Job { kept: lock, results } = &*self.experts;
+        let mut kept = lock.write().unwrap();
+        kept.experts.clear();
+        kept.uses.clear();
+        let mut last = None;
+        for (at, &(number, input, weight)) in uses.iter().enumerate() {
+            if last != Some(number) {
+                kept.experts.push((expert(number)?, at, at));
+                last = Some(number);
+            }
+            let place = kept.experts.len() - 1;
+            kept.experts[place].2 = at + 1;
+            kept.uses.push((input, weight));
+        }
+        refill(&mut kept.inputs, x, width);
+
+        for outer in [false, true] {
+            kept.outer = outer;
+            kept.cut(self.threads);
+            let tasks = kept.parts.len();
+            drop(kept);
+            widen(results, tasks);
+            self.pool.run(&self.experts, tasks);
+
+            kept = lock.write().unwrap();
+            let results = results.read().unwrap();
+            if outer {
+                for (part, result) in kept.parts.iter().zip(results.iter()) {
+                    let (_, from, to) = &kept.experts[part.share];
+                    let own = &kept.uses[*from..*to];
+                    let result = result.lock().unwrap();
+                    if own.len() == 1 {
+                        // As for most experts while writing.
+                        let at = own[0].0 * width + part.first;
+                        for (out, &value) in out[at..at + result.len()].iter_mut().zip(result.iter()) { *out += value; }
+                    } else {
+                        turn(&result, own.len(), part.first, |use_, row, value| out[own[use_].0 * width + row] += value);
+                    }
+                }
+                break;
+            }
+            // All experts of a call have the same size.
+            let size = kept.experts.first().map_or(1, |(expert, _, _)| expert.up.rows);
+            self.inner.clear();
+            self.inner.resize(size * uses.len(), 0.0);
+            for (part, result) in kept.parts.iter().zip(results.iter()) {
+                let (_, from, to) = &kept.experts[part.share];
+                let inner = &mut self.inner;
+                let result = result.lock().unwrap();
+                if to - from == 1 {
+                    let at = from * size + part.first;
+                    inner[at..at + result.len()].copy_from_slice(&result);
+                } else {
+                    turn(&result, to - from, part.first, |use_, row, value| inner[(from + use_) * size + row] = value);
+                }
+            }
+            drop(results);
+            refill(&mut kept.inner, &self.inner, size);
+        }
+        Ok(())
+    }
+}
