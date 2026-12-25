@@ -5,6 +5,7 @@ use crate::api::quoted;
 use crate::constrain::Constraint;
 use crate::limits::Limits;
 use crate::line::{Events, Listener};
+use crate::lookup::Lookup;
 use crate::seen::{Looker, Seen};
 use cards::{Busy, CardError, Engine, Span};
 use compute::Workers;
@@ -348,33 +349,6 @@ impl<E: Engine> Reader for Present<'_, E> {
     #[unconfined]
     fn mark_lengths(&self, start: &E::Mark, tokens: usize, numbers: &[u64]) -> Option<Vec<usize>> { self.engine.mark_lengths(start, tokens, numbers) }
     fn was_stopped(&self, error: &CardError) -> bool { matches!(error, CardError::Stopped) }
-}
-
-/// Looks for the longest suffix match (3..=8 tokens) of `history` in the preceding window (up to 4096 tokens),
-/// and appends up to `max_draft` following tokens into `out`.
-fn suffix_draft(history: &[u32], min_match: usize, max_draft: usize, out: &mut Vec<u32>) {
-    out.clear();
-    let len = history.len();
-    if max_draft == 0 || len < min_match + 1 {
-        return;
-    }
-    let max_n = 8.min(len - 1);
-    let search_start = len.saturating_sub(4096);
-    for n in (min_match..=max_n).rev() {
-        let needle = &history[len - n..len];
-        let mut pos = len - n;
-        while pos > search_start {
-            pos -= 1;
-            if &history[pos..pos + n] == needle {
-                let start = pos + n;
-                let end = (start + max_draft).min(len - 1);
-                if end > start {
-                    out.extend_from_slice(&history[start..end]);
-                    return;
-                }
-            }
-        }
-    }
 }
 
 /// Of the tokens read since the snapshot, only `kept` were right. A model that can't forget the others goes back and reads these once more.
@@ -770,6 +744,7 @@ fn answer<'a, E: Engine>(
     let mut end = End::Full;
     let vocab = present.engine.vocabulary();
     let most = job.most.min(present.engine.context().saturating_sub(job.tokens.len()));
+    let mut lookup = (base_k > 0).then(|| Lookup::new(if !own && cuts { 3 } else { REPEATS }, job.tokens.len() + most));
     // From here on, no token needs new memory.
     let mut text = Vec::with_capacity(job.tokens.len() + most);
     // The penalties and drafts know the model's own tokens only.
@@ -810,8 +785,7 @@ fn answer<'a, E: Engine>(
         };
         let mut guessed = false;
         if max_k > 0 {
-            let (same, count) = if own { (REPEATS, REPEATED.min(most - written)) } else if cuts { (3, max_k) } else { (REPEATS, max_k) };
-            suffix_draft(&text, same, count, draft_buf);
+            if let Some(lookup) = &mut lookup { lookup.draft(&text, if own { REPEATED.min(most - written) } else { max_k }, draft_buf); }
             guessed = own && draft_buf.is_empty();
             if guessed {
                 if let Err(error) = present.engine.draft(present.workers, &mut present.sequence, t0, max_k, draft_buf, &mut chances) {
