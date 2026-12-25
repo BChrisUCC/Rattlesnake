@@ -111,6 +111,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-24 | Fast kernels for Q2_K, Q3_K, Q5_K, IQ4_XS and the IQ1 to IQ3 formats | **Done**, branch `features-2026-12-24` | Muse Glimmer in Q3_K_S: 9.8 to 19.7 tokens/s written, 111 to 270 read |
 | 2026-12-24 | Vectors for texts and rerank (`--embeddings`, `--rerank`) | **Done**, branch `features-2026-12-24` | At most 2.9e-7 off the official code on both cards |
 | 2026-12-24 | Faster large pictures | **Done**, branch `features-2026-12-24` | 896x896 on the 3060 Ti: 8.7 to 2.7 s (NemoChonk), 5.9 to 2.6 (Muse Glimmer), 2.1 to 0.7 (Qwen4) |
+| 2026-12-24 | Six rounds of features | Built on `plan2-2026-12-24`, speeds to be measured | Coding programs, tool calls, watchdog, prompt log with replay, `rattlenode chat`, and Muse Glimmer's drafter with 163,840 tokens |
 
 ## Open issues / blockers (2026-12-24)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -126,6 +127,17 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-24)
+**On `plan2-2026-12-24`** (from `main` at `690ba97`): six rounds of features. Not merged or pushed, the owner is asked.
+
+**Postponed until the owner's video conversion has ended** (from 2026-12-25 02:27 UTC). First check that no `ffmpeg`, HandBrake or similar runs. Speeds measured before that are not results:
+- `tools/check_setup.py` with Muse Glimmer: the times of three new chats (a build ran beside the last try).
+- `BOTH=0 tools/check_lending.py PROGRAM MUSE DFLASH`: the six questions with 163,840 tokens allowed, and a text past the real limit (about 20 minutes). Then `tools/check_generation_muse.sh`.
+- `tools/report.sh all`: the first full speed report.
+- `tools/settings.py` for each model: batch size, threads and draft length. Another batch size for Qwen4 needs its accuracy check, as its top token is at 99.02%.
+- `tools/timeline.sh` with Muse Glimmer and Qwen4.
+- NemoChonk with `check_tools.py` and `score_calls.py`, which needs about 51 GiB of free RAM.
+- Short requests before a long one: whether any wait shows only in daily use (`rattlenode_wait_seconds`). There is no record of that yet, so nothing was built.
+
 Rounds 2 to 7 of the feature plan are built on `features-2026-12-24`, with pictures for all three models, 13 more weight formats and chat templates from files. Vectors for texts and rerank complete round 9, the small formats have fast kernels, and large pictures take a third of the time on the 3060 Ti. Next: merging into `main`. Several answers at once (round 8) only if waiting times show a need.
 
 Before that day:
@@ -998,3 +1010,13 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
 - **Pictures on the P100:** `sight_attend` loads all keys or values of a step before it stores them. 896x896: NemoChonk 7.4 to 5.4 s, Muse Glimmer 5.9 to 5.0, Qwen4 2.5 to 2.1; the 3060 Ti: NemoChonk 2.7 to 2.4, the others the same. Loading four columns ahead from the shared memory brought nothing.
 - **Checks:** `check_sight.py`, `check_sight_nemochonk.py`, `check_sight_muse_glimmer.py` and `check_embed.py` (both models) all ok on both cards.
 - **Round 8:** `rattlenode_wait_seconds` counts how long requests wait, but only once this version is in daily use. No numbers yet.
+
+### Six rounds of features on `plan2-2026-12-24` (2026-12-24)
+- **Coding programs:** `setup` writes the length that the running server allows, `setup --check` tries it, and a prompt that is too long is refused in the words and with the code that programs look for. Claude Code finds its system prompt again from the third new chat on, with all three models.
+- **Tool calls:** Muse Glimmer's calls are held to a form that can be read, also without `strict`. `close_thoughts` and `note_repeats` are off by default. `tools/score_calls.py` has 33 tasks.
+- **Staying up:** a model that doesn't fit says how much is missing and names a context that fits. Old chats go when less than 2 GiB of RAM are free. `/health` and systemd's watchdog know of a step that takes more than 5 minutes. Scores that aren't numbers are counted.
+- **Records:** `--log-prompts` has times and a limit on its size, `tools/replay.py` sends its requests again, `tools/report.sh` measures all models, `tools/settings.py` compares settings, `tools/timeline.sh` records the cards for Perfetto.
+- **Terminal:** `rattlenode chat` talks with a running server, with a line editor and `/back`.
+- **Muse Glimmer's drafter with long contexts:** with more than about 100,000 tokens allowed, the output matrix (755 MiB) no longer fitted beside the drafter and went to the processor. Now the drafter's matrices and the end of the keys and values take turns in the same memory:
+  with 163,840 tokens allowed, both are there up to 83,968 tokens. The drafter leaves in about 30 ms and comes back in about 0.8 s. `tools/check_lending.py` with the limit lowered to 4,096 (`RATTLE_BOTH`): 12 of 12 answers as without drafts.
+- **Traps:** with `--draft-model`, `--draft model` is needed too. A helper's test on port 8099 reached another test's server. `ananicy` sets a program's priority back after `nice`.
