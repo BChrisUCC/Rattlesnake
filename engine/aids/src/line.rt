@@ -1,0 +1,355 @@
+#![dialect(Rust)]
+//! The line editor of a chat, without the terminal: which keys some bytes are, what a key does to the text, and how the text lies on the screen.
+
+pub enum Key {
+    Char(char),
+    /// Pasted as a whole. Its line ends don't send anything.
+    Paste(String),
+    Left, Right, WordLeft, WordRight, Home, End, Up, Down,
+    Backspace, Delete, KillStart, KillEnd, KillWord,
+    Enter, NewLine, Redraw,
+    /// Ctrl-C and Ctrl-D.
+    Stop, Close,
+}
+
+/// Makes keys of what the terminal sends. A key or a pasted text can come in several parts.
+#[derive(Default)]
+pub struct Keyboard {
+    waits: Vec<u8>,
+    pasted: Option<Vec<u8>>,
+}
+
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+impl Keyboard {
+    pub fn add(&mut self, bytes: &[u8]) -> Vec<Key> {
+        let mut rest = std::mem::take(&mut self.waits);
+        rest.extend_from_slice(bytes);
+        let (mut out, mut from) = (Vec::new(), 0);
+        while from < rest.len() {
+            if let Some(mut text) = self.pasted.take() {
+                // The mark can have begun in the part before.
+                let looked = text.len().saturating_sub(PASTE_END.len());
+                let before = text.len();
+                text.extend_from_slice(&rest[from..]);
+                match text[looked..].windows(PASTE_END.len()).position(|part| part == PASTE_END) {
+                    Some(end) => {
+                        let end = looked + end;
+                        from += end + PASTE_END.len() - before;
+                        out.push(Key::Paste(pasted(&text[..end])));
+                    }
+                    None => {
+                        self.pasted = Some(text);
+                        from = rest.len();
+                    }
+                }
+                continue;
+            }
+            if rest[from..].starts_with(b"\x1b[200~") {
+                self.pasted = Some(Vec::new());
+                from += 6;
+                continue;
+            }
+            let Some((key, len)) = key_of(&rest[from..]) else { break };
+            out.extend(key);
+            from += len;
+        }
+        self.waits = rest.split_off(from);
+        out
+    }
+
+    /// Whether a key has begun. If nothing follows soon, it was the Esc key.
+    pub fn has_begun(&self) -> bool { !self.waits.is_empty() }
+
+    pub fn give_up(&mut self) { self.waits.clear(); }
+}
+
+/// Pasted text without control characters, and with the line ends of Linux.
+fn pasted(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes).replace("\r\n", "\n").replace('\r', "\n");
+    text.chars().filter(|&own| own == '\n' || own == '\t' || !own.is_control()).collect()
+}
+
+/// The first key and its bytes, or nothing if there is only a part of it. Keys without a meaning here give no key.
+fn key_of(bytes: &[u8]) -> Option<(Option<Key>, usize)> {
+    let first = *bytes.first()?;
+    let key = match first {
+        0x1b => return escaped(bytes),
+        b'\r' | b'\n' => Key::Enter,
+        b'\t' => Key::Char('\t'),
+        1 => Key::Home,
+        2 => Key::Left,
+        3 => Key::Stop,
+        4 => Key::Close,
+        5 => Key::End,
+        6 => Key::Right,
+        8 | 127 => Key::Backspace,
+        11 => Key::KillEnd,
+        12 => Key::Redraw,
+        14 => Key::Down,
+        16 => Key::Up,
+        21 => Key::KillStart,
+        23 => Key::KillWord,
+        0..=31 => return Some((None, 1)),
+        _ => {
+            let len = match first { 0xc2..=0xdf => 2, 0xe0..=0xef => 3, 0xf0..=0xf4 => 4, _ => 1 };
+            return match std::str::from_utf8(&bytes[..len.min(bytes.len())]) {
+                Ok(text) => Some((text.chars().next().filter(|own| !own.is_control()).map(Key::Char), len)),
+                Err(error) if error.error_len().is_none() && bytes.len() < len => None,
+                Err(_) => Some((Some(Key::Char('\u{fffd}')), 1)),
+            };
+        }
+    };
+    Some((Some(key), 1))
+}
+
+/// A key that the terminal sends as Esc and more.
+fn escaped(bytes: &[u8]) -> Option<(Option<Key>, usize)> {
+    let (words, last, len): (&[u8], u8, usize) = match *bytes.get(1)? {
+        // The function keys of Linux's own console.
+        b'[' if *bytes.get(2)? == b'[' => {
+            bytes.get(3)?;
+            return Some((None, 4));
+        }
+        b'[' => match bytes[2..].iter().position(|own| (0x40..=0x7e).contains(own)) {
+            Some(end) => (&bytes[2..2 + end], bytes[2 + end], end + 3),
+            None if bytes.len() > 64 => return Some((None, 2)),
+            None => return None,
+        },
+        b'O' => (&[], *bytes.get(2)?, 3),
+        b'\r' | b'\n' => return Some((Some(Key::NewLine), 2)),
+        b'b' => return Some((Some(Key::WordLeft), 2)),
+        b'f' => return Some((Some(Key::WordRight), 2)),
+        8 | 127 => return Some((Some(Key::KillWord), 2)),
+        0x20..=0x7e => return Some((None, 2)),
+        _ => return Some((None, 1)),
+    };
+    // With Ctrl or Alt.
+    let jumps = words.ends_with(b";5") || words.ends_with(b";3");
+    let key = match (last, words) {
+        (b'A', _) => Key::Up,
+        (b'B', _) => Key::Down,
+        (b'C', _) => if jumps { Key::WordRight } else { Key::Right },
+        (b'D', _) => if jumps { Key::WordLeft } else { Key::Left },
+        (b'H', _) | (b'~', b"1" | b"7") => Key::Home,
+        (b'F', _) | (b'~', b"4" | b"8") => Key::End,
+        (b'~', b"3") => Key::Delete,
+        _ => return Some((None, len)),
+    };
+    Some((Some(key), len))
+}
+
+/// The columns of a character: none for one that joins the one before, and two for those of East Asia and for pictures.
+fn width(own: char) -> usize {
+    match own as u32 {
+        0..=0x2ff => 1,
+        0x300..=0x36f | 0x483..=0x489 | 0x591..=0x5bd | 0x610..=0x61a | 0x64b..=0x65f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x200b..=0x200f | 0x202a..=0x202e
+        | 0x2060..=0x2064 | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f | 0xfeff | 0xe0100..=0xe01ef => 0,
+        0x1100..=0x115f | 0x231a..=0x231b | 0x23e9..=0x23ec | 0x23f0 | 0x23f3 | 0x25fd..=0x25fe | 0x2614..=0x2615 | 0x2648..=0x2653 | 0x267f | 0x2693 | 0x26a1
+        | 0x26aa..=0x26ab | 0x26bd..=0x26be | 0x26c4..=0x26c5 | 0x26ce | 0x26d4 | 0x26ea | 0x26f2..=0x26f3 | 0x26f5 | 0x26fa | 0x26fd | 0x2705 | 0x270a..=0x270b
+        | 0x2728 | 0x274c | 0x274e | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27b0 | 0x27bf | 0x2b1b..=0x2b1c | 0x2b50 | 0x2b55 | 0x2e80..=0x303e
+        | 0x3041..=0xa4cf | 0xa960..=0xa97f | 0xac00..=0xd7a3 | 0xf900..=0xfaff | 0xfe30..=0xfe6f | 0xff00..=0xff60 | 0xffe0..=0xffe6 | 0x1f300..=0x1f64f
+        | 0x1f680..=0x1f6ff | 0x1f900..=0x1f9ff | 0x1fa70..=0x1faff | 0x20000..=0x3fffd => 2,
+        _ => 1,
+    }
+}
+
+/// What a key led to.
+pub enum Step {
+    More,
+    /// The whole message.
+    Done(String),
+    /// The user wants to end.
+    Over,
+}
+
+#[derive(Default)]
+pub struct Editor {
+    text: Vec<char>,
+    /// The cursor stands before this character.
+    at: usize,
+    earlier: Vec<String>,
+    /// Which of the earlier texts is shown, or their number for the new one, which is kept in `new` meanwhile.
+    shown: usize,
+    new: Vec<char>,
+    /// The cursor's row in what was drawn last.
+    row: usize,
+}
+
+impl Editor {
+    /// Begins a message, with a text to change if there is one.
+    pub fn start(&mut self, text: &str) {
+        self.set(text.chars().collect());
+        self.shown = self.earlier.len();
+        self.row = 0;
+    }
+
+    /// Keeps a text for the key that goes up.
+    pub fn remember(&mut self, text: &str) {
+        if !text.trim().is_empty() && self.earlier.last().map(|own| own.as_str()) != Some(text) { self.earlier.push(String::from(text)); }
+    }
+
+    fn set(&mut self, text: Vec<char>) {
+        self.at = text.len();
+        self.text = text;
+    }
+
+    fn line_start(&self) -> usize { self.text[..self.at].iter().rposition(|&own| own == '\n').map_or(0, |at| at + 1) }
+
+    fn line_end(&self) -> usize { self.text[self.at..].iter().position(|&own| own == '\n').map_or(self.text.len(), |at| self.at + at) }
+
+    /// The place one character to the left or right, with what joins it.
+    fn left(&self) -> usize {
+        let mut at = self.at.saturating_sub(1);
+        while at > 0 && width(self.text[at]) == 0 { at -= 1; }
+        at
+    }
+
+    fn right(&self) -> usize {
+        let mut at = (self.at + 1).min(self.text.len());
+        while at < self.text.len() && width(self.text[at]) == 0 { at += 1; }
+        at
+    }
+
+    fn word_left(&self) -> usize {
+        let mut at = self.at;
+        while at > 0 && self.text[at - 1].is_whitespace() { at -= 1; }
+        while at > 0 && !self.text[at - 1].is_whitespace() { at -= 1; }
+        at
+    }
+
+    fn word_right(&self) -> usize {
+        let mut at = self.at;
+        while at < self.text.len() && self.text[at].is_whitespace() { at += 1; }
+        while at < self.text.len() && !self.text[at].is_whitespace() { at += 1; }
+        at
+    }
+
+    fn cut(&mut self, from: usize, to: usize) {
+        self.text.drain(from..to);
+        self.at = from;
+    }
+
+    fn insert(&mut self, text: Vec<char>) {
+        let after = self.text.split_off(self.at);
+        self.text.extend(text);
+        self.at = self.text.len();
+        self.text.extend(after);
+    }
+
+    fn show(&mut self, which: usize) {
+        if self.shown == self.earlier.len() { self.new = self.text.clone(); }
+        self.shown = which;
+        let text = if which == self.earlier.len() { std::mem::take(&mut self.new) } else { self.earlier[which].chars().collect() };
+        self.set(text);
+    }
+
+    /// Does what the key means.
+    pub fn press(&mut self, key: Key) -> Step {
+        let (start, end) = (self.line_start(), self.line_end());
+        match key {
+            Key::Char(own) => self.insert(vec![own]),
+            Key::NewLine => self.insert(vec!['\n']),
+            Key::Paste(text) => self.insert(text.chars().collect()),
+            Key::Left => self.at = self.left(),
+            Key::Right => self.at = self.right(),
+            Key::WordLeft => self.at = self.word_left(),
+            Key::WordRight => self.at = self.word_right(),
+            Key::Home => self.at = start,
+            Key::End => self.at = end,
+            // Within a text of several lines, to the same place in the next one, and from its first or last one to another text.
+            Key::Up if start > 0 => {
+                let column = self.at - start;
+                self.at = start - 1;
+                self.at = (self.line_start() + column).min(self.at);
+            }
+            Key::Down if end < self.text.len() => {
+                let column = self.at - start;
+                self.at = end + 1;
+                self.at = (end + 1 + column).min(self.line_end());
+            }
+            Key::Up => if self.shown > 0 { self.show(self.shown - 1); },
+            Key::Down => if self.shown < self.earlier.len() { self.show(self.shown + 1); },
+            Key::Backspace => self.cut(self.left(), self.at),
+            Key::Delete => self.cut(self.at, self.right()),
+            // At the edge of a line, they join it with the next.
+            Key::KillStart => self.cut(if start < self.at { start } else { start.saturating_sub(1) }, self.at),
+            Key::KillEnd => self.cut(self.at, if end > self.at { end } else { (end + 1).min(self.text.len()) }),
+            Key::KillWord => self.cut(self.word_left(), self.at),
+            Key::Close if self.text.is_empty() => return Step::Over,
+            Key::Close => self.cut(self.at, self.right()),
+            Key::Stop => return Step::Over,
+            Key::Redraw => {}
+            Key::Enter => {
+                if self.text.last() != Some(&'\\') {
+                    let text: String = self.text.iter().collect();
+                    self.remember(&text);
+                    return Step::Done(text);
+                }
+                self.text.pop();
+                self.at = self.text.len();
+                self.insert(vec!['\n']);
+            }
+        }
+        Step::More
+    }
+
+    /// The rows of the text on a screen with so many columns, and the row and column of the cursor.
+    fn rows(&self, columns: usize) -> (Vec<String>, usize, usize) {
+        let (mut rows, mut row, mut column, mut cursor) = (Vec::new(), String::from("> "), 2, (0, 0));
+        for (number, &own) in self.text.iter().enumerate() {
+            let wide = if own == '\t' { 4 } else { width(own) };
+            if own != '\n' && column + wide > columns {
+                rows.push(std::mem::take(&mut row));
+                column = 0;
+            }
+            if number == self.at { cursor = (rows.len(), column); }
+            match own {
+                '\n' => {
+                    rows.push(std::mem::replace(&mut row, String::from(". ")));
+                    column = 2;
+                    continue;
+                }
+                '\t' => row.push_str("    "),
+                _ => row.push(own),
+            }
+            column += wide;
+        }
+        if self.at == self.text.len() {
+            if column >= columns {
+                rows.push(std::mem::take(&mut row));
+                column = 0;
+            }
+            cursor = (rows.len(), column);
+        }
+        rows.push(row);
+        (rows, cursor.0, cursor.1)
+    }
+
+    /// What shows the text in place of what was drawn last. If it has more rows than the screen, only those around the cursor are shown.
+    pub fn draw(&mut self, (columns, lines): (usize, usize)) -> String {
+        let (rows, row, column) = self.rows(columns.max(8));
+        let first = row.saturating_sub(lines.max(1) - 1);
+        let last = (first + lines.max(1)).min(rows.len());
+        let mut out = self.cleared();
+        out.push_str(&rows[first..last].join("\n"));
+        if last - 1 > row { out.push_str(&format!("\x1b[{}A", last - 1 - row)); }
+        out.push('\r');
+        if column > 0 { out.push_str(&format!("\x1b[{column}C")); }
+        self.row = row - first;
+        out
+    }
+
+    /// Shows the whole text once more, and goes to the line after it.
+    pub fn close(&mut self, (columns, _): (usize, usize)) -> String {
+        self.at = self.text.len();
+        let mut out = self.cleared();
+        out.push_str(&self.rows(columns.max(8)).0.join("\n"));
+        out.push('\n');
+        self.row = 0;
+        out
+    }
+
+    /// Goes to the start of what was drawn, and clears it.
+    fn cleared(&self) -> String { if self.row > 0 { format!("\x1b[{}A\r\x1b[J", self.row) } else { String::from("\r\x1b[J") } }
+}

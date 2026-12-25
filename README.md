@@ -30,10 +30,17 @@ rattlenode -m MODEL-00001-of-00002.gguf -p "Name three rivers in Germany."
 rattlenode -m MODEL-00001-of-00002.gguf -p "What does this do?" -f program.py
 rattlenode -m MODEL-00001-of-00002.gguf --chat
 rattlenode -m MODEL-00001-of-00002.gguf --serve
+rattlenode chat
 ```
 `--models FILE` serves several models (below). Without `-p` and `-f`, the message comes from a pipe. In a `--chat`, each line is a message (one that ends with `\` goes on in the next line), `/new` begins
-another conversation, and `/quit` or Ctrl-D ends it. `--stop TEXT` ends an answer before that text, and `--think-most N` ends the thoughts after N tokens.
+another conversation, `/back` takes back the last question and its answer, and `/quit` or Ctrl-D ends it. `--stop TEXT` ends an answer before that text, and `--think-most N` ends the thoughts after N tokens.
 With N from 128 on, the model gets a last sentence there that says it has to answer now. `--think-end TEXT` changes it, and an empty text leaves it out.
+
+`rattlenode chat [ADDRESS [NAME]]` is the same conversation with a server that runs already on this computer (default `127.0.0.1:8080`), so it loads no model. It takes `--system TEXT`,
+`-n N` and `--think LEVEL`, and the key from `RATTLENODE_API_KEY`. Pictures only go with `--chat`.
+
+In a terminal, both have a line editor: the arrow keys, Home, End and Delete, Ctrl-A, E, U, K and W, and up and down for the earlier messages. A pasted text of several lines is one message, and
+`/back` puts the question into the line again. Ctrl+C ends an answer that is being written, and what came of it stays in the conversation. At the prompt, Ctrl+C ends the program.
 
 The answer goes to standard output, the model's thoughts and the speeds to standard error. `--help` lists all options. The
 important ones are `--backend auto|cuda|cpu`, `--gpu N` for one card only, `--ctx-size`, `--ram-gib` and `--think`.
