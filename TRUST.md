@@ -59,6 +59,9 @@ trust.
   them. That it does before every use depends on `fit`, which `read` and `put_back` call first (`engine/cards/src/elastic.rt`). A mistake there ends in an error of
   the card, not in wrong bytes of another buffer. `shim_unback` waits for the card before it takes memory away. Since 2026-12-23 both cards do that. Tested with texts that grow to 24,000 tokens
   and shrink again (`tests/cards:back`) and by reading all slots back (`tests/cards:check`, 10,784 slots, 0 wrong), not proved.
+- **Muse Glimmer's drafter lends its memory in the same way** (`MuseGlimmer::fit`, `Drafter::leave` and `come_back`): a text of more tokens than both have room for takes it, and for
+  the next short one the drafter's matrices are read from the file again. That nothing uses them in between depends on `is_here`, which `tap`, `learn` and `draft` ask. Tested by equal
+  answers with and without drafts, also of a text that grows past the limit while it is written (`tools/check_lending.py`), not proved.
 - **Experts that move while the other card works** (NemoChonk, one token at a time) are copied on a stream of their own. The next token's kernels wait for all of
   these copies (`Half::ready` at the start of `run`), and a copy waits for the kernels that read its slot before. Tested by reading the slots back, not proved.
 - **All C and CUDA code is trusted.** Once it is linked, each foreign contract is an axiom, one false axiom voids every

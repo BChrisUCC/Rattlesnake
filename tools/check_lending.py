@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""check_lending.py PROGRAM MODEL DRAFTER [CONTEXT]: Muse Glimmer's drafter lends its memory to a long text and comes back for a short one, and all answers
-are those of a server without drafts. Also prints the speeds of six questions. Reads a text of about 85,000 tokens twice, which takes some 15 minutes."""
+"""check_lending.py PROGRAM MODEL DRAFTER [CONTEXT [OPTIONS]]: Muse Glimmer's drafter lends its memory to a long text and comes back for a short one, and all answers
+are those of a server without drafts. Also prints the speeds of six questions. The limit is lowered to BOTH (4096) tokens. With BOTH=0 it is the real one
+of about 85,000, whose texts take some 20 minutes to read."""
 import json, os, re, subprocess, sys, threading, time, urllib.request
-PORT = 8097; bad = 0; program, model, drafter = sys.argv[1:4]; context = sys.argv[4] if len(sys.argv) > 4 else '163840'
+PORT = 8097; bad = 0; program, model, drafter = sys.argv[1:4]; context = sys.argv[4] if len(sys.argv) > 4 else '163840'; more = sys.argv[5:]; both = os.environ.get('BOTH', '4096')
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QUESTIONS = ['Write a Python function that merges two sorted lists, with a docstring.', 'Explain in simple words why the sky is blue.', 'Write the beginning of a story about a lighthouse keeper.', 'What is 48 times 37? Show each step.', 'Give me a JSON object with five countries, their capitals and populations.', 'Erkläre auf Deutsch, wie ein Kühlschrank funktioniert.']
 def check(name, ok, seen=''):
@@ -11,7 +12,7 @@ def ask(path, body):
     with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{PORT}{path}', json.dumps(body).encode(), {'Content-Type': 'application/json'}), timeout=1800) as r: return json.loads(r.read())
 def run(most, *options):
     """The answers and speeds of one server, and up to how many tokens the drafter stays. `most` is that number, or None to find it."""
-    log = []; server = subprocess.Popen([program, '-m', model, '--serve', '--port', str(PORT), '--ctx-size', context, '--threads', '16', '--batch-size', '512', *options], stderr=subprocess.PIPE, text=True, env=dict(os.environ, RATTLE_PROFILE='1'))
+    log = []; server = subprocess.Popen([program, '-m', model, '--serve', '--port', str(PORT), '--ctx-size', context, '--threads', '16', '--batch-size', '512', *more, *options], stderr=subprocess.PIPE, text=True, env=dict(os.environ, RATTLE_PROFILE='1', **({} if both == '0' else dict(RATTLE_BOTH=both))))
     threading.Thread(target=lambda: [log.append(line) for line in server.stderr], daemon=True).start()
     try:
         while not any('listening' in line for line in log):

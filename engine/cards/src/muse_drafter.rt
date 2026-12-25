@@ -4,11 +4,12 @@
 //! The ggml authors). It has no embeddings and no output matrix of its own, and takes the big model's.
 
 use crate::block::{CardError, bytes_of, put};
-use crate::muse_glimmer_pass::{matrix_on, stage_matrix, weight_bytes};
+use crate::muse_glimmer_pass::{StagedMatrix, stage_matrix, weight_bytes};
 use crate::room::{add_floats, put_floats};
 use gguf::Gguf;
 use gpu::{Buffer, Matrix, layers, muse_draft as kernels, muse_glimmer as shared};
 use shards::{Files, LoadError};
+use std::sync::Arc;
 
 /// The most tokens that one pass drafts.
 pub(crate) const MOST: usize = 8;
@@ -116,8 +117,41 @@ enum Tapped {
     Away,
 }
 
+/// One of the matrices: its name, columns and rows, and where it starts in the buffer that has them all.
+struct Part {
+    name: String,
+    columns: usize,
+    rows: usize,
+    at: u64,
+}
+
+/// Matrices start at multiples of this.
+const STEP: u64 = 256;
+
+/// The matrices in the order of `Drafter::load`.
+fn parts(shape: &Shape) -> Vec<(String, usize, usize)> {
+    let (hidden, q_width, kv_width, mixes) = (shape.hidden, shape.q_width(), shape.kv_width(), 4 * shape.hidden / shape.group);
+    let mut out = Vec::with_capacity(9 * shape.blocks + 2);
+    for number in 0..shape.blocks {
+        for (name, columns, rows) in [
+            ("attn_conv_proj", hidden, mixes), ("attn_q", hidden, q_width), ("attn_k", hidden, kv_width), ("attn_v", hidden, kv_width), ("attn_output", q_width, hidden),
+            ("ffn_conv_proj", hidden, mixes), ("ffn_gate", hidden, shape.ffn_size), ("ffn_up", hidden, shape.ffn_size), ("ffn_down", shape.ffn_size, hidden),
+        ] {
+            out.push((format!("blk.{number}.{name}.weight"), columns, rows));
+        }
+    }
+    out.push((String::from("fc.weight"), shape.taps.len() * hidden, hidden));
+    out.push((String::from("selector_hidden.weight"), hidden, shape.rank));
+    out
+}
+
 pub(crate) struct Drafter {
     files: Files,
+    /// Where the matrices lie, and which they are.
+    room: Arc<Buffer>,
+    parts: Vec<Part>,
+    /// Whether they are there. Else that memory is lent to a long text, and nothing is drafted.
+    is_here: bool,
     shape: Shape,
     pub device: i32,
     batch: usize,
@@ -150,9 +184,9 @@ pub(crate) struct Drafter {
     best: Vec<(u32, f32)>,
 }
 
-/// Bytes on the drafter's card and on the other one, with what one text needs.
+/// Bytes on the drafter's card and on the other one, with what one text needs. The third number is how many of the first are the matrices.
 #[unconfined]
-pub(crate) fn needs(files: &Files, batch: usize) -> Result<(u64, u64), CardError> {
+pub(crate) fn needs(files: &Files, batch: usize) -> Result<(u64, u64, u64), CardError> {
     let shape = Shape::read(files.header()).ok_or(CardError::Load(LoadError::WrongModel))?;
     let weights = weight_bytes(files, |name| !name.starts_with(b"selector_predecessor") && !name.starts_with(b"selector_successor"));
     let taps = 2 * batch * shape.taps.len() * shape.hidden * 4;
@@ -160,16 +194,56 @@ pub(crate) fn needs(files: &Files, batch: usize) -> Result<(u64, u64), CardError
         + (MOST + 1) * (2 * shape.hidden + 4 * shape.hidden / shape.group + (1 + PARTS) * shape.q_width() + 2 * shape.ffn_size + shape.rank);
     let rings = shape.blocks * 2 * shape.ring() * shape.kv_width() * 4;
     // CUDA gives whole pieces of 2 MiB for large buffers.
-    Ok((weights + (taps + rows * 4 + rings) as u64 + (48 << 20), taps as u64 + (4 << 20)))
+    let names: Vec<String> = parts(&shape).into_iter().map(|part| part.0).collect();
+    let matrices = weight_bytes(files, |name| names.iter().any(|own| own.as_bytes() == name)) + STEP * names.len() as u64;
+    Ok((weights + (taps + rows * 4 + rings) as u64 + (48 << 20), taps as u64 + (4 << 20), matrices))
+}
+
+/// Reads the matrices from the files, with a few threads.
+#[unconfined]
+fn stage(files: &Files, list: &[(String, usize, usize)]) -> Result<Vec<StagedMatrix>, CardError> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let some = || {
+        let mut out = Vec::new();
+        loop {
+            let number = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some((name, columns, rows)) = list.get(number) else { return Ok::<_, CardError>(out) };
+            out.push((number, stage_matrix(files, name, *columns, *rows)?));
+        }
+    };
+    let mut all = std::thread::scope(|s| {
+        let others: Vec<_> = (0..3).map(|_| s.spawn(&some)).collect();
+        let mut all = some()?;
+        for other in others { all.extend(other.join().unwrap()?); }
+        Ok::<_, CardError>(all)
+    })?;
+    all.sort_by_key(|own| own.0);
+    Ok(all.into_iter().map(|own| own.1).collect())
 }
 
 impl Drafter {
+    /// With `lends`, the matrices' memory comes from the card's stock, which has to have enough, and can go back there.
     #[unconfined]
-    pub fn load(files: Files, device: i32, other: Option<i32>, batch: usize) -> Result<Drafter, CardError> {
+    pub fn load(files: Files, device: i32, other: Option<i32>, batch: usize, lends: bool) -> Result<Drafter, CardError> {
         let shape = Shape::read(files.header()).ok_or(CardError::Load(LoadError::WrongModel))?;
         let (hidden, q_width, kv_width, taps) = (shape.hidden, shape.q_width(), shape.kv_width(), shape.taps.len());
         let mixes = 4 * hidden / shape.group;
-        let matrix = |name: &str, columns: usize, rows: usize| -> Result<Matrix, CardError> { matrix_on(device, stage_matrix(&files, name, columns, rows)?) };
+        let list = parts(&shape);
+        let staged = stage(&files, &list)?;
+        let total: u64 = staged.iter().map(|own| (own.bytes.len() as u64).next_multiple_of(STEP)).sum();
+        let room = Arc::new(if lends { Buffer::reserved(device, total)? } else { Buffer::new(device, total)? });
+        if lends && !room.back(0, total)? { return Err(CardError::Place("the drafter's part of the card's stock")); }
+        let (mut places, mut matrices, mut at) = (Vec::with_capacity(list.len()), Vec::with_capacity(list.len()), 0);
+        for ((name, columns, rows), own) in list.into_iter().zip(&staged) {
+            if !room.write(at, &own.bytes)? { return Err(CardError::Place("a drafter's matrix")); }
+            let matrix = Matrix::new(room.clone(), at, own.quant, own.cols, own.rows);
+            matrices.push((if own.is_split { matrix.and_then(|own| own.is_split()) } else { matrix }).ok_or(CardError::Place("a drafter's matrix"))?);
+            places.push(Part { name, columns, rows, at });
+            at += (own.bytes.len() as u64).next_multiple_of(STEP);
+        }
+        drop(staged);
+        let mut matrices = matrices.into_iter();
+        let mut matrix = || matrices.next().ok_or(CardError::Place("a drafter's matrix"));
         let base = |name: &str| -> Result<Buffer, CardError> {
             let (quant, bytes) = files.packed(name, hidden, 2, 2)?;
             let buffer = Buffer::floats(device, (4 * hidden) as u64)?;
@@ -183,15 +257,15 @@ impl Drafter {
                 norms.extend_from_slice(&files.numbers(&format!("{b}{name}.weight"), size, 1)?);
             }
             blocks.push(Block {
-                attn_mix: matrix(&format!("{b}attn_conv_proj.weight"), hidden, mixes)?,
-                q: matrix(&format!("{b}attn_q.weight"), hidden, q_width)?,
-                k: matrix(&format!("{b}attn_k.weight"), hidden, kv_width)?,
-                v: matrix(&format!("{b}attn_v.weight"), hidden, kv_width)?,
-                output: matrix(&format!("{b}attn_output.weight"), q_width, hidden)?,
-                ffn_mix: matrix(&format!("{b}ffn_conv_proj.weight"), hidden, mixes)?,
-                gate: matrix(&format!("{b}ffn_gate.weight"), hidden, shape.ffn_size)?,
-                up: matrix(&format!("{b}ffn_up.weight"), hidden, shape.ffn_size)?,
-                down: matrix(&format!("{b}ffn_down.weight"), shape.ffn_size, hidden)?,
+                attn_mix: matrix()?,
+                q: matrix()?,
+                k: matrix()?,
+                v: matrix()?,
+                output: matrix()?,
+                ffn_mix: matrix()?,
+                gate: matrix()?,
+                up: matrix()?,
+                down: matrix()?,
                 attn_base: base(&format!("{b}attn_conv_base"))?,
                 ffn_base: base(&format!("{b}ffn_conv_base"))?,
             });
@@ -200,8 +274,8 @@ impl Drafter {
         norms.extend_from_slice(&files.numbers("output_norm.weight", hidden, 1)?);
         let mut all = Buffer::floats(device, norms.len() as u64)?;
         put(&mut all, &norms)?;
-        let join = matrix("fc.weight", taps * hidden, hidden)?;
-        let gates = matrix("selector_hidden.weight", hidden, shape.rank)?;
+        let join = matrix()?;
+        let gates = matrix()?;
         let floats = |count: usize| Buffer::floats(device, count as u64);
         let pair = |device: i32| -> Result<[Buffer; 2], CardError> {
             let size = (taps * batch * hidden) as u64;
@@ -229,8 +303,30 @@ impl Drafter {
             bytes: Vec::new(),
             rows: Vec::new(),
             best: Vec::new(),
-            files, shape, device, batch, blocks, join, gates,
+            files, shape, device, batch, blocks, join, gates, room, parts: places, is_here: true,
         })
+    }
+
+    pub fn is_here(&self) -> bool { self.is_here }
+
+    /// Gives the matrices' memory to the card's stock.
+    #[unconfined]
+    pub fn leave(&mut self) -> Result<(), CardError> {
+        self.is_here = false;
+        for set in &mut self.tapped { set.fill(Tapped::Nowhere); }
+        if self.room.unback(0, self.room.len())? { Ok(()) } else { Err(CardError::Place("the drafter's memory")) }
+    }
+
+    /// Takes it back, and reads the matrices from the files again.
+    #[unconfined]
+    pub fn come_back(&mut self) -> Result<(), CardError> {
+        if !self.room.back(0, self.room.len())? { return Err(CardError::Place("the drafter's part of the card's stock")); }
+        let list: Vec<(String, usize, usize)> = self.parts.iter().map(|own| (own.name.clone(), own.columns, own.rows)).collect();
+        for (own, part) in stage(&self.files, &list)?.iter().zip(&self.parts) {
+            if !self.room.write(part.at, &own.bytes)? { return Err(CardError::Place("a drafter's matrix")); }
+        }
+        self.is_here = true;
+        Ok(())
     }
 
     pub fn fits(&self, hidden: usize, blocks: usize, vocabulary: usize) -> bool {

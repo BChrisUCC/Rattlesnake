@@ -38,7 +38,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Reading after 300, 2,048 and 8,000 tokens | 256, 343 and 287 tokens/s |
 | Writing after 300, 2,048 and 8,000 tokens | 25.3, 24.7 and 24.1 tokens/s |
 | Writing changed code from the chat, `--draft ngram --draft-k 4` | 39.9 tokens/s |
-| Writing six short questions with its drafter, `--draft model` (off by default, context 98,304) | 28 to 35 tokens/s |
+| Writing six short questions with its drafter, `--draft model` (off by default) | 28 to 35 tokens/s |
 | RAM | 3.8 GB |
 | Same most likely token as the official code | 5,271 of 5,271 |
 | Perplexity on 10,000 tokens | 4.049964 against 4.049957 |
@@ -66,7 +66,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Memory, second round (2026-12-23) | Qwen4 reads its lookup table into free memory after the start, and writes new text at 81 instead of 71 tokens/s. NemoChonk gets experts while the P100 works: 46.9 → 48.6 tokens/s. Experts of blocks that lie on the P100 as a whole leave RAM: 8 GiB less for each model with a context of 65,536, nothing with 262,144. New chats with a known system prompt don't read it again |
 | Run scripts with long contexts (2026-12-23) | 262,144 tokens for Qwen4 and NemoChonk, 163,840 for Muse Glimmer. The accuracy check on 24 prompts passes for the first two at that size. It costs 8 GiB of RAM each and some speed, see the table above |
 | Advanced techniques (2026-12-23 and 24, branch `advanced-2026-12-23`) | With the long contexts, short chats also use the P100's reserved memory for experts: Qwen4 reads 33% faster and writes 6% faster. Chats can be kept on the drive over a restart (`--cache-disk`, off by default). A closing sentence at the limit on thoughts (`--think-end`). NemoChonk can prefer experts on the cards (`--prefer-loaded`, off by default, writes 13% faster) |
-| Muse Glimmer drafts with its `dflash` model (2026-12-24, branch `drafting-2026-12-24`) | Ordinary text at 28 to 35 instead of 25 tokens/s, with the same answers. Off by default, since chats are then limited to 98,304 tokens |
+| Muse Glimmer drafts with its `dflash` model (2026-12-24, branch `drafting-2026-12-24`) | Ordinary text at 28 to 35 instead of 25 tokens/s, with the same answers. Off by default. Since the branch `plan2-2026-12-24`, chats can have 163,840 tokens with it: one of more than about 84,000 takes the drafter's memory |
 | Passes of 2 to 5 tokens (2026-12-24, branch `qwen4-short-2026-12-24`) | Checking drafts costs less: 2 tokens take 17.2 instead of 21.9 ms on Qwen4 and 31.7 instead of 40.9 on NemoChonk. Qwen4 gives back changed code at 119 instead of 89 tokens/s |
 | Qwen4 drafts with its own extra layer (2026-12-24, branch `qwen4-mtp-2026-12-24`) | Ordinary text at 101 instead of 80 tokens/s on average, with the same answers, and no limit on the chat. On in `run-qwen4.sh` |
 

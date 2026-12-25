@@ -65,11 +65,11 @@ fn split_q8_0(bytes: &[u8], blocks: usize) -> Option<Vec<u8>> {
 }
 
 pub(crate) struct StagedMatrix {
-    quant: Quant,
-    is_split: bool,
-    cols: u64,
-    rows: u64,
-    bytes: Vec<u8>,
+    pub quant: Quant,
+    pub is_split: bool,
+    pub cols: u64,
+    pub rows: u64,
+    pub bytes: Vec<u8>,
 }
 
 struct StagedGpuBlock {
@@ -684,6 +684,10 @@ pub struct MuseGlimmer {
     /// Hidden states of the next batch on their way between the cards.
     next: Vec<f32>,
     drafter: Option<Drafter>,
+    /// Up to so many tokens, a text and the drafter both have room on the drafter's card. For a longer one, the drafter lends it its memory.
+    both: Option<usize>,
+    /// The tokens of the text that is read next.
+    coming: usize,
     /// The output matrix's scores for a draft.
     guesses: Vec<f32>,
 }
@@ -710,6 +714,37 @@ fn block_weight_bytes(files: &Files, number: usize) -> u64 {
 }
 
 impl MuseGlimmer {
+    /// Whether a block's keys and values share memory with the drafter.
+    fn is_shared(&self, number: usize) -> bool {
+        !self.config.is_swa[number] && self.drafter.as_ref().is_some_and(|drafter| self.places[number].device == drafter.device)
+    }
+
+    /// Shares the memory out for a text that gets so many tokens: a long one takes the drafter's, and the drafter comes back for a short one.
+    #[unconfined]
+    fn fit(&mut self, sequence: &mut MuseGlimmerSequence, tokens: usize) -> Result<(), CardError> {
+        let (Some(both), Some(is_here)) = (self.both, self.drafter.as_ref().map(|drafter| drafter.is_here())) else { return Ok(()) };
+        let is_long = tokens.max(self.coming) > both;
+        if is_long != is_here { return Ok(()); }
+        let _span = Span::new("share memory out");
+        let began = Instant::now();
+        let first = (both * self.config.kv_heads * self.config.head_size * 4) as u64;
+        if let (true, Some(drafter)) = (is_long, &mut self.drafter) {
+            drafter.leave()?;
+            if let Some(past) = &mut sequence.past { past.cut(0); }
+        }
+        for number in 0..self.config.blocks {
+            let BlockState::Gpu(kv) = &sequence.states[number] else { continue };
+            if !self.is_shared(number) { continue; }
+            for buffer in [&kv.k, &kv.v] {
+                let rest = buffer.len() - first;
+                if !(if is_long { buffer.back(first, rest)? } else { buffer.unback(first, rest)? }) { return Err(CardError::Place("a long text's part of the card's stock")); }
+            }
+        }
+        if let (false, Some(drafter)) = (is_long, &mut self.drafter) { drafter.come_back()?; }
+        if prof_open() { eprintln!("[profile fit] {} for {tokens} tokens in {:.0} ms", if is_long { "the drafter left" } else { "the drafter came back" }, began.elapsed().as_secs_f64() * 1e3); }
+        Ok(())
+    }
+
     #[unconfined]
     fn scratch_for(&mut self, device: i32) -> &mut GpuScratch {
         self.scratches.iter_mut().find(|s| s.device == device).expect("scratch for device")
@@ -1021,7 +1056,7 @@ impl MuseGlimmer {
     /// Keeps what came out of a block for the drafter, if it wants to see that. The states are on a card, or for -1 in `room.found`.
     #[unconfined]
     fn tap(&mut self, block: usize, taps: Option<usize>, n: usize, on_device: i32) -> Result<(), CardError> {
-        let (Some(set), Some(drafter)) = (taps, &mut self.drafter) else { return Ok(()) };
+        let (Some(set), Some(drafter)) = (taps, self.drafter.as_mut().filter(|drafter| drafter.is_here())) else { return Ok(()) };
         let Some(tap) = drafter.tap_after(block) else { return Ok(()) };
         match self.scratches.iter().find(|s| s.device == on_device) {
             Some(s) => drafter.keep(set, tap, &s.hidden, n),
@@ -1096,7 +1131,7 @@ impl MuseGlimmer {
         let ends = self.two_parts(borrowing);
         let mut ahead = false;
         // The drafter only sees the last tokens. The cards may work on two batches at once, so each second one has a set of its own.
-        let window = self.drafter.as_ref().map_or(0, |drafter| drafter.window());
+        let window = self.drafter.as_ref().filter(|drafter| drafter.is_here()).map_or(0, |drafter| drafter.window());
         let taps = |chunk: usize| if tokens.len() < ((chunk + 1) * self.batch).saturating_add(window) && window > 0 { Some(chunk % 2) } else { None };
         let taps: Vec<Option<usize>> = (0..total_chunks).map(taps).collect();
         for (chunk_idx, &part) in parts.iter().enumerate() {
@@ -1204,6 +1239,9 @@ impl MuseGlimmer {
     }
 }
 
+#[unconfined]
+fn prof_open() -> bool { std::env::var_os("RATTLE_PROFILE").is_some() }
+
 /// Milliseconds for `RATTLE_PROFILE`.
 #[derive(Default)]
 struct Times {
@@ -1238,7 +1276,19 @@ struct Placed {
     drafter: Option<Files>,
     drafts_on: i32,
     devices: Vec<i32>,
+    /// See `MuseGlimmer::both`, with the bytes that the keys and values and the drafter's matrices then share.
+    shared: Option<(usize, u64)>,
 }
+
+/// Where the blocks and the scores go on cards with so much free memory.
+struct Laid {
+    places: Vec<Place>,
+    head_on: Option<i32>,
+    cpu_ram_needed: u64,
+}
+
+/// Fewer tokens than this beside the drafter aren't worth that it comes and goes.
+const LEAST_BOTH: usize = 16384;
 
 #[unconfined]
 fn place(
@@ -1275,8 +1325,10 @@ fn place(
         Some(device) if devices.contains(&device) => device,
         _ => devices.last().copied().unwrap_or(-1),
     };
+    let mut matrices = 0;
     if let Some(files) = &drafter {
-        let (own, other) = needs(files, batch)?;
+        let (own, other, part) = needs(files, batch)?;
+        matrices = part;
         for (device, usable) in &mut free_vram {
             let wanted = if *device == drafts_on { own } else { other };
             if *usable < wanted { return Err(CardError::Room(Short::Cards(wanted - *usable))); }
@@ -1284,47 +1336,70 @@ fn place(
         }
     }
 
-    // Greedy contiguous hybrid placement: GPU 0 -> GPU 1 -> CPU RAM (-1).
-    let mut places: Vec<Place> = Vec::with_capacity(config.blocks);
-    let mut card_idx = 0usize;
-    let mut used_on_card = 0u64;
     let hand_first = match split {
         Split::ByHand { first, .. } => Some(first),
         Split::Planned(wish) => wish.first,
     };
-    let mut cpu_ram_needed = 0u64;
-
-    for number in 0..config.blocks {
-        // Packed single matrix buffer + single norm buffer (~2 MiB CUDA rounding total per block).
-        let kv_bytes = |tokens: usize| (tokens as u64) * (kv_width as u64) * 2 * 4;
-        let need = block_weight_bytes(files, number) + kv_bytes(kv_room(config, number, context)) + (2 << 20);
-        if let Some(first) = hand_first {
-            if number == first && card_idx == 0 && free_vram.len() > 1 {
+    // Packed single matrix buffer + single norm buffer (~2 MiB CUDA rounding total per block).
+    let row = (kv_width * 2 * 4) as u64;
+    let fixed: Vec<u64> = (0..config.blocks).map(|number| block_weight_bytes(files, number) + (2 << 20)).collect();
+    let head_bytes = Head::bytes(files, config, batch, vocabulary);
+    let lay = |free: &[(i32, u64)]| {
+        // Greedy contiguous hybrid placement: GPU 0 -> GPU 1 -> CPU RAM (-1).
+        let mut places: Vec<Place> = Vec::with_capacity(config.blocks);
+        let (mut card_idx, mut used_on_card, mut cpu_ram_needed) = (0usize, 0u64, 0u64);
+        for number in 0..config.blocks {
+            let need = fixed[number] + kv_room(config, number, context) as u64 * row;
+            if hand_first == Some(number) && card_idx == 0 && free.len() > 1 {
                 card_idx = 1;
                 used_on_card = 0;
             }
-        }
-        let mut assigned = -1i32;
-        while card_idx < free_vram.len() {
-            let (dev, cap) = free_vram[card_idx];
-            if used_on_card + need <= cap {
-                used_on_card += need;
-                assigned = dev;
-                break;
+            let mut assigned = -1i32;
+            while card_idx < free.len() {
+                let (dev, cap) = free[card_idx];
+                if used_on_card + need <= cap {
+                    used_on_card += need;
+                    assigned = dev;
+                    break;
+                }
+                card_idx += 1;
+                used_on_card = 0;
             }
-            card_idx += 1;
-            used_on_card = 0;
+            if assigned < 0 {
+                cpu_ram_needed += fixed[number] - (2 << 20) + context as u64 * row;
+            }
+            places.push(Place { device: assigned, slots: 0 });
         }
-        if assigned < 0 {
-            cpu_ram_needed += block_weight_bytes(files, number) + kv_bytes(context);
+        // With all blocks on the cards, the scores are made on the last of them if its matrix fits too.
+        let head_on = free.get(card_idx).filter(|(_, cap)| used_on_card + head_bytes <= *cap && places.iter().all(|place| place.device >= 0)).map(|(dev, _)| *dev);
+        Laid { places, head_on, cpu_ram_needed }
+    };
+    let mut laid = lay(&free_vram);
+    let mut shared = None;
+    if drafter.is_some() && laid.head_on.is_none() && crate::elastic::is_on() {
+        // A long context leaves something to the processor, which slows down each token of short texts too. All of it fits if the drafter's
+        // matrices and the last part of the keys and values take turns in the same memory.
+        for (device, usable) in &mut free_vram { if *device == drafts_on { *usable += matrices; } }
+        let other = lay(&free_vram);
+        let own = |number: &usize| other.places[*number].device == drafts_on;
+        let global = (0..config.blocks).filter(own).filter(|&number| !config.is_swa[number]).count() as u64;
+        let cap = free_vram.iter().find(|own| own.0 == drafts_on).map_or(0, |own| own.1);
+        let windowed: u64 = (0..config.blocks).filter(own).map(|number| fixed[number] + if config.is_swa[number] { kv_room(config, number, context) as u64 * row } else { 0 }).sum();
+        let left = cap.saturating_sub(windowed + if other.head_on == Some(drafts_on) { head_bytes } else { 0 });
+        let whole = 2 * global * (context as u64 * row / 2).next_multiple_of(gpu::PIECE);
+        let beside = left.saturating_sub(matrices.next_multiple_of(gpu::PIECE)) / gpu::PIECE / (2 * global).max(1);
+        // For tests, a lower number of tokens makes the drafter leave sooner.
+        let asked = std::env::var("RATTLE_BOTH").ok().and_then(|own| own.parse::<u64>().ok()).map(|tokens| (tokens * row / 2 / gpu::PIECE).max(1));
+        let least = if asked.is_some() { 1 } else { LEAST_BOTH };
+        let beside = asked.map_or(beside, |pieces| pieces.min(beside));
+        let both = (beside * gpu::PIECE / (row / 2)) as usize;
+        if other.head_on.is_some() && global > 0 && whole <= left && both >= least && both < context {
+            shared = Some((both, whole.max(matrices.next_multiple_of(gpu::PIECE) + 2 * global * beside * gpu::PIECE)));
+            laid = other;
         }
-        places.push(Place { device: assigned, slots: 0 });
     }
-
-    // With all blocks on the cards, the scores are made on the last of them if its matrix fits too.
-    let head_bytes = Head::bytes(files, config, batch, vocabulary);
-    let head_on = free_vram.get(card_idx).filter(|(_, cap)| used_on_card + head_bytes <= *cap && places.iter().all(|place| place.device >= 0)).map(|(dev, _)| *dev);
-    Ok(Placed { batch, places, head_on, cpu_ram_needed, cards, drafter, drafts_on, devices })
+    let Laid { places, head_on, cpu_ram_needed } = laid;
+    Ok(Placed { batch, places, head_on, cpu_ram_needed, cards, drafter, drafts_on, devices, shared })
 }
 
 impl Engine for MuseGlimmer {
@@ -1365,7 +1440,7 @@ impl Engine for MuseGlimmer {
         let files = cpu_model.files.clone();
         let vocabulary = cpu_model.vocabulary();
         let output_norm = cpu_model.final_norm()?;
-        let Placed { batch, places, head_on, mut cpu_ram_needed, cards, drafter, drafts_on, devices } = place(&config, &files, vocabulary, drafter, split, batch, context)?;
+        let Placed { batch, places, head_on, mut cpu_ram_needed, cards, drafter, drafts_on, devices, shared } = place(&config, &files, vocabulary, drafter, split, batch, context)?;
         let output = if head_on.is_none() { Some(cpu_model.output()?) } else { None };
         cpu_ram_needed += output.as_ref().map_or(0, |output| output.bytes().len() as u64);
 
@@ -1400,6 +1475,13 @@ impl Engine for MuseGlimmer {
                     (lent, visiting) = (last, guests);
                 }
             }
+        }
+
+        // Before the threads that load, since the drafter takes its part there.
+        if let Some((both, bytes)) = shared {
+            let pieces = gpu::stock(drafts_on, bytes)?;
+            if pieces < bytes / gpu::PIECE { return Err(CardError::Room(Short::Cards(bytes - pieces * gpu::PIECE))); }
+            if prof_open() { eprintln!("[profile open] the drafter lends {} MiB to texts of more than {both} tokens", bytes >> 20); }
         }
 
         // Allocate one GpuScratch per active GPU device.
@@ -1493,7 +1575,7 @@ impl Engine for MuseGlimmer {
             let cfg_ref = &config;
             let files_ref = &files;
             let hh = s.spawn(move || head_on.map(|dev| Head::load(files_ref, cfg_ref, dev, batch, vocabulary)).transpose());
-            let hd = s.spawn(move || drafter.map(|files| Drafter::load(files, drafts_on, away, batch)).transpose());
+            let hd = s.spawn(move || drafter.map(|files| Drafter::load(files, drafts_on, away, batch, shared.is_some())).transpose());
             let h0 = s.spawn(|| load_gpu_pipelined(0, gpu0_ids));
             let h1 = s.spawn(|| load_gpu_pipelined(1, gpu1_ids));
             let ho = s.spawn(move || -> Result<Vec<(usize, PlacedBlock)>, CardError> {
@@ -1591,6 +1673,8 @@ impl Engine for MuseGlimmer {
                 guests,
                 next: Vec::new(),
                 drafter,
+                both: shared.map(|own| own.0),
+                coming: 0,
                 guesses: Vec::new(),
             },
             None,
@@ -1615,9 +1699,15 @@ impl Engine for MuseGlimmer {
         for (number, place) in self.places.iter().enumerate() {
             if place.device >= 0 {
                 let kv_floats = (kv_room(&self.config, number, self.context) * kv_width) as u64;
-                let k = Buffer::floats(place.device, kv_floats)?;
-                let v = Buffer::floats(place.device, kv_floats)?;
-                states.push(BlockState::Gpu(GpuKv { k, v }));
+                // Of the keys and values that share memory with the drafter, only the first part is always there.
+                let make = || -> Result<Buffer, CardError> {
+                    let Some(both) = self.both.filter(|_| self.is_shared(number)) else { return Ok(Buffer::floats(place.device, kv_floats)?) };
+                    let buffer = Buffer::reserved(place.device, kv_floats * 4)?;
+                    let here = if self.drafter.as_ref().is_some_and(|drafter| drafter.is_here()) { (both * kv_width * 4) as u64 } else { buffer.len() };
+                    if !buffer.back(0, here)? { return Err(CardError::Place("a text's part of the card's stock")); }
+                    Ok(buffer)
+                };
+                states.push(BlockState::Gpu(GpuKv { k: make()?, v: make()? }));
             } else {
                 states.push(BlockState::Cpu(AttentionState::new(&self.config, self.context)));
             }
@@ -1704,6 +1794,7 @@ impl Engine for MuseGlimmer {
 
     #[unconfined]
     fn put_back(&mut self, sequence: &mut MuseGlimmerSequence, copy: &MuseGlimmerCopy) -> Result<(), CardError> {
+        self.fit(sequence, copy.tokens)?;
         sequence.tokens = copy.tokens;
         if let Some(past) = &mut sequence.past { past.cut(0); }
         for (idx, state) in sequence.states.iter_mut().enumerate() {
@@ -1765,6 +1856,7 @@ impl Engine for MuseGlimmer {
             return Err(CardError::TooLong);
         }
         let _span = Span::read(tokens.len(), all);
+        self.fit(sequence, sequence.tokens + tokens.len())?;
         let borrowing = self.guests.as_ref().is_some_and(|guests| guests.borrowed && tokens.len() >= guests.from);
         if !borrowing {
             return self.read_parts(workers, sequence, tokens, all, trace, false);
@@ -1783,6 +1875,7 @@ impl Engine for MuseGlimmer {
     }
     fn plain(&self, token: u32) -> u32 { if token < PICTURES { token } else { PATCH } }
     fn has_drafter(&self) -> bool { self.drafter.is_some() }
+    fn expect(&mut self, tokens: usize) { self.coming = tokens; }
     fn costs(&self) -> &'static [f32; 9] { &COSTS }
 
     #[unconfined]
@@ -1792,7 +1885,7 @@ impl Engine for MuseGlimmer {
         out.clear();
         chances.clear();
         let hidden = self.config.hidden;
-        let (Some(drafter), Some(past)) = (&mut self.drafter, &sequence.past) else { return Ok(()) };
+        let (Some(drafter), Some(past)) = (self.drafter.as_mut().filter(|drafter| drafter.is_here()), &sequence.past) else { return Ok(()) };
         let count = most.min(MOST).min(self.context.saturating_sub(sequence.tokens + 1));
         if count == 0 || !past.ready(sequence.tokens) { return Ok(()); }
         let _span = Span::new("draft");
