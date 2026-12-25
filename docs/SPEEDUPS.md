@@ -54,7 +54,7 @@ Ordered by value for the work. Sketches for unbuilt items are **not compiled or 
 | 47 | Own kernels for Q2_K, Q3_K, Q5_K, IQ4_XS and IQ1 to IQ3 instead of one general kernel | Reading and writing with files in these formats | Large | **Done** (2026-12-24: Muse Glimmer in Q3_K_S reads at 269.8 instead of 111.2 tok/s and writes at 19.7 instead of 9.8). `docs/KERNEL_PLAN.md`, section 0d |
 | 48 | Large pictures: 32 queries share the keys in attention, and Tensor Cores for BF16 and F16 matrices | The first word after a picture | Medium | **Done** (2026-12-24, 896x896 on the 3060 Ti: NemoChonk 8.7 → 2.4 s, Muse Glimmer 5.9 → 2.6, Qwen4 2.1 → 0.7). `docs/KERNEL_PLAN.md`, section 0e |
 
-**Note (2026-12-23):** sections 1 to 5 are the sketches of 2026-12-19, from before the work. The table says what became of each: 1, 3, 4 and 5 are built, and 2 was dropped.
+**Note (2026-12-23):** sections 1 to 5 are the sketches of 2026-12-19, from before the work. The table says what became of each: 1, 3, 4 and 5 are built. 2 was dropped at first, and built on 2026-12-24 with the models' own drafters.
 
 ## 1. Keep the conversation between requests
 
@@ -222,7 +222,7 @@ Our engine takes 185 ms for the blocks of 1 token, 345 ms for 4 and 503 ms for 8
 free with a context of 32,768 (not measured with the 163,840 of the run script), so that the draft would displace nothing. **Estimate, not a measurement:** if 4 drafted tokens give 2.6 to 3 tokens for each check and the draft itself takes
 10 to 15 ms, ordinary text would go from 25 to about 26 to 31 tok/s, and arithmetic further. The draft model is a program part of its own. The owner wants it in the plan since 2026-12-24.
 
-**Built on 2026-12-24** (`engine/cards/src/muse_drafter.rt`, `--draft model`). Numbers in `docs/BENCHMARKS.md`.
+**Built on 2026-12-24** (`engine/cards/src/muse_drafter.rt`, `--draft model`). Numbers in `docs/BENCHMARKS.md`. With long contexts its matrices and the end of the keys and values take turns in the same memory: with 163,840 tokens allowed, chats of up to 83,968 tokens are drafted.
 - Medians in ms: a pass of 2, 3, 4 and 5 tokens 48.9, 62.3, 80.5 and 92.1. The drafter for 1, 2, 3 and 4 tokens 9.9, 12.2, 15.8 and 19.6. So 2 drafted tokens are the best most, and 3 or 4 gave no more.
 - A draft is cut where the drafter's own chances say that another token isn't worth its time (`worth` in `engine/serve/src/run.rt`).
 - Where 8 or more tokens repeat earlier text, 6 tokens are drafted from there instead.

@@ -1,10 +1,10 @@
-# Benchmarks (2026-12-19, updated 2026-12-23)
+# Benchmarks (2026-12-19, updated 2026-12-24)
 
-The sections are in the order of their dates, but for Muse Glimmer's two at the end, and a later one replaces the speeds of an earlier one.
-Since the evening of 2026-12-23 the run scripts have a context of 262,144 tokens, and 163,840 for Muse Glimmer. In all sections but "what a context of 262,144 tokens costs",
+The sections are in the order of their dates, but for the last three (Muse Glimmer's two files, and passes of a few tokens with Qwen4's drafter), and a later one replaces the speeds of an earlier one.
+Since the evening of 2026-12-23 the run scripts have a context of 262,144 tokens, and 163,840 for Muse Glimmer. In the sections before "what a context of 262,144 tokens costs",
 "the run scripts' settings" are those of before: 65,536, and 32,768 for Muse Glimmer.
 
-- **Qwen4 and NemoChonk with the scripts of today:** "flexible memory on both cards". What the long context cost before that is under "what a context of 262,144 tokens costs".
+- **Qwen4 and NemoChonk with the scripts' context of today:** "flexible memory on both cards", without drafts. `run-qwen4.sh` drafts since 2026-12-24, see "Qwen4's own drafter" under "passes of a few tokens". What the long context cost before that is under "what a context of 262,144 tokens costs".
 - **The same with 65,536 tokens:** that section too. For writing, "second round" and "memory for long chats holds experts" have more runs, and for reading, "Qwen4 and NemoChonk read faster".
 - **Muse Glimmer:** the section on its `UD-Q4_K_XL` file, measured with 32,768. Its writing speed with larger contexts is under "what a context of 262,144 tokens costs".
 
@@ -353,7 +353,7 @@ With `--draft-k 7` these are 41.2, 25.5 and 25.2. After a prompt of 3,686 tokens
 | German | 25.5 | **28.9** | 2.03 |
 
 Code given back with a change (700 tokens, `--ctx-size 32768`): 55.7, and 50.6 with `--draft ngram --draft-k 4`, the same text. After 7,445 tokens, 120 written: 23.6 without and 30.1 with (98,304). Reading 1,247 tokens: 329 with
-`ngram` and 280 with the drafter. By context, 24 tokens after "Hi": 98,304 32.6 tok/s, 106,496 15.6, 114,688 15.4, 163,840 10.9 with a block on the processor. It halves from 106,496 on since the output matrix no longer fits on a card. That was solved on 2026-12-24 (`tools/check_lending.py`), measured again later.
+`ngram` and 280 with the drafter. By context, 24 tokens after "Hi": 98,304 32.6 tok/s, 106,496 15.6, 114,688 15.4, 163,840 10.9 with a block on the processor. It halves from 106,496 on since the output matrix no longer fits on a card. Since later that day the drafter and the end of the keys and values take turns in the same memory, so the matrix stays on the card. The speeds with that haven't been measured yet.
 
 Loads in 3.4 s from the page cache, 2.9 s without borrowed blocks. Memory without them: card 0 7,768 MiB, card 1 8,438 MiB after 8,000 tokens, the program's own RAM 0.4 to 1.0 GiB.
 The `Q6_K_XL` file wrote 4.6 tok/s after 300 tokens on the same day and read about 114, since 9 of its blocks were on the processor.

@@ -1,7 +1,7 @@
 # Plan for faster card kernels (2026-12-22, finished 2026-12-23)
 
 What the cards' kernels take while a model writes one token, how fast they could be, and what to build, in order.
-"Measured" is from this computer today. "Estimate" is worked out from measurements. **Sections 0 and 0b have the results.** Sections 1 to 7 are the plan
+"Measured" is from this computer today. "Estimate" is worked out from measurements. **Sections 0 to 0e have the results.** Sections 1 to 7 are the plan
 as it was written before the first kernel.
 
 ## 0. Results (2026-12-22, measured)

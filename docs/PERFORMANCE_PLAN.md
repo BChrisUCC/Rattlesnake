@@ -145,7 +145,7 @@ TensorRT-LLM: nothing found on experts kept in RAM. No source explains the 37 to
 
 ### Draft models (estimates only, nothing built)
 
-The owner decided against draft models on 2026-12-22.
+The owner decided against draft models on 2026-12-22, and for them on 2026-12-24. Since then Qwen4's and Muse Glimmer's are built (`docs/SPEEDUPS.md`).
 
 - **Qwen4's built-in MTP:** each checked token brings its own experts, so an MoE model gains less than a dense one. Reports differ:
   a [16 GB RTX 4080](https://dev.to/rosgluk/qwen-36-27b-and-35b-mtp-vs-standard-on-16gb-gpu-42jd) lost with a 35B MoE model in practice, and an

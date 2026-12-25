@@ -11,7 +11,7 @@ The rule stays: a field works and has a check, or it is refused with a clear mes
 | Works | 168 | Here |
 | Partly | 18 | A part is here, the note says which |
 | Missing | 114 | Could be built |
-| Dropped | 5 | The owner decided against models that guess ahead on 2026-12-22, and asked for them on 2026-12-24. 7.7, 7.8, 7.10 and 7.11 weren't judged again. 4.7 and 6.14 were measured and gain almost nothing |
+| Dropped | 5 | The owner decided against models that guess ahead on 2026-12-22, and asked for them on 2026-12-24. Qwen4's and Muse Glimmer's own are built (7.8, 7.9). 7.7, 7.10 and 7.11 weren't judged again. 4.7 and 6.14 were measured and gain almost nothing |
 | Doesn't fit | 17 | Needs other hardware, several computers or another system than the specification names |
 
 ## Order of work
@@ -22,11 +22,11 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 1 | Fixed answer shapes | 2 | Done, but for some schema limits and grammar kinds | Many programs ask for JSON, and the grammar part for it existed |
 | 2 | Small request settings | 10 | Done, but for a few | Each is small, and most need no new math |
 | 3 | Chats on disk | 3 | Done, but for some | Chats survive a restart since 2026-12-23. The rest is about sharing and choosing files |
-| 4 | Loading and switching models | 11 | Mostly done. Placing single tensors is missing | Three models, and changing between them needed a restart |
+| 4 | Loading and switching models | 11 | Changing models, the plan and the automatic context are done. Placing single tensors, downloads and several loaded models are among what is missing | Three models, and changing between them needed a restart |
 | 5 | Several requests at once | 11 | Not begun | The largest change to the engine. Helps only when several programs ask at once |
 | 6 | Pictures, sound and embeddings | 13 | Pictures work with all three models, video frames with Qwen4 and Muse Glimmer. Vectors and reranking work with further models. Sound and making pictures are not begun | A new part for each model |
 | 7 | More models and formats | 23 | 13 more weight formats are read, and chat templates from files. The rest is not begun | One at a time, each with the full accuracy checks |
-| 8 | Watching and running it | 10 | Partly: the live page, logs, crash reports and numbers | Useful once other people or computers use it |
+| 8 | Watching and running it | 9 | Partly: the live page, logs, crash reports and numbers | Useful once other people or computers use it |
 | 9 | Apps and tools | 16 | Partly: the commands `doctor`, `cards`, `model`, `check`, `setup`, `service` and `completion` | Not part of the engine itself. Other programs already do much of it |
 | 10 | Adapters | 8 | Not begun | Only useful with adapters made for these three models, which nobody has looked for yet |
 | 11 | Speed trials | 24 | Two were measured and dropped | Beside the rest. Each stays only if it measures faster |

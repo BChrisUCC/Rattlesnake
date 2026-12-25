@@ -12,22 +12,22 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 - Its answers have to agree with the official code within fixed limits, the gates in `PROMPT.md`.
 
 ## Where it stands
-**Version 1.0 is complete and tagged (`v1.0`).** Qwen4, NemoChonk and, since then, Muse Glimmer run from the command line and as a server (including for Unsloth, with OpenAI and Anthropic tool calling), loaded from NVMe with `MXFP4` INT8 Tensor Cores on the 3060 Ti, default `--batch-size 1024`, and speculative decoding (`run-qwen4.sh` drafts with the model's own layer, `run-muse-glimmer.sh` from earlier text). The speed, kernel and memory work of 2026-12-22 and 2026-12-23 is in `main`.
+**Version 1.0 is complete and tagged (`v1.0`).** Qwen4, NemoChonk and, since then, Muse Glimmer run from the command line and as a server (including for Unsloth, with OpenAI and Anthropic tool calling), loaded from NVMe with `MXFP4` INT8 Tensor Cores on the 3060 Ti, default `--batch-size 1024`, and speculative decoding (`run-qwen4.sh` drafts with the model's own layer, `run-muse-glimmer.sh` from earlier text). All work up to rounds 2 to 7 and 9 of the feature plan (2026-12-24) is in `main`. The six rounds after it are on the branch `plan2-2026-12-24`.
 
 The run scripts have a context of 262,144 tokens (Muse Glimmer 163,840) since 2026-12-23. Where a row has two values, the first is with 262,144 and the second with 65,536, of 2026-12-23 and 24 (`docs/BENCHMARKS.md`).
 
 | Both cards (NVMe, `batch=1024`, NemoChonk `2048`) | Qwen4 | NemoChonk |
 |---|---|---|
-| Cold load time (parallel single-pass) | **5.9–6.2 s** (was 20.7 s) | **12.0–12.1 s** (was 23.2 s) |
+| Cold load time (2026-12-22, with 65,536) | **5.9–6.2 s** (was 20.7 s) | **12.0–12.1 s** (was 23.2 s) |
 | Reading a prompt of 2,048 tokens | **617–629** / 638 tokens/s | **369–396** / 456 tokens/s |
 | Reading a prompt of 8,000 tokens | **707** / 764 tokens/s | **534–551** / 524 tokens/s |
 | Writing (`--draft none`, after 300 to 8,000 tokens) | **78–82** / 79–83 tokens/s | **47–54** / 48–54 tokens/s |
 | RAM while running, without earlier chats | **19.6** / 11.5 GiB | **46.2** / 37.9 GiB |
 | Writing six short questions with its own drafter, `--draft model` (2026-12-24, on in `run-qwen4.sh`) | **85–119**, instead of 77–83 | none |
-| Writing changed code from the chat, `--draft ngram --draft-k 4` (Qwen4 2026-12-24, 126 with `--draft model`; NemoChonk a verbatim repeat, 2026-12-21) | 119 tokens/s | 37.8 tokens/s |
-| First word of the next answer in a long chat | 0.7 s (10,000 tokens) | 0.8 s (7,300 tokens) |
-| Same most likely token as the official math (at least 99%) | 99.47% (99.79% w/ 10k sample) | 100% (99.99% w/ 10k sample) |
-| Perplexity on 10,000 tokens (within 1%) | +0.032% | +0.008% |
+| Writing changed code from the chat, `--draft ngram --draft-k 4` (Qwen4 2026-12-24, 126 with `--draft model`; NemoChonk a verbatim repeat, 2026-12-20) | 119 tokens/s | 37.8 tokens/s |
+| First word of the next answer in a long chat (2026-12-19) | 0.7 s (10,000 tokens) | 0.8 s (7,300 tokens) |
+| Same most likely token as the official math (at least 99%) | 99.02% (2026-12-24, 99.79% in an older run of 10,000 tokens; close to the limit by chance of rounding, see `PROGRESS.md`) | 100% (99.99% w/ 10k sample) |
+| Perplexity on 10,000 tokens (within 1%) | +0.028% | +0.008% |
 | Same first 32 tokens (at least 90% of prompts) | 24 of 24 | 24 of 24 |
 
 Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies on the cards as a whole. With the 163,840 of `run-muse-glimmer.sh` it writes 24.4 and reads 217 tokens/s after 300 tokens; longer prompts weren't measured with that:
@@ -86,9 +86,20 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Watching | A live page at `/`, `/numbers`, `/experts`, `/openapi.json`, logs and crash reports |
 | Commands | `rattlenode doctor`, `cards`, `model`, `check`, `setup`, `service`, `completion` |
 
+**Six rounds after that, on the branch `plan2-2026-12-24`, not in `main` yet.** Their speeds haven't been measured (`PROGRESS.md`, "Next step"):
+
+| | |
+|---|---|
+| Coding programs | `setup` writes the length that the server allows, and `setup --check` tries it. A prompt that is too long is refused in words that such programs know |
+| Tool calls | Muse Glimmer's calls are held to a readable form. `close_thoughts` and `note_repeats`, off by default. `tools/score_calls.py`: 33 tasks |
+| Staying up | A model that doesn't fit names a context that would. Old chats go when RAM is short. `/health` and systemd's watchdog know of a hung step |
+| Records | `--log-prompts` with times and a size limit, `tools/replay.py`, `tools/report.sh`, `tools/settings.py`, `tools/timeline.sh` |
+| Terminal | `rattlenode chat` talks with a running server. A line editor, `/back`, and Ctrl+C ends an answer |
+| Muse Glimmer's drafter | Lends its memory to chats of more than about 84,000 tokens, so 163,840 are allowed with it |
+
 ## Still to do
 **Optional next, not decided**
-- `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 167 are here, 17 partly, and 116 are missing and could be built, in 11 groups with a proposed order.
+- `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 168 are here, 18 partly, and 114 are missing and could be built, in 11 groups with a proposed order.
 - Planned, see `docs/FEATURES.md`: several answers written at once.
 - A license for the public repository.
 - Run updated `tools/check_unsloth.py` against Unsloth Studio's Python environment (`check_server.py` passes 44 of 44 on all three models with the run scripts' contexts, 2026-12-23).

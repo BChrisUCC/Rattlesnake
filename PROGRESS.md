@@ -7,7 +7,7 @@ A standalone, GGUF-only local LLM inference engine written in Anthropic's Rattle
 
 The project and its repository are called **Rattlesnake** (owner, 2026-12-20). The program is still `rattlenode`.
 
-## Decisions (2026-12-18, updated 2026-12-23)
+## Decisions (2026-12-18, updated 2026-12-24)
 - Backends: **CPU (pure Rattle) + CUDA 12.9 only. No Vulkan.** If only CUDA 13+ is installed, build `sm_86` only and run the P100's share on CPU.
 - v1 quant types = only those present in the user's two GGUF files (from the Milestone 0 inventory).
 - **Qwen4 first (owner, 2026-12-18: "Start with Qwen4 first in the prompt. The engine should be able to run the GGUFs of the listed models").** Qwen4 end to end is Milestone 5a, NemoChonk is 5b. Both are required v1 deliverables; a NemoChonk problem must not block Qwen4. Previous versions: `*.bak-nemofirst`.
@@ -97,30 +97,29 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-23 | Memory for long chats holds experts until a chat needs it | **Done**, merged into `main` 2026-12-23 | Writing after 300 tokens: Qwen4 77.7 → 82.0 tok/s, NemoChonk 44.4 → 47.2. Accuracy gates of both pass with a context of 65,536. New: `docs/MEMORY_INSTRUCTIONS.md` |
 | 2026-12-23 | Memory, second round | **Done**, merged into `main` 2026-12-23 | Qwen4 writes new text at 81 instead of 71 tok/s with an empty file cache. NemoChonk 46.9 → 48.6 tok/s after 300 tokens. 8 GiB less RAM for each with a context of 65,536. Chats with the same system prompt go on from it |
 | 2026-12-23 | Run scripts with a context of 262,144 tokens (Muse Glimmer 163,840) | **Done**, in `main` | After 300 to 8,000 tokens Qwen4 writes 72–80 and NemoChonk 44–48 tok/s, against 79–83 and 48–54 with 65,536. 8 GiB more RAM for each. The accuracy check on 24 prompts and the server check pass |
-| 2026-12-24 | Advanced techniques: flexible memory on both cards, `--cache-disk`, `--think-end`, `--prefer-loaded` | **Done** merged into `main` 2026-12-24 | With 262,144 tokens Qwen4 reads 8,000 tokens at 707 instead of 532 tok/s and writes 6% faster; NemoChonk reads 7% faster. Accuracy gates and 44 of 44 server checks pass on both |
-| 2026-12-24 | Muse Glimmer drafts with its `dflash` model (`--draft model`, off by default) | **Done** merged into `main` 2026-12-24 | Six questions at 28 to 35 instead of 25 tok/s, the same answers. Chats up to 98,304 tokens |
-| 2026-12-24 | Faster passes of 2 to 5 tokens for Qwen4 and NemoChonk | **Done** merged into `main` 2026-12-24 | 2 tokens 21.9 → 17.2 ms and 40.9 → 31.7. Qwen4 gives back changed code at 119 instead of 89 tok/s. Accuracy gates pass |
-| 2026-12-24 | Qwen4 drafts with its own extra layer (`--draft model`, on in `run-qwen4.sh`) | **Done** merged into `main` 2026-12-24 | Six questions at 101 instead of 80 tok/s on average, the same answers, the whole context |
-| 2026-12-24 | Answers of a fixed shape, smaller request settings, saved chats and kept answers | **Done**, branch `features-2026-12-24` | Every answer fits its schema on all three models, at about the same speed |
-| 2026-12-24 | Several models with `--models`, and Ollama's form | **Built**, branch `features-2026-12-24` | `check_router.py` 133 checks with programs that act as models. Qwen4 and Muse Glimmer: `check_models.py` all ok |
-| 2026-12-24 | Qwen4 sees pictures and video frames (`--mmproj`) | **Done**, branch `features-2026-12-24` | Rows off by 7.7e-6 at most from the official code. 0.19 s for 91 tokens on the 3060 Ti. The long accuracy checks for the round are open |
-| 2026-12-24 | Plan without loading, automatic context, weight check, live page, logs, commands | **Done**, branch `features-2026-12-24` | See the entries of that day |
-| 2026-12-24 | 13 more weight formats (Q4_0 to Q5_1, Q2_K, Q3_K, IQ1 to IQ3) | **Done**, branch `features-2026-12-24` | Bit-exact with ggml on the processor, and both cards pass |
-| 2026-12-24 | NemoChonk and Muse Glimmer see pictures, Muse Glimmer also video frames | **Done**, branch `features-2026-12-24` | Rows within 1.7e-5 (NemoChonk) and 1.7e-4 (Muse Glimmer) of the official code |
-| 2026-12-24 | Chat templates from files (`--chat-template`) and a picture's `detail` | **Done**, branch `features-2026-12-24` | `tools/check_layout.py` all ok on all three models |
-| 2026-12-24 | Fast kernels for Q2_K, Q3_K, Q5_K, IQ4_XS and the IQ1 to IQ3 formats | **Done**, branch `features-2026-12-24` | Muse Glimmer in Q3_K_S: 9.8 to 19.7 tokens/s written, 111 to 270 read |
-| 2026-12-24 | Vectors for texts and rerank (`--embeddings`, `--rerank`) | **Done**, branch `features-2026-12-24` | At most 2.9e-7 off the official code on both cards |
-| 2026-12-24 | Faster large pictures | **Done**, branch `features-2026-12-24` | 896x896 on the 3060 Ti: 8.7 to 2.7 s (NemoChonk), 5.9 to 2.6 (Muse Glimmer), 2.1 to 0.7 (Qwen4) |
+| 2026-12-24 | Advanced techniques: flexible memory on both cards, `--cache-disk`, `--think-end`, `--prefer-loaded` | **Done**, merged into `main` 2026-12-24 | With 262,144 tokens Qwen4 reads 8,000 tokens at 707 instead of 532 tok/s and writes 6% faster; NemoChonk reads 7% faster. Accuracy gates and 44 of 44 server checks pass on both |
+| 2026-12-24 | Muse Glimmer drafts with its `dflash` model (`--draft model`, off by default) | **Done**, merged into `main` 2026-12-24 | Six questions at 28 to 35 instead of 25 tok/s, the same answers. Chats up to 98,304 tokens |
+| 2026-12-24 | Faster passes of 2 to 5 tokens for Qwen4 and NemoChonk | **Done**, merged into `main` 2026-12-24 | 2 tokens 21.9 → 17.2 ms and 40.9 → 31.7. Qwen4 gives back changed code at 119 instead of 89 tok/s. Accuracy gates pass |
+| 2026-12-24 | Qwen4 drafts with its own extra layer (`--draft model`, on in `run-qwen4.sh`) | **Done**, merged into `main` 2026-12-24 | Six questions at 101 instead of 80 tok/s on average, the same answers, the whole context |
+| 2026-12-24 | Answers of a fixed shape, smaller request settings, saved chats and kept answers | **Done**, merged into `main` 2026-12-24 | Every answer fits its schema on all three models, at about the same speed |
+| 2026-12-24 | Several models with `--models`, and Ollama's form | **Done**, merged into `main` 2026-12-24 | `check_router.py` 133 checks with programs that act as models. Qwen4 and Muse Glimmer: `check_models.py` all ok |
+| 2026-12-24 | Qwen4 sees pictures and video frames (`--mmproj`) | **Done**, merged into `main` 2026-12-24 | Rows off by 7.7e-6 at most from the official code. 0.19 s for 91 tokens on the 3060 Ti. |
+| 2026-12-24 | Plan without loading, automatic context, weight check, live page, logs, commands | **Done**, merged into `main` 2026-12-24 | See the entries of that day |
+| 2026-12-24 | 13 more weight formats (Q4_0 to Q5_1, Q2_K, Q3_K, IQ1 to IQ3) | **Done**, merged into `main` 2026-12-24 | Bit-exact with ggml on the processor, and both cards pass |
+| 2026-12-24 | NemoChonk and Muse Glimmer see pictures, Muse Glimmer also video frames | **Done**, merged into `main` 2026-12-24 | Rows within 1.7e-5 (NemoChonk) and 1.7e-4 (Muse Glimmer) of the official code |
+| 2026-12-24 | Chat templates from files (`--chat-template`) and a picture's `detail` | **Done**, merged into `main` 2026-12-24 | `tools/check_layout.py` all ok on all three models |
+| 2026-12-24 | Fast kernels for Q2_K, Q3_K, Q5_K, IQ4_XS and the IQ1 to IQ3 formats | **Done**, merged into `main` 2026-12-24 | Muse Glimmer in Q3_K_S: 9.8 to 19.7 tokens/s written, 111 to 270 read |
+| 2026-12-24 | Vectors for texts and rerank (`--embeddings`, `--rerank`) | **Done**, merged into `main` 2026-12-24 | At most 2.9e-7 off the official code on both cards |
+| 2026-12-24 | Faster large pictures | **Done**, merged into `main` 2026-12-24 | 896x896 on the 3060 Ti: 8.7 to 2.7 s (NemoChonk), 5.9 to 2.6 (Muse Glimmer), 2.1 to 0.7 (Qwen4) |
 | 2026-12-24 | Six rounds of features | Built on `plan2-2026-12-24`, speeds to be measured | Coding programs, tool calls, watchdog, prompt log with replay, `rattlenode chat`, and Muse Glimmer's drafter with 163,840 tokens |
 
 ## Open issues / blockers (2026-12-24)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - **KV cache in `f16` and `q8_0`:** kernel-exact (`tests/gpu:kv` 0 diffs) and all four keep prompt perplexity well below 1%, but even under the tie rule their `1e-3`–`1e-2` rounding flips downstream MoE routing choices vs an FP32-KV reference (and at 16K context on Qwen4, `f32` decode is faster: 56.5 vs 49.2 tok/s). Decision: `f32` is the v1-certified default; `f16`/`q8_0` remain opt-in with a startup warning.
-- **Qwen4's top token agrees at 99.47% (rerun 2026-12-21, batch 1024), and the limit is 99%.** It was 99.27% on 2026-12-20 and 100% with batches of 32. Any change to the rounding needs the gates again.
+- **Qwen4's top token agrees at 99.02% (3,524 of 3,559, 2026-12-24, context 65,536), and the limit is 99%.** It was 99.47% on 2026-12-21 and 99.27% on 2026-12-20, and 100% with batches of 32. A proven tie in one long text decides it, so a later change to the rounding can miss the limit without being wrong. Such a change needs the gates again.
 - **Muse Glimmer passes the model gates on both cards (2026-12-21, 24 prompts again 2026-12-22).** On the cards with a context of 32,768: `check_tools.py` 22 of 22, `check_server.py` 44 of 44 in one run, `check_muse_glimmer_server.py` 6 of 6 (2026-12-22, and again 2026-12-23 with the 4-bit file).
 - **NemoChonk CPU-only 10,000-token perplexity** was not run on the CPU backend (~18 min); CPU 24-prompt gates, CPU 24/24 greedy 32-token texts (0 allocs), and dual-GPU 10k perplexity (+0.00588% at `batch=1024`) all pass.
 - **Tool calls (Phases 1–6 complete and live-verified 2026-12-20; `allow_bits` + `repetition_penalty` sampling bug fixed 2026-12-21):** Full OpenAI & Anthropic tool calling is implemented across `engine/json`, `engine/grammar` (AnTT-proved), `engine/sampling`, `engine/serve`, and `app/src/main.rt`. All offline and live GPU gates pass on both **Qwen4-35B-A3B** and **NemoChonk-Nano-95B-A7B**: `tools/check_tools.py` **22/22** on both models, `tools/check_server.py` **44/44** on both models (0 swap delta), and CLI `--tools --tool-choice required` smoke tests pass.
-- Open after the feature plan's rounds 5 to 7: the long accuracy checks, and the speed without pictures or new settings compared with `11d3c75`.
 - The CPU reached 99 to 100 degrees within seconds under load on 2026-12-18, also after the fan repair. It reached 91 degrees in short runs on 2026-12-22.
 - Rattle refuses `mmap`, `madvise`, `mlock` and `sched_setaffinity`, and has no AVX-VNNI or F16C. No verdict covers a program with both CUDA and an `asm fn`.
   The accepted ways around this are in `docs/MISMATCH.md`, part A.
@@ -139,15 +138,10 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - NemoChonk with `check_tools.py` and `score_calls.py`, which needs about 51 GiB of free RAM.
 - Short requests before a long one: whether any wait shows only in daily use (`rattlenode_wait_seconds`). There is no record of that yet, so nothing was built.
 
-Rounds 2 to 7 of the feature plan are built on `features-2026-12-24`, with pictures for all three models, 13 more weight formats and chat templates from files. Vectors for texts and rerank complete round 9, the small formats have fast kernels, and large pictures take a third of the time on the 3060 Ti. Next: merging into `main`. Several answers at once (round 8) only if waiting times show a need.
+**In `main` and on GitHub since 2026-12-24** (`690ba97`): the advanced techniques, both drafters, and rounds 2 to 7 and 9 of the feature plan. Round 8, several answers at once, only if waiting times show a need.
 
-Before that day:
+Open, for the owner to decide: merging `plan2-2026-12-24`, a license, and whether `PROMPT.md` takes up the features that were built after v1.0 on the owner's word.
 
-The four branches of 2026-12-23 and 24 (advanced techniques, drafting, short passes, Qwen4's own drafter) were merged into `main` on 2026-12-24 (owner). Next: rounds 2 to 9 of the feature plan, see `docs/FEATURES.md`.
-
-All three models pass the model gates. The speed, kernel and memory branches are merged into `main`, which was pushed to GitHub on 2026-12-23. The owner asked for a list of every feature of all inference engines, to work from: `docs/FEATURES.md`, with a proposed order in 11 groups. Open, for the owner to decide:
-1. Whether to add the first groups to `PROMPT.md`, which leaves them out today, and build them: fixed answer shapes (JSON), small request settings, chats on disk.
-2. A license.
 
 ## Detailed chronological log
 
@@ -1025,3 +1019,16 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
 - **Share of right tool calls** (33 tasks, tools without `strict`, temperature 0): Qwen4 15, with no call that couldn't be read. Most of its others are commands (`ls`, `sed`, `grep`) in place of the tool made for it. Muse Glimmer 30 before this branch, and with it the same 24 of the first 27, with the same 3 wrong.
   The last 6 weren't repeated with the last rules, and were right with the rules before. So holding its calls neither helped nor harmed in these tasks.
 - **Traps:** with `--draft-model`, `--draft model` is needed too. A helper's test on port 8099 reached another test's server. `ananicy` sets a program's priority back after `nice`.
+
+### All documents compared with the code of the six rounds (2026-12-25)
+- **Asked for by the owner.** Branch `docs-2026-12-25`, from `plan2-2026-12-24`, so it holds those six rounds too. No model was run, nothing was built and the cards weren't used, since the owner's video conversion was running. Every `.md` file but the backups was read in full, of this file only the top and the entries since the last check.
+- Documents checked against 5a46f330b9080ebab0821785ba8aafcd0ea142a1
+- **This file's top:** rounds 2 to 7 and 9 are in `main` (`690ba97`), not only on their branch. The long accuracy checks of 2026-12-24 are done, and Qwen4's top token is at 99.02%, not 99.47%.
+- **`PROJECT.md`:** the six rounds were missing, the counts of features were old (168 here, 18 partly, 114 missing), and loading times, accuracy and first words have their dates now.
+- **`README.md`:** `--log-level`, `--log-file` and `--crash-folder` go with `--models` too, `setup --check` needs a server, and `QWEN4=` and `NEMOCHONK=` set the files of the scripts.
+- **Drafters:** `docs/SPEEDUPS.md`, `docs/PERFORMANCE_PLAN.md`, `docs/MISMATCH_MUSE_GLIMMER.md`, `docs/FEATURES.md` and `PROMPT.md` still had places from before they were built. `docs/BENCHMARKS.md` and `docs/FEASIBILITY.md` say which speeds are without drafts, and that those of Muse Glimmer's drafter beside long contexts are still to be measured.
+- **`docs/BUILD.md`:** 30 planted bugs and 92 functions of the shim, and seven scripts, a test program and two switches that it lacked. **`TRUST.md`:** the programs in `tests/aids`, `tests/router` and `tests/watch` are proved builds as well.
+- **`docs/FORMATS.md`:** IQ1_M, IQ2_XS and IQ2_S have no kernels for many vectors on Tensor Cores.
+- **Checks:** `tools/check_docs.py` OK, `tools/check_ffi.py` 92 of 92.
+- **Not checked:** results of tests and speeds (nothing was run again), other engines in `docs/FEATURES.md`, and its missing features beyond a search of the code.
+- **Seen in the code, not changed:** `tools/serve.sh` uses `HOST` to look whether the port is taken, but doesn't pass it to the program, so `HOST=::1` changes nothing. `--help` says that Muse Glimmer's drafter takes about 1.9 GB, `run-muse-glimmer.sh` and `README.md` 1.7. `tools/build.sh`, `tools/dev.sh` and `tools/speed.sh` still don't make the folders in `logs/`.

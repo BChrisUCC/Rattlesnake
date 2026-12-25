@@ -16,6 +16,8 @@ python3 tools/probe/feasibility.py /tmp/qwen4.json qwen4
 tools/speed.sh qwen4|nemochonk|muse LABEL                     # the run scripts' settings, but contexts of 65,536 (Muse Glimmer 32,768) unless --ctx-size N follows. BIN= for another build
 tools/report.sh [qwen4|nemochonk|muse|all] [LABEL]             # a whole report with the run scripts' settings: medians, load, memory, heat and versions, against the report before, in logs/report/
 tools/score_calls.py bazel-bin/app/rattlenode MODEL.gguf      # the share of right tool calls on 33 tasks; or --server ADDRESS. --strict, --only NAME, --out FILE
+tools/settings.py qwen4|nemochonk|muse 'OPTIONS' 'OPTIONS'...  # compares settings with the run script's ('' is the script as it is). Needs the texts of tools/report.sh
+tools/timeline.sh LIMIT OUT.json PROGRAM ARGUMENTS...         # what the cards and the processor do, for ui.perfetto.dev. LAST=N keeps the last N seconds (5)
 tools/replay.py LOGFILE [--server ADDRESS] [--at-pace]         # sends the requests of a --log-prompts file again and compares
 /usr/local/cuda-12.9/bin/nvcc -O3 -std=c++17 -fmad=false -Wno-deprecated-gpu-targets -ccbin /usr/bin/g++-14 \
   -gencode arch=compute_60,code=sm_60 -gencode arch=compute_86,code=sm_86 -Iengine/gpu/shim \
@@ -60,11 +62,14 @@ echo hello | /mnt/Stuff/Engine/ref/bin/bazel run --distdir=/mnt/Stuff/Engine/ref
 ```sh
 tools/build.sh //engine/... //tests/...          # proves the crates and builds the test programs, exit 0 is the verdict
 tools/dev.sh //engine/kernels:kernels            # a quick proof trial of one crate, with no verdict
-tools/check_planted.sh                           # 19 planted bugs have to be refused (incl. 3 in engine/grammar). With a crate's name, only that crate's
-python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 90 Rattle/CUDA FFI calls
+tools/check_planted.sh                           # 30 planted bugs have to be refused. With a crate's name, only that crate's
+python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 92 Rattle/CUDA FFI calls
 python3 tools/check_docs.py                      # crate-table completeness, PROGRESS.md chronology, and cross-file markdown sync
 python3 tools/features_page.py OUT.html          # a page to search and filter from the tables of docs/FEATURES.md
 bazel-bin/tests/grammar/check                    # engine/grammar unit + negative/positive fuzz suite
+python3 tools/check_grammar.py bazel-bin/tests/grammar/check   # the same crate against Python's re and a small validator
+ref/.venv/bin/python tools/check_template.py bazel-bin/tests/template/check [--quick] [--seed N]   # engine/template against jinja2
+bazel-bin/tests/aids/trial DIR                   # the commands such as doctor and model, with files that it writes into DIR
 bazel-bin/tests/serve/tools                      # tool-call parser + json::parse_prefix unit + 10,000 random texts for each of the two parsers
 CUDA_VISIBLE_DEVICES= bazel-bin/tests/serve/beside  # /v1/embeddings, /api/embed and /v1/rerank of a running server, with models that only pretend
 PY=ref/.venv/bin/python
@@ -122,7 +127,7 @@ tools/gpu_profile.sh 21 150 250   # with //tests/cards:write built and a text as
 The kernels alone, on card 0 or 1 (`DEVICE`). `SPLIT` stores Q8_0 as the engine does. `CLOSE` allows that several vectors at once
 round differently (by 1e-6 of the products' sizes), which the 3060 Ti's Tensor Cores, the P100's kernels for many vectors and for Q6_K, and the kernel for one vector and Q4_K need. `RATTLE_TENSOR=0` turns those off, in
 the engine too. `RATTLE_TILES=0` turns the kernels for many vectors off, and `1` uses them for small matrices too, for tests.
-`RATTLE_OVERLAP=0` makes the two cards take turns. `RATTLE_GUESTS=0` leaves each of Muse Glimmer's blocks where it is also while many tokens are read, and with all blocks on the cards `RATTLE_GUESTS=N` lets card 0 do N of card 1's then (9). `RATTLE_PROFILE=1` prints where Muse Glimmer's time goes, also in its drafter, and how long each of Qwen4's guesses took. `RATTLE_DRAFTER_CARD=N` puts Muse Glimmer's drafter on another card than the last, and `RATTLE_DRAFT_WHOLE=1` checks all drafted tokens instead of only the likely ones. `SCORES=FILE` lets `tests/cards:write` save the scores, to compare two runs, and
+`RATTLE_OVERLAP=0` makes the two cards take turns. `RATTLE_GUESTS=0` leaves each of Muse Glimmer's blocks where it is also while many tokens are read, and with all blocks on the cards `RATTLE_GUESTS=N` lets card 0 do N of card 1's then (9). `RATTLE_PROFILE=1` prints where Muse Glimmer's time goes, also in its drafter, and how long each of Qwen4's guesses took. `RATTLE_BOTH=N` makes Muse Glimmer's drafter leave the cards from N tokens on, and `RATTLE_HANGS=N` counts a step as hung after N milliseconds instead of 5 minutes, both for tests. `RATTLE_DRAFTER_CARD=N` puts Muse Glimmer's drafter on another card than the last, and `RATTLE_DRAFT_WHOLE=1` checks all drafted tokens instead of only the likely ones. `SCORES=FILE` lets `tests/cards:write` save the scores, to compare two runs, and
 `BATCH` sets the batch of `tests/cards:check`:
 ```sh
 tools/build.sh //tests/gpu:rows //tests/gpu:experts
@@ -162,6 +167,12 @@ tools/capped.sh 57G python3 tools/fuzz_server.py bazel-bin/app/rattlenode MODEL-
 tools/capped.sh 28G python3 tools/check_server.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf --draft ngram --draft-k 4
 # Muse Glimmer with its drafter:
 tools/capped.sh 30G python3 tools/check_server.py bazel-bin/app/rattlenode MUSE.gguf --ctx-size 98304 --draft model --draft-model DFLASH.gguf
+tools/capped.sh 28G python3 tools/check_server.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf --draft model   # Qwen4's own drafter
+# Muse Glimmer's drafter lends its memory to long texts. BOTH=0 takes the real limit (about 20 minutes):
+tools/capped.sh 30G python3 tools/check_lending.py bazel-bin/app/rattlenode MUSE.gguf DFLASH.gguf [CONTEXT [OPTIONS]]
+# Settings for coding programs (context of 65,536 or more), and a model that doesn't fit, the watchdog and a hung step:
+tools/capped.sh 40G python3 tools/check_setup.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf --ctx-size 65536
+tools/capped.sh 40G python3 tools/check_steady.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf
 ```
 
 Requests for memory while writing, on the cards and on the CPU (should be 0):

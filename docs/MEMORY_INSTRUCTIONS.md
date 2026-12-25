@@ -84,20 +84,22 @@ So the same byte costs about 1 unit in card 0's memory, 1.3 in card 1's, 15 in R
 - Results: the same bits where the same processor does the same work. Where experts change places, the rounding changes, so use the accuracy gates instead.
 - Keep what gains 3% or more. Take the rest out again and write down the number, so that nobody tries it twice.
 
-## 6. Where it stands (2026-12-23)
+## 6. Where it stands (2026-12-24)
 
 - **Qwen4:** 94 to 97% of the experts that a token uses are on the cards. More room can give at most about 2 tok/s more. Its time is now in the cards' kernels.
 - **NemoChonk:** 59 to 61% (54 to 57% before experts came during card 1's turn), and more after some prompts. With far more room it wrote 49.9 instead of 46.0 tok/s, and elastic memory gives a good part of that.
   The rest is the processor reading experts from RAM. Smaller experts or faster RAM would help, not more copying.
 - **Both cards are flexible since the night of 2026-12-23** (`engine/cards/src/elastic.rt`). With a context of 262,144 a short chat has all experts of the P100's 17 blocks there with Qwen4, and
   2,660 instead of 2,061 with NemoChonk. With 65,536 nothing changes for Qwen4, since they had room before.
-- **Muse Glimmer:** wholly on the cards, up to a context of about 180,000 tokens. Memory management has nothing to give there.
-- **Open:** a saved list of the busiest experts would only speed up the first answers after a start.
+- **Muse Glimmer:** wholly on the cards, up to a context of about 180,000 tokens. With its drafter (`DRAFT=model`) and a long context, the drafter's matrices and the end of the
+  keys and values take turns in the same memory (`engine/cards/src/muse_glimmer_pass.rt`), else the output matrix would go to the processor.
+- **Tried on 2026-12-24, not built:** a saved list of the busiest experts would gain almost nothing (`docs/SPEEDUPS.md`).
 - **Qwen4's lookup table:** after loading, a thread on the slow cores reads it once, so that Linux keeps it in free memory (`RATTLE_TABLE_AHEAD=0` turns it
   off). A new text needs rows that no text before had: from the drive they cost about 14% of the writing speed, not the 4% that stood here before. That
   number came from texts that had been read before.
 - **Context:** the run scripts have had 262,144 tokens since the evening of 2026-12-23 (Muse Glimmer 163,840). The numbers in this section are from 65,536 (Muse Glimmer 32,768),
-  which `tools/speed.sh` still uses, so that they stay comparable. Add `--ctx-size 262144` to measure what the scripts do. What that costs is in `docs/BENCHMARKS.md`.
+  which `tools/speed.sh` still uses, so that they stay comparable. Add `--ctx-size 262144` for the scripts' context, and `--draft model --draft-k 2` for Qwen4's
+  drafts. `tools/report.sh` measures with all settings of the scripts. What that costs is in `docs/BENCHMARKS.md`.
 - **RAM:** experts of blocks that lie on the P100 as a whole have no second copy in RAM: with 65,536 tokens 8 GiB less for Qwen4 and NemoChonk each. With 262,144 the P100 has no
   room for all experts of its blocks, so RAM holds them all, and the plans are 19.1 and 45.4 GiB again.
 - **NemoChonk's copies:** the link to card 0 is free while card 1 works (6.5 of 22 ms a token). The experts for the next tokens are brought in then, up to 40,

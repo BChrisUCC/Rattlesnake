@@ -30,7 +30,7 @@ BUILD.bazel                   load("@rattle//bazel:rules.bzl", "rattle_binary")
 Our own module needs `MODULE.bazel` with `bazel_dep(name = "rattle")` and a `local_path_override` to the `rattle/`
 folder (`rattle/tests/outside`, our `MODULE.bazel`). C
 
-## Language, where it differs from Rust (`rattle/docs/GUIDE.md`) D, and C for `wrapping_add`, `#[derive(Drop)]` and `#![targets(..)]`
+## Language, where it differs from Rust (`rattle/docs/GUIDE.md`) D, and C for `wrapping_add`, `#[derive(Drop)]`, `#![targets(..)]` and `#![dialect(Rust)]`
 - `+ - * / % << >> a[i] as` are proof goals and have **no run-time check**. Use `wrapping_add` and the like to opt out.
 - `f32`/`f64` operators must be proved not to give NaN. Use `MaybeNan<f32>` or `Simd` where NaN may occur.
 - Types are linear by default. Write `#[derive(Drop)]`, or `T: Drop` on a parameter.
@@ -92,7 +92,7 @@ induction over lists with its recursive call given to `omega`. The checker is
 - `?name` is a hole. `_` is not.
 - Exit 3 (a limit) says nothing against the text.
 
-## SIMD (`rattle/library/core/src/simd`) D, and C for `from_slice`, `mul_add`, `reduce_sum`, `swizzle_dyn`, `load_or` and `simd_eq`
+## SIMD (`rattle/library/core/src/simd`) D, and C for `from_slice`, `splat`, `to_array`, `cast`, `mul_add`, `reduce_sum`, `swizzle_dyn`, `load_or` and `simd_eq`
 `use core::simd::prelude::*;` gives `Simd<T, N>` with N a power of two up to 64, such as `u8x16`.
 `from_slice`, `splat`, `to_array`, `swizzle`, `swizzle_dyn`, `simd_eq`, `to_bitmask`, `cast`, `mul_add`,
 `reduce_sum`, `sqrt`, `exp`, `ln`, `load_or`, `gather_or`. Integer lanes wrap and float lanes may be NaN, with no goals.

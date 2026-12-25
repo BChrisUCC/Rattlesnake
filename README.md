@@ -46,8 +46,9 @@ The answer goes to standard output, the model's thoughts and the speeds to stand
 important ones are `--backend auto|cuda|cpu`, `--gpu N` for one card only, `--ctx-size`, `--ram-gib` and `--think`.
 
 Commands that need no server: `rattlenode doctor [MODEL.gguf]` checks whether this computer is ready, `cards` lists the graphics cards, `model MODEL.gguf` describes a file,
-`check MODEL.gguf` looks for broken numbers in all weights, `setup PROGRAM` prints the settings of a coding program for this server, `service [options]` prints a systemd unit, and
+`check MODEL.gguf` looks for broken numbers in all weights, `setup PROGRAM [ADDRESS [NAME]]` prints the settings of a coding program for this server, `service [options]` prints a systemd unit, and
 `completion bash|zsh|fish` a script for the shell. They only print, and change nothing.
+`setup` asks the server for its longest text if one runs (else `--ctx-size N`), and `setup PROGRAM --check` tries a running server with a question, a tool call and a stream.
 
 Newer options:
 
@@ -94,6 +95,7 @@ If 15 GB more are free, Qwen4 also reads its lookup table once after the start, 
 ./run-nemochonk.sh
 ./run-muse-glimmer.sh
 ```
+The scripts look for the files where they are on the author's computer. `QWEN4=FILE`, `NEMOCHONK=FILE` and `MUSE_GLIMMER=FILE` before the script's name give another place (the first file of two).
 Run one at a time, since each takes both cards. It is ready once it prints `listening`. Ctrl+C or SIGTERM stops it: running answers may finish for `--end-after` seconds (30), and a second signal ends it at once.
 
 | | |
@@ -246,7 +248,7 @@ max_tokens = 200
 rattlenode --models models.ini --unload-after 600
 curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{"model": "brief", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
-Only `--host`, `--port`, `--api-key-file`, `--end-with-stdin` and `--unload-after` go with `--models`. A request loads the model that it names. One model is loaded at a time,
+Only `--host`, `--port`, `--api-key-file`, `--end-with-stdin`, `--unload-after`, `--log-level`, `--log-file` and `--crash-folder` go with `--models`. A request loads the model that it names. One model is loaded at a time,
 each in a program of its own, so that everything it took is free when it ends. Requests wait in one line, and a change waits until the running answers are finished.
 `GET /models` shows the states, and `POST /models/load` and `/models/unload` (`{"model": "muse"}`) change them.
 
