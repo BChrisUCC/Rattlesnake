@@ -21,9 +21,10 @@ fi
 
 [ -x "$program" ] || { echo "The program isn't built yet. Build it with: cd $here && tools/build.sh //app:rattlenode" >&2; exit 1; }
 [ -r "$MODEL" ] || { echo "The model file is missing: $MODEL" >&2; exit 1; }
+# HOST=0.0.0.0 lets other computers use the server. Give it a key then, see SECURITY.md.
 host=${HOST:-127.0.0.1}
-check_host=$host
-[ "$check_host" = "::1" ] || [ "$check_host" = "0.0.0.0" ] && check_host=127.0.0.1
+case $host in 0.0.0.0) check_host=127.0.0.1 ;; ::) check_host=::1 ;; *) check_host=$host ;; esac
+case $check_host in *:*) shown_host="[$check_host]" ;; *) shown_host=$check_host ;; esac
 if (exec 3<>"/dev/tcp/$check_host/$port") 2>/dev/null; then
     echo "Something already answers on port $port, maybe the other model. Stop it first, or choose another port: PORT=8081 $0" >&2
     exit 1
@@ -35,7 +36,7 @@ busy=$(nvidia-smi --query-compute-apps=name,used_memory --format=csv,noheader 2>
 cat >&2 <<END
 Loading $NAME. It takes a minute or two. Questions asked before that wait.
 
-  Address for Unsloth   http://127.0.0.1:$port/v1
+  Address for Unsloth   http://$shown_host:$port/v1
   Model name            $NAME
   API key               none, leave it empty
   Longest chat          $context tokens
@@ -48,4 +49,4 @@ Loading $NAME. It takes a minute or two. Questions asked before that wait.
 Ctrl+C stops it.
 
 END
-exec "$program" -m "$MODEL" --serve --port "$port" --ctx-size "$context" --cache-gib "$cache" --batch-size "$batch" --threads "$threads" --cores all-fast --draft "$draft" --draft-k "$draft_k" "${drafter[@]}" "${disk[@]}" "$@"
+exec "$program" -m "$MODEL" --serve --host "$host" --port "$port" --ctx-size "$context" --cache-gib "$cache" --batch-size "$batch" --threads "$threads" --cores all-fast --draft "$draft" --draft-k "$draft_k" "${drafter[@]}" "${disk[@]}" "$@"
