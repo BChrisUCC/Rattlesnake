@@ -9,6 +9,7 @@ mod short;
 
 use reuse::{Disk, Memory, Out, Reader, Saved, Wishes};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const ROOM: usize = 60000;
@@ -39,6 +40,9 @@ fn expected(tokens: &[u32]) -> Vec<f32> {
     vec![(state >> 44) as f32, (sum >> 44) as f32]
 }
 
+/// While it is set, no copy gets to the disk.
+static HOLDS: AtomicBool = AtomicBool::new(false);
+
 struct State(usize, u64);
 struct Rows(Vec<u64>);
 
@@ -59,7 +63,10 @@ impl Saved for State {
 
 impl Saved for Rows {
     fn lengths(&self) -> Vec<usize> { vec![self.0.len() * 8] }
-    fn write(&self, out: &mut Out) -> std::io::Result<()> { out.bytes(&bytes_of(&self.0)) }
+    fn write(&self, out: &mut Out) -> std::io::Result<()> {
+        while HOLDS.load(Ordering::Relaxed) { std::thread::sleep(Duration::from_millis(1)); }
+        out.bytes(&bytes_of(&self.0))
+    }
     fn rebuild(tokens: usize, _: &[u64], parts: Vec<Vec<u8>>) -> Option<Rows> {
         assert!(parts.len() == 1 && parts[0].len() == tokens * 8);
         Some(Rows(words_of(&parts[0])))

@@ -2,7 +2,8 @@
 #![dialect(Rust)]
 //! Unit and fuzz tests for tool-call parsing and `json::parse_prefix`.
 
-use serve::{ParamKind, ToolSpec, parse_nemochonk_tool_with_trailing, parse_qwen4_tool_with_specs};
+use serve::{Noted, Output, ParamKind, Piece, Speaker, ToolSpec, parse_nemochonk_tool_with_trailing, parse_qwen4_tool_with_specs};
+use std::time::Duration;
 
 struct Rng(u64);
 impl Rng {
@@ -28,6 +29,74 @@ fn assert_eq_str(name: &str, got: &str, want: &str) {
     if got != want {
         fail(&format!("{name}: got {got:?}, want {want:?}"));
     }
+}
+
+/// The head of a model file with nothing but Muse Glimmer's marks, single bytes, and these further words. Gives their numbers too.
+fn glimmer(more: &[&[u8]]) -> (Vec<u8>, Vec<u32>) {
+    let mut spare = 256u32;
+    let shown: Vec<String> = (0..256u32).map(|byte| {
+        let code = if matches!(byte, 33..=126 | 161..=172 | 174..=255) { byte } else { spare += 1; spare - 1 };
+        char::from_u32(code).unwrap().to_string()
+    }).collect();
+    let mut words = shown.clone();
+    let mut numbers = Vec::new();
+    for own in more {
+        let word: String = own.iter().map(|&byte| shown[byte as usize].as_str()).collect();
+        let at = words.iter().position(|other| *other == word).unwrap_or(words.len());
+        if at == words.len() { words.push(word); }
+        numbers.push(at as u32);
+    }
+    let plain = words.len();
+    words.extend(["<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"].map(String::from));
+    let text = |out: &mut Vec<u8>, own: &str| {
+        out.extend_from_slice(&(own.len() as u64).to_le_bytes());
+        out.extend_from_slice(own.as_bytes());
+    };
+    let mut out = b"GGUF".to_vec();
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&6u64.to_le_bytes());
+    for (key, own) in [("general.architecture", "muse-glimmer"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "inkling2")] {
+        text(&mut out, key);
+        out.extend_from_slice(&8u32.to_le_bytes());
+        text(&mut out, own);
+    }
+    let list = |out: &mut Vec<u8>, key: &str, kind: u32, count: usize| {
+        text(out, key);
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&(count as u64).to_le_bytes());
+    };
+    list(&mut out, "tokenizer.ggml.tokens", 8, words.len());
+    for word in &words { text(&mut out, word); }
+    list(&mut out, "tokenizer.ggml.token_type", 5, words.len());
+    for at in 0..words.len() { out.extend_from_slice(&(if at < plain { 1i32 } else { 3 }).to_le_bytes()); }
+    list(&mut out, "tokenizer.ggml.merges", 8, 0);
+    out.resize(out.len().next_multiple_of(32), 0);
+    (out, numbers)
+}
+
+/// The text and the calls' arguments of an answer by Muse Glimmer whose tokens have `width` bytes.
+fn spoken(answer: &str, width: usize) -> (String, Vec<String>) {
+    let (head, tokens) = glimmer(&answer.as_bytes().chunks(width).collect::<Vec<_>>());
+    let size = head.len() as u64;
+    let Ok(file) = gguf::parse(head, size) else { fail("the small model file can't be read") };
+    let Some(speaker) = Speaker::new(&file, 64) else { fail("the small model file isn't enough") };
+    let specs = vec![ToolSpec { name: String::from("write"), strict: false, params: vec![(String::from("body"), ParamKind::String)] }];
+    let mut output = Output::new(&speaker, Vec::new(), false, true, specs, true, "t");
+    output.continues();
+    let mut pieces = Vec::new();
+    for token in tokens { pieces.extend(output.push(token)); }
+    pieces.extend(output.finish());
+    let (mut text, mut calls) = (String::new(), Vec::new());
+    for piece in pieces {
+        match piece {
+            Piece::Text(own) => text.push_str(&own),
+            Piece::ToolArgsDelta { delta, .. } => calls.push(delta),
+            _ => {}
+        }
+    }
+    (text, calls)
 }
 
 fn main() {
@@ -150,6 +219,32 @@ fn main() {
             }
             n_ok += 1;
         }
+    }
+
+    // 5. Muse Glimmer: the mark for the end of all calls can be a part of a parameter's text, wherever the tokens are cut.
+    let one = |body: &str, end: &str| format!("Hi <atem:function_calls>\n<atem:invoke name=\"write\">\n<atem:parameter name=\"body\">{body}</atem:parameter>\n{end}</atem:function_calls> bye");
+    for width in [1, 2, 3, 7, 16, 40, 1000] {
+        let (text, calls) = spoken(&one("a </atem:function_calls> b", "</atem:invoke>\n"), width);
+        assert_eq_str("glimmer text", &text, "Hi  bye");
+        assert_eq_str("glimmer args", &calls.join("|"), "{\"body\":\"a </atem:function_calls> b\"}");
+        // A call that lacks its own end isn't one, and what comes after all calls is still told.
+        let (text, calls) = spoken(&one("a", ""), width);
+        assert_eq_str("glimmer text after a broken call", &text, "Hi  bye");
+        assert_eq_str("glimmer broken call", &calls.join("|"), "");
+    }
+
+    // 6. The log's times of two answers, the first of which a stop string ended, so that the model told no times of it.
+    let mut noted = Noted {
+        form: "chat", prompts: Vec::new(), answers: Vec::new(), read: 0, known: 0, came: Duration::from_secs(0), path: String::new(), body: Vec::new(),
+        waited: 0.0, reading: 0.0, writing: 0.0, was_read: false, was_timed: false, writes_since: None,
+    };
+    noted.wrote(5.0, 1.0);
+    std::thread::sleep(Duration::from_millis(30));
+    noted.cut();
+    noted.wrote(6.0, 1.0);
+    noted.ended(0.25, 2.0);
+    if noted.waited != 1.0 || noted.reading != 4.25 || noted.writing < 2.03 || noted.writing > 3.0 || noted.writes_since.is_some() {
+        fail(&format!("times: waited {}, read {}, wrote {}", noted.waited, noted.reading, noted.writing));
     }
 
     println!("ok: all tool parser tests pass (fuzz accepted qwen4={q_ok}, nemochonk={n_ok})");
