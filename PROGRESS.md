@@ -135,6 +135,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - `tools/report.sh all`: the first full speed report.
 - `tools/settings.py` for each model: batch size, threads and draft length. Another batch size for Qwen4 needs its accuracy check, as its top token is at 99.02%.
 - `tools/timeline.sh` with Muse Glimmer and Qwen4.
+- `tools/check_server.py` with Qwen4 and with Muse Glimmer (`RATTLE_BOTH=2048`), as a last look at the whole branch. It was stopped before it began, when the conversion started to use the P100.
 - NemoChonk with `check_tools.py` and `score_calls.py`, which needs about 51 GiB of free RAM.
 - Short requests before a long one: whether any wait shows only in daily use (`rattlenode_wait_seconds`). There is no record of that yet, so nothing was built.
 
@@ -1019,4 +1020,8 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
 - **Terminal:** `rattlenode chat` talks with a running server, with a line editor and `/back`.
 - **Muse Glimmer's drafter with long contexts:** with more than about 100,000 tokens allowed, the output matrix (755 MiB) no longer fitted beside the drafter and went to the processor. Now the drafter's matrices and the end of the keys and values take turns in the same memory:
   with 163,840 tokens allowed, both are there up to 83,968 tokens. The drafter leaves in about 30 ms and comes back in about 0.8 s. `tools/check_lending.py` with the limit lowered to 4,096 (`RATTLE_BOTH`): 12 of 12 answers as without drafts.
+- **Checks with a model:** `check_tools.py` with Muse Glimmer all ok. With Qwen4 all but one, whose condition was wrong (it wanted the thoughts unchanged, and the closing sentence comes after them), not run again. With Qwen4 `check_steady.py`, `check_watch.py`, `check_terminal.py` (35 checks) all ok,
+  6 of 6 requests replayed with the same text, and `rattlenode chat` with a running server.
+- **Share of right tool calls** (33 tasks, tools without `strict`, temperature 0): Qwen4 15, with no call that couldn't be read. Most of its others are commands (`ls`, `sed`, `grep`) in place of the tool made for it. Muse Glimmer 30 before this branch, and with it the same 24 of the first 27, with the same 3 wrong.
+  The last 6 weren't repeated with the last rules, and were right with the rules before. So holding its calls neither helped nor harmed in these tasks.
 - **Traps:** with `--draft-model`, `--draft model` is needed too. A helper's test on port 8099 reached another test's server. `ananicy` sets a program's priority back after `nice`.
