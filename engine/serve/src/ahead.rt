@@ -1,0 +1,67 @@
+#![dialect(Rust)]
+//! What the next prompt of a chat will begin with. Qwen4's format leaves out the thoughts before the user's last message, so what was written
+//! since then is read again with the next one. With `RATTLE_AHEAD=1`, that happens after the answer, while nobody asks for anything.
+
+use crate::speaker::Speaker;
+use chat::{Effort, Message, Role};
+use json::Value;
+use reuse::{Wishes, common};
+
+/// A chat whose next prompt will differ from what the model has read.
+#[derive(Clone)]
+pub struct Follows {
+    messages: Vec<Message>,
+    tools: Vec<String>,
+    effort: Effort,
+    more: Option<Value>,
+    /// So many tokens of the prompt will stay as they are.
+    pub stays: usize,
+    /// Where the last message begins, if it is the user's. What isn't known before that is read again.
+    pub begins: Option<usize>,
+}
+
+/// Tokens to read while there is nothing else to do.
+pub struct Ahead {
+    pub tokens: Vec<u32>,
+    /// So many of them the model has read already, if its text is still that of this chat.
+    pub stays: usize,
+    pub wishes: Wishes,
+}
+
+/// `RATTLE_AHEAD`: 1 reads ahead, and `log` only tells how much is read again.
+pub fn is_on() -> bool { std::env::var("RATTLE_AHEAD").as_deref() == Ok("1") }
+pub fn is_told() -> bool { is_on() || std::env::var("RATTLE_AHEAD").as_deref() == Ok("log") }
+
+fn message(role: Role, text: &str) -> Message {
+    Message { role, content: vec![String::from(text)], pictures: Vec::new(), reasoning: String::new(), calls: Vec::new(), call_id: None }
+}
+
+impl Follows {
+    /// For a prompt that was made of these messages. Nothing if it can't be told.
+    pub fn new(speaker: &Speaker, messages: Vec<Message>, tools: Vec<String>, effort: Effort, more: Option<Value>, prompt: &[u32]) -> Option<Follows> {
+        let mut own = Follows { messages, tools, effort, more, stays: 0, begins: None };
+        if let Some(last) = own.messages.pop() {
+            if last.role == Role::User {
+                // Another message, which begins with another token.
+                let other = if last.content.concat().starts_with('0') { "a" } else { "0" };
+                own.begins = Some(common(&own.with(speaker, &[message(Role::User, other)])?, prompt));
+            }
+            own.messages.push(last);
+        }
+        own.stays = common(&own.with(speaker, &[message(Role::Assistant, "0"), message(Role::User, "0")])?, prompt);
+        Some(own)
+    }
+
+    fn with(&self, speaker: &Speaker, more: &[Message]) -> Option<Vec<u32>> {
+        let all = [&self.messages[..], more].concat();
+        speaker.conversation(&all, &self.tools, self.effort, false, self.more.as_ref()).ok()
+    }
+
+    /// The start of every prompt that goes on after this answer: what two different messages have in common.
+    pub fn after(&self, speaker: &Speaker, answer: &str, wishes: &Wishes) -> Option<Ahead> {
+        let next = |text: &str| self.with(speaker, &[message(Role::Assistant, answer), message(Role::User, text)]);
+        let mut tokens = next("0")?;
+        tokens.truncate(common(&tokens, &next("a")?));
+        Some(Ahead { tokens, stays: self.stays, wishes: Wishes { keep: None, stays: None, ..*wishes } })
+    }
+}

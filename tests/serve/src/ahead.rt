@@ -1,0 +1,55 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! `RATTLE_AHEAD=log ahead QWEN4.gguf [MORE SHARDS]`: whether what is read after an answer is how the chat's next prompt begins. Reads the vocabulary only.
+
+use serve::{Ask, Form, Speaker, Store, Wishes, quoted, understand};
+use shards::Files;
+
+fn fail(message: &str) -> ! {
+    eprintln!("FAILED: {message}");
+    std::process::exit(1)
+}
+
+fn main() {
+    let paths: Vec<String> = std::env::args().skip(1).collect();
+    let Ok(files) = Files::open(&paths) else { fail("the model can't be opened") };
+    let Some(speaker) = Speaker::new(files.header(), 65536) else { fail("an unknown model") };
+    let ask = |messages: &[String], more: &str| -> Ask {
+        let body = format!("{{\"messages\":[{}],\"tools\":[{{\"type\":\"function\",\"function\":{{\"name\":\"look\",\"parameters\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}}}}}}}}}}]{more}}}", messages.join(","));
+        understand(Form::Chat, body.as_bytes(), &speaker, &Store::new(0)).unwrap_or_else(|error| fail(&error))
+    };
+    let user = |text: &str| format!("{{\"role\":\"user\",\"content\":{}}}", quoted(text));
+    let answer = |text: &str| format!("{{\"role\":\"assistant\",\"reasoning_content\":\"Let me think.\\nYes.\",\"content\":{}}}", quoted(text));
+    let call = String::from("{\"role\":\"assistant\",\"reasoning_content\":\"I have to look.\",\"content\":\"\",\"tool_calls\":[{\"id\":\"a1\",\"type\":\"function\",\"function\":{\"name\":\"look\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}}]}");
+    let result = String::from("{\"role\":\"tool\",\"tool_call_id\":\"a1\",\"content\":\"Buy milk.\"}");
+    let system = String::from("{\"role\":\"system\",\"content\":\"Be brief.\"}");
+    let chats: [(&str, Vec<String>); 4] = [
+        ("one question", vec![user("Hello, who are you?")]),
+        ("a second question", vec![system.clone(), user("Hello"), answer("Hi."), user("0 or 1?")]),
+        ("after a call", vec![user("What is in notes.txt?"), call.clone(), result.clone()]),
+        ("after two calls", vec![system, user("Hello"), answer("Hi."), user("And notes.txt?"), call.clone(), result.clone(), call, result]),
+    ];
+    for (what, chat) in &chats {
+        let now = ask(chat, "");
+        let prompt = &now.prompts[0].0;
+        let Some(follows) = &now.follows else { fail(&format!("{what}: nothing to read ahead")) };
+        // The first answer after the last question is where the thoughts begin that go.
+        let first = chat.iter().rposition(|message| message.contains("\"user\"")).unwrap() + 1;
+        if follows.stays != ask(&chat[..first], "").prompts[0].0.len() { fail(&format!("{what}: {} of {} tokens stay", follows.stays, prompt.len())); }
+        for said in ["Milk.", "\n\n```rust\nfn main() {}\n```\n", "  Zwölf 🥛 <b>&amp;</b>  \n", "a"] {
+            let Some(ahead) = follows.after(&speaker, said, &Wishes::default()) else { fail(&format!("{what}: no tokens")) };
+            for next in ["0", "a", " And then?\n", "Thanks! 你好"] {
+                let whole = ask(&[&chat[..], &[answer(said), user(next)]].concat(), "");
+                let (tokens, begins) = (&whole.prompts[0].0, whole.follows.as_ref().and_then(|own| own.begins));
+                if !tokens.starts_with(&ahead.tokens) { fail(&format!("{what}, {said:?}, {next:?}: the next prompt begins with other tokens")); }
+                let mut rest = Vec::new();
+                speaker.tokenizer.encode(next, false, &mut rest);
+                if !tokens[ahead.tokens.len()..].starts_with(&rest) { fail(&format!("{what}, {said:?}, {next:?}: not all is read ahead")); }
+                if begins.is_none_or(|begins| begins < ahead.tokens.len() || begins > ahead.tokens.len() + 1) { fail(&format!("{what}: the new message begins at {begins:?}, not {}", ahead.tokens.len())); }
+            }
+        }
+        println!("ok     {what}: {} of {} tokens stay", follows.stays, prompt.len());
+    }
+    if ask(&chats[0].1, ",\"preserve_thinking\":true").follows.is_some() { fail("thoughts that are kept don't have to be read again"); }
+    println!("ok     nothing with thoughts that are kept");
+}

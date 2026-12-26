@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 //! The server. Each connection has a thread and brings one request.
 
+use crate::ahead;
 use crate::api::{Aside, Ask, Form, failure, field, quoted, string, understand, write_json};
 use crate::embed::{self, Fault};
 use crate::limits::Limits;
@@ -13,6 +14,7 @@ use crate::run::{End, Event, Job, Numbers, Scored, TextsAsk, Times, Work};
 use crate::responses::Story;
 use crate::speaker::{Family, Speaker};
 use crate::watching::{Doing, Noted, Watch, experts};
+use reuse::Wishes;
 use sampling::Chance;
 use http::{Head, Read as Request, bytes_of, is_local, is_word, read};
 use std::collections::VecDeque;
@@ -1313,7 +1315,7 @@ fn one(
     let mut ends = shared.speaker.ends.clone();
     if ask.wanted.endless { ends.clear(); }
     let job = Job {
-        wishes: ask.wishes, constraint, nudges: ask.nudges.clone(), chances: ask.chances.or(if competes { Some(0) } else { None }), drawn_chances: ask.drawn_chances,
+        wishes: Wishes { stays: ask.follows.as_ref().map(|own| own.stays), ..ask.wishes }, constraint, nudges: ask.nudges.clone(), chances: ask.chances.or(if competes { Some(0) } else { None }), drawn_chances: ask.drawn_chances,
         thought_settings: ask.thought_settings, extra: ask.extra.clone(), limits, seen: ask.seen.clone(), scored: if is_first { ask.scored } else { None }, tells: true,
         ..Job::new(tokens.to_vec(), ask.settings, seed, most, ends, events)
     };
@@ -1339,7 +1341,7 @@ fn one(
     let prompt = if ask.echoes { text_of(&shared.speaker, &tokens[marks..], &ask.wanted.begins) } else { String::new() };
     let mut told: Vec<Scored> = Vec::new();
     let (mut worth, mut own_tokens, mut begun) = (0.0f64, Vec::new(), Instant::now());
-    let mut thoughts = 0;
+    let (mut thoughts, mut said) = (0, String::new());
     let (mut written, mut pieces, mut end, mut saw_tool_call) = (0, Vec::new(), End::Full, false);
     let mut chances = ask.chances.map(|_| Chances { speaker: &shared.speaker, form: ask.form, waiting: VecDeque::new(), came: prompt.len(), given: prompt.len() + ask.wanted.begins.len(), ready: Vec::new() });
     let mut thought_chances = ask.chances.filter(|_| ask.thought_chances).map(|_| Chances { speaker: &shared.speaker, form: ask.form, waiting: VecDeque::new(), came: 0, given: 0, ready: Vec::new() });
@@ -1388,6 +1390,9 @@ fn one(
             }
             Event::Known(known) => {
                 running.begin(shared);
+                if let Some(begins) = ask.follows.as_ref().and_then(|own| own.begins).filter(|_| is_first) {
+                    watch::info(&format!("{} tokens from before the new message were read again", begins.saturating_sub(known)));
+                }
                 if let Some(noted) = &mut teller.noted { noted.wrote(running.since.elapsed().as_secs_f64(), running.waited.load(Ordering::Relaxed) as f64 / 1e3); }
                 // The last batch isn't told as read by itself.
                 shared.watch.read.fetch_add(tokens.len().saturating_sub(known).saturating_sub(counted) as u64, Ordering::Relaxed);
@@ -1458,6 +1463,9 @@ fn one(
         if new.iter().any(|piece| matches!(piece, Piece::ToolStart { .. })) {
             saw_tool_call = true;
         }
+        if ask.follows.is_some() {
+            for piece in &new { if let Piece::Text(text) = piece { said.push_str(text); } }
+        }
         if ask.streams || ask.form == Form::Responses {
             for piece in &new {
                 let own = match (&mut chances, piece) {
@@ -1489,6 +1497,16 @@ fn one(
         }
     }
     drop(heard);
+    if let Some(follows) = ask.follows.as_ref().filter(|_| ahead::is_on() && ask.wishes.reuses && ask.tries == 1) {
+        // After a call, the next message is its result, and the thoughts stay.
+        if end == End::Finished && is_timed && !saw_tool_call && output.stopped.is_none() {
+            let (follows, speaker, jobs, wishes) = (follows.clone(), shared.speaker.clone(), jobs.clone(), ask.wishes);
+            // By itself, so that the client doesn't wait for it.
+            let _ = std::thread::Builder::new().spawn(move || {
+                if let Some(ahead) = follows.after(&speaker, &said, &wishes) { let _ = jobs.send(Work::Ahead(ahead)); }
+            });
+        }
+    }
     if !is_timed {
         // The end was found here, before the model knew of it.
         (teller.times.written, teller.times.writing) = (earlier.written + written, earlier.writing + begun.elapsed().as_secs_f64());

@@ -54,6 +54,8 @@ Ordered by value for the work. Sketches for unbuilt items are **not compiled or 
 | 47 | Own kernels for Q2_K, Q3_K, Q5_K, IQ4_XS and IQ1 to IQ3 instead of one general kernel | Reading and writing with files in these formats | Large | **Done** (2026-12-24: Muse Glimmer in Q3_K_S reads at 269.8 instead of 111.2 tok/s and writes at 19.7 instead of 9.8). `docs/KERNEL_PLAN.md`, section 0d |
 | 48 | Large pictures: 32 queries share the keys in attention, and Tensor Cores for BF16 and F16 matrices | The first word after a picture | Medium | **Done** (2026-12-24, 896x896 on the 3060 Ti: NemoChonk 8.7 → 2.4 s, Muse Glimmer 5.9 → 2.6, Qwen4 2.1 → 0.7). `docs/KERNEL_PLAN.md`, section 0e |
 | 49 | NemoChonk's outer matrices lie column by column in RAM, so the processor skips inner values that are zero | Writing with NemoChonk | Medium | **Built, off by default, not yet run on the model** (2026-12-25, `RATTLE_TURN=1`). See "Zeros in NemoChonk's experts" |
+| 50 | After an answer, Qwen4 reads the last turn again without its thoughts, before the next message comes | The first token after a new message, most of all after many calls of tools | Small | **Built, off by default, not yet run on the model** (2026-12-25, `RATTLE_AHEAD=1`). See "The next prompt, read ahead" |
+| 51 | Drafts from earlier text keep their place where the copy differs, and use a changed name from then on | Giving back changed files, with `--draft ngram` or a drafter | Small | **Built, off by default, not yet run on a model** (2026-12-25, `RATTLE_FOLLOW=1`): 10 to 26% fewer passes for files with a changed name, played without a model. See "Drafts that follow changes" |
 
 **Note (2026-12-23):** sections 1 to 5 are the sketches of 2026-12-19, from before the work. The table says what became of each: 1, 3, 4 and 5 are built. 2 was dropped at first, and built on 2026-12-24 with the models' own drafters.
 
@@ -325,3 +327,27 @@ The owner wants drafting for all models in the plan since 2026-12-24. This is th
 - **Loading:** turning ran at 1.3 GB/s on one thread beside the video conversion. Up to 22 GiB on 8 threads would be 2 to 3 s more.
 - **To decide:** `tools/check_zeros.sh` (about ten minutes, idle computer). Keep it if it writes at least 3% faster. Then run `RATTLE_TURN=1 tools/check_generation_nemo.sh`, since products round differently, and make it the default. The shares of work between processor and card (`fetched_of`, `divide` in `engine/cards/src/cached.rt`) were measured with the slower processor, so try them again.
 - **Later, if it pays:** the 3060 Ti's kernels could skip the same columns.
+
+## The next prompt, read ahead (2026-12-25)
+**Built, off by default, not yet run on the model** (`RATTLE_AHEAD=1`, `engine/serve/src/ahead.rt`, `Memory::read_ahead` in `engine/reuse`). `RATTLE_AHEAD=log` only logs how many tokens each new message has read again.
+- **Why:** Qwen4's format leaves out the thoughts before the user's last message. So with each new message, all that was written since the one before is read again, with the results of tools. Estimate: about 1 s after a usual answer, up to 30 to 60 s after long work with tools.
+- **How:** after an answer without a call, the server makes the tokens that every next prompt begins with: what two different next messages have in common. The model's thread reads them in parts of 512 tokens and looks for new work before each. A request waits for one part at most, and what was read until then stays.
+  Nothing is read if the model has another chat's text by then, or already the next message.
+- **The mark to go back to:** a chat has at most 8 marks, and the one before the first thought could go during long work with tools. With the setting on (or `log`) it stays.
+- **Not for:** chats with pictures, `preserve_thinking`, answers that a limit or a stop text ended, and the other two models, whose formats keep the thoughts.
+- **Costs:** the request's chat is made into tokens three times instead of once. The cards work for a moment after each answer. A program that asks something else right after each answer, such as a title, stops the reading ahead, and it isn't begun again.
+- **To decide:** `tools/check_ahead.py PROGRAM QWEN4`. First look at the log of real chats: if a new message seldom has more than 1,000 tokens read again, it isn't worth it.
+
+## Drafts that follow changes (2026-12-25)
+**Built, off by default, not yet run on a model** (`RATTLE_FOLLOW=1`, `Follower` in `engine/serve/src/lookup.rt`).
+- `Lookup` loses its place at each token that differs, and needs 3 or 8 equal ones to find it again. `Follower` remembers the place, looks for the next two equal tokens within 24 on each side, and goes on there. What stood between, up to 8 tokens on each side, is a changed name from then on, until the old one stays somewhere.
+- Played without a model (`tests/serve:lookup`, Qwen4's vocabulary, all passes of a group together, beside a video conversion). 40 files of this repository with one name changed or four lines put in, and 31 with their real last change:
+
+| | `ngram`, 3 equal tokens (Qwen4) | `ngram`, 8 equal tokens | Beside a drafter, 8 equal tokens |
+|---|---|---|---|
+| A changed name | 37,055 → 33,413 passes (-10%) | 41,500 → 33,520 (-19%) | 32,627 → 24,158 (-26%) |
+| Lines put in | 34,760 → 34,227 (-2%) | 35,832 → 35,065 (-2%) | 26,436 → 25,622 (-3%) |
+| Real changes | 35,576 → 34,612 (-3%) | 38,134 → 35,949 (-6%) | 29,963 → 27,677 (-8%) |
+
+- "Beside a drafter" counts only the drafts from the text. The drafter helps in the same places, so the gain there is smaller. A search takes 0.5 to 1.3 us instead of 0.3 to 0.6.
+- **To decide:** `tools/check_ahead.py` too, which has Qwen4 change two names in a file. The answers have to be the same.

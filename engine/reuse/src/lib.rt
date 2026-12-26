@@ -36,6 +36,9 @@ const PARTS: usize = 1024;
 /// where the first two part would come too late for it.
 const STEPS: usize = 256;
 
+/// So many tokens are read at once while nobody asks for anything, since a request has to wait for them.
+const AHEAD: usize = 512;
+
 /// A model with the one text that it has read.
 pub trait Reader {
     type Mark: Saved;
@@ -84,10 +87,12 @@ pub struct Wishes {
     pub keep: Option<u64>,
     /// Texts with a lower number go first. A text has the highest one of the requests that went on with it.
     pub priority: i32,
+    /// The next prompt will go back to about so many tokens, so the last mark before that stays.
+    pub stays: Option<usize>,
 }
 
 impl Default for Wishes {
-    fn default() -> Wishes { Wishes { reuses: true, salt: Salt::none(), keep: None, priority: 0 } }
+    fn default() -> Wishes { Wishes { reuses: true, salt: Salt::none(), keep: None, priority: 0, stays: None } }
 }
 
 /// Which text goes first when room is short, of those that aren't marked to be kept and have the same priority.
@@ -170,6 +175,8 @@ pub struct Memory<R: Reader> {
     tokens: Vec<u32>,
     places: Vec<Arc<Place<R::Mark>>>,
     about: About,
+    /// As the last request wished it.
+    stays: Option<usize>,
     /// The one that was used last is at the end.
     texts: Vec<Text<R>>,
     /// The most tokens of a text.
@@ -199,18 +206,19 @@ pub fn common(a: &[u32], b: &[u32]) -> usize {
 /// Whether a prompt can go on from a place. At its end, the scores have to be there.
 fn can_go_on(tokens: usize, has_scores: bool, common: usize, prompt: usize) -> bool { tokens <= common && (tokens < prompt || has_scores) }
 
-/// Leaves one mark out if there can't be another one, at `end`: the one that leaves the smallest gap.
-fn thin<M>(places: &mut Vec<Arc<Place<M>>>, end: usize) {
+/// Leaves one mark out if there can't be another one, at `end`: the one that leaves the smallest gap. The last one up to `stays` stays.
+fn thin<M>(places: &mut Vec<Arc<Place<M>>>, end: usize, stays: Option<usize>) {
     if places.len() < MOST { return; }
     let gap = |at: usize| {
         let before = if at == 0 { 0 } else { places[at - 1].tokens };
         (if at + 1 < places.len() { places[at + 1].tokens } else { end }) - before
     };
-    let mut least = 0;
-    for at in 1..places.len() {
-        if gap(at) < gap(least) { least = at; }
+    let held = stays.and_then(|stays| places.iter().rposition(|place| place.tokens <= stays));
+    let mut least: Option<usize> = None;
+    for at in 0..places.len() {
+        if Some(at) != held && least.is_none_or(|least| gap(at) < gap(least)) { least = Some(at); }
     }
-    places.remove(least);
+    if let Some(least) = least { places.remove(least); }
 }
 
 /// The last place from which the prompt can go on.
@@ -223,7 +231,7 @@ impl<R: Reader> Memory<R> {
     #[unconfined]
     pub fn new(reader: &R, room: usize, limit: usize) -> Result<Memory<R>, R::Error> {
         Ok(Memory {
-            start: reader.mark()?, tokens: Vec::with_capacity(room), places: Vec::with_capacity(MOST + 1), about: About::new(Salt::none()), texts: Vec::new(),
+            start: reader.mark()?, tokens: Vec::with_capacity(room), places: Vec::with_capacity(MOST + 1), about: About::new(Salt::none()), stays: None, texts: Vec::new(),
             room, limit, order: Order::LongestUnused, disk: None, files: None, free: None, relieved: Emptied { texts: 0, bytes: 0 },
         })
     }
@@ -466,7 +474,7 @@ impl<R: Reader> Memory<R> {
         if self.places.last().map_or(false, |place| place.tokens == tokens) {
             return Ok(());
         }
-        thin(&mut self.places, tokens);
+        thin(&mut self.places, tokens, self.stays);
         let score_bytes = if has_scores { reader.scores().len() * 4 } else { 0 };
         let bytes = reader.mark_bytes() + score_bytes;
         self.relieve_for(bytes, None);
@@ -606,6 +614,7 @@ impl<R: Reader> Memory<R> {
             self.forget(reader)?;
             0
         };
+        self.stays = wishes.stays;
         reader.begins(reused);
         self.about = self.about.asked(wishes);
         if reused == prompt.len() {
@@ -630,6 +639,39 @@ impl<R: Reader> Memory<R> {
             }
         }
         Ok(Found { reused, scores: None })
+    }
+
+    /// Reads what the next prompt will begin with, a few tokens at once, until `comes` says that something else is to be done. What was read until
+    /// then stays. `stays` tokens of it are in the present text, or else that is of another chat by now and nothing is done. Gives how many tokens
+    /// were read, and how many are left.
+    #[unconfined]
+    pub fn read_ahead(&mut self, reader: &mut R, tokens: &[u32], stays: usize, wishes: &Wishes, comes: &dyn Fn() -> bool) -> Result<(usize, usize), R::Error> {
+        let same = self.same(tokens, &wishes.salt);
+        if same < stays || same == tokens.len() || comes() { return Ok((0, tokens.len() - same)); }
+        let done = self.try_read_ahead(reader, tokens, wishes, comes);
+        if let Err(error) = &done { self.recover(reader, error); }
+        done
+    }
+
+    #[unconfined]
+    fn try_read_ahead(&mut self, reader: &mut R, tokens: &[u32], wishes: &Wishes, comes: &dyn Fn() -> bool) -> Result<(usize, usize), R::Error> {
+        let known = self.find(reader, tokens, &wishes.salt)?;
+        // Nobody has asked for it yet.
+        let uses = self.about.uses;
+        self.about = About { uses, ..self.about.asked(wishes) };
+        self.stays = None;
+        let mut marked = known;
+        for part in tokens[known..].chunks(AHEAD.min(reader.batch().max(1))) {
+            if self.tokens.len() > known && comes() { break; }
+            reader.read(part)?;
+            self.tokens.extend_from_slice(part);
+            let read = self.tokens.len();
+            if self.limit > 0 && (read == tokens.len() || read - marked >= APART) {
+                self.set_mark(reader, false)?;
+                marked = read;
+            }
+        }
+        Ok((self.tokens.len() - known, tokens.len() - self.tokens.len()))
     }
 
     /// Reads one more token of the answer.
