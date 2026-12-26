@@ -133,6 +133,8 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 
 **On `plan2-2026-12-24`** (from `main` at `690ba97`): six rounds of features. Not merged or pushed, the owner is asked.
 
+**On `zeros-2026-12-26`** (from `joined-2026-12-25`, not merged or pushed): NemoChonk skips zeros on the processor, off by default. When the computer is idle: `tools/check_zeros.sh`. For Muse Glimmer's drafter with long contexts, the measurement is step `muse-lending` of `tools/runlist.sh`.
+
 **Postponed until the owner's video conversion has ended** (from 2026-12-25 02:27 UTC). First check that no `ffmpeg`, HandBrake or similar runs. Speeds measured before that are not results:
 - `tools/check_setup.py` with Muse Glimmer: the times of three new chats (a build ran beside the last try).
 - `BOTH=0 tools/check_lending.py PROGRAM MUSE DFLASH`: the six questions with 163,840 tokens allowed, and a text past the real limit (about 20 minutes). Then `tools/check_generation_muse.sh`.
@@ -1061,3 +1063,13 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
 - **To test with a model:** `tools/check_tools.py` and `tools/score_calls.py` with all three models, `tools/check_lending.py` with Muse Glimmer ("left" once in the growing text and "came back" never), and the unreadable drafter: serve with `RATTLE_BOTH=4096` and a copy of the drafter's file, a long prompt, `truncate -s 1M` the copy, a short prompt, then a long one. One warning, and the answers of `--draft none`.
 - **Seen, not changed:** Qwen4's closing words end with a line's end before `</think>`, which its encoder takes off.
 - **Trap:** `flock FILE COMMAND` hands the lock on to a Bazel server that the command starts. Use `flock -o`.
+
+### NemoChonk skips zeros, and the drafters' files (2026-12-25)
+- **Asked for by the owner:** the three best ideas of the search for new speedups. Branch `zeros-2026-12-26`, from `joined-2026-12-25`. The video conversion still ran, so **no model was run, no card was used and no speed was measured**.
+- **Zeros in NemoChonk's experts:** built, off by default (`RATTLE_TURN=1`), described at the end of `docs/SPEEDUPS.md`. New: `kernels::multiply_turned` (proved), `Matrix::turn_all`, `Pool::turn`, `shim_write_turned`, `tests/gpu:turned`, `tools/check_zeros.sh`.
+- **Checks:** `tests/compute:experts 4 16 0`: turned and turned back gives the same bytes, and 200 rounds of 1 to 40 inputs differ from the matrices in rows by at most 2.7e-7. The old ways still give the same bits. The card's kernel was compiled as C++ and gives the rows back on the processor. `tools/check_ffi.py` 93 of 93. The program builds with its proofs.
+  **Not run:** `tests/gpu:turned`, `tools/check_zeros.sh`.
+- **Muse Glimmer's drafter above 98,304 tokens:** nothing left to build. The cause was the output matrix, which no longer fitted on a card. Since 2026-12-24 the drafter and the end of the keys and values take turns in the same memory (`plan2-2026-12-24`, in this branch too). Only the speed is unmeasured. Chats of more than about 84,000 tokens are still written without drafts.
+- **Muse Glimmer's drafter file** is a DFlash2 model for 1.5 already. The engine uses it with its convolution and selector. Unsloth's file hasn't changed since. z-lab's DFlash2 is for version 1.0 and wouldn't fit.
+- **Qwen4's extra layer:** Qwen updated it on 2026-12-07 (`e45bb952`). The first shard here is Unsloth's of the same day, after the update: its SHA-256 `d37d1909...` is that of their newest one.
+- **Also:** `engine/serve/src/lookup.rt` on `joined-2026-12-25` didn't build in `app:rattlenode`. Taken over here: the uncommitted fix from `Engine-review`.

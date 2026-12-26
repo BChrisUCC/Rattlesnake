@@ -53,6 +53,7 @@ Ordered by value for the work. Sketches for unbuilt items are **not compiled or 
 | 46 | Chats in files on the drive (`--cache-disk`) | The first word after a restart | Medium | **Done, off by default** (2026-12-23: a chat of 4,600 to 4,900 tokens goes on after 1.4 s with Qwen4, 1.9 with NemoChonk and 3.9 with Muse Glimmer, instead of 8.2, 9.9 and 18.5) |
 | 47 | Own kernels for Q2_K, Q3_K, Q5_K, IQ4_XS and IQ1 to IQ3 instead of one general kernel | Reading and writing with files in these formats | Large | **Done** (2026-12-24: Muse Glimmer in Q3_K_S reads at 269.8 instead of 111.2 tok/s and writes at 19.7 instead of 9.8). `docs/KERNEL_PLAN.md`, section 0d |
 | 48 | Large pictures: 32 queries share the keys in attention, and Tensor Cores for BF16 and F16 matrices | The first word after a picture | Medium | **Done** (2026-12-24, 896x896 on the 3060 Ti: NemoChonk 8.7 → 2.4 s, Muse Glimmer 5.9 → 2.6, Qwen4 2.1 → 0.7). `docs/KERNEL_PLAN.md`, section 0e |
+| 49 | NemoChonk's outer matrices lie column by column in RAM, so the processor skips inner values that are zero | Writing with NemoChonk | Medium | **Built, off by default, not yet run on the model** (2026-12-25, `RATTLE_TURN=1`). See "Zeros in NemoChonk's experts" |
 
 **Note (2026-12-23):** sections 1 to 5 are the sketches of 2026-12-19, from before the work. The table says what became of each: 1, 3, 4 and 5 are built. 2 was dropped at first, and built on 2026-12-24 with the models' own drafters.
 
@@ -313,3 +314,14 @@ The owner wants drafting for all models in the plan since 2026-12-24. This is th
 - **Remembered token numbers (6.14): not built.** Making 87,135 tokens from 270,000 characters takes 29 ms with the request. Reading as many takes about two minutes.
 - **Drawing the token on the card (6.8): not built.** It was estimated at under 3% before, and not measured.
 - **Pictures:** calculating each share of the attention once instead of once per number of a head changed nothing (Qwen4, 576 rows: 1.33 s before and after, on the 3060 Ti). The time grows only a little faster than the picture, so the matrix products of the layers seem to take most of it (not measured apart). NemoChonk takes 1.8 s for 240 rows of a picture and 8.8 s for 1,055, Muse Glimmer 5.9 s for 1,024 (P100: 2.3, 9.0 and 8.1 s). A faster product for BF16 and FP16 matrices with thousands of rows at once would be the next thing to try. Done since, with a faster attention: number 48.
+
+## Zeros in NemoChonk's experts (2026-12-25)
+**Built, off by default, not yet run on the model or a card** (`RATTLE_TURN=1`, `engine/kernels/src/turned.rt`, `engine/compute/src/turned.rt`).
+- An expert's inner values are `clamped_square(up x)`, so each negative one is exactly zero. vLLM's authors report 84 to 97% zeros for Amazon Ergo, which has the same function. For NemoChonk, 86 to 89% were reported. **Not measured here yet:** `tests/cards:write` prints the share.
+- **How:** in rows, a block of 32 weights almost always has some column that counts, so nothing could be skipped. A turned matrix has each group of 32 columns together: the 768 rows' scales, then 384 bytes for each column. It has as many bytes as before.
+  With 87.5% zeros, the processor reads about 0.3 of 1.67 MB of the outer matrix. The inner matrix stays as it was, since its input has no zeros.
+- **Cards:** the kernels there read rows as before. A turned matrix is copied to a room of 1.67 MB on the card, and a small kernel puts it into its slot in rows, in the same stream as the copy (`shim_write_turned`). Slots that are filled while loading are filled before the turning.
+- **Estimate, not a measurement:** the processor's experts take 12.3 ms of a token, about half of it for the outer matrices. The gain would be 10 to 20%, less what the kernel after each copy takes.
+- **Loading:** turning ran at 1.3 GB/s on one thread beside the video conversion. Up to 22 GiB on 8 threads would be 2 to 3 s more.
+- **To decide:** `tools/check_zeros.sh` (about ten minutes, idle computer). Keep it if it writes at least 3% faster. Then run `RATTLE_TURN=1 tools/check_generation_nemo.sh`, since products round differently, and make it the default. The shares of work between processor and card (`fetched_of`, `divide` in `engine/cards/src/cached.rt`) were measured with the slower processor, so try them again.
+- **Later, if it pays:** the 3060 Ti's kernels could skip the same columns.

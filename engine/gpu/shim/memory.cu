@@ -38,6 +38,46 @@ struct Range {
 };
 static std::vector<Range> pinned;
 static std::mutex pinned_lock;
+static bool is_pinned(const uint8_t *from, size_t len) {
+    std::lock_guard<std::mutex> own(pinned_lock);
+    for (const Range &range : pinned) {
+        uintptr_t p = (uintptr_t)from, base = (uintptr_t)range.from;
+        if (p >= base && (size_t)(p - base) <= range.len && len <= range.len - (size_t)(p - base)) return true;
+    }
+    return false;
+}
+
+// Puts 64 rows of 16 blocks of a turned MXFP4 matrix where they are in rows: a block's scale and then its 16 bytes. A turned matrix has for
+// each block of a row, all rows' scales and then 32 columns, with the weights of 32 rows in 16 bytes.
+__global__ void turn_back(const uint8_t *from, uint8_t *to, uint64_t rows, uint64_t groups) {
+    __shared__ uint32_t codes[512][8], scales[16][16];
+    uint32_t tid = threadIdx.x, first = blockIdx.y * 64, group = blockIdx.x * 16;
+    scales[tid / 16][tid % 16] = ((const uint32_t *)(from + (group + tid / 16) * rows * 17 + first))[tid % 16];
+    for (uint32_t i = tid; i < 512 * 8; i += 256) {
+        uint32_t column = i / 8;
+        const uint8_t *own = from + (group + column / 32) * rows * 17 + rows + column % 32 * (rows / 2) + first / 2;
+        codes[column][i % 8] = ((const uint32_t *)own)[i % 8];
+    }
+    __syncthreads();
+    for (uint32_t i = tid; i < 64 * 68; i += 256) {
+        uint32_t row = i / 68, word = 0;
+        #pragma unroll
+        for (uint32_t b = 0; b < 4; b++) {
+            uint32_t place = i % 68 * 4 + b, block = place / 17, at = place % 17, byte;
+            if (at == 0) {
+                byte = ((const uint8_t *)scales[block])[row];
+            } else {
+                // The low half is column `at - 1` of the block, and the high half the one 16 further.
+                uint32_t half = row / 32 * 16 + row % 16, shift = row % 32 / 16 * 4;
+                uint32_t low = ((const uint8_t *)codes[block * 32 + at - 1])[half] >> shift & 15;
+                uint32_t high = ((const uint8_t *)codes[block * 32 + at + 15])[half] >> shift & 15;
+                byte = low | high << 4;
+            }
+            word |= byte << (8 * b);
+        }
+        ((uint32_t *)(to + (first + row) * groups * 17 + group * 17))[i % 68] = word;
+    }
+}
 struct Ahead {
     cudaStream_t stream;
     cudaEvent_t ready[2], used[2];
@@ -396,19 +436,56 @@ uint32_t shim_half_begin(int32_t device, uint32_t half) {
 
 // Copies while kernels run. Memory that isn't pinned goes the usual way instead, in order with the kernels.
 uint32_t shim_write_ahead(const Allocation *to, uint64_t at, const uint8_t *from, size_t len) {
-    bool found = false;
-    {
-        std::lock_guard<std::mutex> own(pinned_lock);
-        for (const Range &range : pinned) {
-            uintptr_t p = (uintptr_t)from, base = (uintptr_t)range.from;
-            found |= p >= base && (size_t)(p - base) <= range.len && len <= range.len - (size_t)(p - base);
-        }
-    }
-    if (!found) return shim_write(to, at, from, len);
+    if (!is_pinned(from, len)) return shim_write(to, at, from, len);
     std::lock_guard<std::mutex> own(lock_of(to->device));
     Ahead *a;
     cudaError_t error = ahead(to->device, &a);
     return error ? error : cudaMemcpyAsync((void *)(to->address + at), from, len, cudaMemcpyHostToDevice, a->stream);
+}
+
+// For a turned matrix (engine/compute/src/turned.rt): room on each card where it arrives, before a kernel puts it into its slot in rows.
+// One for the copies in order with the kernels, and one for those ahead, since each has its own stream.
+struct Turning {
+    uint8_t *room;
+    uint64_t len;
+};
+static Turning turnings[CARDS][2];
+static std::mutex turning_locks[CARDS];
+
+// Copies an MXFP4 matrix that lies column by column, and puts it at `at` in rows. With `ahead`, as `shim_write_ahead` does.
+uint32_t shim_write_turned(const Allocation *to, uint64_t at, const uint8_t *from, size_t len, uint64_t rows, uint64_t groups, uint32_t ahead_too) {
+    int device = to->device;
+    if (device < 0 || device >= CARDS || !len || rows > 1 << 20 || groups > 1 << 20 || rows % 64 || groups % 16 || rows * groups * 17 != len || at % 4) return cudaErrorInvalidValue;
+    bool aside = ahead_too && is_pinned(from, len);
+    std::lock_guard<std::mutex> turning(turning_locks[device]);
+    cudaError_t error = cudaSetDevice(device);
+    Turning &own = turnings[device][aside];
+    if (!error && own.len < len) {
+        // Nothing may still use the smaller one.
+        if (own.room) {
+            error = cudaDeviceSynchronize();
+            if (!error) error = cudaFree(own.room);
+        }
+        if (!error) own = {};
+        void *made = nullptr;
+        if (!error) error = cudaMalloc(&made, len);
+        if (!error) own = {(uint8_t *)made, len};
+    }
+    if (error) return error;
+    cudaStream_t stream = nullptr;
+    if (!aside) {
+        Allocation room = {(uint64_t)own.room, own.len, device};
+        if (uint32_t failed = shim_write(&room, 0, from, len)) return failed;
+    }
+    std::lock_guard<std::mutex> lock(lock_of(device));
+    if (aside) {
+        Ahead *a;
+        if ((error = ahead(device, &a))) return error;
+        stream = a->stream;
+        if ((error = cudaMemcpyAsync(own.room, from, len, cudaMemcpyHostToDevice, stream))) return error;
+    }
+    turn_back<<<dim3(groups / 16, rows / 64), 256, 0, stream>>>(own.room, (uint8_t *)(to->address + at), rows, groups);
+    return cudaGetLastError();
 }
 
 // All copies to a half were started.

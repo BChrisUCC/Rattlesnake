@@ -528,6 +528,8 @@ impl Engine for NemoChonk {
         let next = Arc::new(AtomicUsize::new(0));
         let results: Arc<Mutex<Vec<Option<Result<(Block, bool), CardError>>>>> =
             Arc::new(Mutex::new((0..config.blocks).map(|_| None).collect()));
+        // Off until it is measured. The products round a little differently.
+        let turns = std::env::var("RATTLE_TURN").is_ok_and(|text| text == "1");
         let workers = LOADERS.min(config.blocks.max(1));
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
@@ -565,13 +567,13 @@ impl Engine for NemoChonk {
                                 let (experts, stretch) = slots(&config_arc, place.device, place.slots, &own, elastic.has(place.device))?;
                                 for slot in 0..place.slots {
                                     let own = pool.expert(&config_arc, slot)?;
-                                    if !experts.fill(slot as u32, None, own.up.bytes(), own.down.bytes())? {
+                                    if !experts.fill(slot as u32, None, own.up.bytes(), own.down.bytes(), own.down.is_turned())? {
                                         return Err(CardError::Place("a slot"));
                                     }
                                 }
                                 (Some(experts), stretch)
                             };
-                            if stays(place, config_arc.experts, elastic) { pool.forget(); }
+                            if stays(place, config_arc.experts, elastic) { pool.forget(); } else if turns { pool.turn(); }
                             let mut cached = Cached::new(place.device, config_arc.experts, place.slots, experts, stretch, &guests_by_card[card])?;
                             ok = cached.pin_memory(&Own(&config_arc, &pool))?;
                             Work::Experts {

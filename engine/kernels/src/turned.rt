@@ -1,0 +1,74 @@
+//! MXFP4 matrices that lie column by column, so that columns whose number is zero are never read. In NemoChonk's experts, most of the inner
+//! values are exactly zero. A turned matrix has as many bytes as before. Each 32 columns are a group: the scale of each row, one byte each, and
+//! then for each column its rows' weights. Sixteen bytes have 32 rows, the first 16 in the low halves, as a block has its columns.
+
+use crate::blocks::mxfp4_table;
+use crate::convert::{eight, from_bits, small};
+use core::simd::StdFloat;
+use core::simd::prelude::*;
+
+/// What `blocks::mxfp4_scale` gives, for 8 rows.
+#[inline(always)]
+fn scales(bytes: &[u8; 32], part: usize) -> f32x8
+    requires { part < 4 }
+{
+    let exponents = eight(bytes, part * 8);
+    let tiny = (exponents + u32x8::splat(1)) << u32x8::splat(21);
+    let usual = (exponents - u32x8::splat(1)) << u32x8::splat(23);
+    from_bits(exponents.simd_lt(u32x8::splat(2)).select(tiny, usual))
+}
+
+/// The products of some rows of a turned matrix with a vector of which only the numbers that aren't zero are given: `places` has their
+/// columns, in rising order. `out` is for the rows from `first` on. `first` and the length of `out` are multiples of 32. False if the
+/// sizes don't fit together, and then `out` may have some of the products.
+pub fn multiply_turned(bytes: &[u8], rows: usize, first: usize, places: &[u32], values: &[f32], out: &mut [f32]) -> bool {
+    let group_size = rows.wrapping_mul(17);
+    let column_size = rows / 2;
+    let mut row = first;
+    for own in out.chunks_exact_mut(32) {
+        let zero = f32x8::splat(0.0);
+        let (mut s0, mut s1, mut s2, mut s3) = (zero, zero, zero, zero);
+        let (mut a0, mut a1, mut a2, mut a3) = (zero, zero, zero, zero);
+        // The group whose sums `a0` to `a3` have.
+        let mut group = u32::MAX;
+        let mut by = [128u8; 32];
+        let mut start = 0usize;
+        for (&place, &value) in places.iter().zip(values.iter()) {
+            if place / 32 != group {
+                s0 = scales(&by, 0).mul_add(a0, s0);
+                s1 = scales(&by, 1).mul_add(a1, s1);
+                s2 = scales(&by, 2).mul_add(a2, s2);
+                s3 = scales(&by, 3).mul_add(a3, s3);
+                (a0, a1, a2, a3) = (zero, zero, zero, zero);
+                group = place / 32;
+                start = (group as usize).wrapping_mul(group_size);
+                let at = start.wrapping_add(row);
+                let Some(found) = bytes.get(at..at.wrapping_add(32)) else { return false };
+                let Some(found) = found.first_chunk::<32>() else { return false };
+                by = *found;
+            }
+            let at = start.wrapping_add(rows).wrapping_add(((place % 32) as usize).wrapping_mul(column_size)).wrapping_add(row / 2);
+            let Some(found) = bytes.get(at..at.wrapping_add(16)) else { return false };
+            let Some(found) = found.first_chunk::<16>() else { return false };
+            let packed = u8x16::from_array(*found);
+            let low: i8x16 = mxfp4_table().swizzle_dyn(packed & u8x16::splat(15)).cast_signed();
+            let high: i8x16 = mxfp4_table().swizzle_dyn(packed >> u8x16::splat(4)).cast_signed();
+            let x = f32x8::splat(value);
+            a0 = small(low.extract::<0, 8>().cast::<i32>()).mul_add(x, a0);
+            a1 = small(low.extract::<8, 8>().cast::<i32>()).mul_add(x, a1);
+            a2 = small(high.extract::<0, 8>().cast::<i32>()).mul_add(x, a2);
+            a3 = small(high.extract::<8, 8>().cast::<i32>()).mul_add(x, a3);
+        }
+        s0 = scales(&by, 0).mul_add(a0, s0);
+        s1 = scales(&by, 1).mul_add(a1, s1);
+        s2 = scales(&by, 2).mul_add(a2, s2);
+        s3 = scales(&by, 3).mul_add(a3, s3);
+        let Some(own) = own.first_chunk_mut::<32>() else { return false };
+        s0.copy_to_slice(&mut own[0..8]);
+        s1.copy_to_slice(&mut own[8..16]);
+        s2.copy_to_slice(&mut own[16..24]);
+        s3.copy_to_slice(&mut own[24..32]);
+        row = row.wrapping_add(32);
+    }
+    true
+}

@@ -1,0 +1,72 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+//! Experts whose outer matrix lies column by column in this computer's memory, on the card whose number is in the variable DEVICE. They go
+//! into slots in order with the kernels and ahead of them, from pinned memory and from memory that isn't, and have to lie there in rows.
+//! Then it times 200 copies of each kind. It needs 80 MiB on the card.
+
+use compute::Matrix as Own;
+use gguf::Quant;
+use gpu::{Buffer, Experts, Half, Matrix, Pinned, wait};
+use std::sync::Arc;
+use std::time::Instant;
+
+const SLOTS: usize = 8;
+
+fn matrices(state: &mut u64, columns: usize, rows: usize) -> Vec<Own> {
+    let mut bytes = vec![0u8; columns / 32 * 17 * rows * SLOTS];
+    for part in bytes.chunks_mut(8) {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        let size = part.len();
+        part.copy_from_slice(&state.to_le_bytes()[..size]);
+    }
+    Own::several(Quant::Mxfp4, columns, rows, SLOTS, bytes)
+}
+
+#[unconfined]
+fn main() {
+    let device: i32 = std::env::var("DEVICE").map_or(0, |text| text.parse().unwrap());
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let (latent, inner) = (768, 4096);
+    let ups = matrices(&mut state, latent, inner);
+    let rows = matrices(&mut state, inner, latent);
+    let turned = Own::turn_all(Own::several(Quant::Mxfp4, inner, latent, SLOTS, rows[0].memory().to_vec()));
+    assert!(turned.iter().all(|own| own.is_turned()));
+    let size = ups[0].bytes().len();
+    let buffer = Arc::new(Buffer::new(device, (2 * SLOTS * size) as u64).unwrap());
+    let at = |at: usize, columns: usize, rows: usize| Matrix::new(buffer.clone(), at as u64, Quant::Mxfp4, columns as u64, rows as u64).unwrap();
+    let experts = Experts::new(None, at(0, latent, inner), at(SLOTS * size, inner, latent), SLOTS as u32);
+    let half = Half { device, half: 0 };
+    let mut good = true;
+    // The first two rounds have no pinned memory, so `ahead` goes the usual way there.
+    let mut pins: Vec<Pinned> = Vec::new();
+    for (round, name) in ["in order", "ahead, not pinned", "in order, pinned", "ahead, pinned"].into_iter().enumerate() {
+        if round == 2 { for own in [&ups[0], &rows[0], &turned[0]] { pins.push(Pinned::new(own.memory()).unwrap()); } }
+        let ahead = round % 2 == 1;
+        let put = |slot: usize, down: &Own, number: usize| {
+            let done = if ahead { experts.fill_ahead(slot as u32, None, ups[number].bytes(), down.bytes(), down.is_turned()) } else { experts.fill(slot as u32, None, ups[number].bytes(), down.bytes(), down.is_turned()) };
+            assert!(done.unwrap());
+        };
+        half.begin().unwrap();
+        // Each round puts other experts into the slots.
+        for slot in 0..SLOTS { put(slot, &turned[(slot + round) % SLOTS], (slot + round) % SLOTS); }
+        half.written().unwrap();
+        half.ready().unwrap();
+        wait(device).unwrap();
+        let right = (0..SLOTS).filter(|&slot| { let own = (slot + round) % SLOTS; experts.holds(slot as u32, None, ups[own].bytes(), rows[own].bytes()).unwrap() }).count();
+        good &= right == SLOTS;
+        println!("{}: {name}, {right} of {SLOTS} slots have the expert in rows", if right == SLOTS { "ok" } else { "FAILED" });
+        for (kind, downs) in [("rows", &rows), ("turned", &turned)] {
+            wait(device).unwrap();
+            let start = Instant::now();
+            half.begin().unwrap();
+            for i in 0..200 { put(i % SLOTS, &downs[i % SLOTS], i % SLOTS); }
+            half.written().unwrap();
+            half.ready().unwrap();
+            wait(device).unwrap();
+            println!("    {kind}: {:.1} microseconds an expert", start.elapsed().as_secs_f64() * 1e6 / 200.0);
+        }
+    }
+    if !good { std::process::exit(1); }
+}
