@@ -5,7 +5,7 @@ use crate::api::quoted;
 use crate::constrain::Constraint;
 use crate::limits::Limits;
 use crate::line::{Events, Listener};
-use crate::lookup::Lookup;
+use crate::lookup::{Follower, Lookup};
 use crate::seen::{Looker, Seen};
 use cards::{Busy, CardError, Engine, Span};
 use compute::Workers;
@@ -747,6 +747,8 @@ fn answer<'a, E: Engine>(
     let vocab = present.engine.vocabulary();
     let most = job.most.min(present.engine.context().saturating_sub(job.tokens.len()));
     let mut lookup = (base_k > 0).then(|| Lookup::new(if !own && cuts { 3 } else { REPEATS }, job.tokens.len() + most));
+    // Keeps the place in a text that is written again with changes, and learns changed names.
+    let mut follower = (lookup.is_some() && std::env::var("RATTLE_FOLLOW").as_deref() == Ok("1")).then(Follower::new);
     // From here on, no token needs new memory.
     let mut text = Vec::with_capacity(job.tokens.len() + most);
     // The penalties and drafts know the model's own tokens only.
@@ -787,7 +789,12 @@ fn answer<'a, E: Engine>(
         };
         let mut guessed = false;
         if max_k > 0 {
-            if let Some(lookup) = &mut lookup { lookup.draft(&text, if own { REPEATED.min(most - written) } else { max_k }, draft_buf); }
+            let count = if own { REPEATED.min(most - written) } else { max_k };
+            match (&mut lookup, &mut follower) {
+                (Some(lookup), Some(follower)) => follower.draft(lookup, &text, count, draft_buf),
+                (Some(lookup), None) => lookup.draft(&text, count, draft_buf),
+                _ => {}
+            }
             guessed = own && draft_buf.is_empty();
             if guessed {
                 if alike { present.engine.draw_alike(sampler.coming()); }

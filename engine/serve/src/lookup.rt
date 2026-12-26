@@ -1,5 +1,6 @@
 #![dialect(Rust)]
-//! Drafts from the text itself: where its last tokens stood before, and what followed them there.
+//! Drafts from the text itself: where its last tokens stood before, and what followed them there. `Follower` also keeps the place where the
+//! copied text differs, such as at a name that was changed, and uses the new name from then on.
 
 /// Runs of so many tokens are looked for, the longest first.
 const COUNT: usize = 8;
@@ -17,6 +18,8 @@ pub struct Lookup {
     done: usize,
     /// The tables have slots for so many tokens.
     room: usize,
+    /// Where the last draft began.
+    place: usize,
 }
 
 impl Lookup {
@@ -24,7 +27,7 @@ impl Lookup {
     pub fn new(least: usize, room: usize) -> Lookup {
         let slots = (2 * room).next_power_of_two().max(16);
         let tables = LENGTHS.iter().filter(|&&length| length >= least).map(|&length| (length, vec![0; slots])).collect();
-        Lookup { tables, done: 0, room }
+        Lookup { tables, done: 0, room, place: 0 }
     }
     pub fn bytes(&self) -> usize { self.tables.iter().map(|own| own.1.len() * 4).sum() }
     /// Puts up to `most` tokens into `out` that may follow `text`: those after the latest place of its longest run that stood there before.
@@ -60,6 +63,7 @@ impl Lookup {
         for (place, (length, _)) in self.tables.iter().enumerate().rev() {
             let end = found[place];
             if end == 0 || *length > SHORT && end >= near + SHORT { continue; }
+            self.place = end;
             out.extend_from_slice(&text[end..(end + most).min(text.len() - 1)]);
             return;
         }
@@ -77,6 +81,134 @@ impl Lookup {
             let slot = slot(table, hash, text, end, *length);
             table[slot] = end as u32;
         }
+    }
+}
+
+/// So many tokens may stand on each side where the copy differs from the original.
+const APART: usize = 24;
+/// So many equal tokens after a difference show where the copy goes on.
+const AGAIN: usize = 2;
+/// Up to so many tokens are taken for a name, on each side.
+const NAME: usize = 8;
+/// So many names are remembered. The oldest one goes first.
+const NAMES: usize = 16;
+
+/// Tokens of the original that the copy has other ones for.
+struct Change { old: Vec<u32>, new: Vec<u32> }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// No place is known.
+    Nowhere,
+    Follows,
+    /// The text differs from the original since `to`, and nothing equal has come yet.
+    Differs,
+}
+
+/// Follows a text that is written again with changes: its place in the original, also after a difference.
+pub struct Follower {
+    /// The next token of the original.
+    from: usize,
+    /// The text before this is compared with the original. After a difference, it stays where that began.
+    to: usize,
+    state: State,
+    changes: Vec<Change>,
+}
+
+impl Follower {
+    pub fn new() -> Follower { Follower { from: 0, to: 0, state: State::Nowhere, changes: Vec::new() } }
+
+    /// The change that begins at a place of the original.
+    fn change(&self, text: &[u32], from: usize) -> Option<usize> {
+        self.changes.iter().rposition(|own| text[from..].starts_with(&own.old))
+    }
+
+    /// Compares what was written since the last call.
+    fn compare(&mut self, text: &[u32]) {
+        if text.len() < self.to || self.from >= text.len() { self.state = State::Nowhere; }
+        if self.state == State::Nowhere { return; }
+        while self.to < text.len() {
+            if self.from >= self.to {
+                self.state = State::Nowhere;
+                return;
+            }
+            if self.state == State::Follows {
+                // The new name, whole.
+                if let Some(at) = self.change(text, self.from) {
+                    let own = &self.changes[at];
+                    let rest = &text[self.to..];
+                    if rest.starts_with(&own.new) {
+                        self.from += own.old.len();
+                        self.to += own.new.len();
+                        continue;
+                    }
+                    // Not known yet.
+                    if own.new.starts_with(rest) { return; }
+                    // The old name stayed here, so it isn't a name that always changes.
+                    if rest[0] == own.old[0] { self.changes.remove(at); }
+                }
+                if text[self.from] == text[self.to] {
+                    (self.from, self.to) = (self.from + 1, self.to + 1);
+                    continue;
+                }
+                self.state = State::Differs;
+            }
+            if !self.find(text) { return; }
+        }
+    }
+
+    /// Looks for the place after a difference: the nearest one where the text's last tokens are those of the original.
+    fn find(&mut self, text: &[u32]) -> bool {
+        let written = text.len() - self.to;
+        for new in 0..=written.saturating_sub(AGAIN) {
+            let again = &text[self.to + new..self.to + new + AGAIN.min(written)];
+            if again.len() < AGAIN { break; }
+            for old in 0..=APART {
+                let at = self.from + old;
+                if at + AGAIN > self.to { break; }
+                if &text[at..at + AGAIN] != again { continue; }
+                if old > 0 && new > 0 && old <= NAME && new <= NAME {
+                    let change = Change { old: text[self.from..at].to_vec(), new: text[self.to..self.to + new].to_vec() };
+                    self.changes.retain(|own| own.old != change.old);
+                    if self.changes.len() == NAMES { self.changes.remove(0); }
+                    self.changes.push(change);
+                }
+                (self.from, self.to, self.state) = (at + AGAIN, self.to + new + AGAIN, State::Follows);
+                return true;
+            }
+        }
+        if written > APART + AGAIN { self.state = State::Nowhere; }
+        false
+    }
+
+    /// Drafts as `lookup` does, but goes on at the place that it follows.
+    pub fn draft(&mut self, lookup: &mut Lookup, text: &[u32], most: usize, out: &mut Vec<u32>) {
+        self.compare(text);
+        lookup.draft(text, most, out);
+        if self.state != State::Follows {
+            // While a difference lasts, its place is still needed to learn from it.
+            if out.is_empty() || self.state == State::Differs { return; }
+            (self.from, self.to, self.state) = (lookup.place, text.len(), State::Follows);
+        }
+        out.clear();
+        let mut from = self.from;
+        // Inside a new name.
+        let mut skip = text.len() - self.to;
+        while out.len() < most && from < text.len() {
+            match self.change(text, from) {
+                Some(at) => {
+                    let own = &self.changes[at];
+                    out.extend_from_slice(&own.new[skip.min(own.new.len())..]);
+                    from += own.old.len();
+                }
+                None => {
+                    out.push(text[from]);
+                    from += 1;
+                }
+            }
+            skip = 0;
+        }
+        out.truncate(most);
     }
 }
 
