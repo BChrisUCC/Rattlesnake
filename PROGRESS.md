@@ -112,7 +112,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-24 | Vectors for texts and rerank (`--embeddings`, `--rerank`) | **Done**, merged into `main` 2026-12-24 | At most 2.9e-7 off the official code on both cards |
 | 2026-12-24 | Faster large pictures | **Done**, merged into `main` 2026-12-24 | 896x896 on the 3060 Ti: 8.7 to 2.7 s (NemoChonk), 5.9 to 2.6 (Muse Glimmer), 2.1 to 0.7 (Qwen4) |
 | 2026-12-24 | Six rounds of features | Built on `plan2-2026-12-24`, speeds to be measured | Coding programs, tool calls, watchdog, prompt log with replay, `rattlenode chat`, and Muse Glimmer's drafter with 163,840 tokens |
-| 2026-12-25 | Review of the six rounds, and Qwen4's tool calls | On `review-2026-12-25`, **not run on a model** | The engine forced a lone `=` before a tool's name, which kept Qwen4 from names such as `read_file`. It writes `=` itself now |
+| 2026-12-25 | Review of the six rounds, and Qwen4's tool calls | On `review-2026-12-25`, **not run on a model** | The engine forced a lone `=` before a tool's name, which kept Qwen4 from names such as `read_file`. It writes `=` itself now. A second review found and fixed ten more faults |
 
 ## Open issues / blockers (2026-12-25)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -129,7 +129,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 ## Next step (2026-12-25)
 **Local branches, nothing merged or pushed, the owner said to wait:** `plan2-2026-12-24`, on it `docs-2026-12-25`, on it `review-2026-12-25` (fixes). On that, each alone: `graphs-2026-12-25` and `fill-2026-12-25`, two speed experiments that are off by default.
 
-**First when the cards are free, for `review-2026-12-25`:** `tools/score_calls.py bazel-bin/app/rattlenode QWEN4` (15 of 33 before) and `tools/check_tools.py` with Qwen4. Then `HOST=127.0.0.1 tools/serve.sh` once. The experiments' tests are in their own branches' last entries.
+**First when the cards are free, for `review-2026-12-25`:** `tools/score_calls.py bazel-bin/app/rattlenode QWEN4` (15 of 33 before) and `tools/check_tools.py` with Qwen4. Then `HOST=127.0.0.1 ./run-qwen4.sh` once. All of it, and what is postponed below, runs by itself with `tools/runlist.sh` on `runlist-2026-12-25`. The four speedups of the same day are joined on `faster-2026-12-25`. The experiments' tests are in their own branches' last entries.
 
 **On `plan2-2026-12-24`** (from `main` at `690ba97`): six rounds of features. Not merged or pushed, the owner is asked.
 
@@ -1048,3 +1048,16 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
 - **Drafter of Muse Glimmer:** about 2.2 GB on the cards, 1.7 GB of it weights, in all places. Calculated from `needs` in `muse_drafter.rt` with a batch of 512, not measured.
 - **Checks:** `tests/serve:calls` (new, vocabulary only) walks the models' own tokens of 28 calls and three strict ones through the constraint: ok with all three models, and with the old `constrain.rt` it fails at `=read` after `function`. `tests/serve:tools` ok. The program builds with its proofs. `tools/settings.py` was tried with a stand-in for `tools/speed.sh`, and `tools/serve.sh` only with `bash -n`.
 - **Seen, not changed:** if the stock of memory runs out in the middle of `fit` of Muse Glimmer, a later long text would write where no memory is, which is an error of the card. The stock is counted beforehand, so it shouldn't happen. `write-awkward` in `score_calls.py` holds `</parameter>` in its text, which Qwen4's form can't carry.
+
+### Second review, and forced text in the models' own tokens (2026-12-25)
+- **Asked for by the owner.** Branch `review-2026-12-25`. Eight helpers read the six rounds, the experiments and the documents again, and each finding was checked in the code before it was fixed. The video conversion still ran, so **nothing was run on a model or a card**.
+- **Forced text** (`engine/serve/src/constrain.rt`): NemoChonk writes the first brace of a demanded call itself, since its own token is often `{"`. Muse Glimmer's demanded call of any tool went to `to=user`, now to the tool's name as its own calls do. Qwen4's answer in a set form no longer begins with a forced empty line after
+  the thoughts, since the encoder of the model has none there. Names of 127 and 128 bytes are found again after the `=`.
+- **Grammars:** a parameter's text can end in `<` or a part of its closing tag, which stopped the call before. `date` and `date-time` allow days 30 and 31.
+- **Chats in RAM:** what is on its way to the disk counts as leaving, so one shortage no longer drops several chats, and no copy is made for the disk when RAM is short. More than two chats that have to go at once are still lost.
+- **Muse Glimmer:** `</atem:function_calls>` inside a parameter no longer ends the call. If the drafter's file can't be read when it should come back, the memory goes back to the long text's state, with one warning and no drafts. Until now a later long text would have written where no memory is. Near the limit the drafter no longer leaves and comes back again and again.
+- **`--models`:** the first program asks the loaded one's `/health` every 10 s and ends it if a step hangs. `RATTLE_ASKS` sets the milliseconds for tests. **Terminal:** widths as in Unicode 16, and Ctrl+C before the first word keeps the pictures. **Prompt log:** an answer that a stop string ends keeps its times.
+- **Checks:** `tests/serve:calls` (now with demanded calls too) ok with all three vocabularies, `tests/serve:tools`, `tests/grammar:check`, `tools/check_grammar.py` (2,701 grammars, 0 wrong), `tests/reuse:chats`, `tests/aids:trial`, `tools/check_watch_parts.py` (its program hadn't been built since the prompt log got more fields, and does again), `tools/check_router.py` (159 checks), `tools/check_ffi.py` 92 of 92. The program builds with its proofs.
+- **To test with a model:** `tools/check_tools.py` and `tools/score_calls.py` with all three models, `tools/check_lending.py` with Muse Glimmer ("left" once in the growing text and "came back" never), and the unreadable drafter: serve with `RATTLE_BOTH=4096` and a copy of the drafter's file, a long prompt, `truncate -s 1M` the copy, a short prompt, then a long one. One warning, and the answers of `--draft none`.
+- **Seen, not changed:** Qwen4's closing words end with a line's end before `</think>`, which its encoder takes off.
+- **Trap:** `flock FILE COMMAND` hands the lock on to a Bazel server that the command starts. Use `flock -o`.

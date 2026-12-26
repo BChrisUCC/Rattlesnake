@@ -290,7 +290,7 @@ how often each block found its experts on a card. It never shows prompts or answ
   expected to be the same with temperature 0 or a seed.
 - If the program crashes, it writes a report without prompts and answers into `~/.local/state/rattlenode` (`--crash-folder DIR` for another one) and tells its path.
 - `/health` answers with status 503 if a step of the model takes more than 5 minutes. `rattlenode service` prints a systemd unit with a watchdog, so that systemd then starts the server again.
-  With `--models`, only the program that starts the others tells systemd, so a model that hangs there shows only at its own `/health`.
+  With `--models`, the program that starts the others asks the loaded model's `/health` every 10 seconds. If a step hangs, it ends that model's program, and the next request starts it again.
 - `/metrics` counts tokens for which the model gave scores that aren't numbers (`rattlenode_bad_scores_total`), which the log tells too. They point to a broken file or card.
 - `tools/timeline.sh 40G OUT.json bazel-bin/app/rattlenode ...` records what each card and the processor do, for https://ui.perfetto.dev. It needs `nsys` of CUDA 12.9.
 - `tools/report.sh` measures the speeds of all three models, and compares them with the last report.
