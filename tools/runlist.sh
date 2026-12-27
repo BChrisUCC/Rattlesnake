@@ -35,6 +35,7 @@ server-muse    30  2h   -
 nemo-tools     50  2h   -
 nemo-score     50  3h   -
 joined-same    50  2h   -
+joined-text    50  2h   -
 joined-draw    30  2h   -
 joined-lookup  30  1h   -
 marks          50  1h   -
@@ -149,12 +150,11 @@ step_tapes_speed() {
             if [ $t = 0 ]; then base_speed=$speed; told+=" 0=$speed"
             else
                 told+=" $t=$speed($(awk -v a="$speed" -v b="$base_speed" 'BEGIN {printf "%+.1f%%", 100 * (a / b - 1)}'))"
-                cmp -s logs/speed/qwen4-runlist-tapes0-$draft.out $log.out || told+=" ANOTHER TEXT"
             fi
         done
         told+="; "
     done
-    key "written tok/s by RATTLE_TAPES, ${told}keep only if 2% faster with the same text"
+    key "written tok/s by RATTLE_TAPES, ${told}keep only if 2% faster and tapes-scores found equal scores"
 }
 
 step_fill_score() {
@@ -238,7 +238,12 @@ pace() {
     tools/speed.sh "$name" "$label" "$@" || { key "speed.sh failed: $label"; return 1; }
     told+=" $label: read $(reading "logs/speed/$name-$label.err"), wrote $(writing "logs/speed/$name-$label.err");"
 }
-same() { cmp -s "logs/speed/$1.out" "logs/speed/$2.out" && told+=" same text;" || told+=" ANOTHER TEXT;"; }
+# Whether two runs wrote the same: --bench prints a fingerprint of each text. The build of before doesn't have it.
+same() {
+    local a b
+    a=$(grep '^text ' "logs/speed/$1.err") b=$(grep '^text ' "logs/speed/$2.err")
+    if [ -z "$a" ] || [ -z "$b" ]; then told+=" texts not compared;"; elif [ "$a" = "$b" ]; then told+=" same text;"; else told+=" ANOTHER TEXT;"; fi
+}
 step_joined_same() {
     build "$review" //app:rattlenode
     local told='' name draft heat
@@ -253,6 +258,26 @@ step_joined_same() {
     done
     BIN=$old pace run-old-draft qwen4 --temp 1 --seed 7 --draft model --draft-k 2 && pace run-new-draft qwen4 --temp 1 --seed 7 --draft model --draft-k 2 || return
     same qwen4-run-old-draft qwen4-run-new-draft
+    key "$told"
+}
+# The words of answers from the build of before and this one, greedy and drawn.
+step_joined_text() {
+    build "$review" //app:rattlenode
+    local told='' name model heat label bin
+    { echo "Explain how the program below reads a long prompt, then list what could be faster."; head -c 9000 docs/PERFORMANCE_PLAN.md; } > "$out/$step.txt"
+    for name in qwen4 nemochonk; do
+        if [ $name = qwen4 ]; then model=$Q; else model=$N; fi
+        for heat in 0 1; do
+            for label in old old2 new; do
+                if [ $label = new ]; then bin=$P; else bin=$old; fi
+                tools/capped.sh 57G "$bin" -m "$model" -f "$out/$step.txt" --ctx-size 65536 --batch-size 1024 --threads 8 --cores all-fast --draft none --temp $heat --seed 7 -n 400 \
+                    > "$out/$step.$label" 2> "$out/$step.$label.err" || { key "failed: $name $label"; return 1; }
+            done
+            for label in old2 new; do
+                told+=" $name temp $heat old-$label: $(cmp "$out/$step.old" "$out/$step.$label" > /dev/null && echo same || echo "differs at byte $(cmp "$out/$step.old" "$out/$step.$label" 2>&1 | sed 's/.*byte \([0-9]*\).*/\1/')");"
+            done
+        done
+    done
     key "$told"
 }
 step_joined_draw() {

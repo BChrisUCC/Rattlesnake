@@ -25,7 +25,7 @@ for number, group in enumerate(groups):
     label = f'settings-{number}'
     ran = subprocess.run(['tools/speed.sh', name, label, *base, *extra, *more], env=dict(os.environ, IDS=ids, TOKENS=os.environ.get('TOKENS', '128')), capture_output=True, text=True)
     if ran.returncode: print(f'{group or "as the script":44} FAILED: {ran.stdout[-700:]} {ran.stderr[-300:]}', flush=True); continue
-    told = open(f'logs/speed/{name}-{label}.err').read(); wrote = open(f'logs/speed/{name}-{label}.out').read()
+    told = open(f'logs/speed/{name}-{label}.err').read(); wrote = re.findall(r'^text .*', told, re.M)
     found = [tuple(map(float, own)) for own in re.findall(r'^read \d+ tokens at ([\d.]+)/s, \d+ more were known, first token after [\d.]+ s, wrote \d+ at ([\d.]+)/s', told, re.M)][1:]
     if len(found) != 2 * len(sizes): print(f'{group or "as the script":44} FAILED: {ran.stdout[-300:]} {told[-400:]}', flush=True); continue
     first = first or wrote
