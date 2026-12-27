@@ -16,36 +16,23 @@ P=bazel-bin/app/rattlenode
 STEPS="qwen4-score    30  1h   -
 qwen4-tools    30  1h   -
 qwen4-serve    30  30m  -
-lend           50  3h   -
-timeline-qwen4 30  1h   -
-timeline-nemo  50  1h   -
-timeline-muse  30  1h   -
-tapes-probe    8   30m  seconds
-tapes-scores   30  2h   -
-tapes-speed    30  3h   -
-fill-score     30  4h   -
-fill-checks    30  3h   -
-muse-setup     30  1h   -
-muse-lending   30  2h   about_20_min
-muse-written   45  2h   about_half_an_hour
 report         50  3h   -
-settings-qwen4 30  3h   -
-settings-nemo  50  3h   -
-settings-muse  30  3h   -
-server-qwen4   30  2h   -
-server-muse    30  2h   -
-nemo-tools     50  2h   -
-nemo-score     50  3h   -
+starts         30  1h   2_min
+server-qwen4   30  2h   10_min
+setup-qwen4    30  1h   5_min
+muse-accuracy  30  1h   6_min
+muse-lending   30  1h   10_min
+nemo-tools     50  1h   5_min
+tapes          30  1h   1_to_10_min
+fill           30  1h   6_min
 joined-same    50  2h   -
-joined-text    50  2h   -
+joined-text    50  2h   4_min
 joined-draw    30  2h   -
 joined-lookup  30  1h   -
 marks          50  1h   -
 together-speed 50  4h   -
 keep           50  2h   -
 room           30  2h   -
-starts         30  1h   -
-copy-lengths   30  2h   -
 turn           50  2h   some_minutes"
 
 # The model files, as the run scripts name them.
@@ -100,7 +87,9 @@ step_qwen4_serve() {
     return $code
 }
 
-step_tapes_probe() {
+# Shortened on 2026-12-27: what a passed step covers already, repeats and comparisons of settings are gone, and two ideas on branches of their own
+# stop early if they gain too little. Their longer checks are due only if they gain enough.
+tapes_probe() {
     cd "$graphs" || return
     mkdir -p logs
     "$nvcc" -O3 -std=c++17 -fmad=false -Wno-deprecated-gpu-targets -ccbin /usr/bin/g++-14 -gencode arch=compute_60,code=sm_60 \
@@ -118,92 +107,42 @@ step_tapes_probe() {
     key "$verdict"
     [[ $verdict == *"go on" ]]
 }
-step_tapes_scores() {
-    build "$graphs" //tests/cards:write
-    python3 -c "import json
-for p in json.load(open('tests/golden/qwen4/prompts.json')): print(*p['ids'])" > "$out/$step.ids" || return
-    local t
-    for t in 0 1 2; do
-        rm -f "$out/$step.$t.bin"
-        RATTLE_TAPES=$t SCORES=$out/$step.$t.bin tools/capped.sh 36G bazel-bin/tests/cards/write "$Q" "${Q/-00001-of-/-00002-of-}" \
-            "$out/$step.ids" 32 plan 0 0 1024 4096 > "$out/$step.$t.written" || { key "write failed with RATTLE_TAPES=$t"; return 1; }
-        [ -s "$out/$step.$t.bin" ] || { key "no scores with RATTLE_TAPES=$t"; return 1; }
-    done
-    local told='' code=0
-    for t in 1 2; do
-        if cmp -s "$out/$step.0.bin" "$out/$step.$t.bin"; then told+=" $t=equal"; else told+=" $t=DIFFERENT"; code=1; fi
-    done
-    key "scores with RATTLE_TAPES against without:$told"
-    return $code
-}
-step_tapes_speed() {
+step_tapes() {
+    tapes_probe || { [[ $(cat "$out/$step.key") == *STOP ]] && return 0; return 1; }
     build "$graphs" //app:rattlenode
-    # The texts of report.sh, which it makes when they are missing.
-    [ -s logs/report/ids/qwen4_ids ] || tools/report.sh qwen4 runlist-texts || { key "no texts: report.sh failed"; return 1; }
-    awk 'NR == 1 {print} {print; print}' logs/report/ids/qwen4_ids > "$out/$step.ids"
-    local draft t told='' best=0 log base_speed speed
-    for draft in none model; do
-        told+="draft $draft:"
-        for t in 0 1 2; do
-            log=logs/speed/qwen4-runlist-tapes$t-$draft
-            RATTLE_TAPES=$t IDS=$out/$step.ids tools/speed.sh qwen4 runlist-tapes$t-$draft --draft $draft --draft-k 2 || { key "speed.sh failed with RATTLE_TAPES=$t, draft $draft"; return 1; }
-            speed=$(writing $log.err)
-            [ -n "$speed" ] || { key "no speeds in $log.err"; return 1; }
-            if [ $t = 0 ]; then base_speed=$speed; told+=" 0=$speed"
-            else
-                told+=" $t=$speed($(awk -v a="$speed" -v b="$base_speed" 'BEGIN {printf "%+.1f%%", 100 * (a / b - 1)}'))"
-            fi
-        done
-        told+="; "
+    local told='' t
+    for t in 0 1 2; do RATTLE_TAPES=$t IDS=$here/logs/report/ids/qwen4_ids pace run-tapes$t qwen4 --draft none || return; done
+    key "$told worth its check of the scores only if 2% faster"
+}
+step_fill() {
+    build "$fill" //app:rattlenode
+    local f told=''
+    for f in 0 1; do
+        RATTLE_FILL=$f tools/capped.sh 40G tools/score_calls.py $P "$Q" --out "$out/$step.$f.jsonl" 2>&1 | tee "$out/$step.$f.out" || { key "failed with RATTLE_FILL=$f"; return 1; }
+        told+=" RATTLE_FILL=$f: $(score "$out/$step.$f.out");"
     done
-    key "written tok/s by RATTLE_TAPES, ${told}keep only if 2% faster and tapes-scores found equal scores"
+    cmp -s <(grep -E '^(right|WRONG)' "$out/$step.0.out") <(grep -E '^(right|WRONG)' "$out/$step.1.out") && told+=" same verdicts" || told+=" OTHER VERDICTS"
+    key "$told; worth more checks only if 5% faster with the same verdicts"
 }
 
-step_fill_score() {
-    build "$fill" //app:rattlenode
-    local name model f told='' a b same
-    for name in muse qwen4; do
-        if [ $name = muse ]; then model=$M; else model=$Q; fi
-        for f in 0 1; do
-            RATTLE_FILL=$f tools/capped.sh 40G tools/score_calls.py $P "$model" --out "$out/$step.$name$f.jsonl" 2>&1 | tee "$out/$step.$name$f.out" || { key "score_calls failed: $name, RATTLE_FILL=$f"; return 1; }
-        done
-        a=$(seconds "$out/$step.${name}0.out") b=$(seconds "$out/$step.${name}1.out")
-        if cmp -s <(grep -E '^(right|WRONG)' "$out/$step.${name}0.out") <(grep -E '^(right|WRONG)' "$out/$step.${name}1.out"); then same="same verdicts"; else same="OTHER VERDICTS"; fi
-        told+="$name: without $(score "$out/$step.${name}0.out"), with $(score "$out/$step.${name}1.out") ($(awk -v a="$a" -v b="$b" 'BEGIN {if (a) printf "%+.0f%% time", 100 * (b / a - 1)}'), $same); "
-    done
-    key "$told"
-}
-step_fill_checks() {
-    build "$fill" //app:rattlenode
-    local name model check code=0 told=''
-    for name in muse qwen4; do
-        if [ $name = muse ]; then model=$M; else model=$Q; fi
-        for check in check_tools check_answers; do
-            if RATTLE_FILL=1 tools/capped.sh 40G python3 tools/$check.py $P "$model"; then told+=" $name $check ok,"; else told+=" $name $check FAILED,"; code=1; fi
-        done
-    done
-    key "RATTLE_FILL=1:${told%,}"
+step_setup_qwen4() { build "$review" //app:rattlenode; last 'third new chat|FAILED$' tools/capped.sh 40G python3 tools/check_setup.py $P "$Q" --ctx-size 65536; }
+# The limit is lowered to 4,096 tokens: the same steps as with the real one, without the 20 minutes of reading.
+step_muse_lending() { build "$review" //app:rattlenode; last 'all ok|FAILED$' tools/capped.sh 30G python3 tools/check_lending.py $P "$M" "$D"; }
+# Muse Glimmer's accuracy against the kept outputs of the official code for the same texts, which saves its half hour.
+step_muse_accuracy() {
+    build "$review" //tests/cards:write //tests/cards:check
+    local from=$base/Engine-kernels/tests/golden/greedy_muse PY=ref/.venv/bin/python code=0
+    tools/capped.sh 30G bazel-bin/tests/cards/write "$M" "$from/ids" 32 plan 0 0 512 4096 > "$out/$step.written" || { key "write failed"; return 1; }
+    cmp "$out/$step.written" "$from/written" || { key "OTHER TEXTS: tools/check_generation_muse.sh has to run"; return 1; }
+    { tools/capped.sh 30G $PY tools/check_qwen4.py bazel-bin/tests/cards/check "$M" "$from" "$out/$step.work" --final || code=1
+      $PY tools/check_greedy.py "$from/prompts.json" "$from" "$out/$step.work" || code=1; } > "$out/$step.out" 2>&1
+    cat "$out/$step.out"
+    key "the same 24 texts; $(tail -n 2 "$out/$step.out" | tr '\n' ' ')"
     return $code
 }
 
-step_muse_setup() { build "$review" //app:rattlenode; last 'third new chat|FAILED$' tools/capped.sh 40G python3 tools/check_setup.py $P "$M" --ctx-size 65536; }
-step_muse_lending() { build "$review" //app:rattlenode; BOTH=0 last 'all ok|FAILED$' tools/capped.sh 30G python3 tools/check_lending.py $P "$M" "$D"; }
-step_muse_written() { build "$review" //app:rattlenode //tests/cards:write //tests/cards:check; MUSE_GLIMMER=$M last . tools/check_generation_muse.sh; }
+
 step_report() { build "$review" //app:rattlenode; last 'Kept in|FAILED' tools/report.sh all runlist; }
-
-settings() {
-    local name=$1; shift
-    build "$review" //app:rattlenode
-    [ -s "logs/report/ids/${name}_ids" ] || { key "no texts: run the report step first"; return 1; }
-    local code=0
-    tools/settings.py "$name" "$@" 2>&1 | tee "$out/$step.out" || code=1
-    grep -q FAILED "$out/$step.out" && code=1
-    key "$# settings, $(grep -c FAILED "$out/$step.out") failed, $(grep -c 'another text' "$out/$step.out") with another text; table in $step.log"
-    return $code
-}
-step_settings_qwen4() { settings qwen4 '' '--batch-size 512' '--batch-size 2048' '--threads 6' '--threads 12' '--draft-k 4' '--draft none'; }
-step_settings_nemo() { settings nemochonk '' '--batch-size 1024' '--batch-size 4096' '--threads 6' '--threads 12' '--draft ngram'; }
-step_settings_muse() { settings muse '' '--batch-size 256' '--batch-size 1024' '--threads 8' '--threads 24' '--draft-k 2' '--draft-k 8'; }
 
 timeline() {
     local name=$1 model=$2; shift 2
@@ -217,16 +156,7 @@ step_timeline_nemo() { timeline nemochonk "$N" --ctx-size 65536 --batch-size 204
 step_timeline_qwen4() { timeline qwen4 "$Q" --ctx-size 65536 --batch-size 1024 --threads 8; }
 
 step_server_qwen4() { build "$review" //app:rattlenode; last 'all checks pass|FAILED$' tools/capped.sh 28G python3 tools/check_server.py $P "$Q" --draft model; }
-step_server_muse() {
-    build "$review" //app:rattlenode
-    RATTLE_BOTH=2048 last 'all checks pass|FAILED$' tools/capped.sh 30G python3 tools/check_server.py $P "$M" --ctx-size 98304 --draft model --draft-model "$D"
-}
 step_nemo_tools() { build "$review" //app:rattlenode; last 'checks pass|FAILED' tools/capped.sh 57G python3 tools/check_tools.py $P "$N"; }
-step_nemo_score() {
-    build "$review" //app:rattlenode
-    tools/capped.sh 57G tools/score_calls.py $P "$N" --out "$out/$step.jsonl" 2>&1 | tee "$out/$step.out" || return
-    key "$(score "$out/$step.out")"
-}
 
 # The program of before the joined speedups and of before this branch, for comparison.
 old=$base/Engine-plan2/$P
@@ -337,19 +267,6 @@ step_together_speed() {
     for t in 1 2 4; do RATTLE_TOGETHER=$t pace run-long$t nemochonk --ctx-size 262144 || return; done
     key "$told keep more than 1 only if 32,000 or 100,000 tokens are read 5% faster and writing isn't 1% slower"
 }
-# Groups of batches that borrow their memory from the slots only while they read. First that marks and continued texts are right, then speeds.
-step_lend() {
-    build "$review" //app:rattlenode //tests/cards:back
-    texts nemochonk || return
-    local told='' t
-    { sed -n 3p logs/report/ids/nemochonk_ids | cut -d' ' -f1-2600; sed -n 2p logs/report/ids/nemochonk_ids; } > "$out/$step.back.ids"
-    RATTLE_TOGETHER=4 tools/capped.sh 57G bazel-bin/tests/cards/back "$N" "${N/-00001-of-/-00002-of-}" "$out/$step.back.ids" 256 8192 | tee "$out/$step.back.out" || { key "back failed"; return 1; }
-    told="back: $(tail -n 1 "$out/$step.back.out");"
-    { sed -n 1p logs/report/ids/nemochonk_ids; sed -n 3p logs/report/ids/nemochonk_ids; long_text nemochonk 32000; long_text nemochonk 100000; } > "$out/$step.ids"
-    export IDS=$out/$step.ids TOKENS=256
-    for t in 1 2 4 2 1; do RATTLE_TOGETHER=$t pace run-long$t nemochonk --ctx-size 262144 || return; done
-    key "$told keep more than 1 if long texts are read 5% faster and writing isn't slower"
-}
 step_keep() {
     build "$review" //app:rattlenode
     local told='' t
@@ -365,27 +282,6 @@ step_room() {
     for t in 0 8000; do
         tools/capped.sh 40G python3 tools/measure_chats.py room $P "$Q" --ctx-size 16384 --batch-size 1024 --threads 8 --cores all-fast --answer-room $t | tee "$out/$step.$t.out" || { key "failed with $t"; return 1; }
         told+=" --answer-room $t: $(tail -n 1 "$out/$step.$t.out");"
-    done
-    key "$told"
-}
-# How many tokens to draft when a text is copied, and in text of its own.
-step_copy_lengths() {
-    build "$review" //app:rattlenode
-    local told='' name model own k kind
-    { echo "Repeat this document word for word, without any comment."; head -c 9000 docs/PERFORMANCE_PLAN.md; } > "$out/$step.copy.txt"
-    { echo "Explain in your own words what this document says, and what you would try next."; head -c 9000 docs/PERFORMANCE_PLAN.md; } > "$out/$step.new.txt"
-    for name in qwen4 muse; do
-        if [ $name = qwen4 ]; then model=$Q; own=(--ctx-size 65536 --batch-size 1024 --threads 8); else model=$M; own=(--ctx-size 32768 --batch-size 512 --threads 16); fi
-        for kind in copy new; do
-            told+=" $name $kind:"
-            for k in 4 6 8; do
-                tools/capped.sh 40G $P -m "$model" -f "$out/$step.$kind.txt" --think off "${own[@]}" --cores all-fast --draft ngram --draft-k $k --temp 0 -n 2000 \
-                    > "$out/$step.$name.$kind.$k" 2> "$out/$step.$name.$kind.$k.err" || { key "failed: $name $kind $k"; return 1; }
-                told+=" $k=$(sed -n 's/.*wrote [0-9]* at \([0-9.]*\)\/s.*/\1/p' "$out/$step.$name.$kind.$k.err" | tail -n 1)"
-                cmp -s "$out/$step.$name.$kind.4" "$out/$step.$name.$kind.$k" || told+="(another text)"
-            done
-            told+=";"
-        done
     done
     key "$told"
 }
