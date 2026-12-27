@@ -10,7 +10,7 @@ use crate::grouped::{FEW_TOKENS, FROM, moves, run_together};
 use crate::engine::{Busy, Counts, Engine, LOADERS, Place, Span, Split, all_long, at_once, batches, crossings, cut, groups, load_order, reserve_experts, stays, together};
 use crate::pass::Blind;
 use crate::nemochonk_block::{Attention, Dense, Reader, Recurrent, Routing, State, Writer};
-use crate::room::{Room, Sizes, add_scores, end_choices, get_floats, get_numbers, put_floats, rest_of_choices, send, start_choices};
+use crate::room::{PLACES, Room, Sizes, add_scores, begin_scores, end_choices, end_scores, get_floats, get_numbers, put_floats, rest_of_choices, send, start_choices};
 use crate::nemochonk_scratch::Scratch;
 use crate::saved::{self, Copy, Mark, Rows, Snap};
 use compute::{Expert, Workers};
@@ -21,6 +21,7 @@ use memory::Budget;
 use nemochonk::{Config, Files, LoadError, Model, Pool, Second, Trace};
 use planner::{Plan, needs};
 use qwen4::{PICTURES, Sight, Sights};
+use sampling::Coming;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -58,6 +59,11 @@ struct Block {
     work: Work,
 }
 
+/// The next token is guessed from the scores of so many eighths of the vocabulary. Its first blocks run while the other card
+/// makes the rest of the scores, and those say whether the guess stays. `RATTLE_EARLY=0` turns it off.
+const COMMON: usize = 2;
+/// After so many blocks of the first card, the rest of the scores should be there.
+const FIRST: usize = 4;
 /// The token `[IMG]`.
 const IMG: u32 = 10;
 /// The most batches that may go through a block together.
@@ -90,6 +96,10 @@ pub struct NemoChonk {
     rooms: [Room; 2],
     /// The scores that the last `read` made.
     made: Vec<f32>,
+    /// Whether the first card starts on the next token early, and how that token will be chosen.
+    early: bool,
+    next: Option<Coming>,
+    likely: Vec<(u32, f32)>,
     /// Whether both cards may work at the same time.
     overlaps: bool,
     /// How many batches may go through a block together, and whether they have their memory now.
@@ -109,15 +119,44 @@ pub struct NemoChonkSequence {
     /// For how many tokens there is memory on the elastic cards.
     held: usize,
     states: Vec<State>,
+    /// A token that the first card has read already. The second one and `tokens` don't have it yet.
+    early: Option<u32>,
+    /// What its blocks sent to the second card, and what changes in place on the first card, from before that token.
+    streams: Vec<f32>,
+    before: Vec<Buffer>,
 }
 
 impl NemoChonkSequence {
+    /// Keeps what changes in place in the first blocks, up to `cut`.
+    fn keep(&mut self, config: &Config, kept: [Kept; 2], cut: usize) -> Result<(), CardError> {
+        let (mut fixed, mut rows) = (Vec::new(), Vec::new());
+        for state in &self.states[..cut] { state.pieces(config, kept, &mut fixed, &mut rows); }
+        if self.before.is_empty() {
+            for own in &fixed { self.before.push(Buffer::new(own.device(), own.len())?); }
+        }
+        for (before, own) in self.before.iter().zip(&fixed) {
+            if !before.copy_from(own)? { return Err(CardError::Place("the states before a token")); }
+        }
+        Ok(())
+    }
+
+    /// Forgets the token that only the first card has read.
+    fn forget_early(&mut self, config: &Config, kept: [Kept; 2]) -> Result<(), CardError> {
+        if self.early.take().is_none() { return Ok(()); }
+        let fixed = self.pieces(config, kept).0;
+        for (before, own) in self.before.iter().zip(fixed) {
+            if !own.copy_from(before)? { return Err(CardError::Place("the states before a token")); }
+        }
+        Ok(())
+    }
+
     /// What changes in place, and what has rows for the tokens.
     fn pieces(&self, config: &Config, kept: [Kept; 2]) -> (Vec<&Buffer>, Vec<Rows>) {
         let (mut fixed, mut rows) = (Vec::new(), Vec::new());
         for state in &self.states {
             state.pieces(config, kept, &mut fixed, &mut rows);
         }
+        if self.early.is_some() { for (own, before) in fixed.iter_mut().zip(&self.before) { *own = before; } }
         (fixed, rows)
     }
 }
@@ -156,6 +195,9 @@ impl NemoChonk {
     ) -> Result<(), CardError> {
         let _span = Span::read(tokens.len(), all);
         self.made.clear();
+        let next = self.next.take().filter(|_| self.early && tokens.len() == 1 && !trace.watches() && self.counts.timer.is_none());
+        let known = sequence.early.is_some() && sequence.early == tokens.first().copied() && tokens.len() == 1 && !trace.watches();
+        if !known { sequence.forget_early(&self.config, self.kept)?; }
         if sequence.tokens + tokens.len() > self.context {
             return Err(CardError::TooLong);
         }
@@ -182,7 +224,7 @@ impl NemoChonk {
         for number in done..ends.len() {
             if trace.stops() { return Err(CardError::Stopped); }
             let (part, wanted) = part(number);
-            self.batch(workers, sequence, part, wanted, trace)?;
+            self.batch(workers, sequence, part, wanted, next, trace)?;
         }
         // The answer needs the experts more.
         if self.lent { self.fit(sequence, end, false)?; }
@@ -220,17 +262,20 @@ impl NemoChonk {
     /// Up to a batch of tokens, and the scores of the last `wanted`.
     #[unconfined]
     fn batch(
-        &mut self, workers: &mut Workers, sequence: &mut NemoChonkSequence, tokens: &[u32], wanted: usize, trace: &mut impl Trace,
+        &mut self, workers: &mut Workers, sequence: &mut NemoChonkSequence, tokens: &[u32], wanted: usize, next: Option<Coming>, trace: &mut impl Trace,
     ) -> Result<(), CardError> {
         let config = &self.config;
         let counts = &mut self.counts;
         counts.restart();
         let room = &mut self.rooms[0];
         let (n, before) = (tokens.len(), sequence.tokens);
-        look_up(config, &self.files, &self.sights, tokens, before, room)?;
+        // The first card may have read this token already.
+        let known = sequence.early.take().is_some();
+        if known { std::mem::swap(&mut room.streams, &mut sequence.streams); } else { look_up(config, &self.files, &self.sights, tokens, before, room)?; }
         counts.tick(0, "0 read the token's rows from disk")?;
-        let fixed = Fixed { config, kept: self.kept, context: self.context, learns: n <= FEW_TOKENS || !(self.keeps && self.written >= WRITTEN) };
-        let mut first = 0;
+        let fixed = Fixed { config, kept: self.kept, context: self.context, learns: n <= FEW_TOKENS || !(self.keeps && self.written >= WRITTEN), goes_on: false };
+        let cut = cut(self.blocks.iter().map(|block| block.card));
+        let mut first = if known { cut.unwrap_or(0) } else { 0 };
         let mut card = 0;
         while first < self.blocks.len() {
             card = self.blocks[first].card;
@@ -263,9 +308,40 @@ impl NemoChonk {
                 left -= (counts.copies - before).min(left);
             }
         }
+        // No slots may come or go for the token after this one.
+        let next = next.filter(|_| wanted == 1 && elastic::wanted(sequence.held, sequence.tokens + 1, self.context).is_none() && sequence.tokens < self.context);
         let s = &mut self.scratch[card];
-        add_scores(&self.output, &s.x, n, wanted, config.hidden, self.vocabulary, &mut self.scores, &mut self.made, &mut room.bytes)?;
-        counts.tick(s.x.device(), "a output")
+        let (Some(next), Some(cut)) = (next, cut) else {
+            add_scores(&self.output, &s.x, n, wanted, config.hidden, self.vocabulary, &mut self.scores, &mut self.made, &mut room.bytes)?;
+            return counts.tick(s.x.device(), "a output");
+        };
+        if !begin_scores(&self.output, &s.x, self.vocabulary, &mut self.scores, &mut self.made)? {
+            return add_scores(&self.output, &s.x, n, wanted, config.hidden, self.vocabulary, &mut self.scores, &mut self.made, &mut room.bytes);
+        }
+        end_scores(0..COMMON, &self.scores, &mut self.made)?;
+        let common = self.vocabulary / PLACES * COMMON;
+        let guess = next.first(&self.made[..common], &mut self.likely);
+        let near = self.blocks[0].card;
+        let mut part = |guess: u32, from: usize, to: usize, sequence: &NemoChonkSequence, room: &mut Room, counts: &mut Counts| -> Result<(), CardError> {
+            if from == 0 { look_up(config, &self.files, &self.sights, &[guess], sequence.tokens, room)?; }
+            let fixed = Fixed { goes_on: from > 0, ..fixed };
+            run(&fixed, &mut self.blocks[from..to], from, &sequence.states[from..to], &mut self.scratch[near], room, counts, Some(&mut *workers), trace, 1, sequence.tokens, true)
+        };
+        sequence.keep(config, self.kept, cut)?;
+        let first = FIRST.min(cut);
+        // From here on, `pieces` gives the states from before the token.
+        sequence.early = guess;
+        if let Some(guess) = guess { part(guess, 0, first, sequence, room, counts)?; }
+        end_scores(COMMON..PLACES, &self.scores, &mut self.made)?;
+        let sure = next.first(&self.made, &mut self.likely);
+        if sure != guess {
+            sequence.forget_early(config, self.kept)?;
+            sequence.early = sure;
+            if let Some(sure) = sure { part(sure, 0, first, sequence, room, counts)?; }
+        }
+        if sure.is_none() { return Ok(()); }
+        part(sure.unwrap_or(0), first, cut, sequence, room, counts)?;
+        get_floats(&self.scratch[near].streams, config.hidden * config.streams, &mut sequence.streams, &mut room.bytes)
     }
 
     /// Reads several batches, with the scores of the last so many tokens of each. While the first card works on a group of them, the second
@@ -278,7 +354,7 @@ impl NemoChonk {
         let config = &self.config;
         let (files, sights) = (&self.files, &self.sights);
         let wide = config.hidden * config.streams;
-        let fixed = Fixed { config, kept: self.kept, context: self.context, learns: !(self.keeps && self.written >= WRITTEN) };
+        let fixed = Fixed { config, kept: self.kept, context: self.context, learns: !(self.keeps && self.written >= WRITTEN), goes_on: false };
         let (near, far) = (self.blocks[0].card, self.blocks[cut].card);
         let (near_blocks, far_blocks) = self.blocks.split_at_mut(cut);
         let (near_states, far_states) = sequence.states.split_at(cut);
@@ -381,6 +457,8 @@ struct Fixed<'a> {
     context: usize,
     /// Whether the uses of experts in these tokens change which ones have a slot.
     learns: bool,
+    /// The card has the streams already, from the blocks before.
+    goes_on: bool,
 }
 
 /// The streams of some tokens before the first block.
@@ -417,7 +495,7 @@ fn run(
         s.pending_move = false;
     }
     let watches = trace.watches();
-    put_floats(&mut s.streams, &room.streams, &mut room.bytes)?;
+    if !fixed.goes_on { put_floats(&mut s.streams, &room.streams, &mut room.bytes)?; }
     counts.tick(device, "1 cross over")?;
     for (at, block) in blocks.iter_mut().enumerate() {
         let number = first + at;
@@ -648,6 +726,7 @@ impl Engine for NemoChonk {
 
     #[unconfined]
     fn go_back(&self, sequence: &mut NemoChonkSequence, mark: &Mark) -> Result<(), CardError> {
+        sequence.early = None;
         saved::go_back(&sequence.pieces(&self.config, self.kept).0, mark)?;
         sequence.tokens = mark.tokens;
         Ok(())
@@ -660,6 +739,7 @@ impl Engine for NemoChonk {
 
     #[unconfined]
     fn snap_restore(&self, sequence: &mut NemoChonkSequence, snap: &Snap) -> Result<(), CardError> {
+        sequence.early = None;
         saved::snap_restore(snap, &sequence.pieces(&self.config, self.kept).0)?;
         sequence.tokens = snap.tokens;
         Ok(())
@@ -677,6 +757,7 @@ impl Engine for NemoChonk {
     fn put_back(&mut self, sequence: &mut NemoChonkSequence, copy: &Copy) -> Result<(), CardError> {
         // Another text, whose answers used other experts.
         self.written = 0;
+        sequence.forget_early(&self.config, self.kept)?;
         self.fit(sequence, copy.tokens, false)?;
         saved::put_back(&sequence.pieces(&self.config, self.kept).1, copy)
     }
@@ -846,6 +927,9 @@ impl Engine for NemoChonk {
             rooms,
             together,
             lent: false,
+            early: !std::env::var("RATTLE_EARLY").is_ok_and(|text| text == "0"),
+            next: None,
+            likely: Vec::with_capacity(1024),
             keeps: std::env::var("RATTLE_KEEP").map_or(false, |text| text == "1"),
             written: 0,
             made: Vec::with_capacity(vocabulary),
@@ -877,6 +961,7 @@ impl Engine for NemoChonk {
         }
         true
     }
+    fn go_ahead(&mut self, next: Option<Coming>) { self.next = next; }
     fn context(&self) -> usize { self.context }
     fn crossing(&self) -> usize { crossings(&self.places) * self.config.hidden * self.config.streams * 4 }
     fn show(&mut self, sights: Vec<Sight>) -> bool {
@@ -899,7 +984,7 @@ impl Engine for NemoChonk {
             let device = self.scratch[block.card].x.device();
             states.push(State::new(&self.config, device, recurrent, self.context, self.kept, self.elastic.has(device))?);
         }
-        Ok(NemoChonkSequence { tokens: 0, held: 0, states })
+        Ok(NemoChonkSequence { tokens: 0, held: 0, states, early: None, streams: Vec::with_capacity(self.sizes.wide), before: Vec::new() })
     }
 
     #[unconfined]

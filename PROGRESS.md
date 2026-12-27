@@ -117,6 +117,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-27 | Ideas from capy-flash: long prompts, room for the answer | On `capy-2026-12-27`, measured | NemoChonk reads 32,000 tokens at 481 to 558 tok/s and 100,000 at 390 to 473. With little room for the answer, Qwen4 answers 8 instead of 3 of 8 questions |
 | 2026-12-27 | Zeros in NemoChonk, Qwen4 reading ahead, drafts that follow names | Joined into `capy-2026-12-27`, measured, off by default | NemoChonk 53.0 to 55.5 tok/s, a changed file 117 to 137, the message after a long task 9.0 to 0.24 s |
 | 2026-12-27 | Ideas from QEngine: thoughts in circles end, `--starts` | On `capy-2026-12-27`, measured | First answer after a restart with a long system prompt 26.5 to 1.1 s (`--starts`, off by default) |
+| 2026-12-27 | NemoChonk starts on the next token early; long prompts in groups by default; Muse Glimmer's drafter by default | On `capy-2026-12-27`, measured | 46.6 to 50.2 tok/s with the same texts. 7 to 9% faster reading from 32,000 tokens on. Muse Glimmer 24.5 to 29 to 35 tok/s |
 
 ## Open issues / blockers (2026-12-27)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -133,7 +134,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 ## Next step (2026-12-27)
 **Local branches, nothing merged or pushed, the owner said to wait:** `plan2-2026-12-24`, on it `docs-2026-12-25`, `review-2026-12-25` (fixes), `joined-2026-12-25` (fixes and four speedups), and on that `capy-2026-12-27` (newest here) and, in other folders, `zeros-2026-12-26` and `ahead-2026-12-26`. Each alone on an older state: `graphs-2026-12-25` and `fill-2026-12-25`, off by default.
 
-**Running:** `tools/runlist.sh` on `capy-2026-12-27` works through what was postponed, `--list` shows what is left. Then: decide with the owner about merging, and which of `RATTLE_TURN`, `RATTLE_AHEAD` and `RATTLE_FOLLOW` become the default.
+**Done:** all steps of `tools/runlist.sh` on `capy-2026-12-27`. Then: decide with the owner about merging, and which of `RATTLE_TURN`, `RATTLE_AHEAD` and `RATTLE_FOLLOW` become the default.
 
 **On `plan2-2026-12-24`** (from `main` at `690ba97`): six rounds of features. Not merged or pushed, the owner is asked.
 
@@ -1127,3 +1128,13 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
   Muse Glimmer: the same 24 texts as on 2026-12-23, top token 16,038 of 16,039, worst cosine 0.9997286, perplexity on 10,000 tokens 4.049965 against 4.049957 (+0.00019%). `check_lending.py`: all 12 answers as without drafts.
 - **Muse Glimmer's drafter is on in its run script** if its file is there. With 163,840 tokens allowed, six questions were written at 28.8 to 35.3 instead of 24.5 tok/s. The owner asked whether all layers are on the cards: they are (`--show-plan`: blocks 0 to 21 on the 3060 Ti, 22 to 51 on the P100). The free memory in tests comes from their short context.
 - **Tapes of kernels (`Engine-graphs`, `RATTLE_TAPES`):** Qwen4 written at 76.1 without, 78.1 with 1 and 74.8 with 2, one run each. 2.6% with 1 is within what single runs differ. **Filled-in tool calls (`Engine-fill`, `RATTLE_FILL=1`):** 110 → 107 s for 33 calls, the same verdicts. Under the limit of 5%, so not joined.
+
+### NemoChonk starts on the next token before all scores are there (2026-12-27)
+- **Why:** a recording (`tools/timeline.sh`, texts of the report) shows that the last step, all scores on the P100, takes 1.3 of 13.7 ms with Qwen4 and 2.15 of 21.9 ms with NemoChonk. The 3060 Ti waits meanwhile.
+- **How:** `NemoChonk::batch` takes the first 65,536 scores, and `Coming::first` chooses from them as the answer will be, with the same random number. The 3060 Ti runs four blocks for that token, then the other scores are there. If they choose another token, the first card's states go back and it starts again. The next `read` finds its first half done. `pieces` gives marks and copies the states from before the token.
+- **Measured** (`tools/speed.sh nemochonk`, texts of the report, 512 tokens each, twice in turn, tok/s): greedy 47.6 and 45.6 without, 50.0 and 50.4 with it. Temperature 0.7 and top_p 0.95: 44.9 and 45.3, 46.8 and 46.4. Always the same texts. 1,169 of 1,280 and 1,153 of 1,280 guesses stayed.
+- **Checks:** `check_server.py` with NemoChonk 44 of 44, `tests/sampling:choose --self-test`. The scores themselves come from the same kernels, so the long accuracy check wasn't run again.
+- **`RATTLE_TURN=1` isn't repeatable:** at temperature 0, the second text of the report comes out in two forms, depending on which texts came before, also with `RATTLE_EARLY=0`. The processor's turned matrices round in another way than the card's. Without it, the texts were the same in all orders.
+- **Qwen4:** not built there. Its run script drafts with the model's own layer, which uses a quarter of the vocabulary already.
+- **Tapes of kernels again:** equal scores, but 79.7 against 79.4 tok/s without drafts and 95.3 against 94.7 with them. Dropped.
+- **`check_tools.py` with NemoChonk:** all pass, after the check for closed thoughts got that model's own end token (`</s>`).

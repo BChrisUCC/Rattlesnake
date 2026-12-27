@@ -1,13 +1,15 @@
 #![dialect(Rust)]
 //! A drafter that draws with the same random numbers as the model agrees with it more often than one that takes its likeliest token.
 
-use crate::all::Settings;
+use crate::all::{Settings, first_best, list_best};
 
 /// How many places ahead the random numbers are known.
 pub(crate) const AHEAD: usize = 8;
 /// How far the places of the model's tokens in the draw may lie from the drafter's, as a logistic distribution's scale on the logit of the
 /// random number. From a simulation (2026-12-25), not from a model.
 const BLUR: f64 = 0.6;
+/// How many of the likeliest tokens `first` looks at.
+const LIKELY: usize = 64;
 
 /// How the next tokens will be drawn: the settings, and the random number of each place if every place takes one.
 #[derive(Clone, Copy)]
@@ -17,6 +19,14 @@ pub struct Coming {
 }
 
 impl Coming {
+    /// The next token if these were all scores, as good as always. `room` is only there so that no memory is needed.
+    pub fn first(&self, scores: &[f32], room: &mut Vec<(u32, f32)>) -> Option<u32> {
+        if !(self.settings.temperature > 0.0) { return first_best(scores); }
+        room.clear();
+        list_best(scores, LIKELY.max(self.settings.top_k), room);
+        self.guess(0, room).map(|(token, _)| token)
+    }
+
     /// The token that the draw for a place would take if the model had a drafter's scores, and about how likely the model takes it too.
     /// `likely` are the drafter's likeliest tokens in any order. `None` if the place is too far or the best score isn't a finite number.
     pub fn guess(&self, place: usize, likely: &[(u32, f32)]) -> Option<(u32, f32)> {

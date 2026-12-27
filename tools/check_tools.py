@@ -269,7 +269,7 @@ try:
     check('note_repeats: the text before it stays', noted.startswith(plain[:plain.rindex('no') + 2]), (plain, noted))
     check('note_repeats: other chats stay as they are', text_of(other, note_repeats=True) == text_of(other) and text_of(same[:5], note_repeats=True) == text_of(same[:5]) and text_of(same, note_repeats=False) == plain)
     # With a bias for the token that ends an answer, the model ends some answers inside its thoughts. The first bias that does so is taken.
-    mark = '<|eot|>' if '<|eot|>' in plain else '<|im_end|>'
+    mark = next((own for own in ('<|eot|>', '<|im_end|>') if own in plain), '</s>')
     ending = json.loads(ask('/tokenize', dict(content=mark, parse_special=True))[1])['tokens']
     def hasty(bias, **more): return json.loads(ask('/v1/chat/completions', dict(messages=[dict(role='user', content='Which is larger, 17 times 23 or 400? Think, then answer.')], max_tokens=600, temperature=0, logit_bias={str(ending[0]): bias}, **more))[1])
     for bias in (6, 10, 12, 14, 15, 16, 18, 22, 26, 30, 40, 100):

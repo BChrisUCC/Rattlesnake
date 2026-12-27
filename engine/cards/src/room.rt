@@ -89,7 +89,7 @@ impl Sizes {
 }
 
 /// Into how many parts one token's scores are cut. A card has as many places for copies that run beside kernels.
-const PLACES: usize = 8;
+pub const PLACES: usize = 8;
 
 /// Writes values to the start of a buffer.
 pub fn send(buffer: &mut Buffer, values: impl Iterator<Item = u32>, bytes: &mut Vec<u8>) -> Result<(), CardError> {
@@ -193,6 +193,29 @@ pub fn add_scores(
         add_floats(scores, many * vocabulary, made, bytes)?;
         token += many;
     }
+    Ok(())
+}
+
+/// Starts on all scores of one token, whose parts `end_scores` then takes. False if the vocabulary has no such parts.
+pub fn begin_scores(output: &Matrix, x: &Buffer, vocabulary: usize, scores: &mut Buffer, made: &mut Vec<f32>) -> Result<bool, CardError> {
+    let part = vocabulary / PLACES;
+    if vocabulary % (64 * PLACES) != 0 || part <= 1024 || part * 4 > 1 << 20 { return Ok(false); }
+    for place in 0..PLACES {
+        output.multiply_rows(x, 0, scores, (place * part) as u64, (place * part) as u64, part as u64, 1)?;
+        scores.begin_reads()?;
+        if !scores.start_read((place * part * 4) as u64, (part * 4) as u64, place as u32)? { return Err(CardError::Place("scores")); }
+    }
+    made.clear();
+    made.resize(vocabulary, 0.0);
+    Ok(true)
+}
+
+/// Waits for these parts of what `begin_scores` began.
+#[unconfined]
+pub fn end_scores(parts: std::ops::Range<usize>, scores: &Buffer, made: &mut [f32]) -> Result<(), CardError> {
+    let _span = Span::new("wait for the scores");
+    let part = made.len() / PLACES;
+    for place in parts { scores.end_floats(place as u32, &mut made[place * part..(place + 1) * part])?; }
     Ok(())
 }
 
