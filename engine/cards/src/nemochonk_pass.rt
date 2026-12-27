@@ -62,6 +62,8 @@ struct Block {
 /// The next token is guessed from the scores of so many eighths of the vocabulary. Its first blocks run while the other card
 /// makes the rest of the scores, and those say whether the guess stays. `RATTLE_EARLY=0` turns it off.
 const COMMON: usize = 2;
+/// So many experts at most move to the first card after a token that it read early because of a hint.
+const HINTED: usize = 8;
 /// No token.
 const NOTHING: u32 = u32::MAX;
 /// After so many blocks of the first card, the rest of the scores should be there.
@@ -402,7 +404,8 @@ impl NemoChonk {
                     if read != NOTHING { put_back(config, fixed.kept, near_states, &sequence.before)?; }
                     read = token;
                     look_up(config, &self.files, &self.sights, &[token], before + 1, near_room)?;
-                    let fixed = Fixed { asked: Some((wants, token)), ..fixed };
+                    let fixed = Fixed { asked: Some((wants, token)), learns: false, ..fixed };
+                    near_room.taken.clear();
                     run(&fixed, near_blocks, 0, near_states, near_scratch, near_room, &mut self.counts, Some(&mut *workers), &mut Blind, 1, before + 1, true)?;
                     continue;
                 }
@@ -414,7 +417,25 @@ impl NemoChonk {
         if read != NOTHING { sequence.early = Some(read); }
         let sure = sure?;
         if sure.is_none() || sure != sequence.early { return sequence.forget_early(config, self.kept); }
-        get_floats(&self.scratch[near].streams, config.hidden * config.streams, &mut sequence.streams, &mut self.rooms[0].bytes)
+        let room = &mut self.rooms[0];
+        get_floats(&self.scratch[near].streams, config.hidden * config.streams, &mut sequence.streams, &mut room.bytes)?;
+        // How long a wrong token was worked on is up to chance. So only now, the right one's experts count for the slots, and the same text gets
+        // the same slots each time.
+        let mut taken = room.taken.chunks_exact(config.experts_used);
+        let mut left = HINTED;
+        for number in 0..cut {
+            let Work::Experts { experts, .. } = &mut self.blocks[number].work else { continue };
+            if experts.is_whole() { continue; }
+            if let Some(chosen) = taken.next() { experts.learn(chosen, config.experts_used); }
+        }
+        for at in 0..cut {
+            let Work::Experts { experts, pool, .. } = &mut self.blocks[(sequence.tokens + at) % cut].work else { continue };
+            if left == 0 || experts.is_whole() { continue; }
+            let before = self.counts.copies;
+            if experts.move_in(left.min(AT_A_BLOCK), &Own(config, pool), &mut self.counts, &mut room.bytes)? { self.scratch[near].pending_move = true; }
+            left -= (self.counts.copies - before).min(left);
+        }
+        Ok(())
     }
 
     /// Reads several batches, with the scores of the last so many tokens of each. While the first card works on a group of them, the second
@@ -606,6 +627,7 @@ fn run(
                     get_numbers(&s.experts, n * used, &mut room.chosen, &mut room.bytes)?;
                 }
                 trace.chose(0, number, &room.chosen);
+                if fixed.asked.is_some() { room.taken.extend_from_slice(&room.chosen); }
                 let gaps = experts.note(&room.chosen, used, fixed.learns, counts);
                 if n >= FROM { experts.divide(&room.chosen, workers.is_some()); }
                 if gaps && experts.needs_help(&room.chosen, n >= FROM) {
@@ -617,7 +639,7 @@ fn run(
                     }
                     experts.missing(&room.chosen, &room.shares, used, n >= FROM, &mut room.uses);
                     misses = true;
-                    fetched = n <= FEW_TOKENS && experts.fetch(&room.chosen, &Own(config, pool), &mut room.uses, &mut room.fetched, counts, &mut room.bytes)?;
+                    fetched = n <= FEW_TOKENS && experts.fetch(fixed.asked.is_none(), &room.chosen, &Own(config, pool), &mut room.uses, &mut room.fetched, counts, &mut room.bytes)?;
                 }
             }
             counts.tick(device, "3 choices sent back")?;
@@ -692,7 +714,7 @@ fn run(
                 if watches { trace.see(0, number, "ffn/out", &get(&s.y, n * hidden)?); }
                 output.add(config, &s.streams, &s.y, n)?;
                 counts.tick(device, "7 shared expert")?;
-                if !fetched && fixed.learns && !(n == 1 && experts.waits && fixed.asked.is_none()) && experts.move_in(moves(n, last), &pool, counts, &mut room.bytes)? {
+                if !fetched && fixed.learns && !(n == 1 && experts.waits) && experts.move_in(moves(n, last), &pool, counts, &mut room.bytes)? {
                     s.pending_move = true;
                 }
                 counts.tick(device, "9 moving experts")?;
@@ -1017,7 +1039,7 @@ impl Engine for NemoChonk {
             early: !std::env::var("RATTLE_EARLY").is_ok_and(|text| text == "0"),
             next: None,
             hint: None,
-            hints: std::env::var("RATTLE_HINTS").is_ok_and(|text| text == "1"),
+            hints: !std::env::var("RATTLE_HINTS").is_ok_and(|text| text == "0"),
             likely: Vec::with_capacity(1024),
             keeps: std::env::var("RATTLE_KEEP").map_or(false, |text| text == "1"),
             written: 0,

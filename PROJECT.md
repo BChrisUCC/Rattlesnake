@@ -95,7 +95,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Staying up | A model that doesn't fit names a context that would. Old chats go when RAM is short. `/health` and systemd's watchdog know of a hung step |
 | Records | `--log-prompts` with times and a size limit, `tools/replay.py`, `tools/report.sh`, `tools/settings.py`, `tools/timeline.sh` |
 | Reading long prompts | Marks no longer make the cards wait for each other: NemoChonk reads 32,000 tokens at 558 instead of 481 tok/s, and 100,000 at 473 instead of 390. From 16,384 tokens on, two batches go through a block together, with memory that the experts lend: 7 to 9% faster again |
-| NemoChonk's next token | The 3060 Ti starts on it before the P100 has made all scores: 46.6 → 50.2 tok/s, the same texts |
+| NemoChonk's next token | The 3060 Ti starts on it before the P100 has made all scores: 46.6 → 50.2 tok/s, the same texts. If the text gives a hint, it starts even before the P100 does: 50.1 → 52.0, and 48.7 → 58.8 on repeated text |
 | Room for the answer | Thoughts without a limit leave a quarter of the allowed tokens for the answer, at most 8,000 (`--answer-room`), and end when they go round in circles |
 | After a restart | `--starts FILE` reads the system prompts of the last chats again while nobody asks |
 | Terminal | `rattlenode chat` talks with a running server. A line editor, `/back`, and Ctrl+C ends an answer |

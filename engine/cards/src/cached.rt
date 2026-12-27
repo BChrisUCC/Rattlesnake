@@ -309,6 +309,12 @@ impl Cached {
         misses > 0
     }
 
+    /// The part of `note` that `learns` stands for, for uses that were noted without it.
+    pub fn learn(&mut self, chosen: &[u16], used: usize) {
+        let Some(cache) = &mut self.cache else { return };
+        for token in chosen.chunks_exact(used) { cache.used(token); }
+    }
+
     /// Lists the experts that the CPU computes, with the tokens that chose them and their shares, in the order of their numbers.
     pub fn missing(&mut self, chosen: &[u16], shares: &[f32], used: usize, many: bool, uses: &mut Vec<(usize, usize, f32)>) {
         uses.clear();
@@ -325,10 +331,10 @@ impl Cached {
 
     /// Starts to copy some of a few tokens' missing experts to the card, and takes them out of `uses`, which `missing` made. The most
     /// used ones get slots of their own if others are used less, and the others go to guest slots. False if the CPU keeps them all.
-    /// Before the kernels that use `fetched`, `Half { half: 0, .. }.ready()` has to be called.
+    /// Before the kernels that use `fetched`, `Half { half: 0, .. }.ready()` has to be called. Without `keeps`, all go to guest slots.
     #[unconfined]
     pub fn fetch(
-        &mut self, chosen: &[u16], source: &impl Source, uses: &mut Vec<(usize, usize, f32)>, fetched: &mut Fetched, counts: &mut Counts,
+        &mut self, keeps: bool, chosen: &[u16], source: &impl Source, uses: &mut Vec<(usize, usize, f32)>, fetched: &mut Fetched, counts: &mut Counts,
         bytes: &mut Vec<u8>,
     ) -> Result<bool, CardError> {
         fetched.guests.clear();
@@ -346,7 +352,7 @@ impl Cached {
                 if cache.score(uses[at].0) > cache.score(uses[best].0) { best = at; }
             }
             let expert = uses[best].0;
-            let change = cache.change_for(expert, self.margin, chosen);
+            let change = if keeps { cache.change_for(expert, self.margin, chosen) } else { None };
             if change.is_none() && guests == room { break; }
             let own = source.expert(expert)?;
             let gate = own.gate.as_ref().map(|gate| gate.bytes());
