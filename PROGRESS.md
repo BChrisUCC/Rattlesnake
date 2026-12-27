@@ -135,6 +135,10 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 
 **On `plan2-2026-12-24`** (from `main` at `690ba97`): six rounds of features. Not merged or pushed, the owner is asked.
 
+**On `zeros-2026-12-26`** (from `joined-2026-12-25`, not merged or pushed): NemoChonk skips zeros on the processor, off by default. When the computer is idle: `tools/check_zeros.sh`. For Muse Glimmer's drafter with long contexts, the measurement is step `muse-lending` of `tools/runlist.sh`.
+
+**On `ahead-2026-12-26`** (from `zeros-2026-12-26`, not merged or pushed): Qwen4's next prompt read ahead, and drafts that follow changed names, both off by default. When the computer is idle: `tools/check_ahead.py bazel-bin/app/rattlenode QWEN4`.
+
 **Postponed until the owner's video conversion has ended** (from 2026-12-25 02:27 UTC). First check that no `ffmpeg`, HandBrake or similar runs. Speeds measured before that are not results:
 - `tools/check_setup.py` with Muse Glimmer: the times of three new chats (a build ran beside the last try).
 - `BOTH=0 tools/check_lending.py PROGRAM MUSE DFLASH`: the six questions with 163,840 tokens allowed, and a text past the real limit (about 20 minutes). Then `tools/check_generation_muse.sh`.
@@ -1072,6 +1076,24 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
 - **Shared draws** (`RATTLE_SHARED_DRAW=1`, off): `docs/SPEEDUPS.md`.
 - **Checks:** the build with proofs, `tests/serve:tools`, `:lookup` (8,213 searches), `:calls`, `tests/sampling:choose --self-test`, `tools/check_sampling.py`, `tests/compute:experts` (the same results).
 - **Ideas looked into and not built:** a smaller file of Muse Glimmer's drafter (needs a download), scoring only common tokens in that drafter (2 to 4%, estimated), DFlash for Qwen4 (large, -15 to +15%, estimated), drawing in the order of token numbers (changes the text of every seed).
+
+### NemoChonk skips zeros, and the drafters' files (2026-12-25)
+- **Asked for by the owner:** the three best ideas of the search for new speedups. Branch `zeros-2026-12-26`, from `joined-2026-12-25`. The video conversion still ran, so **no model was run, no card was used and no speed was measured**.
+- **Zeros in NemoChonk's experts:** built, off by default (`RATTLE_TURN=1`), described at the end of `docs/SPEEDUPS.md`. New: `kernels::multiply_turned` (proved), `Matrix::turn_all`, `Pool::turn`, `shim_write_turned`, `tests/gpu:turned`, `tools/check_zeros.sh`.
+- **Checks:** `tests/compute:experts 4 16 0`: turned and turned back gives the same bytes, and 200 rounds of 1 to 40 inputs differ from the matrices in rows by at most 2.7e-7. The old ways still give the same bits. The card's kernel was compiled as C++ and gives the rows back on the processor. `tools/check_ffi.py` 93 of 93. The program builds with its proofs.
+  **Not run:** `tests/gpu:turned`, `tools/check_zeros.sh`.
+- **Muse Glimmer's drafter above 98,304 tokens:** nothing left to build. The cause was the output matrix, which no longer fitted on a card. Since 2026-12-24 the drafter and the end of the keys and values take turns in the same memory (`plan2-2026-12-24`, in this branch too). Only the speed is unmeasured. Chats of more than about 84,000 tokens are still written without drafts.
+- **Muse Glimmer's drafter file** is a DFlash2 model for 1.5 already. The engine uses it with its convolution and selector. Unsloth's file hasn't changed since. z-lab's DFlash2 is for version 1.0 and wouldn't fit.
+- **Qwen4's extra layer:** Qwen updated it on 2026-12-07 (`e45bb952`). The first shard here is Unsloth's of the same day, after the update: its SHA-256 `d37d1909...` is that of their newest one.
+- **Also:** `engine/serve/src/lookup.rt` on `joined-2026-12-25` didn't build in `app:rattlenode`. Taken over here: the uncommitted fix from `Engine-review`.
+
+### Qwen4's next prompt read ahead, and drafts that follow changes (2026-12-25)
+- **Two small ideas from the same search**, built while the measurements wait. Branch `ahead-2026-12-26`, from `zeros-2026-12-26`. The video conversion still ran, so **no model was run, no card was used and no speed was measured**. Both are off by default and described at the end of `docs/SPEEDUPS.md`.
+- **Reading ahead** (`RATTLE_AHEAD=1`, or `log` to only count): new `engine/serve/src/ahead.rt`, `Work::Ahead`, `Memory::read_ahead`, and `Wishes::stays`, which keeps the mark that the next prompt goes back to. **Following** (`RATTLE_FOLLOW=1`): `Follower` in `engine/serve/src/lookup.rt`.
+- **Checks:** `tests/reuse:chats` (new: read to the end, stopped after two parts, another chat in between, a failure, and 14 calls of tools, after which the mark is only there with `stays`), `tests/serve:ahead` (new, Qwen4's vocabulary: 4 chats, 4 answers and 4 next messages each, and the next prompt always begins with what was read ahead),
+  `tests/serve:lookup` (new: a changed name and new tokens, with the drafts missing only where they have to), `tests/serve:tools`. The program builds with its proofs. `tools/check_ahead.py` was only tried with a stand-in for the program.
+  **Not run:** a real server with either setting. The step from the server to the model's thread (`Work::Ahead`) has only been compiled.
+- **Played:** 10 to 26% fewer passes for files with a changed name, 3 to 8% for real changes, 2 to 3% for new lines.
 
 ### Ideas from capy-flash: long prompts, experts that stay, room for the answer (2026-12-27)
 - **Where it comes from:** the owner had capy-flash v0.21.0 reviewed, and three ideas were chosen to be built. None of them was here. Branch `capy-2026-12-27`, from `joined-2026-12-25`. **Nothing has run on a model or a card**, since other work used the cards.

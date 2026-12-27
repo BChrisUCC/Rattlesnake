@@ -48,6 +48,21 @@ impl Pool {
         *self.read.lock().unwrap() = None;
     }
 
+    /// Turns the outer matrices, so that the CPU skips the inner values that are zero, which most are. Call it after `read` with `all`,
+    /// while nobody else has an expert.
+    pub fn turn(&self) {
+        let mut read = self.read.lock().unwrap();
+        let Some(own) = read.take() else { return };
+        let (mut numbers, mut ups, mut downs) = (Vec::new(), Vec::new(), Vec::new());
+        for (number, expert) in own {
+            numbers.push(number);
+            ups.push(expert.up.clone());
+            downs.push(expert.down.clone());
+        }
+        let downs = Matrix::turn_all(downs);
+        *read = Some(numbers.into_iter().zip(ups).zip(downs).map(|((number, up), down)| (number, Arc::new(Expert { gate: None, up, down }))).collect());
+    }
+
     /// With `all`, reads every expert now. Otherwise each is read when it is first needed, and stays.
     #[unconfined]
     pub fn read(all: bool, config: &Config, files: Arc<Files>, block: usize) -> Result<Pool, LoadError> {

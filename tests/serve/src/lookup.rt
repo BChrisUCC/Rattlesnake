@@ -1,10 +1,10 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
-//! `lookup`: whether `Lookup` finds what a plain search of the whole text finds.
+//! `lookup`: whether `Lookup` finds what a plain search of the whole text finds, and whether `Follower` keeps its place and learns a name.
 //! `lookup MODEL.gguf[,MORE SHARDS] OLD NEW [OLD NEW]...`: plays writing the files NEW after a prompt with the files OLD, with drafts from the
-//! text as `serve` takes them, once with the search of the last 4,096 tokens that it had before and once with `Lookup`. Reads the vocabulary only.
+//! text as `serve` takes them, once with the search of the last 4,096 tokens that it had before once with `Lookup`, and once with `Follower`. Reads the vocabulary only.
 
-use serve::{Lookup, Speaker};
+use serve::{Follower, Lookup, Speaker};
 use shards::Files;
 use std::time::Instant;
 
@@ -56,7 +56,25 @@ fn plain(text: &[u32], least: usize, most: usize, out: &mut Vec<u32>) {
     suffix_draft(text, len, least, most, out);
 }
 
+/// A text of different tokens is written again with a name of two tokens instead of one, and once with new tokens between.
+fn follow() {
+    let mut text: Vec<u32> = (0..200).map(|at| if at % 20 == 10 { 7 } else { 1000 + at }).collect();
+    let copy: Vec<u32> = (0..200).flat_map(|at| match at { 105 => vec![5000, 5001, 5002, 1105], _ if at % 20 == 10 => vec![8, 9], _ => vec![1000 + at] }).collect();
+    let (mut lookup, mut follower, mut draft) = (Lookup::new(8, 1000), Follower::new(), Vec::new());
+    let mut without = Vec::new();
+    for (at, &token) in copy.iter().enumerate() {
+        follower.draft(&mut lookup, &text, 1, &mut draft);
+        if draft != [token] { without.push(at); }
+        text.push(token);
+    }
+    // The first eight tokens, the first new name with the two tokens after it, and the new tokens with the two after them.
+    let right: Vec<usize> = (0..8).chain(10..14).chain(110..115).collect();
+    if without != right { fail(&format!("wrong or no drafts at {without:?} instead of {right:?}")); }
+    println!("follow: ok");
+}
+
 fn compare() {
+    follow();
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = |below: usize| {
         seed ^= seed << 13;
@@ -70,6 +88,7 @@ fn compare() {
         let long = if round % 3 == 0 { 9000 } else { 300 };
         let least = [3, 8][round / 4 % 2];
         let mut lookup = Lookup::new(least, long);
+        let (mut other, mut follower, mut followed) = (Lookup::new(least, long), Follower::new(), Vec::new());
         let mut text: Vec<u32> = Vec::new();
         let (mut own, mut right, mut old) = (Vec::new(), Vec::new(), Vec::new());
         while text.len() < long {
@@ -87,6 +106,9 @@ fn compare() {
             lookup.draft(&text, most, &mut own);
             plain(&text, least, most, &mut right);
             if own != right { fail(&format!("round {round}, {} tokens: {own:?} instead of {right:?}", text.len())); }
+            // Its drafts are free to differ, but it must cope with any text, and have one wherever the search has one.
+            follower.draft(&mut other, &text, most, &mut followed);
+            if followed.len() > most || followed.is_empty() && !own.is_empty() { fail(&format!("round {round}: a draft of {} tokens, at most {most}", followed.len())); }
             suffix_draft(&text, 4096, least, most, &mut old);
             searches += 1;
             drafts += (!own.is_empty()) as usize;
@@ -153,7 +175,9 @@ fn main() {
             let before = play(&text, prompt, most, adapts, &mut |text, count, out| { suffix_draft(text, 4096, least, count, out); });
             let far = play(&text, prompt, most, adapts, &mut |text, count, out| { suffix_draft(text, text.len(), least, count, out); });
             let after = play(&text, prompt, most, adapts, &mut |text, count, out| lookup.draft(text, count, out));
-            for (name, own) in [("old", before), ("whole, up to 8", far), ("new", after)] {
+            let (mut lookup, mut follower) = (Lookup::new(least, text.len()), Follower::new());
+            let follows = play(&text, prompt, most, adapts, &mut |text, count, out| follower.draft(&mut lookup, text, count, out));
+            for (name, own) in [("old", before), ("whole, up to 8", far), ("new", after), ("follows", follows)] {
                 println!("  {what:16} {name:14} {:6} passes, {:6} of {:6} accepted, {:.2} a pass, {:7.2} us a search, slowest {:7.1}, first {:8.1}", own.passes, own.accepted, own.drafted,
                     own.accepted as f64 / own.passes as f64, own.seconds * 1e6 / (own.searches.max(2) - 1) as f64, own.slowest * 1e6, own.first * 1e6);
             }

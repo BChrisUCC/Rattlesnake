@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 //! Requests and answers in the forms of OpenAI and Anthropic.
 
+use crate::ahead::{self, Follows};
 use crate::constrain::{ToolChoice, refusal};
 use crate::seen::{self, Seen, Sent, Shown};
 use crate::speaker::{Family, Speaker};
@@ -93,7 +94,7 @@ pub fn keeping(body: &Value) -> Result<Wishes, String> {
         Some(Some(own)) if own == "24h" => keep = Some(86400),
         _ => return Err(String::from("`prompt_cache_retention` has to be in_memory or 24h")),
     }
-    Ok(Wishes { reuses: field(body, "cache_prompt").is_none() || truth(body, "cache_prompt")?, salt: salt(body)?, keep, priority: 0 })
+    Ok(Wishes { stays: None, reuses: field(body, "cache_prompt").is_none() || truth(body, "cache_prompt")?, salt: salt(body)?, keep, priority: 0 })
 }
 
 /// What a request about saved chats asks for: `action` comes from the address. With `messages` or `prompt`, `save` is about that text.
@@ -126,6 +127,8 @@ pub struct Ask {
     pub keeps: Keeps,
     /// The prompts, each with the most tokens that may be written. Only the older form can have several.
     pub prompts: Vec<(Vec<u32>, usize)>,
+    /// What the chat's next prompt begins with, if that isn't what the model reads and writes now.
+    pub follows: Option<Follows>,
     /// The pictures of the prompt.
     pub seen: Vec<Seen>,
     /// How many answers each prompt gets.
@@ -886,6 +889,7 @@ const MOST_ANSWERS: usize = 32;
 
 struct Prompt {
     texts: Vec<Vec<u32>>,
+    follows: Option<Follows>,
     seen: Vec<Seen>,
     thinking: bool,
     continues: bool,
@@ -909,7 +913,7 @@ fn prompt(form: Form, body: &Value, speaker: &Speaker) -> Result<Prompt, String>
             None => None,
         };
         let Some(texts) = texts else { return Err(String::from("`prompt` has to be a string, a list of this model's token numbers, or a list of those")) };
-        Ok(Prompt { texts, seen: Vec::new(), thinking: false, continues: false, tool_specs: Vec::new(), allow_parallel: true, tool_choice: ToolChoice::None, strict_grammars: Vec::new() })
+        Ok(Prompt { texts, follows: None, seen: Vec::new(), thinking: false, continues: false, tool_specs: Vec::new(), allow_parallel: true, tool_choice: ToolChoice::None, strict_grammars: Vec::new() })
     } else {
         let (tool_choice, disable_parallel_choice) = parse_tool_choice(body)?;
         let parallel_field = match field(body, "parallel_tool_calls") {
@@ -947,7 +951,11 @@ fn prompt(form: Form, body: &Value, speaker: &Speaker) -> Result<Prompt, String>
         let more = field(body, "chat_template_kwargs");
         let tokens = if continues { speaker.continued(&messages, &tools, effort, keeps, more) } else { speaker.conversation(&messages, &tools, effort, keeps, more) }?;
         let thinking = !continues && speaker.starts_thinking(&tokens);
-        Ok(Prompt { texts: vec![tokens], seen, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars })
+        // With pictures, their rows would have to be kept too.
+        let follows = if speaker.family == Family::Qwen4 && !keeps && !continues && seen.is_empty() && ahead::is_told() {
+            Follows::new(speaker, messages, tools, effort, more.cloned(), &tokens)
+        } else { None };
+        Ok(Prompt { texts: vec![tokens], follows, seen, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars })
     }
 }
 
@@ -1035,7 +1043,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker, store: &Store) -> 
     if matches!(form, Form::Messages | Form::Responses) && copies != 1 {
         return Err(String::from("`n` isn't supported here"));
     }
-    let Prompt { mut texts, seen, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars } = prompt(form, body, speaker)?;
+    let Prompt { mut texts, follows, seen, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars } = prompt(form, body, speaker)?;
     let mut begins = Vec::new();
     if truth(body, "token_healing")? {
         // The prompt's last token may be a part of a longer one, so the model writes it once more, now with what follows.
@@ -1103,6 +1111,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker, store: &Store) -> 
         repeats,
         keeps: kept,
         prompts,
+        follows,
         seen,
         copies: copies as usize,
         continues,

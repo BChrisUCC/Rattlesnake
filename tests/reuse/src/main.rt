@@ -173,6 +173,67 @@ impl Run {
     fn end(self) { self.memory.finish(); }
 }
 
+/// The start of the next prompt is read before it comes.
+fn ahead(random: &mut Random) {
+    let plenty = 1 << 30;
+    let first = random.text(1000);
+    let next = [&first[..], &[9], &random.text(1300)].concat();
+    let whole = [&next[..], &[5, 5]].concat();
+    let plain = Wishes::default();
+    // `calls` tells how often it may ask before something comes.
+    let read = |run: &mut Run, tokens: &[u32], stays: usize, calls: usize| {
+        let asked = std::cell::Cell::new(0);
+        let comes = || {
+            asked.set(asked.get() + 1);
+            asked.get() > calls
+        };
+        run.memory.read_ahead(&mut run.model, tokens, stays, &plain, &comes)
+    };
+    // To the end, stopped after two parts, and stopped before it begins.
+    for (calls, done) in [(99, 1301), (2, 1024), (0, 0)] {
+        let mut run = Run::new(plenty);
+        assert!(run.ask(&first, &random.text(400), true) == Some(0));
+        assert!(read(&mut run, &next, 1000, calls) == Ok((done, 1301 - done)));
+        assert!(run.ask(&whole, &[], true) == Some(1000 + done));
+        // The message was already there.
+        assert!(read(&mut run, &next, 1000, 99) == Ok((0, 0)));
+        assert!(run.ask(&whole, &[], true) == Some(whole.len()));
+    }
+    // The same question again still finds its mark, and so does the chat after another one.
+    let mut run = Run::new(plenty);
+    assert!(run.ask(&first, &random.text(400), true) == Some(0));
+    assert!(read(&mut run, &next, 1000, 99) == Ok((1301, 0)));
+    assert!(run.ask(&first, &random.text(400), true) == Some(1000));
+    assert!(read(&mut run, &next, 1000, 99) == Ok((1301, 0)));
+    let other = [vec![8], random.text(700)].concat();
+    assert!(run.ask(&other, &[1], true) == Some(0));
+    // The present text is of another chat.
+    assert!(read(&mut run, &next, 1000, 99) == Ok((0, next.len())));
+    assert!(run.ask(&whole, &[], true) == Some(next.len()));
+    // After a failure, the chat starts from nothing.
+    let mut run = Run::new(plenty);
+    assert!(run.ask(&first, &random.text(400), true) == Some(0));
+    run.model.fails = 700;
+    assert!(read(&mut run, &next, 1000, 99).is_err());
+    run.model.fails = 0;
+    assert!(run.ask(&whole, &[], true) == Some(0));
+    // Many calls of tools, each with thoughts: the mark before the first of them stays only if it was asked for.
+    for (stays, found) in [(Some(1000), true), (None, false)] {
+        let mut run = Run::new(plenty);
+        // Marks far apart, so that the first one leaves the smallest gap.
+        let mut prompt = first.clone();
+        for step in 0..14 {
+            assert!(run.ask_with(&prompt, &[1, 2], Some(&Wishes { stays, ..plain }), true).is_some());
+            prompt.extend([1, 2]);
+            prompt.extend(random.text(1000 + 100 * step));
+        }
+        let (read, left) = read(&mut run, &next, 1000, 99).unwrap();
+        assert!(left == 0 && (read == 1301) == found, "{read} tokens read");
+        assert!(run.ask(&whole, &[], true) == Some(next.len()));
+    }
+    println!("ok     the next prompt is read ahead");
+}
+
 /// The chats in the folder, by age.
 fn files(folder: &str) -> Vec<String> {
     let mut out: Vec<String> = std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path().to_string_lossy().to_string()).filter(|path| path.ends_with(".chat")).collect();
@@ -374,6 +435,7 @@ fn main() {
         assert!(run.ask(&second, &answer, true) == Some(if stops { 1000 } else { 0 }));
     }
     println!("ok     the usual ways to go on with a chat");
+    ahead(&mut random);
 
     // Without any room, only a text that simply goes on is found.
     let mut run = Run::new(0);

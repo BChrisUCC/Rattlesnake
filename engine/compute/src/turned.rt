@@ -1,0 +1,86 @@
+#![dialect(Rust)]
+//! Turns MXFP4 matrices so that they lie column by column, as `kernels::multiply_turned` and the cards' `shim_write_turned` read them, and back.
+
+use std::simd::prelude::*;
+
+const BLOCK: usize = 17;
+
+/// Row `i` of the result has byte `i` of each row.
+#[inline(always)]
+fn swap(rows: [u8x16; 16]) -> [u8x16; 16] {
+    let mut own = rows;
+    // Each round pairs row i with row i + 8 and puts their bytes side by side. After four, all are in place.
+    for _ in 0..4 {
+        let mut next = [u8x16::splat(0); 16];
+        for i in 0..8 {
+            let (low, high) = own[i].interleave(own[i + 8]);
+            next[2 * i] = low;
+            next[2 * i + 1] = high;
+        }
+        own = next;
+    }
+    own
+}
+
+/// The low halves of both, and the high halves of both.
+#[inline(always)]
+fn halves(a: u8x16, b: u8x16) -> (u8x16, u8x16) {
+    let (low, high, four) = (u8x16::splat(15), u8x16::splat(240), u8x16::splat(4));
+    ((a & low) | ((b & low) << four), ((a & high) >> four) | (b & high))
+}
+
+/// Whether a matrix of this shape can be turned. The cards turn 64 rows and 16 blocks at a time.
+pub fn can_turn(columns: usize, rows: usize) -> bool {
+    columns > 0 && rows > 0 && columns % 512 == 0 && rows % 64 == 0
+}
+
+/// Where the bytes of row `row` and of columns `32 * group + column` are.
+fn place(rows: usize, group: usize, column: usize, row: usize) -> usize {
+    group * rows * BLOCK + rows + column * (rows / 2) + row / 2
+}
+
+/// Turns one matrix. `to` has as many bytes as `from`.
+pub fn turn(from: &[u8], columns: usize, rows: usize, to: &mut [u8]) {
+    let groups = columns / 32;
+    assert!(can_turn(columns, rows) && from.len() == groups * rows * BLOCK && to.len() == from.len(), "a matrix can't be turned");
+    let width = groups * BLOCK;
+    for first in (0..rows).step_by(32) {
+        for group in 0..groups {
+            let mut blocks = [[u8x16::splat(0); 16]; 2];
+            for row in 0..32 {
+                let block = &from[(first + row) * width + group * BLOCK..][..BLOCK];
+                to[group * rows * BLOCK + first + row] = block[0];
+                blocks[row / 16][row % 16] = u8x16::from_slice(&block[1..]);
+            }
+            let (a, b) = (swap(blocks[0]), swap(blocks[1]));
+            for i in 0..16 {
+                let (low, high) = halves(a[i], b[i]);
+                low.copy_to_slice(&mut to[place(rows, group, i, first)..][..16]);
+                high.copy_to_slice(&mut to[place(rows, group, i + 16, first)..][..16]);
+            }
+        }
+    }
+}
+
+/// Undoes `turn`.
+pub fn turn_back(from: &[u8], columns: usize, rows: usize, to: &mut [u8]) {
+    let groups = columns / 32;
+    assert!(can_turn(columns, rows) && from.len() == groups * rows * BLOCK && to.len() == from.len(), "a matrix can't be turned");
+    let width = groups * BLOCK;
+    for first in (0..rows).step_by(32) {
+        for group in 0..groups {
+            let mut blocks = [[u8x16::splat(0); 16]; 2];
+            for i in 0..16 {
+                let low = u8x16::from_slice(&from[place(rows, group, i, first)..][..16]);
+                let high = u8x16::from_slice(&from[place(rows, group, i + 16, first)..][..16]);
+                (blocks[0][i], blocks[1][i]) = halves(low, high);
+            }
+            let own = [swap(blocks[0]), swap(blocks[1])];
+            for row in 0..32 {
+                let block = &mut to[(first + row) * width + group * BLOCK..][..BLOCK];
+                block[0] = from[group * rows * BLOCK + first + row];
+                own[row / 16][row % 16].copy_to_slice(&mut block[1..]);
+            }
+        }
+    }
+}

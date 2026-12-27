@@ -76,6 +76,9 @@ mod shim {
         pub safe fn shim_half_begin(device: i32, half: u32) -> u32;
         pub safe fn shim_write_ahead(to: &Allocation, at: u64, from: &[u8]) -> u32
             requires { at + length from.now ≤ to.now.len };
+        /// An MXFP4 matrix that lies column by column, as engine/compute/src/turned.rt says. It arrives in rows.
+        pub safe fn shim_write_turned(to: &Allocation, at: u64, from: &[u8], rows: u64, groups: u64, ahead: u32) -> u32
+            requires { at + length from.now ≤ to.now.len };
         pub safe fn shim_half_written(device: i32, half: u32) -> u32;
         pub safe fn shim_half_ready(device: i32, half: u32) -> u32;
         pub safe fn shim_half_used(device: i32, half: u32) -> u32;
@@ -438,6 +441,15 @@ impl Buffer {
         Ok(true)
     }
 
+    /// Writes an MXFP4 matrix that lies column by column, so that it lies there in rows. With `ahead`, as `write_ahead` does.
+    fn write_turned(&self, at: u64, bytes: &[u8], rows: u64, groups: u64, ahead: bool) -> Result<bool, CudaError> {
+        if at > self.it.len || bytes.len() as u64 > self.it.len - at {
+            return Ok(false);
+        }
+        checked(shim::shim_write_turned(&self.it, at, bytes, rows, groups, if ahead { 1 } else { 0 }))?;
+        Ok(true)
+    }
+
     pub fn read(&self, at: u64, bytes: &mut [u8]) -> Result<bool, CudaError> {
         if at > self.it.len || bytes.len() as u64 > self.it.len - at {
             return Ok(false);
@@ -765,13 +777,17 @@ fn copies_fit(weights: &Allocation, it: &Packed, room: u32) -> bool
     end <= weights.len
 }
 
-fn put_in_slot(matrix: &Matrix, slot: u32, bytes: &[u8], ahead: bool) -> Result<bool, CudaError> {
+fn put_in_slot(matrix: &Matrix, slot: u32, bytes: &[u8], turned: bool, ahead: bool) -> Result<bool, CudaError> {
     let Some(row) = matrix.it.blocks.checked_mul(matrix.it.block_size) else { return Ok(false) };
     if matrix.it.rows.checked_mul(row) != Some(bytes.len() as u64) {
         return Ok(false);
     }
     let Some(before) = (slot as u64).checked_mul(bytes.len() as u64) else { return Ok(false) };
     let Some(at) = matrix.it.at.checked_add(before) else { return Ok(false) };
+    if turned {
+        // Only this format has turned matrices.
+        return if matrix.it.block_size == 17 { matrix.buffer.write_turned(at, bytes, matrix.it.rows, matrix.it.blocks, ahead) } else { Ok(false) };
+    }
     if ahead { matrix.buffer.write_ahead(at, bytes) } else { matrix.buffer.write(at, bytes) }
 }
 
@@ -808,14 +824,14 @@ impl Experts {
     }
 
     /// Puts an expert into a slot, after the kernels that were started before. False if it doesn't fit there, and then the slot
-    /// may hold parts of both.
-    pub fn fill(&self, slot: u32, gate: Option<&[u8]>, up: &[u8], down: &[u8]) -> Result<bool, CudaError> {
-        self.put(slot, gate, up, down, false)
+    /// may hold parts of both. `turned` says that `down` lies column by column.
+    pub fn fill(&self, slot: u32, gate: Option<&[u8]>, up: &[u8], down: &[u8], turned: bool) -> Result<bool, CudaError> {
+        self.put(slot, gate, up, down, turned, false)
     }
 
     /// The same with `write_ahead`, for a slot in a half that was begun.
-    pub fn fill_ahead(&self, slot: u32, gate: Option<&[u8]>, up: &[u8], down: &[u8]) -> Result<bool, CudaError> {
-        self.put(slot, gate, up, down, true)
+    pub fn fill_ahead(&self, slot: u32, gate: Option<&[u8]>, up: &[u8], down: &[u8], turned: bool) -> Result<bool, CudaError> {
+        self.put(slot, gate, up, down, turned, true)
     }
 
     /// Slots for experts of the same shape and format in another buffer, as many as fit but at most `most`. None if not even two do.
@@ -841,16 +857,16 @@ impl Experts {
         self.room
     }
 
-    fn put(&self, slot: u32, gate: Option<&[u8]>, up: &[u8], down: &[u8], ahead: bool) -> Result<bool, CudaError> {
+    fn put(&self, slot: u32, gate: Option<&[u8]>, up: &[u8], down: &[u8], turned: bool, ahead: bool) -> Result<bool, CudaError> {
         if slot >= self.room {
             return Ok(false);
         }
         let put = match (&self.gates, gate) {
-            (Some(gates), Some(gate)) => put_in_slot(gates, slot, gate, ahead)?,
+            (Some(gates), Some(gate)) => put_in_slot(gates, slot, gate, false, ahead)?,
             (None, None) => true,
             _ => false,
         };
-        Ok(put && put_in_slot(&self.ups, slot, up, ahead)? && put_in_slot(&self.downs, slot, down, ahead)?)
+        Ok(put && put_in_slot(&self.ups, slot, up, false, ahead)? && put_in_slot(&self.downs, slot, down, turned, ahead)?)
     }
 
     /// The results of many uses at once, sorted by expert, one after another in `out`. `inner` is scratch. Use i has the input of token

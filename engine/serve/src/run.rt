@@ -1,11 +1,12 @@
 #![dialect(Rust)]
 //! The thread that runs the model. It takes one job after another.
 
+use crate::ahead::Ahead;
 use crate::api::quoted;
 use crate::constrain::Constraint;
 use crate::limits::Limits;
 use crate::line::{Events, Listener};
-use crate::lookup::Lookup;
+use crate::lookup::{Follower, Lookup};
 use crate::seen::{Looker, Seen};
 use cards::{Busy, CardError, Engine, Span};
 use compute::Workers;
@@ -13,7 +14,7 @@ use reuse::{Disk, Emptied, Loaded, Memory, Order, Reader, Refusal, Salt, Stored,
 use sampling::{Chance, Extra, Nudges, Sampler, Settings, chance};
 use std::cell::Cell;
 use shards::Trace;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -66,6 +67,8 @@ impl Job {
 /// What the engine's thread is asked to do, in this order.
 pub enum Work {
     Answer(Job),
+    /// The start of a chat's next prompt, which is read until something else is asked for.
+    Ahead(Ahead),
     /// Something with the texts that are known. The answer is JSON, or a status and the reason.
     Texts(TextsAsk, Sender<Result<String, (u16, String)>>),
     End,
@@ -466,6 +469,31 @@ fn texts<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Presen
     }
 }
 
+/// Reads the start of a chat's next prompt. Gives the work that came meanwhile, for which it stops.
+#[unconfined]
+fn read_ahead<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Present<'a, E>>, ahead: &Ahead, jobs: &Receiver<Work>) -> Option<Work> {
+    let start = Instant::now();
+    let came = Cell::new(None);
+    let comes = || {
+        watch::beat();
+        match jobs.try_recv() {
+            Ok(work) => {
+                came.set(Some(work));
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => true,
+        }
+    };
+    present.engine.show(Vec::new());
+    match memory.read_ahead(present, &ahead.tokens, ahead.stays, &ahead.wishes, &comes) {
+        Ok((0, _)) => {}
+        Ok((read, left)) => watch::info(&format!("read {read} tokens of the next prompt ahead in {:.2} s, {left} are left", start.elapsed().as_secs_f64())),
+        Err(error) => watch::warn(&format!("the next prompt couldn't be read ahead: {error:?}")),
+    }
+    came.into_inner()
+}
+
 /// Works until it is told to end or nobody can ask for anything any more.
 #[unconfined]
 pub fn work_with_draft<E: Engine>(
@@ -498,7 +526,13 @@ pub fn work_with_draft<E: Engine>(
     let mut snap: Option<E::Snap> = None;
     let mut draft_buf: Vec<u32> = Vec::with_capacity(16);
     let mut verify_buf: Vec<u32> = Vec::with_capacity(16);
-    while let Some(work) = next(&present, &mut memory, &jobs, &numbers, saves) {
+    // What came while a prompt was read ahead.
+    let mut came: Option<Work> = None;
+    loop {
+        let work = match came.take() {
+            Some(work) => work,
+            None => match next(&present, &mut memory, &jobs, &numbers, saves) { Some(work) => work, None => break },
+        };
         watch::beat();
         let mut job = match work {
             Work::Answer(job) => job,
@@ -508,6 +542,14 @@ pub fn work_with_draft<E: Engine>(
                 (numbers.kept_bytes, numbers.kept_texts) = (memory.used() as u64, memory.others() as u64);
                 numbers.on_disk = memory.on_disk();
                 watch::rest();
+                continue;
+            }
+            Work::Ahead(ahead) => {
+                came = read_ahead(&mut present, &mut memory, &ahead, &jobs);
+                watch::rest();
+                relieve(&mut memory, &numbers);
+                let mut numbers = numbers.lock().unwrap();
+                (numbers.kept_bytes, numbers.kept_texts) = (memory.used() as u64, memory.others() as u64);
                 continue;
             }
             Work::End => break,
@@ -766,6 +808,8 @@ fn answer<'a, E: Engine>(
     let vocab = present.engine.vocabulary();
     let most = job.most.min(present.engine.context().saturating_sub(job.tokens.len()));
     let mut lookup = (base_k > 0).then(|| Lookup::new(if !own && cuts { 3 } else { REPEATS }, job.tokens.len() + most));
+    // Keeps the place in a text that is written again with changes, and learns changed names.
+    let mut follower = (lookup.is_some() && std::env::var("RATTLE_FOLLOW").as_deref() == Ok("1")).then(Follower::new);
     // From here on, no token needs new memory.
     let mut text = Vec::with_capacity(job.tokens.len() + most);
     // The penalties and drafts know the model's own tokens only.
@@ -806,7 +850,12 @@ fn answer<'a, E: Engine>(
         };
         let mut guessed = false;
         if max_k > 0 {
-            if let Some(lookup) = &mut lookup { lookup.draft(&text, if own { REPEATED.min(most - written) } else { max_k }, draft_buf); }
+            let count = if own { REPEATED.min(most - written) } else { max_k };
+            match (&mut lookup, &mut follower) {
+                (Some(lookup), Some(follower)) => follower.draft(lookup, &text, count, draft_buf),
+                (Some(lookup), None) => lookup.draft(&text, count, draft_buf),
+                _ => {}
+            }
             guessed = own && draft_buf.is_empty();
             if guessed {
                 if alike { present.engine.draw_alike(sampler.coming()); }

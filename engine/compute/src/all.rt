@@ -1,7 +1,8 @@
 #![dialect(Rust)]
 
 use gguf::Quant;
-use kernels::{Factor, decode, multiply, multiply4, multiply8};
+use crate::turned::{self, can_turn, turn_back};
+use kernels::{Factor, decode, multiply, multiply4, multiply8, multiply_turned};
 use math::{Held, add_scaled, clamped_square, silu, softmax, zeros};
 use pool::{Pool, Work};
 use std::sync::{Arc, Mutex, RwLock};
@@ -21,6 +22,8 @@ pub struct Matrix {
     bytes: Arc<Vec<u8>>,
     start: usize,
     row_size: usize,
+    /// Whether it lies column by column, as engine/compute/src/turned.rt says.
+    turned: bool,
 }
 
 impl Matrix {
@@ -29,15 +32,51 @@ impl Matrix {
         let row_size = bytes.len() / (rows * count);
         assert!(row_size * rows * count == bytes.len(), "a matrix has a wrong size");
         let bytes = Arc::new(bytes);
-        (0..count).map(|i| Matrix { quant, columns, rows, bytes: bytes.clone(), start: i * rows * row_size, row_size }).collect()
+        (0..count).map(|i| Matrix { quant, columns, rows, bytes: bytes.clone(), start: i * rows * row_size, row_size, turned: false }).collect()
     }
 
     pub fn new(quant: Quant, columns: usize, rows: usize, bytes: Vec<u8>) -> Matrix {
         Matrix::several(quant, columns, rows, 1, bytes).remove(0)
     }
 
+    /// Turns matrices of MXFP4 that `several` made together, so that columns with a zero cost nothing. If something else still uses
+    /// their memory, or they have another format or shape, they stay as they are. Their products round a little differently afterwards.
+    pub fn turn_all(matrices: Vec<Matrix>) -> Vec<Matrix> {
+        let fits = matrices.first().is_some_and(|own| own.quant == Quant::Mxfp4 && !own.turned && can_turn(own.columns, own.rows));
+        let together = matrices.iter().enumerate().all(|(i, own)| {
+            let first = &matrices[0];
+            Arc::ptr_eq(&own.bytes, &first.bytes) && own.start == i * own.rows * own.row_size && (own.columns, own.rows, own.row_size) == (first.columns, first.rows, first.row_size)
+        });
+        if !fits || !together || Arc::strong_count(&matrices[0].bytes) != matrices.len() {
+            return matrices;
+        }
+        let (quant, columns, rows, count) = (matrices[0].quant, matrices[0].columns, matrices[0].rows, matrices.len());
+        let shared = matrices[0].bytes.clone();
+        drop(matrices);
+        let mut bytes = Arc::try_unwrap(shared).expect("nobody else has these bytes");
+        let mut before = vec![0u8; bytes.len() / count];
+        for own in bytes.chunks_exact_mut(before.len()) {
+            before.copy_from_slice(own);
+            turned::turn(&before, columns, rows, own);
+        }
+        let mut turned = Matrix::several(quant, columns, rows, count, bytes);
+        for own in &mut turned { own.turned = true; }
+        turned
+    }
+
+    pub fn is_turned(&self) -> bool {
+        self.turned
+    }
+
+    /// Its rows as they are in the file, for tests.
+    pub fn bytes_in_rows(&self) -> Vec<u8> {
+        let mut bytes = self.bytes().to_vec();
+        if self.turned { turn_back(self.bytes(), self.columns, self.rows, &mut bytes); }
+        bytes
+    }
+
     fn row(&self, row: usize) -> &[u8] {
-        assert!(row < self.rows);
+        assert!(row < self.rows && !self.turned);
         let start = self.start + row * self.row_size;
         &self.bytes[start..start + self.row_size]
     }
@@ -96,13 +135,44 @@ struct Part {
     end: usize,
 }
 
+/// What the outer matrix of an expert is multiplied with, in the form that it needs.
+struct Inner {
+    /// Empty for a turned matrix.
+    factor: Factor,
+    /// For a turned matrix, the numbers that aren't zero, and where they are.
+    places: Vec<u32>,
+    values: Vec<f32>,
+}
+
+impl Inner {
+    fn new(size: usize) -> Inner {
+        Inner { factor: Factor::new(vec![0.0; size]), places: Vec::with_capacity(size), values: Vec::with_capacity(size) }
+    }
+
+    fn refill(&mut self, numbers: &[f32], turned: bool) {
+        self.places.clear();
+        self.values.clear();
+        if !turned {
+            self.factor.refill(numbers);
+            return;
+        }
+        for (place, &value) in numbers.iter().enumerate() {
+            // Not a number isn't zero either, and spreads as it would otherwise.
+            if value != 0.0 {
+                self.places.push(place as u32);
+                self.values.push(value);
+            }
+        }
+    }
+}
+
 /// The inner values of one use while the threads compute them.
 struct Filling {
     values: Vec<f32>,
     /// How many of them are still missing.
     left: usize,
     /// Where the thread that brings the last ones puts them all.
-    factor: Factor,
+    inner: Inner,
 }
 
 /// The work of some experts. It is kept from pass to pass, so that a new token needs no new memory.
@@ -116,7 +186,7 @@ struct Kept {
     /// The inner values of each use, until all are known. A thread holds a lock only while it copies its rows.
     filling: Vec<Mutex<Filling>>,
     /// The inner values of each use, once they are known. Until then these are empty, and the memory is in `filling`.
-    inner: Vec<Factor>,
+    inner: Vec<Inner>,
     parts: Vec<Part>,
     /// Whether the parts are of the outputs, and not of the inner values.
     outer: bool,
@@ -132,7 +202,11 @@ impl Kept {
         let most = (all / tasks).max(1);
         for (share, (expert, from, to)) in self.experts.iter().enumerate() {
             let rows = rows(expert);
-            let at_once = most.div_ceil(to - from).max(8);
+            let mut at_once = most.div_ceil(to - from).max(8);
+            if outer && expert.down.turned {
+                // Half a line of the cache in each column.
+                at_once = at_once.next_multiple_of(64);
+            }
             let mut first = 0;
             while first < rows {
                 let end = (first + at_once).min(rows);
@@ -149,10 +223,10 @@ impl Kept {
             let rows = expert.up.rows;
             for at in *from..*to {
                 if at == filling.len() {
-                    filling.push(Mutex::new(Filling { values: Vec::new(), left: 0, factor: Factor::new(Vec::new()) }));
+                    filling.push(Mutex::new(Filling { values: Vec::new(), left: 0, inner: Inner::new(0) }));
                 }
                 if at == inner.len() {
-                    inner.push(Factor::new(Vec::new()));
+                    inner.push(Inner::new(0));
                 }
                 let mut own = filling[at].lock().unwrap();
                 // Old values may stay, since every one that counts is written.
@@ -168,7 +242,7 @@ impl Kept {
     fn exchange(&mut self) {
         let Kept { uses, filling, inner, .. } = self;
         for (filling, inner) in filling.iter().zip(inner.iter_mut()).take(uses.len()) {
-            std::mem::swap(&mut filling.lock().unwrap().factor, inner);
+            std::mem::swap(&mut filling.lock().unwrap().inner, inner);
         }
     }
 
@@ -179,7 +253,7 @@ impl Kept {
         let count = to - from;
         for (use_, filling) in self.filling[*from..*to].iter().enumerate() {
             let mut filling = filling.lock().unwrap();
-            let Filling { values, left, factor } = &mut *filling;
+            let Filling { values, left, inner } = &mut *filling;
             if count == 1 {
                 // As for most experts while writing.
                 values[first..end].copy_from_slice(result);
@@ -190,7 +264,7 @@ impl Kept {
             }
             *left -= end - first;
             if *left == 0 {
-                factor.refill(&values[..expert.up.rows]);
+                inner.refill(&values[..expert.up.rows], expert.down.turned);
             }
         }
     }
@@ -200,10 +274,26 @@ impl Kept {
         let (expert, from, to) = &self.experts[share];
         let own = &self.uses[*from..*to];
         result.clear();
+        if self.outer && expert.down.turned {
+            let (rows, count) = (end - first, own.len());
+            // One use after another comes behind the results, and then between them.
+            result.resize(rows * count + if count == 1 { 0 } else { rows }, 0.0);
+            for (use_, (&(_, weight), x)) in own.iter().zip(&self.inner[*from..*to]).enumerate() {
+                let (all, last) = result.split_at_mut(if count == 1 { 0 } else { rows * count });
+                assert!(multiply_turned(expert.down.bytes(), expert.down.rows, first, &x.places, &x.values, last), "a turned matrix has a wrong size");
+                if count == 1 {
+                    for value in last.iter_mut() { *value *= weight; }
+                } else {
+                    for (row, &value) in all.chunks_exact_mut(count).zip(last.iter()) { row[use_] = value * weight; }
+                }
+            }
+            result.truncate(rows * count);
+            return;
+        }
         if self.outer {
             for row in first..end {
                 for (&(_, weight), x) in own.iter().zip(&self.inner[*from..*to]) {
-                    result.push(expert.down.times(row, x) * weight);
+                    result.push(expert.down.times(row, &x.factor) * weight);
                 }
             }
             return;
@@ -359,6 +449,7 @@ pub struct Workers {
     heads: Arc<Job>,
     /// Into how many tasks the experts' rows are cut for each thread.
     expert_tasks: usize,
+    inner_values: (u64, u64),
 }
 
 /// Vectors to multiply matrices with. When they are dropped, their memory is kept for the next ones of the same width.
@@ -429,6 +520,7 @@ impl Workers {
             experts: Arc::new(Job::Experts { kept: RwLock::new(Kept::default()), results: RwLock::new(Vec::new()) }),
             heads: Arc::new(Job::Heads { asked: RwLock::new(Asked::default()), results: RwLock::new(Vec::new()) }),
             expert_tasks: 6,
+            inner_values: (0, 0),
         }
     }
 
@@ -499,10 +591,10 @@ impl Workers {
             kept.inputs.push(Factor::new(vec![0.0; width]));
         }
         while kept.filling.len() < uses {
-            kept.filling.push(Mutex::new(Filling { values: vec![0.0; inner], left: 0, factor: Factor::new(vec![0.0; inner]) }));
+            kept.filling.push(Mutex::new(Filling { values: vec![0.0; inner], left: 0, inner: Inner::new(inner) }));
         }
         while kept.inner.len() < uses {
-            kept.inner.push(Factor::new(Vec::new()));
+            kept.inner.push(Inner::new(0));
         }
         // Each expert can have one part that isn't full.
         let parts = self.threads * self.expert_tasks * 2 + experts;
@@ -512,10 +604,15 @@ impl Workers {
             results.push(Mutex::new(Vec::new()));
         }
         // A part has at least 8 rows of all uses of its expert, or its share of all the work.
-        let most = (uses * inner.max(width)).div_ceil(self.threads * self.expert_tasks).max(8 * inputs) + inputs;
+        let most = (uses * inner.max(width)).div_ceil(self.threads * self.expert_tasks).max(64 * (inputs + 1)) + inputs;
         for result in results.iter() {
             result.lock().unwrap().reserve(most);
         }
+    }
+
+    /// Of the inner values that turned experts had so far, how many weren't zero, and how many there were.
+    pub fn inner_values(&self) -> (u64, u64) {
+        self.inner_values
     }
 
     /// Adds each expert's results to the outputs of the inputs that chose it, in the order of `uses`. Those have the expert,
@@ -551,6 +648,14 @@ impl Workers {
             kept = lock.write().unwrap();
             // The threads have made the inner values already.
             kept.exchange();
+            if !outer {
+                for (expert, from, to) in &kept.experts {
+                    if expert.down.turned {
+                        self.inner_values.0 += kept.inner[*from..*to].iter().map(|own| own.places.len() as u64).sum::<u64>();
+                        self.inner_values.1 += ((to - from) * expert.up.rows) as u64;
+                    }
+                }
+            }
         }
         for (part, result) in kept.parts.iter().zip(results.read().unwrap().iter()) {
             let (_, from, to) = &kept.experts[part.share];
