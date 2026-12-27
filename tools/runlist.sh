@@ -16,6 +16,10 @@ P=bazel-bin/app/rattlenode
 STEPS="qwen4-score    30  1h   -
 qwen4-tools    30  1h   -
 qwen4-serve    30  30m  -
+lend           50  3h   -
+timeline-qwen4 30  1h   -
+timeline-nemo  50  1h   -
+timeline-muse  30  1h   -
 tapes-probe    8   30m  seconds
 tapes-scores   30  2h   -
 tapes-speed    30  3h   -
@@ -28,8 +32,6 @@ report         50  3h   -
 settings-qwen4 30  3h   -
 settings-nemo  50  3h   -
 settings-muse  30  3h   -
-timeline-muse  30  1h   -
-timeline-qwen4 30  1h   -
 server-qwen4   30  2h   -
 server-muse    30  2h   -
 nemo-tools     50  2h   -
@@ -207,10 +209,11 @@ timeline() {
     local name=$1 model=$2; shift 2
     build "$review" //app:rattlenode
     [ -s "logs/report/ids/${name}_ids" ] || { key "no texts: run the report step first"; return 1; }
-    tools/timeline.sh 40G "$out/$step.json" $P -m "$model" --backend cuda --cores all-fast --temp 0 --draft none "$@" -n 128 --bench "logs/report/ids/${name}_ids" || return
+    tools/timeline.sh 57G "$out/$step.json" $P -m "$model" --backend cuda --cores all-fast --temp 0 --draft none "$@" -n 128 --bench "logs/report/ids/${name}_ids" || return
     key "trace in $out/$step.json, $(du -h "$out/$step.json" | cut -f1)"
 }
 step_timeline_muse() { timeline muse "$M" --ctx-size 32768 --batch-size 512 --threads 16; }
+step_timeline_nemo() { timeline nemochonk "$N" --ctx-size 65536 --batch-size 2048 --threads 8; }
 step_timeline_qwen4() { timeline qwen4 "$Q" --ctx-size 65536 --batch-size 1024 --threads 8; }
 
 step_server_qwen4() { build "$review" //app:rattlenode; last 'all checks pass|FAILED$' tools/capped.sh 28G python3 tools/check_server.py $P "$Q" --draft model; }
@@ -270,9 +273,10 @@ step_joined_text() {
         for heat in 0 1; do
             for label in old old2 new; do
                 if [ $label = new ]; then bin=$P; else bin=$old; fi
-                tools/capped.sh 57G "$bin" -m "$model" -f "$out/$step.txt" --ctx-size 65536 --batch-size 1024 --threads 8 --cores all-fast --draft none --temp $heat --seed 7 -n 400 \
+                tools/capped.sh 57G "$bin" -m "$model" -f "$out/$step.txt" --ctx-size 65536 --batch-size 1024 --threads 8 --cores all-fast --draft none --think off --temp $heat --seed 7 -n 400 \
                     > "$out/$step.$label" 2> "$out/$step.$label.err" || { key "failed: $name $label"; return 1; }
             done
+            [ $(stat -c %s "$out/$step.old") -gt 500 ] || { key "no text: $name"; return 1; }
             for label in old2 new; do
                 told+=" $name temp $heat old-$label: $(cmp "$out/$step.old" "$out/$step.$label" > /dev/null && echo same || echo "differs at byte $(cmp "$out/$step.old" "$out/$step.$label" 2>&1 | sed 's/.*byte \([0-9]*\).*/\1/')");"
             done
@@ -332,6 +336,19 @@ step_together_speed() {
     BIN=$old pace run-long-old nemochonk --ctx-size 262144 || return
     for t in 1 2 4; do RATTLE_TOGETHER=$t pace run-long$t nemochonk --ctx-size 262144 || return; done
     key "$told keep more than 1 only if 32,000 or 100,000 tokens are read 5% faster and writing isn't 1% slower"
+}
+# Groups of batches that borrow their memory from the slots only while they read. First that marks and continued texts are right, then speeds.
+step_lend() {
+    build "$review" //app:rattlenode //tests/cards:back
+    texts nemochonk || return
+    local told='' t
+    { sed -n 3p logs/report/ids/nemochonk_ids | cut -d' ' -f1-2600; sed -n 2p logs/report/ids/nemochonk_ids; } > "$out/$step.back.ids"
+    RATTLE_TOGETHER=4 tools/capped.sh 57G bazel-bin/tests/cards/back "$N" "${N/-00001-of-/-00002-of-}" "$out/$step.back.ids" 256 8192 | tee "$out/$step.back.out" || { key "back failed"; return 1; }
+    told="back: $(tail -n 1 "$out/$step.back.out");"
+    { sed -n 1p logs/report/ids/nemochonk_ids; sed -n 3p logs/report/ids/nemochonk_ids; long_text nemochonk 32000; long_text nemochonk 100000; } > "$out/$step.ids"
+    export IDS=$out/$step.ids TOKENS=256
+    for t in 1 2 4 2 1; do RATTLE_TOGETHER=$t pace run-long$t nemochonk --ctx-size 262144 || return; done
+    key "$told keep more than 1 if long texts are read 5% faster and writing isn't slower"
 }
 step_keep() {
     build "$review" //app:rattlenode

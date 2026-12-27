@@ -68,6 +68,11 @@ impl Scratch {
         std::mem::swap(&mut self.group, &mut own.group);
     }
 
+    /// What only groups of batches need. It has no memory until `elastic::fit` lends it some.
+    pub fn lent(&self) -> Vec<&Buffer> {
+        self.more.iter().flat_map(|own| [&own.streams, &own.small, &own.shares].into_iter().chain(own.group.room())).collect()
+    }
+
     /// Gives a group's batches to `run_together`, and the inner values that they share. `sizes` has the tokens of each.
     pub fn members<'a>(&'a mut self, held: &'a [Held], sizes: &[usize]) -> (Vec<Member<'a>>, &'a Buffer) {
         let all = std::iter::once((&mut self.group, &self.small)).chain(self.more.iter_mut().map(|own| (&mut own.group, &own.small)));
@@ -75,6 +80,7 @@ impl Scratch {
     }
 
     /// For up to `n` tokens at once, and texts of up to `context` tokens. `together` is how many batches may go through a block together.
+    /// More than one is only for a card with a stock of memory, see `lent`.
     pub fn new(config: &Config, device: i32, n: usize, context: usize, together: usize) -> Result<Scratch, CudaError> {
         let floats = |each: usize| Buffer::floats(device, (n * each) as u64);
         // Attention takes turns with these.
@@ -84,10 +90,11 @@ impl Scratch {
         let asks = config.heads * config.head_size;
         let room = config.heads * chunks(config);
         let group = Group::new(device, n, config.experts_used, config.latent)?;
+        let later = |each: usize| Buffer::reserved(device, (n * each * 4) as u64);
         let mut more = Vec::new();
         for _ in 1..together {
             more.push(Others {
-                streams: floats(config.hidden * config.streams)?, small: floats(config.latent)?, shares: floats(config.experts_used)?, group: group.another(device)?,
+                streams: later(config.hidden * config.streams)?, small: later(config.latent)?, shares: later(config.experts_used)?, group: group.another(device)?,
             });
         }
         Ok(Scratch {

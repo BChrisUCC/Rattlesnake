@@ -5,7 +5,7 @@
 use crate::arrange::arrange;
 use crate::block::{CardError, Loader, get};
 use crate::cached::{Cached, Source};
-use crate::elastic::{self, Elastic, Stretch};
+use crate::elastic::{self, Elastic, Loan, Stretch};
 use crate::grouped::{FEW_TOKENS, FROM, moves, run_together};
 use crate::engine::{Busy, Counts, Engine, LOADERS, Place, Span, Split, all_long, at_once, batches, crossings, cut, groups, load_order, reserve_experts, stays, together};
 use crate::pass::Blind;
@@ -65,7 +65,7 @@ const TOGETHER: usize = 4;
 /// From so many written tokens on, a further prompt leaves the experts in their slots, with `RATTLE_KEEP=1`.
 const WRITTEN: usize = 64;
 
-/// How many batches may go through a block together. More than one takes about 150 MB more of each card for each of them.
+/// How many batches may go through a block together. While they do, each further one takes about 150 MB of each card from the slots.
 fn most_together(batch: usize) -> usize {
     let wish = std::env::var("RATTLE_TOGETHER").ok().and_then(|text| text.parse().ok()).unwrap_or(1);
     if batch < FROM { 1 } else { usize::clamp(wish, 1, TOGETHER) }
@@ -92,8 +92,9 @@ pub struct NemoChonk {
     made: Vec<f32>,
     /// Whether both cards may work at the same time.
     overlaps: bool,
-    /// How many batches may go through a block together.
+    /// How many batches may go through a block together, and whether they have their memory now.
     together: usize,
+    lent: bool,
     /// Whether a prompt after an answer leaves the experts in their slots, and how many tokens were written since the text began.
     keeps: bool,
     written: usize,
@@ -161,8 +162,10 @@ impl NemoChonk {
         // A new text begins, or its answer goes on.
         if sequence.tokens == 0 { self.written = 0; } else if tokens.len() <= FEW_TOKENS { self.written += tokens.len(); }
         let end = sequence.tokens + tokens.len();
-        self.fit(sequence, end)?;
         let ends = batches(tokens.len(), cuts, self.batch);
+        // Only the last batch of a group can give scores.
+        let grouped = !all && !trace.watches() && self.whole().is_some() && together(at_once(&ends, self.batch), self.together) > 1;
+        self.fit(sequence, end, grouped)?;
         let part = |number: usize| -> (&[u32], usize) {
             let own = &tokens[if number == 0 { 0 } else { ends[number - 1] }..ends[number]];
             (own, if all { own.len() } else if number + 1 == ends.len() { 1 } else { 0 })
@@ -172,8 +175,7 @@ impl NemoChonk {
             done = at_once(&ends, self.batch);
             if done > 0 {
                 let parts: Vec<(&[u32], usize)> = (0..done).map(|number| part(number)).collect();
-                // Only the last batch of a group can give scores.
-                let most = if all { 1 } else { together(done, self.together) };
+                let most = if self.lent { together(done, self.together) } else { 1 };
                 self.overlap(sequence, &parts, &groups(&ends[..done], cuts, most), cut, cuts, found, &|| trace.stops())?;
             }
         }
@@ -182,20 +184,36 @@ impl NemoChonk {
             let (part, wanted) = part(number);
             self.batch(workers, sequence, part, wanted, trace)?;
         }
+        // The answer needs the experts more.
+        if self.lent { self.fit(sequence, end, false)?; }
         Ok(())
     }
 
-    /// Makes sure that a text has memory for `tokens` tokens where the slots and it share a stock. Slots come and go for that.
+    /// Makes sure that a text has memory for `tokens` tokens where the slots and it share a stock. Slots come and go for that, and for
+    /// what groups of batches need, which they get if `grouped` and if that leaves half of the slots' memory.
     #[unconfined]
-    fn fit(&mut self, sequence: &mut NemoChonkSequence, tokens: usize) -> Result<(), CardError> {
-        let Some(wanted) = elastic::wanted(sequence.held, tokens, self.context) else { return Ok(()) };
+    fn fit(&mut self, sequence: &mut NemoChonkSequence, tokens: usize, mut grouped: bool) -> Result<(), CardError> {
+        let changes = elastic::wanted(sequence.held, tokens, self.context);
+        if changes.is_none() && grouped == self.lent { return Ok(()); }
+        let wanted = changes.unwrap_or(sequence.held);
+        if grouped {
+            for device in self.elastic.cards() {
+                let rows: Vec<Rows> = sequence.pieces(&self.config, self.kept).1.into_iter().filter(|rows| rows.buffer.device() == device).collect();
+                let experts: Vec<&mut Cached> = self.blocks.iter_mut().filter_map(|block| match &mut block.work { Work::Experts { experts, .. } => Some(experts), _ => None }).collect();
+                let loan = Loan { buffers: self.scratch.iter().filter(|own| own.x.device() == device).flat_map(|own| own.lent()).collect(), has: self.lent, wants: true };
+                if elastic::left(device, &rows, sequence.held, wanted, &experts, &loan)? < 2 * loan.pieces() { grouped = false; }
+            }
+            if changes.is_none() && grouped == self.lent { return Ok(()); }
+        }
         for device in self.elastic.cards() {
             let rows: Vec<Rows> = sequence.pieces(&self.config, self.kept).1.into_iter().filter(|rows| rows.buffer.device() == device).collect();
             let mut experts: Vec<&mut Cached> = self.blocks.iter_mut().filter_map(|block| match &mut block.work { Work::Experts { experts, .. } => Some(experts), _ => None }).collect();
-            elastic::fit(device, &rows, sequence.held, wanted, &mut experts, &mut self.rooms[0].bytes)?;
+            let loan = Loan { buffers: self.scratch.iter().filter(|own| own.x.device() == device).flat_map(|own| own.lent()).collect(), has: self.lent, wants: grouped };
+            elastic::fit(device, &rows, sequence.held, wanted, &mut experts, &loan, &mut self.rooms[0].bytes)?;
             drop(rows);
         }
         sequence.held = wanted;
+        self.lent = grouped;
         Ok(())
     }
 
@@ -607,7 +625,7 @@ fn place(
             let states: Vec<u64> = config.is_recurrent.iter().map(|&recurrent| State::bytes(config, recurrent, context, kept)).collect();
             let scores = (AT_ONCE as usize * vocabulary * 4) as u64;
             let (mut places, plan) =
-                arrange(&files.headers(), &states, context, scores, ram, wish, |device| Scratch::new(config, device, batch, context, most_together(batch)))?;
+                arrange(&files.headers(), &states, context, scores, ram, wish, |device| Scratch::new(config, device, batch, context, 1))?;
             let rows: Vec<u64> = states.iter().zip(&config.is_recurrent).map(|(&state, &recurrent)| if recurrent { 0 } else { state }).collect();
             // With a limit for the slots, none come from the memory for long texts. A mere plan mustn't take that memory.
             if wish.slots.is_none() { elastic = if loads { elastic::prepare(&files.headers(), &mut places, &rows, config.experts)? } else { elastic::expected(&places, &rows, config.experts) }; }
@@ -659,7 +677,7 @@ impl Engine for NemoChonk {
     fn put_back(&mut self, sequence: &mut NemoChonkSequence, copy: &Copy) -> Result<(), CardError> {
         // Another text, whose answers used other experts.
         self.written = 0;
-        self.fit(sequence, copy.tokens)?;
+        self.fit(sequence, copy.tokens, false)?;
         saved::put_back(&sequence.pieces(&self.config, self.kept).1, copy)
     }
 
@@ -696,10 +714,12 @@ impl Engine for NemoChonk {
                 devices.push(place.device);
             }
         }
+        // Without a stock there is nothing to lend.
+        let together = if devices.iter().all(|&device| elastic.has(device)) { most_together(batch) } else { 1 };
         let mut scratch = Vec::new();
         let mut guests_by_card = Vec::new();
         for &device in &devices {
-            let own = Scratch::new(&config, device, batch, context, most_together(batch))?;
+            let own = Scratch::new(&config, device, batch, context, together)?;
             guests_by_card.push(own.group.guests.clone());
             scratch.push(own);
         }
@@ -820,12 +840,12 @@ impl Engine for NemoChonk {
         let sizes = Sizes {
             batch, wide: config.hidden * config.streams, experts: config.experts, used: config.experts_used, width: config.latent, inner: config.expert_size, vocabulary,
         };
-        let together = most_together(batch);
         let mut rooms = [Room::new(sizes), Room::new(sizes)];
         if together > 1 { for room in &mut rooms { room.hold(sizes, together); } }
         let engine = NemoChonk {
             rooms,
             together,
+            lent: false,
             keeps: std::env::var("RATTLE_KEEP").map_or(false, |text| text == "1"),
             written: 0,
             made: Vec::with_capacity(vocabulary),

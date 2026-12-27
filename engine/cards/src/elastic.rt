@@ -4,6 +4,8 @@
 //! The planner counts the keys and values of a whole context. On a card where not all experts have a slot, that memory and the slots come
 //! from one stock of 2 MiB pieces. Before a text is read, `fit` gives it pieces for its tokens, and shares the others out to the
 //! slots. So with a full context, there are about as many slots as planned, and before that there are more.
+//!
+//! Room that is only needed while a long text is read, such as for groups of batches, is lent from the same stock.
 
 use crate::block::CardError;
 use crate::cached::Cached;
@@ -183,18 +185,39 @@ pub fn wanted(held: usize, tokens: usize, context: usize) -> Option<usize> {
     if wanted > held || wanted + KEEPS < held { Some(wanted) } else { None }
 }
 
-/// Gives a text, whose `rows` on this card have memory for `held` tokens, memory for `wanted`. The slots of `experts` get what is left.
+/// Buffers without memory of their own, whether they have some of the stock now, and whether they should.
+pub struct Loan<'a> {
+    pub buffers: Vec<&'a Buffer>,
+    pub has: bool,
+    pub wants: bool,
+}
+
+impl Loan<'_> {
+    pub fn pieces(&self) -> u64 { self.buffers.iter().map(|buffer| buffer.len().div_ceil(PIECE)).sum() }
+}
+
+/// How many pieces would be left for all slots of a card, if the text had memory for `wanted` tokens and nothing were lent.
+pub fn left(device: i32, rows: &[Rows], held: usize, wanted: usize, experts: &[&mut Cached], loan: &Loan) -> Result<u64, CardError> {
+    let slots: u64 = experts.iter().filter_map(|own| own.stretch.as_ref().filter(|stretch| stretch.buffer.device() == device).map(|stretch| stretch.pieces(own.slots()))).sum();
+    let room = gpu::stock(device, 0)? + pieces(rows, held) + slots + if loan.has { loan.pieces() } else { 0 };
+    Ok(room.saturating_sub(pieces(rows, wanted)))
+}
+
+/// Gives a text, whose `rows` on this card have memory for `held` tokens, memory for `wanted`, and `loan` what it wants. The slots of
+/// `experts` get what is left.
 #[unconfined]
-pub fn fit(device: i32, rows: &[Rows], held: usize, wanted: usize, experts: &mut [&mut Cached], bytes: &mut Vec<u8>) -> Result<(), CardError> {
+pub fn fit(
+    device: i32, rows: &[Rows], held: usize, wanted: usize, experts: &mut [&mut Cached], loan: &Loan, bytes: &mut Vec<u8>,
+) -> Result<(), CardError> {
     // The others have slots on another card, or as many as ever.
     let mut experts: Vec<&mut Cached> = experts.iter_mut().map(|own| &mut **own).filter(|own| own.stretch.as_ref().is_some_and(|stretch| stretch.buffer.device() == device)).collect();
     // Copies and kernels may still use what is taken away.
     gpu::wait(device)?;
-    let needs = pieces(rows, wanted);
+    let needs = pieces(rows, wanted) + if loan.wants { loan.pieces() } else { 0 };
     let blocks: Vec<(Vec<u64>, usize)> = experts.iter().filter_map(|own| own.stretch.as_ref())
         .map(|own| (own.parts.iter().map(|&(_, size)| size).collect(), own.count as usize)).collect();
     let now: u64 = experts.iter().filter_map(|own| own.stretch.as_ref().map(|stretch| stretch.pieces(own.slots()))).sum();
-    let room = gpu::stock(device, 0)? + pieces(rows, held) + now;
+    let room = gpu::stock(device, 0)? + pieces(rows, held) + now + if loan.has { loan.pieces() } else { 0 };
     refused(needs <= room)?;
     let shares = share_out(&blocks, room - needs);
     let mut stretched: Vec<(&mut &mut Cached, usize)> = experts.iter_mut().zip(shares).collect();
@@ -204,6 +227,9 @@ pub fn fit(device: i32, rows: &[Rows], held: usize, wanted: usize, experts: &mut
             if let Some(stretch) = &own.stretch { stretch.unback(*slots)?; }
         }
     }
+    if loan.has && !loan.wants {
+        for buffer in &loan.buffers { refused(buffer.unback(0, buffer.len())?)?; }
+    }
     for rows in rows {
         let (stride, used) = (rows.stride() as u64, rows.room_for(wanted) as u64);
         for head in 0..rows.heads as u64 {
@@ -212,6 +238,9 @@ pub fn fit(device: i32, rows: &[Rows], held: usize, wanted: usize, experts: &mut
         for head in 0..rows.heads as u64 {
             refused(rows.buffer.back(head * stride, used)?)?;
         }
+    }
+    if loan.wants {
+        for buffer in &loan.buffers { refused(buffer.back(0, buffer.len())?)?; }
     }
     for (own, slots) in &mut stretched {
         if *slots > own.slots() {
