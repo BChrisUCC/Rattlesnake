@@ -188,11 +188,55 @@ pub(crate) fn load_order(places: &[Place]) -> Vec<usize> {
     order.into_iter().map(|(_, number)| number).collect()
 }
 
-/// How many batches of `tokens` two cards can read at the same time, each a batch behind the other. A short one at the end doesn't
+/// Cuts tokens into batches, and also at `cuts`. Gives the end of each batch.
+pub(crate) fn batches(tokens: usize, cuts: &[usize], batch: usize) -> Vec<usize> {
+    let mut ends = Vec::with_capacity(tokens.div_ceil(batch) + cuts.len());
+    let mut from = 0;
+    for &cut in cuts.iter().chain([&tokens]) {
+        while from < cut {
+            from = (from + batch).min(cut);
+            ends.push(from);
+        }
+    }
+    ends
+}
+
+/// Whether two cards can read all batches but the last at the same time.
+pub(crate) fn all_long(tokens: usize, cuts: &[usize], batch: usize) -> bool {
+    let mut from = 0;
+    batch >= FROM && batches(tokens, cuts, batch).iter().all(|&end| {
+        let many = end - from;
+        from = end;
+        many >= FROM || end == tokens
+    })
+}
+
+/// Of so many batches in a row, how many each card should take through a block before the next block, if there is room for `most`. The experts
+/// that pass through the card are then copied once for all of them. But the second card has to wait for the first one's whole group, so short
+/// texts would lose more than they gain.
+pub(crate) fn together(batches: usize, most: usize) -> usize {
+    most.min(if batches < 8 { 1 } else if batches < 32 { 2 } else { 4 })
+}
+
+/// Cuts batches, whose ends are given, into groups of up to `most`, and at `cuts`. Gives the number of batches before the end of each group.
+pub(crate) fn groups(ends: &[usize], cuts: &[usize], most: usize) -> Vec<usize> {
+    let mut made = Vec::with_capacity(ends.len());
+    let mut from = 0;
+    for (at, end) in ends.iter().enumerate() {
+        if at + 1 - from == most || at + 1 == ends.len() || cuts.contains(end) {
+            made.push(at + 1);
+            from = at + 1;
+        }
+    }
+    made
+}
+
+/// Of batches with these ends, how many two cards can read at the same time, each a batch behind the other. A short one at the end doesn't
 /// count, since this computer may have to help with it.
-pub(crate) fn overlapping(tokens: usize, batch: usize) -> usize {
-    let all = tokens.div_ceil(batch);
-    let many = if all > 0 && tokens - (all - 1) * batch < FROM { all - 1 } else { all };
+pub(crate) fn at_once(ends: &[usize], batch: usize) -> usize {
+    let all = ends.len();
+    let last = ends.last().map_or(0, |&end| end - if all > 1 { ends[all - 2] } else { 0 });
+    let many = if all > 0 && last < FROM { all - 1 } else { all };
     if many < 2 || batch < FROM { 0 } else { many }
 }
 
@@ -259,6 +303,14 @@ pub trait Engine: Sized {
     /// The blocks that have experts on a card.
     fn busy(&self) -> Vec<Busy> { Vec::new() }
     fn sequence(&self) -> Result<Self::Sequence, CardError>;
+    /// Whether `read_marking` can read so many tokens with marks after these numbers of them.
+    fn marks_while_reading(&self, _tokens: usize, _cuts: &[usize]) -> bool { false }
+    /// As `read` without `all`, and gives a mark after each of these numbers of tokens, in their order. The cards don't wait for each other there.
+    /// Only if `marks_while_reading` says so.
+    #[unconfined]
+    fn read_marking(
+        &mut self, _workers: &mut Workers, _sequence: &mut Self::Sequence, _tokens: &[u32], _cuts: &[usize], _found: &mut dyn FnMut(Self::Mark), _trace: &mut impl Trace,
+    ) -> Result<(), CardError> { Err(CardError::Place("marks while reading")) }
     #[unconfined]
     fn mark(&self, sequence: &Self::Sequence) -> Result<Self::Mark, CardError>;
     /// Forgets the tokens after the mark. The sequence has to have had the same tokens up to there.

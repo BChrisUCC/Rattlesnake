@@ -1,7 +1,8 @@
 #![dialect(Rust)]
 //! Room on one card for NemoChonk's values between the kernels.
 
-use crate::grouped::Group;
+use crate::grouped::{Group, Member};
+use crate::room::Held;
 use gpu::layers::AT_ONCE;
 use gpu::{Buffer, CudaError};
 use nemochonk::Config;
@@ -40,6 +41,16 @@ pub struct Scratch {
     pub dense: Buffer,
     pub group: Group,
     pub pending_move: bool,
+    /// For the other batches of a group that goes through each block together.
+    more: Vec<Others>,
+}
+
+/// What a batch needs to keep on the card while others go through the same block.
+struct Others {
+    streams: Buffer,
+    small: Buffer,
+    shares: Buffer,
+    group: Group,
 }
 
 /// For how many times 64 tokens attention needs room.
@@ -48,8 +59,23 @@ pub fn chunks(config: &Config) -> usize {
 }
 
 impl Scratch {
-    /// For up to `n` tokens at once, and texts of up to `context` tokens.
-    pub fn new(config: &Config, device: i32, n: usize, context: usize) -> Result<Scratch, CudaError> {
+    /// Exchanges what the kernels use with the own values of a group's batch. For the first batch nothing changes. A second call takes it back.
+    pub fn turn_to(&mut self, batch: usize) {
+        let Some(own) = batch.checked_sub(1).and_then(|at| self.more.get_mut(at)) else { return };
+        std::mem::swap(&mut self.streams, &mut own.streams);
+        std::mem::swap(&mut self.small, &mut own.small);
+        std::mem::swap(&mut self.shares, &mut own.shares);
+        std::mem::swap(&mut self.group, &mut own.group);
+    }
+
+    /// Gives a group's batches to `run_together`, and the inner values that they share. `sizes` has the tokens of each.
+    pub fn members<'a>(&'a mut self, held: &'a [Held], sizes: &[usize]) -> (Vec<Member<'a>>, &'a Buffer) {
+        let all = std::iter::once((&mut self.group, &self.small)).chain(self.more.iter_mut().map(|own| (&mut own.group, &own.small)));
+        (all.zip(held).zip(sizes).map(|(((group, x), held), &n)| Member { group, sorted: &held.sorted, x, n }).collect(), &self.inner)
+    }
+
+    /// For up to `n` tokens at once, and texts of up to `context` tokens. `together` is how many batches may go through a block together.
+    pub fn new(config: &Config, device: i32, n: usize, context: usize, together: usize) -> Result<Scratch, CudaError> {
         let floats = |each: usize| Buffer::floats(device, (n * each) as u64);
         // Attention takes turns with these.
         let few = |each: usize| Buffer::floats(device, (AT_ONCE as usize * each) as u64);
@@ -57,6 +83,13 @@ impl Scratch {
         let (queries, values) = (heads * config.key_size, heads * config.value_size);
         let asks = config.heads * config.head_size;
         let room = config.heads * chunks(config);
+        let group = Group::new(device, n, config.experts_used, config.latent)?;
+        let mut more = Vec::new();
+        for _ in 1..together {
+            more.push(Others {
+                streams: floats(config.hidden * config.streams)?, small: floats(config.latent)?, shares: floats(config.experts_used)?, group: group.another(device)?,
+            });
+        }
         Ok(Scratch {
             streams: floats(config.hidden * config.streams)?,
             x: floats(config.hidden)?,
@@ -88,8 +121,9 @@ impl Scratch {
             shares: floats(config.experts_used)?,
             inner: floats(config.experts_used * config.expert_size)?,
             dense: floats(config.dense_size.max(config.expert_size))?,
-            group: Group::new(device, n, config.experts_used, config.latent)?,
+            group,
             pending_move: false,
+            more,
         })
     }
 }

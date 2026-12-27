@@ -9,6 +9,13 @@ use compute::Workers;
 use gpu::layers::AT_ONCE;
 use gpu::{Buffer, Matrix};
 
+/// What this computer holds of one of several batches that go through each block together.
+pub struct Held {
+    pub streams: Vec<f32>,
+    pub chosen: Vec<u16>,
+    pub sorted: Sorted,
+}
+
 pub struct Room {
     /// Bytes on their way to or from a card, or a packed row from the disk.
     pub bytes: Vec<u8>,
@@ -27,6 +34,8 @@ pub struct Room {
     pub out: Vec<f32>,
     pub scores: Vec<f32>,
     pub sorted: Sorted,
+    /// Empty if batches only go one by one.
+    pub held: Vec<Held>,
 }
 
 /// What a model's experts need: how many there are and how many a token uses, and the sizes of their inputs and inner values.
@@ -59,7 +68,16 @@ impl Room {
             out: Vec::with_capacity(batch * width),
             scores: Vec::with_capacity(vocabulary),
             sorted: Sorted::new(experts, batch * used),
+            held: Vec::new(),
         }
+    }
+
+    /// Makes room for groups of up to `most` batches.
+    pub fn hold(&mut self, sizes: Sizes, most: usize) {
+        let Sizes { batch, wide, experts, used, .. } = sizes;
+        self.held.extend((0..most).map(|_| Held {
+            streams: Vec::with_capacity(batch * wide), chosen: Vec::with_capacity(batch * used), sorted: Sorted::new(experts, batch * used),
+        }));
     }
 }
 

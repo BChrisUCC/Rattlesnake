@@ -326,6 +326,25 @@ impl<E: Engine> Reader for Present<'_, E> {
         }
         Ok(())
     }
+    #[unconfined]
+    fn read_marking(&mut self, tokens: &[u32], cuts: &[usize], found: &mut dyn FnMut(E::Mark)) -> Result<(), CardError> {
+        if !cuts.is_empty() && self.engine.marks_while_reading(tokens.len(), cuts) {
+            let mut trace = Until { waiting: self.waiting.as_ref(), batch: self.batch, most: tokens.len(), asked: Cell::new(0) };
+            self.engine.read_marking(self.workers, &mut self.sequence, tokens, cuts, found, &mut trace)?;
+            if let Some(waiting) = &mut self.waiting {
+                waiting.done += tokens.len();
+                waiting.tell(0);
+            }
+            return Ok(());
+        }
+        let mut from = 0;
+        for &cut in cuts {
+            self.read(&tokens[from..cut])?;
+            found(self.mark()?);
+            from = cut;
+        }
+        self.read(&tokens[from..])
+    }
     fn begins(&mut self, known: usize) {
         if let Some(waiting) = &mut self.waiting {
             (waiting.known, waiting.done) = (known, known);

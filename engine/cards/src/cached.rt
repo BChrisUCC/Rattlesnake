@@ -5,7 +5,7 @@ use crate::block::{CardError, words};
 use crate::elastic::Stretch;
 use crate::engine::{Busy, Counts};
 use crate::grouped::Sorted;
-use crate::room::send;
+use crate::room::{Held, send};
 use cache::Cache;
 use compute::Expert;
 use gpu::{Buffer, Experts, Half, Pinned};
@@ -174,10 +174,26 @@ impl Cached {
     /// Sorts the uses of the experts that have a slot.
     pub fn sort(&self, chosen: &[u16], used: usize, sorted: &mut Sorted) {
         let guests = self.guests.as_ref().map_or(0, |guests| guests.room() as usize);
-        sorted.sort(chosen, used, self.count, guests, self.now, |expert| match &self.cache {
+        sorted.sort(chosen, used, self.count, guests, |_, uses| uses >= self.now.max(1), |expert| self.slot(expert));
+    }
+
+    fn slot(&self, expert: usize) -> Option<u32> {
+        match &self.cache {
             Some(cache) => cache.slot(expert).map(|slot| slot as u32),
             None => Some(expert as u32),
-        });
+        }
+    }
+
+    /// Sorts the uses of several batches that go through this block together. An expert that one of them misses is a guest in all of their lists.
+    pub fn sort_together(&mut self, batches: &mut [Held], used: usize) {
+        self.uses.fill(0);
+        for held in batches.iter() {
+            for &expert in &held.chosen { self.uses[expert as usize] += 1; }
+        }
+        let guests = self.guests.as_ref().map_or(0, |guests| guests.room() as usize);
+        for held in batches {
+            held.sorted.sort(&held.chosen, used, self.count, guests, |expert, _| self.uses[expert] > 0, |expert| self.slot(expert));
+        }
     }
 
     /// How many bytes a second go from pinned memory to the card: the best of three tries with a few experts.
@@ -276,16 +292,19 @@ impl Cached {
         Busy { block, device, experts: self.count, slots, uses: self.chosen, misses: self.missed }
     }
 
-    /// Notes which experts `used` at a time were chosen, and says whether one of them has no slot.
-    pub fn note(&mut self, chosen: &[u16], used: usize, counts: &mut Counts) -> bool {
+    /// Notes which experts `used` at a time were chosen, and says whether one of them has no slot. Without `learns`, these uses don't change
+    /// which experts get the slots.
+    pub fn note(&mut self, chosen: &[u16], used: usize, learns: bool, counts: &mut Counts) -> bool {
         let Some(cache) = &mut self.cache else { return false };
         let misses = chosen.iter().filter(|&&expert| cache.slot(expert as usize).is_none()).count();
         counts.uses += chosen.len();
         counts.misses += misses;
         self.chosen += chosen.len() as u64;
         self.missed += misses as u64;
-        for token in chosen.chunks_exact(used) {
-            cache.used(token);
+        if learns {
+            for token in chosen.chunks_exact(used) {
+                cache.used(token);
+            }
         }
         misses > 0
     }

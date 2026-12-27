@@ -66,8 +66,10 @@ impl Sorted {
     }
 
     /// `chosen` has `used` experts for each token. Experts without a slot get one of the `guests` slots, half of them in each wave.
-    /// With 0 guests, their uses are left out, as are those of experts without a slot that have fewer uses than `least`.
-    pub fn sort(&mut self, chosen: &[u16], used: usize, experts: usize, guests: usize, least: u32, slot: impl Fn(usize) -> Option<u32>) {
+    /// With 0 guests, their uses are left out, as are those of experts without a slot that `takes` refuses. It gets the expert and its uses.
+    pub fn sort(
+        &mut self, chosen: &[u16], used: usize, experts: usize, guests: usize, takes: impl Fn(usize, u32) -> bool, slot: impl Fn(usize) -> Option<u32>,
+    ) {
         self.next.clear();
         self.next.resize(experts, 0);
         for &expert in chosen {
@@ -80,7 +82,7 @@ impl Sorted {
         for expert in 0..experts {
             match slot(expert) {
                 Some(slot) => self.cut(expert, slot, &mut all),
-                None if self.next[expert] >= least.max(1) => self.guests.push(expert),
+                None if takes(expert, self.next[expert]) => self.guests.push(expert),
                 None => self.next[expert] = NOWHERE,
             }
         }
@@ -168,26 +170,46 @@ impl Group {
         })
     }
 
+    /// Room for another batch, whose experts pass through the same guest slots.
+    pub fn another(&self, device: i32) -> Result<Group, CudaError> {
+        let like = |buffer: &Buffer| Buffer::new(device, buffer.len());
+        Ok(Group {
+            tiles: like(&self.tiles)?, tokens: like(&self.tokens)?, places: like(&self.places)?, results: like(&self.results)?, guests: self.guests.clone(),
+        })
+    }
+
+    #[unconfined]
+    fn send_lists(&mut self, sorted: &Sorted, bytes: &mut Vec<u8>) -> Result<(), CardError> {
+        send(&mut self.places, sorted.places.iter().copied(), bytes)?;
+        if !sorted.tokens.is_empty() {
+            send(&mut self.tiles, sorted.tiles.iter().flatten().copied(), bytes)?;
+            send(&mut self.tokens, sorted.tokens.iter().copied(), bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Lets experts work on some of the tiles that `send_lists` sent.
+    #[unconfined]
+    fn work(&self, sorted: &Sorted, which: Tiles, experts: &Experts, x: &Buffer, inner: &Buffer, n: usize) -> Result<(), CardError> {
+        if which.runs != [0; 4] {
+            experts.run_tiles(&self.tiles, which, &self.tokens, x, inner, &self.results, n as u32, sorted.tokens.len() as u32)?;
+        }
+        Ok(())
+    }
+
     /// Adds the results of the sorted uses to `out`, or puts them there. `guests` are the slots that the waves pass through.
     #[unconfined]
     pub fn run(
         &mut self, sorted: &Sorted, experts: &Experts, guests: Option<&Experts>, source: &impl Source, shares: &Buffer, x: &Buffer, inner: &Buffer,
         out: &Buffer, n: usize, used: usize, wide: usize, adds: bool, bytes: &mut Vec<u8>,
     ) -> Result<(), CardError> {
-        let uses = sorted.tokens.len() as u32;
-        send(&mut self.places, sorted.places.iter().copied(), bytes)?;
-        if uses > 0 {
-            send(&mut self.tiles, sorted.tiles.iter().flatten().copied(), bytes)?;
-            send(&mut self.tokens, sorted.tokens.iter().copied(), bytes)?;
-        }
+        self.send_lists(sorted, bytes)?;
         let device = x.device();
         // The first copies run during the kernels for the card's own experts, and those of each wave during the wave before.
         if let (Some(guests), Some(wave)) = (guests, sorted.waves.first()) {
             copy(guests, sorted, wave, Half { device, half: 0 }, source)?;
         }
-        if sorted.own.runs != [0; 4] {
-            experts.run_tiles(&self.tiles, sorted.own, &self.tokens, x, inner, &self.results, n as u32, uses)?;
-        }
+        self.work(sorted, sorted.own, experts, x, inner, n)?;
         if let Some(guests) = guests {
             for (number, wave) in sorted.waves.iter().enumerate() {
                 let half = Half { device, half: (number % 2) as u32 };
@@ -195,13 +217,50 @@ impl Group {
                     copy(guests, sorted, next, Half { device, half: 1 - half.half }, source)?;
                 }
                 half.ready()?;
-                guests.run_tiles(&self.tiles, wave.tiles, &self.tokens, x, inner, &self.results, n as u32, uses)?;
+                self.work(sorted, wave.tiles, guests, x, inner, n)?;
                 half.used()?;
             }
         }
-        combine(&self.results, &self.places, shares, out, n as u32, used as u32, wide as u32, uses, adds)?;
+        self.sum(sorted, shares, out, n, used, wide, adds)
+    }
+
+    #[unconfined]
+    pub fn sum(&self, sorted: &Sorted, shares: &Buffer, out: &Buffer, n: usize, used: usize, wide: usize, adds: bool) -> Result<(), CardError> {
+        combine(&self.results, &self.places, shares, out, n as u32, used as u32, wide as u32, sorted.tokens.len() as u32, adds)?;
         Ok(())
     }
+}
+
+/// One of several batches that go through a block's experts together: its lists, what the experts get, and how many tokens it has.
+pub struct Member<'a> {
+    pub group: &'a mut Group,
+    pub sorted: &'a Sorted,
+    pub x: &'a Buffer,
+    pub n: usize,
+}
+
+/// As `Group::run` up to the sum, for several batches whose lists have the same guests. Each guest is copied once for all of them.
+#[unconfined]
+pub fn run_together(members: &mut [Member], experts: &Experts, guests: Option<&Experts>, source: &impl Source, inner: &Buffer, bytes: &mut Vec<u8>) -> Result<(), CardError> {
+    for member in members.iter_mut() { member.group.send_lists(member.sorted, bytes)?; }
+    let Some(first) = members.first() else { return Ok(()) };
+    let (device, sorted) = (first.x.device(), first.sorted);
+    if members.iter().any(|member| member.sorted.guests != sorted.guests) { return Err(CardError::Place("the same guests")); }
+    if let (Some(guests), Some(wave)) = (guests, sorted.waves.first()) {
+        copy(guests, sorted, wave, Half { device, half: 0 }, source)?;
+    }
+    for member in members.iter() { member.group.work(member.sorted, member.sorted.own, experts, member.x, inner, member.n)?; }
+    let Some(guests) = guests else { return Ok(()) };
+    for number in 0..sorted.waves.len() {
+        let half = Half { device, half: (number % 2) as u32 };
+        if let Some(next) = sorted.waves.get(number + 1) {
+            copy(guests, sorted, next, Half { device, half: 1 - half.half }, source)?;
+        }
+        half.ready()?;
+        for member in members.iter() { member.group.work(member.sorted, member.sorted.waves[number].tiles, guests, member.x, inner, member.n)?; }
+        half.used()?;
+    }
+    Ok(())
 }
 
 /// Starts the copies of a wave's experts.

@@ -6,8 +6,8 @@ use crate::arrange::arrange;
 use crate::block::{CardError, Loader, get};
 use crate::cached::{Cached, Source};
 use crate::elastic::{self, Elastic, Stretch};
-use crate::grouped::{FEW_TOKENS, FROM, moves};
-use crate::engine::{Busy, Counts, Engine, LOADERS, Place, Span, Split, crossings, cut, load_order, overlapping, reserve_experts, stays};
+use crate::grouped::{FEW_TOKENS, FROM, moves, run_together};
+use crate::engine::{Busy, Counts, Engine, LOADERS, Place, Span, Split, all_long, at_once, batches, crossings, cut, groups, load_order, reserve_experts, stays, together};
 use crate::pass::Blind;
 use crate::nemochonk_block::{Attention, Dense, Reader, Recurrent, Routing, State, Writer};
 use crate::room::{Room, Sizes, add_scores, end_choices, get_floats, get_numbers, put_floats, rest_of_choices, send, start_choices};
@@ -60,6 +60,16 @@ struct Block {
 
 /// The token `[IMG]`.
 const IMG: u32 = 10;
+/// The most batches that may go through a block together.
+const TOGETHER: usize = 4;
+/// From so many written tokens on, a further prompt leaves the experts in their slots, with `RATTLE_KEEP=1`.
+const WRITTEN: usize = 64;
+
+/// How many batches may go through a block together. More than one takes about 150 MB more of each card for each of them.
+fn most_together(batch: usize) -> usize {
+    let wish = std::env::var("RATTLE_TOGETHER").ok().and_then(|text| text.parse().ok()).unwrap_or(1);
+    if batch < FROM { 1 } else { usize::clamp(wish, 1, TOGETHER) }
+}
 
 pub struct NemoChonk {
     config: Config,
@@ -82,6 +92,11 @@ pub struct NemoChonk {
     made: Vec<f32>,
     /// Whether both cards may work at the same time.
     overlaps: bool,
+    /// How many batches may go through a block together.
+    together: usize,
+    /// Whether a prompt after an answer leaves the experts in their slots, and how many tokens were written since the text began.
+    keeps: bool,
+    written: usize,
     sizes: Sizes,
     kept: [Kept; 2],
     /// The cards on which keys and values share a stock of memory with the slots.
@@ -127,6 +142,49 @@ fn slots(config: &Config, device: i32, count: usize, like: &Expert, elastic: boo
 }
 
 impl NemoChonk {
+    /// Where the second card's blocks begin, if both cards can work at the same time without this computer's help.
+    fn whole(&self) -> Option<usize> {
+        let alone = self.counts.timer.is_none() && self.blocks.iter().all(|block| match &block.work { Work::Experts { experts, .. } => experts.needs_no_help(), _ => true });
+        if alone && self.overlaps { cut(self.blocks.iter().map(|block| block.card)) } else { None }
+    }
+
+    /// Reads tokens. After the numbers of them in `cuts`, `found` gets a mark, which only `marks_while_reading` allows.
+    #[unconfined]
+    fn read_all(
+        &mut self, workers: &mut Workers, sequence: &mut NemoChonkSequence, tokens: &[u32], all: bool, cuts: &[usize], found: &mut dyn FnMut(Mark), trace: &mut impl Trace,
+    ) -> Result<(), CardError> {
+        let _span = Span::read(tokens.len(), all);
+        self.made.clear();
+        if sequence.tokens + tokens.len() > self.context {
+            return Err(CardError::TooLong);
+        }
+        // A new text begins, or its answer goes on.
+        if sequence.tokens == 0 { self.written = 0; } else if tokens.len() <= FEW_TOKENS { self.written += tokens.len(); }
+        let end = sequence.tokens + tokens.len();
+        self.fit(sequence, end)?;
+        let ends = batches(tokens.len(), cuts, self.batch);
+        let part = |number: usize| -> (&[u32], usize) {
+            let own = &tokens[if number == 0 { 0 } else { ends[number - 1] }..ends[number]];
+            (own, if all { own.len() } else if number + 1 == ends.len() { 1 } else { 0 })
+        };
+        let mut done = 0;
+        if let (true, Some(cut)) = (!trace.watches(), self.whole()) {
+            done = at_once(&ends, self.batch);
+            if done > 0 {
+                let parts: Vec<(&[u32], usize)> = (0..done).map(|number| part(number)).collect();
+                // Only the last batch of a group can give scores.
+                let most = if all { 1 } else { together(done, self.together) };
+                self.overlap(sequence, &parts, &groups(&ends[..done], cuts, most), cut, cuts, found, &|| trace.stops())?;
+            }
+        }
+        for number in done..ends.len() {
+            if trace.stops() { return Err(CardError::Stopped); }
+            let (part, wanted) = part(number);
+            self.batch(workers, sequence, part, wanted, trace)?;
+        }
+        Ok(())
+    }
+
     /// Makes sure that a text has memory for `tokens` tokens where the slots and it share a stock. Slots come and go for that.
     #[unconfined]
     fn fit(&mut self, sequence: &mut NemoChonkSequence, tokens: usize) -> Result<(), CardError> {
@@ -153,7 +211,7 @@ impl NemoChonk {
         let (n, before) = (tokens.len(), sequence.tokens);
         look_up(config, &self.files, &self.sights, tokens, before, room)?;
         counts.tick(0, "0 read the token's rows from disk")?;
-        let fixed = Fixed { config, kept: self.kept, context: self.context };
+        let fixed = Fixed { config, kept: self.kept, context: self.context, learns: n <= FEW_TOKENS || !(self.keeps && self.written >= WRITTEN) };
         let mut first = 0;
         let mut card = 0;
         while first < self.blocks.len() {
@@ -192,14 +250,17 @@ impl NemoChonk {
         counts.tick(s.x.device(), "a output")
     }
 
-    /// Reads several batches, with the scores of the last so many tokens of each. While the first card works on a batch, the second
-    /// one works on the batch before. The blocks from `cut` on are on the second card. A thread drives each card.
+    /// Reads several batches, with the scores of the last so many tokens of each. While the first card works on a group of them, the second
+    /// one works on the group before. The blocks from `cut` on are on the second card. A thread drives each card. `ends` has the number of batches
+    /// before the end of each group. After the numbers of tokens in `cuts`, where a group has to end, `found` gets a mark.
     #[unconfined]
-    fn overlap(&mut self, sequence: &mut NemoChonkSequence, parts: &[(&[u32], usize)], cut: usize, stops: &dyn Fn() -> bool) -> Result<(), CardError> {
+    fn overlap(
+        &mut self, sequence: &mut NemoChonkSequence, parts: &[(&[u32], usize)], ends: &[usize], cut: usize, cuts: &[usize], found: &mut dyn FnMut(Mark), stops: &dyn Fn() -> bool,
+    ) -> Result<(), CardError> {
         let config = &self.config;
         let (files, sights) = (&self.files, &self.sights);
         let wide = config.hidden * config.streams;
-        let fixed = Fixed { config, kept: self.kept, context: self.context };
+        let fixed = Fixed { config, kept: self.kept, context: self.context, learns: !(self.keeps && self.written >= WRITTEN) };
         let (near, far) = (self.blocks[0].card, self.blocks[cut].card);
         let (near_blocks, far_blocks) = self.blocks.split_at_mut(cut);
         let (near_states, far_states) = sequence.states.split_at(cut);
@@ -210,45 +271,87 @@ impl NemoChonk {
         let (near_room, far_room) = (&mut low[0], &mut high[0]);
         let (last, output, scores, made, vocabulary) = (&self.last, &self.output, &mut self.scores, &mut self.made, self.vocabulary);
         let (mut near_counts, mut far_counts) = (Counts::default(), Counts::default());
-        let mut before = sequence.tokens;
-        for step in 0..parts.len() + 1 {
-            if stops() { return Err(CardError::Stopped); }
-            let near_before = before;
+        let start = sequence.tokens;
+        // How many tokens of the text come before each batch, and at the end.
+        let mut at = Vec::with_capacity(parts.len() + 1);
+        at.push(start);
+        for (tokens, _) in parts { at.push(at[at.len() - 1] + tokens.len()); }
+        let group = |step: usize| -> Option<std::ops::Range<usize>> { Some(if step == 0 { 0 } else { ends[step - 1] }..*ends.get(step)?) };
+        let sizes = |group: &std::ops::Range<usize>| -> Vec<(usize, usize)> { group.clone().map(|part| (parts[part].0.len(), at[part])).collect() };
+        let is_marked = |group: &std::ops::Range<usize>| cuts.contains(&(at[group.end] - start));
+        // The first card's part of the mark that the second one completes.
+        let mut begun: Option<Vec<Vec<u8>>> = None;
+        for step in 0..ends.len() + 1 {
+            // Asked once for each batch, since that also tells how far the reading is.
+            let asks = step.checked_sub(1).and_then(|before| group(before)).map_or(1, |before| before.len());
+            for _ in 0..asks { if stops() { return Err(CardError::Stopped); } }
             let (first, second) = std::thread::join(
-                || -> Result<(), CardError> {
-                    let Some(&(tokens, wanted)) = parts.get(step) else { return Ok(()) };
-                    let n = tokens.len();
-                    look_up(config, files, sights, tokens, near_before, near_room)?;
-                    run(&fixed, near_blocks, 0, near_states, near_scratch, near_room, &mut near_counts, None, &mut Blind, n, near_before, wanted > 0)?;
-                    get_floats(&near_scratch.streams, n * wide, &mut near_room.streams, &mut near_room.bytes)
-                },
-                || -> Result<(), CardError> {
-                    if step == 0 {
-                        return Ok(());
+                || -> Result<Option<Vec<Vec<u8>>>, CardError> {
+                    let Some(own) = group(step) else { return Ok(None) };
+                    let sizes = sizes(&own);
+                    let wants = parts[own.end - 1].1 > 0;
+                    if let [(n, before)] = sizes[..] {
+                        look_up(config, files, sights, parts[own.start].0, before, near_room)?;
+                        run(&fixed, near_blocks, 0, near_states, near_scratch, near_room, &mut near_counts, None, &mut Blind, n, before, wants)?;
+                        get_floats(&near_scratch.streams, n * wide, &mut near_room.streams, &mut near_room.bytes)?;
+                    } else {
+                        for (number, part) in own.clone().enumerate() {
+                            look_up(config, files, sights, parts[part].0, at[part], near_room)?;
+                            std::mem::swap(&mut near_room.streams, &mut near_room.held[number].streams);
+                        }
+                        run_group(&fixed, near_blocks, near_states, near_scratch, near_room, &mut near_counts, &sizes, wants)?;
+                        for (number, &(n, _)) in sizes.iter().enumerate() {
+                            near_scratch.turn_to(number);
+                            let got = get_floats(&near_scratch.streams, n * wide, &mut near_room.held[number].streams, &mut near_room.bytes);
+                            near_scratch.turn_to(number);
+                            got?;
+                        }
                     }
-                    let (tokens, wanted) = parts[step - 1];
-                    let n = tokens.len();
-                    run(&fixed, far_blocks, cut, far_states, far_scratch, far_room, &mut far_counts, None, &mut Blind, n, near_before - n, wanted > 0)?;
+                    if is_marked(&own) { Ok(Some(saved::parts_of(&fixed_of(near_states, config, fixed.kept))?)) } else { Ok(None) }
+                },
+                || -> Result<Option<Vec<Vec<u8>>>, CardError> {
+                    let Some(own) = step.checked_sub(1).and_then(|before| group(before)) else { return Ok(None) };
+                    let sizes = sizes(&own);
+                    let wanted = parts[own.end - 1].1;
+                    let (n, before) = sizes[sizes.len() - 1];
+                    if sizes.len() == 1 {
+                        run(&fixed, far_blocks, cut, far_states, far_scratch, far_room, &mut far_counts, None, &mut Blind, n, before, wanted > 0)?;
+                    } else {
+                        run_group(&fixed, far_blocks, far_states, far_scratch, far_room, &mut far_counts, &sizes, wanted > 0)?;
+                    }
                     if wanted > 0 {
-                        last.mix(config, &far_scratch.streams, &far_scratch.x, n)?;
+                        // Only the last batch of a group can have wanted scores.
+                        far_scratch.turn_to(sizes.len() - 1);
+                        let mixed = last.mix(config, &far_scratch.streams, &far_scratch.x, n);
+                        far_scratch.turn_to(sizes.len() - 1);
+                        mixed?;
                         add_scores(output, &far_scratch.x, n, wanted, config.hidden, vocabulary, scores, made, &mut far_room.bytes)?;
                     }
-                    Ok(())
+                    if is_marked(&own) { Ok(Some(saved::parts_of(&fixed_of(far_states, config, fixed.kept))?)) } else { Ok(None) }
                 },
             );
-            first?;
-            second?;
+            let (first, second) = (first?, second?);
+            if let (Some(mut all), Some(rest)) = (begun.take(), second) {
+                all.extend(rest);
+                found(Mark { tokens: at[ends[step - 1]], parts: all, before: Vec::new() });
+            }
+            begun = first;
             // What the first card made is what the second one reads next.
             std::mem::swap(&mut near_room.streams, &mut far_room.streams);
-            if let Some(&(tokens, _)) = parts.get(step) {
-                before += tokens.len();
-            }
+            for (near, far) in near_room.held.iter_mut().zip(&mut far_room.held) { std::mem::swap(&mut near.streams, &mut far.streams); }
         }
-        sequence.tokens = before;
+        sequence.tokens = at[parts.len()];
         self.counts.add(near_counts);
         self.counts.add(far_counts);
         Ok(())
     }
+}
+
+/// What changes in place in some blocks, in the order of a mark's parts.
+fn fixed_of<'a>(states: &'a [State], config: &Config, kept: [Kept; 2]) -> Vec<&'a Buffer> {
+    let (mut fixed, mut rows) = (Vec::new(), Vec::new());
+    for state in states { state.pieces(config, kept, &mut fixed, &mut rows); }
+    fixed
 }
 
 /// What all blocks share.
@@ -256,6 +359,8 @@ struct Fixed<'a> {
     config: &'a Config,
     kept: [Kept; 2],
     context: usize,
+    /// Whether the uses of experts in these tokens change which ones have a slot.
+    learns: bool,
 }
 
 /// The streams of some tokens before the first block.
@@ -316,7 +421,7 @@ fn run(
                     get_numbers(&s.experts, n * used, &mut room.chosen, &mut room.bytes)?;
                 }
                 trace.chose(0, number, &room.chosen);
-                let gaps = experts.note(&room.chosen, used, counts);
+                let gaps = experts.note(&room.chosen, used, fixed.learns, counts);
                 if n >= FROM { experts.divide(&room.chosen, workers.is_some()); }
                 if gaps && experts.needs_help(&room.chosen, n >= FROM) {
                     if early {
@@ -402,13 +507,87 @@ fn run(
                 if watches { trace.see(0, number, "ffn/out", &get(&s.y, n * hidden)?); }
                 output.add(config, &s.streams, &s.y, n)?;
                 counts.tick(device, "7 shared expert")?;
-                if !fetched && !(n == 1 && experts.waits) && experts.move_in(moves(n, last), &pool, counts, &mut room.bytes)? {
+                if !fetched && fixed.learns && !(n == 1 && experts.waits) && experts.move_in(moves(n, last), &pool, counts, &mut room.bytes)? {
                     s.pending_move = true;
                 }
                 counts.tick(device, "9 moving experts")?;
             }
         }
         if watches { trace.see(0, number, "hidden", &get(&s.streams, n * wide)?); }
+    }
+    Ok(())
+}
+
+/// As `run` without workers, for several batches of a text that follow each other: all of them go through a block before the next block, so
+/// that an expert without a slot is copied to the card once for all of them. The kernels and their order within a batch are those of `run`, and so are the
+/// results. `sizes` has the tokens of each batch and how many come before it. The streams are in `room.held`. The card must be able to do all of the work.
+#[unconfined]
+fn run_group(
+    fixed: &Fixed, blocks: &mut [Block], states: &[State], s: &mut Scratch, room: &mut Room, counts: &mut Counts, sizes: &[(usize, usize)], last: bool,
+) -> Result<(), CardError> {
+    let config = fixed.config;
+    let used = config.experts_used;
+    let device = s.x.device();
+    let many = sizes.len();
+    if s.pending_move {
+        gpu::Half { device, half: 0 }.ready()?;
+        s.pending_move = false;
+    }
+    let lengths: Vec<usize> = sizes.iter().map(|&(n, _)| n).collect();
+    for number in 0..many {
+        s.turn_to(number);
+        put_floats(&mut s.streams, &room.held[number].streams, &mut room.bytes)?;
+        s.turn_to(number);
+    }
+    for (at, block) in blocks.iter_mut().enumerate() {
+        for (number, &(n, before)) in sizes.iter().enumerate() {
+            s.turn_to(number);
+            block.input.mix(config, &s.streams, &s.x, n)?;
+            if let Work::Experts { before, routing, experts, .. } = &mut block.work {
+                before.mix(config, &s.streams, &s.early, n)?;
+                routing.choose(config, s, &experts.map, n)?;
+                let chosen = &mut room.held[number].chosen;
+                get_numbers(&s.experts, n * used, chosen, &mut room.bytes)?;
+                experts.note(chosen, used, fixed.learns, counts);
+            }
+            match (&block.memory, &states[at]) {
+                (Memory::Recurrent(layer), State::Recurrent { recent, memory }) => layer.run(config, s, recent, memory, n)?,
+                (Memory::Attention(layer), State::Attention { keys, values, indexer_keys }) => {
+                    layer.run(config, s, [keys, values, indexer_keys], fixed.kept, fixed.context, n, before)?
+                }
+                _ => panic!("a block has another kind of state"),
+            }
+            block.output.add(config, &s.streams, &s.y, n)?;
+            if let Work::Dense { input, output, layer } = &mut block.work {
+                input.mix(config, &s.streams, &s.x, n)?;
+                layer.run(s, n)?;
+                output.add(config, &s.streams, &s.y, n)?;
+            }
+            s.turn_to(number);
+        }
+        let Work::Experts { input, output, routing, experts, pool, .. } = &mut block.work else { continue };
+        let pool = Own(config, pool);
+        if s.pending_move {
+            gpu::Half { device, half: 0 }.ready()?;
+            s.pending_move = false;
+        }
+        experts.sort_together(&mut room.held[..many], used);
+        counts.streamed += room.held[0].sorted.streamed();
+        let Some(own) = &experts.experts else { return Err(CardError::Place("the CPU's share")) };
+        let (mut members, inner) = s.members(&room.held[..many], &lengths);
+        run_together(&mut members, own, experts.guests.as_ref(), &pool, inner, &mut room.bytes)?;
+        drop(members);
+        for (number, &n) in lengths.iter().enumerate() {
+            s.turn_to(number);
+            input.mix(config, &s.streams, &s.x, n)?;
+            routing.shared.run(s, n)?;
+            s.group.sum(&room.held[number].sorted, &s.shares, &s.sum, n, used, config.latent, false)?;
+            routing.finish(config, s, n)?;
+            output.add(config, &s.streams, &s.y, n)?;
+            s.turn_to(number);
+        }
+        let n = lengths[many - 1];
+        if fixed.learns && experts.move_in(moves(n, last), &pool, counts, &mut room.bytes)? { s.pending_move = true; }
     }
     Ok(())
 }
@@ -426,7 +605,7 @@ fn place(
             let states: Vec<u64> = config.is_recurrent.iter().map(|&recurrent| State::bytes(config, recurrent, context, kept)).collect();
             let scores = (AT_ONCE as usize * vocabulary * 4) as u64;
             let (mut places, plan) =
-                arrange(&files.headers(), &states, context, scores, ram, wish, |device| Scratch::new(config, device, batch, context))?;
+                arrange(&files.headers(), &states, context, scores, ram, wish, |device| Scratch::new(config, device, batch, context, most_together(batch)))?;
             let rows: Vec<u64> = states.iter().zip(&config.is_recurrent).map(|(&state, &recurrent)| if recurrent { 0 } else { state }).collect();
             // With a limit for the slots, none come from the memory for long texts. A mere plan mustn't take that memory.
             if wish.slots.is_none() { elastic = if loads { elastic::prepare(&files.headers(), &mut places, &rows, config.experts)? } else { elastic::expected(&places, &rows, config.experts) }; }
@@ -476,6 +655,8 @@ impl Engine for NemoChonk {
 
     #[unconfined]
     fn put_back(&mut self, sequence: &mut NemoChonkSequence, copy: &Copy) -> Result<(), CardError> {
+        // Another text, whose answers used other experts.
+        self.written = 0;
         self.fit(sequence, copy.tokens)?;
         saved::put_back(&sequence.pieces(&self.config, self.kept).1, copy)
     }
@@ -516,7 +697,7 @@ impl Engine for NemoChonk {
         let mut scratch = Vec::new();
         let mut guests_by_card = Vec::new();
         for &device in &devices {
-            let own = Scratch::new(&config, device, batch, context)?;
+            let own = Scratch::new(&config, device, batch, context, most_together(batch))?;
             guests_by_card.push(own.group.guests.clone());
             scratch.push(own);
         }
@@ -635,8 +816,14 @@ impl Engine for NemoChonk {
         let sizes = Sizes {
             batch, wide: config.hidden * config.streams, experts: config.experts, used: config.experts_used, width: config.latent, inner: config.expert_size, vocabulary,
         };
+        let together = most_together(batch);
+        let mut rooms = [Room::new(sizes), Room::new(sizes)];
+        if together > 1 { for room in &mut rooms { room.hold(sizes, together); } }
         let engine = NemoChonk {
-            rooms: [Room::new(sizes), Room::new(sizes)],
+            rooms,
+            together,
+            keeps: std::env::var("RATTLE_KEEP").map_or(false, |text| text == "1"),
+            written: 0,
             made: Vec::with_capacity(vocabulary),
             overlaps: std::env::var("RATTLE_OVERLAP").map_or(true, |text| text != "0"),
             sizes,
@@ -695,30 +882,19 @@ impl Engine for NemoChonk {
     fn read(
         &mut self, workers: &mut Workers, sequence: &mut NemoChonkSequence, tokens: &[u32], all: bool, trace: &mut impl Trace,
     ) -> Result<(), CardError> {
-        let _span = Span::read(tokens.len(), all);
-        self.made.clear();
-        if sequence.tokens + tokens.len() > self.context {
-            return Err(CardError::TooLong);
-        }
-        let end = sequence.tokens + tokens.len();
-        self.fit(sequence, end)?;
-        let parts = tokens.len().div_ceil(self.batch);
-        let wanted = |number: usize, part: &[u32]| if all { part.len() } else if number + 1 == parts { 1 } else { 0 };
-        let mut done = 0;
-        let whole = self.counts.timer.is_none() && !trace.watches()
-            && self.blocks.iter().all(|block| match &block.work { Work::Experts { experts, .. } => experts.needs_no_help(), _ => true });
-        if let (true, Some(cut)) = (whole && self.overlaps, cut(self.blocks.iter().map(|block| block.card))) {
-            done = overlapping(tokens.len(), self.batch);
-            if done > 0 {
-                let parts: Vec<(&[u32], usize)> = tokens.chunks(self.batch).take(done).enumerate().map(|(number, part)| (part, wanted(number, part))).collect();
-                self.overlap(sequence, &parts, cut, &|| trace.stops())?;
-            }
-        }
-        for (number, part) in tokens.chunks(self.batch).enumerate().skip(done) {
-            if trace.stops() { return Err(CardError::Stopped); }
-            self.batch(workers, sequence, part, wanted(number, part), trace)?;
-        }
-        Ok(())
+        self.read_all(workers, sequence, tokens, all, &[], &mut |_| (), trace)
+    }
+
+    fn marks_while_reading(&self, tokens: usize, cuts: &[usize]) -> bool {
+        self.whole().is_some() && all_long(tokens, cuts, self.batch) && at_once(&batches(tokens, cuts, self.batch), self.batch) > 0
+    }
+
+    #[unconfined]
+    fn read_marking(
+        &mut self, workers: &mut Workers, sequence: &mut NemoChonkSequence, tokens: &[u32], cuts: &[usize], found: &mut dyn FnMut(Mark), trace: &mut impl Trace,
+    ) -> Result<(), CardError> {
+        if !self.marks_while_reading(tokens.len(), cuts) || trace.watches() { return Err(CardError::Place("marks while reading")); }
+        self.read_all(workers, sequence, tokens, false, cuts, found, trace)
     }
 
     #[unconfined]

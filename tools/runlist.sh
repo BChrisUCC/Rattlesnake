@@ -33,7 +33,16 @@ timeline-qwen4 30  1h   -
 server-qwen4   30  2h   -
 server-muse    30  2h   -
 nemo-tools     51  2h   -
-nemo-score     51  3h   -"
+nemo-score     51  3h   -
+joined-same    51  2h   -
+joined-draw    30  2h   -
+joined-lookup  30  1h   -
+marks          51  1h   -
+together-speed 51  4h   -
+keep           51  2h   -
+room           30  2h   -
+muse-q8-gate   30  1h   -
+muse-q8        30  5h   -"
 
 # The model files, as the run scripts name them.
 models() {
@@ -208,6 +217,132 @@ step_nemo_score() {
     build "$review" //app:rattlenode
     tools/capped.sh 57G tools/score_calls.py $P "$N" --out "$out/$step.jsonl" 2>&1 | tee "$out/$step.out" || return
     key "$(score "$out/$step.out")"
+}
+
+# The program of before the joined speedups and of before this branch, for comparison.
+old=$base/Engine-plan2/$P
+# The texts of the report as single lines, or one long text of about $2 tokens made of them.
+texts() { [ -s "logs/report/ids/$1_ids" ] || { key "no texts: run the report step first"; return 1; }; }
+long_text() { awk -v most="$2" '{line = $0} END {n = split(line, own, " "); for (i = 0; i < most; i++) printf "%s ", own[i % n + 1]; print ""}' "logs/report/ids/$1_ids"; }
+# Speeds of one run: its median of reading and of writing after the first answer.
+reading() { sed -n 's/^read [0-9]* tokens at \([0-9.]*\)\/s.*/\1/p' "$1" | tail -n +2 | paste -sd/; }
+# Runs speed.sh with a program and says how fast it was: LABEL MODEL OPTIONS. Its texts are IDS.
+pace() {
+    local label=$1 name=$2; shift 2
+    tools/speed.sh "$name" "$label" "$@" || { key "speed.sh failed: $label"; return 1; }
+    told+=" $label: read $(reading "logs/speed/$name-$label.err"), wrote $(writing "logs/speed/$name-$label.err");"
+}
+same() { cmp -s "logs/speed/$1.out" "logs/speed/$2.out" && told+=" same text;" || told+=" ANOTHER TEXT;"; }
+step_joined_same() {
+    build "$review" //app:rattlenode
+    local told='' name draft heat
+    export IDS TOKENS=256
+    for name in qwen4 nemochonk; do
+        texts $name || return
+        IDS=logs/report/ids/${name}_ids
+        for heat in 0 1; do
+            BIN=$old pace run-old-t$heat $name --temp $heat --seed 7 && pace run-new-t$heat $name --temp $heat --seed 7 || return
+            same $name-run-old-t$heat $name-run-new-t$heat
+        done
+    done
+    BIN=$old pace run-old-draft qwen4 --temp 1 --seed 7 --draft model --draft-k 2 && pace run-new-draft qwen4 --temp 1 --seed 7 --draft model --draft-k 2 || return
+    same qwen4-run-old-draft qwen4-run-new-draft
+    key "$told"
+}
+step_joined_draw() {
+    build "$review" //app:rattlenode
+    local told='' t
+    texts qwen4 && texts muse || return
+    export TOKENS=512 RATTLE_SHARED_DRAW
+    for t in 0 1; do RATTLE_SHARED_DRAW=$t IDS=logs/report/ids/qwen4_ids pace run-shared$t qwen4 --temp 1 --seed 7 --draft model --draft-k 2 || return; done
+    same qwen4-run-shared0 qwen4-run-shared1
+    for t in 0 1; do RATTLE_SHARED_DRAW=$t IDS=logs/report/ids/muse_ids pace run-shared$t muse --temp 1 --seed 7 --draft model --draft-model "$D" --draft-k 2 || return; done
+    same muse-run-shared0 muse-run-shared1
+    key "$told"
+}
+step_joined_lookup() {
+    build "$review" //app:rattlenode
+    local told='' bin label
+    { echo "Repeat this document word for word, without any comment."; head -c 24000 docs/BUILD.md; } > "$out/$step.txt"
+    for label in old new; do
+        if [ $label = old ]; then bin=$old; else bin=$P; fi
+        tools/capped.sh 40G "$bin" -m "$Q" -f "$out/$step.txt" --think off --ctx-size 65536 --batch-size 1024 --threads 8 --cores all-fast --draft ngram --draft-k 4 --temp 0 -n 7000 \
+            > "$out/$step.$label.out" 2> "$out/$step.$label.err" || { key "the $label program failed"; return 1; }
+        told+=" $label: $(sed -n 's/.*\(wrote [0-9]* at [0-9.]*\/s\).*/\1/p' "$out/$step.$label.err" | tail -n 1);"
+    done
+    cmp -s "$out/$step.old.out" "$out/$step.new.out" && told+=" same text" || told+=" ANOTHER TEXT"
+    key "$told"
+}
+# Marks that are taken while the cards read, and batches that go through a block together: the same bits as without.
+step_marks() {
+    build "$review" //tests/cards:back //tests/cards:write
+    texts nemochonk || return
+    local t code=0 told='' ids=$out/$step.ids
+    { sed -n 3p logs/report/ids/nemochonk_ids | cut -d' ' -f1-2600; sed -n 2p logs/report/ids/nemochonk_ids; } > "$ids"
+    for t in 1 2 4; do
+        RATTLE_TOGETHER=$t tools/capped.sh 57G bazel-bin/tests/cards/back "$N" "${N/-00001-of-/-00002-of-}" "$ids" 256 8192 | tee "$out/$step.$t.out" || code=1
+        told+=" back with $t: $(tail -n 1 "$out/$step.$t.out");"
+        grep -q 'no marks on the way' "$out/$step.$t.out" && { told+=" NO MARKS ON THE WAY;"; code=1; }
+        rm -f "$out/$step.$t.bin"
+        RATTLE_TOGETHER=$t SCORES=$out/$step.$t.bin tools/capped.sh 57G bazel-bin/tests/cards/write "$N" "${N/-00001-of-/-00002-of-}" "$ids" 1 plan 0 0 256 4096 > /dev/null || code=1
+        [ -s "$out/$step.$t.bin" ] || { told+=" NO SCORES;"; code=1; }
+        # The slots differ with the memory that groups take, but the cards compute all experts here, so the bits should not.
+        [ $t = 1 ] || { cmp -s "$out/$step.1.bin" "$out/$step.$t.bin" && told+=" same bits;" || told+=" OTHER BITS;"; }
+    done
+    key "$told"
+    return $code
+}
+step_together_speed() {
+    build "$review" //app:rattlenode
+    texts nemochonk || return
+    local told='' t
+    { sed -n 1p logs/report/ids/nemochonk_ids; sed -n 3p logs/report/ids/nemochonk_ids; long_text nemochonk 32000; long_text nemochonk 100000; } > "$out/$step.ids"
+    export IDS=$out/$step.ids TOKENS=256
+    BIN=$old pace run-long-old nemochonk --ctx-size 262144 || return
+    for t in 1 2 4; do RATTLE_TOGETHER=$t pace run-long$t nemochonk --ctx-size 262144 || return; done
+    key "$told keep more than 1 only if 32,000 or 100,000 tokens are read 5% faster and writing isn't 1% slower"
+}
+step_keep() {
+    build "$review" //app:rattlenode
+    local told='' t
+    for t in 0 1 0 1; do
+        RATTLE_KEEP=$t tools/capped.sh 57G python3 tools/measure_chats.py follow $P "$N" --ctx-size 65536 --batch-size 2048 --threads 8 --cores all-fast | tee "$out/$step.out" || { key "failed with $t"; return 1; }
+        told+=" $t: $(tail -n 1 "$out/$step.out");"
+    done
+    key "$told"
+}
+step_room() {
+    build "$review" //app:rattlenode
+    local told='' t
+    for t in 0 8000; do
+        tools/capped.sh 40G python3 tools/measure_chats.py room $P "$Q" --ctx-size 16384 --batch-size 1024 --threads 8 --cores all-fast --answer-room $t | tee "$out/$step.$t.out" || { key "failed with $t"; return 1; }
+        told+=" --answer-room $t: $(tail -n 1 "$out/$step.$t.out");"
+    done
+    key "$told"
+}
+# Muse Glimmer with its chat memory in 8 bits: the likeliest tokens and the perplexity against the official code, for the prompts of the gate.
+step_muse_q8_gate() {
+    build "$review" //tests/cards:check
+    [ -d tests/golden/muse_glimmer ] || { key "no golden files"; return 1; }
+    local told='' kv
+    for kv in f32 q8_0; do
+        KV=$kv tools/capped.sh 30G ref/.venv/bin/python tools/check_qwen4.py bazel-bin/tests/cards/check "$M" tests/golden/muse_glimmer "$out/$step.$kv" --final > "$out/$step.$kv.out" 2>&1
+        told+=" $kv: exit $?, $(grep -i -E 'perplexity|top' "$out/$step.$kv.out" | tr '\n' ',' | cut -c1-250);"
+    done
+    key "$told"
+}
+# The same with a long text and the drafter: hidden facts, and the speed. The first run is as the script has it today.
+step_muse_q8() {
+    build "$review" //app:rattlenode
+    local told='' label
+    for label in f32 q8_0 q8_0-draft; do
+        local own=()
+        case $label in q8_0*) own=(--cache-type-k q8_0 --cache-type-v q8_0);; esac
+        case $label in *draft) own+=(--draft model --draft-model "$D" --draft-k 2);; *) own+=(--draft ngram --draft-k 4);; esac
+        tools/capped.sh 30G python3 tools/measure_chats.py details $P "$M" --ctx-size 163840 --batch-size 512 --threads 16 --cores all-fast "${own[@]}" | tee "$out/$step.$label.out" || { key "failed with $label; $told"; return 1; }
+        told+=" $label: $(tail -n 1 "$out/$step.$label.out");"
+    done
+    key "$told"
 }
 
 # A step, in its own process.

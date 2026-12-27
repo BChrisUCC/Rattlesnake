@@ -39,7 +39,7 @@ fn best(scores: &[f32]) -> u32 {
 /// The scores after the text and after each of some more tokens, the likely ones of the first call.
 #[unconfined]
 fn after<E: Engine>(cards: &mut E, workers: &mut Workers, sequence: &mut E::Sequence, rest: &[u32], more: &mut Vec<u32>) -> Result<Vec<f32>, CardError> {
-    cards.read(workers, sequence, rest, false, &mut Nothing)?;
+    if !rest.is_empty() { cards.read(workers, sequence, rest, false, &mut Nothing)?; }
     let mut all = cards.scores().to_vec();
     for at in 0..12 {
         if more.len() == at { more.push(best(cards.scores())); }
@@ -83,6 +83,24 @@ fn run<E: Engine>(args: &[String]) -> Result<bool, CardError> {
     cards.go_back(&mut sequence, &start)?;
     let again = after(&mut cards, &mut workers, &mut sequence, text, &mut more)?;
     compare("back to the start", &again, 0.5);
+
+    // Marks that are taken while the cards go on with the text.
+    let cuts = [middle, middle + batch];
+    if cards.marks_while_reading(text.len(), &cuts) {
+        cards.go_back(&mut sequence, &start)?;
+        let mut found = Vec::new();
+        cards.read_marking(&mut workers, &mut sequence, text, &cuts, &mut |mark| found.push(mark), &mut Nothing)?;
+        let again = after(&mut cards, &mut workers, &mut sequence, &[], &mut more)?;
+        compare("read with marks on the way", &again, 0.5);
+        if found.len() != cuts.len() { good = false; }
+        for (mark, &cut) in found.iter().zip(&cuts) {
+            cards.go_back(&mut sequence, mark)?;
+            let again = after(&mut cards, &mut workers, &mut sequence, &text[cut..], &mut more)?;
+            compare("back to a mark that was taken on the way", &again, 0.5);
+        }
+    } else {
+        println!("       no marks on the way here");
+    }
 
     cards.go_back(&mut sequence, &start)?;
     cards.read(&mut workers, &mut sequence, &text[..middle], false, &mut Nothing)?;

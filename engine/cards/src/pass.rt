@@ -6,7 +6,7 @@ use crate::block::{Attention, CardError, Short, Loader, Mixer, REDO, Recurrent, 
 use crate::cached::{Cached, Source};
 use crate::elastic::{self, Elastic, Stretch};
 use crate::grouped::{FEW_TOKENS, FROM, moves};
-use crate::engine::{Busy, Counts, Engine, LOADERS, Place, Span, Split, crossings, cut, load_order, overlapping, reserve_experts, stays};
+use crate::engine::{Busy, Counts, Engine, LOADERS, Place, Span, Split, crossings, cut, load_order, at_once, batches, reserve_experts, stays};
 use crate::qwen4_drafter::{self, Drafter, LEARNS, Past, Shared};
 use crate::room::{Room, Sizes, add_scores, end_choices, get_floats, get_numbers, put_floats, rest_of_choices, send, start_choices};
 use crate::saved::{self, Copy, Mark, Rows, Snap};
@@ -385,7 +385,7 @@ impl Cards {
         let mut done = 0;
         let whole = self.counts.timer.is_none() && !trace.watches() && self.blocks.iter().all(|block| block.experts.needs_no_help());
         if let (true, Some(cut)) = (whole && self.overlaps, cut(self.blocks.iter().map(|block| block.card))) {
-            done = overlapping(tokens.len(), self.batch);
+            done = at_once(&batches(tokens.len(), &[], self.batch), self.batch);
             if done > 0 {
                 let parts: Vec<(&[u32], usize)> = tokens.chunks(self.batch).take(done).enumerate().map(|(number, part)| (part, wanted(number, part))).collect();
                 self.overlap(model, sequence, &parts, cut, from, &|| trace.stops())?;
@@ -649,7 +649,7 @@ fn run(
         if !block.experts.is_whole() || watches || many {
             if early { end_choices(&s.experts, n * used, &mut room.chosen, &mut room.bytes)?; } else { get_numbers(&s.experts, n * used, &mut room.chosen, &mut room.bytes)?; }
             trace.chose(0, number, &room.chosen);
-            let gaps = block.experts.note(&room.chosen, used, counts);
+            let gaps = block.experts.note(&room.chosen, used, true, counts);
             if many { block.experts.divide(&room.chosen, workers.is_some()); }
             if gaps && block.experts.needs_help(&room.chosen, many) {
                 if early {

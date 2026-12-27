@@ -43,6 +43,18 @@ pub trait Reader {
     type Error;
     #[unconfined]
     fn read(&mut self, tokens: &[u32]) -> Result<(), Self::Error>;
+    /// The same, and `found` gets a mark after each of these numbers of tokens, which are in order and below the number of all tokens. An error
+    /// can come after some of them.
+    #[unconfined]
+    fn read_marking(&mut self, tokens: &[u32], cuts: &[usize], found: &mut dyn FnMut(Self::Mark)) -> Result<(), Self::Error> {
+        let mut from = 0;
+        for &cut in cuts {
+            self.read(&tokens[from..cut])?;
+            found(self.mark()?);
+            from = cut;
+        }
+        self.read(&tokens[from..])
+    }
     /// The scores that the last `read` made for the next token.
     fn scores(&self) -> &[f32];
     #[unconfined]
@@ -462,17 +474,22 @@ impl<R: Reader> Memory<R> {
     /// Marks the present end, if there is room.
     #[unconfined]
     fn set_mark(&mut self, reader: &R, has_scores: bool) -> Result<(), R::Error> {
-        let tokens = self.tokens.len();
-        if self.places.last().map_or(false, |place| place.tokens == tokens) {
+        if self.places.last().map_or(false, |place| place.tokens == self.tokens.len()) {
             return Ok(());
         }
+        let scores = if has_scores { reader.scores().to_vec() } else { Vec::new() };
+        self.add_mark(reader.mark_bytes(), scores, || reader.mark())
+    }
+
+    /// Adds a mark at the present end, if there is room for its `bytes` and the scores.
+    #[unconfined]
+    fn add_mark<E>(&mut self, bytes: usize, scores: Vec<f32>, mark: impl FnOnce() -> Result<R::Mark, E>) -> Result<(), E> {
+        let tokens = self.tokens.len();
         thin(&mut self.places, tokens);
-        let score_bytes = if has_scores { reader.scores().len() * 4 } else { 0 };
-        let bytes = reader.mark_bytes() + score_bytes;
+        let bytes = bytes + scores.len() * 4;
         self.relieve_for(bytes, None);
         if self.make_room(bytes) {
-            let scores = if has_scores { reader.scores().to_vec() } else { Vec::new() };
-            self.places.push(Arc::new(Place { tokens, mark: reader.mark()?, scores, bytes, offered: AtomicBool::new(false) }));
+            self.places.push(Arc::new(Place { tokens, mark: mark()?, scores, bytes, offered: AtomicBool::new(false) }));
         }
         Ok(())
     }
@@ -615,20 +632,28 @@ impl<R: Reader> Memory<R> {
         let batch = reader.batch().max(1);
         // Whole batches, so that the marks don't change how a text is cut.
         let step = batch * (APART / batch).max(1);
-        let mut rest = &prompt[reused..];
+        let rest = &prompt[reused..];
         // Texts with the same start, such as a system prompt, can go on from here the next time.
         let mut parts = if parts < prompt.len() && parts >= reused + PARTS { parts - reused } else { 0 };
-        while !rest.is_empty() {
+        let mut cuts = Vec::new();
+        let mut at = 0;
+        while self.limit > 0 {
             let most = if parts > 0 { parts.min(step) } else { step };
-            let (part, after) = rest.split_at(if rest.len() > most { most } else { rest.len() });
-            parts -= part.len().min(parts);
-            reader.read(part)?;
-            self.tokens.extend_from_slice(part);
-            rest = after;
-            if self.limit > 0 {
-                self.set_mark(reader, rest.is_empty())?;
-            }
+            if rest.len() - at <= most { break; }
+            parts -= most.min(parts);
+            at += most;
+            cuts.push(at);
         }
+        let bytes = reader.mark_bytes();
+        let mut marked = 0;
+        reader.read_marking(rest, &cuts, &mut |mark| {
+            let end = cuts[marked];
+            self.tokens.extend_from_slice(&rest[self.tokens.len() - reused..end]);
+            marked += 1;
+            self.add_mark(bytes, Vec::new(), || Ok::<_, R::Error>(mark)).ok();
+        })?;
+        self.tokens.extend_from_slice(&rest[self.tokens.len() - reused..]);
+        if self.limit > 0 { self.set_mark(reader, true)?; }
         Ok(Found { reused, scores: None })
     }
 
