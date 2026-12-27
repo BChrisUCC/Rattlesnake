@@ -170,7 +170,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 ## 7. Guessing tokens ahead
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
-| 7.1 | Guesses from earlier text (n-gram) | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, Basalt | Works |  | `--draft ngram`, on in the run script of Muse Glimmer |
+| 7.1 | Guesses from earlier text (n-gram) | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, Basalt | Works |  | `--draft ngram`, on in the run script of Muse Glimmer. Looks in the whole text since 2026-12-25 |
 | 7.2 | Guess length that adapts | llama.cpp, Strata, Infernix, Basalt | Works |  |  |
 | 7.3 | Guesses from other requests and from saved files | llama.cpp, vLLM | Missing | 11 |  |
 | 7.4 | Guesses while a grammar limits the answer | llama.cpp, vLLM, Frink | Works |  | `tools/check_shapes.py` also with `--draft model` |
@@ -264,7 +264,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 11.7 | Thoughts apart from the answer | llama.cpp, vLLM, SGLang, Ollama, LM Studio | Works |  |  |
 | 11.8 | Thought levels | llama.cpp, vLLM, SGLang, Ollama | Works |  |  |
 | 11.9 | Limit on thoughts | llama.cpp, vLLM, SGLang, Basalt | Works |  |  |
-| 11.10 | A closing sentence when the limit is reached | llama.cpp, vLLM | Works |  | `--think-end`, with a limit of 128 tokens or more |
+| 11.10 | A closing sentence when the limit is reached | llama.cpp, vLLM | Works |  | `--think-end`, with a limit of 128 tokens or more. Without a limit, thoughts leave a quarter of `max_tokens` for the answer, 8,000 at most (`--answer-room`, not yet run on a model) |
 | 11.11 | "Answer now" for a running request | llama.cpp, Basalt | Works |  | `POST /v1/chat/completions/control` |
 | 11.12 | Choice to keep earlier thoughts in the chat | llama.cpp, vLLM, SGLang, Basalt | Works |  | `preserve_thinking` |
 | 11.13 | Tools that the server runs itself (web search, code, files) | vLLM, LocalAI, llama.cpp, mistral.rs | Missing | 9 |  |

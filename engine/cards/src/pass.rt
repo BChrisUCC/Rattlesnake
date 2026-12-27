@@ -6,7 +6,7 @@ use crate::block::{Attention, CardError, Short, Loader, Mixer, REDO, Recurrent, 
 use crate::cached::{Cached, Source};
 use crate::elastic::{self, Elastic, Stretch};
 use crate::grouped::{FEW_TOKENS, FROM, moves};
-use crate::engine::{Busy, Counts, Engine, LOADERS, Place, Span, Split, crossings, cut, load_order, at_once, batches, reserve_experts, stays};
+use crate::engine::{Busy, Counts, Engine, LOADERS, Place, Span, Split, crossings, cut, load_order, all_long, at_once, batches, reserve_experts, stays};
 use crate::qwen4_drafter::{self, Drafter, LEARNS, Past, Shared};
 use crate::room::{Room, Sizes, add_scores, end_choices, get_floats, get_numbers, put_floats, rest_of_choices, send, start_choices};
 use crate::saved::{self, Copy, Mark, Rows, Snap};
@@ -368,32 +368,51 @@ impl Cards {
     pub fn read(
         &mut self, model: &mut Model, workers: &mut Workers, sequence: &mut CardSequence, tokens: &[u32], all: bool, trace: &mut impl Trace,
     ) -> Result<(), CardError> {
+        self.read_all(model, workers, sequence, tokens, all, &[], &mut |_| (), trace)
+    }
+
+    /// Where the second card's blocks begin, if both cards can work at the same time without this computer's help.
+    fn whole(&self) -> Option<usize> {
+        let alone = self.counts.timer.is_none() && self.blocks.iter().all(|block| block.experts.needs_no_help());
+        if alone && self.overlaps { cut(self.blocks.iter().map(|block| block.card)) } else { None }
+    }
+
+    /// Reads tokens. After the numbers of them in `cuts`, `found` gets a mark, which only `marks_while_reading` allows.
+    #[unconfined]
+    fn read_all(
+        &mut self, model: &mut Model, workers: &mut Workers, sequence: &mut CardSequence, tokens: &[u32], all: bool, cuts: &[usize], found: &mut dyn FnMut(Mark), trace: &mut impl Trace,
+    ) -> Result<(), CardError> {
         self.made.clear();
         if sequence.tokens + tokens.len() > self.context {
             return Err(CardError::TooLong);
         }
-        let end = sequence.tokens + tokens.len();
+        let start = sequence.tokens;
+        let end = start + tokens.len();
         sequence.last.clear();
         self.fit(sequence, end)?;
         if tokens.len() > 1 {
             // A single token's few rows are faster without the hint's own calls.
             expect(&self.config, &model.files, &sequence.before, tokens)?;
         }
-        let from = end.saturating_sub(LEARNS);
-        let parts = tokens.chunks(self.batch).count();
-        let wanted = |number: usize, part: &[u32]| if all { part.len() } else if number + 1 == parts { 1 } else { 0 };
+        let ends = batches(tokens.len(), cuts, self.batch);
+        // The tokens of a batch, how many of them give scores, and from which token on the drafter learns: the last ones before a mark or the end.
+        let part = |number: usize| -> (&[u32], usize, usize) {
+            let own = &tokens[if number == 0 { 0 } else { ends[number - 1] }..ends[number]];
+            let next = cuts.iter().find(|&&cut| cut >= ends[number]).map_or(end, |&cut| start + cut);
+            (own, if all { own.len() } else if number + 1 == ends.len() { 1 } else { 0 }, next.saturating_sub(LEARNS))
+        };
         let mut done = 0;
-        let whole = self.counts.timer.is_none() && !trace.watches() && self.blocks.iter().all(|block| block.experts.needs_no_help());
-        if let (true, Some(cut)) = (whole && self.overlaps, cut(self.blocks.iter().map(|block| block.card))) {
-            done = at_once(&batches(tokens.len(), &[], self.batch), self.batch);
+        if let (true, Some(cut)) = (!trace.watches(), self.whole()) {
+            done = at_once(&ends, self.batch);
             if done > 0 {
-                let parts: Vec<(&[u32], usize)> = tokens.chunks(self.batch).take(done).enumerate().map(|(number, part)| (part, wanted(number, part))).collect();
-                self.overlap(model, sequence, &parts, cut, from, &|| trace.stops())?;
+                let parts: Vec<(&[u32], usize, usize)> = (0..done).map(|number| part(number)).collect();
+                self.overlap(model, sequence, &parts, cut, cuts, found, &|| trace.stops())?;
             }
         }
-        for (number, part) in tokens.chunks(self.batch).enumerate().skip(done) {
+        for number in done..ends.len() {
             if trace.stops() { return Err(CardError::Stopped); }
-            self.batch(model, workers, sequence, part, wanted(number, part), from, trace)?;
+            let (part, wanted, from) = part(number);
+            self.batch(model, workers, sequence, part, wanted, from, trace)?;
         }
         Ok(())
     }
@@ -443,7 +462,9 @@ impl Cards {
     /// Reads several batches, with the scores of the last so many tokens of each. While the first card works on a batch, the second
     /// one works on the batch before. The blocks from `cut` on are on the second card. A thread drives each card.
     #[unconfined]
-    fn overlap(&mut self, model: &mut Model, sequence: &mut CardSequence, parts: &[(&[u32], usize)], cut: usize, from: usize, stops: &dyn Fn() -> bool) -> Result<(), CardError> {
+    fn overlap(
+        &mut self, model: &mut Model, sequence: &mut CardSequence, parts: &[(&[u32], usize, usize)], cut: usize, cuts: &[usize], found: &mut dyn FnMut(Mark), stops: &dyn Fn() -> bool,
+    ) -> Result<(), CardError> {
         let model = &*model;
         let config = &self.config;
         let wide = config.hidden * config.streams;
@@ -462,42 +483,61 @@ impl Cards {
         let (mut near_counts, mut far_counts) = (Counts::default(), Counts::default());
         let start = sequence.tokens;
         let mut before = start;
+        // What the lookup table remembers is on one of the cards, and comes last in a mark.
+        let table_is_near = config.table_block < cut;
+        // The first card's part of the mark that the second one completes, and the tokens before that place.
+        let mut begun: Option<(Vec<Vec<u8>>, Vec<u32>)> = None;
         for step in 0..parts.len() + 1 {
             if stops() { return Err(CardError::Stopped); }
             let near_before = before;
             let (first, second) = std::thread::join(
-                || -> Result<(), CardError> {
-                    let Some(&(tokens, wanted)) = parts.get(step) else { return Ok(()) };
+                || -> Result<Option<(Vec<Vec<u8>>, Vec<u32>)>, CardError> {
+                    let Some(&(tokens, wanted, _)) = parts.get(step) else { return Ok(None) };
                     let n = tokens.len();
+                    // A mark is like an end: experts move into the slots there.
+                    let is_marked = cuts.contains(&(near_before + n - start));
                     look_up(config, model, near_before, earlier, tokens, near_room)?;
                     set_turns(config, model, near_before, n, near_scratch, near_room)?;
                     run(&fixed, near_blocks, 0, near_states, recent, near_scratch, near_room, &mut near_counts, None,
-                        &mut Blind, n, near_before, wanted > 0)?;
-                    get_floats(&near_scratch.streams, n * wide, &mut near_room.streams, &mut near_room.bytes)
+                        &mut Blind, n, near_before, wanted > 0 || is_marked)?;
+                    get_floats(&near_scratch.streams, n * wide, &mut near_room.streams, &mut near_room.bytes)?;
+                    if !is_marked { return Ok(None); }
+                    let own = if table_is_near { Some(recent[0]) } else { None };
+                    Ok(Some((saved::parts_of(&fixed_of(near_states, config, fixed.kept, own))?, earlier.clone())))
                 },
-                || -> Result<(), CardError> {
+                || -> Result<Option<Vec<Vec<u8>>>, CardError> {
                     if step == 0 {
-                        return Ok(());
+                        return Ok(None);
                     }
-                    let (tokens, wanted) = parts[step - 1];
+                    let (tokens, wanted, from) = parts[step - 1];
                     let n = tokens.len();
                     let far_before = near_before - n;
+                    let is_marked = cuts.contains(&(near_before - start));
                     set_turns(config, model, far_before, n, far_scratch, far_room)?;
                     let is_normed = run(&fixed, far_blocks, cut, far_states, recent, far_scratch, far_room, &mut far_counts, None,
-                        &mut Blind, n, far_before, wanted > 0)?;
+                        &mut Blind, n, far_before, wanted > 0 || is_marked)?;
+                    if wanted > 0 || is_marked { last.run(config, far_scratch, n, is_normed)?; }
                     if wanted > 0 {
-                        last.run(config, far_scratch, n, is_normed)?;
                         add_scores(output, &far_scratch.x, n, wanted, config.hidden, vocabulary, scores, made, &mut far_room.bytes)?;
                     }
-                    see(drafter, past, model, config, far_scratch, far_room, tokens, far_before, from)
+                    see(drafter, past, model, config, far_scratch, far_room, tokens, far_before, from)?;
+                    if !is_marked { return Ok(None); }
+                    let own = if table_is_near { None } else { Some(recent[0]) };
+                    Ok(Some(saved::parts_of(&fixed_of(far_states, config, fixed.kept, own))?))
                 },
             );
-            first?;
-            second?;
+            let (first, second) = (first?, second?);
+            if let (Some((mut all, earlier)), Some(rest)) = (begun.take(), second) {
+                let table = if table_is_near { all.pop() } else { None };
+                all.extend(rest);
+                all.extend(table);
+                found(Mark { tokens: near_before, parts: all, before: earlier });
+            }
+            begun = first;
             // What the first card made is what the second one reads next.
             std::mem::swap(&mut near_room.streams, &mut far_room.streams);
             std::mem::swap(&mut near_room.found, &mut far_room.found);
-            if let Some(&(tokens, _)) = parts.get(step) {
+            if let Some(&(tokens, _, _)) = parts.get(step) {
                 before += tokens.len();
             }
         }
@@ -506,6 +546,14 @@ impl Cards {
         self.counts.add(far_counts);
         Ok(())
     }
+}
+
+/// What changes in place in some blocks, in the order of a mark's parts, and then in the lookup table.
+fn fixed_of<'a>(states: &'a [State], config: &Config, kept: [Kept; 2], table: Option<&'a Buffer>) -> Vec<&'a Buffer> {
+    let (mut fixed, mut rows) = (Vec::new(), Vec::new());
+    for state in states { state.pieces(config, kept, &mut fixed, &mut rows); }
+    fixed.extend(table);
+    fixed
 }
 
 /// Shows the drafter, if there is one, what the last block made of some tokens.
@@ -934,6 +982,20 @@ impl Engine for Qwen4 {
     ) -> Result<(), CardError> {
         let _span = Span::read(tokens.len(), all);
         self.cards.read(&mut self.model, workers, sequence, tokens, all, trace)
+    }
+
+    fn marks_while_reading(&self, tokens: usize, cuts: &[usize]) -> bool {
+        let batch = self.cards.batch;
+        self.cards.whole().is_some() && all_long(tokens, cuts, batch) && at_once(&batches(tokens, cuts, batch), batch) > 0
+    }
+
+    #[unconfined]
+    fn read_marking(
+        &mut self, workers: &mut Workers, sequence: &mut CardSequence, tokens: &[u32], cuts: &[usize], found: &mut dyn FnMut(Mark), trace: &mut impl Trace,
+    ) -> Result<(), CardError> {
+        let _span = Span::read(tokens.len(), false);
+        if !self.marks_while_reading(tokens.len(), cuts) || trace.watches() { return Err(CardError::Place("marks while reading")); }
+        self.cards.read_all(&mut self.model, workers, sequence, tokens, false, cuts, found, trace)
     }
 
     #[unconfined]

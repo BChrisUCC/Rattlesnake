@@ -15,6 +15,8 @@ python3 tools/probe/feasibility.py /tmp/qwen4.json qwen4
 ```sh
 tools/speed.sh qwen4|nemochonk|muse LABEL                     # the run scripts' settings, but contexts of 65,536 (Muse Glimmer 32,768) unless --ctx-size N follows. BIN= for another build
 tools/report.sh [qwen4|nemochonk|muse|all] [LABEL]             # a whole report with the run scripts' settings: medians, load, memory, heat and versions, against the report before, in logs/report/
+tools/runlist.sh --list                                       # postponed checks and measurements; without --list it runs them all, and never beside a video conversion
+tools/measure_chats.py follow|details|room bazel-bin/app/rattlenode MODEL.gguf   # speed of follow-up questions, facts found again in a long text, thoughts that leave room for the answer
 tools/score_calls.py bazel-bin/app/rattlenode MODEL.gguf      # the share of right tool calls on 33 tasks; or --server ADDRESS. --strict, --only NAME, --out FILE
 tools/settings.py qwen4|nemochonk|muse 'OPTIONS' 'OPTIONS'...  # compares settings with the run script's ('' is the script as it is). Needs the texts of tools/report.sh
 tools/timeline.sh LIMIT OUT.json PROGRAM ARGUMENTS...         # what the cards and the processor do, for ui.perfetto.dev. LAST=N keeps the last N seconds (5)
@@ -105,7 +107,7 @@ tools/rounded_pass.sh                            # a pass that rounds activation
 ```sh
 python3 tools/check_plan.py bazel-bin/tests/planner/plan qwen4=SHARD1,SHARD2 nemochonk=SHARD1,SHARD2
 bazel-bin/tests/planner/plan fit CONTEXT GPU0_FREE_MIB GPU1_FREE_MIB SCRATCH_MIB SHARDS   # reads all that belongs in RAM
-bazel-bin/tests/compute/experts 8 1024 1         # the dispatcher against a plain loop, and its speed
+bazel-bin/tests/compute/experts 8 1024 1         # the dispatcher against a plain loop, and its speed; a further 6,12,16 compares numbers of tasks a thread
 python3 tools/cache_hits.py bazel-bin/tests/cache/hits TEXTS_JSON EXPERTS_BIN SLOTS,...
 ```
 
@@ -130,7 +132,7 @@ tools/gpu_profile.sh 21 150 250   # with //tests/cards:write built and a text as
 The kernels alone, on card 0 or 1 (`DEVICE`). `SPLIT` stores Q8_0 as the engine does. `CLOSE` allows that several vectors at once
 round differently (by 1e-6 of the products' sizes), which the 3060 Ti's Tensor Cores, the P100's kernels for many vectors and for Q6_K, and the kernel for one vector and Q4_K need. `RATTLE_TENSOR=0` turns those off, in
 the engine too. `RATTLE_TILES=0` turns the kernels for many vectors off, and `1` uses them for small matrices too, for tests.
-`RATTLE_SHARED_DRAW=1` lets the models' own drafters draw with the random numbers that the model will use, above temperature 0 (`docs/SPEEDUPS.md`, not yet run on a model). `RATTLE_OVERLAP=0` makes the two cards take turns. `RATTLE_GUESTS=0` leaves each of Muse Glimmer's blocks where it is also while many tokens are read, and with all blocks on the cards `RATTLE_GUESTS=N` lets card 0 do N of card 1's then (9). `RATTLE_PROFILE=1` prints where Muse Glimmer's time goes, also in its drafter, and how long each of Qwen4's guesses took. `RATTLE_BOTH=N` makes Muse Glimmer's drafter leave the cards from N tokens on, and `RATTLE_HANGS=N` counts a step as hung after N milliseconds instead of 5 minutes, both for tests. `RATTLE_DRAFTER_CARD=N` puts Muse Glimmer's drafter on another card than the last, and `RATTLE_DRAFT_WHOLE=1` checks all drafted tokens instead of only the likely ones. `SCORES=FILE` lets `tests/cards:write` save the scores, to compare two runs, and
+`RATTLE_SHARED_DRAW=1` lets the models' own drafters draw with the random numbers that the model will use, above temperature 0 (`docs/SPEEDUPS.md`, not yet run on a model). `RATTLE_TOGETHER=2` or `4` takes up to so many of NemoChonk's batches through a block together, and `RATTLE_KEEP=1` leaves its experts in their slots when a prompt follows an answer (both `docs/SPEEDUPS.md`, rows 50 and 51, not yet run on a model). `RATTLE_OVERLAP=0` makes the two cards take turns. `RATTLE_GUESTS=0` leaves each of Muse Glimmer's blocks where it is also while many tokens are read, and with all blocks on the cards `RATTLE_GUESTS=N` lets card 0 do N of card 1's then (9). `RATTLE_PROFILE=1` prints where Muse Glimmer's time goes, also in its drafter, and how long each of Qwen4's guesses took. `RATTLE_BOTH=N` makes Muse Glimmer's drafter leave the cards from N tokens on, and `RATTLE_HANGS=N` counts a step as hung after N milliseconds instead of 5 minutes, both for tests. `RATTLE_DRAFTER_CARD=N` puts Muse Glimmer's drafter on another card than the last, and `RATTLE_DRAFT_WHOLE=1` checks all drafted tokens instead of only the likely ones. `SCORES=FILE` lets `tests/cards:write` save the scores, to compare two runs, and
 `BATCH` sets the batch of `tests/cards:check`:
 ```sh
 tools/build.sh //tests/gpu:rows //tests/gpu:experts
@@ -188,7 +190,7 @@ What is kept of earlier texts: what to keep, with a stand-in for the model, then
 (`IDS` has two texts as token numbers, one a line; `ON=cpu` runs it without the cards). `tools/check_server.py` asks the server.
 ```sh
 tools/build.sh //tests/reuse/... //tests/cards:back && tools/capped.sh 8G bazel-bin/tests/reuse/chats
-tools/capped.sh 28G bazel-bin/tests/cards/back MODEL-00001-of-00002.gguf MODEL-00002-of-00002.gguf IDS 512 8192
+tools/capped.sh 28G bazel-bin/tests/cards/back MODEL-00001-of-00002.gguf MODEL-00002-of-00002.gguf IDS 512 8192   # also marks that are taken while the cards read on
 tools/capped.sh 30G bazel-bin/tests/cards/back MUSE_GLIMMER.gguf IDS 128 8192   # texts of 4,400 and 900 tokens, so that its sliding memory moves
 ```
 

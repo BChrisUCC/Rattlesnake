@@ -35,6 +35,7 @@ rattlenode chat
 `--models FILE` serves several models (below). Without `-p` and `-f`, the message comes from a pipe. In a `--chat`, each line is a message (one that ends with `\` goes on in the next line), `/new` begins
 another conversation, `/back` takes back the last question and its answer, and `/quit` or Ctrl-D ends it. `--stop TEXT` ends an answer before that text, and `--think-most N` ends the thoughts after N tokens.
 With N from 128 on, the model gets a last sentence there that says it has to answer now. `--think-end TEXT` changes it, and an empty text leaves it out.
+Without `--think-most`, thoughts end early enough to leave room for the answer: a quarter of `-n`, but at most 8,000 tokens, and none if `-n` is below 512. `--answer-room N` sets another number, and 0 turns it off. The server does the same with `max_tokens`.
 
 `rattlenode chat [ADDRESS [NAME]]` is the same conversation with a server that runs already on this computer (default `127.0.0.1:8080`), so it loads no model. It takes `--system TEXT`,
 `-n N` and `--think LEVEL`, and the key from `RATTLENODE_API_KEY`. Pictures only go with `--chat`.
