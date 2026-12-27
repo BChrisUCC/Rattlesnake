@@ -114,7 +114,7 @@ same time, since it needs the same cards.
 A chat can have 262,144 tokens, and 163,840 with Muse Glimmer, which writes at half the speed with more than about 180,000. `CONTEXT=65536 ./run-qwen4.sh` saves about 8 GB of RAM
 with Qwen4 and NemoChonk and reads prompts faster (`docs/BENCHMARKS.md`), `PORT=8081 ./run-qwen4.sh` uses another port,
 `BATCH=512` overrides the prefill batch size (default `1024`, `2048` for NemoChonk and `512` for Muse Glimmer), and `DRAFT=ngram|none` (and `model` for Qwen4 and Muse Glimmer) / `DRAFT_K=N` configures
-speculative decoding (`run-qwen4.sh` enables `model`, `k=2`, and `run-muse-glimmer.sh` `ngram`, `k=4`; `run-nemochonk.sh` keeps `none`). `THREADS=N` sets the threads on the processor (8, and 16 for Muse Glimmer). Other options of the
+speculative decoding (`run-qwen4.sh` enables `model`, `k=2`, and so does `run-muse-glimmer.sh` if the `dflash` file lies beside the model, else `ngram`, `k=4`; `run-nemochonk.sh` keeps `none`). `THREADS=N` sets the threads on the processor (8, and 16 for Muse Glimmer). Other options of the
 program can follow the script's name. `tools/check_unsloth.py` tests a running server with Unsloth's own client code.
 
 ### Earlier chats are remembered
@@ -159,7 +159,7 @@ It listens on `http://127.0.0.1:8080`, only for programs on this computer. With 
 | `POST /v1/chat/completions/control` | `{"action": "reasoning_end", "id": ID}` ends the thoughts of a running answer |
 | `POST /apply-template`, `GET /props`, `/slots` | The finished prompt, facts about the server, and the running requests |
 | `GET /v1/models`, `/health`, `/metrics` | `/metrics` is in Prometheus' form |
-| `GET /` | A page to look at in a browser, see below |
+| `GET /`, `/page` | A page to look at in a browser, see below |
 | `GET /numbers`, `/experts` | What that page shows, as JSON |
 | `GET /openapi.json` | All paths and the fields of requests, in OpenAPI's form |
 
@@ -317,7 +317,7 @@ Both cards, without drafts, measured on 2026-12-23 and 24. Tokens a second, with
 
 With its script's 163,840 tokens, Muse Glimmer writes 24.4 after 300 tokens and reads them at 217 instead of 256. The longer prompts weren't measured with that.
 
-Since 2026-12-27, NemoChonk writes about 10% faster (52 instead of 47 tokens a second with 65,536), since the first card starts on the next token before the second one is done, and more where a text repeats itself. The table is older.
+Since 2026-12-27, NemoChonk writes about 10% faster (52 instead of 47 tokens a second with 65,536), since the first card starts on the next token before the second one is done, and more where a text repeats itself. Skipping zeros on the processor adds about 3%. Muse Glimmer's drafter writes about 5% faster than before (33.5 instead of 32.0 on average). The table is older.
 
 `docs/BENCHMARKS.md` has the details. `tools/speed.sh qwen4|nemochonk|muse LABEL` measures one model again, with the shorter contexts unless `--ctx-size N` follows, and `tools/bench.sh` Qwen4 and NemoChonk on each card and the CPU.
 

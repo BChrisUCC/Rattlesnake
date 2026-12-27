@@ -170,7 +170,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 ## 7. Guessing tokens ahead
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
-| 7.1 | Guesses from earlier text (n-gram) | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, Basalt | Works |  | `--draft ngram`, on in the run script of Muse Glimmer. Looks in the whole text since 2026-12-25 |
+| 7.1 | Guesses from earlier text (n-gram) | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, Basalt | Works |  | `--draft ngram`, on in the run script of Muse Glimmer if its `dflash` file is missing. Looks in the whole text since 2026-12-25 |
 | 7.2 | Guess length that adapts | llama.cpp, Strata, Infernix, Basalt | Works |  |  |
 | 7.3 | Guesses from other requests and from saved files | llama.cpp, vLLM | Missing | 11 |  |
 | 7.4 | Guesses while a grammar limits the answer | llama.cpp, vLLM, Frink | Works |  | `tools/check_shapes.py` also with `--draft model` |

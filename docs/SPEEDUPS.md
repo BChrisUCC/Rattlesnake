@@ -1,9 +1,9 @@
-# Speedups (2026-12-19, updated 2026-12-23)
+# Speedups (2026-12-19, updated 2026-12-27)
 
 Ordered by value for the work. Sketches for unbuilt items are **not compiled or proved**. Paths under `llama.cpp/` and `Strata/` mean
 `/mnt/Stuff/llama.cpp` and `/mnt/Stuff/Strata-git/Strata`. Both are MIT licensed: keep their copyright notice if you port code.
 
-| # | Technique | Speeds up | Size of job | Status (2026-12-23) |
+| # | Technique | Speeds up | Size of job | Status (2026-12-27) |
 |---|---|---|---|---|
 | 1 | Keep the conversation between requests | Time to first token in chats | Small | **Done** (`71f7efa`, `engine/reuse` + `saved.rt`; TTFT 0.7–0.8 s on 7k–10k chats) |
 | 2 | Draft with Qwen4's own MTP layer | Writing | Large | **Done**, on in `run-qwen4.sh` (2026-12-24, 80 → 101 tok/s on average over six questions, section 2) |
@@ -327,14 +327,14 @@ The owner wants drafting for all models in the plan since 2026-12-24. This is th
 - **Pictures:** calculating each share of the attention once instead of once per number of a head changed nothing (Qwen4, 576 rows: 1.33 s before and after, on the 3060 Ti). The time grows only a little faster than the picture, so the matrix products of the layers seem to take most of it (not measured apart). NemoChonk takes 1.8 s for 240 rows of a picture and 8.8 s for 1,055, Muse Glimmer 5.9 s for 1,024 (P100: 2.3, 9.0 and 8.1 s). A faster product for BF16 and FP16 matrices with thousands of rows at once would be the next thing to try. Done since, with a faster attention: number 48.
 
 ## Zeros in NemoChonk's experts (2026-12-25)
-**Built, on by default since 2026-12-27** (`RATTLE_TURN=0` turns it off) (measured 2026-12-27: 53.0 → 55.5 tok/s, the same four texts, and all of NemoChonk's gates pass) (`RATTLE_TURN=1`, `engine/kernels/src/turned.rt`, `engine/compute/src/turned.rt`).
+**Built, on by default since 2026-12-27** (`RATTLE_TURN=0` turns it off) (measured 2026-12-27: 53.0 → 55.5 tok/s, the same four texts, and all of NemoChonk's gates pass) (`engine/kernels/src/turned.rt`, `engine/compute/src/turned.rt`).
 - An expert's inner values are `clamped_square(up x)`, so each negative one is exactly zero. vLLM's authors report 84 to 97% zeros for Amazon Ergo, which has the same function. For NemoChonk, 86 to 89% were reported. **Not measured here yet:** `tests/cards:write` prints the share.
 - **How:** in rows, a block of 32 weights almost always has some column that counts, so nothing could be skipped. A turned matrix has each group of 32 columns together: the 768 rows' scales, then 384 bytes for each column. It has as many bytes as before.
   With 87.5% zeros, the processor reads about 0.3 of 1.67 MB of the outer matrix. The inner matrix stays as it was, since its input has no zeros.
 - **Cards:** the kernels there read rows as before. A turned matrix is copied to a room of 1.67 MB on the card, and a small kernel puts it into its slot in rows, in the same stream as the copy (`shim_write_turned`). Slots that are filled while loading are filled before the turning.
 - **Estimate, not a measurement:** the processor's experts take 12.3 ms of a token, about half of it for the outer matrices. The gain would be 10 to 20%, less what the kernel after each copy takes.
 - **Loading:** turning ran at 1.3 GB/s on one thread beside the video conversion. Up to 22 GiB on 8 threads would be 2 to 3 s more.
-- **To decide:** `tools/check_zeros.sh` (about ten minutes, idle computer). Keep it if it writes at least 3% faster. Then run `RATTLE_TURN=1 tools/check_generation_nemo.sh`, since products round differently, and make it the default. The shares of work between processor and card (`fetched_of`, `divide` in `engine/cards/src/cached.rt`) were measured with the slower processor, so try them again.
+- **Decided (2026-12-27):** `tools/check_zeros.sh` compares the speeds, and `tools/check_turn.sh` passed for the accuracy. Another share of work between processor and card (`fetched_of` in `engine/cards/src/cached.rt`) gained under 1% and was dropped.
 - **Later, if it pays:** the 3060 Ti's kernels could skip the same columns.
 
 ## The next prompt, read ahead (2026-12-25)

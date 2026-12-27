@@ -23,4 +23,4 @@ done
 # Rounding may choose another token where two are nearly as likely. Two runs of one kind have to be equal.
 cmp $out/1.written $out/4.written && cmp $out/2.written $out/3.written || { echo "FAILED: the same setting wrote two texts"; exit 1; }
 paste -d '|' $out/1.written $out/2.written | awk -F'|' '{n = split($1, a, " "); split($2, b, " "); for (i = 1; i <= n && a[i] == b[i]; i++); print "text " NR ": the same up to token " i - 1 " of " n}'
-echo "If it is faster: RATTLE_TURN=1 tools/check_generation_nemo.sh for the accuracy (about an hour), then make it the default."
+echo "RATTLE_TURN=1 is the default since 2026-12-27. tools/check_turn.sh checks the accuracy."

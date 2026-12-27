@@ -1,4 +1,4 @@
-# Benchmarks (2026-12-19, updated 2026-12-24)
+# Benchmarks (2026-12-19, updated 2026-12-27)
 
 The sections are in the order of their dates, but for the last three (Muse Glimmer's two files, and passes of a few tokens with Qwen4's drafter), and a later one replaces the speeds of an earlier one.
 Since the evening of 2026-12-23 the run scripts have a context of 262,144 tokens, and 163,840 for Muse Glimmer. In the sections before "what a context of 262,144 tokens costs",
@@ -326,6 +326,8 @@ same text.
 
 The texts are the same in all rows. A text of 1,200 tokens three times over goes on at 58.8 instead of 48.7 with hints (one run each). At temperature 0.7 and `top_p` 0.95, all of it together writes 49.7 instead of 45.1 (means of six).
 
+Skipping zeros on the processor (`RATTLE_TURN`, later that day, 512 tokens written after 300, 2,048 and 8,000, two orders of the texts): 52.2 tok/s on average without (`=0`) and 53.9 with it, the default now. Loading takes 14.8 instead of 13.8 s.
+
 Reading in groups of two batches (one run each): 32,000 tokens at 600.6 instead of 559.3, and 100,000 at 517.1 instead of 472.9. Before the marks stopped making the cards wait, they were 481 and 390.
 
 ## Muse Glimmer 1.5 (30B, `UD-Q4_K_XL`, 14.61 GiB) — 2026-12-22 and 2026-12-23
@@ -344,7 +346,9 @@ written after each before and 128 after. After 2,048 and 8,000: one or two texts
 (`RATTLE_GUESTS=0`) reading gives 195.5, 231.4 and 205.7 tok/s. By length, with and without: 64 tokens 159 and 156, 96 158 and 138, 128 192 and 169,
 200 204 and 160. By number, 2,400 tokens: 0 blocks 229, 8 328, **9 344**, 10 335. It takes 13 blocks of about 290 MB in RAM, 3.8 GB.
 
-**Drafts from earlier text (2026-12-23, `--draft ngram --draft-k 4`, now on in `run-muse-glimmer.sh`)**, through the server, greedy, 700 tokens written each. The answers are the
+**Its first card reads the certain token while the drafter works (2026-12-27)**, `tools/speed.sh muse`, 256 tokens after 300, 2,048 and 8,000, `--draft-k 2`, the same texts, means of two runs, tok/s: 31.7, 38.4 and 25.9 without (`RATTLE_EARLY=0`), 32.9, 39.4 and 28.3 with it.
+
+**Drafts from earlier text (2026-12-23, `--draft ngram --draft-k 4`, on in `run-muse-glimmer.sh` only without the `dflash` file since 2026-12-27)**, through the server, greedy, 700 tokens written each. The answers are the
 same text with and without drafts:
 
 | Question | Without | With | Drafted tokens that were right |

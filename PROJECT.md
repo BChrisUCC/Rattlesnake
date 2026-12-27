@@ -1,6 +1,6 @@
 # The Rattlesnake project
 
-An overview, as of 2026-12-24. `PROGRESS.md` has the measurements and decisions behind it, `PROMPT.md` the full specification, `AGENTS.md` the AI workflow and documentation sync rules, and `README.md` how to use the program.
+An overview, as of 2026-12-27. `PROGRESS.md` has the measurements and decisions behind it, `PROMPT.md` the full specification, `AGENTS.md` the AI workflow and documentation sync rules, and `README.md` how to use the program.
 
 ## What we are working towards
 Rattlesnake is one program, `rattlenode`, that runs large language models on this computer, without llama.cpp or another engine in it:
@@ -66,7 +66,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Memory, second round (2026-12-23) | Qwen4 reads its lookup table into free memory after the start, and writes new text at 81 instead of 71 tokens/s. NemoChonk gets experts while the P100 works: 46.9 → 48.6 tokens/s. Experts of blocks that lie on the P100 as a whole leave RAM: 8 GiB less for each model with a context of 65,536, nothing with 262,144. New chats with a known system prompt don't read it again |
 | Run scripts with long contexts (2026-12-23) | 262,144 tokens for Qwen4 and NemoChonk, 163,840 for Muse Glimmer. The accuracy check on 24 prompts passes for the first two at that size. It costs 8 GiB of RAM each and some speed, see the table above |
 | Advanced techniques (2026-12-23 and 24, branch `advanced-2026-12-23`) | With the long contexts, short chats also use the P100's reserved memory for experts: Qwen4 reads 33% faster and writes 6% faster. Chats can be kept on the drive over a restart (`--cache-disk`, off by default). A closing sentence at the limit on thoughts (`--think-end`). NemoChonk can prefer experts on the cards (`--prefer-loaded`, off by default, writes 13% faster) |
-| Muse Glimmer drafts with its `dflash` model (2026-12-24, branch `drafting-2026-12-24`) | Ordinary text at 28 to 35 instead of 25 tokens/s, with the same answers. Off by default. Since the branch `plan2-2026-12-24`, chats can have 163,840 tokens with it: one of more than about 84,000 takes the drafter's memory |
+| Muse Glimmer drafts with its `dflash` model (2026-12-24, branch `drafting-2026-12-24`) | Ordinary text at 28 to 35 instead of 25 tokens/s, with the same answers. Off by default in the program, on in `run-muse-glimmer.sh` since 2026-12-27. Chats can have 163,840 tokens with it: one of more than about 84,000 takes the drafter's memory |
 | Passes of 2 to 5 tokens (2026-12-24, branch `qwen4-short-2026-12-24`) | Checking drafts costs less: 2 tokens take 17.2 instead of 21.9 ms on Qwen4 and 31.7 instead of 40.9 on NemoChonk. Qwen4 gives back changed code at 119 instead of 89 tokens/s |
 | Qwen4 drafts with its own extra layer (2026-12-24, branch `qwen4-mtp-2026-12-24`) | Ordinary text at 101 instead of 80 tokens/s on average, with the same answers, and no limit on the chat. On in `run-qwen4.sh` |
 
@@ -86,12 +86,12 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Watching | A live page at `/`, `/numbers`, `/experts`, `/openapi.json`, logs and crash reports |
 | Commands | `rattlenode doctor`, `cards`, `model`, `check`, `setup`, `service`, `completion` |
 
-**Six rounds after that, on the branch `plan2-2026-12-24`, not in `main` yet.** Their speeds haven't been measured (`PROGRESS.md`, "Next step"):
+**After that, in `main` since 2026-12-27** (measurements in `PROGRESS.md`):
 
 | | |
 |---|---|
 | Coding programs | `setup` writes the length that the server allows, and `setup --check` tries it. A prompt that is too long is refused in words that such programs know |
-| Tool calls | Muse Glimmer's calls are held to a readable form. `close_thoughts` and `note_repeats`, off by default. `tools/score_calls.py`: 33 tasks. Qwen4 had 15 right because of a fault in the engine, fixed on `review-2026-12-25` and not run on the model yet |
+| Tool calls | Muse Glimmer's calls are held to a readable form. `close_thoughts` and `note_repeats`, off by default. `tools/score_calls.py`: 33 tasks. Qwen4 gets 24 right, and 15 before a fault in the engine was fixed |
 | Staying up | A model that doesn't fit names a context that would. Old chats go when RAM is short. `/health` and systemd's watchdog know of a hung step |
 | Records | `--log-prompts` with times and a size limit, `tools/replay.py`, `tools/report.sh`, `tools/settings.py`, `tools/timeline.sh` |
 | Reading long prompts | Marks no longer make the cards wait for each other: NemoChonk reads 32,000 tokens at 558 instead of 481 tok/s, and 100,000 at 473 instead of 390. From 16,384 tokens on, two batches go through a block together, with memory that the experts lend: 7 to 9% faster again |
