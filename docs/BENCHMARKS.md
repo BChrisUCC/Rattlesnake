@@ -341,7 +341,7 @@ same text with and without drafts:
 
 With `--draft-k 7` these are 41.2, 25.5 and 25.2. After a prompt of 3,686 tokens, 1,100 tokens of changed code: 24.4 without and 37.6 with drafts, the same text.
 
-**Its drafter (2026-12-24, `--draft model`, off by default)**, through the server, greedy, 160 tokens for each question, 0 bytes in swap. Without drafts with `--ctx-size 32768`, with them 98,304. All six answers are the same:
+**Its drafter (2026-12-24, `--draft model`, on in `run-muse-glimmer.sh` since 2026-12-27)**, through the server, greedy, 160 tokens for each question, 0 bytes in swap. Without drafts with `--ctx-size 32768`, with them 98,304. All six answers are the same:
 
 | Question | Without | With | Tokens a pass |
 |---|---|---|---|
@@ -353,7 +353,7 @@ With `--draft-k 7` these are 41.2, 25.5 and 25.2. After a prompt of 3,686 tokens
 | German | 25.5 | **28.9** | 2.03 |
 
 Code given back with a change (700 tokens, `--ctx-size 32768`): 55.7, and 50.6 with `--draft ngram --draft-k 4`, the same text. After 7,445 tokens, 120 written: 23.6 without and 30.1 with (98,304). Reading 1,247 tokens: 329 with
-`ngram` and 280 with the drafter. By context, 24 tokens after "Hi": 98,304 32.6 tok/s, 106,496 15.6, 114,688 15.4, 163,840 10.9 with a block on the processor. It halves from 106,496 on since the output matrix no longer fits on a card. Since later that day the drafter and the end of the keys and values take turns in the same memory, so the matrix stays on the card. The speeds with that haven't been measured yet.
+`ngram` and 280 with the drafter. By context, 24 tokens after "Hi": 98,304 32.6 tok/s, 106,496 15.6, 114,688 15.4, 163,840 10.9 with a block on the processor. It halves from 106,496 on since the output matrix no longer fits on a card. Since later that day the drafter and the end of the keys and values take turns in the same memory, so the matrix stays on the card. With that and 163,840 tokens allowed (2026-12-27, `tools/check_lending.py`, one run): six questions at 35.3, 28.9, 32.4, 32.1, 32.0 and 28.8 tok/s, each 24.5 without drafts, all the same answers. Blocks 0 to 21 lie on the 3060 Ti, 22 to 51 on the P100, none on the processor.
 
 Loads in 3.4 s from the page cache, 2.9 s without borrowed blocks. Memory without them: card 0 7,768 MiB, card 1 8,438 MiB after 8,000 tokens, the program's own RAM 0.4 to 1.0 GiB.
 The `Q6_K_XL` file wrote 4.6 tok/s after 300 tokens on the same day and read about 114, since 9 of its blocks were on the processor.

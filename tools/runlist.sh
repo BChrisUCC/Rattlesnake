@@ -196,14 +196,15 @@ step_joined_same() {
 # The words of answers from the build of before and this one, greedy and drawn.
 step_joined_text() {
     build "$review" //app:rattlenode
-    local told='' name model heat label bin
+    local told='' name model heat label bin plain
     { echo "Explain how the program below reads a long prompt, then list what could be faster."; head -c 9000 docs/PERFORMANCE_PLAN.md; } > "$out/$step.txt"
     for name in qwen4 nemochonk; do
-        if [ $name = qwen4 ]; then model=$Q; else model=$N; fi
+        # Only the answer goes to stdout, and NemoChonk always thinks first.
+        if [ $name = qwen4 ]; then model=$Q plain="--think off"; else model=$N plain=--raw; fi
         for heat in 0 1; do
             for label in old old2 new; do
                 if [ $label = new ]; then bin=$P; else bin=$old; fi
-                tools/capped.sh 57G "$bin" -m "$model" -f "$out/$step.txt" --ctx-size 65536 --batch-size 1024 --threads 8 --cores all-fast --draft none --think off --temp $heat --seed 7 -n 400 \
+                tools/capped.sh 57G "$bin" -m "$model" -f "$out/$step.txt" --ctx-size 65536 --batch-size 1024 --threads 8 --cores all-fast --draft none $plain --temp $heat --seed 7 -n 400 \
                     > "$out/$step.$label" 2> "$out/$step.$label.err" || { key "failed: $name $label"; return 1; }
             done
             [ $(stat -c %s "$out/$step.old") -gt 500 ] || { key "no text: $name"; return 1; }

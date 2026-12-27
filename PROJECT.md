@@ -38,7 +38,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Reading after 300, 2,048 and 8,000 tokens | 256, 343 and 287 tokens/s |
 | Writing after 300, 2,048 and 8,000 tokens | 25.3, 24.7 and 24.1 tokens/s |
 | Writing changed code from the chat, `--draft ngram --draft-k 4` | 39.9 tokens/s |
-| Writing six short questions with its drafter, `--draft model` (off by default) | 28 to 35 tokens/s |
+| Writing six short questions with its drafter, `--draft model` (on in `run-muse-glimmer.sh`) | 28 to 35 tokens/s |
 | RAM | 3.8 GB |
 | Same most likely token as the official code | 5,271 of 5,271 |
 | Perplexity on 10,000 tokens | 4.049964 against 4.049957 |

@@ -178,7 +178,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 7.6 | Counts of guesses that were right | llama.cpp, vLLM, SGLang, Basalt | Works |  | In `/metrics` |
 | 7.7 | A small second model | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, LM Studio | Dropped |  |  |
 | 7.8 | The model's own guessing layer (MTP) | llama.cpp, Strata, Basalt, vLLM, SGLang, KTransformers, ik_llama.cpp | Partly |  | Qwen4's, `--draft model`, on in its run script. NemoChonk's would gain nothing |
-| 7.9 | Trained guessing models (EAGLE, DFlash, DSpark, Medusa) | llama.cpp, Strata, Basalt, vLLM, SGLang, TensorRT-LLM, Infernix | Partly |  | Muse Glimmer's `dflash` file, `--draft model`, off by default |
+| 7.9 | Trained guessing models (EAGLE, DFlash, DSpark, Medusa) | llama.cpp, Strata, Basalt, vLLM, SGLang, TensorRT-LLM, Infernix | Partly |  | Muse Glimmer's `dflash` file, `--draft model`, on in its run script |
 | 7.10 | Guesses as a tree | vLLM, SGLang, TensorRT-LLM | Dropped |  |  |
 | 7.11 | Training a guessing model | vLLM, SGLang | Dropped |  |  |
 | 7.12 | Accepting guesses that are only nearly right | vLLM, SGLang | Missing | 11 | Changes answers |
