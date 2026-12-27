@@ -44,6 +44,9 @@ REQUIRED_FILES = [
     "docs/MISMATCH_MUSE_GLIMMER.md",
     "docs/PERFORMANCE_PLAN.md",
     "docs/RATTLE_CHEATSHEET.md",
+    "docs/RELEASE_PLAN.md",
+    "docs/EASE_PLAN.md",
+    "docs/WEB_DESIGN.md",
     "docs/SPEEDUPS.md",
 ]
 

@@ -1151,3 +1151,19 @@ Branch `next-2026-12-27`, on top of `capy-2026-12-27`, merged into `main` at the
 - **The same as the code already:** all options of `--help` against the code, all options that the README names, all paths of `openapi.json` and all crates against `README.md`, `TRUST.md` and `PROJECT.md`, the counts of `docs/FEATURES.md`, and the defaults of the `RATTLE_` switches against `docs/BUILD.md`.
 - **Fixed:** README, PROMPT and FEATURES said that `run-muse-glimmer.sh` always uses `ngram` (it uses the `dflash` file if it is there). PROJECT called the six rounds of features unmerged and unmeasured, and Qwen4's tool calls untested. SPEEDUPS still had the zeros as undecided. BENCHMARKS has the speeds of the last two speedups now.
 - Only documents and one message of `tools/check_zeros.sh` changed, so no model was run.
+
+### Plan for the public release (2026-12-27)
+- `docs/RELEASE_PLAN.md`, on the branch `release-plan-2026-12-27` from `411c626`: ten decisions for the owner, commands and settings, a work list in four stages, the feature table and the release test. Nothing in it is built, and it waits for the owner.
+- **Found on the way, not repaired:** after a wrong file name the program crashes while it ends (a crash report in 37 of 40 tries, probably the thread in `watch_over` that asks for the cards). Loading doesn't check that a card's kernels are built (`arrange.rt:29`). GNU `strip` makes the program crash at its start. The notices for llama.cpp's and Rattle's parts are incomplete.
+
+### Plan for easier use, apps and statistics (2026-12-27)
+- `docs/EASE_PLAN.md`, on the branch `release-plan-2026-12-27` on top of `main` at `cf76c09`: 33 features for the terminal chat, loading and statistics, apps, and a chat page, ranked by use against effort, with sketches of the screens. It changes decisions 3, 6 and 7 of `docs/RELEASE_PLAN.md` and adds one. Nothing in it is built. At the owner's word there is no speed card, and the website gets a tab for all of the server's settings.
+- **Found by reading, not tried:** Unsloth Studio's and Open WebUI's "Continue" sends `continue_final_message` and `add_generation_prompt: false`, which get status 400 (`wishes.rt`). Zed takes the model for one without tools, since `/props` has no `chat_template_caps`. Jan is refused for its `Origin`. `README.md` and `tools/check_unsloth.py` look out of date about Unsloth's type Custom.
+
+### Design of the web interface (2026-12-27)
+
+`docs/WEB_DESIGN.md` compares the web pages of about 15 engines and apps (read, not run) and says what is taken from each. `docs/design/web.html` is a clickable version with made-up data: chat, status, all 76 server options, and connecting apps. Tried in Chromium at 1280, 1024 and 390 pixels, light and dark: sending, stopping, continuing, a refused value, saving with a reload, search. No engine code was changed, and nothing was built or run with a model.
+
+Later that day, all 76 descriptions of the settings page were written again in plain words and compared with `--help` and the code. Wrong start values in the prototype were corrected (Qwen4's temperature is 1.0, `repeat-last-n` looks at the whole text and DRY at 64 tokens).
+
+The owner then asked for a statistics page. It is in the clickable version and in `docs/WEB_DESIGN.md`, section 4, with what the engine can already count and what is missing. 2.5, 2.7 and 4.7 of `docs/EASE_PLAN.md` moved into the first release as step G. Still no engine code.

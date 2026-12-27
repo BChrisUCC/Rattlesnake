@@ -39,6 +39,9 @@ Every user-visible, architectural, proof, or performance change **must** update 
 | `docs/MEMORY_INSTRUCTIONS.md` | Instructions for work on memory and transfers: measured speeds, rules, how to prove a gain | A path is measured again, or a memory idea is kept or dropped |
 | `docs/MISMATCH.md`, `docs/MISMATCH_MUSE_GLIMMER.md` | Where the models differ from the specification | A model file changes, or a difference is found |
 | `docs/FEATURES.md` | Every feature of inference engines, which are here, and the order of work | A feature is added, refused or dropped |
+| `docs/RELEASE_PLAN.md` | Plan for the public release: decisions, design, work list, release test | A decision is made, or an item is done or changed |
+| `docs/EASE_PLAN.md` | Plan for easier use, apps, statistics and the chat page | A decision is made, or an item is done or changed |
+| `docs/WEB_DESIGN.md`, `docs/design/` | Design of the web interface and its clickable version | The design changes, or a part is built |
 | `docs/BUILD.md` | Exact build, proof, and gate commands | A new test target, checker script (`tools/check_*.py`), or build flag is added |
 | `docs/FORMATS.md` | The block layouts of the weight formats | A weight format is added |
 | `docs/FEASIBILITY.md`, `docs/HOST_PROBE.md`, `docs/inventory/` | Records of a date: first estimates, the computer, the tensors of the model files (written by a tool) | Hardware or a model file changes. Otherwise only add a dated note |
