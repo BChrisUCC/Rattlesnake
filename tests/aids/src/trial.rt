@@ -3,8 +3,8 @@
 //! `trial DIR` checks each aid with files that it writes into DIR, and ends with 0 if all is right. `trial DIR weights FILE`
 //! checks the weights of a model, and `trial DIR show TOPIC [WORDS]` prints what an aid says.
 
-use aids::{cards, check_weights, completion, describe, doctor, Editor, model, service, setup, shards, TOOLS};
-use gpu::Card;
+use aids::{cards, check_weights, completion, describe, doctor, Editor, model, nearest, refusal, service, setup, shards, TOOLS};
+use gpu::{Card, CudaError};
 
 /// A tensor of a made file: its name, its type, the numbers in its one row, and its bytes.
 struct Made {
@@ -118,7 +118,7 @@ fn weights(dir: &str) {
     write(&path, &whole[..whole.len() - 1000]);
     assert!(weights_of(&path).expect_err("a cut file").contains("cut off"));
     write(&path, &whole[..40]);
-    assert!(weights_of(&path).expect_err("a cut header").contains("ends early"));
+    assert!(weights_of(&path).expect_err("a cut header").contains("cut off"));
     write(&path, b"nothing");
     assert!(weights_of(&path).is_err());
     println!("check_weights: ok");
@@ -183,12 +183,25 @@ fn computer(dir: &str) {
     assert!(line(1).contains("3060 Ti") && line(1).contains("7.0 GiB") && line(1).contains("tensor cores"), "{said}");
     assert!(line(2).contains("P100") && line(2).contains("blocks and experts"), "{said}");
     assert!(line(3).contains("name not known") && line(3).contains("7.5"), "{said}");
+    let why = |cards: &[Card], wanted: Option<i32>| refusal(&Ok(cards.to_vec()), &names, wanted).unwrap_or_default();
+    let both = [card(0, 86, 7), card(1, 60, 6)];
+    assert!(why(&both, None).is_empty() && why(&both, Some(1)).is_empty());
+    assert_eq!(why(&both, Some(7)), "there is no card 7. Cards here: 0 (RTX 3060 Ti), 1 (Tesla P100-PCIE-12GB)");
+    let newest = [String::from("NVIDIA GeForce RTX 5080")];
+    assert!(refusal(&Ok(vec![card(0, 120, 15)]), &newest, None).unwrap().starts_with("the RTX 5080 isn't supported yet"));
+    assert!(why(&[card(0, 86, 7), card(1, 75, 5)], None).is_empty() && why(&[card(0, 86, 7), card(1, 75, 5)], Some(1)).contains("isn't supported"));
+    assert!(refusal(&Err(CudaError(35)), &[], None).unwrap().contains("525") && refusal(&Err(CudaError(100)), &[], None).unwrap().contains("no card"));
+    let known = ["doctor", "cards", "model", "check", "chat", "--ctx-size", "--port"];
+    let near = |word: &str| nearest(word, &known).unwrap_or("");
+    assert!(near("docter") == "doctor" && near("card") == "cards" && near("caht") == "chat" && near("--ctxsize") == "--ctx-size" && near("--prot") == "--port");
+    assert!(near("hello").is_empty() && near("x").is_empty() && near("").is_empty());
     // The tests run with no card to be seen.
     assert!(!cards().is_empty());
 
     let path = format!("{dir}/doctor-00001-of-00002.gguf");
     for (model, wanted) in [(None, "port 8080"), (Some(path.as_str()), "Get the file again")] {
-        let said = doctor(model);
+        let (said, is_good) = doctor(model);
+        assert!(is_good != said.contains("bad   "), "{said}");
         assert!(said.lines().all(|line| line.starts_with("ok    ") || line.starts_with("note  ") || line.starts_with("bad   ")), "{said}");
         assert!(said.contains(wanted) && said.contains("of RAM are free") && said.contains("saved chats"), "{said}");
     }
@@ -257,7 +270,7 @@ fn main() {
             print!("{}", model(&paths).unwrap_or_else(|why| why));
         }
         Some("show") if words.get(2).map(|word| word.as_str()) == Some("doctor") => {
-            print!("{}", doctor(words.get(3).map(|word| word.as_str())));
+            print!("{}", doctor(words.get(3).map(|word| word.as_str())).0);
         }
         Some("show") if words.get(2).map(|word| word.as_str()) == Some("setup") => {
             print!("{}", setup(&words[3], "127.0.0.1:8080", "Qwen4-35B-A3B", true, None).unwrap());

@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 //! The graphics cards, and what the engine would do with each.
 
-use gpu::Card;
+use gpu::{Card, CudaError, runs};
 use std::fs;
 
 /// The most cards that the engine puts a model on. `cards::arrange` stops there.
@@ -44,9 +44,15 @@ fn capability_of(name: &str) -> Option<u64> {
     }
 }
 
-/// The kernels are built for 6.0 and 8.6, and built code runs on the same first number from that one on.
-pub(crate) fn runs(capability: u64) -> bool {
-    (60..70).contains(&capability) || (86..90).contains(&capability)
+/// The driver's name for a card, if there is no doubt which one it is.
+fn name_of<'a>(card: &Card, cards: &[Card], names: &'a [String]) -> Option<&'a str> {
+    let mut matching: Vec<&String> = names.iter().filter(|name| capability_of(name) == Some(card.capability)).collect();
+    matching.dedup();
+    match matching.as_slice() {
+        [name] => Some(name.as_str()),
+        _ if cards.len() == 1 && names.len() == 1 => Some(names[0].as_str()),
+        _ => None,
+    }
 }
 
 /// What `cards` prints for these. Apart from it so that it can be tried without cards.
@@ -55,13 +61,7 @@ pub fn describe(cards: &[Card], names: &[String]) -> String {
     let mut out = String::from("card  name                        total      free  what the engine would use it for\n");
     let mut used = 0;
     for card in cards {
-        let mut matching: Vec<&String> = names.iter().filter(|name| capability_of(name) == Some(card.capability)).collect();
-        matching.dedup();
-        let name = match matching.as_slice() {
-            [name] => name.as_str(),
-            _ if cards.len() == 1 && names.len() == 1 => names[0].as_str(),
-            _ => "(name not known)",
-        };
+        let name = name_of(card, cards, names).unwrap_or("(name not known)");
         let what = if !runs(card.capability) {
             format!("nothing: the kernels aren't built for compute capability {}", capability_text(card.capability))
         } else if used == MOST_USED {
@@ -90,7 +90,39 @@ fn capability_text(capability: u64) -> String {
 pub fn cards() -> String {
     match gpu::cards() {
         Ok(cards) if !cards.is_empty() => describe(&cards, &driver_names()),
-        Ok(_) => String::from("No card was found. The engine runs on the processor, which is much slower.\n"),
-        Err(error) => format!("No card can be used (CUDA error {}). The engine runs on the processor, which is much slower.\n", error.0),
+        found => format!("No card can be used: {}. The engine runs on the processor, which is much slower.\n", refusal(&found, &[], None).unwrap_or_default()),
     }
 }
+
+/// Why no card can compute, or why not the one that was chosen, in words for the user. None if one can. Apart from the
+/// question to the driver, so that it can be tried without cards.
+pub fn refusal(found: &Result<Vec<Card>, CudaError>, names: &[String], wanted: Option<i32>) -> Option<String> {
+    let cards = match found {
+        Ok(cards) => cards,
+        // The numbers of `cudaError_t` for a driver that is missing or older than the program's CUDA, and for no card.
+        Err(CudaError(34 | 35)) => return Some(String::from("no NVIDIA driver answers, or it is older than version 525. Install a newer one and restart the computer. 580 is tested")),
+        Err(CudaError(100)) => return Some(String::from("the NVIDIA driver finds no card. `nvidia-smi` and CUDA_VISIBLE_DEVICES can show why")),
+        Err(error) => return Some(format!("the NVIDIA driver can't be used (CUDA's error {}). Often a restart after an update of the driver helps", error.0)),
+    };
+    let full = |card: &Card| name_of(card, cards, names).map(|name| String::from(name.strip_prefix("NVIDIA ").unwrap_or(name).trim_start_matches("GeForce ")));
+    let unfit = |card: &Card| format!(
+        "{} isn't supported yet: the kernels aren't built for its compute capability {}",
+        full(card).map_or(format!("card {}", card.device), |name| format!("the {name}")), capability_text(card.capability)
+    );
+    if cards.is_empty() {
+        return Some(String::from("the NVIDIA driver finds no card. `nvidia-smi` and CUDA_VISIBLE_DEVICES can show why"));
+    }
+    match wanted {
+        Some(number) => match cards.iter().find(|card| card.device == number) {
+            Some(card) => if runs(card.capability) { None } else { Some(unfit(card)) },
+            None => {
+                let list: Vec<String> = cards.iter().map(|card| full(card).map_or(card.device.to_string(), |name| format!("{} ({name})", card.device))).collect();
+                Some(format!("there is no card {number}. Cards here: {}", list.join(", ")))
+            }
+        },
+        None => if cards.iter().any(|card| runs(card.capability)) { None } else { Some(cards.iter().map(unfit).collect::<Vec<_>>().join(", and ")) },
+    }
+}
+
+/// `refusal` for the cards of this computer.
+pub fn no_card(wanted: Option<i32>) -> Option<String> { refusal(&gpu::cards(), &driver_names(), wanted) }

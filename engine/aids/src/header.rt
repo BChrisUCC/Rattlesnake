@@ -2,6 +2,7 @@
 //! A header reader of its own, beside `engine/gguf`: that one refuses a whole file for one tensor type that it doesn't know,
 //! and here such a file has to be shown and its other tensors checked. Every number from a file is checked before use.
 
+use crate::model::size as size_of;
 use files::read_exact_at;
 use std::fs::File;
 
@@ -230,6 +231,7 @@ fn parse(bytes: &[u8], file_size: u64) -> Result<Header, Stop> {
     // Where each tensor starts, in order, for the sizes of those whose type isn't known.
     let mut starts: Vec<u64> = tensors.iter().map(|tensor| tensor.start).collect();
     starts.sort_unstable();
+    let mut most_end = 0u64;
     for tensor in &mut tensors {
         let past = || Stop::Bad(format!("{} ends past the end of the file, which may be cut off", tensor.name));
         let Some(start) = data_start.checked_add(tensor.start) else { return Err(past()) };
@@ -254,13 +256,25 @@ fn parse(bytes: &[u8], file_size: u64) -> Result<Header, Stop> {
                 }
             }
         };
-        if start > file_size || size > file_size - start {
-            return Err(past());
-        }
+        let Some(end) = start.checked_add(size) else { return Err(past()) };
+        most_end = most_end.max(end);
         tensor.start = start;
         tensor.size = size;
     }
+    if most_end > file_size {
+        return Err(Stop::Bad(format!("this file is cut off: {} of {} are there", size_of(file_size), size_of(most_end))));
+    }
     Ok(Header { version, pairs, tensors, file_size, data_start })
+}
+
+/// What is wrong with a model's files, in words, if something is.
+pub fn fault(paths: &[String]) -> Option<String> {
+    let gone = |path: &String| !std::path::Path::new(path).exists();
+    if let Some(first) = paths.first() { if gone(first) { return Some(format!("there is no file \"{first}\"")); } }
+    if let Some(path) = paths.iter().find(|path| gone(path)) {
+        return Some(format!("{path} is missing. This model has {} files, which all have to be in the same folder", paths.len()));
+    }
+    paths.iter().find_map(|path| open(path).err())
 }
 
 /// Opens a file and reads its header.
@@ -282,8 +296,11 @@ pub(crate) fn open(path: &str) -> Result<(File, Header), String> {
             Ok(header) => return Ok((file, header)),
             Err(Stop::Bad(why)) => return Err(format!("{path}: {why}")),
             Err(Stop::Short) => {
-                if len == size || want >= MOST_HEADER {
-                    return Err(format!("{path}: the header ends early or is longer than {} MiB", MOST_HEADER >> 20));
+                if len == size {
+                    return Err(format!("{path}: this file is cut off: it ends inside its header"));
+                }
+                if want >= MOST_HEADER {
+                    return Err(format!("{path}: the header is longer than {} MiB", MOST_HEADER >> 20));
                 }
                 want *= 4;
             }

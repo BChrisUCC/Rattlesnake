@@ -1,7 +1,8 @@
 #![dialect(Rust)]
 //! Checks of the computer before a model is loaded, each with a line and what to do. Nothing is changed.
 
-use crate::cards::runs;
+use crate::cards::no_card;
+use gpu::runs;
 use crate::header::{open, shards};
 use crate::model::{size, support};
 use std::fs;
@@ -18,7 +19,8 @@ const NEEDS: [(&str, &str, u64); 3] = [("qwen4exp", "Qwen4", 28), ("nemochonk", 
 /// The default of --cache-disk-gib and --save-chats-gib.
 const CHATS: u64 = 20;
 
-struct Report(String);
+/// The lines, and whether one of them is bad.
+struct Report(String, bool);
 
 impl Report {
     fn line(&mut self, mark: &str, text: String) {
@@ -31,6 +33,7 @@ impl Report {
         self.line("note", text);
     }
     fn bad(&mut self, text: String) {
+        self.1 = true;
         self.line("bad", text);
     }
 }
@@ -58,8 +61,7 @@ fn check_cards(out: &mut Report) {
                 }
             }
         }
-        Ok(_) => out.bad(String::from("CUDA finds no card. Check CUDA_VISIBLE_DEVICES, or use --backend cpu")),
-        Err(error) => out.bad(format!("CUDA can't be used (error {}). Check the driver and CUDA_VISIBLE_DEVICES, or use --backend cpu", error.0)),
+        _ => out.bad(format!("{}. Without a card, use --backend cpu", no_card(None).unwrap_or_default())),
     }
 }
 
@@ -193,9 +195,9 @@ fn check_model(out: &mut Report, first: &str) -> Option<String> {
     architecture
 }
 
-/// Checks the computer, and the model's files if its first one is given.
-pub fn doctor(model: Option<&str>) -> String {
-    let mut out = Report(String::new());
+/// Checks the computer, and the model's files if its first one is given. Also says whether nothing is bad.
+pub fn doctor(model: Option<&str>) -> (String, bool) {
+    let mut out = Report(String::new(), false);
     check_cards(&mut out);
     let architecture = model.and_then(|first| check_model(&mut out, first));
     check_memory(&mut out, architecture.as_deref());
@@ -204,5 +206,5 @@ pub fn doctor(model: Option<&str>) -> String {
     check_processor(&mut out);
     check_disk(&mut out);
     check_port(&mut out);
-    out.0
+    (out.0, !out.1)
 }
