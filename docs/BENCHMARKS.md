@@ -314,6 +314,20 @@ Qwen3-Embedding-0.6B (Q8_0). 8 texts with 1,876 tokens: 0.40 s on the 3060 Ti, 0
 the 3060 Ti, 0.15 s on the P100. While Qwen4 writes and vectors are asked for without a pause, it writes about 15 instead of 80 tokens/s, with the
 same text.
 
+## 2026-12-27: NemoChonk writes and reads faster
+`tools/speed.sh nemochonk`, context 65,536, 512 tokens written after 300, 2,048 and 8,000 tokens, tok/s. The first two rows are means of two runs, measured before the hints were built, the last two of two later runs:
+
+| | Greedy, after 300 | 2,048 | 8,000 |
+|---|---|---|---|
+| Without the early start (`RATTLE_EARLY=0`) | 47.0 | 45.5 | 47.4 |
+| With it | 51.5 | 48.7 | 50.4 |
+| With it, without hints (`RATTLE_HINTS=0`) | 51.3 | 49.4 | 49.5 |
+| With hints from the text | 52.9 | 51.8 | 51.4 |
+
+The texts are the same in all rows. A text of 1,200 tokens three times over goes on at 58.8 instead of 48.7 with hints (one run each). At temperature 0.7 and `top_p` 0.95, all of it together writes 49.7 instead of 45.1 (means of six).
+
+Reading in groups of two batches (one run each): 32,000 tokens at 600.6 instead of 559.3, and 100,000 at 517.1 instead of 472.9. Before the marks stopped making the cards wait, they were 481 and 390.
+
 ## Muse Glimmer 1.5 (30B, `UD-Q4_K_XL`, 14.61 GiB) — 2026-12-22 and 2026-12-23
 
 `tools/speed.sh muse` with the run script's settings (`--ctx-size 32768 --batch-size 512 --threads 16`), greedy, no drafts, `f32` KV, nothing else running,
