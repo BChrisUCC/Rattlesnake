@@ -119,6 +119,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-27 | Ideas from QEngine: thoughts in circles end, `--starts` | On `capy-2026-12-27`, measured | First answer after a restart with a long system prompt 26.5 to 1.1 s (`--starts`, off by default) |
 | 2026-12-27 | NemoChonk starts on the next token early; long prompts in groups by default; Muse Glimmer's drafter by default | On `capy-2026-12-27`, measured | 46.6 to 50.2 tok/s with the same texts. 7 to 9% faster reading from 32,000 tokens on. Muse Glimmer 24.5 to 29 to 35 tok/s |
 | 2026-12-27 | NemoChonk's first card works on a hinted token beside the second card | On `capy-2026-12-27`, measured | 50.1 to 52.0 tok/s on new text, 48.7 to 58.8 on repeated text |
+| 2026-12-27 | NemoChonk skips zeros by default, Muse Glimmer's first card reads a token while the drafter works | On `next-2026-12-27`, measured, not merged | NemoChonk 52.2 to 53.9 tok/s, Muse Glimmer with its drafter 32.0 to 33.5 |
 
 ## Open issues / blockers (2026-12-27)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -135,14 +136,14 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 ## Next step (2026-12-27)
 **Merged into `main` at the owner's request (2026-12-27):** `capy-2026-12-27`, with `plan2-2026-12-24`, `docs-2026-12-25`, `review-2026-12-25`, `joined-2026-12-25`, `zeros-2026-12-26` and `ahead-2026-12-26`. All steps of `tools/runlist.sh` were done before.
 
-**Not merged:** `graphs-2026-12-25` and `fill-2026-12-25`, which gained almost nothing, and `next-2026-12-27` (on top of `capy-2026-12-27`): NemoChonk skips zeros by default, and Muse Glimmer's first card reads the next token while its drafter works. Its servers are still being checked.
+**Not merged:** `graphs-2026-12-25` and `fill-2026-12-25`, which gained almost nothing, and `next-2026-12-27` (on top of `capy-2026-12-27`): NemoChonk skips zeros by default, and Muse Glimmer's first card reads the next token while its drafter works. Its servers pass their checks.
 
 **No result in this log yet:**
 - `BOTH=0 tools/check_lending.py PROGRAM MUSE DFLASH`: a text past the real limit of Muse Glimmer's drafter (about 20 minutes).
 - `tools/settings.py` for each model: batch size, threads and draft length. Another batch size for Qwen4 needs its accuracy check, as its top token is at 99.02%.
 - Short requests before a long one: whether any wait shows in daily use (`rattlenode_wait_seconds`). Round 8 of the feature plan, several answers at once, only if it does.
 
-**Open, for the owner to decide:** whether `RATTLE_TURN`, `RATTLE_AHEAD`, `RATTLE_FOLLOW` and `RATTLE_SHARED_DRAW` become the default, a license, and whether `PROMPT.md` takes up the features that were built after v1.0 on the owner's word.
+**Open, for the owner to decide:** whether `next-2026-12-27` is merged, and whether `RATTLE_AHEAD`, `RATTLE_FOLLOW` and `RATTLE_SHARED_DRAW` become the default, a license, and whether `PROMPT.md` takes up the features that were built after v1.0 on the owner's word.
 
 ## Detailed chronological log
 
@@ -1137,3 +1138,11 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
 
 ### Merged into `main` (2026-12-27)
 - At the owner's request, `capy-2026-12-27` was merged into `main` as a fast-forward from `690ba97`. A search of the new lines for keys, passwords, addresses and private names found nothing.
+
+### Zeros skipped by default, and Muse Glimmer starts early (2026-12-27)
+Branch `next-2026-12-27`, on top of `capy-2026-12-27`, not merged.
+- **NemoChonk, `RATTLE_TURN` is on by default:** its accuracy check had passed. What spoke against it, that answers depend on earlier texts, happens as much without it. The report's texts in two orders, tok/s: 52.7/52.2/51.6 and 52.2/52.6/51.7 in rows, 54.5/53.5/53.2 and 53.6/54.6/53.0 turned. Loading takes 14.8 instead of 13.8 s (one run each).
+- **Dropped: another share of missing experts for the 3060 Ti** (`fetched_of`). (missing + 4) / 8 instead of (missing + 3) / 5 gave 54.4 instead of 53.9 tok/s (3 and 4 runs of three texts), below the limit of 2%. No fetching at all 52.8, more fetching 51.1.
+- **Muse Glimmer:** the drafter takes 13.8 ms on the P100, and the 3060 Ti waited. Now `start_early` starts the first card's blocks for the token that is certain, right after the drafter's kernels. `finish_early` adds the drafts that are to be checked. The keys and values are written where they belong anyway, so nothing has to be taken back. The drafter's inputs of that token go to its place in the batch.
+- **Measured** (`tools/speed.sh muse`, 256 tokens after 300, 2,048 and 8,000, `--draft-k 2`, twice in turn, tok/s): 31.6/38.3/25.8 and 31.8/38.5/25.9 without, 32.8/39.5/28.4 and 32.9/39.2/28.2 with it, the same texts. With the old estimates of a pass's cost it was 32.4/39.3/27.1: a pass without drafts is much cheaper now (`EARLY_COSTS`), one with drafts saves only about 2 ms.
+- **Checks:** `check_lending.py` all ok (the drafter leaves and comes back, the answers are those without drafts), `check_muse_glimmer_server.py` 6 of 6 with the drafter, `check_server.py` with NemoChonk 44 of 44.
