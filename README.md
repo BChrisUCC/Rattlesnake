@@ -317,6 +317,8 @@ Both cards, without drafts, measured on 2026-12-23 and 24. Tokens a second, with
 
 With its script's 163,840 tokens, Muse Glimmer writes 24.4 after 300 tokens and reads them at 217 instead of 256. The longer prompts weren't measured with that.
 
+Since 2026-12-27, NemoChonk writes about 10% faster (52 instead of 47 tokens a second with 65,536), since the first card starts on the next token before the second one is done, and more where a text repeats itself. The table is older.
+
 `docs/BENCHMARKS.md` has the details. `tools/speed.sh qwen4|nemochonk|muse LABEL` measures one model again, with the shorter contexts unless `--ctx-size N` follows, and `tools/bench.sh` Qwen4 and NemoChonk on each card and the CPU.
 
 ## Files

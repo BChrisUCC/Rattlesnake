@@ -133,30 +133,16 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-27)
-**Local branches, nothing merged or pushed, the owner said to wait:** `plan2-2026-12-24`, on it `docs-2026-12-25`, `review-2026-12-25` (fixes), `joined-2026-12-25` (fixes and four speedups), and on that `capy-2026-12-27` (newest here) and, in other folders, `zeros-2026-12-26` and `ahead-2026-12-26`. Each alone on an older state: `graphs-2026-12-25` and `fill-2026-12-25`, off by default.
+**Merged into `main` at the owner's request (2026-12-27):** `capy-2026-12-27`, with `plan2-2026-12-24`, `docs-2026-12-25`, `review-2026-12-25`, `joined-2026-12-25`, `zeros-2026-12-26` and `ahead-2026-12-26`. All steps of `tools/runlist.sh` were done before.
 
-**Done:** all steps of `tools/runlist.sh` on `capy-2026-12-27`. Then: decide with the owner about merging, and which of `RATTLE_TURN`, `RATTLE_AHEAD` and `RATTLE_FOLLOW` become the default.
+**Not merged:** `graphs-2026-12-25` and `fill-2026-12-25`, which gained almost nothing, and `next-2026-12-27` (on top of `capy-2026-12-27`): NemoChonk skips zeros by default, and Muse Glimmer's first card reads the next token while its drafter works. Its servers are still being checked.
 
-**On `plan2-2026-12-24`** (from `main` at `690ba97`): six rounds of features. Not merged or pushed, the owner is asked.
-
-**On `zeros-2026-12-26`** (from `joined-2026-12-25`, not merged or pushed): NemoChonk skips zeros on the processor, off by default. When the computer is idle: `tools/check_zeros.sh`. For Muse Glimmer's drafter with long contexts, the measurement is step `muse-lending` of `tools/runlist.sh`.
-
-**On `ahead-2026-12-26`** (from `zeros-2026-12-26`, not merged or pushed): Qwen4's next prompt read ahead, and drafts that follow changed names, both off by default. When the computer is idle: `tools/check_ahead.py bazel-bin/app/rattlenode QWEN4`.
-
-**Postponed until the owner's video conversion has ended** (from 2026-12-25 02:27 UTC). First check that no `ffmpeg`, HandBrake or similar runs. Speeds measured before that are not results:
-- `tools/check_setup.py` with Muse Glimmer: the times of three new chats (a build ran beside the last try).
-- `BOTH=0 tools/check_lending.py PROGRAM MUSE DFLASH`: the six questions with 163,840 tokens allowed, and a text past the real limit (about 20 minutes). Then `tools/check_generation_muse.sh`.
-- `tools/report.sh all`: the first full speed report.
+**No result in this log yet:**
+- `BOTH=0 tools/check_lending.py PROGRAM MUSE DFLASH`: a text past the real limit of Muse Glimmer's drafter (about 20 minutes).
 - `tools/settings.py` for each model: batch size, threads and draft length. Another batch size for Qwen4 needs its accuracy check, as its top token is at 99.02%.
-- `tools/timeline.sh` with Muse Glimmer and Qwen4.
-- `tools/check_server.py` with Qwen4 and with Muse Glimmer (`RATTLE_BOTH=2048`), as a last look at the whole branch. It was stopped before it began, when the conversion started to use the P100.
-- NemoChonk with `check_tools.py` and `score_calls.py`, which needs about 51 GiB of free RAM.
-- Short requests before a long one: whether any wait shows only in daily use (`rattlenode_wait_seconds`). There is no record of that yet, so nothing was built.
+- Short requests before a long one: whether any wait shows in daily use (`rattlenode_wait_seconds`). Round 8 of the feature plan, several answers at once, only if it does.
 
-**In `main` and on GitHub since 2026-12-24** (`690ba97`): the advanced techniques, both drafters, and rounds 2 to 7 and 9 of the feature plan. Round 8, several answers at once, only if waiting times show a need.
-
-Open, for the owner to decide: merging `plan2-2026-12-24`, a license, and whether `PROMPT.md` takes up the features that were built after v1.0 on the owner's word.
-
+**Open, for the owner to decide:** whether `RATTLE_TURN`, `RATTLE_AHEAD`, `RATTLE_FOLLOW` and `RATTLE_SHARED_DRAW` become the default, a license, and whether `PROMPT.md` takes up the features that were built after v1.0 on the owner's word.
 
 ## Detailed chronological log
 
@@ -1135,7 +1121,7 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
 - **How:** `NemoChonk::batch` takes the first 65,536 scores, and `Coming::first` chooses from them as the answer will be, with the same random number. The 3060 Ti runs four blocks for that token, then the other scores are there. If they choose another token, the first card's states go back and it starts again. The next `read` finds its first half done. `pieces` gives marks and copies the states from before the token.
 - **Measured** (`tools/speed.sh nemochonk`, texts of the report, 512 tokens each, twice in turn, tok/s): greedy 47.6 and 45.6 without, 50.0 and 50.4 with it. Temperature 0.7 and top_p 0.95: 44.9 and 45.3, 46.8 and 46.4. Always the same texts. 1,169 of 1,280 and 1,153 of 1,280 guesses stayed.
 - **Checks:** `check_server.py` with NemoChonk 44 of 44, `tests/sampling:choose --self-test`. The scores themselves come from the same kernels, so the long accuracy check wasn't run again.
-- **`RATTLE_TURN=1` isn't repeatable:** at temperature 0, the second text of the report comes out in two forms, depending on which texts came before, also with `RATTLE_EARLY=0`. The processor's turned matrices round in another way than the card's. Without it, these three texts were the same in all orders, but their scores weren't quite (see the next entry).
+- **Order of the texts:** at temperature 0, the second text of the report comes out in two forms, depending on which texts came before, with `RATTLE_TURN=1` and also without it (measured again later that day, scores in both orders). Two tokens are nearly as likely there, and the scores depend a little on which experts lie on the cards. Turned matrices don't make that worse: before the texts part, the median difference is 0.000006 to 0.000008 with them and 0.000007 to 0.000011 without.
 - **Qwen4:** not built there. Its run script drafts with the model's own layer, which uses a quarter of the vocabulary already.
 - **Tapes of kernels again:** equal scores, but 79.7 against 79.4 tok/s without drafts and 95.3 against 94.7 with them. Dropped.
 - **`check_tools.py` with NemoChonk:** all pass, after the check for closed thoughts got that model's own end token (`</s>`).
@@ -1148,3 +1134,6 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
 - **Rounding:** the scores depend a little on which experts lie on the cards, also without any of this: the same text after another one differs by at most 0.00023 (median 0.000009), and with hints by at most 0.00025 (measured before the slots were fixed). At temperature 0.7, the first text comes out in another form with hints than without.
 - **Checks:** `check_server.py` with NemoChonk 44 of 44. The long accuracy check wasn't run again, since the kernels are the same.
 - **Next idea:** NemoChonk's own guessing layer is on the drive (`mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`, 3.5 GB). In llama.cpp its guesses were right for 37 to 84% of the tokens. The P100 could run it while it waits for the first card. Its experts take 1.6 GB, which the P100's own blocks need now. **Estimate, not measured:** a right guess saves about 4 of 19 ms, and about 0.3 more of the tokens would be guessed right than with hints, which saves 1.2 ms. A block that moves to the 3060 Ti and the processor costs about 0.6 ms. That leaves about 3%, so it isn't built.
+
+### Merged into `main` (2026-12-27)
+- At the owner's request, `capy-2026-12-27` was merged into `main` as a fast-forward from `690ba97`. A search of the new lines for keys, passwords, addresses and private names found nothing.
