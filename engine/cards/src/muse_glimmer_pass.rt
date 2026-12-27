@@ -9,7 +9,10 @@ use crate::block::{CardError, Short, put};
 use crate::engine::{Counts, Engine, Place, Span, Split};
 /// See `Engine::costs`.
 const COSTS: [f32; 9] = [1.31, 1.56, 1.9, 2.45, 2.9, 3.4, 3.9, 4.4, 4.9];
+/// The same if the first card reads the first token while the drafter works (measured 2026-12-27, the first three).
+const EARLY_COSTS: [f32; 9] = [1.04, 1.55, 1.88, 2.43, 2.9, 3.4, 3.9, 4.4, 4.9];
 
+use crate::pass::Blind;
 use crate::muse_drafter::{Drafter, MOST, Past, needs};
 use crate::room::{Room, Sizes, add_scores, get_floats, put_floats};
 use compute::{Matrix as CpuMatrix, Workers, factors};
@@ -583,6 +586,16 @@ pub struct MuseGlimmerSequence {
     past: Option<Past>,
     /// While tokens are read with borrowed blocks: their keys and values, in the order of the guests. What the second card has of them is old then.
     visits: Vec<Visit>,
+    /// A token that the first card has read already, while the drafter guessed what follows. `tokens` doesn't have it yet.
+    early: Option<Early>,
+}
+
+/// The token, how many come before it, and the text's `base` then.
+#[derive(Clone, Copy, PartialEq)]
+struct Early {
+    token: u32,
+    before: usize,
+    base: usize,
 }
 
 /// The keys and values of a borrowed block, as bytes in RAM.
@@ -694,6 +707,10 @@ pub struct MuseGlimmer {
     is_told: bool,
     /// The output matrix's scores for a draft.
     guesses: Vec<f32>,
+    /// The first card's hidden states of a token that it read early, or none if `RATTLE_EARLY=0`.
+    early: Option<Buffer>,
+    /// The place in its batch of the first token that `run_blocks` reads.
+    at: usize,
 }
 
 #[unconfined]
@@ -817,6 +834,7 @@ impl MuseGlimmer {
     /// Forgets the tokens from `tokens` on.
     fn cut(&self, sequence: &mut MuseGlimmerSequence, tokens: usize) {
         sequence.tokens = tokens;
+        sequence.early = None;
         if let Some(past) = &mut sequence.past { past.cut(tokens); }
         for state in &mut sequence.states {
             if let BlockState::Cpu(cpu_st) = state {
@@ -1080,7 +1098,7 @@ impl MuseGlimmer {
         let (Some(set), Some(drafter)) = (taps, self.drafter.as_mut().filter(|drafter| drafter.is_here())) else { return Ok(()) };
         let Some(tap) = drafter.tap_after(block) else { return Ok(()) };
         match self.scratches.iter().find(|s| s.device == on_device) {
-            Some(s) => drafter.keep(set, tap, &s.hidden, n),
+            Some(s) => drafter.keep(set, tap, &s.hidden, self.at, n),
             None => drafter.keep_floats(set, tap, &self.room.found[..n * self.config.hidden]),
         }
     }
@@ -1138,6 +1156,45 @@ impl MuseGlimmer {
         (at_once && host >= 0 && other >= 0 && first > 0 && second + visitors == self.config.blocks).then_some((first + more, second))
     }
 
+    /// Lets the first card read the token that is certain to come next, as far as it goes alone. This only starts the work.
+    #[unconfined]
+    fn start_early(&mut self, workers: &mut Workers, sequence: &mut MuseGlimmerSequence, token: u32) -> Result<(), CardError> {
+        let before = sequence.tokens;
+        let (Some(_), Some((first, _))) = (&self.early, self.two_parts(false)) else { return Ok(()) };
+        // The windows must not move between this token and the drafts after it.
+        if before - sequence.base + MOST + 1 > kv_room_windowed(&self.config, self.context) { return Ok(()); }
+        self.embed(&[token], before)?;
+        let mut on_device = -1;
+        self.run_blocks(workers, sequence, 0..first, 1, before, false, Some(0), &mut on_device, &mut Times::default(), &mut Blind)?;
+        let (Some(kept), Some(s)) = (&self.early, self.scratches.iter().find(|s| s.device == on_device)) else { return Err(CardError::Place("an early token")) };
+        kernels::kv_write(&s.hidden, kept, 1, 0, self.config.hidden as u32, 1)?;
+        sequence.early = Some(Early { token, before, base: sequence.base });
+        Ok(())
+    }
+
+    /// The first card's part of a batch whose first token it has read already. The hidden states of all are then in `room.found`.
+    #[unconfined]
+    fn finish_early(&mut self, workers: &mut Workers, sequence: &mut MuseGlimmerSequence, part: &[u32], first: usize, taps: Option<usize>, times: &mut Times) -> Result<(), CardError> {
+        let start = sequence.tokens;
+        if part.len() > 1 {
+            self.embed(&part[1..], start + 1)?;
+            let mut on_device = -1;
+            self.at = 1;
+            let ran = self.run_blocks(workers, sequence, 0..first, part.len() - 1, start + 1, false, taps, &mut on_device, times, &mut Blind);
+            self.at = 0;
+            ran?;
+            self.fetch_hidden(part.len() - 1, &mut on_device, times)?;
+        } else {
+            self.room.found.clear();
+        }
+        self.next.clear();
+        self.next.extend_from_slice(&self.room.found);
+        let Some(kept) = &self.early else { return Err(CardError::Place("an early token")) };
+        get_floats(kept, self.config.hidden, &mut self.room.found, &mut self.room.bytes)?;
+        self.room.found.extend_from_slice(&self.next);
+        Ok(())
+    }
+
     #[unconfined]
     fn read_parts(
         &mut self, workers: &mut Workers, sequence: &mut MuseGlimmerSequence, tokens: &[u32], all: bool, trace: &mut impl Trace, borrowing: bool,
@@ -1151,6 +1208,9 @@ impl MuseGlimmer {
         let room = kv_room_windowed(&self.config, self.context);
         let ends = self.two_parts(borrowing);
         let mut ahead = false;
+        let early = sequence.early.take().filter(|own| {
+            !trace.watches() && !borrowing && *own == Early { token: tokens.first().copied().unwrap_or(PICTURES), before: sequence.tokens, base: sequence.base }
+        });
         // The drafter only sees the last tokens. The cards may work on two batches at once, so each second one has a set of its own.
         let window = self.drafter.as_ref().filter(|drafter| drafter.is_here()).map_or(0, |drafter| drafter.window());
         let taps = |chunk: usize| if tokens.len() < ((chunk + 1) * self.batch).saturating_add(window) && window > 0 { Some(chunk % 2) } else { None };
@@ -1180,7 +1240,13 @@ impl MuseGlimmer {
                 if start_pos - sequence.base + n > room {
                     self.move_windows(sequence)?;
                 }
-                self.embed(part, start_pos)?;
+                match (early, self.two_parts(false)) {
+                    (Some(own), Some((first, _))) if chunk_idx == 0 && n <= MOST + 1 && own.base == sequence.base => {
+                        self.finish_early(workers, sequence, part, first, taps[chunk_idx], &mut times)?;
+                        done = first;
+                    }
+                    _ => self.embed(part, start_pos)?,
+                }
             }
             // 2. While card 1 works on this batch, card 0 begins with the next one, unless the windows have to move before it.
             if let (Some((first, second)), Some(next)) = (ends, parts.get(chunk_idx + 1)) {
@@ -1663,6 +1729,10 @@ impl Engine for MuseGlimmer {
             );
         }
 
+        let early = match places.first() {
+            Some(place) if drafter.is_some() && place.device >= 0 && !std::env::var("RATTLE_EARLY").is_ok_and(|text| text == "0") => Some(Buffer::floats(place.device, config.hidden as u64)?),
+            _ => None,
+        };
         let sizes = Sizes {
             batch,
             wide: config.hidden,
@@ -1699,6 +1769,8 @@ impl Engine for MuseGlimmer {
                 stays_long: false,
                 is_told: false,
                 guesses: Vec::new(),
+                early,
+                at: 0,
             },
             None,
         ))
@@ -1736,7 +1808,7 @@ impl Engine for MuseGlimmer {
             }
         }
         let past = match &self.drafter { Some(drafter) => Some(drafter.past()?), None => None };
-        Ok(MuseGlimmerSequence { tokens: 0, base: 0, states, past, visits: Vec::new() })
+        Ok(MuseGlimmerSequence { tokens: 0, base: 0, states, past, visits: Vec::new(), early: None })
     }
 
     #[unconfined]
@@ -1819,6 +1891,7 @@ impl Engine for MuseGlimmer {
     fn put_back(&mut self, sequence: &mut MuseGlimmerSequence, copy: &MuseGlimmerCopy) -> Result<(), CardError> {
         self.fit(sequence, copy.tokens)?;
         sequence.tokens = copy.tokens;
+        sequence.early = None;
         if let Some(past) = &mut sequence.past { past.cut(0); }
         for (idx, state) in sequence.states.iter_mut().enumerate() {
             match state {
@@ -1904,7 +1977,7 @@ impl Engine for MuseGlimmer {
         self.coming = tokens;
         self.stays_long = false;
     }
-    fn costs(&self) -> &'static [f32; 9] { &COSTS }
+    fn costs(&self) -> &'static [f32; 9] { if self.early.is_some() && self.two_parts(false).is_some() { &EARLY_COSTS } else { &COSTS } }
     fn draw_alike(&mut self, coming: Option<sampling::Coming>) {
         if let Some(drafter) = &mut self.drafter { drafter.coming = coming; }
     }
@@ -1929,6 +2002,9 @@ impl Engine for MuseGlimmer {
         self.files.add_rows("token_embd.weight", hidden, &self.room.rows, &mut self.room.bytes, &mut self.room.found)?;
         let embedded = began.elapsed();
         drafter.guess(past, &self.room.found)?;
+        // The drafter's card has its work now, and the first one has nothing to do.
+        self.start_early(workers, sequence, last)?;
+        let Some(drafter) = &mut self.drafter else { return Ok(()) };
         self.room.x.clear();
         drafter.states(count + 1, &mut self.room.x)?;
         let guessed = began.elapsed();
