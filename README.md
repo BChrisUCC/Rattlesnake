@@ -36,6 +36,7 @@ rattlenode chat
 another conversation, `/back` takes back the last question and its answer, and `/quit` or Ctrl-D ends it. `--stop TEXT` ends an answer before that text, and `--think-most N` ends the thoughts after N tokens.
 With N from 128 on, the model gets a last sentence there that says it has to answer now. `--think-end TEXT` changes it, and an empty text leaves it out.
 Without `--think-most`, thoughts end early enough to leave room for the answer: a quarter of `-n`, but at most 8,000 tokens, and none if `-n` is below 512. `--answer-room N` sets another number, and 0 turns it off. The server does the same with `max_tokens`.
+Thoughts that go round in circles end too: when the same piece of up to 256 tokens comes at least five times in a row, and 256 tokens or more in all.
 
 `rattlenode chat [ADDRESS [NAME]]` is the same conversation with a server that runs already on this computer (default `127.0.0.1:8080`), so it loads no model. It takes `--system TEXT`,
 `-n N` and `--think LEVEL`, and the key from `RATTLENODE_API_KEY`. Pictures only go with `--chat`.
@@ -132,6 +133,7 @@ in between. Nothing has to be switched on. Without `--cache-disk` it stays in RA
   so one that is stopped sooner isn't there. With f32 keys and values, 10,000 tokens of Qwen4 take about 400 MB, and 64 MB more for each place to go back to.
   A new folder is made for you alone. One that others can look into is refused, and so is one that another running server uses. **The files hold your chats without encryption** (`SECURITY.md`).
   They only fit the same model files and `--cache-type-k`/`-v`. Another context or number of cards doesn't matter, unless Muse Glimmer's blocks move between the cards and the CPU.
+- **The first answer after a restart:** `--starts FILE` (with `--serve`) keeps the system prompts and tools of the last 3 kinds of chats as token numbers in a file, and reads them after a start while nobody asks for anything. The file isn't encrypted, and only you can read it.
 - Answers have the number of tokens that weren't read again: `usage.prompt_tokens_details.cached_tokens` in OpenAI's form and
   `cache_read_input_tokens` in Anthropic's. `/metrics` has the sum, and the memory in use.
 - `"cache_prompt": false` in a request reads its whole prompt again.

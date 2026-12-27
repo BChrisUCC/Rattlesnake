@@ -43,6 +43,7 @@ together-speed 50  4h   -
 keep           50  2h   -
 room           30  2h   -
 starts         30  1h   -
+copy-lengths   30  2h   -
 turn           50  2h   some_minutes"
 
 # The model files, as the run scripts name them.
@@ -350,6 +351,28 @@ step_room() {
     done
     key "$told"
 }
+# How many tokens to draft when a text is copied, and in text of its own.
+step_copy_lengths() {
+    build "$review" //app:rattlenode
+    local told='' name model own k kind
+    { echo "Repeat this document word for word, without any comment."; head -c 9000 docs/PERFORMANCE_PLAN.md; } > "$out/$step.copy.txt"
+    { echo "Explain in your own words what this document says, and what you would try next."; head -c 9000 docs/PERFORMANCE_PLAN.md; } > "$out/$step.new.txt"
+    for name in qwen4 muse; do
+        if [ $name = qwen4 ]; then model=$Q; own=(--ctx-size 65536 --batch-size 1024 --threads 8); else model=$M; own=(--ctx-size 32768 --batch-size 512 --threads 16); fi
+        for kind in copy new; do
+            told+=" $name $kind:"
+            for k in 4 6 8; do
+                tools/capped.sh 40G $P -m "$model" -f "$out/$step.$kind.txt" --think off "${own[@]}" --cores all-fast --draft ngram --draft-k $k --temp 0 -n 2000 \
+                    > "$out/$step.$name.$kind.$k" 2> "$out/$step.$name.$kind.$k.err" || { key "failed: $name $kind $k"; return 1; }
+                told+=" $k=$(sed -n 's/.*wrote [0-9]* at \([0-9.]*\)\/s.*/\1/p' "$out/$step.$name.$kind.$k.err" | tail -n 1)"
+                cmp -s "$out/$step.$name.$kind.4" "$out/$step.$name.$kind.$k" || told+="(another text)"
+            done
+            told+=";"
+        done
+    done
+    key "$told"
+}
+
 # The first answer after a start, with the start of an earlier chat read again and without.
 step_starts() { build "$review" //app:rattlenode; last 'first answer|FAILED' tools/capped.sh 40G python3 tools/check_starts.py $P "$Q" --ctx-size 65536 --batch-size 1024 --threads 8 --cores all-fast; }
 

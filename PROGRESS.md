@@ -112,9 +112,11 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-24 | Vectors for texts and rerank (`--embeddings`, `--rerank`) | **Done**, merged into `main` 2026-12-24 | At most 2.9e-7 off the official code on both cards |
 | 2026-12-24 | Faster large pictures | **Done**, merged into `main` 2026-12-24 | 896x896 on the 3060 Ti: 8.7 to 2.7 s (NemoChonk), 5.9 to 2.6 (Muse Glimmer), 2.1 to 0.7 (Qwen4) |
 | 2026-12-24 | Six rounds of features | Built on `plan2-2026-12-24`, speeds to be measured | Coding programs, tool calls, watchdog, prompt log with replay, `rattlenode chat`, and Muse Glimmer's drafter with 163,840 tokens |
-| 2026-12-25 | Review of the six rounds, and Qwen4's tool calls | On `review-2026-12-25`, **not run on a model** | The engine forced a lone `=` before a tool's name, which kept Qwen4 from names such as `read_file`. It writes `=` itself now. A second review found and fixed ten more faults |
-| 2026-12-25 | Four speedups: choosing tokens, lookup drafts in the whole text, experts' helpers, shared draws | On `joined-2026-12-25`, **not run on a model** | Choosing a token for Qwen4 1.5 to 0.17 ms and NemoChonk 3.7 to 1.3 ms, measured beside other work |
-| 2026-12-27 | Ideas from capy-flash: long prompts, room for the answer | On `capy-2026-12-27`, **not run on a model** | Marks without a pause (calculated: 15% less time for 32,768 tokens with NemoChonk, 8% with Qwen4). Batches together and experts that stay are off by default |
+| 2026-12-25 | Review of the six rounds, and Qwen4's tool calls | On `review-2026-12-25`, measured 2026-12-27: 24 of 33 calls right instead of 15, all checks of `check_tools.py` pass | The engine forced a lone `=` before a tool's name, which kept Qwen4 from names such as `read_file`. It writes `=` itself now. A second review found and fixed ten more faults |
+| 2026-12-25 | Four speedups: choosing tokens, lookup drafts in the whole text, experts' helpers, shared draws | On `joined-2026-12-25`, measured 2026-12-27 | Qwen4 repeats a long document at 78.5 to 142.6 tok/s and writes 5 to 8% faster, NemoChonk 0 to 3% |
+| 2026-12-27 | Ideas from capy-flash: long prompts, room for the answer | On `capy-2026-12-27`, measured | NemoChonk reads 32,000 tokens at 481 to 558 tok/s and 100,000 at 390 to 473. With little room for the answer, Qwen4 answers 8 instead of 3 of 8 questions |
+| 2026-12-27 | Zeros in NemoChonk, Qwen4 reading ahead, drafts that follow names | Joined into `capy-2026-12-27`, measured, off by default | NemoChonk 53.0 to 55.5 tok/s, a changed file 117 to 137, the message after a long task 9.0 to 0.24 s |
+| 2026-12-27 | Ideas from QEngine: thoughts in circles end, `--starts` | On `capy-2026-12-27`, **not run on a model yet** | |
 
 ## Open issues / blockers (2026-12-27)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -131,7 +133,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 ## Next step (2026-12-27)
 **Local branches, nothing merged or pushed, the owner said to wait:** `plan2-2026-12-24`, on it `docs-2026-12-25`, `review-2026-12-25` (fixes), `joined-2026-12-25` (fixes and four speedups), and on that `capy-2026-12-27` (newest here) and, in other folders, `zeros-2026-12-26` and `ahead-2026-12-26`. Each alone on an older state: `graphs-2026-12-25` and `fill-2026-12-25`, off by default.
 
-**First when the cards are free:** `tools/runlist.sh` on `capy-2026-12-27` runs all that is postponed by itself, one step after the other, and `tools/runlist.sh --list` shows what has passed. It begins with Qwen4's tool calls (15 of 33 right before). Nothing on these branches has run on a model yet.
+**Running:** `tools/runlist.sh` on `capy-2026-12-27` works through what was postponed, `--list` shows what is left. Then: decide with the owner about merging, and which of `RATTLE_TURN`, `RATTLE_AHEAD` and `RATTLE_FOLLOW` become the default.
 
 **On `plan2-2026-12-24`** (from `main` at `690ba97`): six rounds of features. Not merged or pushed, the owner is asked.
 
@@ -1098,10 +1100,22 @@ Branch `features-2026-12-24`, rounds 2 to 5 of the feature plan. What each part 
 ### Ideas from capy-flash: long prompts, experts that stay, room for the answer (2026-12-27)
 - **Where it comes from:** the owner had capy-flash v0.21.0 reviewed, and three ideas were chosen to be built. None of them was here. Branch `capy-2026-12-27`, from `joined-2026-12-25`. **Nothing has run on a model or a card**, since other work used the cards.
 - **Found on the way:** a prompt was read in pieces of 8,192 tokens, with a mark after each, and at each mark both cards ran empty. So with NemoChonk's batch of 2,048 no group of batches could ever have gained anything. Now `Engine::read_marking` reads the whole prompt at once: each card copies its own part of a mark when it gets there, and goes on.
-  For NemoChonk and Qwen4, on by default. Muse Glimmer reads as before. The batches are cut as before (200,000 random prompts compared), and experts still move into the slots at each mark, so the scores should have the same bits.
+  For NemoChonk and Qwen4, on by default. Muse Glimmer reads as before. The batches are cut as before (200,000 random prompts compared), and experts still move into the slots at each mark, so the scores should have the same bits. **Measured since:** not the same bits, but at most 1.1e-5 apart with groups, as when a text is just read twice.
 - **Batches together** (`RATTLE_TOGETHER=2` or `4`, NemoChonk, off): `run_group` in `nemochonk_pass.rt` takes them through a block one after the other up to the experts, copies each missing expert once, and lets it work for all of them. Used from 8 batches on, and 4 at once from 32 on.
   Calculated with the copies as a quarter of the time: 4,000 to 8,000 tokens would get slower, 32,000 about 7% faster and 100,000 about 14%. It takes about 150 MB of each card for each further batch, which cost slots for experts, so the writing has to be measured too. Ctrl+C is only seen between groups.
 - **Experts that stay** (`RATTLE_KEEP=1`, NemoChonk, off): after 64 written tokens, a further prompt of more than 8 tokens neither counts as use nor moves experts. Another text's return (`put_back`) or a new text ends that.
 - **Room for the answer** (`--answer-room N`, on): thoughts without a limit of their own end when a quarter of the allowed tokens is left, at most 8,000. capy-flash keeps half. Nothing changes below 512 allowed tokens, with a limit in the request, or with `--ignore-eos`.
 - **Checks:** the program builds with its proofs. `tests/reuse:chats`, `tests/serve:calls` with all three vocabularies (now also with the room for the answer). `tests/cards:back` has marks on the way now, but wasn't run.
 - **Next:** `tools/runlist.sh`, new steps `joined-*`, `marks` (the same bits), `together-speed`, `keep`, `room`, `muse-q8-gate` and `muse-q8`. The last two test Muse Glimmer's chat memory in 8 bits with the drafter at 163,840 tokens: against the official code, and with 80 facts hidden in 90,000 tokens. The defaults stay as they are.
+
+### Measurements of the joined speedups, and two ideas from QEngine (2026-12-27)
+- **Joined:** `ahead-2026-12-26` (with `zeros-2026-12-26`) merged into `capy-2026-12-27`. The owner's cards were free, and nothing else ran. One run each, unless it says otherwise. Results of `tools/runlist.sh` are in `logs/runlist/results.txt` (not in git).
+- **NemoChonk's accuracy for the whole group** (`tools/check_turn.sh`): the 24 written texts are the same as the checked ones, and all gates on the 24 prompts pass, with `RATTLE_TURN=1` and `0`. Over 14,074 tokens: top token 99.9716%, perplexity +0.0062% and +0.0055%, 10,000 tokens +0.00652% and +0.00517%.
+  The line with the worst cosine fails with `--final`, which looks for no ties, as before (0.8596 at token 1620 of the `GUIDE.md` sample with both, earlier 0.9685 at another token). So the zeros don't cause it. That this token follows a tie wasn't proved.
+- **Qwen4's tool calls** (`score_calls.py`): 24 of 33 right, 15 before. `check_tools.py` passes. Three of the nine wrong ones wrote `True` for a boolean, which was given on as text. Fixed after that run (`as_json` in `output.rt`).
+- **Old build (`plan2-2026-12-24`) against new:** Qwen4 writes at 74.0 → 77.7 tok/s (greedy), 72.8 → 78.2 (temperature 1) and 121.0 → 130.2 with its drafter, NemoChonk 46.8 → 46.9 and 44.2 → 45.5.
+- **A long document repeated by Qwen4:** 78.5 → 142.6 tok/s, the same text. **Long prompts, groups of batches, experts that stay:** `docs/SPEEDUPS.md`, rows 52 to 54. **Room for the answer:** with 1,024 tokens for everything, 8 instead of 3 of 8 questions get an answer.
+- **First report** (`tools/report.sh all`): Qwen4 writes at 94.2, 74.5 and 93.2 tok/s after 300, 2,048 and 8,000 tokens, NemoChonk at 50.9, 48.4 and 48.7, Muse Glimmer at 24.4, 27.1 and 22.8.
+- **Mistakes in the tools, found and fixed:** `runlist.sh` and `settings.py` compared the line with the speeds instead of the texts, so they always said "another text". `--bench` prints a fingerprint of each text now. The step for Muse Glimmer's chat memory in 8 bits is gone, since that model only takes `f32`.
+- **Ideas from QEngine:** thoughts that repeat themselves end (`Loops` in `constrain.rt`, for all models, on), and `--starts FILE` (off). Its third idea, drafts from the whole chat, was here already.
+  Checks: `tests/serve:calls` with all three vocabularies (circles of 1 to 256 tokens end, longer ones don't), `tests/serve:tools`. **Not yet run:** `tools/check_starts.py`.
