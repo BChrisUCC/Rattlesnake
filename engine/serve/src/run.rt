@@ -823,6 +823,9 @@ fn answer<'a, E: Engine>(
     let mut lookup = (base_k > 0).then(|| Lookup::new(if !own && cuts { 3 } else { REPEATS }, job.tokens.len() + most));
     // Keeps the place in a text that is written again with changes, and learns changed names.
     let mut follower = (lookup.is_some() && std::env::var("RATTLE_FOLLOW").as_deref() == Ok("1")).then(Follower::new);
+    // A wrong hint costs little, so two equal tokens are enough.
+    let mut hints = present.engine.takes_hints().then(|| (Lookup::new(2, job.tokens.len() + most), Vec::with_capacity(1)));
+    let mut hinted = [0usize; 3];
     // From here on, no token needs new memory.
     let mut text = Vec::with_capacity(job.tokens.len() + most);
     // The penalties and drafts know the model's own tokens only.
@@ -882,7 +885,13 @@ fn answer<'a, E: Engine>(
             draft_buf.clear();
         }
         if draft_buf.is_empty() {
-            present.engine.go_ahead(if job.constraint.is_forcing() || written + 1 >= most { None } else { sampler.next() });
+            let next = if job.constraint.is_forcing() || written + 1 >= most { None } else { sampler.next() };
+            let mut hint = None;
+            if let (Some(_), Some((lookup, found))) = (&next, &mut hints) {
+                lookup.draft(&text, 1, found);
+                hint = found.first().copied();
+            }
+            present.engine.go_ahead(next, hint);
             memory.go_on(present, t0).map_err(|error| format!("{error:?}"))?;
             passes += 1;
             let Some((token, likely)) = pick_constrained(sampler, present.engine.scores(), &text, job, allow_mask) else { return Err(String::from("no score is a number")) };
@@ -890,6 +899,7 @@ fn answer<'a, E: Engine>(
                 end = how;
                 break;
             }
+            hinted[if hint.is_none() { 0 } else if hint == Some(token) { 1 } else { 2 }] += 1;
             text.push(token);
             written += 1;
             let goes_on = goes_on(job, sampler, &text, &mut thinks, &mut end);
@@ -997,6 +1007,7 @@ fn answer<'a, E: Engine>(
         }
     }
     let writing = begun.elapsed().as_secs_f64();
+    if hints.is_some() { eprintln!("hints: {} without, {} right, {} wrong", hinted[0], hinted[1], hinted[2]); }
     let read = job.tokens.len() - reused;
     let _ = job.events.send(Event::End(end, Times { known: reused, read, reading: first, written, writing, drafted: draft_attempted, accepted: draft_accepted }));
     if job.quiet { return Ok(()); }

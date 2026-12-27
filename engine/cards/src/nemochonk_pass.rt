@@ -22,7 +22,7 @@ use nemochonk::{Config, Files, LoadError, Model, Pool, Second, Trace};
 use planner::{Plan, needs};
 use qwen4::{PICTURES, Sight, Sights};
 use sampling::Coming;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// So many experts at most move to one card while the other works on a token, and so many of them to one block. 40 take about 5.6 ms.
@@ -62,6 +62,8 @@ struct Block {
 /// The next token is guessed from the scores of so many eighths of the vocabulary. Its first blocks run while the other card
 /// makes the rest of the scores, and those say whether the guess stays. `RATTLE_EARLY=0` turns it off.
 const COMMON: usize = 2;
+/// No token.
+const NOTHING: u32 = u32::MAX;
 /// After so many blocks of the first card, the rest of the scores should be there.
 const FIRST: usize = 4;
 /// The token `[IMG]`.
@@ -99,6 +101,9 @@ pub struct NemoChonk {
     /// Whether the first card starts on the next token early, and how that token will be chosen.
     early: bool,
     next: Option<Coming>,
+    /// What the text itself says about that token, and whether the first card starts on it while the second one works on the token before.
+    hint: Option<u32>,
+    hints: bool,
     likely: Vec<(u32, f32)>,
     /// Whether both cards may work at the same time.
     overlaps: bool,
@@ -143,11 +148,7 @@ impl NemoChonkSequence {
     /// Forgets the token that only the first card has read.
     fn forget_early(&mut self, config: &Config, kept: [Kept; 2]) -> Result<(), CardError> {
         if self.early.take().is_none() { return Ok(()); }
-        let fixed = self.pieces(config, kept).0;
-        for (before, own) in self.before.iter().zip(fixed) {
-            if !own.copy_from(before)? { return Err(CardError::Place("the states before a token")); }
-        }
-        Ok(())
+        put_back(config, kept, &self.states, &self.before)
     }
 
     /// What changes in place, and what has rows for the tokens.
@@ -265,6 +266,9 @@ impl NemoChonk {
         &mut self, workers: &mut Workers, sequence: &mut NemoChonkSequence, tokens: &[u32], wanted: usize, next: Option<Coming>, trace: &mut impl Trace,
     ) -> Result<(), CardError> {
         let config = &self.config;
+        let hint = self.hint.take().filter(|_| {
+            tokens.len() == 1 && next.is_some() && wanted == 1 && self.takes_hints() && sequence.tokens + 1 < self.context && elastic::wanted(sequence.held, sequence.tokens + 2, self.context).is_none()
+        });
         let counts = &mut self.counts;
         counts.restart();
         let room = &mut self.rooms[0];
@@ -273,12 +277,15 @@ impl NemoChonk {
         let known = sequence.early.take().is_some();
         if known { std::mem::swap(&mut room.streams, &mut sequence.streams); } else { look_up(config, &self.files, &self.sights, tokens, before, room)?; }
         counts.tick(0, "0 read the token's rows from disk")?;
-        let fixed = Fixed { config, kept: self.kept, context: self.context, learns: n <= FEW_TOKENS || !(self.keeps && self.written >= WRITTEN), goes_on: false };
+        let fixed = Fixed { config, kept: self.kept, context: self.context, learns: n <= FEW_TOKENS || !(self.keeps && self.written >= WRITTEN), goes_on: false, asked: None };
         let cut = cut(self.blocks.iter().map(|block| block.card));
         let mut first = if known { cut.unwrap_or(0) } else { 0 };
         let mut card = 0;
         while first < self.blocks.len() {
             card = self.blocks[first].card;
+            if let (true, Some(hint), Some(next)) = (Some(first) == cut, hint, next) {
+                return self.both(workers, sequence, first, hint, next);
+            }
             let many = self.blocks[first..].iter().take_while(|block| block.card == card).count();
             run(&fixed, &mut self.blocks[first..first + many], first, &sequence.states[first..first + many], &mut self.scratch[card], room, counts,
                 Some(&mut *workers), trace, n, before, wanted > 0)?;
@@ -344,6 +351,72 @@ impl NemoChonk {
         get_floats(&self.scratch[near].streams, config.hidden * config.streams, &mut sequence.streams, &mut room.bytes)
     }
 
+    /// The first block of the second card, if that card has all experts of its blocks.
+    fn far(&self) -> Option<usize> {
+        let cut = cut(self.blocks.iter().map(|block| block.card))?;
+        self.blocks[cut..].iter().all(|block| match &block.work { Work::Experts { experts, .. } => experts.is_whole(), _ => true }).then_some(cut)
+    }
+
+    /// The second half of a token whose first half is done, with its scores. Meanwhile the first card reads the token that probably comes next: the
+    /// hint, until the scores say something else.
+    #[unconfined]
+    fn both(&mut self, workers: &mut Workers, sequence: &mut NemoChonkSequence, cut: usize, hint: u32, next: Coming) -> Result<(), CardError> {
+        let config = &self.config;
+        sequence.keep(config, self.kept, cut)?;
+        let before = sequence.tokens;
+        sequence.tokens += 1;
+        let (near, far) = (self.blocks[0].card, self.blocks[cut].card);
+        let fixed = Fixed { config, kept: self.kept, context: self.context, learns: true, goes_on: false, asked: None };
+        let (near_blocks, far_blocks) = self.blocks.split_at_mut(cut);
+        let (near_states, far_states) = sequence.states.split_at(cut);
+        let (low, high) = self.scratch.split_at_mut(1);
+        let (near_scratch, far_scratch) = if near < far { (&mut low[0], &mut high[0]) } else { (&mut high[0], &mut low[0]) };
+        let (low, high) = self.rooms.split_at_mut(1);
+        let (near_room, far_room) = (&mut low[0], &mut high[0]);
+        std::mem::swap(&mut near_room.streams, &mut far_room.streams);
+        let (last, output, scores, made, likely, vocabulary) = (&self.last, &self.output, &mut self.scores, &mut self.made, &mut self.likely, self.vocabulary);
+        let mut far_counts = Counts::default();
+        let wanted = AtomicU32::new(hint);
+        let (wants, counts) = (&wanted, &mut far_counts);
+        let mut read = NOTHING;
+        let sure = std::thread::scope(|s| -> Result<Option<u32>, CardError> {
+            let other = s.spawn(move || -> Result<Option<u32>, CardError> {
+                run(&fixed, far_blocks, cut, far_states, far_scratch, far_room, counts, None, &mut Blind, 1, before, true)?;
+                last.mix(config, &far_scratch.streams, &far_scratch.x, 1)?;
+                if begin_scores(output, &far_scratch.x, vocabulary, scores, made)? {
+                    end_scores(0..COMMON, scores, made)?;
+                    if let Some(guess) = next.first(&made[..vocabulary / PLACES * COMMON], likely) { wants.store(guess, Ordering::Relaxed); }
+                    end_scores(COMMON..PLACES, scores, made)?;
+                } else {
+                    add_scores(output, &far_scratch.x, 1, 1, config.hidden, vocabulary, scores, made, &mut far_room.bytes)?;
+                }
+                let sure = next.first(made, likely);
+                wants.store(sure.unwrap_or(NOTHING), Ordering::Relaxed);
+                Ok(sure)
+            });
+            let mut other = Some(other);
+            let mut sure = None;
+            loop {
+                let token = wants.load(Ordering::Relaxed);
+                if token != read && token != NOTHING {
+                    if read != NOTHING { put_back(config, fixed.kept, near_states, &sequence.before)?; }
+                    read = token;
+                    look_up(config, &self.files, &self.sights, &[token], before + 1, near_room)?;
+                    let fixed = Fixed { asked: Some((wants, token)), ..fixed };
+                    run(&fixed, near_blocks, 0, near_states, near_scratch, near_room, &mut self.counts, Some(&mut *workers), &mut Blind, 1, before + 1, true)?;
+                    continue;
+                }
+                let Some(other) = other.take() else { return Ok(sure) };
+                sure = other.join().map_err(|_| CardError::Place("the second card's thread"))??;
+            }
+        });
+        self.counts.add(far_counts);
+        if read != NOTHING { sequence.early = Some(read); }
+        let sure = sure?;
+        if sure.is_none() || sure != sequence.early { return sequence.forget_early(config, self.kept); }
+        get_floats(&self.scratch[near].streams, config.hidden * config.streams, &mut sequence.streams, &mut self.rooms[0].bytes)
+    }
+
     /// Reads several batches, with the scores of the last so many tokens of each. While the first card works on a group of them, the second
     /// one works on the group before. The blocks from `cut` on are on the second card. A thread drives each card. `ends` has the number of batches
     /// before the end of each group. After the numbers of tokens in `cuts`, where a group has to end, `found` gets a mark.
@@ -354,7 +427,7 @@ impl NemoChonk {
         let config = &self.config;
         let (files, sights) = (&self.files, &self.sights);
         let wide = config.hidden * config.streams;
-        let fixed = Fixed { config, kept: self.kept, context: self.context, learns: !(self.keeps && self.written >= WRITTEN), goes_on: false };
+        let fixed = Fixed { config, kept: self.kept, context: self.context, learns: !(self.keeps && self.written >= WRITTEN), goes_on: false, asked: None };
         let (near, far) = (self.blocks[0].card, self.blocks[cut].card);
         let (near_blocks, far_blocks) = self.blocks.split_at_mut(cut);
         let (near_states, far_states) = sequence.states.split_at(cut);
@@ -450,7 +523,18 @@ fn fixed_of<'a>(states: &'a [State], config: &Config, kept: [Kept; 2]) -> Vec<&'
     fixed
 }
 
+/// Gives the first blocks' states back what `keep` kept.
+fn put_back(config: &Config, kept: [Kept; 2], states: &[State], before: &[Buffer]) -> Result<(), CardError> {
+    let (mut fixed, mut rows) = (Vec::new(), Vec::new());
+    for state in states { state.pieces(config, kept, &mut fixed, &mut rows); }
+    for (before, own) in before.iter().zip(fixed) {
+        if !own.copy_from(before)? { return Err(CardError::Place("the states before a token")); }
+    }
+    Ok(())
+}
+
 /// What all blocks share.
+#[derive(Clone, Copy)]
 struct Fixed<'a> {
     config: &'a Config,
     kept: [Kept; 2],
@@ -459,6 +543,8 @@ struct Fixed<'a> {
     learns: bool,
     /// The card has the streams already, from the blocks before.
     goes_on: bool,
+    /// The token that is wanted now, and the one that this pass is for. If they differ, it ends after a block, and its work counts for nothing.
+    asked: Option<(&'a AtomicU32, u32)>,
 }
 
 /// The streams of some tokens before the first block.
@@ -498,6 +584,7 @@ fn run(
     if !fixed.goes_on { put_floats(&mut s.streams, &room.streams, &mut room.bytes)?; }
     counts.tick(device, "1 cross over")?;
     for (at, block) in blocks.iter_mut().enumerate() {
+        if fixed.asked.is_some_and(|(wanted, own)| wanted.load(Ordering::Relaxed) != own) { return Ok(()); }
         let number = first + at;
         block.input.mix(config, &s.streams, &s.x, n)?;
         if watches { trace.see(0, number, "mixer/in", &get(&s.x, n * hidden)?); }
@@ -605,7 +692,7 @@ fn run(
                 if watches { trace.see(0, number, "ffn/out", &get(&s.y, n * hidden)?); }
                 output.add(config, &s.streams, &s.y, n)?;
                 counts.tick(device, "7 shared expert")?;
-                if !fetched && fixed.learns && !(n == 1 && experts.waits) && experts.move_in(moves(n, last), &pool, counts, &mut room.bytes)? {
+                if !fetched && fixed.learns && !(n == 1 && experts.waits && fixed.asked.is_none()) && experts.move_in(moves(n, last), &pool, counts, &mut room.bytes)? {
                     s.pending_move = true;
                 }
                 counts.tick(device, "9 moving experts")?;
@@ -929,6 +1016,8 @@ impl Engine for NemoChonk {
             lent: false,
             early: !std::env::var("RATTLE_EARLY").is_ok_and(|text| text == "0"),
             next: None,
+            hint: None,
+            hints: std::env::var("RATTLE_HINTS").is_ok_and(|text| text == "1"),
             likely: Vec::with_capacity(1024),
             keeps: std::env::var("RATTLE_KEEP").map_or(false, |text| text == "1"),
             written: 0,
@@ -961,7 +1050,8 @@ impl Engine for NemoChonk {
         }
         true
     }
-    fn go_ahead(&mut self, next: Option<Coming>) { self.next = next; }
+    fn go_ahead(&mut self, next: Option<Coming>, hint: Option<u32>) { (self.next, self.hint) = (next, hint); }
+    fn takes_hints(&self) -> bool { self.hints && self.early && self.far().is_some() }
     fn context(&self) -> usize { self.context }
     fn crossing(&self) -> usize { crossings(&self.places) * self.config.hidden * self.config.streams * 4 }
     fn show(&mut self, sights: Vec<Sight>) -> bool {
