@@ -24,25 +24,26 @@ fill-checks    30  3h   -
 muse-setup     30  1h   -
 muse-lending   30  2h   about_20_min
 muse-written   45  2h   about_half_an_hour
-report         51  3h   -
+report         50  3h   -
 settings-qwen4 30  3h   -
-settings-nemo  51  3h   -
+settings-nemo  50  3h   -
 settings-muse  30  3h   -
 timeline-muse  30  1h   -
 timeline-qwen4 30  1h   -
 server-qwen4   30  2h   -
 server-muse    30  2h   -
-nemo-tools     51  2h   -
-nemo-score     51  3h   -
-joined-same    51  2h   -
+nemo-tools     50  2h   -
+nemo-score     50  3h   -
+joined-same    50  2h   -
 joined-draw    30  2h   -
 joined-lookup  30  1h   -
-marks          51  1h   -
-together-speed 51  4h   -
-keep           51  2h   -
+marks          50  1h   -
+together-speed 50  4h   -
+keep           50  2h   -
 room           30  2h   -
 muse-q8-gate   30  1h   -
-muse-q8        30  5h   -"
+muse-q8        30  5h   -
+turn           50  2h   some_minutes"
 
 # The model files, as the run scripts name them.
 models() {
@@ -54,7 +55,12 @@ models() {
 
 # What each step does. It runs by itself (runlist.sh --step NAME), ends with its exit code and leaves its key line with `key`.
 key() { echo "$*" > "$out/$step.key"; }
-build() { cd "$1" || exit 1; mkdir -p logs/speed; tools/build.sh "${@:2}" || { key "the build failed, see $1/logs/build.log"; exit 1; }; }
+# The build server ends before anything is measured, for its memory.
+build() {
+    cd "$1" || exit 1; mkdir -p logs/speed
+    tools/build.sh "${@:2}" || { key "the build failed, see $1/logs/build.log"; exit 1; }
+    ref/bin/bazel shutdown
+}
 # Runs a command and takes its last line that matches as the key line.
 last() {
     local match=$1 code=0; shift
@@ -343,6 +349,12 @@ step_muse_q8() {
         told+=" $label: $(tail -n 1 "$out/$step.$label.out");"
     done
     key "$told"
+}
+
+# NemoChonk's accuracy with all that the branches changed and RATTLE_TURN=1, against the kept outputs of an earlier check.
+step_turn() {
+    cd "$review" || return
+    last 'texts|FAILED|agree|top' tools/check_turn.sh "$base/Engine/tests/golden/greedy_nemo"
 }
 
 # A step, in its own process.
