@@ -37,7 +37,7 @@ def follow():
                 said.append(user(f'Here is a part of a document:\n\n{text[start:start + 6000]}\n\nGo on with your last answer, and use one thing from this document.'))
             choice, times = ask(said, 500)
             words = choice['message'].get('content') or ''
-            all_text += words
+            all_text += (choice['message'].get('reasoning_content') or '') + words
             said.append(dict(role='assistant', content=words or '(no answer)'))
             print(f'chat {chat} turn {turn}: read {times["prompt_n"]} at {times["prompt_per_second"]:.1f}/s, wrote {times["predicted_n"]} at {times["predicted_per_second"]:.1f}/s', flush=True)
             if turn: speeds.append(times['predicted_per_second']); reads.append(times['prompt_per_second'])

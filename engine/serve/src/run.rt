@@ -69,6 +69,8 @@ pub enum Work {
     Answer(Job),
     /// The start of a chat's next prompt, which is read until something else is asked for.
     Ahead(Ahead),
+    /// How earlier chats began, one after the other, until something else is asked for.
+    Starts(Vec<Vec<u32>>),
     /// Something with the texts that are known. The answer is JSON, or a status and the reason.
     Texts(TextsAsk, Sender<Result<String, (u16, String)>>),
     End,
@@ -488,8 +490,8 @@ fn read_ahead<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<P
     present.engine.show(Vec::new());
     match memory.read_ahead(present, &ahead.tokens, ahead.stays, &ahead.wishes, &comes) {
         Ok((0, _)) => {}
-        Ok((read, left)) => watch::info(&format!("read {read} tokens of the next prompt ahead in {:.2} s, {left} are left", start.elapsed().as_secs_f64())),
-        Err(error) => watch::warn(&format!("the next prompt couldn't be read ahead: {error:?}")),
+        Ok((read, left)) => watch::info(&format!("read {read} tokens ahead in {:.2} s, {left} are left", start.elapsed().as_secs_f64())),
+        Err(error) => watch::warn(&format!("a prompt couldn't be read ahead: {error:?}")),
     }
     came.into_inner()
 }
@@ -546,6 +548,17 @@ pub fn work_with_draft<E: Engine>(
             }
             Work::Ahead(ahead) => {
                 came = read_ahead(&mut present, &mut memory, &ahead, &jobs);
+                watch::rest();
+                relieve(&mut memory, &numbers);
+                let mut numbers = numbers.lock().unwrap();
+                (numbers.kept_bytes, numbers.kept_texts) = (memory.used() as u64, memory.others() as u64);
+                continue;
+            }
+            Work::Starts(all) => {
+                for tokens in all {
+                    came = read_ahead(&mut present, &mut memory, &Ahead { tokens, stays: 0, wishes: Wishes::default() }, &jobs);
+                    if came.is_some() { break; }
+                }
                 watch::rest();
                 relieve(&mut memory, &numbers);
                 let mut numbers = numbers.lock().unwrap();

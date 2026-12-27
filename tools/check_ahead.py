@@ -47,7 +47,7 @@ def run(draft, on):
         else: code = open(ROOT + '/engine/serve/src/lookup.rt').read()
         if code: ask('a name is changed', [user(f'```\n{code}```\nRename the struct `Lookup` to `RunTable` and the variable `text` to `written` everywhere. Give back the whole file, and nothing else.')], 5000, chat_template_kwargs=dict(enable_thinking=False))
         for line in log:
-            if re.search(r'read again|of the next prompt ahead', line): print('   ', line.strip())
+            if re.search(r'read again|tokens ahead', line): print('   ', line.strip())
         return out
     finally: server.terminate(); server.wait()
 for draft in ('model',) if 'AHEAD_ONLY' in os.environ else ('model', 'ngram'):

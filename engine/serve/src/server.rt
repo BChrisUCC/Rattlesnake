@@ -14,7 +14,7 @@ use crate::run::{End, Event, Job, Numbers, Scored, TextsAsk, Times, Work};
 use crate::responses::Story;
 use crate::speaker::{Family, Speaker};
 use crate::watching::{Doing, Noted, Watch, experts};
-use reuse::Wishes;
+use reuse::{Salt, Wishes};
 use sampling::Chance;
 use http::{Head, Read as Request, bytes_of, is_local, is_word, read};
 use std::collections::VecDeque;
@@ -1308,6 +1308,7 @@ fn one(
     if ask.form != Form::Completion {
         constraint.limit_thoughts(&shared.speaker, ask.thoughts.unwrap_or(usize::MAX), ask.thinking, ask.continues, running.now.clone());
         if ask.thoughts.is_none() && !ask.wanted.endless { constraint.leave_room(most, shared.speaker.answer_room); }
+        if ask.wanted.endless { constraint.allow_loops(); }
         if ask.mends { constraint.mend(); }
     }
     let limits = Limits::new(&shared.speaker, ask.wanted.clone(), ask.thinking, ask.continues || ask.form == Form::Completion);
@@ -1498,6 +1499,13 @@ fn one(
         }
     }
     drop(heard);
+    if let (Some(opens), Some(starts)) = (ask.opens.as_ref().filter(|_| is_first && is_timed && ask.wishes.reuses && ask.wishes.salt == Salt::none()), &shared.speaker.starts) {
+        let (opens, starts, speaker) = (opens.clone(), starts.clone(), shared.speaker.clone());
+        // By itself, so that the client doesn't wait for it.
+        let _ = std::thread::Builder::new().spawn(move || {
+            if let Some(Err(reason)) = opens.start(&speaker).map(|tokens| starts.note(tokens)) { watch::warn(&reason); }
+        });
+    }
     if let Some(follows) = ask.follows.as_ref().filter(|_| ahead::is_on() && ask.wishes.reuses && ask.tries == 1) {
         // After a call, the next message is its result, and the thoughts stay.
         if end == End::Finished && is_timed && !saw_tool_call && output.stopped.is_none() {

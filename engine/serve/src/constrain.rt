@@ -42,6 +42,38 @@ const WORDS_FROM: usize = 128;
 /// An answer of fewer tokens than this keeps none for the time after its thoughts.
 const ROOM_FROM: usize = 512;
 
+/// Thoughts that write the same again and again end: at least `LOOPS` copies of up to `LOOP` tokens after each other, and `LOOPED` tokens in all.
+const LOOP: usize = 256;
+const LOOPS: usize = 5;
+const LOOPED: usize = 256;
+
+/// Notices when the same tokens come again and again.
+struct Loops {
+    /// The last `LOOP` tokens in a circle, and how many there were.
+    last: Vec<u32>,
+    count: usize,
+    /// For each length: so many tokens in a row are the same as the one so far before.
+    same: Vec<u32>,
+}
+
+impl Loops {
+    fn new() -> Loops { Loops { last: vec![0; LOOP], count: 0, same: vec![0; LOOP + 1] } }
+
+    /// Takes note of a token of the thoughts. True if they go round in circles.
+    fn see(&mut self, token: u32) -> bool {
+        let mut found = false;
+        for length in 1..=LOOP.min(self.count) {
+            let is_same = self.last[(self.count - length) % LOOP] == token;
+            self.same[length] = if is_same { self.same[length] + 1 } else { 0 };
+            let written = self.same[length] as usize + length;
+            found = found || written >= (LOOPS * length).max(LOOPED);
+        }
+        self.last[self.count % LOOP] = token;
+        self.count += 1;
+        found
+    }
+}
+
 /// Ends the model's thoughts after so many tokens.
 struct Limit {
     speaker: Arc<Speaker>,
@@ -63,6 +95,8 @@ struct Limit {
     now: Arc<AtomicBool>,
     /// Whether an answer that would end inside its thoughts goes on after them. That happens once.
     mends: bool,
+    /// None if the thoughts may repeat themselves.
+    loops: Option<Loops>,
 }
 
 impl Limit {
@@ -81,7 +115,7 @@ impl Limit {
         if most >= WORDS_FROM && speaker.last_words.len() <= most / 2 { words.extend_from_slice(&speaker.last_words); }
         let left = most - words.len();
         words.extend_from_slice(&close);
-        Limit { speaker: speaker.clone(), left, room: usize::MAX, words, thinking, header, ended: 0, at: 0, close, answer, now, mends: false }
+        Limit { speaker: speaker.clone(), left, room: usize::MAX, words, thinking, header, ended: 0, at: 0, close, answer, now, mends: false, loops: Some(Loops::new()) }
     }
 
     /// If the model would end its whole answer with this token while it still thinks: the token that closes the thoughts instead.
@@ -122,12 +156,20 @@ impl Limit {
             } else if let Some(header) = &mut self.header {
                 header.push_str(&String::from_utf8_lossy(speaker.tokenizer.bytes(token)));
             } else if self.thinking {
-                self.left = self.left.saturating_sub(1);
+                self.think(token);
             }
         } else if token == speaker.opens || token == speaker.closes {
             self.thinking = token == speaker.opens;
         } else if self.thinking {
-            self.left = self.left.saturating_sub(1);
+            self.think(token);
+        }
+    }
+
+    fn think(&mut self, token: u32) {
+        self.left = self.left.saturating_sub(1);
+        if self.left > 0 && self.loops.as_mut().is_some_and(|loops| loops.see(token)) {
+            watch::info("the thoughts went round in circles, so they were ended");
+            self.left = 0;
         }
     }
 }
@@ -191,6 +233,9 @@ impl Constraint {
     pub fn limit_thoughts(&mut self, speaker: &Arc<Speaker>, most: usize, thinking: bool, continues: bool, now: Arc<AtomicBool>) {
         self.limit = Some(Limit::new(speaker, most, thinking, continues, now));
     }
+
+    /// Lets thoughts repeat themselves, for an answer that isn't supposed to end.
+    pub fn allow_loops(&mut self) { if let Some(limit) = &mut self.limit { limit.loops = None; } }
 
     /// Thoughts also end early enough to leave room for an answer, of at most `most` tokens with its thoughts. `room` tokens are kept for it, but
     /// no more than a quarter, and none if there are few in all. Only after `limit_thoughts`.

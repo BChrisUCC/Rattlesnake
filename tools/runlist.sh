@@ -42,8 +42,7 @@ marks          50  1h   -
 together-speed 50  4h   -
 keep           50  2h   -
 room           30  2h   -
-muse-q8-gate   30  1h   -
-muse-q8        30  5h   -
+starts         30  1h   -
 turn           50  2h   some_minutes"
 
 # The model files, as the run scripts name them.
@@ -351,30 +350,8 @@ step_room() {
     done
     key "$told"
 }
-# Muse Glimmer with its chat memory in 8 bits: the likeliest tokens and the perplexity against the official code, for the prompts of the gate.
-step_muse_q8_gate() {
-    build "$review" //tests/cards:check
-    [ -d tests/golden/muse_glimmer ] || { key "no golden files"; return 1; }
-    local told='' kv
-    for kv in f32 q8_0; do
-        KV=$kv tools/capped.sh 30G ref/.venv/bin/python tools/check_qwen4.py bazel-bin/tests/cards/check "$M" tests/golden/muse_glimmer "$out/$step.$kv" --final > "$out/$step.$kv.out" 2>&1
-        told+=" $kv: exit $?, $(grep -i -E 'perplexity|top' "$out/$step.$kv.out" | tr '\n' ',' | cut -c1-250);"
-    done
-    key "$told"
-}
-# The same with a long text and the drafter: hidden facts, and the speed. The first run is as the script has it today.
-step_muse_q8() {
-    build "$review" //app:rattlenode
-    local told='' label
-    for label in f32 q8_0 q8_0-draft; do
-        local own=()
-        case $label in q8_0*) own=(--cache-type-k q8_0 --cache-type-v q8_0);; esac
-        case $label in *draft) own+=(--draft model --draft-model "$D" --draft-k 2);; *) own+=(--draft ngram --draft-k 4);; esac
-        tools/capped.sh 30G python3 tools/measure_chats.py details $P "$M" --ctx-size 163840 --batch-size 512 --threads 16 --cores all-fast "${own[@]}" | tee "$out/$step.$label.out" || { key "failed with $label; $told"; return 1; }
-        told+=" $label: $(tail -n 1 "$out/$step.$label.out");"
-    done
-    key "$told"
-}
+# The first answer after a start, with the start of an earlier chat read again and without.
+step_starts() { build "$review" //app:rattlenode; last 'first answer|FAILED' tools/capped.sh 40G python3 tools/check_starts.py $P "$Q" --ctx-size 65536 --batch-size 1024 --threads 8 --cores all-fast; }
 
 # NemoChonk's accuracy with all that the branches changed and RATTLE_TURN=1, against the kept outputs of an earlier check.
 step_turn() {

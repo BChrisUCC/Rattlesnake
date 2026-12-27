@@ -1,0 +1,79 @@
+#![dialect(Rust)]
+//! How the last chats began: their system prompts and tools, as token numbers in a file. After a start of the program the model reads them again
+//! while nobody asks for anything, so that the first answer comes sooner (idea of QEngine).
+
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::Mutex;
+
+/// So many are kept, the last used first.
+const MOST: usize = 3;
+
+/// Shorter ones are read quickly anyway.
+const LEAST: usize = 1024;
+
+pub struct Starts {
+    path: String,
+    /// Of the model, since others have other token numbers.
+    sign: String,
+    kept: Mutex<Vec<Vec<u32>>>,
+}
+
+impl Starts {
+    /// `identity` says which model it is. What another one left is forgotten.
+    pub fn open(path: &str, identity: &str) -> Result<Starts, String> {
+        let hash = identity.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100_0000_01b3));
+        let sign = format!("rattlenode starts 1 {hash:016x}");
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(format!("can't read {path}: {error}")),
+        };
+        let mut lines = text.lines();
+        let mut kept = Vec::new();
+        match lines.next() {
+            None => {}
+            Some(first) if first.starts_with("rattlenode starts ") => {
+                if first == sign {
+                    for line in lines.take(MOST) {
+                        let tokens: Result<Vec<u32>, _> = line.split(' ').map(|word| word.parse::<u32>()).collect();
+                        let Ok(tokens) = tokens else { return Err(format!("{path} is damaged")) };
+                        kept.push(tokens);
+                    }
+                }
+            }
+            Some(_) => return Err(format!("{path} is another kind of file")),
+        }
+        Ok(Starts { path: String::from(path), sign, kept: Mutex::new(kept) })
+    }
+
+    /// Those that fit into `most` tokens and that a model with so many tokens in its vocabulary can read.
+    pub fn all(&self, most: usize, vocabulary: usize) -> Vec<Vec<u32>> {
+        self.kept.lock().unwrap().iter().filter(|own| own.len() < most && own.iter().all(|&token| (token as usize) < vocabulary)).cloned().collect()
+    }
+
+    /// Takes note of how a chat began. One that is mostly the same, such as with another date, takes the place of the older one.
+    pub fn note(&self, tokens: Vec<u32>) -> Result<(), String> {
+        if tokens.len() < LEAST { return Ok(()); }
+        let mut kept = self.kept.lock().unwrap();
+        if kept.first() == Some(&tokens) { return Ok(()); }
+        kept.retain(|own| reuse::common(own, &tokens) * 2 < own.len().max(tokens.len()));
+        kept.insert(0, tokens);
+        kept.truncate(MOST);
+        let mut text = format!("{}\n", self.sign);
+        for own in kept.iter() {
+            let words: Vec<String> = own.iter().map(|token| token.to_string()).collect();
+            text.push_str(&words.join(" "));
+            text.push('\n');
+        }
+        let new = format!("{}.new", self.path);
+        let write = || -> std::io::Result<()> {
+            // Only for the owner, like the chats in files.
+            let _ = std::fs::remove_file(&new);
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
+            file.write_all(text.as_bytes())?;
+            std::fs::rename(&new, &self.path)
+        };
+        write().map_err(|error| format!("can't write {}: {error}", self.path))
+    }
+}
