@@ -115,13 +115,13 @@ def until(what, test, seconds=5):
 class Router:
     """The router with the fake program, in a folder of its own."""
 
-    def __init__(self, home, idle="", key="", settings=SETTINGS, asks="10000"):
+    def __init__(self, home, idle="", key="", settings=SETTINGS, asks="10000", origin=""):
         self.home = tempfile.mkdtemp(dir=home)
         with open(f"{self.home}/model", "w") as file: file.write(FAKE)
         os.chmod(f"{self.home}/model", 0o700)
         with open(f"{self.home}/settings", "w") as file: file.write(settings)
         self.errors = []
-        self.own = subprocess.Popen([f"{BIN}/trial", f"{self.home}/model", f"{self.home}/settings", "0", idle or "0", key], stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=dict(os.environ, RATTLE_ASKS=asks))
+        self.own = subprocess.Popen([f"{BIN}/trial", f"{self.home}/model", f"{self.home}/settings", "0", idle or "0", key, origin], stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=dict(os.environ, RATTLE_ASKS=asks))
         self.port = int(self.own.stderr.readline().rsplit(":", 1)[1])
         threading.Thread(target=lambda: self.errors.extend(self.own.stderr), daemon=True).start()
 
@@ -186,6 +186,9 @@ def check_plain(home):
     check(own.chat("b")[2]["by"] == "b" and own.chat()[2]["by"] == "b", "another model comes, and requests that name none go to it")
     status, _, answer = own.ask("GET", "/props?x=1", heads={"Accept": "text/x", "Origin": f"http://localhost:{own.port}", "X-Api-Key": "mine"})
     check(answer["by"] == "b" and answer["right"] and answer["first"] == "GET /props?x=1 HTTP/1.1" and answer["heads"]["accept"] == "text/x", "requests without a model go to the loaded one")
+    check(own.ask("GET", "/props?model=b")[2]["by"] == "b" and own.ask("GET", "/props?x=1&model=w%61rm")[2]["by"] == "b", "/props of the loaded model by its name")
+    status, _, answer = own.ask("GET", "/props?model=1st")
+    check(status == 503 and "isn't loaded" in answer["error"]["message"], "/props of another model doesn't tell those of the loaded one")
     # Sets.
     got = own.chat("warm", temperature=0.1)[2]["got"]
     check(got == {"temperature": 0.1, "model": "b", "stop": ["x"]}, "a set fills in what is missing")
@@ -262,7 +265,7 @@ def check_orders(home):
     names = own.ask("GET", "/models")[2]["data"]
     check([one["id"] for one in names] == ["a", "first", "1st", "b", "broken", "slow", "endless", "warm"], "all names are listed")
     warm = next(one for one in names if one["id"] == "warm")
-    check(warm["root"] == "b" and warm["max_model_len"] == 8192 and warm["object"] == "model", "a set tells its model")
+    check(warm["root"] == "b" and warm["max_model_len"] == warm["context_length"] == 8192 and warm["object"] == "model", "a set tells its model")
     check(own.ask("POST", "/models/load", {"model": "b"})[2] == {"success": True}, "a model is loaded by order")
     until("it is loaded", lambda: own.states()["b"]["value"] == "loaded")
     check(own.states()["warm"]["value"] == "loaded" and own.states()["slow"]["value"] == "unloaded", "a set has the state of its model")
@@ -386,11 +389,45 @@ def check_key_and_idle(home):
     own.end()
 
 
+def check_origins(home):
+    own = Router(home)
+    for heads in ({"Origin": "tauri://localhost"}, {"Origin": "http://localhost:1"}):
+        for method in ("POST", "OPTIONS"):
+            status, got, _ = own.ask(method, "/v1/chat/completions", {"model": "a"}, heads)
+            check(status == 403 and not any(name.lower().startswith("access-control") for name in got), f"{method} from {heads} without --allow-origin")
+    # The router's own page, for which nothing changes.
+    status, got, _ = own.ask("OPTIONS", "/v1/models", heads={"Origin": f"http://localhost:{own.port}"})
+    check(status == 405 and "Access-Control-Allow-Origin" not in got, "OPTIONS from a page of this server")
+    own.end()
+    own = Router(home, key="secret", origin="tauri://localhost")
+    app, bearer = {"Origin": "tauri://localhost"}, {"Authorization": "Bearer secret"}
+    for name in ("null", "*", "tauri://localhost/", "tauri://localhos", "Tauri://localhost", "tauri://localhost:1", "http://localhost", "http://localhost.evil.example", "tauri://localhost, http://evil.example"):
+        if name == "http://localhost": continue  # It is of this computer, without a port, as before.
+        status, got, _ = own.ask("POST", "/v1/chat/completions", {"model": "a"}, {**bearer, "Origin": name})
+        check(status == 403 and "Access-Control-Allow-Origin" not in got, f"{name} is refused beside an allowed origin")
+    check(own.ask("GET", "/v1/models", heads={**app, **bearer, "Host": "evil.example"})[0] == 403 and own.ask("OPTIONS", "/v1/models", heads={**app, "Host": "evil.example"})[0] == 403, "an allowed origin doesn't open another Host")
+    status, got, _ = own.ask("OPTIONS", "/v1/chat/completions", heads={**app, "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "authorization, content-type"})
+    check(status == 200 and got["Access-Control-Allow-Origin"] == "tauri://localhost" and "POST" in got["Access-Control-Allow-Methods"] and "Authorization" in got["Access-Control-Allow-Headers"], "a question before the request needs no key")
+    status, got, _ = own.ask("GET", "/v1/models", heads=app)
+    check(status == 401 and got["Access-Control-Allow-Origin"] == "tauri://localhost", "without the key, the app can read why it is refused")
+    check(not own.log("start"), "none of this loaded a model")
+    status, got, answer = own.ask("POST", "/v1/chat/completions", {"model": "a"}, {**app, **bearer})
+    check(status == 200 and answer["right"] and got["Access-Control-Allow-Origin"] == "tauri://localhost" and got["Vary"] == "Origin" and got["X-Own"] == "yes", "an answer that is passed on has the headers, and the program never sees the origin")
+    check("Access-Control-Allow-Origin" not in own.ask("POST", "/v1/chat/completions", {"model": "a"}, bearer)[1], "a program without an origin gets the same as ever")
+    # A stream, byte for byte.
+    line, text, body = socket.create_connection(("127.0.0.1", own.port), timeout=5), b"", b'{"model": "a", "events": 3}'
+    line.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: tauri://localhost\r\nAuthorization: Bearer secret\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+    while part := line.recv(1000): text += part
+    first, rest = text.split(b"\r\n", 1)
+    check(first == b"HTTP/1.1 200 OK" and rest.count(b"Access-Control-Allow-Origin: tauri://localhost\r\n") == 1 and rest.endswith(b"Connection: close\r\n\r\ndata: 0\n\ndata: 1\n\ndata: 2\n\n"), "a stream has them too, and is whole")
+    own.end()
+
+
 def main():
     start = time.monotonic()
     subprocess.run([f"{BIN}/settings"], check=True)
     with tempfile.TemporaryDirectory() as home:
-        for part in (check_plain, check_turns, check_orders, check_crashes, check_hanging, check_watching, check_key_and_idle): part(home)
+        for part in (check_plain, check_turns, check_orders, check_crashes, check_hanging, check_watching, check_key_and_idle, check_origins): part(home)
     print(f"{done} checks of the router are right, in {time.monotonic() - start:.1f} s")
 
 

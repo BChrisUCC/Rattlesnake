@@ -8,6 +8,36 @@ const MOST_FILE: usize = 1 << 20;
 const MOST_NAME: usize = 128;
 /// Flags that the router gives itself.
 const OWN: [&str; 5] = ["serve", "host", "port", "api-key-file", "end-with-stdin"];
+const ORIGIN: &str = "allow-origin";
+
+/// Checks a name for `--allow-origin`: the text that a browser or an app sends as its `Origin`, such as `tauri://localhost`. It is compared byte by byte, so
+/// one that no request can have is refused here, with the reason.
+pub fn origin(name: &str) -> Result<String, String> {
+    let wrong = |why: &str| Err(format!("`{}` can't be an origin: {why}", name.chars().take(128).collect::<String>().escape_debug()));
+    if name == "null" { return wrong("any page without a name of its own sends `null`, so it would let in all of them"); }
+    if name.contains('*') { return wrong("there are no wildcards. Give the option once for each origin"); }
+    if name.len() > 256 { return wrong("it is longer than 256 bytes"); }
+    let Some((scheme, rest)) = name.split_once("://") else { return wrong("it has the form SCHEME://HOST or SCHEME://HOST:PORT, such as tauri://localhost") };
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) { return wrong("browsers send it in small letters"); }
+    if !scheme.starts_with(|own: char| own.is_ascii_lowercase()) || !scheme.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'+' | b'-' | b'.')) {
+        return wrong("what stands before `://` isn't a scheme, such as http or tauri");
+    }
+    if rest.contains(['/', '?', '#', '@']) { return wrong("it ends after the host or the port, without a slash or a path"); }
+    // An address of the newer kind has colons itself, and brackets around it.
+    let after = if rest.starts_with('[') { rest.find(']').map_or(rest.len(), |end| end + 1) } else { rest.find(':').unwrap_or(rest.len()) };
+    let (host, port) = rest.split_at(after);
+    let is_host = match host.strip_prefix('[') {
+        Some(own) => own.strip_suffix(']').is_some_and(|own| own.contains(':') && own.bytes().all(|byte| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.'))),
+        None => !host.is_empty() && host.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'_')),
+    };
+    if !is_host { return wrong("what stands behind `://` isn't the name of a host"); }
+    if let Some(digits) = port.strip_prefix(':') {
+        let number = digits.parse::<u16>().ok().filter(|own| *own > 0 && own.to_string() == digits);
+        let Some(number) = number else { return wrong("the port has to be a number from 1 to 65535") };
+        if (scheme, number) == ("http", 80) || (scheme, number) == ("https", 443) { return wrong("browsers leave this port out, since it is the usual one"); }
+    } else if !port.is_empty() { return wrong("only a port can follow the host"); }
+    Ok(String::from(name))
+}
 
 pub struct Settings {
     pub models: Vec<Model>,
@@ -72,6 +102,7 @@ fn take_name(names: &mut BTreeMap<String, usize>, number: usize, name: &str) -> 
 /// A flag for a model's program.
 fn flag(line: &Line) -> Result<(String, String), String> {
     let Line { number, key, value } = line;
+    if key == ORIGIN { return wrong(*number, "`allow-origin` can't be set here, since it counts for all models. It is a flag beside --models"); }
     if OWN.contains(&key.as_str()) { return wrong(*number, &format!("`{key}` can't be set here, since the router chooses it for each model")); }
     // A flag with the comment as a part of its value would be refused much later, and less clearly.
     if value.contains(" #") || value.contains(" ;") || value.contains("\t#") || value.contains("\t;") { return wrong(*number, "a comment needs a line of its own"); }
@@ -159,7 +190,7 @@ pub fn settings(text: &str) -> Result<Settings, String> {
         for line in &section.lines {
             let key = line.key.as_str();
             if key == "base" { continue; }
-            if key == "model" || OWN.contains(&key) { return wrong(line.number, &format!("`{key}` can't be in a set, which only has fields for requests")); }
+            if key == "model" || key == ORIGIN || OWN.contains(&key) { return wrong(line.number, &format!("`{key}` can't be in a set, which only has fields for requests")); }
             let Some(value) = json::parse(line.value.as_bytes()) else {
                 return wrong(line.number, &format!("the value of `{key}` has to be JSON, such as 0.7, true or \"low\" with its quotes"));
             };

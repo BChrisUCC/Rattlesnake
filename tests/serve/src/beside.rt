@@ -1,6 +1,7 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 //! `/v1/embeddings`, `/api/embed` and `/v1/rerank` of a running server, with models that only pretend, so that no card and no file is needed.
+//! Also what else a running server answers without its model: continued answers, /props and allowed origins.
 
 use json::Value;
 use serve::{Embeds, Numbers, Ranks, Speaker, listen};
@@ -57,6 +58,9 @@ fn text(out: &mut Vec<u8>, own: &[u8]) {
     out.extend_from_slice(own);
 }
 
+/// It isn't used, only told.
+const TEMPLATE: &str = "{{ \"a \\ template\" }}\n";
+
 /// The head of a model file with nothing but a vocabulary of single bytes and Qwen4's marks.
 fn head() -> Vec<u8> {
     let marks = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_end|>", "<|endoftext|>", "<|im_start|>"];
@@ -69,8 +73,8 @@ fn head() -> Vec<u8> {
     let mut out = b"GGUF".to_vec();
     out.extend_from_slice(&3u32.to_le_bytes());
     out.extend_from_slice(&0u64.to_le_bytes());
-    out.extend_from_slice(&6u64.to_le_bytes());
-    for (key, own) in [("general.architecture", "qwen4exp"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "qwen4")] {
+    out.extend_from_slice(&7u64.to_le_bytes());
+    for (key, own) in [("general.architecture", "qwen4exp"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "qwen4"), ("tokenizer.chat_template", TEMPLATE)] {
         text(&mut out, key.as_bytes());
         out.extend_from_slice(&8u32.to_le_bytes());
         text(&mut out, own.as_bytes());
@@ -91,7 +95,7 @@ fn head() -> Vec<u8> {
 }
 
 /// Starts a server on a free port. The other end of its line to the engine is left open, though nobody reads it.
-fn start(has_models: bool, keys: Vec<String>) -> u16 {
+fn start(has_models: bool, keys: Vec<String>, origins: &[&str]) -> u16 {
     let head = head();
     let size = head.len() as u64;
     let Ok(file) = gguf::parse(head, size) else { fail("the small model file can't be read") };
@@ -101,22 +105,29 @@ fn start(has_models: bool, keys: Vec<String>) -> u16 {
         speaker.ranks = Some(Arc::new(Mutex::new(Box::new(Digits))));
         (speaker.embeds_name, speaker.ranks_name) = (String::from("letters"), String::from("digits"));
     }
+    let origins = origins.iter().map(|own| String::from(*own)).collect();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (jobs, line) = channel();
     std::mem::forget(line);
-    std::thread::spawn(move || listen(listener, port, Arc::new(speaker), jobs, Arc::new(Mutex::new(Numbers::default())), keys, 0, Arc::new(AtomicBool::new(false)), Duration::from_secs(1), None));
+    std::thread::spawn(move || listen(listener, port, Arc::new(speaker), jobs, Arc::new(Mutex::new(Numbers::default())), keys, origins, 0, Arc::new(AtomicBool::new(false)), Duration::from_secs(1), None));
     port
 }
 
 fn send(port: u16, method: &str, path: &str, more: &str, body: &str) -> (u16, String) {
+    let (status, _, body) = whole(port, method, path, more, body);
+    (status, body)
+}
+
+/// The status, the head and the body of an answer.
+fn whole(port: u16, method: &str, path: &str, more: &str, body: &str) -> (u16, String, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.write_all(format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n{more}\r\n{body}", body.len()).as_bytes()).unwrap();
     let mut all = Vec::new();
     let _ = stream.read_to_end(&mut all);
     let all = String::from_utf8_lossy(&all).into_owned();
     let Some((head, body)) = all.split_once("\r\n\r\n") else { fail(&format!("{path} gave no answer to {body}")) };
-    (head.split(' ').nth(1).and_then(|own| own.parse().ok()).unwrap_or(0), String::from(body))
+    (head.split(' ').nth(1).and_then(|own| own.parse().ok()).unwrap_or(0), String::from(head), String::from(body))
 }
 
 const JSON: &str = "Content-Type: application/json\r\n";
@@ -158,8 +169,83 @@ fn is_near(got: &[f32], want: &[f32]) {
 
 fn vector(tokens: &[u32]) -> Vec<f32> { Letters.embed(&[tokens.to_vec()]).unwrap().swap_remove(0) }
 
+/// The two fields for going on with the last answer. What passes is seen by the next thing that is wrong, since nobody writes an answer here.
+fn continued() {
+    let port = start(false, Vec::new(), &[]);
+    let long = "a".repeat(200);
+    let talk = |last: &str, more: &str| format!("{{\"messages\":[{{\"role\":\"user\",\"content\":\"Hi\"}}{last}]{more}}}");
+    let answer = format!(",{{\"role\":\"assistant\",\"content\":\"{long}\"}}");
+    let user = format!(",{{\"role\":\"user\",\"content\":\"{long}\"}}");
+    let (both, begins) = (",\"continue_final_message\":true,\"add_generation_prompt\":false", ",\"continue_final_message\":false,\"add_generation_prompt\":true");
+    for (last, more, word) in [
+        (&answer, both, "too long"), (&answer, ",\"continue_final_message\":true", "too long"), (&answer, "", "too long"), (&answer, begins, "too long"), (&user, begins, "too long"),
+        (&answer, ",\"continue_final_message\":null,\"add_generation_prompt\":null", "too long"),
+        (&user, both, "role `assistant`"), (&user, ",\"continue_final_message\":true", "role `assistant`"), (&answer, ",\"continue_final_message\":true,\"add_generation_prompt\":true", "can't both be true"),
+        (&answer, ",\"add_generation_prompt\":false", "only goes with"), (&answer, ",\"continue_final_message\":false,\"add_generation_prompt\":false", "only goes with"), (&user, ",\"add_generation_prompt\":false", "only goes with"),
+        (&answer, ",\"continue_final_message\":\"reasoning_content\"", "true or false"),
+    ] { refused(port, "/v1/chat/completions", &talk(last, more), 400, word); }
+    let call = ",{\"role\":\"assistant\",\"content\":\"a\",\"tool_calls\":[{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}";
+    refused(port, "/v1/chat/completions", &talk(call, both), 400, "an answer with text to continue");
+    refused(port, "/v1/completions", "{\"prompt\":\"a\",\"continue_final_message\":true}", 400, "isn't supported here");
+    // The text ends inside the answer, with its last space.
+    let made = good(port, "/apply-template", &talk(",{\"role\":\"assistant\",\"content\":\"One, two, \"}", both));
+    if !at(&made, "prompt").text().unwrap().ends_with(b"One, two, ") { fail(&format!("a continued answer ends with {}", shown(at(&made, "prompt")))); }
+}
+
+/// The template and the abilities in /props. This format is Qwen4's own, which has three levels of thinking.
+fn described() {
+    let (_, told) = send(start(false, Vec::new(), &[]), "GET", "/props", "", "");
+    let own = json::parse(told.as_bytes()).unwrap_or_else(|| fail(&format!("/props isn't JSON: {told}")));
+    if at(&own, "chat_template").text() != Some(TEMPLATE.as_bytes()) { fail(&format!("another template: {}", shown(at(&own, "chat_template")))); }
+    for name in ["string_content", "typed_content", "object_arguments", "system_role", "tools", "tool_calls", "parallel_tool_calls", "preserve_reasoning", "reasoning_effort"] {
+        same(&own, &format!("chat_template_caps.supports_{name}"), "true");
+    }
+    println!("{}", shown(at(&own, "chat_template_caps")));
+}
+
+/// `--allow-origin`: only the very same text passes, and only then an answer has the headers for it.
+fn origins() {
+    let (app, name) = ("Origin: tauri://localhost\r\n", "Access-Control-Allow-Origin: tauri://localhost\r\n");
+    let port = start(true, Vec::new(), &[]);
+    for method in ["GET", "OPTIONS"] {
+        let (status, head, _) = whole(port, method, "/v1/models", app, "");
+        if status != 403 || head.contains("Access-Control") { fail(&format!("{method} without --allow-origin: {head}")); }
+    }
+    let port = start(true, vec![String::from("secret")], &["tauri://localhost", "https://chat.example:8443"]);
+    let key = "Authorization: Bearer secret\r\n";
+    for other in ["null", "*", "tauri://localhost/", "tauri://localhos", "tauri://localhost.example", "TAURI://localhost", "https://chat.example", "http://chat.example:8443", "tauri://localhost https://chat.example:8443"] {
+        let (status, head, _) = whole(port, "GET", "/v1/models", &format!("{key}Origin: {other}\r\n"), "");
+        if status != 403 || head.contains("Access-Control") { fail(&format!("the origin {other}: {head}")); }
+    }
+    let (status, head, body) = whole(port, "OPTIONS", "/v1/chat/completions", &format!("{app}Access-Control-Request-Method: POST\r\n"), "");
+    if status != 200 || !body.is_empty() || !head.contains(name) || !head.contains("Access-Control-Allow-Methods: GET, POST, DELETE\r\n") || !head.contains("Access-Control-Allow-Headers: Authorization, Content-Type") { fail(&format!("before a request: {head}")); }
+    let (status, head, _) = whole(port, "GET", "/v1/models", app, "");
+    if status != 401 || !head.contains(name) { fail(&format!("an allowed origin without the key: {head}")); }
+    let (status, head, _) = whole(port, "POST", "/v1/embeddings", &format!("{key}{app}{JSON}"), "{\"input\":\"a\"}");
+    if status != 200 || !head.contains(name) || !head.contains("Vary: Origin\r\n") || head.contains("Allow-Methods") { fail(&format!("an allowed origin with the key: {head}")); }
+    let (_, head, _) = whole(port, "GET", "/v1/models", &format!("{key}Origin: https://chat.example:8443\r\n"), "");
+    if !head.contains("Access-Control-Allow-Origin: https://chat.example:8443\r\n") { fail(&format!("the second allowed origin: {head}")); }
+    let (status, head, _) = whole(port, "GET", "/v1/models", key, "");
+    if status != 200 || head.contains("Access-Control") { fail(&format!("a program without an origin: {head}")); }
+    // Another name for this computer stays refused, whoever asks.
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.write_all(format!("OPTIONS /v1/models HTTP/1.1\r\nHost: evil.example\r\n{app}\r\n").as_bytes()).unwrap();
+    let mut told = String::new();
+    let _ = stream.read_to_string(&mut told);
+    if !told.starts_with("HTTP/1.1 403 ") || told.contains("Access-Control") { fail(&format!("another Host: {told}")); }
+}
+
 fn main() {
-    let port = start(true, Vec::new());
+    // With files of models: only what /props says of each. Nothing but the first part of a file is read.
+    for path in std::env::args().skip(1) {
+        let file = std::fs::File::open(&path).unwrap_or_else(|_| fail(&format!("{path} can't be opened")));
+        let (size, mut head) = (file.metadata().unwrap().len(), Vec::new());
+        file.take(64 << 20).read_to_end(&mut head).unwrap();
+        let Some(speaker) = gguf::parse(head, size).ok().and_then(|file| Speaker::new(&file, 4096)) else { fail(&format!("{path} isn't understood")) };
+        println!("{}: a template of {} bytes, {}", speaker.name, speaker.template.len(), speaker.abilities());
+    }
+    if std::env::args().len() > 1 { return; }
+    let port = start(true, Vec::new(), &[]);
     let path = "/v1/embeddings";
 
     // Answers, in each form of `input`.
@@ -262,6 +348,8 @@ fn main() {
     let (_, models) = send(port, "GET", "/v1/models", "", "");
     let models = json::parse(models.as_bytes()).unwrap_or_else(|| fail("/v1/models isn't JSON"));
     same(&models, "data.1.id", "\"letters\"");
+    same(&models, "data.0.context_length", "64");
+    same(&models, "data.1.context_length", "10");
     same(&models, "data.1.meta", "{\"n_ctx\":10,\"n_embd\":4}");
     same(&models, "data.2.id", "\"digits\"");
     let (_, metrics) = send(port, "GET", "/metrics", "", "");
@@ -270,7 +358,7 @@ fn main() {
     }
 
     // Keys, and a server without these models.
-    let port = start(false, vec![String::from("secret")]);
+    let port = start(false, vec![String::from("secret")], &[]);
     expect("no key", send(port, "POST", path, JSON, "{\"input\":\"a\"}"), 401, "key");
     let with_key = "Authorization: Bearer secret\r\nContent-Type: application/json\r\n";
     expect("no model", send(port, "POST", path, with_key, "{\"input\":\"a\"}"), 400, "--embeddings FILE");
@@ -278,5 +366,8 @@ fn main() {
     expect("no model", send(port, "POST", "/v1/rerank", with_key, "{}"), 400, "--rerank FILE");
     let (_, models) = send(port, "GET", "/v1/models", with_key, "");
     if json::parse(models.as_bytes()).and_then(|own| at(&own, "data").list().map(|own| own.len())) != Some(1) { fail(&format!("a server without further models lists {models}")); }
-    println!("ok: embeddings and reranking");
+    continued();
+    described();
+    origins();
+    println!("ok: embeddings and reranking, continued answers, /props and allowed origins");
 }

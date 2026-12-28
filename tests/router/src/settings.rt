@@ -2,7 +2,7 @@
 #![dialect(Rust)]
 //! Checks what is read from settings files, and that each mistake is refused with its line. Ends with 0 if all is right.
 
-use router::settings;
+use router::{origin, settings};
 
 const GOOD: &str = "\u{feff}# for all models
 ctx-size = 32768
@@ -28,7 +28,9 @@ model = /models/big.gguf
 ";
 
 /// A file, the line that is wrong, and a word of the message.
-const BAD: [(&str, usize, &str); 32] = [
+const BAD: [(&str, usize, &str); 34] = [
+    ("allow-origin = tauri://localhost\n[a]\nmodel = x", 1, "beside --models"),
+    ("[a]\nmodel = x\n[b]\nbase = a\nallow-origin = \"tauri://localhost\"", 5, "can't be in a set"),
     ("[a]\nmodel = x\n[b]\nalias = c", 3, "neither a model"),
     ("[a]\nmodel = x\n[a]\nmodel = y", 3, "already taken in line 1"),
     ("[a]\nmodel = x\nalias = b, a", 3, "already taken in line 1"),
@@ -93,4 +95,16 @@ fn main() {
     assert!(settings("threads = 1").is_err_and(|what| what.contains("no model")));
     assert!(settings(&format!("[a]\nmodel = x\n#{}", " ".repeat(1 << 20))).is_err_and(|what| what.contains("1 MiB")));
     println!("{} files are right", BAD.len() + 5);
+
+    let good = ["tauri://localhost", "http://tauri.localhost", "http://localhost:3000", "https://chat.example", "http://[::1]:5173", "app://obsidian.md", "chrome-extension://abcdefghijklmnop", "https://a.example:65535", "http://a_b:443"];
+    for name in good { assert!(origin(name).is_ok_and(|own| own == name), "{name} is refused"); }
+    let bad = [
+        ("", "the form"), ("null", "`null`"), ("*", "wildcards"), ("https://*.example", "wildcards"), ("localhost", "the form"), ("localhost:3000", "the form"), ("tauri://localhost/", "slash"), ("http://a/b", "slash"),
+        ("http://a?b", "slash"), ("http://me@a", "slash"), ("Tauri://localhost", "small letters"), ("http://A", "small letters"), ("://a", "scheme"), ("1a://b", "scheme"), (" http://a", "scheme"), ("http://", "host"),
+        ("http://a b", "host"), ("http://a,http://b", "slash"), ("http://a\r\nx", "host"), ("http://ä", "host"), ("http://[::1", "host"), ("http://[]", "host"), ("http://[a]", "host"), ("http://[::1]a", "only a port"), ("http://a:", "port"),
+        ("http://a:0", "port"), ("http://a:080", "port"), ("http://a:65536", "port"), ("http://a:+1", "port"), ("http://a:b", "port"), ("http://a:80", "usual"), ("https://a:443", "usual"),
+    ];
+    for (name, word) in bad { assert!(origin(name).is_err_and(|what| what.contains(word)), "{name:?}: {:?}", origin(name)); }
+    assert!(origin(&format!("http://{}", "a".repeat(250))).is_err_and(|what| what.contains("256")));
+    println!("{} origins are right", good.len() + bad.len() + 1);
 }

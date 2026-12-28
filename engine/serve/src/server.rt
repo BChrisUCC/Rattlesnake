@@ -20,6 +20,7 @@ use sampling::Chance;
 use http::{Head, Read as Request, bytes_of, is_local, is_word, read};
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
+use std::ops::{Deref, DerefMut};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -95,6 +96,8 @@ struct Shared {
     stored: Store,
     /// Keys that a client needs one of. Without any, all programs on this computer may ask.
     keys: Vec<String>,
+    /// The origins of `--allow-origin`, whose pages may ask as those of this computer may.
+    origins: Vec<String>,
     watch: Watch,
     /// Where each request is written down with its prompt and its answer, if the user wants that.
     prompts: Option<Mutex<watch::LogFile>>,
@@ -142,6 +145,28 @@ impl Shared {
     fn retry(&self) -> String { format!("Retry-After: {}\r\n", self.watch.retry(self.waiting())) }
 }
 
+/// A client's connection.
+struct Client {
+    stream: TcpStream,
+    /// More headers for each answer, each with its line's end: those for a page of an allowed origin.
+    crossing: String,
+}
+
+impl Deref for Client {
+    type Target = TcpStream;
+    fn deref(&self) -> &TcpStream { &self.stream }
+}
+
+impl DerefMut for Client {
+    fn deref_mut(&mut self) -> &mut TcpStream { &mut self.stream }
+}
+
+/// The headers that let a page of this origin read an answer. The origin is one of `--allow-origin`, never just what a request says. The router has the same.
+fn crossing(origin: &str) -> String { format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\nAccess-Control-Expose-Headers: X-Request-Id, Request-Id, Retry-After\r\n") }
+
+/// What a browser asks before such a page may send its request: the methods and the headers. `*` doesn't stand for `Authorization`.
+const PREFLIGHT: &str = "Access-Control-Allow-Methods: GET, POST, DELETE\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Api-Key, Anthropic-Version, Anthropic-Beta, *\r\nAccess-Control-Max-Age: 600\r\n";
+
 /// Whether two texts are the same. The time it takes doesn't tell where they differ.
 fn is_same(one: &[u8], other: &[u8]) -> bool {
     one.len() == other.len() && one.iter().zip(other).fold(0u8, |all, (a, b)| all | (a ^ b)) == 0
@@ -149,22 +174,23 @@ fn is_same(one: &[u8], other: &[u8]) -> bool {
 
 /// Takes connections until the program ends.
 #[unconfined]
-pub fn listen(listener: TcpListener, port: u16, speaker: Arc<Speaker>, jobs: Sender<Work>, numbers: Arc<Mutex<Numbers>>, keys: Vec<String>, kept: usize, ending: Arc<AtomicBool>, patience: Duration, prompts: Option<watch::LogFile>) {
+pub fn listen(listener: TcpListener, port: u16, speaker: Arc<Speaker>, jobs: Sender<Work>, numbers: Arc<Mutex<Numbers>>, keys: Vec<String>, origins: Vec<String>, kept: usize, ending: Arc<AtomicBool>, patience: Duration, prompts: Option<watch::LogFile>) {
     let (embeds_most, embeds_width) = speaker.embeds.as_ref().map_or((0, 0), |own| { let own = embed::held(own); (own.most(), own.width()) });
     let ranks_most = speaker.ranks.as_ref().map_or(0, |own| embed::held(own).most());
-    let shared = Arc::new(Shared { running: Mutex::new(Vec::new()), speaker, numbers, port, open: AtomicUsize::new(0), answers: AtomicUsize::new(0), ending, cuts: AtomicBool::new(false), stored: Store::new(kept), keys, watch: Watch::new(), prompts: prompts.map(Mutex::new), embeds_most, embeds_width, ranks_most, beside: Beside::default() });
+    let shared = Arc::new(Shared { running: Mutex::new(Vec::new()), speaker, numbers, port, open: AtomicUsize::new(0), answers: AtomicUsize::new(0), ending, cuts: AtomicBool::new(false), stored: Store::new(kept), keys, origins, watch: Watch::new(), prompts: prompts.map(Mutex::new), embeds_most, embeds_width, ranks_most, beside: Beside::default() });
     let own_shared = shared.clone();
     let _ = std::thread::Builder::new().spawn(move || own_shared.watch.run());
     let (own_shared, own_jobs) = (shared.clone(), jobs.clone());
     let _ = std::thread::Builder::new().spawn(move || end(&own_shared, &own_jobs, patience));
     loop {
-        let Ok((mut stream, _)) = listener.accept() else {
+        let Ok((stream, _)) = listener.accept() else {
             std::thread::sleep(Duration::from_millis(50));
             continue;
         };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
         let _ = stream.set_nodelay(true);
+        let mut stream = Client { stream, crossing: String::new() };
         if shared.open.fetch_add(1, Ordering::SeqCst) >= MOST_CONNECTIONS {
             // Never stall the accept thread on a slow client when overloaded.
             let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
@@ -202,17 +228,17 @@ fn end(shared: &Shared, jobs: &Sender<Work>, patience: Duration) {
 }
 
 #[unconfined]
-fn respond(stream: &mut TcpStream, status: u16, kind: &str, body: &str) -> std::io::Result<()> { respond_as(stream, status, kind, "", body) }
+fn respond(stream: &mut Client, status: u16, kind: &str, body: &str) -> std::io::Result<()> { respond_as(stream, status, kind, "", body) }
 
 /// The number of a request as headers, with the names of OpenAI and Anthropic.
 fn numbered(id: &str) -> String { if id.is_empty() { String::new() } else { format!("X-Request-Id: {id}\r\nRequest-Id: {id}\r\n") } }
 
 #[unconfined]
-fn respond_as(stream: &mut TcpStream, status: u16, kind: &str, id: &str, body: &str) -> std::io::Result<()> { respond_with(stream, status, kind, id, "", body) }
+fn respond_as(stream: &mut Client, status: u16, kind: &str, id: &str, body: &str) -> std::io::Result<()> { respond_with(stream, status, kind, id, "", body) }
 
 /// `more` are whole headers, each with its line's end.
 #[unconfined]
-fn respond_with(stream: &mut TcpStream, status: u16, kind: &str, id: &str, more: &str, body: &str) -> std::io::Result<()> {
+fn respond_with(stream: &mut Client, status: u16, kind: &str, id: &str, more: &str, body: &str) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -229,8 +255,8 @@ fn respond_with(stream: &mut TcpStream, status: u16, kind: &str, id: &str, more:
         _ => "Error",
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\n{}{more}Connection: close\r\n\r\n",
-        body.len(), numbered(id),
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\n{}{}{more}Connection: close\r\n\r\n",
+        body.len(), numbered(id), stream.crossing,
     );
     stream.write_all(head.as_bytes())?;
     stream.write_all(body.as_bytes())
@@ -238,7 +264,7 @@ fn respond_with(stream: &mut TcpStream, status: u16, kind: &str, id: &str, more:
 
 /// The bytes of a request with its whole body, or the status to refuse it with. None if the client went away.
 #[unconfined]
-fn receive(stream: &mut TcpStream) -> Option<Result<(Vec<u8>, Head), u16>> {
+fn receive(stream: &mut Client) -> Option<Result<(Vec<u8>, Head), u16>> {
     let mut bytes = Vec::with_capacity(4096);
     let mut part = [0u8; 4096];
     let start = std::time::Instant::now();
@@ -264,7 +290,7 @@ fn receive(stream: &mut TcpStream) -> Option<Result<(Vec<u8>, Head), u16>> {
 }
 
 #[unconfined]
-fn receive_body(stream: &mut TcpStream, bytes: &mut Vec<u8>, head: &Head) -> bool {
+fn receive_body(stream: &mut Client, bytes: &mut Vec<u8>, head: &Head) -> bool {
     let need = head.body + head.length;
     if bytes.len() >= need {
         return true;
@@ -286,7 +312,7 @@ fn receive_body(stream: &mut TcpStream, bytes: &mut Vec<u8>, head: &Head) -> boo
 }
 
 #[unconfined]
-fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>) -> std::io::Result<()> {
+fn connection(stream: &mut Client, shared: &Arc<Shared>, jobs: &Sender<Work>) -> std::io::Result<()> {
     let refuse = |status: u16, message: &str| (status, failure(Form::Chat, message, false));
     let (status, body) = match receive(stream) {
         None => return Ok(()),
@@ -294,11 +320,13 @@ fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>)
         Some(Ok((mut bytes, head))) => {
             let local = |host: &[u8]| is_local(host, shared.port);
             let host = head.host.map_or(false, |host| local(bytes_of(&bytes, host)));
-            // Only pages from this computer may ask.
-            let origin = head.origin.map_or(true, |origin| {
+            // Only pages from this computer may ask, and those of `--allow-origin`: the very same text, so `null` is never one.
+            let allowed = head.origin.and_then(|origin| shared.origins.iter().find(|own| own.as_bytes() == bytes_of(&bytes, origin))).filter(|_| host);
+            let origin = allowed.is_some() || head.origin.map_or(true, |origin| {
                 let own = bytes_of(&bytes, origin);
                 match own.strip_prefix(b"http://") { Some(host) => local(host), None => false }
             });
+            if let Some(own) = allowed { stream.crossing = crossing(own); }
             let method = String::from_utf8_lossy(bytes_of(&bytes, head.method)).into_owned();
             let path = String::from_utf8_lossy(bytes_of(&bytes, head.path)).into_owned();
             let form = match path.as_str() {
@@ -345,6 +373,9 @@ fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>)
             let may = shared.keys.is_empty() || path == "/health" || is_page || given.is_some_and(|given| shared.keys.iter().fold(false, |found, key| found | is_same(key.as_bytes(), given)));
             if !host || !origin {
                 refuse(403, "only for programs on this computer")
+            } else if allowed.is_some() && method == "OPTIONS" {
+                // Before the key, which a browser doesn't send with this question. It tells nothing but the headers.
+                return respond_with(stream, 200, "text/plain", "", PREFLIGHT, "");
             } else if !may {
                 (401, failure(form.unwrap_or(Form::Chat), "this server needs its API key", false))
             } else if shared.ending.load(Ordering::SeqCst) && method == "POST" && (form.is_some() || beside_ask.is_some()) {
@@ -455,8 +486,8 @@ fn connection(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>)
                     "/openapi.json" => (200, String::from(watch::OPENAPI)),
                     "/metrics" => return respond(stream, 200, "text/plain; version=0.0.4", &(metrics(&shared.numbers) + &beside_metrics(shared) + &shared.watch.metrics())),
                     "/v1/models" => {
-                        // Clients read how long a text may be from one of the last two: vLLM's name for it, and llama.cpp's.
-                        let one = |name: &str, most: usize, more: &str| format!("{{\"id\":{},\"object\":\"model\",\"created\":0,\"owned_by\":\"local\",\"max_model_len\":{most},\"meta\":{{\"n_ctx\":{most}{more}}}}}", quoted(name));
+                        // Clients read how long a text may be from one of the last three: OpenRouter's name for it, vLLM's, and llama.cpp's.
+                        let one = |name: &str, most: usize, more: &str| format!("{{\"id\":{},\"object\":\"model\",\"created\":0,\"owned_by\":\"local\",\"context_length\":{most},\"max_model_len\":{most},\"meta\":{{\"n_ctx\":{most}{more}}}}}", quoted(name));
                         let speaker = &shared.speaker;
                         let mut all: Vec<String> = [&speaker.name].into_iter().chain(&speaker.aliases).map(|name| one(name, speaker.context, "")).collect();
                         if speaker.embeds.is_some() { all.push(one(&speaker.embeds_name, shared.embeds_most, &format!(",\"n_embd\":{}", shared.embeds_width))); }
@@ -488,10 +519,10 @@ fn props(shared: &Shared) -> String {
         more.adaptive_target, more.adaptive_decay, more.mirostat, more.mirostat_tau, more.mirostat_eta,
     );
     format!(
-        "{{\"default_generation_settings\":{{\"n_ctx\":{},\"params\":{params}}},\"total_slots\":1,\"model_alias\":{},\"model_aliases\":[{}],\"architecture\":\"{}\",\"vocabulary\":{},\"modalities\":{{\"vision\":{},\"audio\":false}},\"thinking_can_be_off\":{}}}",
+        "{{\"default_generation_settings\":{{\"n_ctx\":{},\"params\":{params}}},\"total_slots\":1,\"model_alias\":{},\"model_aliases\":[{}],\"architecture\":\"{}\",\"vocabulary\":{},\"modalities\":{{\"vision\":{},\"audio\":false}},\"thinking_can_be_off\":{},\"chat_template\":{},\"chat_template_caps\":{}}}",
         speaker.context, quoted(&speaker.name), aliases.join(","),
         architecture(speaker),
-        speaker.tokenizer.len(), speaker.eyes.is_some(), speaker.family == Family::Qwen4,
+        speaker.tokenizer.len(), speaker.eyes.is_some(), speaker.family == Family::Qwen4, quoted(&speaker.template), speaker.abilities(),
     )
 }
 
@@ -615,7 +646,7 @@ fn beside_metrics(shared: &Shared) -> String {
 
 /// Answers a request for embeddings or for reranking on this thread. The model that writes isn't asked.
 #[unconfined]
-fn beside(stream: &mut TcpStream, shared: &Shared, ask: BesideAsk, body: &[u8]) -> std::io::Result<()> {
+fn beside(stream: &mut Client, shared: &Shared, ask: BesideAsk, body: &[u8]) -> std::io::Result<()> {
     let _busy = Busy::new(&shared.beside.running);
     let speaker = &shared.speaker;
     let (id, _) = numbered_as(shared, if ask == BesideAsk::Rerank { "rerank" } else { "embd" });
@@ -674,7 +705,7 @@ fn asked(query: &[u8]) -> Vec<(String, String)> {
 
 /// Requests about a kept answer: `own` is what follows `/v1/responses/`. None if it was answered already, as a stream.
 #[unconfined]
-fn kept(stream: &mut TcpStream, shared: &Shared, method: &str, own: &str, query: &[(String, String)]) -> std::io::Result<Option<(u16, String)>> {
+fn kept(stream: &mut Client, shared: &Shared, method: &str, own: &str, query: &[(String, String)]) -> std::io::Result<Option<(u16, String)>> {
     let refuse = |status: u16, message: &str| Ok(Some((status, failure(Form::Responses, message, false))));
     let (id, what) = own.split_once('/').unwrap_or((own, ""));
     if !matches!(what, "" | "input_items" | "cancel") { return refuse(404, "nothing here"); }
@@ -703,14 +734,15 @@ fn kept(stream: &mut TcpStream, shared: &Shared, method: &str, own: &str, query:
 }
 
 /// The head of a stream.
-fn stream_head(kind: &str, id: &str) -> String {
-    format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}Connection: close\r\n\r\n", numbered(id))
+fn stream_head(client: &Client, kind: &str, id: &str) -> String {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}{}Connection: close\r\n\r\n", numbered(id), client.crossing)
 }
 
 /// Sends the events of an answer that is written in the background, from a number on, until it ends or the client leaves. The writing goes on then.
 #[unconfined]
-fn follow(stream: &mut TcpStream, entry: &Entry, mut from: usize) -> std::io::Result<()> {
-    stream.write_all(stream_head("text/event-stream", &entry.id).as_bytes())?;
+fn follow(stream: &mut Client, entry: &Entry, mut from: usize) -> std::io::Result<()> {
+    let head = stream_head(stream, "text/event-stream", &entry.id);
+    stream.write_all(head.as_bytes())?;
     let mut spoke = Instant::now();
     loop {
         let (events, is_over) = entry.events(from, Duration::from_millis(LOOKS));
@@ -730,9 +762,9 @@ fn follow(stream: &mut TcpStream, entry: &Entry, mut from: usize) -> std::io::Re
 
 /// Where an answer goes: to the client that waits for it, or into the store.
 enum Goes<'a> {
-    Client(&'a mut TcpStream),
+    Client(&'a mut Client),
     /// A client that speaks Ollama's form.
-    Ollama(&'a mut TcpStream, Turner),
+    Ollama(&'a mut Client, Turner),
     Kept(&'a Entry),
 }
 
@@ -744,8 +776,14 @@ impl Goes<'_> {
     #[unconfined]
     fn head(&mut self, id: &str) -> std::io::Result<()> {
         match self {
-            Goes::Client(stream) => stream.write_all(stream_head("text/event-stream", id).as_bytes()),
-            Goes::Ollama(stream, _) => stream.write_all(stream_head("application/x-ndjson", id).as_bytes()),
+            Goes::Client(stream) => {
+                let head = stream_head(stream, "text/event-stream", id);
+                stream.write_all(head.as_bytes())
+            }
+            Goes::Ollama(stream, _) => {
+                let head = stream_head(stream, "application/x-ndjson", id);
+                stream.write_all(head.as_bytes())
+            }
             Goes::Kept(_) => Ok(()),
         }
     }
@@ -776,7 +814,7 @@ impl Goes<'_> {
 }
 
 #[unconfined]
-fn has_left(stream: &mut TcpStream) -> bool {
+fn has_left(stream: &mut Client) -> bool {
     if stream.set_read_timeout(Some(Duration::from_millis(1))).is_err() {
         return true;
     }
@@ -1205,7 +1243,7 @@ fn numbered_as(shared: &Shared, kind: &str) -> (String, Duration) {
 }
 
 #[unconfined]
-fn answer(stream: &mut TcpStream, shared: &Arc<Shared>, jobs: &Sender<Work>, ask: Ask, sent: Sent) -> std::io::Result<()> {
+fn answer(stream: &mut Client, shared: &Arc<Shared>, jobs: &Sender<Work>, ask: Ask, sent: Sent) -> std::io::Result<()> {
     let (id, now) = numbered_now(shared, ask.form);
     if !ask.keeps.background { return write(Goes::Client(stream), shared, jobs, ask, id, now, sent); }
     if shared.stored.counts().1 >= MOST_BACKGROUND {

@@ -95,10 +95,11 @@ pub fn hangs(port: u16) -> Option<bool> {
 
 fn is_nothing_yet(kind: ErrorKind) -> bool { matches!(kind, ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) }
 
-/// Sends a request to the program at this port, and gives the answer to the client as it comes. `bytes` are the client's head and the body.
+/// Sends a request to the program at this port, and gives the answer to the client as it comes. `bytes` are the client's head and the body, and
+/// `more` whole headers that the answer gets behind its first line, since the program knows nothing of the client's origin.
 /// Returning closes the connection, which stops the model.
 #[unconfined]
-pub fn pass_on(client: &mut TcpStream, port: u16, key: &str, bytes: &[u8], head: &Head) -> Passed {
+pub fn pass_on(client: &mut TcpStream, port: u16, key: &str, bytes: &[u8], head: &Head, more: &str) -> Passed {
     let body = bytes.get(head.body..).unwrap_or(&[]);
     let Ok(mut program) = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(5)) else { return Passed::NotReached };
     let _ = program.set_nodelay(true);
@@ -107,12 +108,21 @@ pub fn pass_on(client: &mut TcpStream, port: u16, key: &str, bytes: &[u8], head:
     // It may refuse a request before it has read it all. Then its answer counts, so an error here is none yet.
     let _ = program.write_all(&head_for(bytes, head, port, key, body.len())).and_then(|_| program.write_all(body));
     let (mut part, mut told, mut looked) = (vec![0u8; 1 << 16], false, Instant::now());
+    // The answer until its first line is whole.
+    let mut start = Vec::new();
     loop {
         if looked.elapsed() >= looks() {
             if has_left(client) { return Passed::Left; }
             looked = Instant::now();
         }
         match program.read(&mut part) {
+            Ok(count) if count > 0 && !told && !more.is_empty() => {
+                start.extend_from_slice(&part[..count]);
+                let Some(end) = start.windows(2).position(|own| own == b"\r\n") else { continue };
+                told = true;
+                let (first, rest) = start.split_at(end + 2);
+                if client.write_all(&[first, more.as_bytes(), rest].concat()).is_err() { return Passed::Left; }
+            }
             Ok(count) if count > 0 => {
                 told = true;
                 if client.write_all(&part[..count]).is_err() { return Passed::Left; }

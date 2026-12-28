@@ -88,6 +88,7 @@ Newer options:
 | `--mmproj FILE`, `--mmproj-device auto\|cpu\|N`, `--image-max-tokens N` (576), `--image FILE` | Pictures (below) |
 | `--chat-template FILE\|own` | Writes chats with a Jinja template instead of the built-in one (below) |
 | `--embeddings FILE`, `--rerank FILE`, `--embeddings-max-tokens N` (4096) | With `--serve`: a second model that turns texts into vectors, one that ranks documents, and the longest text for the two (below) |
+| `--allow-origin NAME` | Lets pages and apps in that send exactly this `Origin`, such as `tauri://localhost` for Jan. Can be given several times, none by default. Read `SECURITY.md` first |
 | `RATTLENODE_API_KEY` (in the environment) | A key that clients have to send, beside those of `--api-key-file` |
 
 `--cores all-fast|fast|any` says where the threads may run. `--cache-type-k` and `--cache-type-v` choose how the cards keep
@@ -176,8 +177,8 @@ It listens on `http://127.0.0.1:8080`, only for programs on this computer. With 
 | `GET /chats`, `DELETE /chats/NAME` | The saved chats, both with `?cache_salt=` for a client's own |
 | `POST /api/chat`, `/api/generate`, `/api/embed`, `/api/show`, `GET /api/tags`, `/api/ps`, `/api/version` | Ollama's form (below) |
 | `POST /v1/chat/completions/control` | `{"action": "reasoning_end", "id": ID}` ends the thoughts of a running answer |
-| `POST /apply-template`, `GET /props`, `/slots` | The finished prompt, facts about the server, and the running requests |
-| `GET /v1/models`, `/health`, `/metrics` | `/metrics` is in Prometheus' form |
+| `POST /apply-template`, `GET /props`, `/slots` | The finished prompt, facts about the server with the chat template and what it can do (`chat_template_caps`), and the running requests |
+| `GET /v1/models`, `/health`, `/metrics` | The models with the length of a text (`context_length`), and `/metrics` in Prometheus' form |
 | `GET /`, `/page` | A page to look at in a browser, see below |
 | `GET /numbers`, `/experts` | What that page shows, as JSON |
 | `GET /openapi.json` | All paths and the fields of requests, in OpenAPI's form |
@@ -201,6 +202,7 @@ NemoChonk and Muse Glimmer can't stop thinking. A request to turn it off is refu
 `--chat-template FILE` writes chats with the Jinja template in FILE instead of the built-in one, and `--chat-template own` with the one in the model's file.
 It works with the three model families only, and answers and tool calls are still read in the family's form. So a template has to keep that form for them.
 - Only the template's own marks become control tokens. Text from messages, tools and `chat_template_kwargs` can't.
+- An answer as the last message is continued. `continue_final_message: true` with `add_generation_prompt: false`, as Unsloth Studio and Open WebUI send them, says the same.
 - `chat_template_kwargs` can set any further variable of the template. It can't set `messages`, `tools`, `add_generation_prompt`, `enable_thinking`, `reasoning_effort` or `preserve_thinking`
   this way, which the server fills itself (from the request's usual fields), nor any name that ends in `_token`, since such a text would count as the template's.
 - `strftime_now` gives UTC. A template that raises an exception gives status 400 with its text.
@@ -270,7 +272,7 @@ max_tokens = 200
 rattlenode --models models.ini --unload-after 600
 curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{"model": "brief", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
-Only `--host`, `--port`, `--api-key-file`, `--end-with-stdin`, `--unload-after`, `--log-level`, `--log-file` and `--crash-folder` go with `--models`. A request loads the model that it names. One model is loaded at a time,
+Only `--host`, `--port`, `--api-key-file`, `--allow-origin`, `--end-with-stdin`, `--unload-after`, `--log-level`, `--log-file` and `--crash-folder` go with `--models`. A request loads the model that it names. One model is loaded at a time,
 each in a program of its own, so that everything it took is free when it ends. Requests wait in one line, and a change waits until the running answers are finished.
 `GET /models` shows the states, and `POST /models/load` and `/models/unload` (`{"model": "muse"}`) change them.
 
