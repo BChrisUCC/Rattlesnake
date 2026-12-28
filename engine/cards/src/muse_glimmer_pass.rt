@@ -33,11 +33,13 @@ use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Packs Q8_0 rows into split format (all int8 weights first, then all fp16 scales) for GPU Tensor Cores.
-/// Parallelizes across 4 threads for matrices >= 16 MiB.
+/// `gpu::split`, with 2 threads for matrices of 16 MiB and more.
 #[unconfined]
-fn split_q8_0(bytes: &[u8], blocks: usize) -> Option<Vec<u8>> {
-    let row = blocks * 34;
+fn split_wide(quant: Quant, bytes: &[u8], columns: usize) -> Option<Vec<u8>> {
+    let (head, body) = gpu::halves(quant, columns)?;
+    let size = head + body;
+    let blocks = columns / quant.block_len() as usize;
+    let row = blocks * size;
     if row == 0 || bytes.len() % row != 0 {
         return None;
     }
@@ -45,10 +47,10 @@ fn split_q8_0(bytes: &[u8], blocks: usize) -> Option<Vec<u8>> {
     let mut out = vec![0u8; bytes.len()];
     let split_chunk = |src_chunk: &[u8], dst_chunk: &mut [u8]| {
         for (src, dst) in src_chunk.chunks_exact(row).zip(dst_chunk.chunks_exact_mut(row)) {
-            let (nums, scales) = dst.split_at_mut(blocks * 32);
-            for (i, blk) in src.chunks_exact(34).enumerate() {
-                scales[2 * i..2 * i + 2].copy_from_slice(&blk[0..2]);
-                nums[32 * i..32 * i + 32].copy_from_slice(&blk[2..34]);
+            let (nums, scales) = dst.split_at_mut(blocks * body);
+            for (i, blk) in src.chunks_exact(size).enumerate() {
+                scales[head * i..head * i + head].copy_from_slice(&blk[..head]);
+                nums[body * i..body * i + body].copy_from_slice(&blk[head..]);
             }
         }
     };
@@ -84,7 +86,7 @@ struct StagedGpuBlock {
 #[unconfined]
 pub(crate) fn stage_matrix(files: &Files, name: &str, cols: usize, rows: usize) -> Result<StagedMatrix, CardError> {
     let (quant, mut bytes) = files.packed(name, cols, rows, 1)?;
-    let split = if quant == Quant::Q8_0 { split_q8_0(&bytes, cols / 32) } else { None };
+    let split = split_wide(quant, &bytes, cols);
     let is_split = split.is_some();
     if let Some(s) = split {
         bytes = s;

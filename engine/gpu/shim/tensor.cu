@@ -4,6 +4,7 @@
 // written as whole numbers of 24 bits with one scale, and their three bytes are multiplied one after another. So only the 24 bits
 // round, about as FP32 does, and the sums of the runs, which are FP32.
 #include "formats.h"
+#include "halves.h"
 #include "lanes.h"
 #include "pairs.h"
 #include "shim.h"
@@ -545,6 +546,42 @@ cudaError_t tensor_multiply_halves(bool brain, const uint8_t *weights, uint64_t 
         else tensor_halves<false, WARPS, EIGHTS><<<grid, 32 * WARPS>>>(weights, columns / 16, rows, x, y, count); \
     }
     if (count > 32) START(4, 8) else START(4, 4)
+#undef START
+    return cudaGetLastError();
+}
+
+// Split NVFP4, with the method of halves.h. A block has 8 warps with 16 rows each.
+template <int EIGHTS>
+__global__ void tensor_nvfp4(const uint8_t *__restrict__ weights, int blocks, int rows, const float *__restrict__ x, float *__restrict__ y, int count) {
+#if HALVES_TENSOR
+    __shared__ HalfStrip<EIGHTS> strip;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, group = lane / 4, own = lane % 4;
+    const int first = blockIdx.y * 8 * EIGHTS, row = (blockIdx.x * 8 + warp) * 16 + group, columns = blocks * 64;
+    const size_t size = (size_t)blocks * 36;
+    // Rows past the end repeat the last one, and their results are dropped.
+    const uint8_t *upper = weights + min(row, rows - 1) * size, *lower = weights + min(row + 8, rows - 1) * size;
+    float sums[EIGHTS][4] = {};
+    for (int part = 0; part < columns / 128; part++) {
+        load_halves<Nv16>(strip, x, columns, part * 128, warp, [=](int i) { return first + i < count ? first + i : -1; });
+        __syncthreads();
+        add_halves<Nv16>(strip, upper, lower, blocks, part, sums);
+        __syncthreads();
+    }
+    const float by[2] = {Nv16::last(upper, blocks), Nv16::last(lower, blocks)};
+    #pragma unroll
+    for (int e = 0; e < EIGHTS; e++)
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const int vector = first + 8 * e + 2 * own + i % 2, to = i < 2 ? row : row + 8;
+            if (vector < count && to < rows) y[(size_t)vector * rows + to] = sums[e][i] * by[i / 2];
+        }
+#endif
+}
+
+cudaError_t tensor_multiply_nvfp4(const uint8_t *weights, uint64_t blocks, uint64_t rows, const float *x, float *y, uint64_t count) {
+    const uint32_t across = (rows + 127) / 128;
+#define START(EIGHTS) tensor_nvfp4<EIGHTS><<<dim3(across, (count + 8 * EIGHTS - 1) / (8 * EIGHTS)), 256>>>(weights, blocks, rows, x, y, count)
+    if (count > 32) START(8); else if (count > 16) START(4); else if (count > 8) START(2); else START(1);
 #undef START
     return cudaGetLastError();
 }

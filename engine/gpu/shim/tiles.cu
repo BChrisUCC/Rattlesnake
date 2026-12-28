@@ -25,6 +25,7 @@ __global__ void tile_product(const uint8_t *weights, int blocks, int rows, const
 // `load` only loads, and `unpack` gives the same floats as the format's own `unpack`.
 struct Q4Strip {
     static constexpr int size = 144, len = 256, starts = 16;
+    static constexpr bool CARRIES = false;
     uint4 head;
     uint2 q[2];
     __device__ __forceinline__ void load(const uint8_t *row, int, int strip, int piece) {
@@ -57,6 +58,7 @@ struct Q4Strip {
 
 struct Q8Strip {
     static constexpr int size = 34, len = 32, starts = 8;
+    static constexpr bool CARRIES = false;
     uint2 q[4];
     uint32_t halves;
     __device__ __forceinline__ void load(const uint8_t *row, int blocks, int strip, int piece) {
@@ -70,6 +72,38 @@ struct Q8Strip {
         for (int k = 0; k < 4; k++)
             #pragma unroll
             for (int j = 0; j < 8; j++) w[8 * (piece + 2 * k) + j][row] = scale[k / 2] * (float)(int8_t)((j < 4 ? q[k].x : q[k].y) >> (8 * (j % 4)));
+    }
+};
+
+// All of the thread's columns are the lower halves of 32 bytes if `piece` is 0, and the upper ones if it is 1. The scale of the matrix comes in at the end.
+struct NvStrip {
+    static constexpr int size = 36, len = 64, starts = 16;
+    static constexpr bool CARRIES = true;
+    uint4 q[2];
+    uint32_t scales;
+    __device__ __forceinline__ void load(const uint8_t *row, int blocks, int strip, int) {
+        q[0] = ((const uint4 *)row)[2 * strip];
+        q[1] = ((const uint4 *)row)[2 * strip + 1];
+        scales = ((const uint32_t *)(row + blocks * 32))[strip];
+    }
+    __device__ __forceinline__ void unpack(int, int piece, int row, float (*w)[TILE_ROWS]) const {
+        const uint32_t words[8] = {q[0].x, q[0].y, q[0].z, q[0].w, q[1].x, q[1].y, q[1].z, q[1].w};
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const float by = __uint_as_float(((scales >> (8 * k)) & 127) << 20) * 0x1p124f, less = -1.5f * by;
+            #pragma unroll
+            for (int e = 0; e < 2; e++) {
+                const uint32_t word = words[2 * k + e], other = word ^ 0x88888888u;
+                #pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    // As in `Reader<MXFP4>`.
+                    const uint32_t four = prmt(0xccc8c4c0u, 0xf0e0d8d0u, h ? word >> 16 : word) & prmt(0xb4b8bcc0u, 0x90a0a8b0u, h ? other >> 16 : other);
+                    const int at = 8 * (piece + 2 * k) + 4 * e + 2 * h;
+                    w[at][row] = fmaf(by, placed(four, piece), less);
+                    w[at + 1][row] = fmaf(by, placed(four, 2 + piece), less);
+                }
+            }
+        }
     }
 };
 
@@ -127,6 +161,14 @@ __global__ void ahead_tiles(const uint8_t *__restrict__ weights, int blocks, int
         }
         __syncthreads();
     }
+    if (Part::CARRIES) {
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            const float by = carried(weights + (size_t)min(first_row + 4 * mine + r, rows - 1) * blocks * Part::size + blocks * 32, 4);
+            #pragma unroll
+            for (int i = 0; i < 8; i++) sums[r][i] *= by;
+        }
+    }
     #pragma unroll
     for (int r = 0; r < 4; r++)
         #pragma unroll
@@ -153,6 +195,7 @@ uint32_t tile_multiply(const uint8_t *weights, const Packed *it, const float *x,
     if (!has_tensor(device)) {
 #define AHEAD(Part) return ahead_tiles<Part><<<dim3(across, (count + 63) / 64), 128>>>(weights, it->blocks, it->rows, x, y, count), cudaGetLastError()
         if (it->format == 12 && fits_ahead<Q4Strip>(weights, it)) AHEAD(Q4Strip);
+        if (it->format == 140 && it->blocks >= 8 && fits_ahead<NvStrip>(weights, it)) AHEAD(NvStrip);
         // For up to 32 vectors `tile_product` takes 25 to 26% less time with Q8_0, since half of the tile would be empty here.
         if (it->format == 108 && count > 32 && fits_ahead<Q8Strip>(weights, it)) AHEAD(Q8Strip);
 #undef AHEAD

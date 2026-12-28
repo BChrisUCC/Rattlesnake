@@ -6,7 +6,7 @@
 //! `rows speed TYPE ROW BYTES X SECONDS`: times products with a matrix of 256 MB that repeats BYTES.
 
 use gguf::Quant;
-use gpu::{Buffer, Matrix, split, wait};
+use gpu::{Buffer, Matrix, halves, split, wait};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -24,11 +24,11 @@ fn filled(device: i32, bytes: &[u8]) -> Buffer {
     buffer
 }
 
-/// Q8_0 is stored split if the variable SPLIT is set.
+/// Q8_0 and NVFP4 are stored split if the variable SPLIT is set.
 #[unconfined]
 fn placed(device: i32, quant: Quant, bytes: &[u8], row: usize, rows: usize) -> Option<Matrix> {
-    if quant == Quant::Q8_0 && std::env::var("SPLIT").is_ok() {
-        let bytes = split(bytes, row / 32)?;
+    if halves(quant, row).is_some() && std::env::var("SPLIT").is_ok() {
+        let bytes = split(quant, bytes, row)?;
         return Matrix::new(Arc::new(filled(device, &bytes)), 0, quant, row as u64, rows as u64)?.is_split();
     }
     Matrix::new(Arc::new(filled(device, bytes)), 0, quant, row as u64, rows as u64)
@@ -49,6 +49,11 @@ fn main() {
     let mut bytes = std::fs::read(&args[4]).unwrap();
     let x = floats(&std::fs::read(&args[5]).unwrap());
     let size = row * quant.block_size() as usize / quant.block_len() as usize;
+    if quant == Quant::Nvfp4 {
+        // The scale of the matrix, which its file has in another tensor.
+        let scale: f32 = std::env::var("SCALE").map_or(1.0, |text| text.parse().unwrap());
+        assert!(bytes.chunks_exact_mut(size).all(|row| kernels::carry_scale(row, scale)));
+    }
     if args[1] == "check" {
         let rows = bytes.len() / size;
         let matrix = placed(device, quant, &bytes, row, rows);
@@ -92,8 +97,8 @@ fn main() {
     while bytes.len() < 256 << 20 { bytes.extend_from_slice(&own); }
     // The variable ROWS cuts the bytes into matrices of so many rows, which take turns, so that the card's cache doesn't have them.
     let rows = std::env::var("ROWS").map_or(bytes.len() / size, |text| text.parse().unwrap());
-    let is_split = quant == Quant::Q8_0 && std::env::var("SPLIT").is_ok();
-    let buffer = Arc::new(filled(device, &if is_split { split(&bytes, row / 32).unwrap() } else { bytes.clone() }));
+    let is_split = halves(quant, row).is_some() && std::env::var("SPLIT").is_ok();
+    let buffer = Arc::new(filled(device, &if is_split { split(quant, &bytes, row).unwrap() } else { bytes.clone() }));
     let matrices: Vec<Matrix> = (0..bytes.len() / size / rows).map(|which| {
         let matrix = Matrix::new(buffer.clone(), (which * rows * size) as u64, quant, row as u64, rows as u64).unwrap();
         if is_split { matrix.is_split().unwrap() } else { matrix }

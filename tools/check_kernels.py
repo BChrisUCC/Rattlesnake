@@ -45,20 +45,25 @@ FORMATS = {
 sys.path.insert(0, '/mnt/Stuff/llama.cpp/gguf-py')
 import gguf
 def theirs_of(name): return lambda b: gguf.quants.dequantize(b, gguf.GGMLQuantizationType[name]).reshape(-1)
-for _name in ('Q4_0', 'Q4_1', 'Q5_0', 'Q5_1', 'Q2_K', 'Q3_K', 'IQ2_XXS', 'IQ2_XS', 'IQ3_XXS', 'IQ1_S', 'IQ2_S', 'IQ3_S', 'IQ1_M'):
+for _name in ('Q4_0', 'Q4_1', 'Q5_0', 'Q5_1', 'Q2_K', 'Q3_K', 'IQ2_XXS', 'IQ2_XS', 'IQ3_XXS', 'IQ1_S', 'IQ2_S', 'IQ3_S', 'IQ1_M', 'NVFP4'):
     _kind = gguf.GGMLQuantizationType[_name]; FORMATS[_name] = (int(_kind), *gguf.GGML_QUANT_SIZES[_kind], theirs_of(_name))
 SCALES = {'Q4_0': [0], 'Q4_1': [0, 2], 'Q5_0': [0], 'Q5_1': [0, 2], 'Q2_K': [80, 82], 'Q3_K': [108], 'IQ2_XXS': [0], 'IQ2_XS': [0], 'IQ3_XXS': [0],
     'IQ1_S': [0], 'IQ2_S': [0], 'IQ3_S': [0], 'Q8_0': [0], 'IQ4_NL': [0], 'Q4_K': [0, 2], 'Q5_K': [0, 2], 'Q6_K': [208], 'IQ4_XS': [0], 'F16': range(0, 16, 2)}
+# A matrix of NVFP4 has a scale in another tensor. The programs get it in the variable SCALE.
+SCALE = F(0.0008138)
+def scaled(b, scale):
+    with np.errstate(all='ignore'): return FORMATS['NVFP4'][3](b).astype(F) * F(scale)
 def main():
     program, speed, shards = sys.argv[1], '--speed' in sys.argv, [a for a in sys.argv[2:] if a[:2] != '--']
     eights = '--eights' in sys.argv
     rng = np.random.default_rng(7); failed = 0; tmp = tempfile.mkdtemp(dir='/dev/shm')
     path = lambda n: os.path.join(tmp, n)
-    def run(name, raw, row, label, gate=True):
+    def run(name, raw, row, label, gate=True, scale=SCALE):
         nonlocal failed
         kind, block, size, formula = FORMATS[name]; x = rng.standard_normal(row).astype(F)
         raw.tofile(path('b')); x.tofile(path('x'))
-        done = subprocess.run([program, 'check', str(kind), str(row), path('b'), path('x'), path('o')], capture_output=True, text=True)
+        done = subprocess.run([program, 'check', str(kind), str(row), path('b'), path('x'), path('o')], capture_output=True, text=True, env={**os.environ, 'SCALE': f'{scale:.9g}'})
+        if name == 'NVFP4': formula = lambda b: scaled(b, scale)
         if eights and row % 8:
             ok = done.returncode == 1 and done.stdout.strip() == 'refused'; failed += not ok
             print(f"{'ok' if ok else 'FAILED'}: {label} are refused"); return
@@ -84,6 +89,8 @@ def main():
         # The cards have another kernel for many rows.
         if eights: run(name, np.resize(sane, (1037,) + sane.shape[1:]).reshape(-1), row, f'{name}, 1037 rows')
         if name in ('F16', 'BF16'): raw = np.arange(65536, dtype='<u2').view(np.uint8)
+        if name == 'NVFP4':
+            for scale in (1.0, -3.5e-42, 2e36): run(name, raw.reshape(-1), row, f'{name}, any bytes, scale {scale}', gate=False, scale=F(scale))
         if name == 'MXFP4': raw[..., 0] %= 255   # 255 is NaN by the standard, and ggml reads it as a number
         run(name, raw.reshape(-1), row, f'{name}, every half' if name in ('F16', 'BF16') else f'{name}, any bytes', gate=False)
         if name in ('F32', 'F16', 'BF16'):
@@ -97,12 +104,13 @@ def main():
         from gguf import GGUFReader; from gguf.quants import dequantize
         seen = {}
         for shard in shards:
-            for t in GGUFReader(shard).tensors:
+            tensors = {t.name: t for t in GGUFReader(shard).tensors}
+            for t in tensors.values():
                 name = t.tensor_type.name.removesuffix('_M').removesuffix('_S')
                 if seen.get(name, 0) >= (3 if t.shape[0] > 8 else 6) or name not in FORMATS: continue
                 seen[name] = seen.get(name, 0) + 1
                 kind, block, size, formula = FORMATS[name]; row = int(t.shape[0]); raw = np.asarray(t.data).reshape(-1).view(np.uint8)
-                raw = raw[:raw.size // (t.n_elements // row) * min(512, t.n_elements // row)].copy(); run(name, raw, row, f'{name}, {t.name}')
+                raw = raw[:raw.size // (t.n_elements // row) * min(512, t.n_elements // row)].copy(); scale = tensors[t.name.removesuffix('.weight') + '.scale'].data.reshape(-1)[0] if name == 'NVFP4' else SCALE; run(name, raw, row, f'{name}, {t.name}', scale=scale)
                 if name not in ('F32', 'F16', 'BF16'):
                     theirs = dequantize(raw.reshape(-1, size), t.tensor_type).reshape(-1); same = np.array_equal(theirs, formula(raw.reshape(-1, size)).reshape(-1))
                     failed += not same; print(f"{'ok' if same else 'FAILED'}:   gguf-py's dequantizer gives the same")

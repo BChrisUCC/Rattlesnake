@@ -3,8 +3,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use compute::Matrix;
-use files::{expect_at, expect_in_order, open_gguf, read_exact_at};
-use gguf::{Gguf, Quant, Tensor, check_shards};
+use files::{OpenError, expect_at, expect_in_order, open_gguf, read_exact_at};
+use gguf::{Error, Gguf, Quant, Tensor, check_shards};
 use memory::Budget;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
@@ -20,6 +20,8 @@ pub enum LoadError {
     Missing(String),
     WrongShape(String),
     CantRead(String),
+    /// The tensor with this name has something that this engine can't do. The text goes on after the name.
+    Unfit(String, String),
     /// This block doesn't fit in what is left of the budget. `needs` counts it and all after it.
     TooLarge { block: usize, needs: u64, left: u64 },
 }
@@ -56,13 +58,63 @@ impl Files {
                     files.push(file);
                     headers.push(header);
                 }
+                Err(OpenError::Invalid(Error::UnsupportedQuant(number, kind))) => {
+                    return Err(LoadError::Unfit(path.clone(), format!("has a tensor (number {number}) of type {kind}, which this program can't read")));
+                }
                 Err(_) => return Err(LoadError::CantOpen(path.clone())),
             }
         }
         if headers.is_empty() || check_shards(&headers).is_err() {
             return Err(LoadError::BadShards);
         }
-        Ok(Files { paths: paths.to_vec(), files, headers })
+        let own = Files { paths: paths.to_vec(), files, headers };
+        own.check_scales()?;
+        Ok(own)
+    }
+
+    /// Each matrix of NVFP4 has to have a scale of its own in another tensor, and no other matrix may have one, since nothing would look at it.
+    fn check_scales(&self) -> Result<(), LoadError> {
+        for header in &self.headers {
+            for tensor in header.tensors() {
+                let Some(Ok(name)) = header.bytes_if_in(tensor.name).map(std::str::from_utf8) else { continue };
+                let unfit = |why: &str| Err(LoadError::Unfit(String::from(name), String::from(why)));
+                if tensor.quant == Quant::Nvfp4 {
+                    if tensor.shape[0] < compute::NVFP4_ROW as u64 || tensor.shape[3] != 1 {
+                        return unfit("is a matrix of NVFP4 with fewer than 512 columns, which this program can't read");
+                    }
+                    let scale = self.place(&scale_of(name));
+                    if !scale.is_ok_and(|(_, scale)| scale.quant == Quant::F32 && scale.shape == [tensor.shape[2], 1, 1, 1]) {
+                        return unfit("is a matrix of NVFP4, but its scale is missing. The file has to be made again");
+                    }
+                } else if name.ends_with(".weight") && self.has(&scale_of(name)) {
+                    return unfit("has a scale of its own, which this program only knows for NVFP4");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts the scales of the matrices of NVFP4 from the number `first` on into their rows (`compute::carry_scale`).
+    #[unconfined]
+    fn carry(&self, name: &str, tensor: &Tensor, first: usize, count: usize, bytes: &mut [u8]) -> Option<()> {
+        if tensor.quant != Quant::Nvfp4 {
+            return Some(());
+        }
+        let row = tensor.shape[0] as usize / 64 * 36;
+        let (file, scale) = self.place(&scale_of(name)).ok()?;
+        let mut own = vec![0u8; count * 4];
+        read_exact_at(&self.files[file], &mut own, scale.start + first as u64 * 4).ok()?;
+        if bytes.is_empty() || bytes.len() % (count * row) != 0 {
+            return None;
+        }
+        let size = bytes.len() / count;
+        for (matrix, own) in bytes.chunks_exact_mut(size).zip(own.chunks_exact(4)) {
+            let scale = f32::from_le_bytes([own[0], own[1], own[2], own[3]]);
+            for row in matrix.chunks_exact_mut(row) {
+                if !compute::carry_scale(row, scale) { return None; }
+            }
+        }
+        Some(())
     }
 
     /// The first file's header, which has the tokenizer.
@@ -170,7 +222,8 @@ impl Files {
             return Err(LoadError::WrongShape(String::from(name)));
         }
         let size = tensor.size as usize / count;
-        match self.bytes(file, tensor.start + (number * size) as u64, size, true) {
+        let bytes = self.bytes(file, tensor.start + (number * size) as u64, size, true);
+        match bytes.and_then(|mut bytes| self.carry(name, &tensor, number, 1, &mut bytes).map(|_| bytes)) {
             Some(bytes) => Ok(Matrix::new(tensor.quant, columns, rows, bytes)),
             None => Err(LoadError::CantRead(String::from(name))),
         }
@@ -188,7 +241,8 @@ impl Files {
         if tensor.shape != [columns as u64, rows as u64, count as u64, 1] {
             return Err(LoadError::WrongShape(String::from(name)));
         }
-        match self.bytes(file, tensor.start, tensor.size as usize, stay) {
+        let bytes = self.bytes(file, tensor.start, tensor.size as usize, stay);
+        match bytes.and_then(|mut bytes| self.carry(name, &tensor, 0, count, &mut bytes).map(|_| bytes)) {
             Some(bytes) => Ok((tensor.quant, bytes)),
             None => Err(LoadError::CantRead(String::from(name))),
         }
@@ -221,7 +275,7 @@ impl Files {
     #[unconfined]
     pub fn floats(&self, name: &str, shape: [u64; 4]) -> Result<Vec<f32>, LoadError> {
         let (file, tensor) = self.place(name)?;
-        if tensor.shape != shape {
+        if tensor.shape != shape || tensor.quant == Quant::Nvfp4 {
             return Err(LoadError::WrongShape(String::from(name)));
         }
         let Some(bytes) = self.bytes(file, tensor.start, tensor.size as usize, true) else { return Err(LoadError::CantRead(String::from(name))) };
@@ -286,7 +340,7 @@ impl Files {
         for &row in wanted {
             let start = numbers.len();
             numbers.resize(start + columns, 0.0);
-            if read_exact_at(file, bytes, tensor.start + row * size as u64).is_err() || !compute::decode(tensor.quant, bytes, &mut numbers[start..]) {
+            if read_exact_at(file, bytes, tensor.start + row * size as u64).is_err() || self.carry(name, &tensor, 0, 1, bytes).is_none() || !compute::decode(tensor.quant, bytes, &mut numbers[start..]) {
                 numbers.truncate(original_len);
                 return Err(LoadError::CantRead(String::from(name)));
             }
@@ -296,6 +350,11 @@ impl Files {
         NANOSECONDS.fetch_add(begun.elapsed().as_nanos() as u64, Ordering::Relaxed);
         Ok(())
     }
+}
+
+/// The name of the tensor that has the scale of the matrix with this name.
+fn scale_of(name: &str) -> String {
+    format!("{}.scale", name.strip_suffix(".weight").unwrap_or(name))
 }
 
 /// Is shown the values between the blocks' parts, for tests.

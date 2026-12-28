@@ -528,6 +528,79 @@ __global__ void multiply_q80split_few(const uint8_t *__restrict__ weights, int b
         }
 }
 
+// Split NVFP4 for a few vectors and many rows, with the same bits as one call for each vector. A warp has ROWS rows and 512 columns at a time, and each lane
+// one run of 16 weights, which has a scale byte of its own. A weight's 4 bits go into a float f = 1.5 + weight / 16 as in `Reader<MXFP4>`, so that a run's
+// sum is 16 * scale * (sum(f * x) - 1.5 * sum(x)), and that second sum serves all rows of the warp. The scale of the matrix lies in the highest bits of a row's
+// first 32 scale bytes, one for each lane. A row has to start at a multiple of 16 bytes and have at least 8 blocks. A block has 4 warps.
+template <int ROWS, int VECTORS>
+__global__ void multiply_nvfp4(const uint8_t *__restrict__ weights, int blocks, int rows, const float *__restrict__ x, float *__restrict__ y) {
+    int warp = threadIdx.x / 32, lane = threadIdx.x & 31, row = (blockIdx.x * 4 + warp) * ROWS;
+    if (row >= rows) return;
+    int many = min(rows - row, ROWS), runs = blocks * 4;
+    size_t size = (size_t)blocks * 36, columns = (size_t)blocks * 64;
+    // Rows past the end repeat the last one, and their results are dropped.
+    const uint8_t *own[ROWS];
+    uint32_t tops[ROWS];
+    #pragma unroll
+    for (int k = 0; k < ROWS; k++) { own[k] = weights + (row + min(k, many - 1)) * size; tops[k] = 0; }
+    float sums[ROWS][VECTORS] = {};
+    for (int g = lane; g < runs; g += 32) {
+        float4 in[VECTORS][4];
+        uint2 q[ROWS];
+        uint32_t scales[ROWS];
+        #pragma unroll
+        for (int v = 0; v < VECTORS; v++)
+            #pragma unroll
+            for (int e = 0; e < 4; e++) in[v][e] = ((const float4 *)(x + v * columns))[4 * g + e];
+        #pragma unroll
+        for (int k = 0; k < ROWS; k++) {
+            q[k] = ((const uint2 *)own[k])[g];
+            scales[k] = own[k][blocks * 32 + g];
+            if (g < 32) tops[k] = scales[k];
+        }
+        float less[VECTORS];
+        #pragma unroll
+        for (int v = 0; v < VECTORS; v++) {
+            const float4 *a = in[v];
+            less[v] = -1.5f * ((((a[0].x + a[0].y) + (a[0].z + a[0].w)) + ((a[1].x + a[1].y) + (a[1].z + a[1].w)))
+                             + (((a[2].x + a[2].y) + (a[2].z + a[2].w)) + ((a[3].x + a[3].y) + (a[3].z + a[3].w))));
+        }
+        #pragma unroll
+        for (int k = 0; k < ROWS; k++) {
+            float d[VECTORS];
+            #pragma unroll
+            for (int v = 0; v < VECTORS; v++) d[v] = less[v];
+            #pragma unroll
+            for (int w = 0; w < 2; w++) {
+                uint32_t word = w ? q[k].y : q[k].x, other = word ^ 0x88888888u;
+                #pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    // The weights 4w + 2h, 4w + 2h + 8, 4w + 2h + 1 and 4w + 2h + 9 of the run.
+                    uint32_t four = prmt(0xccc8c4c0u, 0xf0e0d8d0u, h ? word >> 16 : word) & prmt(0xb4b8bcc0u, 0x90a0a8b0u, h ? other >> 16 : other);
+                    float f0 = placed(four, 0), f1 = placed(four, 1), f2 = placed(four, 2), f3 = placed(four, 3);
+                    #pragma unroll
+                    for (int v = 0; v < VECTORS; v++) {
+                        float4 a = in[v][w], b = in[v][w + 2];
+                        d[v] = fmaf(f3, h ? b.w : b.y, fmaf(f2, h ? a.w : a.y, fmaf(f1, h ? b.z : b.x, fmaf(f0, h ? a.z : a.x, d[v]))));
+                    }
+                }
+            }
+            float scale = __uint_as_float((scales[k] & 127) << 20) * 0x1p124f;
+            #pragma unroll
+            for (int v = 0; v < VECTORS; v++) sums[k][v] = fmaf(scale, d[v], sums[k][v]);
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < ROWS; k++) {
+        float by = __uint_as_float(__ballot_sync(0xffffffffu, tops[k] & 128));
+        #pragma unroll
+        for (int v = 0; v < VECTORS; v++) {
+            for (int far = 16; far; far >>= 1) sums[k][v] += __shfl_xor_sync(0xffffffffu, sums[k][v], far);
+            if (!lane && k < many) y[(size_t)v * rows + row + k] = sums[k][v] * by;
+        }
+    }
+}
+
 template <typename Format> __global__ void unpack(const uint8_t *weights, int blocks, float *out) {
     int row = blockIdx.x, columns = blocks * Format::len;
     for (int g = threadIdx.x; g < columns / 8; g += 32)
@@ -544,6 +617,7 @@ cudaError_t tensor_multiply_q4k(const uint8_t *weights, uint64_t blocks, uint64_
 cudaError_t tensor_multiply_runs(uint32_t format, const uint8_t *weights, uint64_t blocks, uint64_t rows, const float *x, float *y, uint64_t count);
 cudaError_t tensor_multiply_halves(bool brain, const uint8_t *weights, uint64_t columns, uint64_t rows, const float *x, float *y, uint64_t count);
 bool has_runs(uint32_t format, uint64_t block_size);
+cudaError_t tensor_multiply_nvfp4(const uint8_t *weights, uint64_t blocks, uint64_t rows, const float *x, float *y, uint64_t count);
 
 template <int ROWS> static cudaError_t few_q80_of(const uint8_t *w, int blocks, int rows, const float *in, float *out, uint64_t count) {
     const int across = (rows + 4 * ROWS - 1) / (4 * ROWS);
@@ -580,6 +654,22 @@ static cudaError_t few_q4k(const uint8_t *w, int blocks, int rows, const float *
     return cudaGetLastError();
 }
 
+// `multiply_nvfp4` in steps of up to 8 vectors.
+static cudaError_t few_nvfp4(const uint8_t *w, int blocks, int rows, const float *in, float *out, uint64_t count, bool tensor) {
+    for (uint64_t at = 0; at < count; at += 8) {
+        const int now = (int)std::min<uint64_t>(count - at, 8);
+        const float *x = in + at * blocks * 64;
+        float *y = out + at * rows;
+#define FEW(V) case V: multiply_nvfp4<4, V><<<(rows + 15) / 16, 128>>>(w, blocks, rows, x, y); break;
+        switch (now) {
+            case 1: if (tensor) multiply_nvfp4<2, 1><<<(rows + 7) / 8, 128>>>(w, blocks, rows, x, y); else multiply_nvfp4<4, 1><<<(rows + 15) / 16, 128>>>(w, blocks, rows, x, y); break;
+            FEW(2) FEW(3) FEW(4) FEW(5) FEW(6) FEW(7) FEW(8)
+        }
+#undef FEW
+    }
+    return cudaGetLastError();
+}
+
 uint32_t shim_multiply(const Allocation *weights, const Packed *it, const Allocation *x, uint64_t x_first,
                        const Allocation *y, uint64_t y_first, uint64_t count) {
     if (x_first % 4) return cudaErrorInvalidValue;
@@ -592,6 +682,11 @@ uint32_t shim_multiply(const Allocation *weights, const Packed *it, const Alloca
     // Tensor Cores are faster from 8 vectors on, and from 5 on for short rows. Without them it goes up to 24, since tiles for 64 vectors are nearly empty then.
     if (aligned_q4k && count > 1 && it->rows > 1024 && (has_tensor(weights->device) ? count < (it->blocks > 16 ? 8 : 5) : count <= 24))
         return few_q4k(w, it->blocks, it->rows, in, out, count, has_tensor(weights->device));
+    if (it->format == 140 && it->block_len == 64 && it->block_size == 36 && it->blocks >= 8 && it->blocks % 4 == 0 && (uintptr_t)w % 16 == 0) {
+        const bool tensor = has_tensor(weights->device);
+        if (tensor && count > 8 && it->rows * count >= 12288) return tensor_multiply_nvfp4(w, it->blocks, it->rows, in, out, count);
+        if (it->rows > 1024 && count <= (tensor ? 8 : 24)) return few_nvfp4(w, it->blocks, it->rows, in, out, count, tensor);
+    }
     // Tensor Cores take 45 to 70% less time than tiles for every format that fits them (tests/gpu:rows speed, 2026-12-24).
     if (count > 4 && it->rows * count >= 12288 && it->block_len == 256 && it->blocks && (uintptr_t)w % 16 == 0 && has_tensor(weights->device) && has_runs(it->format, it->block_size))
         return tensor_multiply_runs(it->format, w, it->blocks, it->rows, in, out, count);

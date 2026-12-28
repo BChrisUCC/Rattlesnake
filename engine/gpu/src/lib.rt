@@ -12,7 +12,7 @@ pub mod nemochonk;
 pub mod sight;
 mod split;
 
-pub use split::split;
+pub use split::{halves, split};
 
 /// What `shim_alloc` made. Nothing else in this crate makes one with a length above 0, and no other crate can, so an
 /// address is always the start of `len` bytes that are still allocated. The proofs take that from TRUST.md.
@@ -593,7 +593,8 @@ impl Matrix {
             Quant::F16 | Quant::Bf16 => (8, 16),
             _ => (quant.block_len() as u64, quant.block_size() as u64),
         };
-        if block_len == 0 || columns % block_len != 0 || rows > 0x7fff_ffff || columns > 0x7fff_ffff {
+        // The first 8 blocks of a row of NVFP4 carry the matrix's scale.
+        if block_len == 0 || columns % block_len != 0 || rows > 0x7fff_ffff || columns > 0x7fff_ffff || (quant == Quant::Nvfp4 && columns < 512) {
             return None;
         }
         // The kernels read whole words, so plain numbers have to lie at multiples of their size.
@@ -627,13 +628,14 @@ impl Matrix {
         Some(Matrix { buffer: self.buffer.clone(), it })
     }
 
-    /// For a matrix of Q8_0 whose bytes went through `split`.
+    /// For a matrix whose bytes went through `split`.
     pub fn is_split(self) -> Option<Matrix> {
         let mut own = self;
-        if own.it.format != 8 || own.it.blocks % 4 != 0 || own.it.at % 8 != 0 {
-            return None;
-        }
-        own.it.format = 108;
+        own.it.format = match own.it.format {
+            8 if own.it.blocks % 4 == 0 && own.it.at % 8 == 0 => 108,
+            40 if own.it.blocks % 4 == 0 && own.it.at % 16 == 0 => 140,
+            _ => return None,
+        };
         Some(own)
     }
 
