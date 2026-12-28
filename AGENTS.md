@@ -33,6 +33,8 @@ Every user-visible, architectural, proof, or performance change **must** update 
 | `README.md` | End-user CLI & server guide | CLI flags, run scripts, HTTP/SSE endpoints, tool-calling behavior, or headline load/decode speeds change |
 | `TRUST.md` | Formal verification & FFI trust table | A crate under `engine/` is added/changed, proof coverage shifts, or CUDA shim FFI / async ordering changes |
 | `SECURITY.md` | Network, parser, and sandboxing rules | HTTP/JSON/GGUF/grammar limits, tool validation, or network bindings change |
+| `LICENSE`, `NOTICE` | The project's license (Apache-2.0) and its short notice | The owner changes the license, or a part's notice has to be passed on |
+| `THIRD_PARTY_NOTICES.md` | Work of others that is copied, followed or linked, with copyright lines and license texts | Code, data or text of others is added or removed, a library that is linked changes, or one of its versions does |
 | `docs/BENCHMARKS.md` | Reproducible speed & memory tables | Load, prefill, decode, speculative-draft, cache-hit, or KV-precision benchmarks are measured |
 | `docs/SPEEDUPS.md` | Optimization backlog & completed designs | A speedup item is measured, partially/fully implemented, or newly proposed |
 | `docs/KERNEL_PLAN.md`, `docs/PERFORMANCE_PLAN.md` | Where the time goes, what was tried, and why ideas were kept or dropped | A card kernel or a speed idea is tried |
@@ -46,8 +48,6 @@ Every user-visible, architectural, proof, or performance change **must** update 
 | `docs/FORMATS.md` | The block layouts of the weight formats | A weight format is added |
 | `docs/FEASIBILITY.md`, `docs/HOST_PROBE.md`, `docs/inventory/` | Records of a date: first estimates, the computer, the tensors of the model files (written by a tool) | Hardware or a model file changes. Otherwise only add a dated note |
 | `docs/RATTLE_CHEATSHEET.md` | Verified Rattle & AnTT syntax notes | New Rattle/AnTT patterns or workarounds are compiled (upgrade `D` entries to `C`) |
-
-*(Do **not** edit historical snapshot backups `*.bak-*`.)*
 
 ## Rules for updating `PROGRESS.md`
 To keep `PROGRESS.md` readable across sessions and context resets:

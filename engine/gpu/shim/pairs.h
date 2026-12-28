@@ -1,6 +1,7 @@
 // Faster unpacking for kernels where 16 threads share a row. Each unpacks two of the runs of 8 weights that `unpack` in formats.h
 // gives to a thread of 32: the two whose numbers differ in the bit PAIR. They lie in the same bytes, so each byte is loaded once.
 // `v` is the run's number without that bit, `start` a multiple of 32. The weights have the same bits as those of `unpack`.
+// The block layouts follow ggml (MIT, the ggml authors), see THIRD_PARTY_NOTICES.md.
 #pragma once
 #include "formats.h"
 

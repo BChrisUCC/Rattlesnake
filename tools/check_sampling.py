@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# The formulas follow llama.cpp (MIT, the ggml authors), see THIRD_PARTY_NOTICES.md.
 """Compares engine/sampling with the logits processors of transformers, its draws with the probabilities, and the settings of `Extra` with
 a reference in Python by the formulas of llama.cpp (src/llama-sampler.cpp and common/sampling.cpp, commit 0e66caddc).
 Usage: ref/.venv/bin/python tools/check_sampling.py CHOOSE_PROGRAM"""

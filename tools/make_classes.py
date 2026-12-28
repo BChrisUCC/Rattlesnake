@@ -24,7 +24,8 @@ for c in range(0x110000):
         ranges[-1][1] = c
     elif name:
         ranges.append([c, c, name])
-lines = ['//! Classes of characters. Written by tools/make_classes.py, so don\'t edit it.', '', 'use crate::split::Class;', '',
+lines = ['//! Classes of characters. Written by tools/make_classes.py, so don\'t edit it.',
+         '//! Data of the Unicode Character Database (Unicode License v3, Unicode, Inc.), see THIRD_PARTY_NOTICES.md.', '', 'use crate::split::Class;', '',
          '/// The first and the last character of each range, in order. All others are `Class::Other`.',
          f'pub const RANGES: [(u32, u32, Class); {len(ranges)}] = [']
 row = '   '

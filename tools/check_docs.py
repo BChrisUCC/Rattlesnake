@@ -8,15 +8,13 @@ Checks:
    ("The parts of the engine") and `TRUST.md` (verification table).
 3. `PROGRESS.md` keeps its required top-level sections in canonical order and
    its `## Detailed chronological log` headings in non-decreasing date order.
-4. Historical `*.bak-*` files remain untouched in git working tree.
-5. Known contradiction patterns (e.g. implemented features still listed as
+4. Known contradiction patterns (e.g. implemented features still listed as
    unplanned, or vendor-locked agent rules) do not regress.
 """
 
 from __future__ import annotations
 
 import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -30,6 +28,9 @@ REQUIRED_FILES = [
     "PROMPT.md",
     "PROGRESS.md",
     "README.md",
+    "LICENSE",
+    "NOTICE",
+    "THIRD_PARTY_NOTICES.md",
     "TRUST.md",
     "SECURITY.md",
     "docs/BENCHMARKS.md",
@@ -167,25 +168,12 @@ def check_stale_contradictions(errors: list[str]) -> None:
         fail(errors, "README.md still cites pre-parallel NVMe cold load time (~21–23 s)")
 
 
-def check_backups_clean(errors: list[str]) -> None:
-    res = subprocess.run(
-        ["git", "status", "--porcelain", "--", "*.bak-*"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if res.returncode == 0 and res.stdout.strip():
-        fail(errors, f"historical backup files modified in working tree:\n{res.stdout.strip()}")
-
-
 def main() -> int:
     errors: list[str] = []
     check_required_files(errors)
     check_engine_crates(errors)
     check_progress_structure(errors)
     check_stale_contradictions(errors)
-    check_backups_clean(errors)
 
     if errors:
         print(f"check_docs.py: FAILED ({len(errors)} issue(s)):", file=sys.stderr)

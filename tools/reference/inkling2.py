@@ -1,3 +1,4 @@
+# GPT-4o's splitting pattern is from tiktoken (MIT, OpenAI and Shantanu Jain), see THIRD_PARTY_NOTICES.md.
 """The reference tokenizer for Muse Glimmer, from the vocabulary and the merges in its GGUF: an independent BPE with GPT-4o's splitting
 pattern. inkling2 has ignore_merges, so a piece that is a whole token stays one. Used by check_tokenizer.py and the golden prompts."""
 import os, sys
