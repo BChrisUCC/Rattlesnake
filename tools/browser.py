@@ -110,7 +110,7 @@ class Tab:
 
     def reload(self): self.do("window.isOld = true"); self.call("Page.reload"); self.until("!window.isOld && document.readyState === 'complete'")
 
-    KEYS = {"Enter": ("Enter", 13, "\r"), "Escape": ("Escape", 27, ""), "Tab": ("Tab", 9, ""), "ArrowDown": ("ArrowDown", 40, ""), "/": ("Slash", 191, "/"), "k": ("KeyK", 75, ""), "O": ("KeyO", 79, "")}
+    KEYS = {"Enter": ("Enter", 13, "\r"), "Escape": ("Escape", 27, ""), "Tab": ("Tab", 9, ""), "ArrowDown": ("ArrowDown", 40, ""), "/": ("Slash", 191, "/"), " ": ("Space", 32, " "), "k": ("KeyK", 75, ""), "O": ("KeyO", 79, "")}
     def key(self, name, ctrl=False, shift=False):
         code, number, text = self.KEYS[name]; own = dict(key=name, code=code, windowsVirtualKeyCode=number, modifiers=2 * ctrl + 8 * shift)
         self.call("Input.dispatchKeyEvent", type="keyDown", **own, **({"text": text} if text and not ctrl else {})); self.call("Input.dispatchKeyEvent", type="keyUp", **own)

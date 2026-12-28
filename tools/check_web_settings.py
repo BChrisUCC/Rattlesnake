@@ -2,7 +2,7 @@
 """check_web_settings.py PROGRAM: the settings behind the page: who may ask, what is refused, saving, starting again in place, and falling back. It makes
 up a tiny model that writes nonsense on the processor, in a folder of its own, so it needs no real model and no card, and changes nothing of the user's.
 Usage: tools/capped.sh 6G python3 tools/check_web_settings.py bazel-bin/app/rattlenode"""
-import http.client, json, os, re, signal, socket, stat, struct, subprocess, sys, tempfile, time
+import http.client, json, os, pty, re, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time
 bad = 0; program = os.path.abspath(sys.argv[1]); root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 def check(name, ok, seen=''):
     global bad; bad += not ok; print(('ok     ' if ok else 'FAILED ') + name + ('' if ok else f': {str(seen)[-900:]}'), flush=True)
@@ -161,6 +161,15 @@ with tempfile.TemporaryDirectory() as home:
         try: ended = server.wait(20)
         except subprocess.TimeoutExpired: ended = None
         check('Ctrl+C after a restart', ended == 0 and not os.path.exists(f'{home}/.local/state/rattlenode/settings-link-{port}'), (ended, log()[-600:]))
+
+        # A person at a terminal sees the link, before and after a restart.
+        near, far = pty.openpty(); server = subprocess.Popen([program, 'serve', 'tiny'], stdin=subprocess.DEVNULL, stdout=far, stderr=far, env={**env, 'TERM': 'xterm'}); os.close(far); screen = []
+        def listen():
+            try:
+                while part := os.read(near, 4096): screen.append(part.decode(errors='replace'))
+            except OSError: pass
+        threading.Thread(target=listen, daemon=True).start(); check('a start in a terminal', up()); code = link()[-32:]; again()
+        check('the terminal shows the link that lets in, also after the restart', until(lambda: ''.join(screen).count(f'Its settings      http://127.0.0.1:{port}/#settings={code}') == 2, 5), ''.join(screen)); server.terminate(); server.wait(20)
 
         # Apps with an origin of their own, and a start with flags.
         at = free(); server = start('-m', f'{home}/models/tiny.gguf', '--serve', '--backend', 'cpu', '--no-warmup', '--ctx-size', '1024', '--port', str(at), '--threads', '2', '--allow-origin', 'https://app.example.com')
