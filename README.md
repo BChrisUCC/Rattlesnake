@@ -26,6 +26,7 @@ The program is `bazel-bin/app/rattlenode`. The build fails if a proof does.
 
 ## Use
 ```sh
+rattlenode                                            # shows which models fit this computer, and starts one
 rattlenode list                                       # the models it knows, and where they are
 rattlenode pull qwen4                                 # gets a model from Hugging Face, 35 GB
 rattlenode run qwen4                                  # talk with a model
