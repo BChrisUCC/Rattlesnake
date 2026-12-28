@@ -1,6 +1,6 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
-//! What the programs tell about themselves: the log, the report of a crash, the terminal of a chat, and the texts of the live page and of the server's description.
+//! What the programs tell about themselves: the log, the report of a crash, the terminal of a chat, and the texts of the page in the browser and of the server's description.
 
 mod crash;
 mod log;
@@ -13,19 +13,26 @@ pub use log::{Level, LogFile, always, debug, error, info, is_on, pass, set_file,
 pub use pulse::{add_bad_scores, bad_scores, beat, hangs, keep_telling, ready, rest};
 pub use turns::{Lasts, Waits, retry_after};
 
-/// The live page. `NONCE` stands where the number of the answer goes, which its styles and its program need to be let through.
-pub const PAGE: &str = include_str!("page.html");
+/// The frame of the page. `NONCE` stands where the number of the answer goes, which its styles and its program need to be let through.
+const PAGE: &str = include_str!("page/page.html");
+const LOOK: &str = include_str!("page/page.css");
+/// Its program, which is one text in the page. Each part uses only what the parts before it have, until the last one starts it.
+const PARTS: [&str; 7] = [
+    include_str!("page/base.js"), include_str!("page/store.js"), include_str!("page/words.js"), include_str!("page/chat.js"), include_str!("page/status.js"),
+    include_str!("page/connect.js"), include_str!("page/frame.js"),
+];
 /// What the servers for one and for several models take and give, as OpenAPI 3.1 has it. tools/check_openapi.py compares it with the code.
 pub const OPENAPI: &str = include_str!("openapi.json");
 
-/// The live page with the headers that go with it: nothing from another address, no program but its own, and in no frame.
+/// The page with the headers that go with it: nothing from another address, no program but its own, no pictures but those that the user added, which
+/// are in the browser's own memory (`blob:`), and in no frame.
 #[unconfined]
 pub fn page() -> std::io::Result<(String, String)> {
     let mut bytes = [0u8; 16];
     std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut bytes)?;
     let nonce: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     let policy = format!(
-        "Content-Security-Policy: default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n"
+        "Content-Security-Policy: default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; img-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n"
     );
-    Ok((policy, PAGE.replace("NONCE", &nonce)))
+    Ok((policy, PAGE.replace("NONCE", &nonce).replace("<<STYLE>>", LOOK).replace("<<SCRIPT>>", &PARTS.concat())))
 }
