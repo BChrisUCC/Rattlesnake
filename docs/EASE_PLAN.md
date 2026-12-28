@@ -57,7 +57,7 @@ All settled as recommended (owner, 2026-12-27).
 | 3.2 | **Tools in Zed, all levels of thinking in Unsloth Studio** | `/props` lacks `chat_template` and `chat_template_caps` | 5 | small. Unsloth then repairs tool calls by the template, so run `check_unsloth.py` after it | R |
 | 3.3 | Cherry Studio and Chatbox know how long a chat may be | `/v1/models` has two other names for it, not `context_length` | 3 | small | R |
 | 3.4 | **Jan** can connect | Refused with 403, since only pages of this computer pass | 3 | small, decision 7 | R |
-| 3.5 | `connect` also for Unsloth Studio, Open WebUI, Jan, Zed, VS Code, Goose and Roo, and a list of tested apps | `setup` knows seven programs, one with a recorded run | 4 | small each | R: the first four |
+| 3.5 (`setup` for Unsloth Studio, Open WebUI, Jan and Zed **done**, `connect` writes for Claude Code) | `connect` also for Unsloth Studio, Open WebUI, Jan, Zed, VS Code, Goose and Roo, and a list of tested apps | `setup` knows seven programs, one with a recorded run | 4 | small each | R: the first four |
 | 3.6 | Open WebUI and others in Docker | A container can't reach the server. On Linux, Docker's `--network host` solves it without a change here | 4 | small: a guide and one test | R |
 | 3.7 | Unsloth Studio with very many tools (`chat_template_kwargs.tools`) | Refused | 2 | medium | U |
 | 3.8 | llama-swap in front | Probably refused: it passes on its own port in `Host` | 2 | small, touches the protection | L |

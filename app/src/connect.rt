@@ -1,0 +1,151 @@
+//! `connect claude-code`: writes the settings with which Claude Code uses this server into its own file, after a copy of it, and takes them back.
+//! Other programs get theirs from `setup` in words, since their files aren't JSON or have comments that would be lost.
+
+use json::Value;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+struct Place {
+    /// Claude Code's own file, that file before, and what was written into it.
+    file: String,
+    before: String,
+    written: String,
+}
+
+#[unconfined]
+fn place() -> Result<Place, String> {
+    let set = |name: &str| std::env::var(name).ok().filter(|own| own.starts_with('/'));
+    let folder = set("CLAUDE_CONFIG_DIR").or_else(|| set("HOME").map(|own| format!("{own}/.claude"))).ok_or("HOME isn't set, so Claude Code's settings can't be found")?;
+    let own = format!("{}/connect", crate::state_folder().ok_or("HOME isn't set, so there is no place for a copy")?);
+    Ok(Place { file: format!("{folder}/settings.json"), before: format!("{own}/claude-code.before"), written: format!("{own}/claude-code.written") })
+}
+
+/// What a file holds, or nothing if it isn't there.
+#[unconfined]
+fn read(path: &str) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(path) {
+        Ok(own) => Ok(Some(own)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{path} can't be read: {error}")),
+    }
+}
+
+/// Writes a file as a whole or not at all. Where it is a link, the file behind it is meant.
+#[unconfined]
+fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let path = std::fs::canonicalize(path).map_or(String::from(path), |own| own.display().to_string());
+    if let Some((folder, _)) = path.rsplit_once('/') { std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder).map_err(|error| format!("{folder} can't be made: {error}"))?; }
+    // As private as it was, and a new one only for this user, since it may hold a key.
+    let mode = std::fs::metadata(&path).map_or(0o600, |own| own.permissions().mode() & 0o777);
+    let new = format!("{path}.rattlesnake-{}", std::process::id());
+    let made = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&new).and_then(|mut own| { own.write_all(bytes)?; own.sync_all() }).and_then(|()| std::fs::rename(&new, &path));
+    made.map_err(|error| { let _ = std::fs::remove_file(&new); format!("{path} can't be written: {error}") })
+}
+
+/// JSON with a line for each entry, as Claude Code writes it itself.
+fn pretty(value: &Value, deep: usize, out: &mut Vec<u8>) {
+    let line = |out: &mut Vec<u8>, deep: usize| { out.push(b'\n'); out.extend(std::iter::repeat(b' ').take(2 * deep)); };
+    match value {
+        Value::List(all) if !all.is_empty() => {
+            out.push(b'[');
+            for (at, own) in all.iter().enumerate() { if at > 0 { out.push(b','); } line(out, deep + 1); pretty(own, deep + 1, out); }
+            line(out, deep);
+            out.push(b']');
+        }
+        Value::Object(all) if !all.is_empty() => {
+            out.push(b'{');
+            for (at, (name, own)) in all.iter().enumerate() {
+                if at > 0 { out.push(b','); }
+                line(out, deep + 1);
+                Value::Text(name.clone()).write(out);
+                out.extend_from_slice(b": ");
+                pretty(own, deep + 1, out);
+            }
+            line(out, deep);
+            out.push(b'}');
+        }
+        other => other.write(out),
+    }
+}
+
+/// The settings from what `setup` prints: its lines `export NAME=VALUE`.
+fn pairs(text: &str, key: Option<&str>) -> Vec<(String, String)> {
+    text.lines().filter_map(|line| line.strip_prefix("export ")?.split_once('=')).map(|own| {
+        let value = if own.1.contains('$') { key.unwrap_or("none") } else { own.1 };
+        (String::from(own.0), String::from(value))
+    }).collect()
+}
+
+fn with(mut whole: Value, pairs: &[(String, String)]) -> Option<Value> {
+    let Value::Object(entries) = &mut whole else { return None };
+    if !entries.iter().any(|own| own.0 == b"env") { entries.push((b"env".to_vec(), Value::Object(Vec::new()))); }
+    // If a name comes twice, the last one counts.
+    let Value::Object(env) = &mut entries.iter_mut().rev().find(|own| own.0 == b"env")?.1 else { return None };
+    for (name, value) in pairs {
+        let value = Value::Text(value.as_bytes().to_vec());
+        match env.iter_mut().rev().find(|own| own.0 == name.as_bytes()) { Some(own) => own.1 = value, None => env.push((name.as_bytes().to_vec(), value)) }
+    }
+    Some(whole)
+}
+
+/// The file without what was written into it, where the user changed it since: values that are still ours become those from before, or go.
+fn without(now: &[u8], written: &[u8], before: &[u8]) -> Option<Vec<u8>> {
+    let env = |bytes: &[u8]| match json::parse(bytes)?.get(b"env")? { Value::Object(own) => Some(own.clone()), _ => None };
+    let (ours, old) = (env(written)?, env(before));
+    let mut whole = json::parse(now)?;
+    let Value::Object(entries) = &mut whole else { return None };
+    if let Some((_, Value::Object(own))) = entries.iter_mut().rev().find(|own| own.0 == b"env") {
+        let was = |name: &[u8]| old.as_ref().and_then(|old| old.iter().rev().find(|own| own.0 == name)).map(|own| own.1.clone());
+        own.retain_mut(|entry| {
+            let is_ours = ours.iter().any(|other| other.0 == entry.0 && other.1 == entry.1);
+            match was(&entry.0) { _ if !is_ours => true, Some(value) => { entry.1 = value; true } None => false }
+        });
+    }
+    if old.is_none() { entries.retain(|own| own.0 != b"env" || !matches!(&own.1, Value::Object(all) if all.is_empty())); }
+    let mut out = Vec::new();
+    pretty(&whole, 0, &mut out);
+    out.push(b'\n');
+    Some(out)
+}
+
+/// Writes them, and says how to go back. `text` is what `setup` prints.
+#[unconfined]
+pub fn connect(text: &str, key: Option<&str>) -> Result<String, String> {
+    let place = place()?;
+    let now = read(&place.file)?;
+    let whole = match &now { Some(own) if !own.trim_ascii().is_empty() => json::parse(own), _ => Some(Value::Object(Vec::new())) };
+    let pairs = pairs(text, key);
+    let new = whole.and_then(|own| with(own, &pairs)).ok_or_else(|| format!("{} isn't JSON as Claude Code writes it, so it stays as it is. `setup claude-code` shows what to put there", place.file))?;
+    let mut bytes = Vec::new();
+    pretty(&new, 0, &mut bytes);
+    bytes.push(b'\n');
+    let old = match (&now, read(&place.written)?, read(&place.before)?) {
+        // Written before by this, and not changed since: then the copy from before is still the right one.
+        (Some(now), Some(written), Some(before)) if *now == written => before,
+        (Some(now), Some(written), Some(before)) => without(now, &written, &before).unwrap_or_else(|| now.clone()),
+        // An empty copy means that there was no file.
+        _ => now.clone().unwrap_or_default(),
+    };
+    write(&place.before, &old)?;
+    write(&place.written, &bytes)?;
+    write(&place.file, &bytes)?;
+    Ok(format!("{} has the settings now, and Claude Code uses this server from its next start on.\n`{} connect --undo claude-code` takes them back.", place.file, crate::own_name()))
+}
+
+#[unconfined]
+pub fn undo() -> Result<String, String> {
+    let place = place()?;
+    let (Some(written), Some(before)) = (read(&place.written)?, read(&place.before)?) else { return Err(String::from("nothing was connected from here")) };
+    let now = read(&place.file)?;
+    let is_same = now.as_deref() == Some(&written[..]);
+    if !is_same {
+        // Changed since, or gone: only what is still ours is taken out.
+        if let Some(now) = &now {
+            let own = without(now, &written, &before).ok_or_else(|| format!("{} was changed and can't be read now, so it stays as it is. The file from before is {}", place.file, place.before))?;
+            write(&place.file, &own)?;
+        }
+    } else if before.is_empty() { std::fs::remove_file(&place.file).map_err(|error| format!("{} can't be taken away: {error}", place.file))?; } else { write(&place.file, &before)?; }
+    let _ = std::fs::remove_file(&place.written);
+    let _ = std::fs::remove_file(&place.before);
+    Ok(if is_same { format!("{} is as it was before", place.file) } else { format!("{} was changed since, so only the server's settings were taken out", place.file) })
+}

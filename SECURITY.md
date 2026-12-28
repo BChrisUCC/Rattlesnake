@@ -67,6 +67,8 @@
   redirects, and with a limit on the size. `HF_ENDPOINT` can name another HTTPS address, or a plain one on this computer. No token is sent, so projects that need a login are refused.
   The three known models have their version, sizes and SHA-256 checksums in the program. For other projects they come from Hugging Face, so they only show a broken download, not a harmful file.
   Paths and checksums from there may only have plain letters, and no part that begins with a dot. A file gets its place after `sha256sum` agreed.
+- **`connect claude-code`** changes one file of another program, `~/.claude/settings.json`, only when it is typed and after four tries with the server. It keeps a copy, writes the file as a whole, and `--undo` gives the same bytes back.
+  A file that isn't plain JSON stays as it is. If `RATTLENODE_API_KEY` is set, the key is written into that file, since Claude Code can't take it from elsewhere there. A new file is only readable for its user.
 - **The settings file** (`~/.config/rattlesnake/settings.ini`) is the user's own, like a shell's: whoever can write it chooses how the program starts. Keys belong in a file of their own (`api-key-file`).
 - **The page** is one text in the program and names no other address. Its `Content-Security-Policy` allows only its own script and style, by a new random
   number each time, and requests only to this server, and pictures only from the browser's own memory (`blob:`), for those that the user added. It writes all it gets as text, never as HTML, and keeps the key only in its own memory.

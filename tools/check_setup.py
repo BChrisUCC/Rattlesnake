@@ -26,6 +26,19 @@ try:
     code, out, err = setup('codex', here); check('Codex gets the length', f'\nmodel_context_window = {most}\n\n[model_providers' in out.replace('# The server only takes tools of the type `function`.\nweb_search = "disabled"\n', ''), out)
     code, out, err = setup('opencode', here); own = json.loads(out.split('\n', 1)[1]); check('opencode gets the length', own['provider']['rattlenode']['models']['default']['limit'] == dict(context=most, output=min(most // 4, 32000)), out)
     for tool in ('claude-code', 'codex', 'opencode'): code, out, err = setup(tool, here, '--check'); check(f'--check for {tool}: {" | ".join(out.splitlines()[1:4])}', code == 0 and len(out.splitlines()) == 5, (out, err))
+    # `connect` and back, in a home of its own: a file with other settings, none, and one that was changed in between.
+    def connect(*args, home): r = subprocess.run([program, 'connect', *args], capture_output=True, text=True, timeout=900, env={'PATH': os.environ['PATH'], 'HOME': home}); return r.returncode, r.stdout + r.stderr
+    home = tempfile.mkdtemp(prefix='connect-'); own_file = f'{home}/.claude/settings.json'; os.mkdir(f'{home}/.claude'); before = '{ "model":"opus","env" :{"A":"1", "ANTHROPIC_MODEL":"mine"},\n\t"big": 12345678901234567890, "text": "\u00e9\\u00e9\\n" }'
+    open(own_file, 'w').write(before); os.chmod(own_file, 0o640)
+    code, out = connect('claude-code', here, home=home); now = json.load(open(own_file)); want = dict(re.findall(r'^export (\w+)=(.*)$', claude, re.M)); check('connect writes all settings, and keeps the others', code == 0 and now['env'] == {'A': '1'} | want and {k: v for k, v in now.items() if k != 'env'} == {k: v for k, v in json.loads(before).items() if k != 'env'} and os.stat(own_file).st_mode & 0o777 == 0o640, (out, now))
+    code, out = connect('claude-code', here, home=home); check('a second time changes nothing', code == 0 and json.load(open(own_file)) == now, out)
+    code, out = connect('--undo', 'claude-code', home=home); check('--undo gives the same bytes', code == 0 and open(own_file).read() == before, out)
+    code, out = connect('--undo', 'claude-code', home=home); check('and only once', code != 0 and open(own_file).read() == before, out)
+    connect('claude-code', here, home=home); own = json.load(open(own_file)); own['theme'] = 'dark'; own['env']['CLAUDE_CODE_SUBAGENT_MODEL'] = 'other'; json.dump(own, open(own_file, 'w'))
+    code, out = connect('claude-code', here, home=home); code, out = connect('--undo', 'claude-code', home=home); own = json.load(open(own_file)); check('what was changed in between stays', code == 0 and own == json.loads(before) | {'theme': 'dark'} | {'env': own['env']} and own['env']['ANTHROPIC_MODEL'] == 'mine' and 'ANTHROPIC_BASE_URL' not in own['env'], (out, own))
+    os.remove(own_file); connect('claude-code', here, home=home); is_there = os.path.exists(own_file) and os.stat(own_file).st_mode & 0o777 == 0o600; code, out = connect('--undo', 'claude-code', home=home); check('without a file before there is none after', is_there and not os.path.exists(own_file), out)
+    open(own_file, 'w').write('{ // mine\n}'); code, out = connect('claude-code', here, home=home); check('a file that cannot be read stays as it is', code != 0 and open(own_file).read() == '{ // mine\n}' and 'panicked' not in out, out)
+    os.remove(own_file); code, out = connect('claude-code', '127.0.0.1:1', home=home); check('without a server nothing is written', code != 0 and not os.path.exists(own_file), out); shutil.rmtree(home)
     # Too long, in the words and the code that coding programs look for.
     text = 'word ' * (most + 100); chat = [dict(role='user', content=text)]
     for path, body in (('/v1/chat/completions', dict(messages=chat)), ('/v1/completions', dict(prompt=text)), ('/v1/responses', dict(input=text)), ('/v1/responses', dict(input=text, stream=True)), ('/v1/messages', dict(messages=chat, max_tokens=9))):

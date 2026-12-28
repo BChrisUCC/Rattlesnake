@@ -3,6 +3,7 @@
 //! `rattlenode`: answers one prompt, or serves OpenAI's and Anthropic's interfaces on this computer.
 
 mod config;
+mod connect;
 mod loading;
 mod pull;
 mod remote;
@@ -45,7 +46,8 @@ Rattlesnake runs language models on this computer.
   rattlenode logs                      what the server told
   rattlenode config                    the settings, and where each comes from
   rattlenode config set NAME VALUE     change one for all later starts
-  rattlenode setup claude-code         the settings with which an app uses the server
+  rattlenode connect claude-code       lets Claude Code use the server, and --undo takes it back
+  rattlenode setup NAME                the settings for another app
   rattlenode doctor                    is this computer ready?
 
 Often used after run and serve:
@@ -83,6 +85,7 @@ rattlenode doctor [MODEL.gguf]                   checks whether this computer is
 rattlenode cards                                 lists the graphics cards
 rattlenode model MODEL.gguf                      describes a model file
 rattlenode check MODEL.gguf                      reads all weights and looks for broken numbers
+rattlenode connect claude-code [ADDRESS [NAME]]  tries the server, and writes its settings into Claude Code's own file, ~/.claude/settings.json. `connect --undo claude-code` takes them back
 rattlenode setup PROGRAM [ADDRESS [NAME]]        prints the settings with which a coding program uses the server. The longest text comes from
                                                  the server if it runs, or from --ctx-size N. With --check, it tries the server instead:
                                                  a question, a call of a tool and a stream, in the form that the program uses
@@ -605,8 +608,11 @@ fn broken(reason: &str) -> ! {
 /// `setup PROGRAM [ADDRESS [NAME]] [--ctx-size N] [--check]`. The length of a text comes from the server, if it runs.
 #[unconfined]
 fn set_up(words: &[String]) -> Result<String, String> {
+    // `connect` writes for one program, and only after that program's file was copied.
+    let connects = words[0] == "connect";
+    if connects && words[1..] == ["--undo", "claude-code"] { return connect::undo(); }
     let (mut plain, mut context, mut checks) = (Vec::new(), None, false);
-    let mut words = words.iter();
+    let mut words = words[1..].iter();
     while let Some(word) = words.next() {
         match word.as_str() {
             "--check" => checks = true,
@@ -626,7 +632,14 @@ fn set_up(words: &[String]) -> Result<String, String> {
     let model = name.unwrap_or("default");
     // First, so that a wrong program or name is told before the server is asked.
     aids::setup(tool, address, model, has_key, None)?;
-    let server = aids::Server::at(address, key);
+    let server = aids::Server::at(address, key.clone());
+    if connects {
+        if tool != "claude-code" { return Err(format!("`connect` only writes Claude Code's file. `setup {tool}` shows what to put into the others'")); }
+        let server = server?;
+        let own = match context { Some(own) => own, None => aids::length(&server, name).map_err(|error| format!("{error}. Start the server first, with `serve qwen4`"))? };
+        aids::trial(tool, &server, model, name, &mut |line| println!("{line}"))?;
+        return connect::connect(&aids::setup(tool, address, model, has_key, Some(own))?, key.as_deref());
+    }
     if checks {
         aids::trial(tool, &server?, model, name, &mut |line| println!("{line}"))?;
         return Ok(format!("all four steps work, so {tool} can use this server"));
@@ -640,7 +653,7 @@ fn set_up(words: &[String]) -> Result<String, String> {
     aids::setup(tool, address, model, has_key, context)
 }
 
-const WORDS: [&str; 22] = ["help", "pull", "status", "ps", "stop", "logs", "config", "run", "serve", "list", "info", "doctor", "cards", "model", "check", "completion", "setup", "chat", "service", "version", "ls", "show"];
+const WORDS: [&str; 23] = ["connect", "help", "pull", "status", "ps", "stop", "logs", "config", "run", "serve", "list", "info", "doctor", "cards", "model", "check", "completion", "setup", "chat", "service", "version", "ls", "show"];
 
 /// The parts of the long help that have to do with a word.
 fn help(word: &str) -> Result<String, String> {
@@ -676,7 +689,7 @@ fn aid(words: &[String]) {
         "check" => aids::check_weights(&aids::shards(&one("a model file")), |line| eprintln!("{line}")),
         "completion" => aids::completion(&one("bash, zsh or fish"), HELP),
         "help" => match words { [_] => Ok(String::from(SHORT)), [_, own] => help(own), _ => Err(String::from("`help` takes one word")) },
-        "setup" => set_up(&words[1..]),
+        "setup" | "connect" => set_up(words),
         "pull" => pull::command(&words[1..]),
         "status" | "ps" | "stop" | "logs" => servers::command(words),
         "config" => config::command(&words[1..], &|flags| {
