@@ -5,7 +5,8 @@ use aids::{Server, at, count_at, float_at, message_of, text_at};
 use figures::Figures;
 use json::Value;
 use std::io::IsTerminal;
-use std::time::Duration;
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 use watch::terminal::is_stopped;
 
 /// A model that is loaded first, or another client's long text, takes a while.
@@ -66,11 +67,33 @@ impl Partner for Remote {
     #[unconfined]
     fn ask(&mut self, question: &str) -> Option<Told> {
         let images = std::mem::take(&mut self.images);
-        let (mut screen, mut thoughts, mut text) = (Screen::new(), String::new(), String::new());
+        let (screen, mut thoughts, mut text) = (RefCell::new(Screen::new()), String::new(), String::new());
+        let (begun, mut first) = (Instant::now(), None);
+        // A server for several models may have to load this one first. That is asked once a second, as long as nothing else is heard.
+        let (loading, asks) = (Cell::new(0.0), Cell::new(true));
+        let mut asked = 0.0;
+        let mut waits = || {
+            let time = begun.elapsed().as_secs_f64();
+            if is_stopped() { return false; }
+            if screen.borrow().is_waiting() && time >= 1.0 {
+                if asks.get() && time - asked >= 1.0 {
+                    let answer = self.server.ask("/numbers", None, Duration::from_secs(1));
+                    match &answer {
+                        Ok((200, own)) if text_at(own, &["state"]).as_deref() == Some("loading") => loading.set(begun.elapsed().as_secs_f64()),
+                        Ok((200, _)) => {}
+                        // Another kind of server.
+                        _ => asks.set(false),
+                    }
+                    asked = begun.elapsed().as_secs_f64();
+                }
+                screen.borrow_mut().waits(if loading.get() > 0.0 && loading.get() + 1.5 > time { "Loading the model" } else { "Waiting" }, time);
+            }
+            true
+        };
         let (mut fault, mut is_whole, mut is_full) = (None, false, false);
         let mut told = None;
         let is_later = !self.turns.is_empty();
-        let done = self.server.stream("/v1/chat/completions", &self.body(question, &images), Duration::from_secs(PATIENCE), &mut || !is_stopped(), &mut |event| {
+        let done = self.server.stream("/v1/chat/completions", &self.body(question, &images), Duration::from_secs(PATIENCE), &mut waits, &mut |event| {
             if event.text() == Some(b"[DONE]") {
                 is_whole = true;
                 return false;
@@ -79,12 +102,13 @@ impl Partner for Remote {
             if fault.is_some() { return false; }
             if let Some(own) = at(&event, &["prompt_progress"]) {
                 let count = |name: &str| count_at(own, &[name]).unwrap_or(0) as usize;
-                screen.reads(count("processed"), count("cache"), count("total"), count("time_ms") as f64 / 1e3);
+                screen.borrow_mut().reads(count("processed"), count("cache"), count("total"), count("time_ms") as f64 / 1e3);
             }
             if let Some(own) = at(&event, &["timings"]) { told = Some((figures_of(own, is_later), text_at(own, &["why_slow"]))); }
             for (name, is_thought) in [("reasoning_content", true), ("content", false)] {
                 let Some(part) = text_at(&event, &["choices", "0", "delta", name]).filter(|part| !part.is_empty()) else { continue };
-                screen.show(is_thought, &part);
+                first.get_or_insert_with(|| begun.elapsed().as_secs_f64());
+                screen.borrow_mut().show(is_thought, &part);
                 if is_thought { thoughts.push_str(&part); } else { text.push_str(&part); }
             }
             if let Some(reason) = text_at(&event, &["choices", "0", "finish_reason"]) {
@@ -93,6 +117,7 @@ impl Partner for Remote {
             }
             !is_stopped()
         });
+        let mut screen = screen.into_inner();
         // What Ctrl+C left counts as the answer.
         let ends = is_stopped() && !is_whole;
         let fault = match (fault, done) {
@@ -110,7 +135,10 @@ impl Partner for Remote {
         if is_full { eprintln!("(stopped after the most tokens, see -n)"); }
         if ends { eprintln!("(stopped)"); }
         if !ends || screen.has_any { self.turns.push(Turn { question: String::from(question), images, thoughts, text }); } else { self.images = images; }
-        told
+        // Without the server's numbers, as after Ctrl+C, there are the times that were measured here.
+        let (first, total) = (first.unwrap_or(0.0), begun.elapsed().as_secs_f64());
+        let (figures, why) = told.unwrap_or((Figures { reading: (first - loading.get()).max(0.0), writing: total - first, is_later, ..Figures::default() }, None));
+        Some((Figures { loading: loading.get(), ..figures }, why))
     }
 
     fn forget(&mut self) {

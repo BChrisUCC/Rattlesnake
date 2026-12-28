@@ -5,6 +5,7 @@
 mod config;
 mod connect;
 mod control;
+mod bar;
 mod loading;
 mod pull;
 mod remote;
@@ -714,7 +715,7 @@ fn aid(words: &[String]) {
         }
         "cards" if words.len() == 1 => Ok(aids::cards()),
         "model" => aids::model(&aids::shards(&one("a model file"))),
-        "check" => aids::check_weights(&aids::shards(&one("a model file")), |line| eprintln!("{line}")),
+        "check" => aids::check_weights(&aids::shards(&one("a model file")), checked_so_far()),
         "completion" => aids::completion(&one("bash, zsh or fish"), HELP),
         "help" => match words { [_] => Ok(String::from(SHORT)), [_, own] => help(own), _ => Err(String::from("`help` takes one word")) },
         "setup" | "connect" => set_up(words),
@@ -1109,14 +1110,25 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     };
     if options.prefer > 0.0 && !engine.prefer_loaded(options.prefer) { watch::warn("--prefer-loaded does nothing with this model"); }
     // Chats that wait to be written take RAM beside those that are kept, but only of what is free now.
-    let looker = options.eyes.as_ref().map(|path| match Tower::open(speaker.family, path) {
-        Ok(tower) => Looker::new(tower, options.threads, sight_on(options)),
-        Err(error) => stop(&format!("can't load the picture part: {error:?}")),
+    let small_bar = |title: &str, path: &str| if is_shown { Some(loading::Loading::begin(title, std::fs::metadata(path).map_or(0, |own| own.len()))) } else { None };
+    let looker = options.eyes.as_ref().map(|path| {
+        let bar = small_bar("Loading the picture part", path);
+        let tower = Tower::open(speaker.family, path);
+        if let Some(mut bar) = bar { bar.end(); }
+        match tower {
+            Ok(tower) => Looker::new(tower, options.threads, sight_on(options)),
+            Err(error) => stop(&format!("can't load the picture part: {error:?}")),
+        }
     });
-    let beside = |path: &String, ranks: bool| match embed::Model::open(path, beside_on(options), options.threads) {
-        Ok(own) if own.is_reranker() == ranks => own,
-        Ok(_) => stop(if ranks { "--rerank needs a reranker, and this file is a model for vectors" } else { "--embeddings needs a model for vectors, and this file is a reranker" }),
-        Err(error) => stop(&format!("can't load {path}: {error:?}")),
+    let beside = |path: &String, ranks: bool| {
+        let bar = small_bar(if ranks { "Loading the reranker" } else { "Loading the model for vectors" }, path);
+        let opened = embed::Model::open(path, beside_on(options), options.threads);
+        if let Some(mut bar) = bar { bar.end(); }
+        match opened {
+            Ok(own) if own.is_reranker() == ranks => own,
+            Ok(_) => stop(if ranks { "--rerank needs a reranker, and this file is a model for vectors" } else { "--embeddings needs a model for vectors, and this file is a reranker" }),
+            Err(error) => stop(&format!("can't load {path}: {error:?}")),
+        }
     };
     if let Some(path) = &options.embeds {
         let own = beside(path, false);
@@ -1132,11 +1144,12 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     if let Some(disk) = &mut disk { disk.hold(holds); }
     let files = if options.saves.is_some() || options.prompt_cache.is_some() { Some((own, holds, options.saves.clone().map(|folder| (folder, options.saves_most)))) } else { None };
     let keeping = Keeping { limit: cache as usize, order: options.order, disk, files, looker };
-    let is_loaded = format!("{} loaded in {:.1} s, at most {} tokens in a text", speaker.name, start.elapsed().as_secs_f64(), options.context);
+    let loading = start.elapsed().as_secs_f64();
+    let is_loaded = format!("{} loaded in {loading:.1} s, at most {} tokens in a text", speaker.name, options.context);
     if is_shown {
         watch::note(&is_loaded);
         loading::show(engine.places(), plan.is_some());
-        eprintln!("\n{} is ready after {}. A chat can have {} tokens.", speaker.name, figures::seconds(start.elapsed().as_secs_f64()), figures::grouped(options.context));
+        eprintln!("\n{} is ready after {}. A chat can have {} tokens.", speaker.name, figures::seconds(loading), figures::grouped(options.context));
     } else { watch::info(&is_loaded); }
     if let Some(plan) = plan.as_ref().filter(|_| !is_shown) {
         // The plan in bytes. What it calls states is the KV cache and what the recurrent blocks remember.
@@ -1269,7 +1282,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
 
     let draft = options.drafts();
     if options.chats {
-        let talker = Talker { speaker: speaker.clone(), jobs, settings, extra: speaker.extra.clone(), nudges: speaker.nudges, seed, options: options.clone() };
+        let talker = Talker { speaker: speaker.clone(), jobs, settings, extra: speaker.extra.clone(), nudges: speaker.nudges, seed, options: options.clone(), loading };
         let printer = std::thread::spawn(move || converse(talker));
         if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, draft, keeping) { broken(&format!("the model's thread ended: {error:?}")); }
         let _ = printer.join();
@@ -1305,7 +1318,9 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
         match serve::load_cli_shape(&bytes, *is_schema) { Ok(shape) => shape, Err(error) => stop(&error) }
     });
     let constraint = Constraint::build(&speaker, &tool_choice, &tool_names, strict_grammars, thinking).shape_answer(&speaker, shape, !tool_specs.is_empty(), thinking, options.raw);
-    let talker = Talker { speaker: speaker.clone(), jobs, settings, extra: speaker.extra.clone(), nudges: speaker.nudges, seed, options: options.clone() };
+    let talker = Talker { speaker: speaker.clone(), jobs, settings, extra: speaker.extra.clone(), nudges: speaker.nudges, seed, options: options.clone(), loading };
+    // As in a talk, the lines under the answer say what the log would say.
+    if is_shown && options.log_file.is_none() { watch::set_level(Level::Warn); }
     let printer = std::thread::spawn(move || {
         // A prompt with the same start as the saved text goes on from there.
         if let Some(path) = &talker.options.prompt_cache {
@@ -1313,7 +1328,16 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
                 if let Err(reason) = talker.texts(TextsAsk::LoadFile { path: path.clone() }) { eprintln!("{path} isn't used: {reason}"); }
             }
         }
-        if talker.answer(tokens, seen, constraint, tool_specs, seed).is_err() { std::process::exit(1) }
+        match talker.answer(tokens, seen, constraint, tool_specs, seed) {
+            Ok((_, _, figures)) => {
+                let figures = Figures { loading: talker.loading, ..figures };
+                talk::tell(&figures, figures.why_slow().as_deref(), false);
+            }
+            Err(error) => {
+                eprintln!("(that failed: {error})");
+                std::process::exit(1)
+            }
+        }
         if let Some(path) = &talker.options.prompt_cache {
             if let Err(reason) = talker.texts(TextsAsk::SaveFile { path: path.clone() }) { eprintln!("the text can't be saved in {path}: {reason}"); }
         }
@@ -1323,6 +1347,21 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
 }
 
 const ALWAYS_THINKS: &str = "this model always thinks. Use --think low, medium, high or max";
+
+/// Shows how far the check of a model's weights is: a bar in a terminal, and a line for each tenth elsewhere.
+#[unconfined]
+fn checked_so_far() -> impl FnMut(u64, u64) {
+    let (begun, mut tenth, is_shown) = (Instant::now(), 1, watch::terminal::has_styles());
+    move |done, all| {
+        let (time, gb) = (begun.elapsed().as_secs_f64(), |bytes: u64| bytes as f64 / 1e9);
+        if is_shown {
+            if done >= all { bar::clear(); } else { bar::draw("Checking", Some(done as f64 / all.max(1) as f64), time, &format!("{:.1} of {:.1} GB   {} left", gb(done), gb(all), figures::seconds(time * (all - done) as f64 / done.max(1) as f64))); }
+        } else if all >= 1 << 30 && tenth < 10 && done >= all / 10 * tenth {
+            eprintln!("checked {:.1} of {:.1} GB", gb(done), gb(all));
+            tenth = done / (all / 10).max(1) + 1;
+        }
+    }
+}
 
 fn message(role: Role, text: &str) -> Message {
     Message { role, content: vec![String::from(text)], pictures: Vec::new(), reasoning: String::new(), calls: Vec::new(), call_id: None }
@@ -1347,6 +1386,8 @@ struct Talker {
     nudges: (f32, f32),
     seed: u64,
     options: Options,
+    /// Seconds for loading the model.
+    loading: f64,
 }
 
 impl Talker {
@@ -1364,6 +1405,7 @@ impl Talker {
         let (most, all) = (options.most.min(options.context - tokens.len()), tokens.len());
         let mut figures = Figures { context: options.context, ..Figures::default() };
         let mut begun = Instant::now();
+        let waiting = if seen.is_empty() { "Reading" } else { "Looking at the picture" };
         let thinking = !options.raw && self.speaker.starts_thinking(&tokens);
         let leaves = !options.raw && !options.endless && options.think_most.is_none() && self.speaker.answer_room > 0;
         if options.think_most.is_some() || options.mends || leaves { constraint.limit_thoughts(&self.speaker, options.think_most.unwrap_or(usize::MAX), thinking, options.raw, Default::default()); }
@@ -1386,7 +1428,10 @@ impl Talker {
                 eprintln!("(stopped)");
                 return Ok((thoughts, text, figures));
             }
-            let event = match heard.next_within(Duration::from_millis(200)) { Next::Event(event) => Some(event), Next::Nothing => continue, Next::Over => None };
+            let event = match heard.next_within(Duration::from_millis(200)) { Next::Event(event) => Some(event), Next::Over => None, Next::Nothing => {
+                screen.waits(waiting, begun.elapsed().as_secs_f64());
+                continue;
+            } };
             let (pieces, end) = match event {
                 None => return Err(String::from("the engine has stopped")),
                 Some(Event::Reading { done, known, seconds }) => {
@@ -1513,7 +1558,7 @@ impl Partner for Local {
                 self.messages.push(own);
                 // What stood in the text before this one, as far as it reaches, would have been known if nothing had changed.
                 let again = self.length.min(figures.known + figures.read).saturating_sub(figures.known);
-                let figures = Figures { is_later: !self.turns.is_empty(), again: Some(again), ..figures };
+                let figures = Figures { is_later: !self.turns.is_empty(), again: Some(again), loading: if self.asked == 1 { self.talker.loading } else { 0.0 }, ..figures };
                 self.length = figures.known + figures.read + figures.written;
                 self.turns.push(turn);
                 Some((figures, figures.why_slow()))

@@ -31,12 +31,12 @@ fn gb(bytes: u64) -> String { format!("{:.1}", bytes as f64 / 1e9) }
 /// The address of Hugging Face, or of a mirror that the user's other programs use too.
 fn hub() -> String { std::env::var("HF_ENDPOINT").ok().filter(|own| own.starts_with("https://") || own.starts_with("http://127.0.0.1:")).map_or(String::from("https://huggingface.co"), |own| String::from(own.trim_end_matches('/'))) }
 
-/// Waits for a program that was started, and gives its status. `each` is called ten times a second.
+/// Waits for a program that was started, and gives its status. `each` is called ten times a second, with the program's number.
 #[unconfined]
-fn wait(process: i32, each: &mut dyn FnMut()) -> i32 {
+fn wait(process: i32, each: &mut dyn FnMut(i32)) -> i32 {
     loop {
         if let Some(status) = watch::others::ended(process) { return status; }
-        each();
+        each(process);
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -51,7 +51,7 @@ fn fetch(address: &str, to: &str, most: Option<u64>, each: &mut dyn FnMut()) -> 
     if let Some(most) = &most { words.extend(["--max-filesize", most]); }
     words.extend(["--continue-at", "-", "--output", to, "--", address]);
     let process = watch::others::start(&words).ok_or("curl can't be started")?;
-    Ok(wait(process, each))
+    Ok(wait(process, &mut |_| each()))
 }
 
 /// What went wrong, in words that help. `None` if another try can help.
@@ -68,10 +68,10 @@ fn fault(status: i32, address: &str) -> Option<String> {
 
 /// Whether a file has this checksum. A name with a line's end can't be asked about, and none has one here.
 #[unconfined]
-fn is_right(file: &str, sha256: &str, each: &mut dyn FnMut()) -> Result<bool, String> {
+fn is_right(file: &str, sha256: &str, each: &mut dyn FnMut(u64)) -> Result<bool, String> {
     let list = format!("{file}.sum");
     std::fs::write(&list, format!("{sha256}  {file}\n")).map_err(|error| format!("{list} can't be written: {error}"))?;
-    let status = watch::others::start(&["sha256sum", "--check", "--status", "--strict", &list]).map(|own| wait(own, each));
+    let status = watch::others::start(&["sha256sum", "--check", "--status", "--strict", &list]).map(|own| wait(own, &mut |process| each(crate::loading::read_bytes(&process.to_string()))));
     let _ = std::fs::remove_file(&list);
     match status { Some(0) => Ok(true), Some(1) => Ok(false), Some(130 | 143) => Err(String::from("stopped. The same command goes on from here")), _ => Err(String::from("this needs the program sha256sum, which is in the package coreutils")) }
 }
@@ -139,16 +139,14 @@ impl Bar {
         let speed = if time > 1.0 { done.saturating_sub(self.before) as f64 / time } else { 0.0 };
         let left = if speed > 1e4 { format!("   {:.0} MB/s   {} left", speed / 1e6, seconds(self.all.saturating_sub(done) as f64 / speed)) } else { String::new() };
         if self.is_shown {
-            let full = if self.all > 0 { (done.min(self.all) * 24 / self.all) as usize } else { 0 };
-            let line: String = format!("{what}   {}{}   {} of {} GB{left}", "━".repeat(full), "─".repeat(24 - full), gb(done), gb(self.all)).chars().take(watch::terminal::size().0.saturating_sub(1)).collect();
-            eprint!("\r\x1b[K{line}");
+            crate::bar::draw(what, Some(done as f64 / self.all.max(1) as f64), time, &format!("{} of {} GB{left}", gb(done), gb(self.all)));
         } else if self.told.elapsed() > Duration::from_secs(30) {
             self.told = Instant::now();
             eprintln!("{what}: {} of {} GB{left}", gb(done), gb(self.all));
         }
     }
 
-    fn clear(&self) { if self.is_shown { eprint!("\r\x1b[K"); } }
+    fn clear(&self) { if self.is_shown { crate::bar::clear(); } }
 }
 
 fn length(path: &str) -> u64 { std::fs::metadata(path).map_or(0, |own| own.len()) }
@@ -180,7 +178,7 @@ fn get(project: &Project, folder: &str) -> Result<String, String> {
             let mut tries = 0;
             while length(&part) < file.size {
                 let had = length(&part);
-                let status = fetch(&address, &part, Some(file.size), &mut || bar.show(done + length(&part), "Loading"))?;
+                let status = fetch(&address, &part, Some(file.size), &mut || bar.show(done + length(&part), "Getting"))?;
                 if status == 0 { break; }
                 if let Some(fault) = fault(status, &address) { bar.clear(); return Err(fault); }
                 // A break in the connection. As long as something came, it is tried again and again.
@@ -188,8 +186,8 @@ fn get(project: &Project, folder: &str) -> Result<String, String> {
                 if tries >= 6 { bar.clear(); return Err(String::from("the connection broke, and six more tries didn't help. The same command goes on from here")); }
                 std::thread::sleep(Duration::from_secs(1 << tries));
             }
-            bar.show(done + file.size, "Checking");
-            if length(&part) == file.size && is_right(&part, &file.sha256, &mut || {}).map_err(|error| { bar.clear(); error })? {
+            let mut checking = Bar { all: file.size, begun: Instant::now(), before: 0, is_shown: bar.is_shown, told: Instant::now() };
+            if length(&part) == file.size && is_right(&part, &file.sha256, &mut |own| checking.show(own.min(file.size), "Checking")).map_err(|error| { bar.clear(); error })? {
                 std::fs::rename(&part, &blob).map_err(|error| format!("{blob} can't be written: {error}"))?;
                 break;
             }

@@ -1,0 +1,45 @@
+//! A line in the terminal that is written over and shows how far something is. Only for a terminal that `has_styles`.
+
+use watch::terminal;
+
+/// From blue to green, in the numbers of the 256 colors.
+const COLORS: [u8; 8] = [33, 39, 45, 44, 43, 49, 48, 84];
+/// For a terminal with fewer colors: cyan.
+const FEW: u8 = 6;
+
+#[unconfined]
+fn has_many() -> bool { std::env::var("TERM").is_ok_and(|own| own.contains("256") || own.contains("kitty") || own.contains("ghostty") || own.contains("alacritty")) || std::env::var_os("COLORTERM").is_some() }
+
+/// The bar with its colors. The part that is done has the color of its place.
+fn colored(cells: &str, has_many: bool) -> String {
+    let wide = cells.chars().count().max(1);
+    let (mut out, mut last) = (String::new(), None);
+    for (at, cell) in cells.chars().enumerate() {
+        let color = if cell == figures::EMPTY { None } else { Some(if has_many { COLORS[at * COLORS.len() / wide] } else { FEW }) };
+        if at == 0 || color != last { out.push_str(&match color { Some(color) => format!("\x1b[0;38;5;{color}m"), None => String::from("\x1b[0;2m") }); }
+        last = color;
+        out.push(cell);
+    }
+    out.push_str("\x1b[0m");
+    out
+}
+
+/// Writes the line again. `share` is what is done of 1. Without it nobody knows how much is left, and a piece moves to and fro by the `time` in seconds.
+#[unconfined]
+pub fn draw(title: &str, share: Option<f64>, time: f64, rest: &str) {
+    let share_text = share.map_or(String::new(), |own| format!("  {:>3.0}%", (own.clamp(0.0, 1.0) * 100.0).floor()));
+    let columns = terminal::size().0.saturating_sub(1);
+    let around = title.chars().count() + 2 + share_text.len() + 3;
+    let wide = columns.saturating_sub(around + rest.chars().count()).clamp(8, 32);
+    let cells = match share { Some(own) => figures::bar(own, wide), None => figures::moving(time, wide) };
+    let rest: String = rest.chars().take(columns.saturating_sub(around + wide)).collect();
+    if around + wide > columns {
+        let line: String = format!("{title}{share_text}").chars().take(columns).collect();
+        eprint!("\r{line}\x1b[K");
+        return;
+    }
+    eprint!("\r{title}  {}{share_text}   \x1b[2m{rest}\x1b[0m\x1b[K", colored(&cells, has_many()));
+}
+
+#[unconfined]
+pub fn clear() { eprint!("\r\x1b[K"); }

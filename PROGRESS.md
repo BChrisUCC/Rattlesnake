@@ -1225,3 +1225,13 @@ Branch `release-2026-12-27`, with `release-stats-2026-12-27` and `release-settin
   as with Qwen4.
 - **Tried with three such files,** each alone and all six models through one server: right answers. Perplexity of 2,048 tokens of `docs/BENCHMARKS.md`, against the usual file: NemoChonk 8.535 and 8.530, Qwen4 in Q5_K_XL 6.280 and 6.058, Muse Glimmer in Q5_K_M 8.055 and 7.842.
   Writing: Qwen4 50 to 72 tok/s, NemoChonk 38 to 50, Muse Glimmer 10 to 12 with 65,536 tokens and 7 with 163,840. Its output matrix (Q6_K, 1 GB) finds no room on the cards from 32,768 tokens on, so the processor multiplies it. From a SATA drive, loading took 36 to 98 s.
+
+### Times and bars in the terminal (2026-12-28)
+- **Asked for by the owner:** statistics and loading times under every message, and progress bars. On `release-2026-12-27`.
+- **Under each answer** two lines instead of one (`Figures::lines`): tokens, seconds and speed of the reading and of the writing, the first word, the total, and with the first answer the seconds for loading the model. They come now also after `-p`, `-f` and with input from a pipe, as long
+  as standard error is a terminal. `chat` measures the times itself where the server's numbers don't come, as after Ctrl+C.
+- **Bars** (`app/src/bar.rt`) with percent, speed and time left: loading, reading a prompt, `pull` and its checksums, `check`. A piece that moves to and fro while a picture is looked at, or while `chat` waits for a server that loads the model first (it asks `/numbers` once a second).
+- **A single question that fails** says why now. Before, the program only ended with status 1.
+- **Checks:** `//tests/figures:check`, `//tests/aids:trial`, `check_terminal.py` without a model (31, three of them new or changed), `check_pull.py`: exit 0.
+- **With Qwen4 on both cards,** in a terminal: a talk, a text of 11,550 tokens, `/stats` and a single question. Bars and numbers came as described, the model was ready after 7.1 s. `check_terminal.py` with the model as well: all ok.
+- **Merged into `main`** 2026-12-28, with the owner's yes, together with the other versions of the models.

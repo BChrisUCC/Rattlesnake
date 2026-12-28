@@ -73,9 +73,16 @@ Commands in both:
 | `/stats` | All numbers of the last answer |
 | `/quit`, Ctrl+D | Ends |
 
-In a terminal, a pale line under each answer has its numbers: `412 tokens   82 tokens/s   first word 14 s   under 1% known   drafts 71% right   chat 12% full`. *Known* is the part of the
-prompt that was remembered. If the answer was slow, a second line says why. `/set numbers off` turns both off, and `/set numbers all` shows everything. While a long prompt is read, a bar shows how far it is
-and the time that is left. Nothing of this goes into a pipe or a file. `NO_COLOR=1` turns off the pale text and the bar.
+In a terminal, two pale lines under each answer have its times and numbers, also after a single question with `-p`:
+```
+read 30,900 tokens in 14 s, 2,191 tokens/s   under 1% known   first word 14 s
+wrote 412 tokens in 5.0 s, 82 tokens/s   drafts 71% right   total 19 s   chat 12% full
+```
+*Known* is the part of the prompt that was remembered. The first answer also says how long the model took to load, and so does one that had to wait until a server had loaded it. If the answer was slow, a line more says why.
+`/set numbers off` turns them off, and `/set numbers all` shows everything.
+
+A bar shows how far something is, with the speed and the time that is left: loading a model, reading a long prompt, `pull` with the comparing of its checksums, and `check`. Where nobody knows how long it takes, as with a picture or a model that a server is loading, a piece moves
+to and fro beside the seconds. Nothing of this goes into a pipe or a file. `NO_COLOR=1` turns off the pale text and the bars.
 
 In a terminal, both have a line editor: Tab completes commands and file names, the arrow keys, Home, End and Delete, Ctrl-A, E, U, K and W, and up and down for the earlier messages. A pasted text of several lines is one message, and
 `/back` puts the question into the line again. Ctrl+C ends an answer that is being written, and what came of it stays in the conversation. At the prompt, Ctrl+C ends the program.

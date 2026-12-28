@@ -35,25 +35,38 @@ pub struct Screen {
     in_thoughts: bool,
     /// Whether the bar of the reading is in the line.
     has_bar: bool,
+    /// Whether the reading was shown.
+    has_read: bool,
     pub has_any: bool,
 }
 
 impl Screen {
     #[unconfined]
-    pub fn new() -> Screen { Screen { is_shown: std::io::stdout().is_terminal(), is_pale: terminal::has_styles(), in_thoughts: false, has_bar: false, has_any: false } }
+    pub fn new() -> Screen { Screen { is_shown: std::io::stdout().is_terminal(), is_pale: terminal::has_styles(), in_thoughts: false, has_bar: false, has_read: false, has_any: false } }
 
     /// Shows how far the prompt is read, once that takes a while.
     #[unconfined]
     pub fn reads(&mut self, done: usize, known: usize, all: usize, time: f64) {
         if !self.is_pale || self.has_any || time < 1.0 || done >= all { return; }
-        let bar: String = figures::progress(done, known, all, time).chars().take(terminal::size().0.saturating_sub(1)).collect();
-        eprint!("\r\x1b[K\x1b[2m{bar}\x1b[0m");
+        crate::bar::draw("Reading", Some(done as f64 / all.max(1) as f64), time, &figures::progress(done, known, all, time));
+        self.has_bar = true;
+        self.has_read = true;
+    }
+
+    /// Whether nothing was shown yet but that it takes a while.
+    pub fn is_waiting(&self) -> bool { !self.has_any && !self.has_read }
+
+    /// Shows that something is done of which nobody knows how long it takes, until the first word or until the prompt is read.
+    #[unconfined]
+    pub fn waits(&mut self, what: &str, time: f64) {
+        if !self.is_pale || self.has_any || self.has_read || time < 1.0 { return; }
+        crate::bar::draw(what, None, time, &figures::seconds(time));
         self.has_bar = true;
     }
 
     #[unconfined]
     fn clear(&mut self) {
-        if self.has_bar { eprint!("\r\x1b[K"); }
+        if self.has_bar { crate::bar::clear(); }
         self.has_bar = false;
     }
 
@@ -188,6 +201,16 @@ struct Sent {
     files: Vec<Attached>,
 }
 
+/// Shows the numbers of an answer under it, on standard error, and never in a file or a pipe.
+#[unconfined]
+pub fn tell(figures: &Figures, why: Option<&str>, all: bool) {
+    if !std::io::stderr().is_terminal() { return; }
+    let is_pale = terminal::has_styles();
+    let mut text = if all { String::from(figures.all().trim_end()) } else { figures.lines() };
+    if let Some(why) = why { text.push_str(&format!("\n{}", safe(why, true))); }
+    for line in text.lines() { if is_pale { eprintln!("\x1b[2m{line}\x1b[0m") } else { eprintln!("{line}") } }
+}
+
 /// How many numbers are shown under an answer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shows { Off, Short, All }
@@ -204,9 +227,6 @@ struct Talk<'a> {
 
 impl Talk<'_> {
     #[unconfined]
-    fn quietly(&self, text: &str) { if self.is_pale { eprintln!("\x1b[2m{text}\x1b[0m") } else { eprintln!("{text}") } }
-
-    #[unconfined]
     fn ask(&mut self, typed: &str, edits: bool) {
         let files = std::mem::take(&mut self.files);
         let mut whole = String::new();
@@ -218,11 +238,7 @@ impl Talk<'_> {
         if edits { terminal::answers(false); }
         self.sent.push(Sent { whole, typed: String::from(typed), files });
         let Some((figures, why)) = &told else { return };
-        // Never in a file or a pipe.
-        if edits && self.shows != Shows::Off {
-            self.quietly(&if self.shows == Shows::All { String::from(figures.all().trim_end()) } else { figures.line() });
-            if let Some(why) = why { self.quietly(&safe(why, true)); }
-        }
+        if self.shows != Shows::Off { tell(figures, why.as_deref(), self.shows == Shows::All); }
         self.last = told;
     }
 
