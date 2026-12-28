@@ -189,6 +189,8 @@ in between. Nothing has to be switched on. Without `--cache-disk` it stays in RA
   A new folder is made for you alone. One that others can look into is refused, and so is one that another running server uses. **The files hold your chats without encryption** (`SECURITY.md`).
   They only fit the same model files and `--cache-type-k`/`-v`. Another context or number of cards doesn't matter, unless Muse Glimmer's blocks move between the cards and the CPU.
 - **The first answer after a restart:** `--starts FILE` (with `--serve`) keeps the system prompts and tools of the last 3 kinds of chats as token numbers in a file, and reads them after a start while nobody asks for anything. The file isn't encrypted, and only you can read it.
+- **Qwen4 reads ahead:** its format leaves out the thoughts before your last message, so what was written since then has to be read again. The server does that right after the answer. 20 seconds after long work with tools, the first token of the next answer came after 0.2 instead of 9.5 seconds.
+  The cards go on working for a moment after an answer, up to about 16 seconds after such work. A message sent in that time waits up to about 1 second more. `RATTLE_AHEAD=0` before the command turns it off.
 - Answers have the number of tokens that weren't read again: `usage.prompt_tokens_details.cached_tokens` in OpenAI's form and
   `cache_read_input_tokens` in Anthropic's. `/metrics` has the sum, and the memory in use.
 - `"cache_prompt": false` in a request reads its whole prompt again.

@@ -116,7 +116,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-25 | Review of the six rounds, and Qwen4's tool calls | On `review-2026-12-25`, measured 2026-12-27: 24 of 33 calls right instead of 15, all checks of `check_tools.py` pass | The engine forced a lone `=` before a tool's name, which kept Qwen4 from names such as `read_file`. It writes `=` itself now. A second review found and fixed ten more faults |
 | 2026-12-25 | Four speedups: choosing tokens, lookup drafts in the whole text, experts' helpers, shared draws | On `joined-2026-12-25`, measured 2026-12-27 | Qwen4 repeats a long document at 78.5 to 142.6 tok/s and writes 5 to 8% faster, NemoChonk 0 to 3% |
 | 2026-12-27 | Ideas from capy-flash: long prompts, room for the answer | On `capy-2026-12-27`, measured | NemoChonk reads 32,000 tokens at 481 to 558 tok/s and 100,000 at 390 to 473. With little room for the answer, Qwen4 answers 8 instead of 3 of 8 questions |
-| 2026-12-27 | Zeros in NemoChonk, Qwen4 reading ahead, drafts that follow names | Joined into `capy-2026-12-27`, measured, off by default | NemoChonk 53.0 to 55.5 tok/s, a changed file 117 to 137, the message after a long task 9.0 to 0.24 s |
+| 2026-12-27 | Zeros in NemoChonk, Qwen4 reading ahead, drafts that follow names | **Done**, merged into `main` 2026-12-27. Zeros on by default, reading ahead too since 2026-12-28, names off | NemoChonk 53.0 to 55.5 tok/s, a changed file 118 to 135, the message after a long task 9.5 to 0.2 s |
 | 2026-12-27 | Ideas from QEngine: thoughts in circles end, `--starts` | On `capy-2026-12-27`, measured | First answer after a restart with a long system prompt 26.5 to 1.1 s (`--starts`, off by default) |
 | 2026-12-27 | NemoChonk starts on the next token early; long prompts in groups by default; Muse Glimmer's drafter by default | On `capy-2026-12-27`, measured | 46.6 to 50.2 tok/s with the same texts. 7 to 9% faster reading from 32,000 tokens on. Muse Glimmer 24.5 to 29 to 35 tok/s |
 | 2026-12-27 | NemoChonk's first card works on a hinted token beside the second card | On `capy-2026-12-27`, measured | 50.1 to 52.0 tok/s on new text, 48.7 to 58.8 on repeated text |
@@ -148,7 +148,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 
 **Left in `docs/RELEASE_PLAN.md`:** a build container (4.1), a test pack for other cards (4.3), speeds with one card (4.5), checks on GitHub (4.7), and the release itself.
 
-**Open, for the owner to decide:** merging `release-2026-12-27` and `ahead-default-2026-12-27`, whether `RATTLE_FOLLOW` and `RATTLE_SHARED_DRAW` become the default, and whether `PROMPT.md` takes up the features that were built after v1.0 on the owner's word.
+**Open, for the owner to decide:** whether `RATTLE_SHARED_DRAW` becomes the default (`RATTLE_FOLLOW` stays off, since it slows ordinary text by about 4%), and whether `PROMPT.md` takes up the features that were built after v1.0 on the owner's word.
 
 ## Detailed chronological log
 
@@ -1226,6 +1226,13 @@ Branch `release-2026-12-27`, with `release-stats-2026-12-27` and `release-settin
   as with Qwen4.
 - **Tried with three such files,** each alone and all six models through one server: right answers. Perplexity of 2,048 tokens of `docs/BENCHMARKS.md`, against the usual file: NemoChonk 8.535 and 8.530, Qwen4 in Q5_K_XL 6.280 and 6.058, Muse Glimmer in Q5_K_M 8.055 and 7.842.
   Writing: Qwen4 50 to 72 tok/s, NemoChonk 38 to 50, Muse Glimmer 10 to 12 with 65,536 tokens and 7 with 163,840. Its output matrix (Q6_K, 1 GB) finds no room on the cards from 32,768 tokens on, so the processor multiplies it. From a SATA drive, loading took 36 to 98 s.
+
+### Qwen4 reads the next prompt ahead by default (2026-12-27)
+Branch `ahead-default-2026-12-27`, on top of `main` (`cf76c09`). Merged into `main` 2026-12-28, see the end.
+- **Change:** `RATTLE_AHEAD` is on unless it is `0` or `log` (`engine/serve/src/ahead.rt`). `RATTLE_FOLLOW` stays off.
+- **Why:** two runs each in the comparison with llama.cpp. The first token of a message 20 s after long work with tools: 9.4 and 9.7 s without, 0.23 and 0.19 s with it. A message sent at once: 18.2 and 18.2 s, then 19.3 and 19.2 s. Following names: 119 and 117 → 135 and 134 tok/s for a changed file, but ordinary text 95 and 96 → 93 and 90, and after long prompts 89 and 91 → 85 and 86.
+- **Checks with the new default:** `AHEAD_ONLY=1 tools/check_ahead.py` with Qwen4 all ok (it now tests the program's own default): 9.41 → 0.24 s after a pause, 18.24 → 19.19 s at once, 0.31 → 0.17 s after a short answer. With `RATTLE_AHEAD=0`, one question with an answer that ended by itself: nothing is read ahead. `check_server.py` with Qwen4 and `--draft model`: 44 of 44. `tests/serve:ahead` passes. The models' math is the same, so no accuracy check was run.
+- **For following names,** a cheaper way is described in `docs/SPEEDUPS.md`: keep the place over a difference only after 32 equal tokens. Not built.
 
 ### Times and bars in the terminal (2026-12-28)
 - **Asked for by the owner:** statistics and loading times under every message, and progress bars. On `release-2026-12-27`.

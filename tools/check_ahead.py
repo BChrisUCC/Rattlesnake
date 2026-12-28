@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""check_ahead.py PROGRAM QWEN4 [OPTIONS]: what reading the next prompt ahead (RATTLE_AHEAD=1) and drafts that follow changed names (RATTLE_FOLLOW=1)
+"""check_ahead.py PROGRAM QWEN4 [OPTIONS]: what reading the next prompt ahead (on by default) and drafts that follow changed names (RATTLE_FOLLOW=1)
 gain with Qwen4, docs/SPEEDUPS.md. Needs both cards and an idle computer, and some five minutes. Starts four servers, one after another: with the
 model's drafter and with --draft ngram, each without and with both. AHEAD_ONLY=1 leaves
 the names out. Prints the times, and fails if a new message had to wait for the reading ahead."""
@@ -11,7 +11,9 @@ TOOLS = [dict(type='function', function=dict(name='read_file', description='Read
 def user(text): return dict(role='user', content=text)
 def said(answer): return {k: v for k, v in answer.items() if k in ('role', 'content', 'reasoning_content')}
 def run(draft, on):
-    log = []; env = dict(os.environ, RATTLE_AHEAD='1' if on else 'log', RATTLE_FOLLOW='1' if on else '0'); out = {}
+    log = []; env = dict(os.environ, RATTLE_AHEAD='log', RATTLE_FOLLOW='1' if on else '0'); out = {}
+    # With both, it is the program's own default that is tested.
+    if on: del env['RATTLE_AHEAD']
     server = subprocess.Popen([program, '-m', model, '--serve', '--port', str(PORT), '--ctx-size', '65536', '--threads', '16', '--cache-gib', '4', '--draft', draft, '--draft-k', '2' if draft == 'model' else '4', *more], stderr=subprocess.PIPE, text=True, env=env)
     threading.Thread(target=lambda: [log.append(line) for line in server.stderr], daemon=True).start()
     def ask(name, messages, most=400, **fields):

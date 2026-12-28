@@ -97,6 +97,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Reading long prompts | Marks no longer make the cards wait for each other: NemoChonk reads 32,000 tokens at 558 instead of 481 tok/s, and 100,000 at 473 instead of 390. From 16,384 tokens on, two batches go through a block together, with memory that the experts lend: 7 to 9% faster again |
 | NemoChonk's next token | The 3060 Ti starts on it before the P100 has made all scores: 46.6 → 50.2 tok/s, the same texts. If the text gives a hint, it starts even before the P100 does: 50.1 → 52.0, and 48.7 → 58.8 on repeated text |
 | Zeros, and Muse Glimmer's next token (2026-12-27) | NemoChonk skips zeros by default: 52.2 → 53.9 tok/s. Muse Glimmer's first card reads a token while the drafter works: 32.0 → 33.5 tok/s |
+| Qwen4's next message (2026-12-27) | After an answer, the server reads what the next prompt begins with: after long work with tools and a pause, the first token comes after 0.2 instead of 9.5 s, and about 1 s later if the message is sent at once. `RATTLE_AHEAD=0` turns it off |
 | Room for the answer | Thoughts without a limit leave a quarter of the allowed tokens for the answer, at most 8,000 (`--answer-room`), and end when they go round in circles |
 | After a restart | `--starts FILE` reads the system prompts of the last chats again while nobody asks |
 | Models by name | `run qwen4`, `serve qwen4`, `list`, `info`: files are found, and the best settings are chosen |
