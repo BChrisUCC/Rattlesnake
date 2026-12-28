@@ -21,11 +21,10 @@ fi
 
 [ -x "$program" ] || { echo "The program isn't built yet. Build it with: cd $here && tools/build.sh //app:rattlenode" >&2; exit 1; }
 [ -r "$MODEL" ] || { echo "The model file is missing: $MODEL" >&2; exit 1; }
-# HOST=0.0.0.0 lets other computers use the server. Give it a key then, see SECURITY.md.
+# The server only takes this computer's addresses: HOST=127.0.0.1, ::1 or localhost. See SECURITY.md.
 host=${HOST:-127.0.0.1}
-case $host in 0.0.0.0) check_host=127.0.0.1 ;; ::) check_host=::1 ;; *) check_host=$host ;; esac
-case $check_host in *:*) shown_host="[$check_host]" ;; *) shown_host=$check_host ;; esac
-if (exec 3<>"/dev/tcp/$check_host/$port") 2>/dev/null; then
+case $host in *:*) shown_host="[$host]" ;; *) shown_host=$host ;; esac
+if (exec 3<>"/dev/tcp/$host/$port") 2>/dev/null; then
     echo "Something already answers on port $port, maybe the other model. Stop it first, or choose another port: PORT=8081 $0" >&2
     exit 1
 fi

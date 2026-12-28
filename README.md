@@ -83,7 +83,7 @@ Muse Glimmer gives back changed code at about 40 instead of 25 tok/s, with the s
 126 instead of 79, with the same answers (2026-12-24). It takes 0.7 GB on the second card, which was free there, and prompts are read about 3% slower. NemoChonk has no drafter here.
 `--draft model --draft-model FILE` lets Muse Glimmer draft with its `dflash` file. Six short questions were written at 28 to 35 instead of
 25 tok/s, with the same answers. `run-muse-glimmer.sh` does this if the file lies beside the model (`DRAFT=ngram` for the chat's text alone). It takes about 2.2 GB on the cards. 1.7 GB of that are weights, whose room a chat of more than about 84,000 tokens needs itself, so it is then written without drafts, and prompts are read about 12% slower. `--draft-k` is the most
-tokens a draft has, 2 by default with a model. Text that repeats is drafted from the chat, as with `ngram`.
+tokens the model's drafter guesses, 2 by default. Where the last 8 tokens stood earlier in the chat, up to 6 tokens are drafted from there instead, whatever `--draft-k` says.
 The default `--batch-size` is `1024` and the most is `2048`, which `run-nemochonk.sh` uses.
 
 The first run has to read the model from the disk, 15 to 50 GB (about 6 s for Qwen4 and 12 s for NemoChonk from NVMe; Muse Glimmer takes 3.4 s once Linux has the file in memory).
