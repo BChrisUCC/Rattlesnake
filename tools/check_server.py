@@ -3,7 +3,7 @@
 Usage: check_server.py PROGRAM MODEL [more options for the program]"""
 import http.client, json, socket, subprocess, sys, threading, time
 PORT = 18080; bad = 0
-server = subprocess.Popen([sys.argv[1], '-m', sys.argv[2], '--serve', '--port', str(PORT), *sys.argv[3:]], stderr=subprocess.PIPE, text=True)
+server = subprocess.Popen([sys.argv[1], '-m', sys.argv[2], '--serve', '--port', str(PORT), '--allow-origin', 'tauri://localhost', *sys.argv[3:]], stderr=subprocess.PIPE, text=True)
 log = []
 def follow():
     for line in server.stderr: log.append(line.rstrip())
@@ -26,7 +26,7 @@ def raw(data, wait=5):
     s.close(); return out
 try:
     check('health', ask('/health') == (200, '{"status":"ok"}'))
-    s, t = ask('/v1/models'); name = json.loads(t)['data'][0]['id']; entry = json.loads(t)['data'][0]; check('models: ' + name, s == 200 and entry['max_model_len'] == entry['meta']['n_ctx'] >= 128, t); always = 'Nemo' in name or 'Muse' in name   # models that can't stop thinking
+    s, t = ask('/v1/models'); name = json.loads(t)['data'][0]['id']; entry = json.loads(t)['data'][0]; check('models: ' + name, s == 200 and entry['max_model_len'] == entry['context_length'] == entry['meta']['n_ctx'] >= 128, t); always = 'Nemo' in name or 'Muse' in name   # models that can't stop thinking
     question = [{'role': 'user', 'content': 'What is the capital of Italy? Answer with one word.'}]; small = dict(temperature=0, max_tokens=400)
     s, t = ask('/v1/chat/completions', dict(model='x', messages=question, **small)); a = json.loads(t); m = a['choices'][0]['message']
     check('chat', s == 200 and 'Rome' in m['content'] and a['choices'][0]['finish_reason'] == 'stop' and m.get('reasoning_content') and a['usage']['total_tokens'] == a['usage']['prompt_tokens'] + a['usage']['completion_tokens'], t)
@@ -65,6 +65,19 @@ try:
         s, t = ask('/v1/chat/completions', body); check('refuses ' + what, s == status and 'error' in json.loads(t), (s, t))
     check('refuses another Host', ask('/health', Host='evil.example')[0] == 403 and ask('/health', Host='evil.example:%d' % PORT)[0] == 403)
     check('refuses a web page', ask('/v1/chat/completions', dict(messages=question), Origin='https://evil.example')[0] == 403 and ask('/v1/chat/completions', dict(messages=question), Content_Type='text/plain')[0] == 415)
+    # An answer that is continued, as Unsloth Studio and Open WebUI ask for it, and the contradictions.
+    begun = question + [{'role': 'assistant', 'content': 'The capital of Italy is'}]; both = dict(continue_final_message=True, add_generation_prompt=False)
+    s, t = ask('/v1/chat/completions', dict(messages=begun, **both, **small)); k = json.loads(t); check('continues an answer', s == 200 and 'Rome' in k['choices'][0]['message']['content'] and not k['choices'][0]['message']['content'].startswith('The capital') and not k['choices'][0]['message'].get('reasoning_content'), t)
+    check('the same without the two fields', json.loads(ask('/v1/chat/completions', dict(messages=begun, **small))[1])['choices'][0]['message'] == k['choices'][0]['message'])
+    for what, body in [('to continue a question', dict(messages=question, **both)), ('to continue and to begin', dict(messages=begun, continue_final_message=True, add_generation_prompt=True)), ('neither to continue nor to begin', dict(messages=begun, add_generation_prompt=False))]:
+        s, t = ask('/v1/chat/completions', body); check('refuses ' + what, s == 400 and 'continue_final_message' in t, (s, t))
+    s, t = ask('/props'); own = json.loads(t); caps = own['chat_template_caps']
+    check('the template and the abilities', s == 200 and len(own['chat_template']) > 100 and all(caps['supports_' + k] for k in ('tools', 'tool_calls', 'parallel_tool_calls', 'system_role', 'reasoning_effort')) and len(caps['reasoning_effort_levels']) > 1 and ('none' in caps['reasoning_effort_rejected']) == always, caps)
+    for level in caps['reasoning_effort_levels'] + caps['reasoning_effort_rejected']:
+        s, t = ask('/apply-template', dict(messages=question, reasoning_effort=level)); check(f'the level {level}', s == (400 if level in caps['reasoning_effort_rejected'] else 200), t)
+    c = http.client.HTTPConnection('127.0.0.1', PORT, timeout=300); c.request('POST', '/v1/completions', json.dumps(dict(prompt='One, two,', max_tokens=2, stream=True)), {'Content-Type': 'application/json', 'Origin': 'tauri://localhost'}); r = c.getresponse()
+    check('a stream for an allowed origin', r.status == 200 and r.getheader('Access-Control-Allow-Origin') == 'tauri://localhost' and r.read().endswith(b'[DONE]\n\n'), r.getheaders()); c.close()
+    check('refuses other origins', all(ask('/v1/models', Origin=own)[0] == 403 for own in ('null', 'tauri://localhost/', 'https://localhost')) and ask('/v1/models', Origin='tauri://localhost', Host='evil.example')[0] == 403)
     check('wrong path and method', ask('/nothing')[0] == 404 and ask('/v1/chat/completions')[0] == 405 and ask('/health', b'')[0] == 405)
     H = b'Host: localhost:%d\r\n' % PORT
     check('refuses long heads', raw(b'GET / HTTP/1.1\r\n' + H + b'a: ' + b'b' * 20000 + b'\r\n\r\n').startswith(b'HTTP/1.1 431')); check('refuses a long body', raw(b'POST /v1/messages HTTP/1.1\r\n' + H + b'Content-Length: 99999999\r\n\r\n').startswith(b'HTTP/1.1 413'))

@@ -9,10 +9,16 @@
 - **Research preview.** Rattle and AnTT are unaudited, and may have soundness holes. Don't expose this engine to a
   network or to untrusted users on the strength of its proofs. See `TRUST.md`.
 - **Network:** the server only binds to this computer, and refuses any other address. It refuses a `Host` or `Origin` that
-  isn't local (against DNS rebinding and web pages), heads over 16 KiB, bodies over 64 MiB, JSON nested deeper than 64,
+  isn't local (against DNS rebinding and web pages), save for an `Origin` that `--allow-origin` names, heads over 16 KiB, bodies over 64 MiB, JSON nested deeper than 64,
   and more than 32 connections. It never fetches a URL. Without `--api-key-file` any local user can connect. With it, each path but
   `/health` and the live page (`/`, `/page`), which has no numbers in it, needs one of the keys, which are compared in a time that doesn't tell where they differ. The connection is not encrypted. The key can also come from the environment variable `RATTLENODE_API_KEY`,
   so that it isn't seen in the list of programs.
+- **Allowed origins (`--allow-origin NAME`, none by default):** a request with exactly this `Origin` passes as one of this computer's own pages does, and
+  its answer gets the CORS headers that let the page read it, also with `--models`. The text is compared byte by byte: there are no wildcards, `null` is refused, and a name
+  that no browser could send is refused at the start. The check of `Host` and the binding to this computer stay, so other computers are still locked out, and a
+  website still can't have its own name point here. With `--api-key-file` such a page needs the key too; only the question that a browser asks first (`OPTIONS`) is answered without it, and
+  that answer has nothing but headers. Cookies are never allowed. An allowed page may do all that a program on this computer may: ask, read `/numbers`, list and delete saved chats. So a name of a
+  website trusts all of that site, and `tauri://localhost` isn't Jan's alone: every app that is built with Tauri sends it on Linux and macOS. Together with a key, only the one that knows it gets in.
 - **Model files are untrusted input.** The parser refuses truncated, overlapping, out-of-range or oversized headers
   before it allocates, and names any unsupported quant type. Parsers get proofs and fuzzing.
 - **Chat input and tool payloads are untrusted text.** They must never turn into control tokens. Qwen4's official encoder and

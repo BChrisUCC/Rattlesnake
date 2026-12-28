@@ -23,6 +23,8 @@ pub struct Options {
     pub port: u16,
     /// Keys that a client needs one of. Without any, all programs on this computer may ask.
     pub keys: Vec<String>,
+    /// The origins of `--allow-origin`, whose pages may ask as those of this computer may.
+    pub origins: Vec<String>,
     /// A model that nobody has used for this long is unloaded.
     pub idle: Option<Duration>,
     pub settings: Settings,
@@ -32,6 +34,7 @@ struct Shared {
     keeper: Arc<Keeper>,
     settings: Settings,
     keys: Vec<String>,
+    origins: Vec<String>,
     port: u16,
     open: AtomicUsize,
 }
@@ -80,7 +83,7 @@ fn refuse(form: Form, status: u16, message: &str) -> Answer {
 }
 
 #[unconfined]
-fn respond(stream: &mut TcpStream, answer: &Answer) -> std::io::Result<()> {
+fn respond(stream: &mut TcpStream, answer: &Answer, crossing: &str) -> std::io::Result<()> {
     let reason = match answer.status {
         200 => "OK",
         400 => "Bad Request",
@@ -98,12 +101,19 @@ fn respond(stream: &mut TcpStream, answer: &Answer) -> std::io::Result<()> {
         _ => "Error",
     };
     let head = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\n{}Connection: close\r\n\r\n",
+        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\n{}{crossing}Connection: close\r\n\r\n",
         answer.status, answer.kind, answer.body.len(), answer.more,
     );
     stream.write_all(head.as_bytes())?;
     stream.write_all(answer.body.as_bytes())
 }
+
+/// The headers that let a page of this origin read an answer. The origin is one of `--allow-origin`, never just what a request says. The server for one
+/// model has the same.
+fn crossing(origin: &str) -> String { format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\nAccess-Control-Expose-Headers: X-Request-Id, Request-Id, Retry-After\r\n") }
+
+/// What a browser asks before such a page may send its request: the methods and the headers. `*` doesn't stand for `Authorization`.
+const PREFLIGHT: &str = "Access-Control-Allow-Methods: GET, POST, DELETE\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Api-Key, Anthropic-Version, Anthropic-Beta, *\r\nAccess-Control-Max-Age: 600\r\n";
 
 /// Whether two texts are the same. The time it takes doesn't tell where they differ.
 fn is_same(one: &[u8], other: &[u8]) -> bool {
@@ -113,7 +123,7 @@ fn is_same(one: &[u8], other: &[u8]) -> bool {
 /// Takes connections until `ending` is set. Then the loaded model finishes its answers and ends, and this returns.
 #[unconfined]
 pub fn serve(listener: TcpListener, options: Options, ending: Arc<AtomicBool>) {
-    let Options { program, host, port, keys, idle, settings } = options;
+    let Options { program, host, port, keys, origins, idle, settings } = options;
     let address = listener.local_addr().ok();
     let port = address.map_or(port, |own| own.port());
     let models = settings.models.iter().map(|model| Launch { name: model.name.clone(), arguments: model.arguments() }).collect();
@@ -144,7 +154,7 @@ pub fn serve(listener: TcpListener, options: Options, ending: Arc<AtomicBool>) {
         }
     });
     if waker.is_err() { watch::warn("no thread to end the server, which then only ends after another request"); }
-    let shared = Arc::new(Shared { keeper, settings, keys, port, open: AtomicUsize::new(0) });
+    let shared = Arc::new(Shared { keeper, settings, keys, origins, port, open: AtomicUsize::new(0) });
     while !ending.load(Ordering::SeqCst) {
         let Ok((mut stream, _)) = listener.accept() else {
             std::thread::sleep(Duration::from_millis(50));
@@ -160,12 +170,13 @@ pub fn serve(listener: TcpListener, options: Options, ending: Arc<AtomicBool>) {
             // A slow client mustn't hold up the others here.
             let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
             let more = format!("Retry-After: {}\r\n", shared.keeper.retry());
-            let _ = respond(&mut stream, &Answer { more, ..refuse(Form::OpenAi, 503, "too many connections") });
+            let _ = respond(&mut stream, &Answer { more, ..refuse(Form::OpenAi, 503, "too many connections") }, "");
             continue;
         }
         let _ = std::thread::Builder::new().spawn(move || {
             let shared = &open.0;
-            if let Some(answer) = connection(&mut stream, shared) { let _ = respond(&mut stream, &answer); }
+            let mut crossing = String::new();
+            if let Some(answer) = connection(&mut stream, shared, &mut crossing) { let _ = respond(&mut stream, &answer, &crossing); }
             let _ = stream.shutdown(Shutdown::Both);
         });
     }
@@ -216,19 +227,24 @@ fn receive_body(stream: &mut TcpStream, bytes: &mut Vec<u8>, head: &Head) -> boo
     true
 }
 
-/// Answers one request. Gives the answer if it is the router's own, and none if there is nothing more to say.
+/// Answers one request. Gives the answer if it is the router's own, and none if there is nothing more to say. `more` gets the headers that each answer
+/// to a page of an allowed origin has.
 #[unconfined]
-fn connection(stream: &mut TcpStream, shared: &Shared) -> Option<Answer> {
+fn connection(stream: &mut TcpStream, shared: &Shared, more: &mut String) -> Option<Answer> {
     let (mut bytes, head) = match receive(stream)? {
         Ok(own) => own,
         Err(status) => return Some(refuse(Form::OpenAi, status, "the request can't be read")),
     };
     let local = |host: &[u8]| is_local(host, shared.port);
     let host = head.host.map_or(false, |host| local(bytes_of(&bytes, host)));
-    // Only pages from this computer may ask.
-    let origin = head.origin.map_or(true, |origin| match bytes_of(&bytes, origin).strip_prefix(b"http://") { Some(host) => local(host), None => false });
+    // Only pages from this computer may ask, and those of `--allow-origin`: the very same text, so `null` is never one.
+    let allowed = head.origin.and_then(|origin| shared.origins.iter().find(|own| own.as_bytes() == bytes_of(&bytes, origin))).filter(|_| host);
+    let origin = allowed.is_some() || head.origin.map_or(true, |origin| match bytes_of(&bytes, origin).strip_prefix(b"http://") { Some(host) => local(host), None => false });
     if !host || !origin { return Some(refuse(Form::OpenAi, 403, "only for programs on this computer")); }
+    if let Some(own) = allowed { *more = crossing(own); }
     let method = String::from_utf8_lossy(bytes_of(&bytes, head.method)).into_owned();
+    // Before the key, which a browser doesn't send with this question. It tells nothing but the headers.
+    if allowed.is_some() && method == "OPTIONS" { return Some(Answer { status: 200, kind: "text/plain", body: String::new(), more: String::from(PREFLIGHT) }); }
     let path = String::from_utf8_lossy(bytes_of(&bytes, head.path)).into_owned();
     let form = if path == "/v1/messages" || path.starts_with("/v1/messages/") { Form::Anthropic } else if path.starts_with("/api/") { Form::Ollama } else { Form::OpenAi };
     let given = match (head.key, head.login) {
@@ -266,7 +282,7 @@ fn connection(stream: &mut TcpStream, shared: &Shared) -> Option<Answer> {
         (_, "POST") if !is_about_answer => {}
         _ => {
             if head.length > 0 && !receive_body(stream, &mut bytes, &head) { return None; }
-            return ask_loaded(stream, shared, &bytes, &head, form, &path);
+            return ask_loaded(stream, shared, &bytes, &head, form, &path, more);
         }
     }
     let is_json = head.kind.map_or(false, |mut kind| {
@@ -314,7 +330,7 @@ fn connection(stream: &mut TcpStream, shared: &Shared) -> Option<Answer> {
         bytes.truncate(head.body);
         bytes.extend_from_slice(&filled);
     }
-    ask(stream, shared, &bytes, &head, form, found.map(|own| own.0))
+    ask(stream, shared, &bytes, &head, form, found.map(|own| own.0), more)
 }
 
 /// The value of `model` behind the question mark of an address, if it is there.
@@ -385,7 +401,7 @@ fn fill(body: Value, set: &Set, model: &str) -> Vec<u8> {
 
 /// Passes a request on once it is its turn.
 #[unconfined]
-fn ask(stream: &mut TcpStream, shared: &Shared, bytes: &[u8], head: &Head, form: Form, model: Option<usize>) -> Option<Answer> {
+fn ask(stream: &mut TcpStream, shared: &Shared, bytes: &[u8], head: &Head, form: Form, model: Option<usize>, more: &str) -> Option<Answer> {
     let mut is_second = false;
     loop {
         let permit = match shared.keeper.enter(model, || has_left(stream)) {
@@ -393,7 +409,7 @@ fn ask(stream: &mut TcpStream, shared: &Shared, bytes: &[u8], head: &Head, form:
             Err(Refused::Left) => return None,
             Err(Refused::Failed(why)) => return Some(refuse(form, 503, &why)),
         };
-        let passed = pass_on(stream, permit.port, &permit.child.key, bytes, head);
+        let passed = pass_on(stream, permit.port, &permit.child.key, bytes, head, more);
         if matches!(passed, Passed::Done | Passed::Left) { return None; }
         // The connection closes a moment before the end of the program is known. The next request shall find that out, not this program again.
         let has_ended = permit.child.wait_end(Duration::from_secs(2));
@@ -408,9 +424,9 @@ fn ask(stream: &mut TcpStream, shared: &Shared, bytes: &[u8], head: &Head, form:
 
 /// Passes a request on to the loaded model at once, if there is one. It doesn't count as use of the model.
 #[unconfined]
-fn ask_loaded(stream: &mut TcpStream, shared: &Shared, bytes: &[u8], head: &Head, form: Form, path: &str) -> Option<Answer> {
+fn ask_loaded(stream: &mut TcpStream, shared: &Shared, bytes: &[u8], head: &Head, form: Form, path: &str, more: &str) -> Option<Answer> {
     if let Some((child, port)) = shared.keeper.now() {
-        if matches!(pass_on(stream, port, &child.key, bytes, head), Passed::Done | Passed::Left) { return None; }
+        if matches!(pass_on(stream, port, &child.key, bytes, head, more), Passed::Done | Passed::Left) { return None; }
     }
     Some(match path {
         "/slots" => good(String::from("[]")),
