@@ -1219,3 +1219,9 @@ Branch `release-2026-12-27`, with `release-stats-2026-12-27` and `release-settin
 - **Scripts that serve the site** (asked for by the owner): `site-qwen4.sh`, `site-muse-glimmer.sh`, `site-nemochonk.sh` and `site-all.sh`, with `tools/site.sh`. They find the model files, start `serve --model FILE` (or `serve` for all) and open the browser. Each was started with
   the real model: the page came, the browser was called once, "17 times 3" was answered with 51, and SIGTERM ended it with exit 0.
 - **Merged into `main`** 2026-12-27, with the owner's yes.
+- **Other versions of the three models** (asked for by the owner), on `release-2026-12-27` after the merge. A section `[NAME]` with `model = FILE` in the settings file now gets the best settings of the known model that the file is a version of, also in `serve` without a name, and keeps its own
+  name in the list of models. `site-*.sh` can name such a section (`MODEL_NAME` in `tools/site.sh`).
+- **Two reasons why such files didn't load:** Muse Glimmer's files by other makers have the word `llama4` for the way text is split, which llama.cpp treats as `inkling2`. A NemoChonk file with the layer that drafts counts it as a 41st block, which the engine waited for ("load thread"). Now it is left out,
+  as with Qwen4.
+- **Tried with three such files,** each alone and all six models through one server: right answers. Perplexity of 2,048 tokens of `docs/BENCHMARKS.md`, against the usual file: NemoChonk 8.535 and 8.530, Qwen4 in Q5_K_XL 6.280 and 6.058, Muse Glimmer in Q5_K_M 8.055 and 7.842.
+  Writing: Qwen4 50 to 72 tok/s, NemoChonk 38 to 50, Muse Glimmer 10 to 12 with 65,536 tokens and 7 with 163,840. Its output matrix (Q6_K, 1 GB) finds no room on the cards from 32,768 tokens on, so the processor multiplies it. From a SATA drive, loading took 36 to 98 s.

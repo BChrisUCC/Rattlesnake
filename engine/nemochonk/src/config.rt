@@ -80,10 +80,13 @@ impl Config {
             Some(span) if file.bytes(span) == b"nemochonk" => {}
             _ => return None,
         }
-        let blocks = size(file, "block_count")?;
-        let shared_heads = list(file, "attention.head_count_kv", blocks)?;
-        let dense = list(file, "feed_forward_length", blocks)?;
-        let expert = list(file, "expert_feed_forward_length", blocks)?;
+        // Some files also have the layer that drafts, as the last block. It isn't used, and the lists count it.
+        let all = size(file, "block_count")?;
+        let blocks = all.checked_sub(file.number(b"nemochonk.nextn_predict_layers").unwrap_or(0) as usize)?;
+        let mut shared_heads = list(file, "attention.head_count_kv", all)?;
+        let mut dense = list(file, "feed_forward_length", all)?;
+        let mut expert = list(file, "expert_feed_forward_length", all)?;
+        for own in [&mut shared_heads, &mut dense, &mut expert] { own.truncate(blocks); }
         let (dense_size, expert_size) = (*dense.iter().max()?, *expert.iter().max()?);
         let second = dense.iter().zip(&expert).map(|(&dense, &expert)| {
             if expert > 0 { Second::Experts } else if dense > 0 { Second::Dense } else { Second::Nothing }

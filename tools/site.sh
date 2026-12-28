@@ -1,5 +1,6 @@
 #!/bin/bash
-# Serves the site for one model or for all, and opens it in the browser. The site-*.sh scripts use it, with MODEL_FILE and OWN set (site-all.sh sets neither).
+# Serves the site for one model or for all, and opens it in the browser. The site-*.sh scripts use it, with MODEL_FILE and OWN set,
+# or MODEL_NAME for a model with a section in the settings file (site-all.sh sets none of them).
 # The program chooses the best settings, and the site's Settings page can change them. Options after the script's name go to the program.
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 program=$here/bazel-bin/app/rattlenode
@@ -13,6 +14,8 @@ if [ -n "$MODEL_FILE" ]; then
     [ -r "$file" ] || { echo "The model file is missing: ${file:-$models/$MODEL_FILE}" >&2; exit 1; }
     chosen=(--model "$file")
     echo "Model file: $file" >&2
+elif [ -n "$MODEL_NAME" ]; then
+    chosen=("$MODEL_NAME")
 else
     [ -d "$models" ] || { echo "The folder with the models is missing: $models" >&2; exit 1; }
     export RATTLESNAKE_MODELS_FOLDER=$models

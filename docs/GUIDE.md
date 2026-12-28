@@ -35,6 +35,12 @@ rattlenode config reset qwen4 temp                    # automatic again
 `config names` lists all of them. A flag counts more than an environment variable such as `RATTLESNAKE_PORT`, that more than the model's part of the file, and that more than its first lines.
 A wrong name or value is refused before it is written, and one that was typed into the file is told with its line.
 
+Another version of one of the three models gets a name of its own with a section. It then has the best settings of the model that it comes from, `serve NAME` and `run NAME` start it, and `serve` without a name offers it too:
+```ini
+[my-qwen]
+model = /path/to/first-file.gguf
+```
+
 With `-m`, nothing is chosen by itself, and the settings file isn't read:
 ```sh
 rattlenode -m MODEL-00001-of-00002.gguf -p "Name three rivers in Germany."

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """check_settings.py PROGRAM: models by name and the settings file, with made-up files in a folder of its own. Needs no model and changes nothing of the user's."""
-import os, subprocess, sys, tempfile
+import os, subprocess, sys, tempfile, struct
 bad = 0; program = os.path.abspath(sys.argv[1])
 def check(name, ok, seen=''):
     global bad; bad += not ok; print(('ok     ' if ok else 'FAILED ') + name + ('' if ok else f': {str(seen)[-900:]}'), flush=True)
@@ -46,4 +46,9 @@ with tempfile.TemporaryDirectory() as home:
     put(f'port = 9\nkeep-chats = yes\n[mine]\nmodel = ~/own/muse/Muse-Glimmer-1.5-30B-Q4_0.gguf\ntemp = 0.5\n')
     a = shown('mine'); check('a model of the user, and chats that are kept', a['temp'][0] == '0.5' and 'chats' in a['cache-disk'][0] and 'ctx-size' not in a, a)
     code, out, err = run('run', 'mine', 'hello'); check('it starts, and what only a server has is left out', code == 1 and 'port' not in err and 'models' not in err and ('ends' in err or 'cut off' in err), err)
+    # A version of a known model with a name of its own: that model's best settings, but not its section.
+    key, word = b'general.architecture', b'qwen4exp'
+    open(f'{home}/own/other.gguf', 'wb').write(b'GGUF' + struct.pack('<IQQQ', 3, 0, 1, len(key)) + key + struct.pack('<IQ', 8, len(word)) + word + bytes(64))
+    put('[qwen4]\ntemp = 0.1\n[other]\nmodel = ~/own/other.gguf\ntop-k = 7\n')
+    a, b = shown('other'), shown('qwen4'); check('a version with a name of its own', a['ctx-size'][0].startswith('262144') and a['draft'][0] == 'model' and a['top-k'][0] == '7' and 'temp' not in a and b['temp'][0] == '0.1' and 'top-k' not in b, (a, b))
 print('all ok' if not bad else f'{bad} FAILED'); sys.exit(bad > 0)

@@ -99,7 +99,7 @@ pub fn unknown(name: &str) -> String {
 
 /// The section of a model: that with its name, or with another word for it.
 pub fn section<'a>(own: &'a Own, name: &str, known: Option<&'static Known>) -> Option<&'a (String, Vec<Entry>)> {
-    own.models.iter().find(|one| one.0 == name || known.is_some_and(|known| by_name(&one.0).is_some_and(|other| other.name == known.name)))
+    own.models.iter().find(|one| one.0 == name).or_else(|| own.models.iter().find(|one| known.is_some_and(|known| by_name(&one.0).is_some_and(|other| other.name == known.name))))
 }
 
 /// The file of a model that the user named in the settings.
@@ -262,7 +262,7 @@ pub fn command(words: &[String], checks: &dyn Fn(&[String])) -> Result<String, S
             if let Some(name) = wanted { if !is_model(&own, name) { return Err(format!("there is no model \"{name}\". `list` shows the models")); } }
             let mut out = String::new();
             for (name, known) in models(&own) {
-                if wanted.is_some_and(|own| own != name && by_name(own).map(|own| own.name) != known.map(|own| own.name)) { continue; }
+                if wanted.is_some_and(|own| own != name && by_name(own).is_none_or(|own| own.name != name)) { continue; }
                 out.push_str(&format!("[{name}]\n"));
                 let path = own_model(&own, &name).or_else(|| known.and_then(|known| aids::catalog::versions(known, &aids::catalog::folders(common(&own, "models-folder").as_deref())).into_iter().next()).map(|own| own.path)).unwrap_or_default();
                 for one in layered(&own, &name, known, &path, true)? {
@@ -310,8 +310,10 @@ pub fn command(words: &[String], checks: &dyn Fn(&[String])) -> Result<String, S
 fn path_shown() -> String { path().unwrap_or_else(|| String::from("none, since HOME isn't set")) }
 
 /// All models that can have settings: those that are known, and the user's own.
+#[unconfined]
 pub fn models(own: &Own) -> Vec<(String, Option<&'static Known>)> {
     let mut out: Vec<(String, Option<&'static Known>)> = aids::catalog::KNOWN.iter().map(|known| (String::from(known.name), Some(known))).collect();
-    out.extend(own.models.iter().filter(|one| by_name(&one.0).is_none()).map(|one| (one.0.clone(), None)));
+    // A file of the user's own gets the best settings of the known model that it is a version of.
+    out.extend(own.models.iter().filter(|one| by_name(&one.0).is_none()).map(|one| (one.0.clone(), own_model(own, &one.0).and_then(|path| match aids::catalog::meant(&path, &[]) { Ok(aids::catalog::Meant::File(_, known)) => known, _ => None }))));
     out
 }
