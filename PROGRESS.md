@@ -7,7 +7,8 @@ A standalone, GGUF-only local LLM inference engine written in Anthropic's Rattle
 
 The project and its repository are called **Rattlesnake** (owner, 2026-12-20). The program is still `rattlenode`.
 
-## Decisions (2026-12-18, updated 2026-12-24)
+## Decisions (2026-12-18, updated 2026-12-27)
+- **Public release (owner, 2026-12-27: "Go with your recommendations"):** all recommended answers in `docs/RELEASE_PLAN.md` and `docs/EASE_PLAN.md` hold: Apache-2.0, own web page with settings and statistics, chats only in the browser, models only from this computer unless asked, no speed card. Merging, pushing, tagging and publishing still need the owner's word each time.
 - Backends: **CPU (pure Rattle) + CUDA 12.9 only. No Vulkan.** If only CUDA 13+ is installed, build `sm_86` only and run the P100's share on CPU.
 - v1 quant types = only those present in the user's two GGUF files (from the Milestone 0 inventory).
 - **Qwen4 first (owner, 2026-12-18: "Start with Qwen4 first in the prompt. The engine should be able to run the GGUFs of the listed models").** Qwen4 end to end is Milestone 5a, NemoChonk is 5b. Both are required v1 deliverables; a NemoChonk problem must not block Qwen4. Previous versions: `*.bak-nemofirst`.
@@ -120,6 +121,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-27 | NemoChonk starts on the next token early; long prompts in groups by default; Muse Glimmer's drafter by default | On `capy-2026-12-27`, measured | 46.6 to 50.2 tok/s with the same texts. 7 to 9% faster reading from 32,000 tokens on. Muse Glimmer 24.5 to 29 to 35 tok/s |
 | 2026-12-27 | NemoChonk's first card works on a hinted token beside the second card | On `capy-2026-12-27`, measured | 50.1 to 52.0 tok/s on new text, 48.7 to 58.8 on repeated text |
 | 2026-12-27 | NemoChonk skips zeros by default, Muse Glimmer's first card reads a token while the drafter works | **Done**, merged into `main` 2026-12-27 | NemoChonk 52.2 to 53.9 tok/s, Muse Glimmer with its drafter 32.0 to 33.5 |
+| 2026-12-27 | First release, stage 1 and first features: license, repairs, models by name, settings file, numbers under each answer, loading screen, web page | On `release-2026-12-27`, checked with all three models, not merged | Qwen4 writes 80.4 to 81.4 tok/s, `main` 77.9 to 81.1 in the same runs |
 
 ## Open issues / blockers (2026-12-27)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -143,7 +145,9 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - `tools/settings.py` for each model: batch size, threads and draft length. Another batch size for Qwen4 needs its accuracy check, as its top token is at 99.02%.
 - Short requests before a long one: whether any wait shows in daily use (`rattlenode_wait_seconds`). Round 8 of the feature plan, several answers at once, only if it does.
 
-**Open, for the owner to decide:** whether `RATTLE_AHEAD`, `RATTLE_FOLLOW` and `RATTLE_SHARED_DRAW` become the default, a license, and whether `PROMPT.md` takes up the features that were built after v1.0 on the owner's word.
+**Being built on `release-2026-12-27`:** the settings tab and the statistics of the web page, `status`, `stop` and `logs`. After that stage 3 (`pull`, first start) and stage 4 (package, guides) of `docs/RELEASE_PLAN.md`.
+
+**Open, for the owner to decide:** merging `release-2026-12-27` and `ahead-default-2026-12-27`, whether `RATTLE_FOLLOW` and `RATTLE_SHARED_DRAW` become the default, and whether `PROMPT.md` takes up the features that were built after v1.0 on the owner's word.
 
 ## Detailed chronological log
 
@@ -1167,3 +1171,17 @@ Branch `next-2026-12-27`, on top of `capy-2026-12-27`, merged into `main` at the
 Later that day, all 76 descriptions of the settings page were written again in plain words and compared with `--help` and the code. Wrong start values in the prototype were corrected (Qwen4's temperature is 1.0, `repeat-last-n` looks at the whole text and DRY at 64 tokens).
 
 The owner then asked for a statistics page. It is in the clickable version and in `docs/WEB_DESIGN.md`, section 4, with what the engine can already count and what is missing. 2.5, 2.7 and 4.7 of `docs/EASE_PLAN.md` moved into the first release as step G. Still no engine code.
+
+### First release: stage 1 and the first features (2026-12-27)
+Branch `release-2026-12-27` on top of `main` at `cf76c09`, local. The owner accepted all recommendations of the two plans that evening.
+- **Repairs:** no crash after a typo (100 of 100 tries end cleanly, 37 of 40 crashed before), a card without built kernels is left out with a reason, clean messages. License Apache-2.0 with `NOTICE` and `THIRD_PARTY_NOTICES.md`. Four old backup files were removed.
+- **By name:** `run`, `serve`, `list`, `info`, `config`. `serve NAME --show-plan` gives the same plan as the run scripts for Qwen4 and Muse Glimmer. With too little free RAM the chat gets shorter instead of a refusal.
+- **Settings file:** `app/src/config.rt`. Flags count more than the environment, that more than the model's section, that more than the first lines, and all more than what is automatic. A wrong value is found by its line, and nothing is written that a start would refuse. `pictures = yes` finds the picture file beside the model.
+- **Numbers:** `engine/figures` makes the line under each answer, the reading bar and the reason for a slow start. `timings` tells more, now also in the Responses form.
+- **Loading screen:** the bytes come from `rchar` in `/proc/self/io`, less what the plan leaves on the drive. Qwen4 7.1 s, Muse Glimmer 6.5 s, NemoChonk 18 s (files partly in Linux's memory).
+- **Apps:** `continue_final_message`, `chat_template_caps` in `/props`, `context_length` in `/v1/models`, `--allow-origin NAME`. A side effect for Unsloth: its level "medium" now reaches Qwen4 and NemoChonk as "low", which is Unsloth's own mapping once it sees the template.
+- **Web page:** `engine/watch/src/page/` with chat, status and connecting apps, 1,270 lines and no outside code. Tried with the real Qwen4: numbers, table and code, a file of 10,700 tokens (first word after 16.0 s, the next questions after 0.6 and 0.3 s), a reload in the middle of an answer, stop, continue, a temporary chat. A picture with Muse Glimmer.
+- **Checks:** `check_page.py` 110 ok, `check_settings.py` 30, `check_terminal.py` 29 (and with Qwen4 before the settings file), `check_watch.py` without a model 21, `check_watch_parts.py` 39, `check_router.py`, `check_openapi.py`, `check_docs.py`: all exit 0. `check_server.py` with Qwen4 and `--draft model`: all pass, before the web page was merged.
+- **Speed:** `TOKENS=128 tools/speed.sh qwen4`, `main` and this branch in turns, two runs each over the same six texts: writing 77.9 and 81.1 against 81.4 and 80.4 tok/s, reading 522 and 540 against 538 and 539, the same 82.89% of the experts on the cards, no swap. No math was changed, so the accuracy gates were not run again.
+- **Learned:** a check started with `&` in a shell has Ctrl+C ignored, and so have its programs (`check_terminal.py` resets it now). `--remote_upload_local_results=false` doesn't keep Bazel from writing into `--disk_cache`: that filled `/home`. Building with `--output_base` on another disk and `--disk_cache=` avoids it.
+- **Not checked:** the apps themselves (Unsloth, Jan, Zed, Open WebUI) against this build, a real card without kernels, browsers other than Chromium.

@@ -5,6 +5,7 @@
 mod config;
 mod loading;
 mod remote;
+mod servers;
 mod start;
 mod talk;
 mod words;
@@ -35,6 +36,9 @@ rattlenode serve MODEL [options]                 serves on this computer, for ap
                                                  that of `config set models-folder FOLDER`
 rattlenode list                                  shows the models that are known, and where they are
 rattlenode info MODEL                            describes a model
+rattlenode status                                shows the servers that run here: model, address, memory, speed. With --json for programs
+rattlenode stop [PORT]                           ends a server, as Ctrl+C does there
+rattlenode logs [PORT] [--follow]                shows the end of a server's log, and with --follow what is added to it
 rattlenode config [show MODEL]                   shows the settings, and where each comes from. config set [MODEL] NAME VALUE changes one for all later
                                                  starts, config reset [MODEL] NAME takes that back, config names lists them, config check tries them
 rattlenode -m MODEL.gguf -p PROMPT [options]     answers one prompt, and chooses nothing by itself
@@ -231,6 +235,8 @@ struct Options {
     models: Option<String>,
     unload_after: Option<u64>,
     log_file: Option<String>,
+    /// The user named no file, so the terminal shows as much as without one.
+    has_own_log: bool,
     /// Whether the user chose what the log tells.
     has_level: bool,
     log_prompts: Option<String>,
@@ -297,7 +303,7 @@ fn unknown(name: &str) -> String {
 fn options(words: &[String]) -> Options {
     let mut out = Options {
         model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, answer_room: None, starts: None, think_end: None, mends: false, notes: false, template: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, chooses: false, shortens: false, shows_plan: false, first_blocks: None, slots: None, spare: 0, eyes: None, eyes_most: 576, eyes_on: String::from("auto"), eyes_room: 0, embeds: None, ranks: None, beside_most: 4096, beside_room: 0, images: Vec::new(), batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, saves: None, saves_most: 20 << 30, order: Order::LongestUnused, prompt_cache: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), origins: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
-        serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None, models: None, unload_after: None, log_file: None, has_level: false, log_prompts: None, log_prompts_mib: None, crash_folder: None,
+        serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None, models: None, unload_after: None, log_file: None, has_own_log: false, has_level: false, log_prompts: None, log_prompts_mib: None, crash_folder: None,
     };
     // A key in the environment isn't seen in the list of programs, as one on the command line would be.
     if let Ok(key) = std::env::var("RATTLENODE_API_KEY") { if !key.is_empty() { out.keys.push(key); } }
@@ -398,7 +404,8 @@ fn options(words: &[String]) -> Options {
             "--bench" => out.bench = Some(value),
             "--models" => out.models = Some(value),
             "--log-level" => match Level::of(&value) { Some(level) => { watch::set_level(level); out.has_level = true; } None => stop("--log-level is error, warn, info or debug") },
-            "--log-file" => out.log_file = Some(whole_path(&value)),
+            "--log-file" if value == "auto" => out.has_own_log = true,
+            "--log-file" => (out.log_file, out.has_own_log) = (Some(whole_path(&value)), false),
             "--log-prompts" => out.log_prompts = Some(whole_path(&value)),
             "--log-prompts-mib" => out.log_prompts_mib = Some(parsed(&name, value)),
             "--crash-folder" => out.crash_folder = Some(whole_path(&value)),
@@ -456,6 +463,7 @@ fn options(words: &[String]) -> Options {
     if out.draft != "model" && out.draft_model.is_some() { stop("--draft-model FILE needs --draft model"); }
     if out.draft_k.is_some_and(|most| most == 0 || most > 8) { stop("--draft-k goes from 1 to 8"); }
     if !["127.0.0.1", "::1", "localhost"].contains(&out.host.as_str()) { stop("--host can only be this computer: 127.0.0.1, ::1 or localhost"); }
+    if out.has_own_log { out.log_file = servers::log_of(out.port); }
     out
 }
 
@@ -505,10 +513,13 @@ fn serve_models(options: &Options, path: &str) {
     let program = match std::env::current_exe() { Ok(own) => own.display().to_string(), Err(error) => stop(&format!("can't find this program's own file: {error}")) };
     let listener = match TcpListener::bind((options.host.as_str(), options.port)) { Ok(listener) => listener, Err(error) => stop(&taken(options.port, &error)) };
     note_cards();
+    let port = listener.local_addr().map_or(options.port, |own| own.port());
+    servers::note(&options.host, port, "several models", options.log_file.as_deref());
     let ending = Arc::new(AtomicBool::new(false));
     watch(ending.clone(), options.watches_input);
     let idle = options.unload_after.filter(|own| *own > 0).map(Duration::from_secs);
     router::serve(listener, router::Options { program, host: options.host.clone(), port: options.port, keys: options.keys.clone(), origins: options.origins.clone(), idle, settings }, ending);
+    servers::forget(port);
 }
 
 /// After so many bytes, the log goes on in another file.
@@ -536,7 +547,9 @@ fn state_folder() -> Option<String> {
 #[unconfined]
 fn watch_over(options: &Options, arguments: &[String]) {
     if let Some(path) = &options.log_file {
-        match LogFile::open(path, MOST_LOG) { Ok(file) => watch::set_file(file), Err(error) => stop(&error) }
+        // Nobody asked for the log in its usual place, so the server also starts without it.
+        if options.has_own_log { if let Some((folder, _)) = path.rsplit_once('/') { let _ = std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(folder); } }
+        match LogFile::open(path, MOST_LOG) { Ok(file) => watch::set_file(file), Err(error) if options.has_own_log => watch::warn(&error), Err(error) => stop(&error) }
     }
     let Some(folder) = options.crash_folder.clone().or_else(state_folder) else { return };
     let time = std::env::current_exe().and_then(std::fs::metadata).and_then(|own| own.modified()).ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok());
@@ -593,7 +606,7 @@ fn set_up(words: &[String]) -> Result<String, String> {
     aids::setup(tool, address, model, has_key, context)
 }
 
-const WORDS: [&str; 16] = ["config", "run", "serve", "list", "info", "doctor", "cards", "model", "check", "completion", "setup", "chat", "service", "version", "ls", "show"];
+const WORDS: [&str; 20] = ["status", "ps", "stop", "logs", "config", "run", "serve", "list", "info", "doctor", "cards", "model", "check", "completion", "setup", "chat", "service", "version", "ls", "show"];
 
 /// The words that can stand first. They need no model in memory, and all but `chat` only print something.
 #[unconfined]
@@ -611,6 +624,7 @@ fn aid(words: &[String]) {
         "check" => aids::check_weights(&aids::shards(&one("a model file")), |line| eprintln!("{line}")),
         "completion" => aids::completion(&one("bash, zsh or fish"), HELP),
         "setup" => set_up(&words[1..]),
+        "status" | "ps" | "stop" | "logs" => servers::command(words),
         "config" => config::command(&words[1..], &|flags| {
             let words: Vec<String> = ["-m", "x", "--serve"].iter().map(|own| String::from(*own)).chain(flags.iter().cloned()).collect();
             options(&words);
@@ -953,6 +967,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
         match TcpListener::bind((options.host.as_str(), options.port)) {
             Ok(listener) => {
                 watch::keep_telling();
+                servers::note(&options.host, listener.local_addr().map_or(options.port, |own| own.port()), &speaker.name, options.log_file.as_deref());
                 Some(listener)
             }
             Err(error) => stop(&taken(options.port, &error)),
@@ -975,7 +990,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     }
     let drafter = if options.draft == "model" { Some(options.draft_model.as_deref().unwrap_or("")) } else { None };
     // A person sees a bar and a short table, and everybody else the lines of the log.
-    let is_shown = watch::terminal::has_styles() && !options.has_level && options.log_file.is_none();
+    let is_shown = watch::terminal::has_styles() && !options.has_level && (options.log_file.is_none() || options.has_own_log);
     let mut bar = if is_shown {
         let size: u64 = paths.iter().map(|path| std::fs::metadata(path).map_or(0, |own| own.len())).sum();
         // What stays on the drive isn't read now.
@@ -1013,10 +1028,12 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     if let Some(disk) = &mut disk { disk.hold(holds); }
     let files = if options.saves.is_some() || options.prompt_cache.is_some() { Some((own, holds, options.saves.clone().map(|folder| (folder, options.saves_most)))) } else { None };
     let keeping = Keeping { limit: cache as usize, order: options.order, disk, files, looker };
+    let is_loaded = format!("{} loaded in {:.1} s, at most {} tokens in a text", speaker.name, start.elapsed().as_secs_f64(), options.context);
     if is_shown {
+        watch::note(&is_loaded);
         loading::show(engine.places(), plan.is_some());
         eprintln!("\n{} is ready after {}. A chat can have {} tokens.", speaker.name, figures::seconds(start.elapsed().as_secs_f64()), figures::grouped(options.context));
-    } else { watch::info(&format!("{} loaded in {:.1} s, at most {} tokens in a text", speaker.name, start.elapsed().as_secs_f64(), options.context)); }
+    } else { watch::info(&is_loaded); }
     if let Some(plan) = plan.as_ref().filter(|_| !is_shown) {
         // The plan in bytes. What it calls states is the KV cache and what the recurrent blocks remember.
         watch::info(&format!("{:8}{:>16}{:>16}{:>16}{:>16}{:>16}", "bytes", "weights", "KV and states", "experts", "scratch", "sum"));
@@ -1062,6 +1079,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
         let mut workers = Workers::new(options.threads);
         let draft = options.drafts();
         if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, draft, keeping) { broken(&format!("the model's thread ended: {error:?}")); }
+        servers::forget(port);
         return;
     }
     let mut workers = Workers::new(options.threads);
