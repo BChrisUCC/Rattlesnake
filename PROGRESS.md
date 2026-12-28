@@ -1248,4 +1248,5 @@ Asked for by the owner. Branch `formats-2026-12-28`, with local `main` (`23585f2
   official code. llama.cpp on the processor, 511 tokens of `docs/BENCHMARKS.md`: 5.5889, ours on the cards 5.5794. The usual files against `main`'s program, perplexity of 1,024 tokens: Muse Glimmer 8.57915, Qwen4 5.89905 and NemoChonk 9.02243, each the same in both.
 - A second Muse Glimmer file in NVFP4 by another maker wrote the same right words on the cards.
 - **Learned:** NemoChonk needed `--cache-gib 0` for its check, since other programs left too little RAM. A rebuild in another worktree while a baseline uses its program can change the baseline, so its speeds were measured again.
-- **Not checked:** Muse Glimmer's drafter with the NVFP4 file, and the long check of 10,000 tokens (`tools/check_generation_muse.sh`) with it.
+- **Muse Glimmer's drafter with the NVFP4 file** (`--draft model --draft-k 2`), one prompt, 300 tokens at temperature 0: the same text with and without it, 31.9 and 23.7 tok/s, 165 of 210 drafted tokens kept.
+- **Not checked:** the long check of 10,000 tokens (`tools/check_generation_muse.sh`) with the NVFP4 file.
