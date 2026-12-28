@@ -1202,10 +1202,13 @@ Branch `release-2026-12-27`, with `release-stats-2026-12-27` and `release-settin
 - **Front page:** `README.md` is short now, and the guide with all options is `docs/GUIDE.md`. `doctor` estimates the RAM from the files and the cards instead of fixed numbers, and takes names. Crash reports keep only the last part of each path.
 - **Without a model, all exit 0:** `check_docs.py`, `check_settings.py`, `check_servers.py`, `check_terminal.py`, `check_pull.py`, `check_stats.py`, `check_page.py`, `check_openapi.py`, `check_watch_parts.py`, `check_router.py`, `check_web_settings.py`, `//tests/aids:trial`.
 - **With Qwen4:** `check_setup.py ... --ctx-size 65536` all ok, with Claude Code itself and `connect` there and back. From the page and over HTTP: 262,144 to 65,536 tokens and 8 to 7 threads, back after 11 to 13 s in the same process. 1,048,576 tokens are refused with the
-  size that fits, a running answer ends before the restart, and the cards are given back at the end. Muse Glimmer the same, back after 6.5 s.
+  size that fits, a running answer ends before the restart, and the cards are given back at the end. Muse Glimmer (back after 6.5 s) and NemoChonk (17 to 19 s) the same.
 - **All three through one server,** each asked twice in turns: right answers. A change took 9 to 12 s to Qwen4, 14 to 21 s to Muse Glimmer (with its thoughts) and 17 to 20 s to NemoChonk.
 - **Long text with Qwen4** (`tools/check_score.py`, the first 16,384 tokens of this file, perplexity over all, and past 8,192): both cards 5.15750 and 5.35838, RTX 3060 Ti alone 5.15940 and 5.36024, P100 alone 5.15737 and 5.35887, processor alone 5.15697 and 5.35525
   (1,233 s). The largest difference is 0.09%.
 - **Learned:** a program that asks CUDA for the cards' memory keeps about 390 MB of them for as long as it runs. The server for several models did that for the settings page, and no longer does. For the same reason a second program that asks the cards while a model fills them can make
   that one run out of memory (seen once with the P100 alone), so the first start doesn't ask while a server runs. `doctor` and `cards` still do.
 - A constant that holds very much text can't be proved: the page's program passed with 134 KB and failed with 160 KB, so it is in two constants now. The description of the server failed near 64 KB.
+- **Speed:** `TOKENS=128 tools/speed.sh qwen4`, `main` (`cf76c09`) and this branch in turns, twice each: writing 80.8 and 79.0 against 79.6 and 80.6 tok/s, reading 620 to 655 against 553 to 657 (one slow reading right after a start, the other three 645 to 657). With `serve qwen4`
+  and the statistics on and off in turns, 8 answers of 200 tokens each: 90.4 and 90.1 tok/s.
+- **Unsloth Studio's own code** (its version of 2026-12-27) against `serve qwen4`: all works, now also switching the thoughts off through a connection of the type Custom. `check_unsloth.py` was brought up to date with that.

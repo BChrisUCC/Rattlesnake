@@ -22,14 +22,14 @@ async def ask(client, model, messages, **more):
 async def main():
     for kind in ('llama_cpp', 'custom'):
         client = ExternalProviderClient(provider_type=kind, base_url=address, api_key='')
-        models = await client.list_models(); check(f'{kind}: lists one model: {[m.get("id") for m in models]}', len(models) == 1, models); model = models[0]['id']; nemo = 'Nemo' in model
+        models = await client.list_models(); check(f'{kind}: lists one model, by one name or two: {[m.get("id") for m in models]}', len(models) in (1, 2), models); model = models[0]['id']; nemo = 'Nemo' in model
         window = await client.served_context_window(model); check(f'{kind}: sees the longest chat: {window}', bool(window), window)
         chat = [{'role': 'system', 'content': 'You are brief.'}, {'role': 'user', 'content': 'What is the capital of Italy? One word.'}]
         usual = dict(temperature=0.6, top_p=0.95, max_tokens=2048, top_k=20, min_p=0.0, repetition_penalty=1.0)
         a = await ask(client, model, chat, enable_thinking=True, **usual); check(f'{kind}: answers with thoughts, first words after {a["first"] or 0:.2f} s', 'Rome' in a['text'] and a['thoughts'] and a['end'] == 'stop' and not a['error'], a)
         check(f'{kind}: gets the counts of tokens', bool(a['usage']) and a['usage']['completion_tokens'] > 0, a)
         a = await ask(client, model, chat, enable_thinking=False, **usual); off = kind == 'llama_cpp' and not nemo
-        check(f'{kind}: thinking switched off ' + ('works' if off else 'has no effect, as expected'), 'Rome' in a['text'] and bool(a['thoughts']) != off and not a['error'], a)
+        check(f'{kind}: thinking switched off ' + ('works' if off or not a['thoughts'] else 'has no effect, as in older versions of Unsloth'), 'Rome' in a['text'] and not (off and a['thoughts']) and not a['error'], a)
         for effort in ('low', 'high'):
             a = await ask(client, model, chat, enable_thinking=True, reasoning_effort=effort, **usual); check(f'{kind}: effort {effort}', 'Rome' in a['text'] and not a['error'], a)
         chat += [{'role': 'assistant', 'content': 'Rome'}, {'role': 'user', 'content': [{'type': 'text', 'text': 'And of France? One word.'}]}]
