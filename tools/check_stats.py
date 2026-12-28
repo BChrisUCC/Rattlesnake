@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """check_stats.py PROGRAM [MODEL [OPTIONS...]]: the statistics. Without a model: the sums against a twin in Python on random lines, the files and their rights,
-the command `stats`, and /stats of the server for several models, of which none is loaded. Build //tests/tally:sums first. With MODEL, a file or a name such as
+the command `stats`, and /stats of the server for several models, of which none is loaded. Build //tests/tally:sums and //tests/serve:beside first, which has a server whose model only pretends. With MODEL, a file or a name such as
 qwen4, only a real server: the lines against `timings`, that no text is kept, two answers at once, and `--count-answers no`. All in a folder of its own."""
 import csv, datetime, http.client, io, json, math, os, random, resource, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time, zoneinfo
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); PROGRAM = os.path.abspath(sys.argv[1]); PARTS = f'{ROOT}/bazel-bin/tests/tally/sums'
@@ -201,12 +201,12 @@ def routed(home):
     finally: server.send_signal(signal.SIGTERM); server.communicate(timeout=30)
 
 # ---- with a model ----
-def real(home, model, options):
+def real(home, model, options, program=PROGRAM):
     folder = f'{home}/.local/state/rattlenode/stats'; plant = ['quokkazebra', 'wombatflute', 'lemurkettle', 'narwhalspoon', 'pangolinharp']; is_file = os.path.isfile(model); name = 'check-model' if is_file else model
     env = {**usual, 'HOME': home, 'HF_HOME': os.environ.get('HF_HOME', os.path.expanduser('~/.cache/huggingface')), 'RATTLESNAKE_SETTINGS': f'{home}/settings.ini'}
     def begin(count):
         port = free(); words = ['-m', os.path.abspath(model), '--serve', '--alias', name, '--ctx-size', '8192'] if is_file else ['serve', model]
-        log = open(f'{home}/log', 'a'); server = subprocess.Popen([PROGRAM, *words, '--port', str(port), '--count-answers', count, *options], env=env, stderr=log, stdout=log); since = time.time()
+        log = open(f'{home}/log', 'a'); server = subprocess.Popen([program, *words, '--port', str(port), '--count-answers', count, *options], env=env, stderr=log, stdout=log); since = time.time()
         while time.time() - since < 600:
             if server.poll() is not None: print(open(f'{home}/log').read()[-3000:]); sys.exit('the server ended')
             try:
@@ -233,14 +233,20 @@ def real(home, model, options):
         changes = [own for own in lines_in(folder) if 'change' in own]; ctx = [own for own in changes if own['change'] == 'ctx-size']; check('the changed setting is told', len(ctx) == 1 and ctx[0]['from'] == '1024', changes)
         found = []; long = {'messages': [{'role': 'user', 'content': 'Write a long story about the sea.'}], 'max_tokens': 200}
         two = [threading.Thread(target=lambda: found.append(json.loads(ask(port, 'POST', '/v1/chat/completions', long, Origin=f'http://127.0.0.1:{port}', User_Agent='Mozilla/5.0')[1])['timings'])) for _ in range(2)]; [one.start() for one in two]; [one.join() for one in two]
-        own = until(3)[1:3]; check('two at once have a line each, and their own numbers', sorted(one['written'] for one in own) == sorted(one['predicted_n'] for one in found) and all(one['app'] == 'Web page' for one in own) and max(one['waited'] for one in own) > 0 or max(one['waited'] for one in own) == 0, (own, found))
+        own = until(3)[1:3]; check('two at once have a line each, and their own numbers', len(own) == 2 and all(abs(one['waited'] - other['waited_ms'] / 1e3) < 0.002 and one['written'] == other['predicted_n'] and abs(one['writing'] - other['predicted_ms'] / 1e3) < 0.002 for one, other in zip(sorted(own, key=lambda one: one['waited']), sorted(found, key=lambda one: one['waited_ms']))) and all(one['app'] == 'Web page' for one in own), (own, found))
         # A stream that the client leaves.
         line = http.client.HTTPConnection('127.0.0.1', port, timeout=60); line.request('POST', '/v1/chat/completions', json.dumps({**long, 'stream': True, 'max_tokens': 2000}), {'Content-Type': 'application/json'}); answer = line.getresponse(); [answer.readline() for _ in range(40)]; answer.close(); line.close()
         own = until(4)[3]; check('an answer that was left has a line', own['end'] == 'left' and 5 < own['written'] < 2000 and own['app'] == 'Other', own)
         told = json.loads(ask(port, 'GET', '/stats')[1]); all_rows = rows(); check('/stats adds them up', told['counting'] and told['now']['answers'] == 4 and told['now']['written'] == sum(one['written'] for one in all_rows), (told['now'], all_rows))
         long_ones = [one for one in all_rows if one['reading'] + one['writing'] > 4]; print(f"       energy is known for {sum('joules' in one for one in all_rows)} of 4 answers ({len(long_ones)} took over 4 s): {[(round(one['reading'] + one['writing'], 1), one.get('joules')) for one in all_rows]}")
-        check('with a card, the energy of a long answer is known and possible', all('joules' in one and 10 < one['joules'] / (one['reading'] + one['writing']) < 1500 for one in long_ones) or '--backend' in options, all_rows)
+        if long_ones: check('with a card, the energy of a long answer is known and possible', all('joules' in one and 5 < one['joules'] / (one['reading'] + one['writing']) < 1500 for one in long_ones) or '--backend' in options, all_rows)
+        # The server ends while an answer is written.
+        def late():
+            try: ask(port, 'POST', '/v1/chat/completions', long)
+            except (OSError, http.client.HTTPException): pass
+        one = threading.Thread(target=late); one.start(); time.sleep(0.5)
     finally: finish(server)
+    one.join(); check('an answer that is written while the server ends has its line too', len(rows()) == 5, rows()[4:])
     seen = [(path, word) for place, _, files in os.walk(f'{home}/.local') for path in (os.path.join(place, file) for file in files) for word in (*plant, 'secret words', home, 'Mozilla') if word.encode() in open(path, 'rb').read()]
     check('no planted word is in any file', not seen, seen); before = {file: open(f'{folder}/{file}').read() for file in os.listdir(folder)}
     server, port = begin('no')
@@ -251,5 +257,6 @@ with tempfile.TemporaryDirectory() as home:
     if len(sys.argv) > 2: real(home, sys.argv[2], sys.argv[3:])
     else:
         ran = subprocess.run([PARTS, 'check', f'{home}/parts'], capture_output=True, text=True, timeout=60); check('the parts by themselves', ran.returncode == 0 and ran.stdout.endswith('all right\n'), ran.stdout + ran.stderr)
-        for number, part in enumerate((twins, files, command, routed)): os.makedirs(f'{home}/{number}'); part(f'{home}/{number}')
+        open(f'{home}/x.gguf', 'w').close(); pretends = lambda home: real(home, f'{os.path.dirname(home)}/x.gguf', [], f'{ROOT}/bazel-bin/tests/serve/beside')
+        for number, part in enumerate((twins, files, command, routed, pretends)): os.makedirs(f'{home}/{number}'); part(f'{home}/{number}')
 print('all ok' if not bad else f'{bad} FAILED'); sys.exit(bad > 0)

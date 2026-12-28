@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """tools/check_router.py: checks the server for several models with programs that only act as models, so it needs no model and no card.
 Build //tests/router/... first. The settings files are checked by a program of their own, which runs here too."""
-import http.client, json, os, signal, socket, subprocess, sys, tempfile, threading, time
+import http.client, json, os, re, signal, socket, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = f"{ROOT}/bazel-bin/tests/router"
@@ -413,6 +413,11 @@ def check_origins(home):
     check(not own.log("start"), "none of this loaded a model")
     status, got, answer = own.ask("POST", "/v1/chat/completions", {"model": "a"}, {**app, **bearer})
     check(status == 200 and answer["right"] and got["Access-Control-Allow-Origin"] == "tauri://localhost" and got["Vary"] == "Origin" and got["X-Own"] == "yes", "an answer that is passed on has the headers, and the program never sees the origin")
+    # What the program is told for its statistics.
+    note = lambda model, heads: own.ask("POST", "/v1/chat/completions", {"model": model}, {**bearer, **heads})[2]["heads"]
+    first, later = note("slow", {"User-Agent": "app/1"}), note("slow", {"Origin": f"http://127.0.0.1:{own.port}", "X-Rattlesnake-Router": "waited=99 loads"})
+    check(first["user-agent"] == "app/1" and re.fullmatch(r"waited=0\.[6-9]\d\d loads|waited=[1-9]\.\d\d\d loads", first["x-rattlesnake-router"]), f"the program hears how long a request waited for its model: {first}")
+    check(re.fullmatch(r"waited=0\.\d\d\d page", later["x-rattlesnake-router"]), f"and that this server's page asked, which no client can say itself: {later}")
     check("Access-Control-Allow-Origin" not in own.ask("POST", "/v1/chat/completions", {"model": "a"}, bearer)[1], "a program without an origin gets the same as ever")
     # A stream, byte for byte.
     line, text, body = socket.create_connection(("127.0.0.1", own.port), timeout=5), b"", b'{"model": "a", "events": 3}'
