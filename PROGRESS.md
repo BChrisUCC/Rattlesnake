@@ -122,6 +122,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-27 | NemoChonk's first card works on a hinted token beside the second card | On `capy-2026-12-27`, measured | 50.1 to 52.0 tok/s on new text, 48.7 to 58.8 on repeated text |
 | 2026-12-27 | NemoChonk skips zeros by default, Muse Glimmer's first card reads a token while the drafter works | **Done**, merged into `main` 2026-12-27 | NemoChonk 52.2 to 53.9 tok/s, Muse Glimmer with its drafter 32.0 to 33.5 |
 | 2026-12-27 | First release, stage 1 and first features: license, repairs, models by name, settings file, numbers under each answer, loading screen, web page | **Done**, merged into `main` 2026-12-27, checked with all three models, not merged | Qwen4 writes 80.4 to 81.4 tok/s, `main` 77.9 to 81.1 in the same runs |
+| 2026-12-28 | NVFP4, and Tensor Cores for Q6_K experts | On `formats-2026-12-28`, measured, not merged | Muse Glimmer in NVFP4 writes 23.5 tok/s (`UD-Q4_K_XL` 25.2) and passes the accuracy check. A Qwen4 file with Q6_K experts reads about 4% faster |
 
 ## Open issues / blockers (2026-12-27)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -1235,3 +1236,16 @@ Branch `release-2026-12-27`, with `release-stats-2026-12-27` and `release-settin
 - **Checks:** `//tests/figures:check`, `//tests/aids:trial`, `check_terminal.py` without a model (31, three of them new or changed), `check_pull.py`: exit 0.
 - **With Qwen4 on both cards,** in a terminal: a talk, a text of 11,550 tokens, `/stats` and a single question. Bars and numbers came as described, the model was ready after 7.1 s. `check_terminal.py` with the model as well: all ok.
 - **Merged into `main`** 2026-12-28, with the owner's yes, together with the other versions of the models.
+
+### NVFP4, and Tensor Cores for Q6_K experts (2026-12-28)
+Asked for by the owner. Branch `formats-2026-12-28`, with local `main` (`23585f2`) merged in. Not merged into `main`, not pushed.
+- **NVFP4** (GGUF type 40) is read on the processor and both cards. The scale of each matrix (`NAME.scale`) is carried in unused bits of its rows (`docs/FORMATS.md`). Refused with a clear message: NVFP4 without its scale, a scale on another format, matrices under 512 columns.
+  FP8, MXFP8 and other unknown types are refused by name.
+- **Kernels:** one vector with 4 rows for each warp and the next loads ahead, 2 to 4 vectors with 8 rows, FP16 Tensor Cores (`halves.h`) for more on the 3060 Ti, tiles on the P100. The first version for one vector wrote 21.5 tok/s, 13% slower than `UD-Q4_K_XL`.
+  Loading ahead made it 23.5 against 25.2 in the same session. Reading stays about 13% slower (300 against 343 tok/s after 2,048 tokens), open.
+- **Q6_K experts** use the same FP16 Tensor Cores on the 3060 Ti: 8,000 tokens at about 740 instead of 710 tok/s with a Qwen4 UD-Q5_K_XL file. `RATTLE_Q6_TENSOR=0` turns them off.
+- **Checks:** `check_kernels.py` on the processor 80 ok, on each card with `SPLIT=1 CLOSE=1` 104 ok. `check_experts.py Q6_K` 0 failed. `check_qwen4.py` with `tests/golden/muse_nvfp4`: all gates pass, the top token equal at 5,271 of 5,271 positions, perplexity 33.50457 against 33.50455 of the
+  official code. llama.cpp on the processor, 511 tokens of `docs/BENCHMARKS.md`: 5.5889, ours on the cards 5.5794. The usual files against `main`'s program, perplexity of 1,024 tokens: Muse Glimmer 8.57915, Qwen4 5.89905 and NemoChonk 9.02243, each the same in both.
+- A second Muse Glimmer file in NVFP4 by another maker wrote the same right words on the cards.
+- **Learned:** NemoChonk needed `--cache-gib 0` for its check, since other programs left too little RAM. A rebuild in another worktree while a baseline uses its program can change the baseline, so its speeds were measured again.
+- **Not checked:** Muse Glimmer's drafter with the NVFP4 file, and the long check of 10,000 tokens (`tools/check_generation_muse.sh`) with it.
