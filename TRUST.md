@@ -1,6 +1,6 @@
 # What is proved, tested and trusted
 
-**Status: v1.0 + post-v1.0 (2026-12-24).** Update the first table whenever trust boundaries change (`python3 tools/check_docs.py` checks that every crate under `engine/` is listed). "Proved" means that `tools/build.sh //engine/...`
+**Status: v1.0 + post-v1.0 (2026-12-28).** Update the first table whenever trust boundaries change (`python3 tools/check_docs.py` checks that every crate under `engine/` is listed). "Proved" means that `tools/build.sh //engine/...`
 checks it. Every proved crate is also free of overflow, bad indices and other memory errors in our own code.
 
 | Part | Proved | Only tested |
@@ -40,7 +40,7 @@ checks it. Every proved crate is also free of overflow, bad indices and other me
 (`bazel-bin/app/rattlenode.verdict.axioms` lists them). It has no undefined behaviour or unchecked index if those hold.
 It says nothing about right answers.
 
-**Most test programs are unproved builds.** `rattle_smoke`, `ffi_smoke`, `cards`, `rows` and `experts` in `tests/gpu`, and the programs in `tests/aids`, `tests/router` and `tests/watch` are proved. The others under
+**Most test programs are unproved builds.** `rattle_smoke`, `ffi_smoke`, `cards`, `rows` and `experts` in `tests/gpu`, and the programs in `tests/aids`, `tests/figures`, `tests/router` and `tests/watch` are proved. The others under
 `tests/` are built with `proved = False`, so they have no verdict. The engine's crates that they use are proved as libraries.
 
 `engine/kernels/proofs/Vectors.antt`, `Transmuting.antt` and `Casts.antt` are copied from Rattle's core library, with

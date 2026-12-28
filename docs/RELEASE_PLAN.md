@@ -5,6 +5,7 @@ Easier use, apps, statistics and the chat page are in `docs/EASE_PLAN.md`, which
 No model was loaded for it. Marks: **ran** = tried today, **read** = seen in the code only, **estimate** = calculated. Sizes: small, medium, large.
 
 ## 1. Summary
+This summary is the state before the work began on 2026-12-27. Sections 4 and 5 say what is done since then.
 
 **How far it is.** The engine is nearly ready, and what surrounds it is not. Chat, tool calls, pictures, saved chats and four kinds of interfaces work and have checks. But a stranger can't get that far today: there is no download, no way to say "run qwen4", no settings file and no license.
 
@@ -27,7 +28,7 @@ All settled as recommended (owner, 2026-12-27). Renting a card (4) and each uplo
 |---|---|---|---|
 | 1 | Which license, and whose name in it? | **Apache-2.0:** same as Rattle, protects against patent claims. **MIT:** shorter, two licenses in the project. **GPL-3.0:** changes must stay open, but may clash with NVIDIA's part inside the program. The name can be your legal name or the one on GitHub | Apache-2.0, with the GitHub name |
 | 2 | What is the command called? | **`rattlesnake`:** matches the project, though many other projects have that name, one of them also written in Rattle. **`rattlenode`:** free everywhere we looked, but doesn't match | `rattlesnake`. `rattlenode` goes on working |
-| 3 | Which speedups are on? | **Settled on 2026-12-27:** everything is merged, and *turn* (NemoChonk +4.6%) is on by default. Still off: *follow* (changed files 117 to 137 tokens/s), *ahead* (first word after long tool work 9.0 to 0.24 s) | *Follow* on after a second run. *Ahead* on for Qwen4 after a week of your own use |
+| 3 | Which speedups are on? | **Settled on 2026-12-27:** everything is merged, and *turn* (NemoChonk +4.6%) is on by default. Still off: *follow* (changed files 117 to 137 tokens/s), *ahead* (first word after long tool work 9.0 to 0.24 s) | **Settled on 2026-12-28:** *ahead* is on for Qwen4. *Follow* stays off, since it slows ordinary text by about 4% |
 | 4 | Which cards does the first release support? | **A: GTX 10, RTX 30, RTX 40.** Only two cards are really tested, so rent an RTX 4090 for an evening. **B: also RTX 50 and RTX 20.** Two more build targets, more tests and rent (a few dollars per card by listed prices). **C: only what you own** | A for the first release, B as the first update. You decide on renting |
 | 5 | May the program download models from Hugging Face? | **Yes, only on `pull` or after a yes:** the promise "opens no outside connection" becomes "only when you ask for a download". **No:** users fetch 16 to 53 GB by hand | Yes. The server itself stays offline |
 | 6 | Is there a chat page in the browser? | **No:** today's rule in `PROMPT.md`. **Small page:** about 400 to 700 lines, chats gone on reload. **Full page:** settings and models too, much more to protect | **Asked for on 2026-12-27:** an own small page in the first release, with a tab for all of the server's settings (`docs/EASE_PLAN.md`, 4.1 and 4.2) |
@@ -157,7 +158,7 @@ All present flags, `cards`, `model`, `check`, `setup`, `chat`, `service`, the `r
 | 1.4 **done** | Unsupported cards are left out, and told | `runs()` is only used in `aids/cards.rt:65` and `doctor.rt:52`, not in `arrange.rt:29` or `muse_glimmer_pass.rt:1325`. `main.rt:583` takes any CUDA error as "no card" | One filter for all, at most two cards, a line about the processor | small, C then P | medium: the filter sits before all loading | Test with made-up cards. Later a real RTX 20 or 50 |
 | 1.5 **done** | Errors in words | `main.rt:555` prints debug text. `doctor` and `model` know the reasons | Use their texts. Exit code 1 from `doctor` if something is bad | small, P | low | All messages of section 3 in a test |
 | 1.6 **done** | No false hints | `serve.sh:24` promises `HOST=0.0.0.0`, which the program refuses. `README.md:117` is wrong about drafts. Four `*.bak-*` files are public | Correct and delete. `check_docs.py` expects those files, so change it too | small, D | none | `check_docs.py`, and a search for the texts |
-| 1.7 | Answers known to be right | No score comparison of Qwen4 past 8,192 tokens since its reading changed. NemoChonk's tool calls never scored. One card alone not checked since 2026-12-19 | Run these three checks on the merged program | medium, needs the cards | could find a fault: that's the purpose | Results in `PROGRESS.md` |
+| 1.7 **done** | Answers known to be right | No score comparison of Qwen4 past 8,192 tokens since its reading changed. NemoChonk's tool calls never scored. One card alone not checked since 2026-12-19 | Run these three checks on the merged program | medium, needs the cards | could find a fault: that's the purpose | Results in `PROGRESS.md` |
 
 ### Stage 2: names, defaults and settings (must). It replaces the run scripts for the owner
 | # | What the user gets | Today, with evidence | Change | Size, lane, needs | Risk | Done when |
@@ -207,14 +208,14 @@ A small model for ordinary PCs (decision 10), several answers at once, short que
 
 | Feature | State | Proof, or what is missing |
 |---|---|---|
-| Right answers from the three models | Finished, one gap | v1 gates, Muse Glimmer again on 2026-12-27. Gap: 1.7 |
+| Right answers from the three models | Finished | v1 gates, Muse Glimmer again on 2026-12-27, and 1.7 |
 | One card, or none | Partly | Speeds of 2026-12-19. Muse Glimmer on one card never recorded. Without a card: no pictures, saved chats or own drafters |
 | Placement, lending memory, long prompts | Finished | `check_plan.py`, `tests/cards:back` |
-| Drafts | Finished, not a default | `check_server.py`, `check_lending.py`. 2.2 |
-| Automatic context | Partly | Too short for Qwen4 and NemoChonk. 2.2 |
+| Drafts | Finished, on by default with a model's name | `check_server.py`, `check_lending.py`. 2.2 |
+| Automatic context | Finished with a model's name | 2.2. `--ctx-size auto` alone stays too short for Qwen4 and NemoChonk |
 | Chats kept in RAM, on disk, saved by name | Finished | `check_disk.py`, `check_chats.py` |
 | Sampling, fixed answer shapes | Finished | `check_sampling.py`, `check_requests.py`, `check_shapes.py` |
-| Tool calls | Partly | Work with all three. Right ones: Qwen4 27 of 33, Muse Glimmer 30 of 33, NemoChonk not scored |
+| Tool calls | Partly | Work with all three. Right ones: Qwen4 27 of 33, Muse Glimmer 30 of 33, NemoChonk 31 of 33 |
 | Pictures | Finished | `check_seeing.py`. Needs the file's path until 2.1 |
 | Video | Partly | Frames only, not NemoChonk |
 | OpenAI, Anthropic | Finished | `check_server.py`, 44 of 44 |
@@ -224,14 +225,16 @@ A small model for ordinary PCs (decision 10), several answers at once, short que
 | Set-up of coding programs | Partly | Only Claude Code has a recorded run |
 | Terminal chat, live page, logs, crash report | Finished | `check_terminal.py`, `check_watch.py` |
 | `doctor`, `cards`, `model`, completions | Finished | `tests/aids`. Limits: 1.5, 3.4 |
-| Install, names, download, first start, settings, short help, version | **Missing** | Stages 2 to 4 |
-| License, guides, checks on GitHub, security contact | **Missing** | 1.2, 4.4, 4.6, 4.7 |
+| Install, names, download, first start, settings, short help, version | Finished, not published | Stages 2 to 4. A whole model with `pull` wasn't tried |
+| Page in the browser, statistics | Finished | `docs/EASE_PLAN.md`, `check_page.py` |
+| License, guides | Finished | 1.2, 4.4 |
+| Checks on GitHub, forms for reports | **Missing** | 4.6, 4.7 |
 
 **Options that are off**
 | Option | For the release |
 |---|---|
 | `--draft model` | On for Qwen4 (about 80 to 101 tokens/s), and for Muse Glimmer if its file is there |
-| `RATTLE_FOLLOW`, `RATTLE_AHEAD` | On as in decision 3, with real flags. Single runs so far |
+| `RATTLE_FOLLOW`, `RATTLE_AHEAD` | `RATTLE_AHEAD` is on since 2026-12-28 (0 turns it off). `RATTLE_FOLLOW` stays off: ordinary text gets about 4% slower |
 | `RATTLE_TURN` | On since 2026-12-27: its accuracy check passed |
 | `--prefer-loaded` | Stays off: faster, but the same question can get another answer |
 | `--starts`, `--cache-disk` | Stay off: they store text unencrypted. `keep-chats = yes` turns on both |

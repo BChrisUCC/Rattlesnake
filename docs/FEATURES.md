@@ -1,6 +1,6 @@
 # Every feature of inference engines
 
-What the engines of others can do, and where Rattlesnake stands. As of 2026-12-24. This is the list that further work follows.
+What the engines of others can do, and where Rattlesnake stands. As of 2026-12-28. This is the list that further work follows.
 
 It comes from reading the descriptions of the 36 engines named in the tables. None of them was tried, and an engine without a name in a row can still have the feature. The state of Rattlesnake comes from its own code and checks.
 
@@ -8,10 +8,10 @@ The rule stays: a field works and has a check, or it is refused with a clear mes
 
 | State | Features | Meaning |
 |---|---|---|
-| Works | 168 | Here |
+| Works | 174 | Here |
 | Partly | 18 | A part is here, the note says which |
-| Missing | 114 | Could be built |
-| Dropped | 5 | The owner decided against models that guess ahead on 2026-12-22, and asked for them on 2026-12-24. Qwen4's and Muse Glimmer's own are built (7.8, 7.9). 7.7, 7.10 and 7.11 weren't judged again. 4.7 and 6.14 were measured and gain almost nothing |
+| Missing | 107 | Could be built |
+| Dropped | 6 | The owner decided against models that guess ahead on 2026-12-22, and asked for them on 2026-12-24. Qwen4's and Muse Glimmer's own are built (7.8, 7.9). 7.7, 7.10 and 7.11 weren't judged again. 4.7, 6.5 and 6.14 were measured and gain almost nothing |
 | Doesn't fit | 17 | Needs other hardware, several computers or another system than the specification names |
 
 ## Order of work
@@ -22,14 +22,14 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 1 | Fixed answer shapes | 2 | Done, but for some schema limits and grammar kinds | Many programs ask for JSON, and the grammar part for it existed |
 | 2 | Small request settings | 10 | Done, but for a few | Each is small, and most need no new math |
 | 3 | Chats on disk | 3 | Done, but for some | Chats survive a restart since 2026-12-23. The rest is about sharing and choosing files |
-| 4 | Loading and switching models | 11 | Changing models, the plan and the automatic context are done. Placing single tensors, downloads and several loaded models are among what is missing | Three models, and changing between them needed a restart |
+| 4 | Loading and switching models | 9 | Changing models, downloads, the plan and the automatic context are done. Placing single tensors and several loaded models are among what is missing | Three models, and changing between them needed a restart |
 | 5 | Several requests at once | 11 | Not begun | The largest change to the engine. Helps only when several programs ask at once |
 | 6 | Pictures, sound and embeddings | 13 | Pictures work with all three models, video frames with Qwen4 and Muse Glimmer. Vectors and reranking work with further models. Sound and making pictures are not begun | A new part for each model |
 | 7 | More models and formats | 23 | 13 more weight formats are read, and chat templates from files. The rest is not begun | One at a time, each with the full accuracy checks |
 | 8 | Watching and running it | 9 | Partly: the live page, logs, crash reports and numbers | Useful once other people or computers use it |
-| 9 | Apps and tools | 16 | Partly: the commands `doctor`, `cards`, `model`, `check`, `setup`, `service` and `completion` | Not part of the engine itself. Other programs already do much of it |
+| 9 | Apps and tools | 12 | Partly: the page in the browser, the settings file, the guided first start, and the commands for daily use | Not part of the engine itself. Other programs already do much of it |
 | 10 | Adapters | 8 | Not begun | Only useful with adapters made for these three models, which nobody has looked for yet |
-| 11 | Speed trials | 24 | Two were measured and dropped | Beside the rest. Each stays only if it measures faster |
+| 11 | Speed trials | 23 | Three were measured and dropped | Beside the rest. Each stays only if it measures faster |
 
 `PROMPT.md` leaves out several of these today (several answers written at once, LoRA, formats other than GGUF, access from other computers). Several requests at once are planned. The others need the owner's yes before they are built.
 
@@ -89,9 +89,9 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 3.3 | Weights mapped into memory (`mmap`) | llama.cpp, KoboldCpp, Ollama, Frink | Missing | 4 | Weights are read into RAM. Mapping would only help restarts |
 | 3.4 | Locking memory so that it never swaps | llama.cpp, KoboldCpp, Ollama | Works |  |  |
 | 3.5 | A warm-up pass at start | llama.cpp, vLLM, SGLang | Works |  | `--no-warmup` leaves it out |
-| 3.6 | Download by name from Hugging Face or a URL | llama.cpp, Ollama, LM Studio, vLLM, Strata, LocalAI | Missing | 4 | The server never opens a connection to outside today |
-| 3.7 | Downloads that continue, with a checksum | Strata, Ollama, LM Studio | Missing | 4 |  |
-| 3.8 | Local list of models, with deleting | llama.cpp, Ollama, LM Studio | Partly | 4 | `GET /models` lists those of the `--models` file. No deleting |
+| 3.6 | Download by name from Hugging Face or a URL | llama.cpp, Ollama, LM Studio, vLLM, Strata, LocalAI | Works |  | `rattlenode pull MODEL`, or `pull PROJECT WORD`. Only this command or a yes loads something, with `curl`. The server itself opens no connection to outside |
+| 3.7 | Downloads that continue, with a checksum | Strata, Ollama, LM Studio | Works |  | `pull` goes on where it stopped, and compares SHA-256 |
+| 3.8 | Local list of models, with deleting | llama.cpp, Ollama, LM Studio | Partly | 4 | `rattlenode list` shows the models on this computer, `GET /models` those of the server. No deleting |
 | 3.9 | Loading from cloud storage (S3 and others) | vLLM, SGLang | Doesn't fit |  | For data centers |
 | 3.10 | Loading from another machine's cards | vLLM, SGLang | Doesn't fit |  | For data centers |
 | 3.11 | Weights that stay on the card between restarts | vLLM | Missing | 4 |  |
@@ -115,7 +115,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 4.10 | Earlier tokens' keys and values partly in RAM | Strata, SGLang | Missing | 11 |  |
 | 4.11 | Memory for the context that grows when needed | Strata, Basalt, vLLM | Partly | 4 | On the 3060 Ti with Qwen4 and NemoChonk, whose experts have it until then. The P100 and Muse Glimmer reserve the whole context |
 | 4.12 | Giving card memory back while running | Strata, Basalt | Works |  | With `--models`, by unloading the model |
-| 4.13 | Sleep when idle, and wake on a request | llama.cpp, vLLM, Ollama | Works |  | With `--models` and `--unload-after` |
+| 4.13 | Sleep when idle, and wake on a request | llama.cpp, vLLM, Ollama | Works |  | With `--models` or `serve`, and `--unload-after` |
 | 4.14 | Large token tables read from the drive row by row | llama.cpp | Works |  |  |
 | 4.15 | Layers streamed one at a time through a small card | AirLLM | Missing | 11 | Very slow |
 | 4.16 | Only the active neurons on the card | PowerInfer | Doesn't fit |  | Needs models with ReLU |
@@ -155,7 +155,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 6.2 | Reading that stops when the client leaves | llama.cpp, vLLM, SGLang | Works |  |  |
 | 6.3 | Integer Tensor Cores | Strata, Basalt, Frink | Works |  | While reading, on the 3060 Ti: Q8_0 and Q4_K matrices, and experts in MXFP4, Q4_K and Q5_K. NVFP4 matrices and Q6_K experts use them with FP16 numbers. Experts in IQ4_XS use FP32 |
 | 6.4 | Attention without a stored table of scores | llama.cpp, vLLM, SGLang, ExLlamaV3 | Works |  |  |
-| 6.5 | Recorded command lists for the card (CUDA graphs) | llama.cpp, vLLM, SGLang, TensorRT-LLM, NInfer | Missing | 11 |  |
+| 6.5 | Recorded command lists for the card (CUDA graphs) | llama.cpp, vLLM, SGLang, TensorRT-LLM, NInfer | Dropped |  | Built for Qwen4 and measured on 2026-12-27: no gain (`docs/SPEEDUPS.md`, 62) |
 | 6.6 | Next step prepared while the card works | vLLM, SGLang, TensorRT-LLM | Partly | 11 | Copies overlap, but not the scheduling |
 | 6.7 | Both cards work at once on a long prompt | llama.cpp, Strata, vLLM | Works |  |  |
 | 6.8 | Drawing the next token on the card | llama.cpp, vLLM, SGLang | Missing | 11 |  |
@@ -236,7 +236,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 9.10 | Progress while a prompt is read | llama.cpp, LM Studio | Works |  | `return_progress` |
 | 9.11 | Request number in a header | vLLM, SGLang | Works |  | `X-Request-Id` |
 | 9.12 | Answers in a stream | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Ollama, LM Studio | Works |  |  |
-| 9.13 | A broken stream that can be joined again | llama.cpp, Frink | Missing | 2 |  |
+| 9.13 | A broken stream that can be joined again | llama.cpp, Frink | Partly | 2 | Background answers of the Responses form, with `starting_after`. The page uses it when it is reloaded |
 | 9.14 | Choosing which fields come back | llama.cpp | Works |  | `response_fields`, not for a stream |
 
 ## 10. Fixed answer shapes
@@ -360,7 +360,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 ## 18. Several models
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
-| 18.1 | Changing the model without a restart | llama.cpp, Ollama, LM Studio, ExLlamaV3, LocalAI, Infernix | Works |  | `--models` |
+| 18.1 | Changing the model without a restart | llama.cpp, Ollama, LM Studio, ExLlamaV3, LocalAI, Infernix | Works |  | `--models`, or `serve` without a model |
 | 18.2 | Loading and unloading by request | llama.cpp, Ollama, LM Studio, ExLlamaV3 | Works |  | `/models/load`, `/models/unload` |
 | 18.3 | Loading when a request names the model | llama.cpp, Ollama, LM Studio, LocalAI | Works |  |  |
 | 18.4 | Several models loaded at once | llama.cpp, Ollama, LM Studio, LocalAI | Missing | 4 | Hardly fits: each of the three nearly fills this computer |
@@ -386,17 +386,17 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 |---|---|---|---|---|---|
 | 20.1 | One prompt from the terminal, a file or a pipe | llama.cpp, Ollama, Strata | Works |  |  |
 | 20.2 | Chat in the terminal | llama.cpp, Ollama, Strata, Basalt | Works |  | `--chat`, or `rattlenode chat` with a server that runs. With a line editor, commands, and numbers under each answer |
-| 20.3 | Chat page in the browser | llama.cpp, KoboldCpp, Ollama, LM Studio, TextGen, Basalt | Missing | 9 |  |
+| 20.3 | Chat page in the browser | llama.cpp, KoboldCpp, Ollama, LM Studio, TextGen, Basalt | Works |  | At `/`: chat, status, statistics, settings, and connecting apps |
 | 20.4 | Page with live numbers | llama.cpp, Basalt, oMLX, Infernix | Works |  | At `/` |
 | 20.5 | Desktop app | LM Studio, Ollama, KoboldCpp, oMLX | Missing | 9 |  |
-| 20.6 | Guided first start | Strata, Ollama, FastLLM | Missing | 9 | The three run scripts have the settings |
+| 20.6 | Guided first start | Strata, Ollama, FastLLM | Works |  | `rattlenode` alone shows which models fit this computer. `run` and `serve` offer to load a missing one |
 | 20.7 | Check of the computer with advice (`doctor`) | Strata, LocalAI | Works |  | `rattlenode doctor` |
-| 20.8 | Set-up of coding programs (Claude Code, Codex and others) | Ollama, Strata, oMLX | Works |  | `rattlenode setup PROGRAM` prints the settings, with the length that the running server allows, and changes no file. `--check` tries the server |
-| 20.9 | Settings file and environment variables | llama.cpp, vLLM, KoboldCpp, ExLlamaV3 | Partly | 9 | The file of `--models` has the flags of each model |
+| 20.8 | Set-up of coding programs (Claude Code, Codex and others) | Ollama, Strata, oMLX | Works |  | `rattlenode setup PROGRAM` prints the settings, with the length that the running server allows, and changes no file. It also knows Zed, Unsloth Studio, Open WebUI and Jan. `connect claude-code` writes the settings, and `--undo` takes them back. `--check` tries the server |
+| 20.9 | Settings file and environment variables | llama.cpp, vLLM, KoboldCpp, ExLlamaV3 | Works |  | A settings file, `RATTLESNAKE_...` variables, and `config` to show, set and check them |
 | 20.10 | Completion of commands in the shell | llama.cpp | Works |  | `rattlenode completion bash\|zsh\|fish` |
 | 20.11 | Run as a background service | Ollama, Strata, oMLX | Works |  | `rattlenode service` prints a systemd unit, and installs nothing |
 | 20.12 | List of cards | llama.cpp | Works |  | `rattlenode cards` |
-| 20.13 | Going back, changing and branching a chat | llama.cpp, LM Studio, TextGen, KoboldCpp | Partly | 9 | `/back` in the terminal takes the last question back. No branches |
+| 20.13 | Going back, changing and branching a chat | llama.cpp, LM Studio, TextGen, KoboldCpp | Works |  | The page can try an answer again, branch a chat and delete from it. `/back` and `/retry` in the terminal |
 | 20.14 | Characters and story tools | KoboldCpp, TextGen | Missing | 9 |  |
 | 20.15 | Questions about own documents (RAG) | LM Studio, LocalAI, TextGen | Missing | 9 |  |
 | 20.16 | Libraries for Python, TypeScript or C | llama.cpp, vLLM, LM Studio, Ollama, mistral.rs | Missing | 9 | OpenAI's and Anthropic's own libraries can talk to it |
@@ -422,7 +422,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 22.2 | Only this computer can connect | llama.cpp, Strata, Basalt, Ollama | Works |  | The default elsewhere, the only choice here |
 | 22.3 | Access from other computers | llama.cpp, vLLM, Ollama, LM Studio | Missing | 8 | Refused on purpose today |
 | 22.4 | Encryption (TLS) | llama.cpp, vLLM | Missing | 8 |  |
-| 22.5 | Web pages from other addresses (CORS) | llama.cpp, vLLM, Ollama, LM Studio | Missing | 8 | Refused on purpose today |
+| 22.5 | Web pages from other addresses (CORS) | llama.cpp, vLLM, Ollama, LM Studio | Partly | 8 | Only for the origins named with `--allow-origin`, none by default |
 | 22.6 | A socket file in place of a port | llama.cpp, vLLM | Missing | 8 |  |
 | 22.7 | Limits on request size and depth | Basalt, Strata | Works |  |  |
 | 22.8 | Limits for each client | KoboldCpp, LocalAI | Missing | 8 |  |

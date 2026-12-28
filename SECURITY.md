@@ -47,6 +47,7 @@
 - **`cache_salt`** (1 to 1,024 bytes) parts clients: what was read with a salt is only used for, listed to, loaded by and deleted by requests with
   the same one, in RAM, on the disk and in saved chats. Only its SHA-256 hash is kept. It is no access control: all clients use the same keys.
   `erase` (and `/reset_prefix_cache`) empties what is known for everybody.
+- **`--starts FILE`** (off by default) keeps the system prompts and tools of the last 3 kinds of chats, without encryption, in a file that only you can read.
 - **Kept answers of the Responses form** are only in RAM (`--keep-answers`). They are not parted by salt or key: anybody who may use the server and
   knows an id can read, go on from or delete an answer. The ids end with 64 random bits, so they can't be guessed.
   `store: false` keeps nothing.
@@ -65,7 +66,7 @@
   `serve NAME` keeps its log beside it, without prompts, answers or keys.
 - **The page's settings:** `/settings` and `/restart` need the code of this start (128 random bits, header `X-Settings-Code`) besides the API key, and refuse apps let in with `--allow-origin`. The code is in the link that `serve` prints
   in the terminal, and in `~/.local/state/rattlenode/settings-link-PORT` (0600). The page keeps it in the tab's `sessionStorage`. Keys are never sent to the page. A new key gets a file of its own (0600).
-- **Statistics:** `serve MODEL` keeps numbers and the names of the model and the app for each answer in `~/.local/state/rattlenode/stats` (folder 0700, files 0600, at most 64 MiB), never text, paths or keys. `config set count-answers no` stops it, and
+- **Statistics:** `serve` keeps numbers and the names of the model and the app for each answer in `~/.local/state/rattlenode/stats` (folder 0700, files 0600, at most 64 MiB), never text, paths or keys. `config set count-answers no` stops it, and
   `stats clear` deletes them. Pages let in with `--allow-origin` can read them, but not delete them.
 - **Downloads (`pull`):** nothing is loaded without that command or a yes. The program starts `curl` directly, not through a shell, with `-q` (no settings of the user's), only over HTTPS also after
   redirects, and with a limit on the size. `HF_ENDPOINT` can name another HTTPS address, or a plain one on this computer. No token is sent, so projects that need a login are refused.

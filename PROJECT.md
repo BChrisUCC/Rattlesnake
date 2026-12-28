@@ -1,6 +1,6 @@
 # The Rattlesnake project
 
-An overview, as of 2026-12-27. `PROGRESS.md` has the measurements and decisions behind it, `PROMPT.md` the full specification, `AGENTS.md` the AI workflow and documentation sync rules, and `README.md` how to use the program.
+An overview, as of 2026-12-28. `PROGRESS.md` has the measurements and decisions behind it, `PROMPT.md` the full specification, `AGENTS.md` the AI workflow and documentation sync rules, and `README.md` how to use the program.
 
 ## What we are working towards
 Rattlesnake is one program, `rattlenode`, that runs large language models on this computer, without llama.cpp or another engine in it:
@@ -12,7 +12,7 @@ Rattlesnake is one program, `rattlenode`, that runs large language models on thi
 - Its answers have to agree with the official code within fixed limits, the gates in `PROMPT.md`.
 
 ## Where it stands
-**Version 1.0 is complete and tagged (`v1.0`).** Qwen4, NemoChonk and, since then, Muse Glimmer run from the command line and as a server (including for Unsloth, with OpenAI and Anthropic tool calling), loaded from NVMe with `MXFP4` INT8 Tensor Cores on the 3060 Ti, default `--batch-size 1024`, and speculative decoding (`run-qwen4.sh` drafts with the model's own layer, `run-muse-glimmer.sh` from earlier text). All work up to rounds 2 to 7 and 9 of the feature plan (2026-12-24) is in `main`. The six rounds after it are on the branch `plan2-2026-12-24`.
+**Version 1.0 is complete and tagged (`v1.0`).** Qwen4, NemoChonk and, since then, Muse Glimmer run from the command line and as a server (including for Unsloth, with OpenAI and Anthropic tool calling), loaded from NVMe with `MXFP4` INT8 Tensor Cores on the 3060 Ti, default `--batch-size 1024`, and speculative decoding (`run-qwen4.sh` drafts with the model's own layer, `run-muse-glimmer.sh` with the `dflash` model beside it, or else from earlier text). All finished work up to 2026-12-28 is in `main`.
 
 The run scripts have a context of 262,144 tokens (Muse Glimmer 163,840) since 2026-12-23. Where a row has two values, the first is with 262,144 and the second with 65,536, of 2026-12-23 and 24 (`docs/BENCHMARKS.md`).
 
@@ -102,14 +102,16 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | After a restart | `--starts FILE` reads the system prompts of the last chats again while nobody asks |
 | Models by name | `run qwen4`, `serve qwen4`, `list`, `info`: files are found, and the best settings are chosen |
 | Terminal | `rattlenode chat` talks with a running server. A line editor, commands such as `/file`, `/retry` and `/set`, the numbers under each answer and why it was slow, and Ctrl+C ends an answer |
+| The page in the browser (2026-12-27) | At `/`: chat, status, statistics, all settings of the server in plain words, and how to connect apps |
+| Settings, downloads, apps (2026-12-27) | A settings file (`config`), `pull` with checksums, `connect claude-code`, a guided first start, and an archive that installs without root (nothing is published yet) |
+| Times and bars in the terminal (2026-12-28) | Loading, reading, downloads and checks show a bar, and each message its times and speeds |
+| NVFP4 (2026-12-28) | These files are read too: Muse Glimmer writes 23.5 tok/s with one, 25.2 with the usual file. Q6_K experts use the 3060 Ti's Tensor Cores |
 | Muse Glimmer's drafter | Lends its memory to chats of more than about 84,000 tokens, so 163,840 are allowed with it |
 
 ## Still to do
 **Optional next, not decided**
-- `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 168 are here, 18 partly, and 114 are missing and could be built, in 11 groups with a proposed order.
+- `docs/FEATURES.md` lists every feature found in 36 other engines: of 322, 174 are here, 18 partly, and 107 are missing and could be built, in 11 groups with a proposed order.
 - Planned, see `docs/FEATURES.md`: several answers written at once.
-- A license for the public repository.
-- Run updated `tools/check_unsloth.py` against Unsloth Studio's Python environment (`check_server.py` passes 44 of 44 on all three models with the run scripts' contexts, 2026-12-23).
 - Draft models for all three models: the owner wants them in the plan since 2026-12-24 (before, on 2026-12-22, they were ruled out). Qwen4's and Muse Glimmer's are built. NemoChonk's would gain nothing (calculated, `docs/SPEEDUPS.md`).
 - NemoChonk CPU-only 10,000-token perplexity (~18 min; CPU 24-prompt gates, CPU 24/24 greedy, and dual-GPU 10k perplexity all pass).
 - Thermal / run-to-run variance investigation (CPU reached 99–100 °C under load on 2026-12-18).
@@ -122,12 +124,13 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Path | |
 |---|---|
 | `run-qwen4.sh`, `run-nemochonk.sh`, `run-muse-glimmer.sh` | Start the server with one model |
+| `site-qwen4.sh`, `site-nemochonk.sh`, `site-muse-glimmer.sh`, `site-all.sh` | Start the server with one model or all, and open its page in the browser |
 | `app/` | The program `rattlenode`: command line, and start of the server or of the router for several models |
 | `engine/` | The parts of the engine, see below |
 | `tests/` | Test programs. `tests/golden/` has the prompts and the results of the official code |
 | `tools/` | Scripts to build, check and measure. `tools/reference/` runs the official math for comparison, `tools/probe/` measured the computer and tried out kernels |
 | `bench/` | The first speed test of Rattle's CPU code |
-| `docs/` | `BUILD.md` how to build and run each check, `BENCHMARKS.md` speeds, `MISMATCH.md` and `MISMATCH_MUSE_GLIMMER.md` where the models differ from the specification, `FORMATS.md` weight formats, `FEASIBILITY.md` first estimates, `HOST_PROBE.md` the computer, `RATTLE_CHEATSHEET.md` the language, `SPEEDUPS.md` ideas and what became of them, `PERFORMANCE_PLAN.md` and `KERNEL_PLAN.md` where the time goes and what was tried, `MEMORY_INSTRUCTIONS.md` rules for work on memory and transfers, `FEATURES.md` every feature of inference engines, and which are here, `inventory/` the tensors of the model files |
+| `docs/` | `BUILD.md` how to build and run each check, `BENCHMARKS.md` speeds, `MISMATCH.md` and `MISMATCH_MUSE_GLIMMER.md` where the models differ from the specification, `FORMATS.md` weight formats, `FEASIBILITY.md` first estimates, `HOST_PROBE.md` the computer, `RATTLE_CHEATSHEET.md` the language, `SPEEDUPS.md` ideas and what became of them, `PERFORMANCE_PLAN.md` and `KERNEL_PLAN.md` where the time goes and what was tried, `MEMORY_INSTRUCTIONS.md` rules for work on memory and transfers, `FEATURES.md` every feature of inference engines, and which are here, `GUIDE.md` how to use the program, `RELEASE_PLAN.md`, `EASE_PLAN.md`, `WEB_DESIGN.md` and `design/` the plans for the release, easier use and the page, `inventory/` the tensors of the model files |
 | `PROMPT.md`, `PROGRESS.md` | The specification, and the log of results and decisions |
 | `AGENTS.md`, `CLAUDE.md`, `.agents/` | AI agent rules, subagent workflow, and `.md` sync skill (`tools/check_docs.py` verifies consistency) |
 | `TRUST.md`, `SECURITY.md` | What is proved, tested or only trusted, and the rules for the network |

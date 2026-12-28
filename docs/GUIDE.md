@@ -23,6 +23,8 @@ Muse Glimmer), its drafter, threads, and RAM for earlier chats. A flag behind it
 Other GGUF files come with `rattlenode pull unsloth/Qwen4-35B-A3B-GGUF Q4_K_M`, a project and a part of the file's name. It needs `curl`.
 Models are looked for in Hugging Face's folder (`~/.cache/huggingface/hub`, `HF_HOME`, `HF_HUB_CACHE`) and in one of your own: `rattlenode config set models-folder FOLDER`. `rattlenode info qwen4` describes one.
 
+The weights can have the formats in `docs/FORMATS.md`, among them NVFP4 since 2026-12-28. Muse Glimmer writes a little slower with an NVFP4 file than with the usual `UD-Q4_K_XL` (23.5 against 25.2 tokens/s without a drafter).
+
 **Settings that stay** are in `~/.config/rattlesnake/settings.ini`, which any editor can change, or `config`:
 ```sh
 rattlenode config                                     # all settings, and where each comes from
@@ -87,18 +89,22 @@ to and fro beside the seconds. Nothing of this goes into a pipe or a file. `NO_C
 In a terminal, both have a line editor: Tab completes commands and file names, the arrow keys, Home, End and Delete, Ctrl-A, E, U, K and W, and up and down for the earlier messages. A pasted text of several lines is one message, and
 `/back` puts the question into the line again. Ctrl+C ends an answer that is being written, and what came of it stays in the conversation. At the prompt, Ctrl+C ends the program.
 
-The answer goes to standard output, the model's thoughts and the speeds to standard error. `--help` lists all options. The
+The answer goes to standard output, the model's thoughts and the speeds to standard error. `rattlenode help all` lists all options, and `--help` the most important ones. The
 important ones are `--backend auto|cuda|cpu`, `--gpu N` for one card only, `--ctx-size`, `--ram-gib` and `--think`.
 
-Commands that need no server: `rattlenode doctor [MODEL.gguf]` checks whether this computer is ready, `cards` lists the graphics cards, `model MODEL.gguf` describes a file,
+Commands that need no server: `rattlenode doctor [MODEL]` checks whether this computer is ready, `cards` lists the graphics cards, `model MODEL.gguf` describes a file,
 `check MODEL.gguf` looks for broken numbers in all weights, `setup PROGRAM [ADDRESS [NAME]]` prints the settings of a coding program for this server, `service [options]` prints a systemd unit, and
 `completion bash|zsh|fish` a script for the shell. They only print, and change nothing.
 `setup` asks the server for its longest text if one runs (else `--ctx-size N`), and `setup PROGRAM --check` tries a running server with a question, a tool call and a stream.
 
-Newer options:
+More options:
 
 | Option | |
 |---|---|
+| `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--presence-penalty`, `--frequency-penalty`, `--seed` | How tokens are drawn |
+| `--threads N` (8), `--slots N`, `--spare-mib N` | Threads that compute; at most N experts of each block on its card; memory of each card that stays free for other programs |
+| `--count-answers yes` | With `--serve`: writes a line of numbers for each answer, for `stats` |
+| `--raw`, `--ignore-eos`, `--bench FILE` | The prompt as plain text without the chat format; two for speed tests |
 | `--json-schema FILE`, `--grammar FILE` | With `-p` or `-f`: the answer is JSON that fits the schema, or follows the GBNF rules |
 | `--prompt-cache FILE` | With `-p` or `-f`: goes on from the text in this file if the prompt begins with it, and saves the text there |
 | `--save-chats FOLDER`, `--save-chats-gib N` (20) | With `--serve`: clients can save chats under a name |
@@ -130,7 +136,7 @@ Muse Glimmer gives back changed code at about 40 instead of 25 tok/s, with the s
 tokens the model's drafter guesses, 2 by default. Where the last 8 tokens stood earlier in the chat, up to 6 tokens are drafted from there instead, whatever `--draft-k` says.
 The default `--batch-size` is `1024` and the most is `2048`, which `run-nemochonk.sh` uses.
 
-The first run has to read the model from the disk, 15 to 50 GB (about 6 s for Qwen4 and 12 s for NemoChonk from NVMe; Muse Glimmer takes 3.4 s once Linux has the file in memory).
+The first run has to read the model from the disk, 16 to 53 GB (about 6 s for Qwen4 and 12 s for NemoChonk from NVMe; Muse Glimmer takes 3.4 s once Linux has the file in memory).
 The program takes at most as much RAM as is free, less 4 GB. `--ram-gib` sets another limit. Without earlier chats and with the run scripts' context, Qwen4 needs about 21 GB, NemoChonk 50 GB and Muse Glimmer 4 GB. With its 2 GiB for earlier chats, `run-nemochonk.sh` starts only if about 55 GB are free.
 A model that doesn't fit is refused before it is read, with what is too small (the RAM or the cards' memory), how much is missing at least, and a `--ctx-size` that would fit if there is one. `--show-plan` tells the same.
 If 15 GB more are free, Qwen4 also reads its lookup table once after the start, so that Linux keeps it in memory. Other programs can take that memory back at any time.
@@ -144,7 +150,7 @@ These scripts serve the site at `http://127.0.0.1:8080` and open it in the brows
 ./site-all.sh           # all models: each is loaded when the site asks it something
 ```
 They find the model files in `/mnt/Models/hub`, or in the folder that `RATTLESNAKE_MODELS_FOLDER` names. `QWEN4=FILE`, `MUSE_GLIMMER=FILE` and `NEMOCHONK=FILE` before the script's name take another file,
-`PORT=8081` another port, and `OPEN=0` leaves the browser closed. They use the best settings, and the site's Settings page can change them. Options of the program can follow the script's name.
+`PORT=8081` another port, and `OPEN=0` leaves the browser closed. They use the best settings, and the site's Settings page can change them (with `site-all.sh`, `rattlenode config set` does that). Options of the program can follow the script's name.
 
 `rattlenode serve qwen4` starts the server with the same settings as these older scripts:
 ```sh
@@ -159,10 +165,10 @@ Run one at a time, since each takes both cards. It is ready once it prints `list
 |---|---|
 | Address (base URL) | `http://127.0.0.1:8080/v1` |
 | API key | none, leave it empty |
-| Model names | `Qwen4-35B-A3B`, `NemoChonk-Nano-95B-A7B-Preview`, `Muse-Glimmer-1.5-30B`. The server answers to any name |
+| Model names | With `serve`, `qwen4`, `nemochonk` and `muse-glimmer`. With the `run-*.sh` scripts, `Qwen4-35B-A3B`, `NemoChonk-Nano-95B-A7B-Preview` and `Muse-Glimmer-1.5-30B`. The server answers to any name |
 
-In Unsloth Studio: Settings, Connections, Add Provider, llama.cpp. Enter the address above, and pick the model from the list. With the type
-llama.cpp, the switch for thinking works for Qwen4 (NemoChonk always thinks). With Custom, it isn't sent unless you set it up there.
+In Unsloth Studio: Settings, Connections, Add Provider, llama.cpp. Enter the address above, and pick the model from the list. With the types
+llama.cpp and Custom, the switch for thinking works for Qwen4 (NemoChonk always thinks).
 OpenAI and Anthropic tool calling (`tools`, incremental streaming `tool_calls`/`tool_use`, `role: "tool"`/`tool_result` with `is_error`, `parallel_tool_calls`/`disable_parallel_tool_use`, `tool_choice` with `"auto"`, `"none"`, `"required"`, Anthropic's `{"type": "any"}` or a named tool, and `strict: true` schema-constrained arguments via the AnTT-proved `engine/grammar` crate) are supported for all three models. Don't load a model in Unsloth itself at the
 same time, since it needs the same cards.
 
@@ -216,8 +222,9 @@ It listens on `http://127.0.0.1:8080`, only for programs on this computer. With 
 | `POST /v1/chat/completions/control` | `{"action": "reasoning_end", "id": ID}` ends the thoughts of a running answer |
 | `POST /apply-template`, `GET /props`, `/slots` | The finished prompt, facts about the server with the chat template and what it can do (`chat_template_caps`), and the running requests |
 | `GET /v1/models`, `/health`, `/metrics` | The models with the length of a text (`context_length`), and `/metrics` in Prometheus' form |
-| `GET /`, `/page` | The page for the browser: chat, status, and how to connect apps |
+| `GET /`, `/page` | The page for the browser: chat, status, statistics, settings, and how to connect apps |
 | `GET /numbers`, `/experts` | What that page shows, as JSON |
+| `GET /stats`, `/stats/table`, `DELETE /stats` | The statistics as JSON, all their lines as a table (CSV), and deleting them |
 | `GET /openapi.json` | All paths and the fields of requests, in OpenAPI's form |
 
 It understands `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `seed`, `max_tokens`, `stop` (or
@@ -349,8 +356,8 @@ Open `http://127.0.0.1:8080/` in a browser.
 - **Connect:** the address, the model's name and ready texts for apps.
 
 If the server has a key, the page asks for it and forgets it when you close or reload it. `rattlenode status` shows the same numbers in the terminal, with `--json` for programs, and `rattlenode logs --follow` the log
-of a server that was started with `serve NAME`.
-- **Statistics:** `rattlenode stats [today|week|month|all] [--json]` and the page's tab show the usual speed of each model, how much waiting known text saved, the energy of the cards and why some answers began late. `serve MODEL`
+of a server that was started with `serve`.
+- **Statistics:** `rattlenode stats [today|week|month|all] [--json]` and the page's tab show the usual speed of each model, how much waiting known text saved, the energy of the cards and why some answers began late. `serve`
   counts, without any text. `rattlenode config set count-answers no` stops it, and `rattlenode stats clear` deletes all.
 - `--log-level error|warn|info|debug` chooses what is told (default `info`). `--log-file FILE` writes the same lines to a file, with the time. After 16 MiB it is renamed to `FILE.1`.
 - `--log-prompts FILE` writes a line of JSON for each request: its prompt and answer, when it came (`came`, seconds since 1970), how long it waited, read and wrote

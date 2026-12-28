@@ -1,9 +1,9 @@
-# Speedups (2026-12-19, updated 2026-12-27)
+# Speedups (2026-12-19, updated 2026-12-28)
 
 Ordered by value for the work. Sketches for unbuilt items are **not compiled or proved**. Paths under `llama.cpp/` and `Strata/` mean
 `/mnt/Stuff/llama.cpp` and `/mnt/Stuff/Strata-git/Strata`. Both are MIT licensed: keep their copyright notice if you port code.
 
-| # | Technique | Speeds up | Size of job | Status (2026-12-27) |
+| # | Technique | Speeds up | Size of job | Status (2026-12-28) |
 |---|---|---|---|---|
 | 1 | Keep the conversation between requests | Time to first token in chats | Small | **Done** (`71f7efa`, `engine/reuse` + `saved.rt`; TTFT 0.7–0.8 s on 7k–10k chats) |
 | 2 | Draft with Qwen4's own MTP layer | Writing | Large | **Done**, on in `run-qwen4.sh` (2026-12-24, 80 → 101 tok/s on average over six questions, section 2) |
@@ -66,6 +66,8 @@ Ordered by value for the work. Sketches for unbuilt items are **not compiled or 
 | 59 | The 3060 Ti works on the token that followed the same two or more tokens earlier in the text, while the P100 finishes the one before | Writing with NemoChonk | Medium | **Done, on by default** (2026-12-27, `RATTLE_HINTS=0` turns it off: 50.1 → 52.0 tok/s greedy with the same texts, 47.2 → 49.7 at temperature 0.7, and 48.7 → 58.8 where a text is repeated, one run). Not with drafts or while a grammar limits the answer |
 | 60 | Muse Glimmer: the 3060 Ti reads the token that is already certain while the P100 runs the drafter | Writing with Muse Glimmer's drafter | Medium | **Done, on by default** (2026-12-27, `RATTLE_EARLY=0` turns it off: 32.0 → 33.5 tok/s, means of three texts and two runs, the same texts). A pass without drafts takes 28.3 instead of 41.9 ms, so fewer unlikely tokens are checked. Only if two cards hold all blocks |
 | 61 | `NVFP4` kernels of their own: with one vector a warp takes 4 rows and loads the next weights before it computes, FP16 Tensor Cores on the 3060 Ti and tiles on the P100 for many | Muse Glimmer in NVFP4 | Medium | **Done** (2026-12-28: writes 23.5 tok/s, `UD-Q4_K_XL` 25.2 in the same session. Reading is 13% slower than with `UD-Q4_K_XL`, open) |
+| 62 | Qwen4's kernels in recorded groups (CUDA graphs, `RATTLE_TAPES`) | Writing with Qwen4 | Medium | **No gain** (2026-12-27: 76.1 tok/s without, 78.1 and 74.8 with it, one run each). Not merged, on the branch `graphs-2026-12-25` |
+| 63 | Tokens for which a grammar or a forced text leaves no choice are read in one pass (`RATTLE_FILL`) | Calls of tools and answers in a set form | Medium | **Hardly any gain** (2026-12-27: 33 calls of tools in 107 instead of 110 s, under the limit of 5%). Not merged, on the branch `fill-2026-12-25` |
 
 **Note (2026-12-23):** sections 1 to 5 are the sketches of 2026-12-19, from before the work. The table says what became of each: 1, 3, 4 and 5 are built. 2 was dropped at first, and built on 2026-12-24 with the models' own drafters.
 

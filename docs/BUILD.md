@@ -1,6 +1,6 @@
 # Exact build commands
 
-The probes, Rattle and CUDA sections were run on 2026-12-18. The others were added with the work they belong to, up to 2026-12-24. `PROGRESS.md` says what was run last and with what result.
+The probes, Rattle and CUDA sections were run on 2026-12-18. The others were added with the work they belong to, up to 2026-12-28. `PROGRESS.md` says what was run last and with what result.
 The scripts write to `logs/` and `logs/speed/`, which aren't in git: `mkdir -p logs/speed` once in a new checkout.
 
 ## Probes
@@ -68,7 +68,7 @@ echo hello | /mnt/Stuff/Engine/ref/bin/bazel run --distdir=/mnt/Stuff/Engine/ref
 tools/build.sh //engine/... //tests/...          # proves the crates and builds the test programs, exit 0 is the verdict
 tools/dev.sh //engine/kernels:kernels            # a quick proof trial of one crate, with no verdict
 tools/check_planted.sh                           # 30 planted bugs have to be refused. With a crate's name, only that crate's
-python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 92 Rattle/CUDA FFI calls
+python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 93 Rattle/CUDA FFI calls
 python3 tools/check_docs.py                      # crate-table completeness, PROGRESS.md chronology, and cross-file markdown sync
 python3 tools/features_page.py OUT.html          # a page to search and filter from the tables of docs/FEATURES.md
 bazel-bin/tests/grammar/check                    # engine/grammar unit + negative/positive fuzz suite

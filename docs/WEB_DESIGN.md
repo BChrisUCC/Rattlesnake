@@ -1,6 +1,6 @@
 # Design of the web interface
 
-Written 2026-12-27. A plan: nothing of it is in the engine yet. It details items 4.1 to 4.7 of [EASE_PLAN.md](EASE_PLAN.md). [design/web.html](design/web.html) is a clickable version with made-up answers and figures. It needs no server: open the file in a browser.
+Written 2026-12-27. Built since that day: the page is in `engine/watch/src/page`, and section 6 says what is still missing. It details items 4.1 to 4.7 of [EASE_PLAN.md](EASE_PLAN.md). [design/web.html](design/web.html) is a clickable version with made-up answers and figures. It needs no server: open the file in a browser.
 
 About 15 interfaces were compared by reading their sources, documents and pictures. None was run here. How each looks on a phone is mostly read from the source.
 
@@ -13,7 +13,7 @@ Five places in a rail on the left, at the bottom on a phone: **Chat, Status, Sta
 | Chat | Chats with search, a temporary chat that is never stored, files, level of thinking, folded thoughts, code with "copy", stop, continue, try again, edit, branch, delete. One quiet line of numbers under each answer, and all of them on a click. A plain sentence when something was slow, with the reason. A ring that shows how full the chat is |
 | Status | Four figures with the last minute as a curve, what fills each card and the RAM, the last answers with the app that asked, the experts found on a card, the log |
 | Statistics | What was written, how fast, how long you waited and why, and what it cost in energy: for today, 7 days, 30 days or all, for each model and app (section 4) |
-| Settings | All 76 server options in seven groups, plus "Common" with three presets, and the memory each choice needs |
+| Settings | All 79 server options in seven groups, plus "Common" with three presets, and the memory each choice needs |
 | Connect | Address, model and key to copy, steps for each app, a test, and when each app last asked |
 
 ## 2. What is taken from where

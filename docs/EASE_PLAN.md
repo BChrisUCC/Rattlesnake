@@ -29,11 +29,11 @@ All settled as recommended (owner, 2026-12-27).
 ### 1. Terminal chat
 | # | What you get | Today | Use | Size | When |
 |---|---|---|---|---|---|
-| 1.1 | **A line of numbers under each answer** (section 4) | `main.rt` throws away the times at the end of an answer, `remote.rt` ignores them | 5 | small | R |
-| 1.2 | **Progress** while a long prompt is read, with the time left | The events come (`Event::Reading`) and are skipped | 5 | small | R |
-| 1.3 | `/help`, `/retry`, `/think LEVEL`, `/set temp 0.7`, `/system TEXT`, `/stats`, Tab for commands and file names | `/new`, `/back`, `/image`, `/quit`. An unknown command goes to the model as text | 5 | small | R |
-| 1.4 | `/file PATH` puts a text file into the message | Only `-f` at the start | 4 | small | R |
-| 1.5 | Pictures also in `chat` with a running server | "pictures only go with --chat" | 3 | small | R |
+| 1.1 **done** | **A line of numbers under each answer** (section 4) | `main.rt` throws away the times at the end of an answer, `remote.rt` ignores them | 5 | small | R |
+| 1.2 **done** | **Progress** while a long prompt is read, with the time left | The events come (`Event::Reading`) and are skipped | 5 | small | R |
+| 1.3 **done** | `/help`, `/retry`, `/think LEVEL`, `/set temp 0.7`, `/system TEXT`, `/stats`, Tab for commands and file names | `/new`, `/back`, `/image`, `/quit`. An unknown command goes to the model as text | 5 | small | R |
+| 1.4 **done** | `/file PATH` puts a text file into the message | Only `-f` at the start | 4 | small | R |
+| 1.5 **done** | Pictures also in `chat` with a running server | "pictures only go with --chat" | 3 | small | R |
 | 1.6 | `/save NAME`, `/load NAME`, `/chats`, `/export FILE.md` | Only the server keeps chats, for clients | 4 | medium | U |
 | 1.7 | Bold text, lists, tables and coloured code | Plain text. Ollama and llama.cpp print it plain too | 4 | medium: text comes in pieces | U |
 | 1.8 | `/copy` for the last answer or its code, `/edit` for an own editor | None | 2 | small | U |
@@ -42,21 +42,21 @@ All settled as recommended (owner, 2026-12-27).
 | # | What you get | Today | Use | Size | When |
 |---|---|---|---|---|---|
 | 2.1 **done** | **Loading screen**: what is read, how far, where the model goes | Silent until it is loaded, then a table in bytes with up to 11 digits | 5 | medium: each of the three models has to tell how far it is | R |
-| 2.2 | **"Why was that slow?"** in one line of words | The facts exist: waited, read again, room for experts, swap | 5 | small to medium | R |
+| 2.2 **done** | **"Why was that slow?"** in one line of words | The facts exist: waited, read again, room for experts, swap | 5 | small to medium | R |
 | 2.3 **done** | `status`: model, address, memory on cards and in RAM, chats, speed now | `/numbers` has it all, no command shows it | 4 | small | R (is 2.4 in the release plan) |
 | 2.4 | `top`: the same live, with curves, in the terminal | Only the page in the browser | 3 | small to medium | U |
 | 2.5 **done** | `stats`: today, week, all time, by model, records, time saved by known text | 5 minutes of history, lost at the end | 5 | medium | R |
 | 2.6 | `bench MODEL`: three text lengths, three runs, and a comparison with the last time | `--bench` needs files with token numbers. `tools/report.sh` does it for the owner | 4 | medium | U |
-| 2.7 | **Energy**: watt-hours for each answer, tokens for each watt-hour, costs if a price is set | The cards' power is asked each second while the page is open, else every 10 | 3 | small. Only the cards: Linux usually lets only root read the processor's | R |
+| 2.7 **done** | **Energy**: watt-hours for each answer, tokens for each watt-hour, costs if a price is set | The cards' power is asked each second while the page is open, else every 10 | 3 | small. Only the cards: Linux usually lets only root read the processor's | R |
 | 2.8 | A sound or message when an answer took over 30 s | None | 2 | small | U |
 
 ### 3. Apps and API servers
 | # | What works afterwards | Today | Use | Size | When |
 |---|---|---|---|---|---|
-| 3.1 | **"Continue" in Unsloth Studio** and Open WebUI | Both send two fields that get status 400 (`wishes.rt`), though the server can continue answers | 5 | small | R |
-| 3.2 | **Tools in Zed, all levels of thinking in Unsloth Studio** | `/props` lacks `chat_template` and `chat_template_caps` | 5 | small. Unsloth then repairs tool calls by the template, so run `check_unsloth.py` after it | R |
-| 3.3 | Cherry Studio and Chatbox know how long a chat may be | `/v1/models` has two other names for it, not `context_length` | 3 | small | R |
-| 3.4 | **Jan** can connect | Refused with 403, since only pages of this computer pass | 3 | small, decision 7 | R |
+| 3.1 **done** | **"Continue" in Unsloth Studio** and Open WebUI | Both send two fields that get status 400 (`wishes.rt`), though the server can continue answers | 5 | small | R |
+| 3.2 **done** | **Tools in Zed, all levels of thinking in Unsloth Studio** | `/props` lacks `chat_template` and `chat_template_caps` | 5 | small. Unsloth then repairs tool calls by the template, so run `check_unsloth.py` after it | R |
+| 3.3 **done** | Cherry Studio and Chatbox know how long a chat may be | `/v1/models` has two other names for it, not `context_length` | 3 | small | R |
+| 3.4 **done** | **Jan** can connect | Refused with 403, since only pages of this computer pass | 3 | small, decision 7 | R |
 | 3.5 (`setup` for Unsloth Studio, Open WebUI, Jan and Zed **done**, `connect` writes for Claude Code) | `connect` also for Unsloth Studio, Open WebUI, Jan, Zed, VS Code, Goose and Roo, and a list of tested apps | `setup` knows seven programs, one with a recorded run | 4 | small each | R: the first four |
 | 3.6 | Open WebUI and others in Docker | A container can't reach the server. On Linux, Docker's `--network host` solves it without a change here | 4 | small: a guide and one test | R |
 | 3.7 | Unsloth Studio with very many tools (`chat_template_kwargs.tools`) | Refused | 2 | medium | U |
@@ -135,7 +135,7 @@ Fits: 7.0 of 8.0 GB, 9.8 of 12.0 GB, 17 GB of RAM
 ## 5. How it is built
 
 - **One line, three places.** One function in a shared crate makes the numbers and the sentence of 2.2 from the facts of an answer. Terminal, `chat` and page use it, so that they never disagree. Its rules are tested with made-up facts, without a model.
-- **Storage of 2.5:** one line of numbers for each answer in `~/.local/state/`, only readable for the user, at most about 10 MB. Model, time, counts, energy, and the name of the app's program, which the statistics page needs to compare apps. Never text, names of chats, addresses or paths.
+- **Storage of 2.5:** one line of numbers for each answer in `~/.local/state/`, only readable for the user, at most 64 MiB. Model, time, counts, energy, and the name of the app's program, which the statistics page needs to compare apps. Never text, names of chats, addresses or paths.
 - **Colours** only in a terminal, never in a pipe. `NO_COLOR` and `--plain` turn them off. `--json` for `status`, `stats` and `bench`.
 - **The page** keeps today's strict rules: no code from elsewhere, and text of a model never becomes HTML. Pictures need one more permission, for the browser's own memory (`blob:`). Another program on this computer that takes the same port later could read the chats kept in the browser. `SECURITY.md` has to say so.
 - **The settings tab** covers every option that a server has, in seven groups. The page builds its fields from one list in the program (name, kind, limits, explanation, when it counts), which `--help` uses too, so no option can be missing on the page.
@@ -151,7 +151,7 @@ Fits: 7.0 of 8.0 GB, 9.8 of 12.0 GB, 17 GB of RAM
 | Server | port, address, key, unload when idle, log, crash reports | Next start |
 
 - **How a change works:** it is written into the settings file of the release plan (2.3), so the terminal and the page always agree. The part that serves several models already starts and ends the model's program with given flags, and fills missing fields of requests. `serve` therefore always goes through it, and only changed models are loaded again. Before a reload, the planner says whether it fits. If loading fails, the last working settings come back by themselves.
-- **Who may change settings:** without a key, any program on this computer can reach the server. With settings it could switch on the log of prompts or write files. So changing needs a code that is in the link printed at the start (`rattlesnake page` prints it again). The page never shows a key, it can only replace it. The address stays limited to this computer, on the page too.
+- **Who may change settings:** without a key, any program on this computer can reach the server. With settings it could switch on the log of prompts or write files. So changing needs a code that is in the link printed at the start. The page never shows a key, it can only replace it. The address stays limited to this computer, on the page too.
 - **No loss of speed:** numbers are made after an answer, and power is asked by the thread that does it today. One comparison with `tools/speed.sh` shows it.
 
 **Order, and what can go side by side**
@@ -190,7 +190,7 @@ A, B and C touch different files, so they can be built at the same time, beside 
 ## 7. Not checked
 
 - No app was connected for this plan. Jan's refusal, Unsloth's "Continue" and Zed's missing tools follow from reading both sides' code. For Chatbox and llama-swap it is only likely.
-- `README.md` says that Unsloth's type Custom doesn't send the switch for thinking. The installed version 2026.12.16 seems to do it now, and then `check_unsloth.py` would fail there. One run shows it.
+- `README.md` says that Unsloth's type Custom doesn't send the switch for thinking. Checked on 2026-12-27: it does, and `check_unsloth.py` and the guide say so now.
 - Not every app's whole request was compared with the list of allowed fields. An unknown field gives status 400, so more small gaps may appear.
 - Statistics of LM Studio, Jan and Open WebUI come partly from other people's descriptions.
 

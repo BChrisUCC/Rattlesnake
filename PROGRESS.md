@@ -112,19 +112,19 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-24 | Fast kernels for Q2_K, Q3_K, Q5_K, IQ4_XS and the IQ1 to IQ3 formats | **Done**, merged into `main` 2026-12-24 | Muse Glimmer in Q3_K_S: 9.8 to 19.7 tokens/s written, 111 to 270 read |
 | 2026-12-24 | Vectors for texts and rerank (`--embeddings`, `--rerank`) | **Done**, merged into `main` 2026-12-24 | At most 2.9e-7 off the official code on both cards |
 | 2026-12-24 | Faster large pictures | **Done**, merged into `main` 2026-12-24 | 896x896 on the 3060 Ti: 8.7 to 2.7 s (NemoChonk), 5.9 to 2.6 (Muse Glimmer), 2.1 to 0.7 (Qwen4) |
-| 2026-12-24 | Six rounds of features | Built on `plan2-2026-12-24`, speeds to be measured | Coding programs, tool calls, watchdog, prompt log with replay, `rattlenode chat`, and Muse Glimmer's drafter with 163,840 tokens |
-| 2026-12-25 | Review of the six rounds, and Qwen4's tool calls | On `review-2026-12-25`, measured 2026-12-27: 24 of 33 calls right instead of 15, all checks of `check_tools.py` pass | The engine forced a lone `=` before a tool's name, which kept Qwen4 from names such as `read_file`. It writes `=` itself now. A second review found and fixed ten more faults |
-| 2026-12-25 | Four speedups: choosing tokens, lookup drafts in the whole text, experts' helpers, shared draws | On `joined-2026-12-25`, measured 2026-12-27 | Qwen4 repeats a long document at 78.5 to 142.6 tok/s and writes 5 to 8% faster, NemoChonk 0 to 3% |
-| 2026-12-27 | Ideas from capy-flash: long prompts, room for the answer | On `capy-2026-12-27`, measured | NemoChonk reads 32,000 tokens at 481 to 558 tok/s and 100,000 at 390 to 473. With little room for the answer, Qwen4 answers 8 instead of 3 of 8 questions |
+| 2026-12-24 | Six rounds of features | **Done**, merged into `main` 2026-12-27 | Coding programs, tool calls, watchdog, prompt log with replay, `rattlenode chat`, and Muse Glimmer's drafter with 163,840 tokens |
+| 2026-12-25 | Review of the six rounds, and Qwen4's tool calls | **Done**, merged into `main` 2026-12-27: 24 of 33 calls right instead of 15, all checks of `check_tools.py` pass | The engine forced a lone `=` before a tool's name, which kept Qwen4 from names such as `read_file`. It writes `=` itself now. A second review found and fixed ten more faults |
+| 2026-12-25 | Four speedups: choosing tokens, lookup drafts in the whole text, experts' helpers, shared draws | **Done**, merged into `main` 2026-12-27 | Qwen4 repeats a long document at 78.5 to 142.6 tok/s and writes 5 to 8% faster, NemoChonk 0 to 3% |
+| 2026-12-27 | Ideas from capy-flash: long prompts, room for the answer | **Done**, merged into `main` 2026-12-27 | NemoChonk reads 32,000 tokens at 481 to 558 tok/s and 100,000 at 390 to 473. With little room for the answer, Qwen4 answers 8 instead of 3 of 8 questions |
 | 2026-12-27 | Zeros in NemoChonk, Qwen4 reading ahead, drafts that follow names | **Done**, merged into `main` 2026-12-27. Zeros on by default, reading ahead too since 2026-12-28, names off | NemoChonk 53.0 to 55.5 tok/s, a changed file 118 to 135, the message after a long task 9.5 to 0.2 s |
-| 2026-12-27 | Ideas from QEngine: thoughts in circles end, `--starts` | On `capy-2026-12-27`, measured | First answer after a restart with a long system prompt 26.5 to 1.1 s (`--starts`, off by default) |
-| 2026-12-27 | NemoChonk starts on the next token early; long prompts in groups by default; Muse Glimmer's drafter by default | On `capy-2026-12-27`, measured | 46.6 to 50.2 tok/s with the same texts. 7 to 9% faster reading from 32,000 tokens on. Muse Glimmer 24.5 to 29 to 35 tok/s |
-| 2026-12-27 | NemoChonk's first card works on a hinted token beside the second card | On `capy-2026-12-27`, measured | 50.1 to 52.0 tok/s on new text, 48.7 to 58.8 on repeated text |
+| 2026-12-27 | Ideas from QEngine: thoughts in circles end, `--starts` | **Done**, merged into `main` 2026-12-27 | First answer after a restart with a long system prompt 26.5 to 1.1 s (`--starts`, off by default) |
+| 2026-12-27 | NemoChonk starts on the next token early; long prompts in groups by default; Muse Glimmer's drafter by default | **Done**, merged into `main` 2026-12-27 | 46.6 to 50.2 tok/s with the same texts. 7 to 9% faster reading from 32,000 tokens on. Muse Glimmer 24.5 to 29 to 35 tok/s |
+| 2026-12-27 | NemoChonk's first card works on a hinted token beside the second card | **Done**, merged into `main` 2026-12-27 | 50.1 to 52.0 tok/s on new text, 48.7 to 58.8 on repeated text |
 | 2026-12-27 | NemoChonk skips zeros by default, Muse Glimmer's first card reads a token while the drafter works | **Done**, merged into `main` 2026-12-27 | NemoChonk 52.2 to 53.9 tok/s, Muse Glimmer with its drafter 32.0 to 33.5 |
-| 2026-12-27 | First release, stage 1 and first features: license, repairs, models by name, settings file, numbers under each answer, loading screen, web page | **Done**, merged into `main` 2026-12-27, checked with all three models, not merged | Qwen4 writes 80.4 to 81.4 tok/s, `main` 77.9 to 81.1 in the same runs |
+| 2026-12-27 | First release, stage 1 and first features: license, repairs, models by name, settings file, numbers under each answer, loading screen, web page | **Done**, merged into `main` 2026-12-27, checked with all three models | Qwen4 writes 80.4 to 81.4 tok/s, `main` 77.9 to 81.1 in the same runs |
 | 2026-12-28 | NVFP4, and Tensor Cores for Q6_K experts | **Done**, merged into `main` 2026-12-28 | Muse Glimmer in NVFP4 writes 23.5 tok/s (`UD-Q4_K_XL` 25.2) and passes the accuracy check. A Qwen4 file with Q6_K experts reads about 4% faster |
 
-## Open issues / blockers (2026-12-27)
+## Open issues / blockers (2026-12-28)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - **KV cache in `f16` and `q8_0`:** kernel-exact (`tests/gpu:kv` 0 diffs) and all four keep prompt perplexity well below 1%, but even under the tie rule their `1e-3`–`1e-2` rounding flips downstream MoE routing choices vs an FP32-KV reference (and at 16K context on Qwen4, `f32` decode is faster: 56.5 vs 49.2 tok/s). Decision: `f32` is the v1-certified default; `f16`/`q8_0` remain opt-in with a startup warning.
 - **Qwen4's top token agrees at 99.02% (3,524 of 3,559, 2026-12-24, context 65,536), and the limit is 99%.** It was 99.47% on 2026-12-21 and 99.27% on 2026-12-20, and 100% with batches of 32. A proven tie in one long text decides it, so a later change to the rounding can miss the limit without being wrong. Such a change needs the gates again.
@@ -136,10 +136,11 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
   The accepted ways around this are in `docs/MISMATCH.md`, part A.
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
-## Next step (2026-12-27)
+## Next step (2026-12-28)
 **Merged into `main` at the owner's request (2026-12-27):** `capy-2026-12-27`, with `plan2-2026-12-24`, `docs-2026-12-25`, `review-2026-12-25`, `joined-2026-12-25`, `zeros-2026-12-26` and `ahead-2026-12-26`, and later that day `next-2026-12-27`: NemoChonk skips zeros by default, and Muse Glimmer's first card reads the next token while its drafter works. All steps of `tools/runlist.sh` were done before.
+On 2026-12-28 followed the first release with its page, settings and downloads (`release-2026-12-27`), other versions of the models, times and bars in the terminal, NVFP4 with Q6_K experts, and Qwen4 reading ahead by default. No finished feature is left on another branch.
 
-**Not merged:** `graphs-2026-12-25` and `fill-2026-12-25`, which gained almost nothing.
+**Not merged:** `graphs-2026-12-25` and `fill-2026-12-25`, which gained almost nothing (`docs/SPEEDUPS.md`, 62 and 63). `ahead-2026-12-26`, `runlist-2026-12-25` and `release-plan-2026-12-27` only hold older versions of files that are in `main`.
 
 **No result in this log yet:**
 - `BOTH=0 tools/check_lending.py PROGRAM MUSE DFLASH`: a text past the real limit of Muse Glimmer's drafter (about 20 minutes).
@@ -1245,7 +1246,7 @@ Branch `ahead-default-2026-12-27`, on top of `main` (`cf76c09`). Merged into `ma
 - **Merged into `main`** 2026-12-28, with the owner's yes, together with the other versions of the models.
 
 ### NVFP4, and Tensor Cores for Q6_K experts (2026-12-28)
-Asked for by the owner. Branch `formats-2026-12-28`, with local `main` (`23585f2`) merged in. Merged into `main` 2026-12-28 with the owner's yes, not pushed.
+Asked for by the owner. Branch `formats-2026-12-28`, with local `main` (`23585f2`) merged in. Merged into `main` 2026-12-28 with the owner's yes.
 - **NVFP4** (GGUF type 40) is read on the processor and both cards. The scale of each matrix (`NAME.scale`) is carried in unused bits of its rows (`docs/FORMATS.md`). Refused with a clear message: NVFP4 without its scale, a scale on another format, matrices under 512 columns.
   FP8, MXFP8 and other unknown types are refused by name.
 - **Kernels:** one vector with 4 rows for each warp and the next loads ahead, 2 to 4 vectors with 8 rows, FP16 Tensor Cores (`halves.h`) for more on the 3060 Ti, tiles on the P100. The first version for one vector wrote 21.5 tok/s, 13% slower than `UD-Q4_K_XL`.
