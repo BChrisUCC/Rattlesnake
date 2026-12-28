@@ -157,7 +157,7 @@ Fits: 7.0 of 8.0 GB, 9.8 of 12.0 GB, 17 GB of RAM
 **Order, and what can go side by side**
 | Step | Work | Files | Needs |
 |---|---|---|---|
-| A | 3.1, 3.2, 3.3, 3.4 | `engine/serve`, `engine/router` | nothing. 3.4: decision 7 |
+| A (**done**, 2026-12-27) | 3.1, 3.2, 3.3, 3.4 | `engine/serve`, `engine/router` | nothing. 3.4: decision 7 |
 | B (**done**, 2026-12-27) | 1.1 to 1.5, 2.2 | `app/`, `engine/aids`, a new small crate | nothing |
 | C | 4.1, 4.3, 4.4 | `engine/watch` (own page) | decisions 6 and 11. The line of B |
 | D | 2.1, 2.3, 3.5, 3.6 | `app/`, `engine/cards`, `engine/aids` | after B, together with stage 2 of the release plan |

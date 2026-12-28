@@ -33,6 +33,7 @@ try:
     s, t = ask('/v1/chat/completions', dict(messages=question, stream=True, stream_options={'include_usage': True}, **small)); events = [e[6:] for e in t.split('\n\n') if e]
     chunks = [json.loads(e) for e in events[:-1]]; join = lambda k: ''.join(c['choices'][0]['delta'].get(k) or '' for c in chunks if c['choices'])
     check('chat stream gives the same text', events[-1] == '[DONE]' and join('content') == m['content'] and join('reasoning_content') == m['reasoning_content'] and all(chunks[-1]['usage'][k] == a['usage'][k] for k in ('prompt_tokens', 'completion_tokens', 'total_tokens')), t)
+    k = a['timings']; check('the numbers of an answer', k['waited_ms'] >= 0 and 0 < k['thought_n'] < k['predicted_n'] and 0 < k['thought_ms'] <= k['predicted_ms'] and k['context_n'] == entry['context_length'] and k['cache_n'] + k['prompt_n'] == a['usage']['prompt_tokens'], k)
     s, t = ask('/v1/messages', dict(messages=question, **small)); b = json.loads(t)
     check('messages', s == 200 and [x['type'] for x in b['content']] == ['thinking', 'text'] and b['content'][1]['text'] == m['content'] and b['content'][0]['thinking'] == m['reasoning_content'] and b['stop_reason'] == 'end_turn', t)
     s, t = ask('/v1/messages', dict(messages=question, stream=True, **small)); ev = [(e.split('\n')[0][7:], json.loads(e.split('\n')[1][6:])) for e in t.split('\n\n') if e]; kinds = [k for k, _ in ev if k != 'content_block_delta']

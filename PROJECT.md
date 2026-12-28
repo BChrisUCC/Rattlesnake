@@ -99,6 +99,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Zeros, and Muse Glimmer's next token (2026-12-27) | NemoChonk skips zeros by default: 52.2 → 53.9 tok/s. Muse Glimmer's first card reads a token while the drafter works: 32.0 → 33.5 tok/s |
 | Room for the answer | Thoughts without a limit leave a quarter of the allowed tokens for the answer, at most 8,000 (`--answer-room`), and end when they go round in circles |
 | After a restart | `--starts FILE` reads the system prompts of the last chats again while nobody asks |
+| Models by name | `run qwen4`, `serve qwen4`, `list`, `info`: files are found, and the best settings are chosen |
 | Terminal | `rattlenode chat` talks with a running server. A line editor, commands such as `/file`, `/retry` and `/set`, the numbers under each answer and why it was slow, and Ctrl+C ends an answer |
 | Muse Glimmer's drafter | Lends its memory to chats of more than about 84,000 tokens, so 163,840 are allowed with it |
 

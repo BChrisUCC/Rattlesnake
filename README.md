@@ -26,6 +26,17 @@ The program is `bazel-bin/app/rattlenode`. The build fails if a proof does.
 
 ## Use
 ```sh
+rattlenode list                                       # the models it knows, and where they are
+rattlenode run qwen4                                  # talk with a model
+rattlenode run qwen4 "Name three rivers in Germany."  # one answer
+rattlenode serve qwen4                                # for apps, on http://127.0.0.1:8080/v1
+```
+The models are `qwen4`, `muse-glimmer` and `nemochonk`, or the path of a file. `run` and `serve` choose the best settings for a model that they know: the longest chat that fits (up to 262,144 tokens, 163,840 with
+Muse Glimmer), its drafter, threads, and RAM for earlier chats. A flag behind it wins: `rattlenode run qwen4 --temp 0 --ctx-size 65536`. With `--image FILE`, the model's picture part is found by itself.
+Models are looked for in `RATTLESNAKE_MODELS=FOLDER` and in Hugging Face's folder (`~/.cache/huggingface/hub`, `HF_HOME`, `HF_HUB_CACHE`). `rattlenode info qwen4` describes one.
+
+With `-m`, nothing is chosen by itself:
+```sh
 rattlenode -m MODEL-00001-of-00002.gguf -p "Name three rivers in Germany."
 rattlenode -m MODEL-00001-of-00002.gguf -p "What does this do?" -f program.py
 rattlenode -m MODEL-00001-of-00002.gguf --chat
@@ -112,6 +123,7 @@ A model that doesn't fit is refused before it is read, with what is too small (t
 If 15 GB more are free, Qwen4 also reads its lookup table once after the start, so that Linux keeps it in memory. Other programs can take that memory back at any time.
 
 ## Serve a model, for Unsloth and others
+`rattlenode serve qwen4` starts the server with the same settings as these older scripts:
 ```sh
 ./run-qwen4.sh
 ./run-nemochonk.sh
