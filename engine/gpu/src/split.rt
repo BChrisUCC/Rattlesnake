@@ -1,19 +1,32 @@
 #![dialect(Rust)]
 
-/// Rows of Q8_0 with all numbers of a row first and then its scales, instead of a scale before each 32 numbers. The kernels
-/// read that faster. None if a row's blocks aren't a multiple of 4, since its loads wouldn't be aligned.
-pub fn split(bytes: &[u8], blocks: usize) -> Option<Vec<u8>> {
-    let row = blocks * 34;
-    if blocks == 0 || blocks % 4 != 0 || bytes.len() % row != 0 {
+use gguf::Quant;
+
+/// How many bytes the scales and the numbers of a block take, for a matrix that the kernels read faster if all numbers of a row come first and
+/// then its scales. None for one that stays as it is in the file, such as one whose rows would leave the loads unaligned.
+pub fn halves(quant: Quant, columns: usize) -> Option<(usize, usize)> {
+    match quant {
+        Quant::Q8_0 if columns > 0 && columns % 128 == 0 => Some((2, 32)),
+        Quant::Nvfp4 if columns >= 512 && columns % 256 == 0 => Some((4, 32)),
+        _ => None,
+    }
+}
+
+/// Such a matrix's rows with the numbers first. None if it stays as it is.
+pub fn split(quant: Quant, bytes: &[u8], columns: usize) -> Option<Vec<u8>> {
+    let (head, body) = halves(quant, columns)?;
+    let size = head + body;
+    let row = columns / quant.block_len() as usize * size;
+    if row == 0 || bytes.len() % row != 0 {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len());
     for row in bytes.chunks_exact(row) {
-        for block in row.chunks_exact(34) {
-            out.extend_from_slice(&block[2..]);
+        for block in row.chunks_exact(size) {
+            out.extend_from_slice(&block[head..]);
         }
-        for block in row.chunks_exact(34) {
-            out.extend_from_slice(&block[..2]);
+        for block in row.chunks_exact(size) {
+            out.extend_from_slice(&block[..head]);
         }
     }
     Some(out)

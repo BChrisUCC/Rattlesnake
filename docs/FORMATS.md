@@ -16,6 +16,7 @@ All numbers are little-endian. `half` is a 16-bit float. Every product is rounde
 | IQ4_XS | 256, 136 | `d` half, 16 bits of scale tops, 4 bytes of scale bottoms, 128 bytes | `(d*(s-32)) * T[q]` |
 | Q4_0 | 32, 18 | `d` half, 16 bytes | `d * (q - 8)` |
 | Q4_1 | 32, 20 | `d` half, `m` half, 16 bytes | `d * q + m` |
+| NVFP4 | 64, 36 | 4 scale bytes `e`, 32 bytes | `(v(e) * M[q]) * S`, with `v` and `S` below |
 | Q5_0 | 32, 22 | `d` half, 4 bytes of top bits, 16 bytes | `d * (q - 16)`, `q` has 5 bits |
 | Q5_1 | 32, 24 | `d` half, `m` half, 4 bytes of top bits, 16 bytes | `d * q + m`, `q` has 5 bits |
 | Q2_K | 256, 84 | 16 bytes of scales, 64 bytes of 2-bit weights, `d` half, `m` half | `(d*s) * q - m*t` |
@@ -31,6 +32,13 @@ All numbers are little-endian. `half` is a 16-bit float. Every product is rounde
 - `T` is -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113.
 - `M` is 0, 1, 2, 3, 4, 6, 8, 12, then the same below zero, with 0 for index 8. It is twice the FP4 value. An exponent of 255
   is NaN in the standard. ggml reads it as a number, and so do we.
+- NVFP4 has a scale byte for each run of 16 weights, and the run's 8 bytes have its weights as in the rule below. The low 7 bits of `e` are 4 bits of exponent
+  and 3 more: `v` is `2^(x-8) * (1 + m/8)`, or `2^-7 * m/8` for `x` = 0, which is half of the number that the byte stands for, since `M` is twice the FP4 value.
+  The byte 0x7f counts as 0, as in ggml. `S` is one FP32 number for the whole matrix (one for each expert), which the file has in another tensor: `X.scale` for
+  `X.weight`. A matrix without it is refused, and so is an `X.scale` beside a matrix in another format. `X.input_scale` isn't needed.
+- In memory, a row of NVFP4 carries `S` itself: its 32 bits lie in the highest bits of the row's first 32 scale bytes, which the format doesn't use
+  (`carry_scale` in `engine/kernels/src/rows.rt`, called while a file is read). So rows can be moved and joined like those of all other formats, and nothing gets
+  larger. A row needs at least 512 weights for that. On the cards all numbers of a row come first and then its scales (format 140), as with Q8_0 (108).
 - A byte holds two 4-bit numbers. Its low half belongs to the first half of the run (16 of 32 weights, or 32 of 64).
 - Q4_K and Q5_K have 8 runs of 32, with a 6-bit `s` and `t` each. Runs 0 to 3 have them in the low 6 bits of scale
   bytes 0 to 3 and 4 to 7. Runs 4 to 7 have the low 4 bits in the halves of bytes 8 to 11, and the top 2 bits in the top of

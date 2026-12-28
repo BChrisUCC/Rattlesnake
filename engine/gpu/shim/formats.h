@@ -111,6 +111,37 @@ struct MXFP4 {
     }
 };
 
+// What a scale byte of NVFP4 is worth with that table. Its highest bit isn't a part of it, see `carried`.
+__device__ __forceinline__ float nvfp4_scale(uint32_t byte) { return __uint_as_float((byte & 127) << 20) * 0x1p119f; }
+// The scale of an NVFP4 matrix, whose bits lie in the highest bits of a row's first 32 scale bytes (engine/kernels/src/rows.rt, `carry_scale`).
+// The 4 scale bytes of each block come `step` bytes after those of the one before.
+__device__ __forceinline__ float carried(const uint8_t *scales, int step) {
+    uint32_t bits = 0;
+    for (int i = 0; i < 8; i++) bits |= (((*(const uint32_t *)(scales + i * step) >> 7) & 0x01010101) * 0x10204080 >> 28) << (4 * i);
+    return __uint_as_float(bits);
+}
+
+struct NVFP4 {
+    static constexpr int len = 64, size = 36;
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
+        const uint8_t *block = row + (g >> 3) * size;
+        int run = (g & 7) >> 1;
+        looked_up<MXFP4_TABLE>(block + 4 + 8 * run, g & 1, nvfp4_scale(block[run]), out);
+        float by = carried(row, size);
+        for (int j = 0; j < 8; j++) out[j] *= by;
+    }
+};
+// With all numbers of a row first and then its scales, 4 bytes for each block. It takes the same bytes.
+struct NVFP4Split {
+    static constexpr int len = 64, size = 36;
+    __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
+        const uint8_t *scales = row + blocks * 32;
+        looked_up<MXFP4_TABLE>(row + 8 * (g >> 1), g & 1, nvfp4_scale(scales[g >> 1]), out);
+        float by = carried(scales, 4);
+        for (int j = 0; j < 8; j++) out[j] *= by;
+    }
+};
+
 struct Q80 {
     static constexpr int len = 32, size = 34;
     __device__ __forceinline__ static void unpack(const uint8_t *row, int blocks, int g, float *out) {
@@ -297,7 +328,7 @@ struct BF16 {
     }
 };
 
-// Calls WITH(Format) for a format's ggml number, or 108 for the split Q8_0, and gives an error for any other, or if the block is another one.
+// Calls WITH(Format) for a format's ggml number, or 108 and 140 for the split Q8_0 and NVFP4, and gives an error for any other, or if the block is another one.
 #define FOR_FORMAT(number, block_len, block_size, WITH)                                                        \
     switch (number) {                                                                                          \
         FORMAT_CASE(0, F32, block_len, block_size, WITH)                                                       \
@@ -311,6 +342,8 @@ struct BF16 {
         FORMAT_CASE(20, IQ4NL, block_len, block_size, WITH)                                                    \
         FORMAT_CASE(23, IQ4XS, block_len, block_size, WITH)                                                    \
         FORMAT_CASE(39, MXFP4, block_len, block_size, WITH)                                                    \
+        FORMAT_CASE(40, NVFP4, block_len, block_size, WITH)                                                    \
+        FORMAT_CASE(140, NVFP4Split, block_len, block_size, WITH)                                              \
         FORMAT_CASE(2, Q40, block_len, block_size, WITH)                                                       \
         FORMAT_CASE(3, Q41, block_len, block_size, WITH)                                                       \
         FORMAT_CASE(6, Q50, block_len, block_size, WITH)                                                       \

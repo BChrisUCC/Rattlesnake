@@ -24,7 +24,10 @@ def raw(name):
     at, ne, q = T[name]; block, size = GGML_QUANT_SIZES[q]; n = int(np.prod(ne)) // block * size
     return mm[at:at + n].reshape(*ne[:0:-1], ne[0] // block * size), q
 def W(name, lo=None, hi=None):
-    d, q = raw(name); return torch.from_numpy(np.array(dequantize(np.array(d[lo:hi]), q), dtype=np.float32))
+    d, q = raw(name); x = np.array(dequantize(np.array(d[lo:hi]), q), dtype=np.float32)
+    # A matrix of NVFP4 has a scale of its own in another tensor.
+    if q == Q.NVFP4: x *= np.float32(np.array(raw(name.removesuffix('.weight') + '.scale')[0]).reshape(-1).view(np.float32)[0])
+    return torch.from_numpy(x)
 k = lambda name: kv['muse-glimmer.' + name]
 pattern = [bool(x) for x in k('attention.sliding_window_pattern')]; heads, few, D = k('attention.head_count'), k('attention.head_count_kv'), k('attention.key_length')
 config = MuseGlimmerTextConfig(vocab_size=T['output.weight'][1][1], hidden_size=k('embedding_length'), intermediate_size=k('feed_forward_length'), num_hidden_layers=k('block_count'),

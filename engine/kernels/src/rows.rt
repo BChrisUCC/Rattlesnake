@@ -1,6 +1,7 @@
 //! Rows of any format.
 
 use crate::blocks;
+use crate::convert::from_bits;
 use crate::groups;
 use crate::products;
 use core::simd::StdFloat;
@@ -235,6 +236,81 @@ grouped!(decode_iq2_s multiply_iq2_s groups::iq2_s, 256 82);
 grouped!(decode_iq3_s multiply_iq3_s groups::iq3_s, 256 110);
 grouped!(decode_iq1_m multiply_iq1_m groups::iq1_m, 256 56);
 
+/// The fewest weights in a row of NVFP4: 8 blocks, whose scale bytes have the 32 bits of the matrix's scale.
+pub const NVFP4_ROW: usize = 512;
+
+/// A matrix of NVFP4 has a scale of its own, which the file keeps in another tensor. This puts its 32 bits into the highest bits of a row's
+/// first 32 scale bytes, which the format doesn't use. So a row says all about itself, wherever it goes. ggml reads the byte 127 as 0, so
+/// it becomes 0 here, and the kernels don't have to look for it. False if the row is too short or has another length.
+pub fn carry_scale(row: &mut [u8], scale: f32) -> bool {
+    if row.len() % 36 != 0 || row.len() < 288 {
+        return false;
+    }
+    let bits = scale.to_bits();
+    let count = row.len() / 36;
+    let mut i = 0;
+    while i < count {
+        let four = if i < 8 { (bits >> (i as u32 * 4)) & 15 } else { 0 };
+        row[i * 36] = marked(row[i * 36], four & 1);
+        row[i * 36 + 1] = marked(row[i * 36 + 1], (four >> 1) & 1);
+        row[i * 36 + 2] = marked(row[i * 36 + 2], (four >> 2) & 1);
+        row[i * 36 + 3] = marked(row[i * 36 + 3], (four >> 3) & 1);
+        i += 1;
+    }
+    true
+}
+
+#[inline(always)]
+fn marked(byte: u8, bit: u32) -> u8 {
+    let own = if byte == 127 { 0 } else { byte & 127 };
+    if bit != 0 { own | 128 } else { own }
+}
+
+/// The scale that a row carries.
+fn carried(bytes: &[u8]) -> f32x8
+    requires { 288 ≤ length bytes.now }
+{
+    let mut bits: u32 = 0;
+    let mut i = 0;
+    while i < 8 {
+        let four = (bytes[i * 36] >> 7) | ((bytes[i * 36 + 1] >> 7) << 1) | ((bytes[i * 36 + 2] >> 7) << 2) | ((bytes[i * 36 + 3] >> 7) << 3);
+        bits |= (four as u32) << (i as u32 * 4);
+        i += 1;
+    }
+    from_bits(u32x8::splat(bits))
+}
+
+fn decode_nvfp4(bytes: &[u8], out: &mut [f32]) -> bool {
+    if out.len() % 64 != 0 || bytes.len() % 36 != 0 || bytes.len() / 36 != out.len() / 64 || bytes.len() < 288 {
+        return false;
+    }
+    let by = carried(bytes);
+    let count = out.len() / 64;
+    let mut i = 0;
+    while i < count {
+        let Some(block) = bytes[i * 36..i * 36 + 36].first_chunk::<36>() else { return false };
+        blocks::nvfp4(block, by, chunk_at_mut::<f32, 64>(out, i * 64));
+        i += 1;
+    }
+    true
+}
+
+fn multiply_nvfp4(bytes: &[u8], x: &[f32]) -> Option<f32> {
+    if x.len() % 64 != 0 || bytes.len() % 36 != 0 || bytes.len() / 36 != x.len() / 64 || bytes.len() < 288 {
+        return None;
+    }
+    let count = x.len() / 64;
+    let mut sum = f32x8::splat(0.0);
+    let mut i = 0;
+    while i < count {
+        let Some(block) = bytes[i * 36..i * 36 + 36].first_chunk::<36>() else { return None };
+        let Some(own) = x[i * 64..i * 64 + 64].first_chunk::<64>() else { return None };
+        sum = products::nvfp4(block, own, sum);
+        i += 1;
+    }
+    Some((sum * carried(bytes)).reduce_sum())
+}
+
 /// Unpacks a row. It returns false, and may have written some of `out`, if the two sizes don't fit together.
 pub fn decode(quant: Quant, bytes: &[u8], out: &mut [f32]) -> bool {
     match quant {
@@ -261,6 +337,7 @@ pub fn decode(quant: Quant, bytes: &[u8], out: &mut [f32]) -> bool {
         Quant::Iq2S => decode_iq2_s(bytes, out),
         Quant::Iq3S => decode_iq3_s(bytes, out),
         Quant::Iq1M => decode_iq1_m(bytes, out),
+        Quant::Nvfp4 => decode_nvfp4(bytes, out),
     }
 }
 
@@ -328,6 +405,7 @@ pub fn multiply(quant: Quant, bytes: &[u8], x: &Factor) -> Option<f32> {
         Quant::Iq2S => multiply_iq2_s(bytes, x),
         Quant::Iq3S => multiply_iq3_s(bytes, x),
         Quant::Iq1M => multiply_iq1_m(bytes, x),
+        Quant::Nvfp4 => multiply_nvfp4(bytes, x),
     }
 }
 

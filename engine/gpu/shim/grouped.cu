@@ -1,6 +1,7 @@
 // The experts for many tokens at once. The uses of experts are sorted by expert, and a tile is up to 64 uses of one expert, so that
 // each block unpacks its weights once for all of them. See tiles.h.
 #include "tiles.h"
+#include "halves.h"
 #include "parts.h"
 
 struct Tile {
@@ -538,6 +539,71 @@ __global__ void grouped_tensor_outer(const uint8_t *downs, const Tile *tiles, co
 #endif
 }
 
+// Q6_K on Tensor Cores with the method of halves.h, since its scale changes every 16 weights. A block has 4 warps with 16 rows each. With OUTER it goes from
+// the inner values of each use to its result, and `tokens` isn't used.
+template <int EIGHTS, bool GATED, bool OUTER>
+__global__ void grouped_halves(const uint8_t *gates, const uint8_t *ups, const Tile *tiles, const uint32_t *tokens, const float *x, float *out, int blocks, int rows,
+                               uint32_t room, uint32_t n, uint32_t uses) {
+#if HALVES_TENSOR
+    __shared__ HalfStrip<EIGHTS> strip;
+    const Tile tile = tiles[blockIdx.y];
+    if (tile.slot >= room || tile.count > 8 * EIGHTS || tile.first > uses || tile.count > uses - tile.first) return;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, group = lane / 4, own = lane % 4, columns = blocks * 256;
+    const int row = blockIdx.x * 64 + warp * 16 + group;
+    const size_t size = (size_t)blocks * 210, start = (size_t)tile.slot * rows * size;
+    const size_t upper = start + min(row, rows - 1) * size, lower = start + min(row + 8, rows - 1) * size;
+    auto which = [=](int i) {
+        if ((uint32_t)i >= tile.count) return -1;
+        if (OUTER) return (int)(tile.first + i);
+        return tokens[tile.first + i] < n ? (int)tokens[tile.first + i] : -1;
+    };
+    float up[EIGHTS][4] = {}, gate[EIGHTS][4] = {};
+    for (int part = 0; part < 2 * blocks; part++) {
+        load_halves<Q6x16>(strip, x, columns, part * 128, 2 * warp, which);
+        load_halves<Q6x16>(strip, x, columns, part * 128, 2 * warp + 1, which);
+        __syncthreads();
+        add_halves<Q6x16>(strip, ups + upper, ups + lower, blocks, part, up);
+        if (GATED) add_halves<Q6x16>(strip, gates + upper, gates + lower, blocks, part, gate);
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int e = 0; e < EIGHTS; e++)
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const uint32_t use = 8 * e + 2 * own + i % 2;
+            const int to = i < 2 ? row : row + 8;
+            if (to >= rows || use >= tile.count) continue;
+            const float u = up[e][i], g = gate[e][i];
+            out[(size_t)(tile.first + use) * rows + to] = OUTER ? u : GATED ? g / (1.0f + expf(-g)) * u : clamp_squared(u);
+        }
+#endif
+}
+
+template <int EIGHTS, bool OUTER>
+static void start_halves(const uint8_t *gates, const uint8_t *ups, const Runs &runs, int run, const uint32_t *tokens, const float *x, float *out, const Packed *it,
+                         uint32_t room, uint32_t n, uint32_t uses) {
+    const Tile *tiles = runs.tiles;
+    for (int before = 0; before < run; before++) tiles += runs.many[before];
+    if (!runs.many[run]) return;
+    dim3 grid((it->rows + 63) / 64, runs.many[run]);
+    if (gates) grouped_halves<EIGHTS, true, OUTER><<<grid, 128>>>(gates, ups, tiles, tokens, x, out, it->blocks, it->rows, room, n, uses);
+    else grouped_halves<EIGHTS, false, OUTER><<<grid, 128>>>(nullptr, ups, tiles, tokens, x, out, it->blocks, it->rows, room, n, uses);
+}
+template <bool OUTER>
+static cudaError_t all_halves(const uint8_t *gates, const uint8_t *ups, const Runs &runs, const uint32_t *tokens, const float *x, float *out, const Packed *it,
+                              uint32_t room, uint32_t n, uint32_t uses) {
+    start_halves<8, OUTER>(gates, ups, runs, 0, tokens, x, out, it, room, n, uses);
+    start_halves<4, OUTER>(gates, ups, runs, 1, tokens, x, out, it, room, n, uses);
+    start_halves<2, OUTER>(gates, ups, runs, 2, tokens, x, out, it, room, n, uses);
+    start_halves<1, OUTER>(gates, ups, runs, 3, tokens, x, out, it, room, n, uses);
+    return cudaGetLastError();
+}
+// RATTLE_Q6_TENSOR=0 turns them off, to compare.
+static bool takes_halves(int device, const Packed *it) {
+    static const char *wish = getenv("RATTLE_Q6_TENSOR");
+    return it->format == 14 && it->block_len == 256 && it->block_size == 210 && has_tensor(device) && !(wish && *wish == '0');
+}
+
 template <bool FIVE, int EIGHTS>
 static void start_tensor_inner(const uint8_t *gates, const uint8_t *ups, const Runs &runs, int run, const uint32_t *tokens, const float *x, float *out,
                                const Packed *it, uint32_t room, uint32_t n, uint32_t uses) {
@@ -625,6 +691,7 @@ static uint32_t inner(const Allocation *weights, const uint8_t *gates, const Pac
         start_tensor_mxfp4_inner<1>(gates, up, runs, 3, U(tokens), F(x), F(out), ups, room, n, uses);
         return cudaGetLastError();
     }
+    if (takes_halves(weights->device, ups)) return all_halves<false>(gates, up, runs, U(tokens), F(x), F(out), ups, room, n, uses);
 #define ONE(Format, V, run) start_inner<Format, V>(gates, up, runs, run, U(tokens), F(x), F(out), ups, room, n, uses)
 #define RUN(Format) (ONE(Format, 64, 0), ONE(Format, 32, 1), ONE(Format, 16, 2), ONE(Format, 8, 3), cudaGetLastError())
     FOR_FORMAT(ups->format, ups->block_len, ups->block_size, RUN)
@@ -678,6 +745,7 @@ uint32_t shim_grouped_outer(const Allocation *weights, const Packed *downs, uint
         start_tensor_mxfp4_outer<1>(down, runs, 3, F(x), F(out), downs, room, uses);
         return cudaGetLastError();
     }
+    if (takes_halves(weights->device, downs)) return all_halves<true>(nullptr, down, runs, nullptr, F(x), F(out), downs, room, 0, uses);
 #define ONE(Format, V, run) start_outer<Format, V>(down, runs, run, F(x), F(out), downs, room, uses)
 #define RUN(Format) (ONE(Format, 64, 0), ONE(Format, 32, 1), ONE(Format, 16, 2), ONE(Format, 8, 3), cudaGetLastError())
     FOR_FORMAT(downs->format, downs->block_len, downs->block_size, RUN)

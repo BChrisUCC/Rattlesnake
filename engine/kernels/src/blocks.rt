@@ -198,6 +198,29 @@ pub fn mxfp4(block: &[u8; 17], out: &mut [f32; 32]) {
     looked_up(block, 1, mxfp4_table(), mxfp4_scale(block[0]), out, 0);
 }
 
+/// What a scale byte of NVFP4 is worth with the table above: it has 4 bits of exponent and 3 more, and the highest bit isn't a part of it
+/// (`rows::carry_scale`). Its bits lie where a float has them, with an exponent that is 120 too small. A product mends that for tiny scales too.
+#[inline(always)]
+pub fn nvfp4_scale(byte: u8) -> f32x8 {
+    from_bits(u32x8::splat((byte & 127) as u32) << u32x8::splat(20)) * from_bits(u32x8::splat(0x7b00_0000))
+}
+
+/// `by` is the scale of the whole matrix. All but the product with it is exact.
+pub fn nvfp4(block: &[u8; 36], by: f32x8, out: &mut [f32; 64]) {
+    let mut half = 0;
+    while half < 2 {
+        let packed = u8x16::from_slice(&block[4 + half * 16..20 + half * 16]);
+        let a: i8x16 = mxfp4_table().swizzle_dyn(packed & u8x16::splat(15)).cast_signed();
+        let b: i8x16 = mxfp4_table().swizzle_dyn(packed >> u8x16::splat(4)).cast_signed();
+        let (s0, s1) = (nvfp4_scale(block[half * 2]), nvfp4_scale(block[half * 2 + 1]));
+        put(out, half * 32, s0 * small(a.extract::<0, 8>().cast::<i32>()) * by);
+        put(out, half * 32 + 8, s0 * small(b.extract::<0, 8>().cast::<i32>()) * by);
+        put(out, half * 32 + 16, s1 * small(a.extract::<8, 8>().cast::<i32>()) * by);
+        put(out, half * 32 + 24, s1 * small(b.extract::<8, 8>().cast::<i32>()) * by);
+        half += 1;
+    }
+}
+
 pub fn f16(block: &[u8; 16], out: &mut [f32; 8]) {
     put(out, 0, half(u16x8::from_le_bytes(u8x16::from_slice(block))));
 }

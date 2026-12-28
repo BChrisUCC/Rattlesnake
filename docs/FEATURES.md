@@ -69,11 +69,11 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 2.8 | Model and program in one file | llamafile | Missing | 7 |  |
 | 2.9 | F32, F16, BF16 | llama.cpp, vLLM, SGLang, TensorRT-LLM | Works |  |  |
 | 2.10 | Q8_0, Q6_K, Q5_K, Q4_K | llama.cpp, Strata, KoboldCpp, Ollama, Frink | Works |  |  |
-| 2.11 | IQ4_NL, IQ4_XS, MXFP4 | llama.cpp, Frink | Works |  |  |
+| 2.11 | IQ4_NL, IQ4_XS, MXFP4, NVFP4 | llama.cpp, Frink; NVFP4 also vLLM, SGLang, TensorRT-LLM | Works |  | NVFP4 since 2026-12-28, for matrices of at least 512 columns, with the scale of each matrix (`docs/FORMATS.md`) |
 | 2.12 | Q2_K, Q3_K, Q4_0, Q4_1, Q5_0, Q5_1 | llama.cpp, KoboldCpp, Ollama, Frink | Works |  | On the processor and the cards (`docs/FORMATS.md`) |
 | 2.13 | IQ1 to IQ3 | llama.cpp, Frink | Works |  | IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S, on the processor and the cards |
 | 2.14 | Ternary formats (TQ1_0, TQ2_0, PTQ1_0) | llama.cpp, Frink | Missing | 7 |  |
-| 2.15 | NVFP4, FP8, MXFP8 | vLLM, SGLang, TensorRT-LLM | Missing | 7 |  |
+| 2.15 | FP8, MXFP8 | vLLM, SGLang, TensorRT-LLM | Missing | 7 | A file with them is refused with the name of the format |
 | 2.16 | GPTQ, AWQ, bitsandbytes, compressed-tensors | vLLM, SGLang, TensorRT-LLM | Missing | 7 |  |
 | 2.17 | Trellis formats | ik_llama.cpp, FastLLM | Missing | 7 |  |
 | 2.18 | Changing the number format while loading | vLLM, mistral.rs, Infernix | Missing | 7 |  |
@@ -153,7 +153,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 |---|---|---|---|---|---|
 | 6.1 | Long prompts in parts | llama.cpp, vLLM, SGLang, TensorRT-LLM | Works |  | `--batch-size` |
 | 6.2 | Reading that stops when the client leaves | llama.cpp, vLLM, SGLang | Works |  |  |
-| 6.3 | Integer Tensor Cores | Strata, Basalt, Frink | Works |  | While reading, on the 3060 Ti: Q8_0 and Q4_K matrices, and experts in MXFP4, Q4_K and Q5_K. Experts in IQ4_XS and Q6_K use FP32 |
+| 6.3 | Integer Tensor Cores | Strata, Basalt, Frink | Works |  | While reading, on the 3060 Ti: Q8_0 and Q4_K matrices, and experts in MXFP4, Q4_K and Q5_K. NVFP4 matrices and Q6_K experts use them with FP16 numbers. Experts in IQ4_XS use FP32 |
 | 6.4 | Attention without a stored table of scores | llama.cpp, vLLM, SGLang, ExLlamaV3 | Works |  |  |
 | 6.5 | Recorded command lists for the card (CUDA graphs) | llama.cpp, vLLM, SGLang, TensorRT-LLM, NInfer | Missing | 11 |  |
 | 6.6 | Next step prepared while the card works | vLLM, SGLang, TensorRT-LLM | Partly | 11 | Copies overlap, but not the scheduling |

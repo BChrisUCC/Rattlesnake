@@ -3,7 +3,7 @@
 //! which the accuracy gate allows.
 //! The block layouts follow ggml (MIT, the ggml authors), see THIRD_PARTY_NOTICES.md.
 
-use crate::blocks::{high, iq4_table, low, mxfp4_table, scale_and_min, signed, times, xs_scale};
+use crate::blocks::{high, iq4_table, low, mxfp4_table, nvfp4_scale, scale_and_min, signed, times, xs_scale};
 use crate::convert::{eight, half_at, small};
 use core::simd::StdFloat;
 use core::simd::prelude::*;
@@ -173,6 +173,25 @@ pub fn q8_0(block: &[u8; 34], x: &[f32; 32], sum: f32x8) -> f32x8 {
 
 pub fn mxfp4(block: &[u8; 17], x: &[f32; 32], sum: f32x8) -> f32x8 {
     crate::blocks::mxfp4_scale(block[0]).mul_add(looked_up(block, 1, mxfp4_table(), x, 0), sum)
+}
+
+/// Without the scale of the whole matrix.
+pub fn nvfp4(block: &[u8; 36], x: &[f32; 64], sum: f32x8) -> f32x8 {
+    let mut sum = sum;
+    let mut half = 0;
+    while half < 2 {
+        let packed = u8x16::from_slice(&block[4 + half * 16..20 + half * 16]);
+        let a: i8x16 = mxfp4_table().swizzle_dyn(packed & u8x16::splat(15)).cast_signed();
+        let b: i8x16 = mxfp4_table().swizzle_dyn(packed >> u8x16::splat(4)).cast_signed();
+        let own = small(a.extract::<0, 8>().cast::<i32>()) * at(x, half * 32);
+        let own = small(b.extract::<0, 8>().cast::<i32>()).mul_add(at(x, half * 32 + 8), own);
+        sum = nvfp4_scale(block[half * 2]).mul_add(own, sum);
+        let own = small(a.extract::<8, 8>().cast::<i32>()) * at(x, half * 32 + 16);
+        let own = small(b.extract::<8, 8>().cast::<i32>()).mul_add(at(x, half * 32 + 24), own);
+        sum = nvfp4_scale(block[half * 2 + 1]).mul_add(own, sum);
+        half += 1;
+    }
+    sum
 }
 
 /// 4-vector batched Q8_0 dot product: unpacks each block once and multiplies with 4 inputs.
