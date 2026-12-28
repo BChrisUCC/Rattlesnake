@@ -532,6 +532,7 @@ __global__ void multiply_q80split_few(const uint8_t *__restrict__ weights, int b
 // one run of 16 weights, which has a scale byte of its own. A weight's 4 bits go into a float f = 1.5 + weight / 16 as in `Reader<MXFP4>`, so that a run's
 // sum is 16 * scale * (sum(f * x) - 1.5 * sum(x)), and that second sum serves all rows of the warp. The scale of the matrix lies in the highest bits of a row's
 // first 32 scale bytes, one for each lane. A row has to start at a multiple of 16 bytes and have at least 8 blocks. A block has 4 warps.
+// With one vector each lane loads its next run before it computes with this one, which takes up to 14% less time on the 3060 Ti and 21% on the P100. With more it gains little or loses.
 template <int ROWS, int VECTORS>
 __global__ void multiply_nvfp4(const uint8_t *__restrict__ weights, int blocks, int rows, const float *__restrict__ x, float *__restrict__ y) {
     int warp = threadIdx.x / 32, lane = threadIdx.x & 31, row = (blockIdx.x * 4 + warp) * ROWS;
@@ -544,20 +545,31 @@ __global__ void multiply_nvfp4(const uint8_t *__restrict__ weights, int blocks, 
     #pragma unroll
     for (int k = 0; k < ROWS; k++) { own[k] = weights + (row + min(k, many - 1)) * size; tops[k] = 0; }
     float sums[ROWS][VECTORS] = {};
-    for (int g = lane; g < runs; g += 32) {
-        float4 in[VECTORS][4];
-        uint2 q[ROWS];
-        uint32_t scales[ROWS];
+    struct Run { float4 in[VECTORS][4]; uint2 q[ROWS]; uint32_t scales[ROWS]; };
+    const auto load = [&](int g, Run &run) {
         #pragma unroll
         for (int v = 0; v < VECTORS; v++)
             #pragma unroll
-            for (int e = 0; e < 4; e++) in[v][e] = ((const float4 *)(x + v * columns))[4 * g + e];
+            for (int e = 0; e < 4; e++) run.in[v][e] = ((const float4 *)(x + v * columns))[4 * g + e];
         #pragma unroll
         for (int k = 0; k < ROWS; k++) {
-            q[k] = ((const uint2 *)own[k])[g];
-            scales[k] = own[k][blocks * 32 + g];
-            if (g < 32) tops[k] = scales[k];
+            run.q[k] = ((const uint2 *)own[k])[g];
+            run.scales[k] = own[k][blocks * 32 + g];
         }
+    };
+    Run next;
+    if (VECTORS == 1) load(lane, next);
+    for (int g = lane; g < runs; g += 32) {
+        Run now;
+        if (VECTORS == 1) {
+            now = next;
+            if (g + 32 < runs) load(g + 32, next);
+        } else load(g, now);
+        const auto &in = now.in;
+        const auto &q = now.q;
+        const auto &scales = now.scales;
+        #pragma unroll
+        for (int k = 0; k < ROWS; k++) if (g < 32) tops[k] = scales[k];
         float less[VECTORS];
         #pragma unroll
         for (int v = 0; v < VECTORS; v++) {
@@ -654,18 +666,18 @@ static cudaError_t few_q4k(const uint8_t *w, int blocks, int rows, const float *
     return cudaGetLastError();
 }
 
-// `multiply_nvfp4` in steps of up to 8 vectors.
-static cudaError_t few_nvfp4(const uint8_t *w, int blocks, int rows, const float *in, float *out, uint64_t count, bool tensor) {
-    for (uint64_t at = 0; at < count; at += 8) {
-        const int now = (int)std::min<uint64_t>(count - at, 8);
+// `multiply_nvfp4` in steps of up to 4 vectors. The sizes are the best by tools/probe/nvprobe.cu on both cards (2026-12-28): with 8 rows, two to four
+// vectors take 11 to 48% less time than with 4, and steps of 8 vectors gain nothing.
+static cudaError_t few_nvfp4(const uint8_t *w, int blocks, int rows, const float *in, float *out, uint64_t count) {
+    for (uint64_t at = 0; at < count; at += 4) {
         const float *x = in + at * blocks * 64;
         float *y = out + at * rows;
-#define FEW(V) case V: multiply_nvfp4<4, V><<<(rows + 15) / 16, 128>>>(w, blocks, rows, x, y); break;
-        switch (now) {
-            case 1: if (tensor) multiply_nvfp4<2, 1><<<(rows + 7) / 8, 128>>>(w, blocks, rows, x, y); else multiply_nvfp4<4, 1><<<(rows + 15) / 16, 128>>>(w, blocks, rows, x, y); break;
-            FEW(2) FEW(3) FEW(4) FEW(5) FEW(6) FEW(7) FEW(8)
+        switch (std::min<uint64_t>(count - at, 4)) {
+            case 1: multiply_nvfp4<4, 1><<<(rows + 15) / 16, 128>>>(w, blocks, rows, x, y); break;
+            case 2: multiply_nvfp4<8, 2><<<(rows + 31) / 32, 128>>>(w, blocks, rows, x, y); break;
+            case 3: multiply_nvfp4<8, 3><<<(rows + 31) / 32, 128>>>(w, blocks, rows, x, y); break;
+            default: multiply_nvfp4<8, 4><<<(rows + 31) / 32, 128>>>(w, blocks, rows, x, y);
         }
-#undef FEW
     }
     return cudaGetLastError();
 }
@@ -685,7 +697,7 @@ uint32_t shim_multiply(const Allocation *weights, const Packed *it, const Alloca
     if (it->format == 140 && it->block_len == 64 && it->block_size == 36 && it->blocks >= 8 && it->blocks % 4 == 0 && (uintptr_t)w % 16 == 0) {
         const bool tensor = has_tensor(weights->device);
         if (tensor && count > 8 && it->rows * count >= 12288) return tensor_multiply_nvfp4(w, it->blocks, it->rows, in, out, count);
-        if (it->rows > 1024 && count <= (tensor ? 8 : 24)) return few_nvfp4(w, it->blocks, it->rows, in, out, count, tensor);
+        if (it->rows > 1024 && count <= (tensor ? 8 : 24)) return few_nvfp4(w, it->blocks, it->rows, in, out, count);
     }
     // Tensor Cores take 45 to 70% less time than tiles for every format that fits them (tests/gpu:rows speed, 2026-12-24).
     if (count > 4 && it->rows * count >= 12288 && it->block_len == 256 && it->blocks && (uintptr_t)w % 16 == 0 && has_tensor(weights->device) && has_runs(it->format, it->block_size))
