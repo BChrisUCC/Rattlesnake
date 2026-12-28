@@ -2,6 +2,8 @@
 """check_terminal.py PROGRAM [MODEL [OPTIONS]]: checks `chat` and the line editor with a small server of its own, which needs no model. With MODEL also the
 program without a server: a conversation, prompts from a file and a pipe, stop texts, and the limit on thoughts. That loads the model five times."""
 import fcntl, http.server, json, os, pty, re, select, signal, struct, subprocess, sys, tempfile, termios, threading, time, unicodedata
+# A shell that starts this with `&` has Ctrl+C ignored, and the programs below would inherit that.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 bad = 0; program = sys.argv[1:2] + ['-m'] + sys.argv[2:]; asked = []; PROMPT = b'\n> '; UP, DOWN, RIGHT, LEFT = (b'\x1b[' + x for x in (b'A', b'B', b'C', b'D'))
 def check(name, ok, seen=''):
     global bad; bad += not ok; print(('ok     ' if ok else 'FAILED ') + name + ('' if ok else f': {str(seen)[-900:]}'), flush=True)
