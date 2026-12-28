@@ -63,6 +63,8 @@
 - **Servers on this computer (`status`, `stop`, `logs`):** each server leaves a file in `~/.local/state/rattlenode/servers` (folder 0700, files 0600) with its number, address and model, and no key.
   `stop` only signals a program that still has the number and the time of its beginning from that file, through a handle (`pidfd`), so a number that was given again hits nobody else.
   `serve NAME` keeps its log beside it, without prompts, answers or keys.
+- **Statistics:** `serve MODEL` keeps numbers and the names of the model and the app for each answer in `~/.local/state/rattlenode/stats` (folder 0700, files 0600, at most 64 MiB), never text, paths or keys. `config set count-answers no` stops it, and
+  `stats clear` deletes them. Pages let in with `--allow-origin` can read them, but not delete them.
 - **Downloads (`pull`):** nothing is loaded without that command or a yes. The program starts `curl` directly, not through a shell, with `-q` (no settings of the user's), only over HTTPS also after
   redirects, and with a limit on the size. `HF_ENDPOINT` can name another HTTPS address, or a plain one on this computer. No token is sent, so projects that need a login are refused.
   The three known models have their version, sizes and SHA-256 checksums in the program. For other projects they come from Hugging Face, so they only show a broken download, not a harmful file.

@@ -1,0 +1,146 @@
+#![dialect(Rust)]
+//! Reads the lines of all months. One that is broken or cut off is left out and counted, and never ends anything.
+
+use crate::keep::months;
+use crate::line::{CAUSES, Row, Value, fields};
+use std::fs::File;
+use std::io::Read;
+
+/// The most answers that are counted at once, which take 72 MB. The newest months come first.
+pub const MOST_ROWS: usize = 1_500_000;
+/// The most bytes that are looked at, and the longest line.
+const MOST_BYTES: u64 = 1 << 30;
+const MOST_LINE: usize = 4096;
+/// Names beyond these are taken together.
+const MOST_MODELS: usize = 60;
+const MOST_APPS: usize = 200;
+const MOST_CHANGES: usize = 2000;
+/// The years 2020 to 2100. A line from another time was written with a wrong clock.
+const TIMES: (f64, f64) = (1_577_836_800.0, 4_102_444_800.0);
+
+/// A setting that differed from the start before.
+#[derive(Clone)]
+pub struct Change {
+    pub at: f64,
+    pub model: u8,
+    pub name: String,
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Default)]
+pub struct Rows {
+    pub rows: Vec<Row>,
+    pub models: Vec<String>,
+    pub apps: Vec<String>,
+    pub changes: Vec<Change>,
+    /// Lines that can't be understood, and whether there were more than can be counted.
+    pub skipped: u64,
+    pub is_cut: bool,
+}
+
+/// The number of a name in its list. The last places are for all that have no place.
+fn number(list: &mut Vec<String>, most: usize, name: &[u8]) -> u8 {
+    if let Some(at) = list.iter().position(|own| own.as_bytes() == name) { return at as u8; }
+    let name: String = String::from_utf8_lossy(name).chars().filter(|own| !own.is_control()).take(128).collect();
+    let name = if list.len() < most { name } else { String::from("(others)") };
+    if let Some(at) = list.iter().position(|own| *own == name) { return at as u8; }
+    list.push(name);
+    (list.len() - 1) as u8
+}
+
+impl Rows {
+    /// Takes a line, whatever is in it.
+    pub fn add(&mut self, line: &[u8]) {
+        if line.trim_ascii().is_empty() || self.take(line) { return; }
+        // A line that was cut off, for example by a full disk, has the next one right behind it. That one is whole.
+        const START: &[u8] = b"{\"at\":";
+        let last = if line.len() > START.len() { (1..=line.len() - START.len()).rev().find(|&at| line[at..].starts_with(START)) } else { None };
+        self.skipped += 1;
+        if let Some(at) = last { let _ = self.take(&line[at..]); }
+    }
+
+    fn take(&mut self, line: &[u8]) -> bool {
+        let mut row = Row { at: 0, model: 0, app: 0, slow: 0, chat: 0, known: 0, read: 0, written: 0, thoughts: 0, waited: 0.0, reading: 0.0, thinking: 0.0, writing: 0.0, joules: f32::NAN };
+        let (mut at, mut model, mut app, mut is_right) = (0.0, None, None, true);
+        let (mut change, mut from, mut to) = (None, Vec::new(), Vec::new());
+        let known = fields(line, &mut |name, value| {
+            match (name, &value) {
+                (b"at", Value::Number(own)) => at = *own,
+                (b"model", Value::Text(..)) => model = value.text(),
+                (b"app", Value::Text(..)) => app = value.text(),
+                (b"change", Value::Text(..)) => change = value.text(),
+                (b"from", Value::Text(..)) => from = value.text().unwrap_or_default(),
+                (b"to", Value::Text(..)) => to = value.text().unwrap_or_default(),
+                (b"slow", Value::Text(own, _)) => row.slow = CAUSES.iter().position(|cause| cause.as_bytes() == *own).map_or(0, |own| own as u8 + 1),
+                (b"chat" | b"known" | b"read" | b"written" | b"thoughts", Value::Number(own)) => {
+                    if *own > 1e9 { is_right = false; }
+                    let own = own.min(1e9) as u32;
+                    match name { b"chat" => row.chat = own, b"known" => row.known = own, b"read" => row.read = own, b"written" => row.written = own, _ => row.thoughts = own }
+                }
+                (b"waited" | b"reading" | b"thinking" | b"writing" | b"joules", Value::Number(own)) => {
+                    if *own > 1e9 { is_right = false; }
+                    let own = *own as f32;
+                    match name { b"waited" => row.waited = own, b"reading" => row.reading = own, b"thinking" => row.thinking = own, b"writing" => row.writing = own, _ => row.joules = own }
+                }
+                (b"at" | b"model" | b"chat" | b"known" | b"read" | b"written" | b"thoughts" | b"waited" | b"reading" | b"thinking" | b"writing", _) => is_right = false,
+                // A later version may tell more.
+                _ => {}
+            }
+        });
+        let Some(model) = model.filter(|_| known && is_right && at >= TIMES.0 && at < TIMES.1) else { return false };
+        if let Some(name) = change {
+            let own = |text: &[u8]| -> String { String::from_utf8_lossy(text).chars().filter(|own| !own.is_control()).take(64).collect() };
+            if self.changes.len() < MOST_CHANGES { let model = number(&mut self.models, MOST_MODELS, &model); self.changes.push(Change { at, model, name: own(&name), from: own(&from), to: own(&to) }); }
+            return true;
+        }
+        if row.written == 0 { return false; }
+        if self.rows.len() >= MOST_ROWS { self.is_cut = true; return true; }
+        row.at = at as u32;
+        row.model = number(&mut self.models, MOST_MODELS, &model);
+        row.app = number(&mut self.apps, MOST_APPS, app.as_deref().unwrap_or(b"Other"));
+        self.rows.push(row);
+        true
+    }
+
+    /// Adds all lines of a file, in pieces. `left` is how many bytes may still be looked at.
+    #[unconfined]
+    fn add_file(&mut self, path: &str, left: &mut u64) -> std::io::Result<()> {
+        let mut file = File::open(path)?;
+        let (mut part, mut rest, mut is_long) = (vec![0u8; 1 << 18], Vec::<u8>::new(), false);
+        loop {
+            let count = file.read(&mut part)?;
+            if count == 0 { break; }
+            if *left < count as u64 { self.is_cut = true; break; }
+            *left -= count as u64;
+            let mut from = 0;
+            while let Some(length) = part[from..count].iter().position(|&byte| byte == b'\n') {
+                let line = &part[from..from + length];
+                if is_long { is_long = false; } else if rest.is_empty() { self.add(line); } else {
+                    rest.extend_from_slice(line);
+                    self.add(&rest);
+                }
+                rest.clear();
+                from += length + 1;
+            }
+            if is_long { continue; }
+            rest.extend_from_slice(&part[from..count]);
+            if rest.len() > MOST_LINE { (is_long, self.skipped) = (true, self.skipped + 1); rest.clear(); }
+        }
+        // The last line of a file is whole only with its end, or while another program writes it.
+        self.add(&rest);
+        Ok(())
+    }
+}
+
+/// All lines in the folder. One that isn't there has none, and a file that can't be read is left out.
+#[unconfined]
+pub fn read(folder: &str) -> Rows {
+    let (mut out, mut left) = (Rows::default(), MOST_BYTES);
+    for (path, size) in months(folder).into_iter().rev() {
+        out.rows.reserve(((size / 200) as usize).min(MOST_ROWS - out.rows.len()));
+        if let Err(error) = out.add_file(&path, &mut left) { watch::warn(&format!("{path} can't be read: {error}")); }
+        if out.is_cut { break; }
+    }
+    out
+}

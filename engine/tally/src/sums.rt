@@ -1,0 +1,280 @@
+#![dialect(Rust)]
+//! What the lines add up to, ready for the page and for the command `stats`. Usual means the middle value, and the speeds of different models are never
+//! mixed. A number that isn't known is null, never a guess.
+
+use crate::asked::Wish;
+use crate::line::{CAUSES, Row, quoted};
+use crate::read::{Change, Rows};
+
+const DAY: i64 = 86400;
+/// So many days before and after a changed setting are compared, for chats of at most so many tokens.
+const NEAR: i64 = 7 * DAY;
+const SHORT: u32 = 50_000;
+/// The latest starts with changed settings that are told.
+const MOST_CHANGES: usize = 30;
+/// Columns of a chart, except that days go up to two months.
+const MOST_WEEKS: i64 = 100;
+/// The most tokens of the chats in each group but the last, and the seconds to the first word.
+const LENGTHS: [u32; 4] = [4_000, 16_000, 64_000, 128_000];
+const FIRSTS: [f32; 4] = [1.0, 3.0, 10.0, 30.0];
+/// A shorter answer can't be the fastest one.
+const LONG: u32 = 100;
+
+/// The middle value, and with an even count the mean of the two in the middle.
+fn middle(list: &mut Vec<f32>) -> Option<f64> {
+    if list.is_empty() { return None; }
+    list.sort_unstable_by_key(|own| own.to_bits());
+    let at = list.len() / 2;
+    Some(if list.len() % 2 == 1 { list[at] as f64 } else { (list[at - 1] as f64 + list[at] as f64) / 2.0 })
+}
+
+fn known(value: Option<f64>, digits: usize) -> String { value.filter(|own| own.is_finite()).map_or(String::from("null"), |own| format!("{own:.digits$}")) }
+
+/// The time where the user lives. Lines that follow each other are often from the same quarter of an hour, for which Linux is asked once.
+struct Clock {
+    zone: fn(i64) -> i64,
+    quarter: i64,
+    ahead: i64,
+}
+
+impl Clock {
+    fn new(zone: fn(i64) -> i64) -> Clock { Clock { zone, quarter: i64::MIN, ahead: 0 } }
+
+    /// Seconds since 1970 as if that place had no time zone.
+    fn local(&mut self, at: i64) -> i64 {
+        let quarter = at.div_euclid(900);
+        if quarter != self.quarter { (self.quarter, self.ahead) = (quarter, (self.zone)(at)); }
+        at + self.ahead
+    }
+
+    fn day(&mut self, at: i64) -> i64 { self.local(at).div_euclid(DAY) }
+
+    /// When a day begins. On a day with a change of the clock, the first guess can be an hour off.
+    fn start(&self, day: i64) -> i64 {
+        let plain = day * DAY;
+        plain - (self.zone)(plain - (self.zone)(plain))
+    }
+
+    /// The same time of the day, so many days before.
+    fn earlier(&self, at: i64, days: i64) -> i64 { at - days * DAY + (self.zone)(at) - (self.zone)(at - days * DAY) }
+}
+
+/// What a group of answers adds up to.
+#[derive(Default, Clone)]
+pub struct Sum {
+    answers: u64,
+    chat: u64,
+    known: u64,
+    read: u64,
+    written: u64,
+    thoughts: u64,
+    waited: f64,
+    reading: f64,
+    thinking: f64,
+    writing: f64,
+    /// Estimated: the known tokens at the model's usual speed of reading. Nothing is saved with a model whose speed isn't known.
+    saved: f64,
+    joules: f64,
+    /// Answers whose energy is known.
+    measured: u64,
+    firsts: Vec<f32>,
+    speeds: Vec<f32>,
+    /// The model of the first answer, and whether another one is there too.
+    model: Option<u8>,
+    is_mixed: bool,
+}
+
+impl Sum {
+    fn add(&mut self, own: &Row, reads: &[Option<f64>]) {
+        self.answers += 1;
+        for (all, one) in [(&mut self.chat, own.chat), (&mut self.known, own.known), (&mut self.read, own.read), (&mut self.written, own.written), (&mut self.thoughts, own.thoughts)] { *all += one as u64; }
+        for (all, one) in [(&mut self.waited, own.waited), (&mut self.reading, own.reading), (&mut self.thinking, own.thinking), (&mut self.writing, own.writing)] { *all += one as f64; }
+        if let Some(speed) = reads[own.model as usize] { self.saved += own.known as f64 / speed; }
+        if !own.joules.is_nan() { (self.joules, self.measured) = (self.joules + own.joules as f64, self.measured + 1); }
+        self.firsts.push(own.first());
+        if let Some(speed) = own.speed() { self.speeds.push(speed); }
+        self.is_mixed |= self.model.is_some_and(|model| model != own.model);
+        self.model = self.model.or(Some(own.model));
+    }
+
+    /// The fields in JSON, without the braces.
+    fn json(mut self) -> String {
+        let timed = self.speeds.len();
+        let speed = if self.is_mixed { None } else { middle(&mut self.speeds) };
+        format!(
+            "\"answers\":{},\"chat\":{},\"known\":{},\"read\":{},\"written\":{},\"thoughts\":{},\"waited\":{:.3},\"reading\":{:.3},\"thinking\":{:.3},\"writing\":{:.3},\"saved\":{:.3},\"joules\":{},\"measured\":{},\"first\":{},\"speed\":{},\"timed\":{timed},\"mixed\":{}",
+            self.answers, self.chat, self.known, self.read, self.written, self.thoughts, self.waited, self.reading, self.thinking, self.writing, self.saved,
+            known(if self.measured > 0 { Some(self.joules) } else { None }, 1), self.measured, known(middle(&mut self.firsts), 3), known(speed, 3), self.is_mixed,
+        )
+    }
+}
+
+/// A list of groups, the one with the most answers first.
+fn listed(groups: Vec<Sum>, names: &[String]) -> (String, Vec<usize>) {
+    let mut order: Vec<usize> = (0..groups.len()).filter(|&at| groups[at].answers > 0).collect();
+    order.sort_by_key(|&at| (u64::MAX - groups[at].answers, at));
+    let all: Vec<String> = order.iter().map(|&at| format!("{{\"name\":{},{}}}", quoted(&names[at]), groups[at].clone().json())).collect();
+    (format!("[{}]", all.join(",")), order)
+}
+
+/// All numbers for a time, a model and an app. `now` and the times are seconds since 1970, and `zone` tells how far this computer's time is ahead of UTC.
+pub fn sums(all: &Rows, wish: &Wish, now: i64, zone: fn(i64) -> i64) -> String {
+    let mut clock = Clock::new(zone);
+    let begun = all.rows.iter().map(|own| own.at as i64).min();
+    let to = wish.to.unwrap_or(now);
+    let from = wish.from.unwrap_or_else(|| { let day = clock.day(begun.unwrap_or(to)); clock.start(day) }).min(to);
+    let days = (to - from + DAY - 1).div_euclid(DAY).max(1);
+    let number = |list: &[String], name: &Option<String>| name.as_ref().map(|name| list.iter().position(|own| own == name));
+    let (model, app) = (number(&all.models, &wish.model), number(&all.apps, &wish.app));
+    let is_mine = |own: &Row| model.map_or(true, |model| model == Some(own.model as usize)) && app.map_or(true, |app| app == Some(own.app as usize));
+
+    // How fast each model usually reads, over all that is counted.
+    let mut lists: Vec<Vec<f32>> = vec![Vec::new(); all.models.len()];
+    let mut last_seen = vec![0u32; all.models.len()];
+    let mut first_seen = vec![u32::MAX; all.models.len()];
+    for own in &all.rows {
+        let at = own.model as usize;
+        (first_seen[at], last_seen[at]) = (first_seen[at].min(own.at), last_seen[at].max(own.at));
+        if let Some(speed) = own.read_speed() { lists[at].push(speed); }
+    }
+    let reads: Vec<Option<f64>> = lists.iter_mut().map(middle).collect();
+
+    // The time before is only told if it was counted from its beginning on.
+    let earlier = (clock.earlier(from, days), clock.earlier(to, days));
+    let compares = wish.from.is_some() && begun.is_some_and(|begun| begun <= earlier.0);
+    let (mut total, mut models, mut apps) = (Sum::default(), vec![Sum::default(); all.models.len()], vec![Sum::default(); all.apps.len()]);
+    let (mut old_total, mut old_models) = (Sum::default(), vec![Sum::default(); all.models.len()]);
+
+    // The columns: hours for up to two days, days for up to two months, and weeks or several of them for more.
+    let first = clock.day(from);
+    let last = clock.day((to - 1).max(from));
+    let (step, count) = if days <= 2 { (3600, (to - from + 3599).div_euclid(3600).max(1)) } else if last - first < 62 { (DAY, last - first + 1) } else {
+        let weeks = (last - first + 7).div_euclid(7);
+        let many = (weeks + MOST_WEEKS - 1).div_euclid(MOST_WEEKS);
+        (many * 7 * DAY, (weeks + many - 1).div_euclid(many))
+    };
+    #[derive(Default, Clone)]
+    struct Cell { written: u64, answers: u64, seconds: f64, joules: f64, speeds: Vec<f32> }
+    let mut cells: Vec<Cell> = vec![Cell::default(); count as usize * all.models.len()];
+    let mut slow = [(0u64, 0.0f64); CAUSES.len()];
+    let mut firsts = [0u64; FIRSTS.len() + 1];
+    let mut hours = [[0u64; 24]; 7];
+    let mut per_day = vec![0u64; if last - first < 4000 { (last - first + 1) as usize } else { 0 }];
+    let mut records: [Option<(f64, Row)>; 5] = [None; 5];
+    for own in &all.rows {
+        if !is_mine(own) { continue; }
+        let at = own.at as i64;
+        if compares && at >= earlier.0 && at < earlier.1 {
+            old_total.add(own, &reads);
+            old_models[own.model as usize].add(own, &reads);
+        }
+        if at < from || at >= to { continue; }
+        total.add(own, &reads);
+        models[own.model as usize].add(own, &reads);
+        apps[own.app as usize].add(own, &reads);
+        let local = clock.local(at);
+        let day = local.div_euclid(DAY);
+        let place = if step == 3600 { (at - from).div_euclid(3600) } else { (day - first).div_euclid(step / DAY) }.clamp(0, count - 1) as usize;
+        let cell = &mut cells[place * all.models.len() + own.model as usize];
+        cell.written += own.written as u64;
+        cell.answers += 1;
+        cell.seconds += (own.reading + own.writing) as f64;
+        if !own.joules.is_nan() { cell.joules += own.joules as f64; }
+        if let Some(speed) = own.speed() { cell.speeds.push(speed); }
+        if own.slow > 0 { let cause = &mut slow[own.slow as usize - 1]; *cause = (cause.0 + 1, cause.1 + own.first() as f64); }
+        firsts[FIRSTS.iter().position(|&most| own.first() < most).unwrap_or(FIRSTS.len())] += 1;
+        // The first of January 1970 was a Thursday.
+        hours[(day + 3).rem_euclid(7) as usize][(local.rem_euclid(DAY) / 3600) as usize] += 1;
+        if let Some(one) = per_day.get_mut((day - first).max(0) as usize) { *one += 1; }
+        let values = [
+            if own.written >= LONG { own.speed().map(|own| own as f64) } else { None }, Some(own.written.saturating_sub(own.thoughts) as f64), Some(own.thoughts as f64), Some(own.chat as f64),
+            reads[own.model as usize].map(|speed| own.known as f64 / speed),
+        ];
+        for (best, value) in records.iter_mut().zip(values) {
+            if let Some(value) = value.filter(|&value| value > 0.0) { if best.as_ref().map_or(true, |best| value > best.0) { *best = Some((value, *own)); } }
+        }
+    }
+
+    // One model for the tile and for the lengths: the chosen one, or the one with the most answers.
+    let (by_model, order) = listed(models, &all.models);
+    let main = match model { Some(own) => own, None => order.first().copied() };
+    let mut lengths: Vec<Vec<f32>> = vec![Vec::new(); LENGTHS.len() + 1];
+    if let Some(main) = main {
+        for own in all.rows.iter().filter(|own| own.model as usize == main && own.at as i64 >= from && (own.at as i64) < to && is_mine(own)) {
+            if let Some(speed) = own.speed() { lengths[LENGTHS.iter().position(|&most| own.chat < most).unwrap_or(LENGTHS.len())].push(speed); }
+        }
+    }
+    let lengths: Vec<String> = lengths.iter_mut().map(|own| format!("{{\"timed\":{},\"speed\":{}}}", own.len(), known(middle(own), 3))).collect();
+
+    let mut buckets = Vec::with_capacity(count as usize);
+    for place in 0..count {
+        let start = |place: i64| if step == 3600 { from + place * 3600 } else { clock.start(first + place * (step / DAY)) };
+        let parts: Vec<String> = order.iter().map(|&model| {
+            let own = &mut cells[place as usize * all.models.len() + model];
+            format!("[{},{},{:.1},{:.1},{},{}]", own.written, own.answers, own.seconds, own.joules, known(middle(&mut own.speeds), 2), own.speeds.len())
+        }).collect();
+        buckets.push(format!("{{\"at\":{},\"end\":{},\"models\":[{}]}}", start(place), start(place + 1), parts.join(",")));
+    }
+
+    let mut told: Vec<String> = ["fastest", "longest", "thinking", "chat", "saved"].iter().zip(&records).filter_map(|(name, own)| own.as_ref().map(|(value, row)| format!(
+        "{{\"name\":\"{name}\",\"value\":{value:.3},\"model\":{},\"at\":{}}}", quoted(&all.models[row.model as usize]), row.at,
+    ))).collect();
+    let busiest = per_day.iter().copied().max().unwrap_or(0);
+    if days > 1 && busiest > 0 {
+        let day = per_day.iter().position(|&own| own == busiest).unwrap_or(0) as i64;
+        told.push(format!("{{\"name\":\"day\",\"value\":{busiest},\"model\":null,\"at\":{}}}", clock.start(first + day)));
+    }
+
+    // Colours follow the order in which the models came, which no choice changes.
+    let mut names: Vec<usize> = (0..all.models.len()).filter(|&at| last_seen[at] > 0).collect();
+    names.sort_by_key(|&at| (first_seen[at], at));
+    let names: Vec<String> = names.iter().map(|&at| quoted(&all.models[at])).collect();
+    let mut users = all.apps.clone();
+    users.sort();
+    let users: Vec<String> = users.iter().map(|own| quoted(own)).collect();
+    let slow: Vec<String> = CAUSES.iter().zip(&slow).map(|(name, own)| format!("{{\"cause\":\"{name}\",\"answers\":{},\"seconds\":{:.3}}}", own.0, own.1)).collect();
+    let numbers = |list: &[u64]| list.iter().map(|own| own.to_string()).collect::<Vec<String>>().join(",");
+    let before = if compares { format!("{{{},\"models\":{}}}", old_total.json(), listed(old_models, &all.models).0) } else { String::from("null") };
+    format!(
+        "\"since\":{},\"from\":{from},\"to\":{to},\"days\":{days},\"all\":{},\"skipped\":{},\"cut\":{},\"names\":{{\"models\":[{}],\"apps\":[{}]}},\"now\":{{{},\"models\":{by_model},\"apps\":{}}},\"before\":{before},\"main\":{},\
+        \"step\":{step},\"buckets\":[{}],\"slow\":[{}],\"lengths\":[{}],\"firsts\":[{}],\"hours\":[{}],\"records\":[{}],\"changes\":[{}]",
+        begun.map_or(String::from("null"), |own| own.to_string()), all.rows.len(), all.skipped, all.is_cut, names.join(","), users.join(","), total.json(), listed(apps, &all.apps).0,
+        main.map_or(String::from("null"), |own| quoted(&all.models[own])), buckets.join(","), slow.join(","), lengths.join(","), numbers(&firsts),
+        hours.iter().map(|own| format!("[{}]", numbers(own))).collect::<Vec<String>>().join(","), told.join(","), changes(all, begun, now).join(","),
+    )
+}
+
+/// Each start with changed settings, the oldest first, with the usual speed before and after it. The time before begins at the change before it at the
+/// earliest, and the time after ends at the next one, so that one change isn't taken for another.
+fn changes(all: &Rows, begun: Option<i64>, now: i64) -> Vec<String> {
+    let mut list: Vec<&Change> = all.changes.iter().collect();
+    list.sort_by(|one, other| one.at.total_cmp(&other.at));
+    let mut starts: Vec<(i64, u8, Vec<&Change>)> = Vec::new();
+    for own in list {
+        // Those of one start have the same time, to the last digit.
+        match starts.iter_mut().rev().take(8).find(|start| start.1 == own.model && start.2[0].at == own.at) {
+            Some(start) => start.2.push(own),
+            None => starts.push((own.at as i64, own.model, vec![own])),
+        }
+    }
+    let skipped = starts.len().saturating_sub(MOST_CHANGES);
+    let mut out = Vec::new();
+    for (number, (at, model, settings)) in starts.iter().enumerate().skip(skipped) {
+        let last = starts[..number].iter().rev().find(|own| own.1 == *model).map(|own| own.0);
+        let next = starts[number + 1..].iter().find(|own| own.1 == *model).map(|own| own.0);
+        let (low, high) = ((at - NEAR).max(last.unwrap_or(i64::MIN)), (at + NEAR).min(next.unwrap_or(i64::MAX)));
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        for own in all.rows.iter().filter(|own| own.model == *model && own.chat <= SHORT) {
+            let time = own.at as i64;
+            if time < low || time >= high { continue; }
+            if let Some(speed) = own.speed() { if time < *at { before.push(speed); } else { after.push(speed); } }
+        }
+        let is_whole = begun.is_some_and(|begun| begun <= low);
+        let settings: Vec<String> = settings.iter().map(|own| format!("{{\"name\":{},\"from\":{},\"to\":{}}}", quoted(&own.name), quoted(&own.from), quoted(&own.to))).collect();
+        out.push(format!(
+            "{{\"number\":{},\"at\":{at},\"model\":{},\"settings\":[{}],\"whole\":{is_whole},\"over\":{},\"before\":{{\"timed\":{},\"speed\":{}}},\"after\":{{\"timed\":{},\"speed\":{}}}}}",
+            number + 1, quoted(&all.models[*model as usize]), settings.join(","), now >= high, before.len(), known(middle(&mut before), 3), after.len(), known(middle(&mut after), 3),
+        ));
+    }
+    out
+}

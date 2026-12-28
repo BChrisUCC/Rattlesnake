@@ -1,0 +1,199 @@
+#![dialect(Rust)]
+//! A line of the statistics: how it is written, and how it is read again.
+
+/// An answer. The times are seconds, and the thoughts' are a part of the writing's.
+#[derive(Clone, Default)]
+pub struct Told {
+    /// When it was asked for, since 1970.
+    pub at: f64,
+    pub model: String,
+    pub app: String,
+    /// Tokens of the prompt, which has the whole chat so far, and those of them that were known and that were read.
+    pub chat: usize,
+    pub known: usize,
+    pub read: usize,
+    /// Tokens of the answer, and those of them that are thoughts.
+    pub written: usize,
+    pub thoughts: usize,
+    pub waited: f64,
+    pub reading: f64,
+    pub thinking: f64,
+    pub writing: f64,
+    /// Why it began late, as one of `CAUSES`.
+    pub slow: Option<&'static str>,
+    pub drafted: u64,
+    pub right: u64,
+    /// The share of the experts that were on the cards.
+    pub hits: Option<f64>,
+    /// Energy of the cards, if their power was known all the time.
+    pub joules: Option<f64>,
+    /// stop, length, tool, left or failed.
+    pub end: &'static str,
+}
+
+/// Why an answer began late: new text had to be read, the start of the chat had changed, much of the chat was new or not known any more, another answer
+/// came first, or the model had to be loaded.
+pub const CAUSES: [&str; 5] = ["new", "changed", "mixed", "turn", "load"];
+
+/// A text in JSON, without control characters and not longer than 128 characters.
+pub fn quoted(text: &str) -> String {
+    let own: String = text.chars().filter(|letter| !letter.is_control()).take(128).collect();
+    let mut out = Vec::new();
+    json::write_text(own.as_bytes(), &mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+impl Told {
+    /// The line, with its end.
+    pub fn line(&self) -> String {
+        let mut out = format!(
+            "{{\"at\":{:.3},\"model\":{},\"app\":{},\"chat\":{},\"known\":{},\"read\":{},\"written\":{},\"thoughts\":{},\"waited\":{:.3},\"reading\":{:.3},\"thinking\":{:.3},\"writing\":{:.3}",
+            self.at, quoted(&self.model), quoted(&self.app), self.chat, self.known, self.read, self.written, self.thoughts, self.waited, self.reading, self.thinking, self.writing,
+        );
+        if let Some(slow) = self.slow { out.push_str(&format!(",\"slow\":\"{slow}\"")); }
+        if self.drafted > 0 { out.push_str(&format!(",\"drafted\":{},\"right\":{}", self.drafted, self.right)); }
+        if let Some(hits) = self.hits { out.push_str(&format!(",\"hits\":{hits:.4}")); }
+        if let Some(joules) = self.joules { out.push_str(&format!(",\"joules\":{joules:.1}")); }
+        out.push_str(&format!(",\"end\":\"{}\"}}\n", self.end));
+        out
+    }
+}
+
+/// The line of a changed setting. One that wasn't given is an empty text.
+pub fn change(at: f64, model: &str, name: &str, from: &str, to: &str) -> String {
+    format!("{{\"at\":{at:.3},\"model\":{},\"change\":{},\"from\":{},\"to\":{}}}\n", quoted(model), quoted(name), quoted(from), quoted(to))
+}
+
+/// The name of an app: the first word of its `User-Agent` up to `/`, with letters that can do no harm. A browser is told as one, since its field names
+/// others too, and `is_own` says that this server's page asked.
+pub fn app_of(agent: &[u8], is_own: bool) -> String {
+    let word = agent.trim_ascii().split(|&byte| byte == b' ' || byte == b'\t' || byte == b'/').next().unwrap_or(&[]);
+    let name: String = word.iter().filter(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')).take(32).map(|&byte| byte as char).collect();
+    if is_own { return String::from("Web page"); }
+    if name.is_empty() { return String::from("Other"); }
+    if name == "Mozilla" || name == "Opera" { String::from("Browser") } else { name }
+}
+
+/// An answer while it is counted. `model` and `app` are numbers of names, and a number that isn't known is NaN.
+#[derive(Clone, Copy)]
+pub struct Row {
+    pub at: u32,
+    pub model: u8,
+    pub app: u8,
+    /// 0, or the number of the cause plus 1.
+    pub slow: u8,
+    pub chat: u32,
+    pub known: u32,
+    pub read: u32,
+    pub written: u32,
+    pub thoughts: u32,
+    pub waited: f32,
+    pub reading: f32,
+    pub thinking: f32,
+    pub writing: f32,
+    pub joules: f32,
+}
+
+/// From so many tokens on, an answer tells how fast is written, and a prompt how fast is read. Shorter ones say more about the start.
+pub const TIMED: u32 = 16;
+pub const READ: u32 = 512;
+
+impl Row {
+    /// Tokens a second.
+    pub fn speed(&self) -> Option<f32> { if self.written >= TIMED && self.writing > 0.0 { Some((self.written as f64 / self.writing as f64) as f32) } else { None } }
+
+    pub fn read_speed(&self) -> Option<f32> { if self.read >= READ && self.reading > 0.0 { Some((self.read as f64 / self.reading as f64) as f32) } else { None } }
+
+    /// Seconds to the first word.
+    pub fn first(&self) -> f32 { self.waited + self.reading }
+}
+
+pub enum Value<'a> {
+    Number(f64),
+    /// As it stands between the quotes, and whether it has escapes.
+    Text(&'a [u8], bool),
+    Nothing,
+}
+
+impl Value<'_> {
+    pub fn text(&self) -> Option<Vec<u8>> {
+        match self {
+            Value::Text(own, false) => Some(own.to_vec()),
+            Value::Text(own, true) => json::parse(&[b"\"", *own, b"\""].concat()).and_then(|own| own.text().map(|own| own.to_vec())),
+            _ => None,
+        }
+    }
+}
+
+const TENS: [f64; 10] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9];
+
+/// A number in JSON that isn't negative. The short way takes most of them.
+fn number(text: &[u8]) -> Option<f64> {
+    let (mut whole, mut digits, mut after) = (0u64, 0usize, None);
+    for &byte in text {
+        match byte {
+            b'0'..=b'9' if digits < 17 => {
+                whole = whole * 10 + (byte - b'0') as u64;
+                digits += 1;
+                if let Some(count) = &mut after { *count += 1; }
+            }
+            b'.' if after.is_none() && digits > 0 => after = Some(0usize),
+            _ => {
+                let own = std::str::from_utf8(text).ok()?.parse::<f64>().ok()?;
+                return if own.is_finite() && own >= 0.0 { Some(own) } else { None };
+            }
+        }
+    }
+    if digits == 0 || after == Some(0) { return None; }
+    let after = after.unwrap_or(0);
+    if after < TENS.len() { Some(whole as f64 / TENS[after]) } else { std::str::from_utf8(text).ok()?.parse::<f64>().ok() }
+}
+
+/// Gives each name and value of an object that has only numbers, texts and nulls. False if the line is anything else.
+pub fn fields(line: &[u8], see: &mut dyn FnMut(&[u8], Value)) -> bool {
+    let line = line.trim_ascii();
+    let Some(inside) = line.strip_prefix(b"{").and_then(|own| own.strip_suffix(b"}")) else { return false };
+    // Gives a text that starts behind a quote, whether it has escapes, and the place behind its end.
+    let text = |from: usize| -> Option<(usize, bool)> {
+        let (mut at, mut escapes) = (from, false);
+        while at < inside.len() {
+            match inside[at] {
+                b'"' => return Some((at, escapes)),
+                b'\\' => { escapes = true; at += 2; }
+                byte if byte < 0x20 => return None,
+                _ => at += 1,
+            }
+        }
+        None
+    };
+    let skip = |mut at: usize| { while at < inside.len() && inside[at] == b' ' { at += 1; } at };
+    let mut at = skip(0);
+    if at == inside.len() { return true; }
+    loop {
+        if inside.get(at) != Some(&b'"') { return false; }
+        let Some((end, _)) = text(at + 1) else { return false };
+        let name = &inside[at + 1..end];
+        at = skip(end + 1);
+        if inside.get(at) != Some(&b':') { return false; }
+        at = skip(at + 1);
+        match inside.get(at) {
+            Some(b'"') => {
+                let Some((end, escapes)) = text(at + 1) else { return false };
+                see(name, Value::Text(&inside[at + 1..end], escapes));
+                at = end + 1;
+            }
+            Some(_) => {
+                let from = at;
+                while at < inside.len() && inside[at] != b',' && inside[at] != b' ' { at += 1; }
+                let own = &inside[from..at];
+                if own == b"null" { see(name, Value::Nothing); } else {
+                    let Some(own) = number(own) else { return false };
+                    see(name, Value::Number(own));
+                }
+            }
+            None => return false,
+        }
+        at = skip(at);
+        match inside.get(at) { None => return true, Some(b',') => at = skip(at + 1), Some(_) => return false }
+    }
+}

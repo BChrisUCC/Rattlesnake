@@ -4,13 +4,13 @@
 //! Also what else a running server answers without its model: continued answers, /props and allowed origins.
 
 use json::Value;
-use serve::{Embeds, Numbers, Ranks, Speaker, listen};
+use serve::{Counting, Embeds, End, Event, Numbers, Ranks, Speaker, Times, Work, listen};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MOST: usize = 10;
 const END: u32 = 999;
@@ -110,7 +110,7 @@ fn start(has_models: bool, keys: Vec<String>, origins: &[&str]) -> u16 {
     let port = listener.local_addr().unwrap().port();
     let (jobs, line) = channel();
     std::mem::forget(line);
-    std::thread::spawn(move || listen(listener, port, Arc::new(speaker), jobs, Arc::new(Mutex::new(Numbers::default())), keys, origins, 0, Arc::new(AtomicBool::new(false)), Duration::from_secs(1), None));
+    std::thread::spawn(move || listen(listener, port, Arc::new(speaker), jobs, Arc::new(Mutex::new(Numbers::default())), keys, origins, 0, Arc::new(AtomicBool::new(false)), Duration::from_secs(1), None, Counting::default()));
     port
 }
 
@@ -235,7 +235,50 @@ fn origins() {
     if !told.starts_with("HTTP/1.1 403 ") || told.contains("Access-Control") { fail(&format!("another Host: {told}")); }
 }
 
+/// A whole server whose model only pretends: it says the prompt's own letters again and again, a token each 5 ms, one answer after the other. It takes
+/// those flags of the program that tools/check_stats.py gives, and counts as that does.
+fn pretend(flags: &[String]) {
+    let value = |name: &str| flags.iter().position(|own| own == name).and_then(|at| flags.get(at + 1)).cloned().unwrap_or_else(|| fail(&format!("{name} is missing")));
+    let head = head();
+    let size = head.len() as u64;
+    let Some(mut speaker) = gguf::parse(head, size).ok().and_then(|file| Speaker::new(&file, 8192)) else { fail("the small model file isn't enough") };
+    speaker.name = value("--alias");
+    let listener = TcpListener::bind(("127.0.0.1", value("--port").parse::<u16>().unwrap())).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (folder, counts) = (format!("{}/.local/state/rattlenode/stats", std::env::var("HOME").unwrap()), value("--count-answers") == "yes");
+    let keeper = if counts { Some(tally::Keeper::begin(&folder, tally::MOST, &speaker.name, tally::chosen(flags, &|_| None))) } else { None };
+    let counting = Counting { place: tally::Place { folder: Some(folder), counts }, keeper, devices: Vec::new() };
+    let (jobs, line) = channel();
+    let ending = Arc::new(AtomicBool::new(false));
+    let own = ending.clone();
+    if !gpu::watch_end() { fail("signals can't be heard"); }
+    std::thread::spawn(move || {
+        while !gpu::end_asked() { std::thread::sleep(Duration::from_millis(20)); }
+        own.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    std::thread::spawn(move || listen(listener, port, Arc::new(speaker), jobs, Arc::new(Mutex::new(Numbers::default())), Vec::new(), Vec::new(), 0, ending, Duration::from_secs(1), None, counting));
+    while let Ok(Work::Answer(job)) = line.recv() {
+        let (begun, known) = (Instant::now(), job.tokens.len() / 3);
+        job.events.send(Event::Reading { done: known, known, seconds: 0.0 });
+        std::thread::sleep(Duration::from_millis(60));
+        let reading = begun.elapsed().as_secs_f64();
+        job.events.send(Event::Known(known));
+        let (begun, letters) = (Instant::now(), job.tokens.iter().copied().filter(|&token| token < 256).collect::<Vec<u32>>());
+        let mut written = 0;
+        while written < job.most {
+            // The tenth token ends the thoughts.
+            let token = if written == 9 { 257 } else { letters[written % letters.len()] };
+            if !job.events.send(Event::Token(token, None)) { break; }
+            written += 1;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        job.events.send(Event::End(End::Full, Times { known, read: job.tokens.len() - known, reading, written, writing: begun.elapsed().as_secs_f64(), drafted: 40, accepted: 30, ..Times::default() }));
+    }
+}
+
 fn main() {
+    let flags: Vec<String> = std::env::args().skip(1).collect();
+    if flags.first().is_some_and(|own| own == "-m") { return pretend(&flags); }
     // With files of models: only what /props says of each. Nothing but the first part of a file is read.
     for path in std::env::args().skip(1) {
         let file = std::fs::File::open(&path).unwrap_or_else(|_| fail(&format!("{path} can't be opened")));

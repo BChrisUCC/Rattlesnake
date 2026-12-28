@@ -1,0 +1,162 @@
+#![dialect(Rust)]
+//! `/stats` and `/stats/table`, for the server of one model and for that of several.
+
+use crate::keep::{clear, months};
+use crate::line::{Value, fields};
+use crate::read::read;
+use crate::sums::sums;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Which answers are counted: those from `from` until `to`, in seconds since 1970, of a model and of an app.
+#[derive(Clone, Default)]
+pub struct Wish {
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    pub model: Option<String>,
+    pub app: Option<String>,
+}
+
+/// Where the lines are, and whether new answers are counted.
+#[derive(Clone, Default)]
+pub struct Place {
+    pub folder: Option<String>,
+    pub counts: bool,
+}
+
+pub enum Reply {
+    /// JSON.
+    Good(String),
+    /// The lines themselves, which `table` gives.
+    Table(Wish),
+    Refused(u16, String),
+}
+
+/// One at a time, so that many questions at once can't take the memory of many.
+static READS: Mutex<()> = Mutex::new(());
+
+/// A part of an address with its escapes undone.
+fn unescaped(own: &[u8]) -> Option<String> {
+    let (mut out, mut at) = (Vec::with_capacity(own.len()), 0);
+    while at < own.len() {
+        let byte = if own[at] == b'%' { u8::from_str_radix(std::str::from_utf8(own.get(at + 1..at + 3)?).ok()?, 16).ok()? } else if own[at] == b'+' { b' ' } else { own[at] };
+        out.push(byte);
+        at += if own[at] == b'%' { 3 } else { 1 };
+    }
+    String::from_utf8(out).ok()
+}
+
+/// What stands behind the question mark. An empty value is as none.
+fn wish(query: &[u8]) -> Result<Wish, String> {
+    let mut out = Wish::default();
+    for part in query.split(|&byte| byte == b'&').filter(|own| !own.is_empty()) {
+        let at = part.iter().position(|&byte| byte == b'=').unwrap_or(part.len());
+        let Some(value) = unescaped(part.get(at + 1..).unwrap_or(&[])) else { return Err(String::from("a value in the address isn't text")) };
+        let time = |value: &str| value.parse::<f64>().ok().filter(|own| *own >= 0.0 && *own < 1e10).map(|own| own as i64).ok_or_else(|| String::from("`from` and `to` are seconds since 1970"));
+        if value.is_empty() { continue; }
+        match &part[..at] {
+            b"from" => out.from = Some(time(&value)?),
+            b"to" => out.to = Some(time(&value)?),
+            b"model" => out.model = Some(value),
+            b"app" => out.app = Some(value),
+            _ => return Err(String::from("only `from`, `to`, `model` and `app` can be chosen")),
+        }
+    }
+    if let (Some(from), Some(to)) = (out.from, out.to) { if from >= to { return Err(String::from("`from` has to be before `to`")); } }
+    Ok(out)
+}
+
+/// When the day began that was so many days ago, where the user lives.
+#[unconfined]
+pub fn days_ago(days: i64) -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let start = ((now + watch::zone(now)).div_euclid(86400) - days) * 86400;
+    start - watch::zone(start - watch::zone(start))
+}
+
+/// The sums as a JSON object.
+#[unconfined]
+pub fn summed(place: &Place, wish: &Wish) -> String {
+    let _one = READS.lock().unwrap();
+    let rows = place.folder.as_ref().map(|folder| read(folder)).unwrap_or_default();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    watch::zone_again();
+    format!("{{\"counting\":{},{}}}", place.counts, sums(&rows, wish, now + 1, watch::zone))
+}
+
+/// Answers a request for `path`, if it is one of these two. `is_foreign` is one from a page of `--allow-origin`, which may read the numbers but not delete
+/// them.
+#[unconfined]
+pub fn asked(place: &Place, method: &str, path: &str, query: &[u8], is_foreign: bool) -> Reply {
+    let refused = |status: u16, why: &str| Reply::Refused(status, String::from(why));
+    match (method, path) {
+        ("GET", _) => match wish(query) {
+            Ok(own) if path == "/stats" => Reply::Good(summed(place, &own)),
+            Ok(own) => Reply::Table(own),
+            Err(error) => Reply::Refused(400, error),
+        },
+        ("DELETE", "/stats") if is_foreign => refused(403, "only this server's own page and programs on this computer may delete the statistics"),
+        ("DELETE", "/stats") => match place.folder.as_ref().map_or(Ok(0), |folder| clear(folder)) {
+            Ok(_) => Reply::Good(String::from("{\"deleted\":true}")),
+            Err(error) => Reply::Refused(500, error),
+        },
+        _ => refused(405, "nothing here for this method"),
+    }
+}
+
+/// The columns of the table, with the names that the lines have.
+const COLUMNS: [&str; 22] = [
+    "at", "model", "app", "chat", "known", "read", "written", "thoughts", "waited", "reading", "thinking", "writing", "slow", "drafted", "right", "hits", "joules", "end", "change", "from", "to", "time",
+];
+
+/// A text for a table. A spreadsheet would take one that begins with some signs for a formula, so those get an apostrophe before them.
+fn cell(text: &str) -> String {
+    let own: String = text.chars().filter(|own| !own.is_control()).collect();
+    let guard = if own.trim_start().starts_with(['=', '+', '-', '@', '|', '%', '\'']) { "'" } else { "" };
+    if !guard.is_empty() || own.contains(['"', ',', ';', ' ']) { format!("\"{guard}{}\"", own.replace('"', "\"\"")) } else { own }
+}
+
+/// Gives the chosen lines as a table with commas, the oldest month first, piece by piece.
+#[unconfined]
+pub fn table(place: &Place, wish: &Wish, out: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+    out(format!("{}\r\n", COLUMNS.join(",")).as_bytes())?;
+    let Some(folder) = &place.folder else { return Ok(()) };
+    for (path, _) in months(folder) {
+        let Ok(file) = std::fs::File::open(path.as_str()) else { continue };
+        let mut lines = std::io::BufReader::new(file);
+        let (mut line, mut ready) = (Vec::new(), String::new());
+        loop {
+            line.clear();
+            if std::io::BufRead::read_until(&mut lines, b'\n', &mut line)? == 0 { break; }
+            if let Some(own) = row(&line, wish) { ready.push_str(&own); }
+            if ready.len() > 1 << 16 { out(ready.as_bytes())?; ready.clear(); }
+        }
+        out(ready.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn row(line: &[u8], wish: &Wish) -> Option<String> {
+    let mut cells: Vec<String> = vec![String::new(); COLUMNS.len()];
+    let (mut at, mut model, mut app) = (None, None, None);
+    let is_right = fields(line, &mut |name, value| {
+        let Some(place) = COLUMNS.iter().position(|own| own.as_bytes() == name) else { return };
+        match &value {
+            Value::Number(own) => {
+                if name == b"at" { at = Some(*own); }
+                cells[place] = own.to_string();
+            }
+            Value::Text(..) => {
+                let own = value.text().map(|own| String::from_utf8_lossy(&own).into_owned()).unwrap_or_default();
+                cells[place] = cell(&own);
+                if name == b"model" { model = Some(own); } else if name == b"app" { app = Some(own); }
+            }
+            Value::Nothing => {}
+        }
+    });
+    let at = at.filter(|own| is_right && *own < 1e10)?;
+    let is_wanted = |wanted: &Option<String>, own: &Option<String>| wanted.is_none() || wanted == own;
+    if wish.from.is_some_and(|from| at < from as f64) || wish.to.is_some_and(|to| at >= to as f64) || !is_wanted(&wish.model, &model) || !is_wanted(&wish.app, &app) { return None; }
+    *cells.last_mut()? = watch::stamp(std::time::Duration::from_secs(at as u64));
+    Some(format!("{}\r\n", cells.join(",")))
+}

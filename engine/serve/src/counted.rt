@@ -1,0 +1,84 @@
+#![dialect(Rust)]
+//! What the statistics get of a request: its numbers, once it is over, and never a text of it.
+
+use crate::meter::Meter;
+use figures::Figures;
+use http::Head;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tally::{Keeper, Told, app_of};
+
+/// What the server is told about the statistics.
+#[derive(Default)]
+pub struct Counting {
+    /// Where they are, and whether new answers are counted.
+    pub place: tally::Place,
+    pub keeper: Option<Arc<Keeper>>,
+    /// The cards that the model is on.
+    pub devices: Vec<i32>,
+}
+
+/// Who asked, and what the router says of the time before.
+#[derive(Clone, Default)]
+pub struct Who {
+    pub app: String,
+    /// Seconds in the router's line, and whether the model had to be loaded for this request.
+    pub waited: f64,
+    pub loads: bool,
+}
+
+/// The value of a header that `http` doesn't look for, or nothing.
+fn header<'a>(head: &'a [u8], wanted: &[u8]) -> &'a [u8] {
+    head.split(|&byte| byte == b'\n').skip(1).find_map(|line| {
+        let colon = line.iter().position(|&byte| byte == b':')?;
+        if line[..colon].eq_ignore_ascii_case(wanted) { Some(line[colon + 1..].trim_ascii()) } else { None }
+    }).unwrap_or(&[])
+}
+
+/// `is_local` says that the request names this server as its `Origin`, as those of its own page do. The router says that for its page in a header of its
+/// own, which it takes out of what clients send.
+pub fn who(bytes: &[u8], head: &Head, is_local: bool) -> Who {
+    let head = &bytes[..head.body.min(bytes.len())];
+    let note = String::from_utf8_lossy(header(head, b"x-rattlesnake-router")).into_owned();
+    let has = |word: &str| note.split(' ').any(|own| own == word);
+    let waited = note.split(' ').find_map(|own| own.strip_prefix("waited=")?.parse::<f64>().ok()).filter(|own| *own >= 0.0 && *own < 1e6).unwrap_or(0.0);
+    Who { app: app_of(header(head, b"user-agent"), is_local || has("page")), waited, loads: has("loads") }
+}
+
+/// The numbers of a request while it is answered. `Teller` leaves its own here when it goes, however the request ends.
+#[derive(Default)]
+pub struct Counted {
+    pub figures: Figures,
+    /// Tokens of the answer that is being written, and since when. Both are only right until its end has come, which tells the true times.
+    pub tokens: usize,
+    pub since: Option<Instant>,
+    /// Tokens and seconds of the answers before it, since one request can have several.
+    pub earlier: (usize, f64),
+    /// Seconds from the request's first turn to the first token, as this side saw it.
+    pub reading: f64,
+    /// The number at the meter.
+    pub meter: Option<u64>,
+    pub end: &'static str,
+}
+
+impl Counted {
+    /// The line for the statistics. None if nothing was written.
+    #[unconfined]
+    pub fn told(self, model: &str, who: &Who, came: Duration, chat: usize, meter: &Meter) -> Option<Told> {
+        let joules = self.meter.and_then(|number| meter.end(number, Instant::now()));
+        let mut own = self.figures;
+        if let Some(since) = self.since {
+            // It was left or failed in the middle.
+            own.written = self.earlier.0 + self.tokens;
+            own.writing = self.earlier.1 + since.elapsed().as_secs_f64();
+            own.reading = own.reading.max(self.reading);
+        }
+        if own.written == 0 { return None; }
+        let slow = if who.loads && who.waited >= figures::WAITED && who.waited >= own.reading { Some("load") } else { Figures { waited: own.waited + who.waited, ..own }.late() };
+        Some(Told {
+            at: came.as_secs_f64(), model: String::from(model), app: who.app.clone(), chat, known: own.known, read: own.read, written: own.written, thoughts: own.thoughts,
+            waited: own.waited + who.waited, reading: own.reading, thinking: own.thinking, writing: own.writing, slow, drafted: own.drafted, right: own.accepted, hits: own.hits, joules,
+            end: match self.end { "stop" | "end_turn" | "stop_sequence" => "stop", "length" | "max_tokens" => "length", "tool_calls" | "tool_use" => "tool", "failed" => "failed", _ => "left" },
+        })
+    }
+}

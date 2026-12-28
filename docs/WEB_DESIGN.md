@@ -68,12 +68,15 @@ The owner asked for this page on 2026-12-27.
 
 **What is kept:** a line for each answer, without any text: time, model, app, tokens (chat, known, written, thoughts), times (waiting, loading, reading, thinking, writing), cause of a slow start, drafts, hits of experts, energy, and how it ended. Beside it, a line for each changed setting.
 
-| Number | In the engine today |
+**Built** (`engine/tally`, `page/stats.js`). The lines are in `~/.local/state/rattlenode/stats`, a file for each month, at most 64 MiB, after which the oldest month goes. How it counts:
+
+| Part | Rule |
 |---|---|
-| Tokens (read, known, written), times for waiting, reading and writing, how it ended | Yes, for each request with `--log-prompts`, but only together with the text |
-| Drafts, hits of experts, power of the cards | Yes, as sums since the start or as the state now, not for each answer |
-| App | No. Its program name would come from the `User-Agent` field, without the version. Apps that send none are "Other" |
-| Thoughts apart from the answer, cause of a slow start, energy, changed settings, everything older than 5 minutes | No |
+| App | First word of the `User-Agent` field, without the version. The own page is "Web page", browsers are "Browser", apps that send none are "Other" |
+| Speed | Only answers of 16 tokens or more, and for the usual reading speed only prompts with 512 new tokens or more |
+| Energy | The power of the cards that the model is on, read once a second while an answer is written. Answers that end before the second reading have none, and the page says for how many it is known |
+| Changed settings | Compared at each start with the last start of the same model. The 7 days before and after end at the next change of that model |
+| Speed of an app that used several models | Not shown, unless a model is chosen |
 
 ## 5. Rules for the look
 
@@ -89,7 +92,7 @@ The owner asked for this page on 2026-12-27.
 |---|---|
 | Settings | List of options with name, sentence, kind, limits, value and source. Saving, checking and falling back. Memory figures for values that aren't used yet |
 | Status | History of answers with the name of the app (2.5), reasons for slow starts (2.2), the log on the page |
-| Statistics | The stored lines (2.5), energy for each answer (2.7), an option to turn the counting off, which then joins the settings |
+| Statistics | Turning the counting off from the page. Today it shows the line for the terminal |
 | Connect | "Last asked" for each app |
 | Chat | "Continue" with `continue_final_message` (refused today with 400) |
 

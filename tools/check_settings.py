@@ -20,8 +20,9 @@ with tempfile.TemporaryDirectory() as home:
     os.makedirs(f'{home}/own/muse'); open(f'{home}/own/muse/Muse-Glimmer-1.5-30B-Q4_0.gguf', 'w').write('GGUF'); open(f'{home}/own/muse/dflash-x.gguf', 'w').write('GGUF')
     code, out, err = run('list'); check('list finds whole models only', out.count('.gguf\n') == 1 and '00001-of-00002' in out and 'Q2_K' not in out, out)
     a = shown('qwen4'); check('automatic settings', a['ctx-size'] == ('262144, or what fits', 'automatic') and a['draft'][0] == 'model' and a['batch-size'][0] == '1024', a)
+    check('the server counts its answers by itself', a['count-answers'] == ('yes', 'automatic'), a)
     check('no file is made by looking', not os.path.exists(file))
-    for words, why in ((('set', 'qwen4', 'tmp', '1'), 'Did you mean `temp`?'), (('set', 'temp', 'hot'), 'temp'), (('set', 'draft', 'much'), '--draft is none'), (('set', 'use', 'slow'), 'long, fast or small'), (('set', 'qwen4', 'port', '1'), 'all models'), (('set', 'ctx-size'), 'config set'), (('sett',), '`config` takes')):
+    for words, why in ((('set', 'qwen4', 'tmp', '1'), 'Did you mean `temp`?'), (('set', 'temp', 'hot'), 'temp'), (('set', 'draft', 'much'), '--draft is none'), (('set', 'use', 'slow'), 'long, fast or small'), (('set', 'count-answers', 'maybe'), 'yes or no'), (('set', 'qwen4', 'port', '1'), 'all models'), (('set', 'ctx-size'), 'config set'), (('sett',), '`config` takes')):
         code, out, err = run('config', *words); check(f'refuses config {" ".join(words)}', code == 1 and why in err and not os.path.exists(file), (code, out, err))
     code, out, err = run('config', 'set', 'models-folder', '~/own'); check('a folder of the user', code == 0 and 'Q4_0' in run('list')[1], (out, err, run('list')))
     a = shown('muse'); check('a drafter beside the model', 'dflash-x' in str(a['draft-model']) and a['ctx-size'][0].startswith('163840'), a)
@@ -31,6 +32,7 @@ with tempfile.TemporaryDirectory() as home:
     check('set writes into the right section', text.count('[qwen4]\n') == 2 and text.endswith('[qwen4]\nthreads = 4\ntemp = 0.7\n') and '\nmodels-folder = ~/own\nthreads = 6\n' in text, text)
     a, b, c = shown('qwen4'), shown('nemochonk'), shown('qwen4', RATTLESNAKE_THREADS='3')
     check('each source in its order', a['threads'][0] == '4' and 'line' in a['threads'][1] and b['threads'][0] == '6' and c['threads'] == ('3', 'environment, RATTLESNAKE_THREADS'), (a, b, c))
+    run('config', 'set', 'count-answers', 'false'); check('and stops if it shall', shown('qwen4')['count-answers'][0] == 'no', shown('qwen4')); run('config', 'reset', 'count-answers')
     run('config', 'reset', 'qwen4', 'threads'); check('reset', shown('qwen4')['threads'][0] == '6' and '# port = 8080' in open(file).read(), open(file).read())
     run('config', 'set', 'qwen4', 'use', 'small'); a = shown('qwen4'); check('a named choice', a['ctx-size'][0].startswith('32768') and a['draft'][0] == 'none' and 'draft-k' not in a and a['cache-gib'][0] == '1' and 'line' in a['draft'][1], a)
     run('config', 'set', 'qwen4', 'cache-gib', '3'); check('one setting changes a named choice', shown('qwen4')['cache-gib'][0] == '3', shown('qwen4'))

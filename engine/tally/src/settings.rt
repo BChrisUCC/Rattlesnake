@@ -1,0 +1,90 @@
+#![dialect(Rust)]
+//! What was changed since a model's last start. Only the names here are ever kept, and a value only if it is a short word or a number: never a path or a key.
+
+use crate::keep::open_folder;
+use crate::line::{Value, change, fields, quoted};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+
+/// The options that decide how fast is read and written.
+const OPTIONS: [&str; 18] = [
+    "backend", "gpu", "ctx-size", "cache-type-k", "cache-type-v", "batch-size", "ram-gib", "cache-gib", "prefer-loaded", "threads", "cores", "draft", "draft-k", "first-blocks", "slots", "spare-mib",
+    "mmproj-device", "image-max-tokens",
+];
+/// The same for the environment.
+const SWITCHES: [&str; 18] = [
+    "RATTLE_AHEAD", "RATTLE_BOTH", "RATTLE_BRING", "RATTLE_DRAFTER_CARD", "RATTLE_DRAFT_WHOLE", "RATTLE_EARLY", "RATTLE_ELASTIC", "RATTLE_FOLLOW", "RATTLE_GUESTS", "RATTLE_HINTS", "RATTLE_KEEP",
+    "RATTLE_OVERLAP", "RATTLE_SHARED_DRAW", "RATTLE_TABLE_AHEAD", "RATTLE_TENSOR", "RATTLE_TILES", "RATTLE_TOGETHER", "RATTLE_TURN",
+];
+/// Models whose settings are remembered.
+const MOST: usize = 60;
+
+fn harmless(value: &str) -> String {
+    let is_right = !value.is_empty() && value.len() <= 24 && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'+' | b'-'));
+    String::from(if is_right { value } else { "other" })
+}
+
+/// Those of the program's flags that are kept, with their values. Of an option that is given twice, the last one counts, as for the program. `switch`
+/// gives a variable of the environment.
+pub fn chosen(flags: &[String], switch: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for name in OPTIONS {
+        let flag = format!("--{name}");
+        if let Some(at) = flags.iter().rposition(|own| *own == flag) { if let Some(value) = flags.get(at + 1) { out.push((String::from(name), harmless(value))); } }
+    }
+    for name in SWITCHES { if let Some(value) = switch(name) { out.push((String::from(name), harmless(&value))); } }
+    out
+}
+
+pub fn file(folder: &str) -> String { format!("{folder}/last-settings") }
+
+/// The model and the settings in a line of the file.
+fn understood(line: &str) -> Option<(String, Vec<(String, String)>)> {
+    let (mut model, mut settings) = (None, None);
+    let text = |value: &Value| value.text().map(|own| String::from_utf8_lossy(&own).into_owned());
+    if !fields(line.as_bytes(), &mut |name, value| match name { b"model" => model = text(&value), b"settings" => settings = text(&value), _ => {} }) { return None; }
+    Some((model?, settings?.split(' ').filter_map(|own| own.split_once('=')).map(|(name, value)| (String::from(name), String::from(value))).collect()))
+}
+
+/// Compares the settings of this start with those of the model's last one, and remembers them. Gives a line for each that differs, and none for the first
+/// start.
+#[unconfined]
+pub fn note_start(folder: &str, model: &str, at: f64, settings: &[(String, String)]) -> Result<Vec<String>, String> {
+    let path = file(folder);
+    let text = match std::fs::read(path.as_str()) { Ok(own) => String::from_utf8_lossy(&own).into_owned(), Err(_) => String::new() };
+    let name = quoted(model);
+    let mut others: Vec<&str> = Vec::new();
+    let mut before = None;
+    for line in text.lines() {
+        match understood(line) { Some((own, last)) if quoted(&own) == name => before = Some(last), Some(_) => others.push(line), None => {} }
+    }
+    let mut out = Vec::new();
+    if let Some(before) = &before {
+        let find = |list: &[(String, String)], name: &str| list.iter().find(|own| own.0 == name).map_or(String::new(), |own| own.1.clone());
+        for name in OPTIONS.iter().chain(&SWITCHES) {
+            let (from, to) = (find(before, name), find(settings, name));
+            if from != to { out.push(change(at, model, name, &from, &to)); }
+        }
+        if out.is_empty() { return Ok(out); }
+    }
+    let own: Vec<String> = settings.iter().map(|(name, value)| format!("{name}={value}")).collect();
+    let mut new: String = others[others.len().saturating_sub(MOST - 1)..].iter().map(|line| format!("{line}\n")).collect();
+    new.push_str(&format!("{{\"model\":{name},\"settings\":{}}}\n", string(&own.join(" "))));
+    // Beside it first, so that a full disk leaves the old one.
+    open_folder(folder).map_err(|error| error.to_string())?;
+    let beside = format!("{path}.{}", std::process::id());
+    let written = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(beside.as_str()).and_then(|mut file| file.write_all(new.as_bytes())).and_then(|()| std::fs::rename(beside.as_str(), path.as_str()));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(beside.as_str());
+        return Err(error.to_string());
+    }
+    Ok(out)
+}
+
+/// As `quoted`, but a list of settings can be longer.
+fn string(text: &str) -> String {
+    let mut out = Vec::new();
+    json::write_text(text.as_bytes(), &mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}

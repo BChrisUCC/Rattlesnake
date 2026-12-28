@@ -33,7 +33,7 @@ pub struct Figures {
 }
 
 /// Below these, nothing is called slow. Seconds, tokens, a share, and bytes.
-const WAITED: f64 = 2.0;
+pub const WAITED: f64 = 2.0;
 const READING: f64 = 3.0;
 const MANY: usize = 1000;
 const FEWER_HITS: f64 = 0.15;
@@ -100,15 +100,31 @@ impl Figures {
         out
     }
 
+    /// Why the reading took long, if it did: `changed`, `mixed` or `new`.
+    fn read_why(&self) -> Option<&'static str> {
+        if self.reading < READING || self.read < MANY { return None; }
+        Some(match self.again {
+            Some(again) if again >= MANY && again * 2 > self.read => "changed",
+            None if self.is_later && self.known * 2 < self.prompt() => "mixed",
+            _ => "new",
+        })
+    }
+
+    /// Why the first word came late, as a word for the statistics: that of the reading, or `turn` if another answer came first. The greater one counts.
+    pub fn late(&self) -> Option<&'static str> {
+        let reading = self.read_why();
+        if self.waited >= WAITED && (reading.is_none() || self.waited >= self.reading) { Some("turn") } else { reading }
+    }
+
     /// Why the answer was slow, in one or two sentences, or nothing if it wasn't. Only what was measured is told.
     pub fn why_slow(&self) -> Option<String> {
         let mut said = Vec::new();
         if self.waited >= WAITED { said.push((self.waited, format!("Late start: it waited {} for another answer.", seconds(self.waited)))); }
-        if self.reading >= READING && self.read >= MANY {
+        if let Some(why) = self.read_why() {
             let next = "The next question starts sooner.";
-            said.push((self.reading, match self.again {
-                Some(again) if again >= MANY && again * 2 > self.read => format!("Slow start: the chat's earlier part had changed or wasn't known any more, so {} tokens were read again.", grouped(again)),
-                None if self.is_later && self.known * 2 < self.prompt() => format!("Slow start: much of the chat was new or wasn't known any more, so {} tokens had to be read. {next}", grouped(self.read)),
+            said.push((self.reading, match why {
+                "changed" => format!("Slow start: the chat's earlier part had changed or wasn't known any more, so {} tokens were read again.", grouped(self.again.unwrap_or(0))),
+                "mixed" => format!("Slow start: much of the chat was new or wasn't known any more, so {} tokens had to be read. {next}", grouped(self.read)),
                 _ => format!("Slow start: {} tokens of new text had to be read. {next}", grouped(self.read)),
             }));
         }

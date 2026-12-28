@@ -323,6 +323,8 @@ Open `http://127.0.0.1:8080/` in a browser.
 
 If the server has a key, the page asks for it and forgets it when you close or reload it. `rattlenode status` shows the same numbers in the terminal, with `--json` for programs, and `rattlenode logs --follow` the log
 of a server that was started with `serve NAME`.
+- **Statistics:** `rattlenode stats [today|week|month|all] [--json]` and the page's tab show the usual speed of each model, how much waiting known text saved, the energy of the cards and why some answers began late. `serve MODEL`
+  counts, without any text. `rattlenode config set count-answers no` stops it, and `rattlenode stats clear` deletes all.
 - `--log-level error|warn|info|debug` chooses what is told (default `info`). `--log-file FILE` writes the same lines to a file, with the time. After 16 MiB it is renamed to `FILE.1`.
 - `--log-prompts FILE` writes a line of JSON for each request: its prompt and answer, when it came (`came`, seconds since 1970), how long it waited, read and wrote
   (`waited_ms`, `reading_ms`, `writing_ms`), its counts of tokens (`prompt_tokens`, `known_tokens`, `answer_tokens`), and under `request` the address and body that were sent,
