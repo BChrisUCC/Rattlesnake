@@ -160,6 +160,11 @@ pub struct Times {
     pub writing: f64,
     pub drafted: u64,
     pub accepted: u64,
+    /// The share of the experts on the cards while it was written, and while all answers before it were.
+    pub hits: Option<f64>,
+    pub usual_hits: Option<f64>,
+    /// Bytes of the program that went to swap since it was ready.
+    pub swapped: u64,
 }
 
 /// A token of the prompt with its probability, and how many tokens were likelier.
@@ -203,6 +208,9 @@ pub struct Numbers {
     /// Uses of experts where not all have a slot, and those that the CPU computed.
     pub uses: u64,
     pub misses: u64,
+    /// The same, only while answers were written.
+    pub wrote_uses: u64,
+    pub wrote_misses: u64,
     pub copies: u64,
     /// What is known of earlier texts: its bytes, and how many texts beside the last one.
     pub kept_bytes: u64,
@@ -1006,9 +1014,18 @@ fn answer<'a, E: Engine>(
     }
     let writing = begun.elapsed().as_secs_f64();
     let read = job.tokens.len() - reused;
-    let _ = job.events.send(Event::End(end, Times { known: reused, read, reading: first, written, writing, drafted: draft_attempted, accepted: draft_accepted }));
-    if job.quiet { return Ok(()); }
     let (wrote_uses, wrote_misses) = (present.engine.counts().uses - read_uses, present.engine.counts().misses - read_misses);
+    let swap = cpu::own_swap().unwrap_or(0);
+    let times = {
+        let numbers = numbers.lock().unwrap();
+        let held = |misses: u64, uses: u64| if uses > 0 { Some(1.0 - misses as f64 / uses as f64) } else { None };
+        Times {
+            known: reused, read, reading: first, written, writing, drafted: draft_attempted, accepted: draft_accepted, swapped: swap.saturating_sub(numbers.swap_before),
+            hits: held(wrote_misses as u64, wrote_uses as u64), usual_hits: held(numbers.wrote_misses, numbers.wrote_uses),
+        }
+    };
+    let _ = job.events.send(Event::End(end, times));
+    if job.quiet { return Ok(()); }
     let (uses, misses) = (present.engine.counts().uses - uses, present.engine.counts().misses - misses);
     let mut numbers = numbers.lock().unwrap();
     numbers.read += read as u64;
@@ -1017,6 +1034,8 @@ fn answer<'a, E: Engine>(
     numbers.reading += first;
     numbers.writing += writing;
     numbers.first = first;
+    numbers.wrote_uses += wrote_uses as u64;
+    numbers.wrote_misses += wrote_misses as u64;
     numbers.draft_attempted += draft_attempted;
     numbers.draft_accepted += draft_accepted;
     // Without new tokens there is no speed.
@@ -1030,7 +1049,7 @@ fn answer<'a, E: Engine>(
     active_devices.dedup();
     watch::info(&format!(
         "read {} tokens at {:.1}/s, {} more were known, first token after {:.2} s, wrote {} at {:.1}/s{hits}{spec}, {} bytes in swap; {}{}", read,
-        if read > 0 { numbers.read_speed } else { 0.0 }, reused, first, text.len() - job.tokens.len(), numbers.write_speed, cpu::own_swap().unwrap_or(0), disk(before, shards::rows_read()), memory_used(&active_devices),
+        if read > 0 { numbers.read_speed } else { 0.0 }, reused, first, text.len() - job.tokens.len(), numbers.write_speed, swap, disk(before, shards::rows_read()), memory_used(&active_devices),
     ));
     Ok(())
 }

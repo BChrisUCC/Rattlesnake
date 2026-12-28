@@ -4,6 +4,7 @@
 use crate::ahead;
 use crate::api::{Aside, Ask, Form, failure, field, quoted, string, understand, write_json};
 use crate::embed::{self, Fault};
+use figures::Figures;
 use crate::limits::Limits;
 use crate::ollama::{self, Turned, Turner};
 use crate::constrain::Constraint;
@@ -532,14 +533,14 @@ fn control(shared: &Shared, body: &[u8]) -> Result<String, String> {
     Ok(String::from("{\"success\":true}"))
 }
 
-/// Speeds with llama.cpp's names.
-fn timings(own: &Times) -> String {
+/// Speeds with llama.cpp's names. `more` is what only this server tells.
+fn timings(own: &Times, more: &str) -> String {
     let (read, written) = (own.read as f64, own.written as f64);
     let each = |seconds: f64, count: f64| if count > 0.0 { seconds * 1e3 / count } else { 0.0 };
     let speed = |seconds: f64, count: f64| if seconds > 0.0 { count / seconds } else { 0.0 };
     let drafts = if own.drafted > 0 { format!(",\"draft_n\":{},\"draft_n_accepted\":{}", own.drafted, own.accepted) } else { String::new() };
     format!(
-        "{{\"cache_n\":{},\"prompt_n\":{},\"prompt_ms\":{:.3},\"prompt_per_token_ms\":{:.3},\"prompt_per_second\":{:.3},\"predicted_n\":{},\"predicted_ms\":{:.3},\"predicted_per_token_ms\":{:.3},\"predicted_per_second\":{:.3}{drafts}}}",
+        "{{\"cache_n\":{},\"prompt_n\":{},\"prompt_ms\":{:.3},\"prompt_per_token_ms\":{:.3},\"prompt_per_second\":{:.3},\"predicted_n\":{},\"predicted_ms\":{:.3},\"predicted_per_token_ms\":{:.3},\"predicted_per_second\":{:.3}{drafts}{more}}}",
         own.known, own.read, own.reading * 1e3, each(own.reading, read), speed(own.reading, read), own.written, own.writing * 1e3, each(own.writing, written), speed(own.writing, written),
     )
 }
@@ -888,11 +889,31 @@ struct Teller<'a> {
     /// Whether each chunk has the speeds so far, which are these.
     shows_speeds: bool,
     times: Times,
+    /// What `times` doesn't have.
+    figures: Figures,
     /// For the log of prompts.
     noted: Option<&'a mut Noted>,
 }
 
 impl Teller<'_> {
+    /// All numbers of the answers so far.
+    fn figures(&self) -> Figures {
+        let own = &self.times;
+        Figures {
+            known: own.known, read: own.read, written: own.written, reading: own.reading, writing: own.writing, drafted: own.drafted, accepted: own.accepted,
+            hits: own.hits, usual_hits: own.usual_hits, swapped: own.swapped, ..self.figures
+        }
+    }
+
+    /// For `timings`.
+    fn more(&self) -> String {
+        let own = self.figures();
+        let mut out = format!(",\"waited_ms\":{:.3},\"thought_n\":{},\"thought_ms\":{:.3},\"context_n\":{}", own.waited * 1e3, own.thoughts, own.thinking * 1e3, own.context);
+        if let Some(hits) = own.hits { out.push_str(&format!(",\"experts_on_cards\":{hits:.4}")); }
+        if let Some(why) = own.why_slow() { out.push_str(&format!(",\"why_slow\":{}", quoted(&why))); }
+        out
+    }
+
     #[unconfined]
     fn send(&mut self, event: &str, data: &str) -> std::io::Result<()> {
         let text = if matches!(self.form, Form::Messages | Form::Responses) { format!("event: {event}\ndata: {data}\n\n") } else { format!("data: {data}\n\n") };
@@ -916,7 +937,7 @@ impl Teller<'_> {
             choices = format!("{own},\"token_ids\":{}}}", listed(&std::mem::take(tokens)));
             if let Some(prompt) = self.prompt.take() { more.push_str(&format!(",\"prompt_token_ids\":{}", listed(&prompt))); }
         }
-        if self.shows_speeds && !usage.contains("\"timings\"") { more.push_str(&format!(",\"timings\":{}", timings(&self.times))); }
+        if self.shows_speeds && !usage.contains("\"timings\"") { more.push_str(&format!(",\"timings\":{}", timings(&self.times, ""))); }
         let usage = more;
         let object = if self.form == Form::Chat { "chat.completion.chunk" } else { "text_completion" };
         format!("{{\"id\":\"{}\",\"object\":\"{object}\",\"created\":{},\"model\":{},\"choices\":[{choices}]{usage}}}", self.id, self.created, self.name)
@@ -1071,7 +1092,7 @@ impl Teller<'_> {
             return self.send("message_delta", &data);
         }
         let empty = if self.form == Form::Chat { "\"delta\":{}" } else { "\"text\":\"\",\"logprobs\":null" };
-        let data = self.chunk(&format!("{{\"index\":{},{empty},\"finish_reason\":\"{reason}\"{why}}}", self.choice), &format!(",\"timings\":{}", timings(&self.times)));
+        let data = self.chunk(&format!("{{\"index\":{},{empty},\"finish_reason\":\"{reason}\"{why}}}", self.choice), &format!(",\"timings\":{}", timings(&self.times, &self.more())));
         self.send("", &data)
     }
 
@@ -1101,7 +1122,7 @@ impl Teller<'_> {
             return self.send("message_stop", "{\"type\":\"message_stop\"}");
         }
         if counts {
-            let data = self.chunk("", &format!(",\"usage\":{},\"timings\":{}", usage(self.read, self.known, written, thoughts), timings(&self.times)));
+            let data = self.chunk("", &format!(",\"usage\":{},\"timings\":{}", usage(self.read, self.known, written, thoughts), timings(&self.times, &self.more())));
             self.send("", &data)?;
         }
         self.send("", "[DONE]")
@@ -1234,6 +1255,7 @@ fn write_noted(stream: Goes, shared: &Shared, jobs: &Sender<Work>, ask: Ask, id:
         story: Story::new(&id, now.as_secs(), &name, &ask.repeats), streams: ask.streams, form: ask.form, id, name, created: now.as_secs(), stream, failed: None, choice: 0,
         read, known: 0, blocks: 0, open: None, tool_block_open: false, has_tools: !ask.tool_specs.is_empty(), tokens: if ask.shows_tokens { Some(Vec::new()) } else { None },
         prompt: if ask.shows_tokens && ask.form == Form::Chat { Some(ask.prompts[0].0.clone()) } else { None }, shows_speeds: ask.shows_speeds, times: Times::default(), noted,
+        figures: Figures { context: shared.speaker.context, is_later: ask.is_later, ..Figures::default() },
     };
     let seed = ask.seed.unwrap_or(now.as_nanos() as u64);
     if ask.streams {
@@ -1288,7 +1310,7 @@ fn write_noted(stream: Goes, shared: &Shared, jobs: &Sender<Work>, ask: Ask, id:
         let object = if ask.form == Form::Chat { "chat.completion" } else { "text_completion" };
         let more = all[0].more.clone();
         let choices: Vec<String> = all.into_iter().enumerate().map(|(number, one)| format!("{{\"index\":{number},{}}}", one.json)).collect();
-        format!("{{\"id\":\"{id}\",\"object\":\"{object}\",\"created\":{created},\"model\":{name},\"choices\":[{}],\"usage\":{},\"timings\":{}{more}}}", choices.join(","), usage(read, known, written, thoughts), timings(&teller.times))
+        format!("{{\"id\":\"{id}\",\"object\":\"{object}\",\"created\":{created},\"model\":{name},\"choices\":[{}],\"usage\":{},\"timings\":{}{more}}}", choices.join(","), usage(read, known, written, thoughts), timings(&teller.times, &teller.more()))
     };
     if !ask.parts.is_empty() { body = chosen(&body, &ask.parts); }
     let id = teller.id.clone();
@@ -1350,6 +1372,7 @@ fn one(
     let (mut looked, mut spoke, mut is_timed) = (Instant::now(), Instant::now(), false);
     // The times of the answers before this one.
     let earlier = teller.times;
+    let before_thoughts = teller.figures.thinking;
     loop {
         let next = heard.next_within(Duration::from_millis(LOOKS));
         if looked.elapsed() >= Duration::from_millis(LOOKS) {
@@ -1392,6 +1415,8 @@ fn one(
             }
             Event::Known(known) => {
                 running.begin(shared);
+                teller.figures.waited = running.waited.load(Ordering::Relaxed) as f64 / 1e3;
+                if is_first { teller.figures.again = ask.follows.as_ref().and_then(|own| own.begins).map(|begins| begins.saturating_sub(known)); }
                 if let Some(begins) = ask.follows.as_ref().and_then(|own| own.begins).filter(|_| is_first) {
                     watch::info(&format!("{} tokens from before the new message were read again", begins.saturating_sub(known)));
                 }
@@ -1423,7 +1448,11 @@ fn one(
                 if ask.shows_tokens && !ask.streams { own_tokens.push(token); }
                 if let Some(chance) = &chance { worth += chance.own.max(-9999.0); }
                 let is_thought = output.is_thinking() && token != shared.speaker.closes;
-                if is_thought { thoughts += 1; }
+                if is_thought {
+                    thoughts += 1;
+                    teller.figures.thoughts += 1;
+                    teller.figures.thinking = before_thoughts + begun.elapsed().as_secs_f64();
+                }
                 match (&mut chances, &mut thought_chances, chance) {
                     (Some(chances), _, Some(chance)) if output.says(token) => chances.add(token, chance),
                     (_, Some(chances), Some(chance)) if is_thought => chances.add(token, chance),
@@ -1435,7 +1464,7 @@ fn one(
                 end = how;
                 if let Some(noted) = &mut teller.noted { noted.ended(times.reading, times.writing); }
                 teller.times = Times { reading: teller.times.reading + times.reading, written: earlier.written + times.written, writing: earlier.writing + times.writing,
-                    drafted: teller.times.drafted + times.drafted, accepted: teller.times.accepted + times.accepted, ..teller.times };
+                    drafted: teller.times.drafted + times.drafted, accepted: teller.times.accepted + times.accepted, hits: times.hits, usual_hits: times.usual_hits, swapped: times.swapped, ..teller.times };
                 is_timed = true;
                 let mut last = Vec::new();
                 if let End::Token(token) = how {

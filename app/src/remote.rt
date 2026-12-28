@@ -1,7 +1,9 @@
 //! `rattlenode chat`: a conversation with a server that runs already on this computer. It loads no model.
 
-use crate::talk::{Partner, Screen, safe, talk};
-use aids::{Server, at, message_of, text_at};
+use crate::talk::{Partner, Screen, Told, safe, talk};
+use aids::{Server, at, count_at, float_at, message_of, text_at};
+use figures::Figures;
+use json::Value;
 use std::io::IsTerminal;
 use std::time::Duration;
 use watch::terminal::is_stopped;
@@ -11,44 +13,75 @@ const PATIENCE: u64 = 600;
 
 struct Turn {
     question: String,
+    images: Vec<Picture>,
     thoughts: String,
     text: String,
 }
 
+/// A picture as a request has it, and its path.
+#[derive(Clone)]
+struct Picture {
+    path: String,
+    url: String,
+}
+
 struct Remote {
     server: Server,
-    /// The fields of a request that are always the same.
-    fixed: String,
+    /// The name of the model, and the other fields of a request with their values in JSON.
+    model: String,
+    fields: Vec<(String, String)>,
+    /// For the next message.
+    images: Vec<Picture>,
     system: Option<String>,
     turns: Vec<Turn>,
 }
 
 impl Remote {
-    fn body(&self, question: &str) -> String {
+    fn put(&mut self, name: &str, value: String) {
+        match self.fields.iter_mut().find(|own| own.0 == name) { Some(own) => own.1 = value, None => self.fields.push((String::from(name), value)) }
+    }
+
+    fn body(&self, question: &str, images: &[Picture]) -> String {
         let one = |role: &str, text: &str| format!("{{\"role\":\"{role}\",\"content\":{}}}", serve::quoted(text));
+        let asked = |text: &str, images: &[Picture]| {
+            if images.is_empty() { return one("user", text); }
+            let parts: Vec<String> = images.iter().map(|own| format!("{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{}\"}}}}", own.url)).collect();
+            format!("{{\"role\":\"user\",\"content\":[{},{{\"type\":\"text\",\"text\":{}}}]}}", parts.join(","), serve::quoted(text))
+        };
         let mut all: Vec<String> = self.system.iter().map(|text| one("system", text)).collect();
         for turn in &self.turns {
-            all.push(one("user", &turn.question));
+            all.push(asked(&turn.question, &turn.images));
             let thoughts = if turn.thoughts.is_empty() { String::new() } else { format!(",\"reasoning_content\":{}", serve::quoted(&turn.thoughts)) };
             all.push(format!("{{\"role\":\"assistant\",\"content\":{}{thoughts}}}", serve::quoted(&turn.text)));
         }
-        all.push(one("user", question));
-        format!("{{{},\"stream\":true,\"messages\":[{}]}}", self.fixed, all.join(","))
+        all.push(asked(question, images));
+        // How far the prompt is read is only asked for where it is shown.
+        let tells = if watch::terminal::has_styles() { ",\"return_progress\":true" } else { "" };
+        let fields: String = self.fields.iter().map(|(name, value)| format!(",\"{name}\":{value}")).collect();
+        format!("{{\"model\":{}{fields},\"stream\":true{tells},\"messages\":[{}]}}", serve::quoted(&self.model), all.join(","))
     }
 }
 
 impl Partner for Remote {
     #[unconfined]
-    fn ask(&mut self, question: &str) {
+    fn ask(&mut self, question: &str) -> Option<Told> {
+        let images = std::mem::take(&mut self.images);
         let (mut screen, mut thoughts, mut text) = (Screen::new(), String::new(), String::new());
         let (mut fault, mut is_whole, mut is_full) = (None, false, false);
-        let done = self.server.stream("/v1/chat/completions", &self.body(question), Duration::from_secs(PATIENCE), &mut || !is_stopped(), &mut |event| {
+        let mut told = None;
+        let is_later = !self.turns.is_empty();
+        let done = self.server.stream("/v1/chat/completions", &self.body(question, &images), Duration::from_secs(PATIENCE), &mut || !is_stopped(), &mut |event| {
             if event.text() == Some(b"[DONE]") {
                 is_whole = true;
                 return false;
             }
             fault = message_of(&event);
             if fault.is_some() { return false; }
+            if let Some(own) = at(&event, &["prompt_progress"]) {
+                let count = |name: &str| count_at(own, &[name]).unwrap_or(0) as usize;
+                screen.reads(count("processed"), count("cache"), count("total"), count("time_ms") as f64 / 1e3);
+            }
+            if let Some(own) = at(&event, &["timings"]) { told = Some((figures_of(own, is_later), text_at(own, &["why_slow"]))); }
             for (name, is_thought) in [("reasoning_content", true), ("content", false)] {
                 let Some(part) = text_at(&event, &["choices", "0", "delta", name]).filter(|part| !part.is_empty()) else { continue };
                 screen.show(is_thought, &part);
@@ -71,19 +104,86 @@ impl Partner for Remote {
         if screen.has_any || (fault.is_none() && !ends) { screen.end(); }
         if let Some(fault) = fault {
             eprintln!("(that failed: {})", safe(&fault, std::io::stderr().is_terminal()));
-            return;
+            self.images = images;
+            return None;
         }
         if is_full { eprintln!("(stopped after the most tokens, see -n)"); }
         if ends { eprintln!("(stopped)"); }
-        if !ends || screen.has_any { self.turns.push(Turn { question: String::from(question), thoughts, text }); }
+        if !ends || screen.has_any { self.turns.push(Turn { question: String::from(question), images, thoughts, text }); } else { self.images = images; }
+        told
     }
 
-    fn forget(&mut self) { self.turns.clear(); }
+    fn forget(&mut self) {
+        self.turns.clear();
+        self.images.clear();
+    }
 
-    fn take_back(&mut self) -> Option<String> { self.turns.pop().map(|turn| turn.question) }
+    fn take_back(&mut self) -> Option<String> {
+        let turn = self.turns.pop()?;
+        self.images.splice(0..0, turn.images);
+        Some(turn.question)
+    }
 
     #[unconfined]
-    fn image(&mut self, _: &str) { eprintln!("(pictures only go with --chat)"); }
+    fn image(&mut self, path: &str) {
+        let is_shown = std::io::stderr().is_terminal();
+        match picture(path) {
+            Ok(own) => {
+                self.images.push(own);
+                let names: Vec<&str> = self.images.iter().map(|own| own.path.as_str()).collect();
+                eprintln!("({} for the next message)", safe(&names.join(", "), is_shown));
+            }
+            Err(error) => eprintln!("({})", safe(&error, is_shown)),
+        }
+    }
+
+    fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
+        if name == "think" { self.put("reasoning_effort", format!("\"{}\"", if value == "off" { "none" } else { value })); } else { self.put(name, number(value)?); }
+        Ok(())
+    }
+
+    fn system(&mut self, text: Option<&str>) { self.system = text.map(String::from); }
+}
+
+/// A number as JSON has it, which knows no `.5` and no `+1`.
+fn number(value: &str) -> Result<String, String> {
+    let wrong = || format!("{value} is no number");
+    if let Ok(whole) = value.parse::<i64>() { return Ok(whole.to_string()); }
+    let own = value.parse::<f64>().map_err(|_| wrong())?;
+    if own.is_finite() { Ok(format!("{own}")) } else { Err(wrong()) }
+}
+
+/// The largest picture that is sent.
+const MOST_PICTURE: u64 = 20 << 20;
+
+#[unconfined]
+fn picture(path: &str) -> Result<Picture, String> {
+    let about = std::fs::metadata(path).map_err(|error| format!("{path} can't be read: {error}"))?;
+    if !about.is_file() || about.len() > MOST_PICTURE { return Err(format!("{path} isn't a file of at most {} MiB", MOST_PICTURE >> 20)); }
+    let bytes = std::fs::read(path).map_err(|error| format!("{path} can't be read: {error}"))?;
+    let kind = if bytes.starts_with(b"\x89PNG") { "png" } else if bytes.starts_with(b"\xff\xd8\xff") { "jpeg" } else { return Err(format!("{path} isn't a PNG or JPEG picture")) };
+    Ok(Picture { path: String::from(path), url: format!("data:image/{kind};base64,{}", in_base64(&bytes)) })
+}
+
+fn in_base64(bytes: &[u8]) -> String {
+    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len() / 3 * 4 + 4);
+    for three in bytes.chunks(3) {
+        let all = (three[0] as u32) << 16 | (*three.get(1).unwrap_or(&0) as u32) << 8 | *three.get(2).unwrap_or(&0) as u32;
+        for at in 0..4 { out.push(if at > three.len() { '=' } else { LETTERS[(all >> (18 - 6 * at) & 63) as usize] as char }); }
+    }
+    out
+}
+
+/// The numbers of an answer from `timings`. A server of llama.cpp has the first of them too.
+fn figures_of(own: &Value, is_later: bool) -> Figures {
+    let count = |name: &str| count_at(own, &[name]).unwrap_or(0);
+    let time = |name: &str| float_at(own, &[name]).unwrap_or(0.0) / 1e3;
+    Figures {
+        known: count("cache_n") as usize, read: count("prompt_n") as usize, written: count("predicted_n") as usize, thoughts: count("thought_n") as usize, waited: time("waited_ms"),
+        reading: time("prompt_ms"), writing: time("predicted_ms"), thinking: time("thought_ms"), drafted: count("draft_n"), accepted: count("draft_n_accepted"),
+        context: count("context_n") as usize, hits: float_at(own, &["experts_on_cards"]), is_later, ..Figures::default()
+    }
 }
 
 /// `chat [ADDRESS [NAME]] [--system TEXT] [-n N] [--think LEVEL]`
@@ -121,11 +221,11 @@ pub fn chat(words: &[String]) -> Result<(), String> {
     if std::io::stdin().is_terminal() {
         let first = at(&models, &["data"]).and_then(|own| text_at(own, &["0", "id"]));
         let own = name.map(String::from).or(first).unwrap_or_else(|| String::from("the model"));
-        eprintln!("{} at {}. /new begins another conversation, /back takes the last question back, and /quit ends", safe(&own, true), server.shown());
+        eprintln!("{} at {}. /help shows the commands, and Ctrl+D ends", safe(&own, true), server.shown());
     }
-    let mut fixed = format!("\"model\":{}", serve::quoted(name.unwrap_or("default")));
-    if let Some(most) = most { fixed.push_str(&format!(",\"max_tokens\":{most}")); }
-    if let Some(effort) = effort { fixed.push_str(&format!(",\"reasoning_effort\":\"{effort}\"")); }
-    talk(&mut Remote { server, fixed, system, turns: Vec::new() }, None);
+    let mut fields = Vec::new();
+    if let Some(most) = most { fields.push((String::from("max_tokens"), most.to_string())); }
+    if let Some(effort) = effort { fields.push((String::from("reasoning_effort"), format!("\"{effort}\""))); }
+    talk(&mut Remote { server, model: String::from(name.unwrap_or("default")), fields, images: Vec::new(), system, turns: Vec::new() }, None);
     Ok(())
 }

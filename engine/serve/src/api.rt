@@ -129,6 +129,8 @@ pub struct Ask {
     pub prompts: Vec<(Vec<u32>, usize)>,
     /// What the chat's next prompt begins with, if that isn't what the model reads and writes now.
     pub follows: Option<Follows>,
+    /// Whether the chat has answers already.
+    pub is_later: bool,
     /// For the first message of a chat, if the starts of chats are kept: its system prompt and tools.
     pub opens: Option<Follows>,
     /// The pictures of the prompt.
@@ -892,6 +894,7 @@ const MOST_ANSWERS: usize = 32;
 struct Prompt {
     texts: Vec<Vec<u32>>,
     follows: Option<Follows>,
+    is_later: bool,
     opens: Option<Follows>,
     seen: Vec<Seen>,
     thinking: bool,
@@ -916,7 +919,7 @@ fn prompt(form: Form, body: &Value, speaker: &Speaker) -> Result<Prompt, String>
             None => None,
         };
         let Some(texts) = texts else { return Err(String::from("`prompt` has to be a string, a list of this model's token numbers, or a list of those")) };
-        Ok(Prompt { texts, follows: None, opens: None, seen: Vec::new(), thinking: false, continues: false, tool_specs: Vec::new(), allow_parallel: true, tool_choice: ToolChoice::None, strict_grammars: Vec::new() })
+        Ok(Prompt { texts, follows: None, is_later: false, opens: None, seen: Vec::new(), thinking: false, continues: false, tool_specs: Vec::new(), allow_parallel: true, tool_choice: ToolChoice::None, strict_grammars: Vec::new() })
     } else {
         let (tool_choice, disable_parallel_choice) = parse_tool_choice(body)?;
         let parallel_field = match field(body, "parallel_tool_calls") {
@@ -951,6 +954,7 @@ fn prompt(form: Form, body: &Value, speaker: &Speaker) -> Result<Prompt, String>
         if continues && matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_)) {
             return Err(String::from("`tool_choice` can't force a call in an answer that is continued"));
         }
+        let is_later = messages.iter().any(|message| message.role == Role::Assistant);
         let more = field(body, "chat_template_kwargs");
         let tokens = if continues { speaker.continued(&messages, &tools, effort, keeps, more) } else { speaker.conversation(&messages, &tools, effort, keeps, more) }?;
         let thinking = !continues && speaker.starts_thinking(&tokens);
@@ -959,7 +963,7 @@ fn prompt(form: Form, body: &Value, speaker: &Speaker) -> Result<Prompt, String>
         let follows = if speaker.family == Family::Qwen4 && !keeps && !continues && seen.is_empty() && ahead::is_told() {
             Follows::new(speaker, messages, tools, effort, more.cloned(), &tokens)
         } else { None };
-        Ok(Prompt { texts: vec![tokens], follows, opens, seen, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars })
+        Ok(Prompt { texts: vec![tokens], follows, is_later, opens, seen, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars })
     }
 }
 
@@ -1047,7 +1051,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker, store: &Store) -> 
     if matches!(form, Form::Messages | Form::Responses) && copies != 1 {
         return Err(String::from("`n` isn't supported here"));
     }
-    let Prompt { mut texts, follows, opens, seen, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars } = prompt(form, body, speaker)?;
+    let Prompt { mut texts, follows, is_later, opens, seen, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars } = prompt(form, body, speaker)?;
     let mut begins = Vec::new();
     if truth(body, "token_healing")? {
         // The prompt's last token may be a part of a longer one, so the model writes it once more, now with what follows.
@@ -1116,6 +1120,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker, store: &Store) -> 
         keeps: kept,
         prompts,
         follows,
+        is_later,
         opens,
         seen,
         copies: copies as usize,
@@ -1209,6 +1214,12 @@ pub fn load_cli_shape(bytes: &[u8], is_schema: bool) -> Result<Arc<Grammar>, Str
 
 /// The settings that the terminal sets, by the names of a request's fields: how tokens are drawn, and the presence and frequency penalties.
 pub fn load_cli_settings(fields: Vec<(String, String)>, speaker: &mut Speaker) -> Result<(), String> {
+    (speaker.settings, speaker.extra, speaker.nudges) = cli_settings(fields, speaker)?;
+    Ok(())
+}
+
+/// The same without changing them: the settings, the more seldom ones, and the penalties for tokens that came already.
+pub fn cli_settings(fields: Vec<(String, String)>, speaker: &Speaker) -> Result<(Settings, Extra, (f32, f32)), String> {
     let list = |name: &str| matches!(name, "samplers" | "dry_sequence_breakers");
     let body = Value::Object(fields.into_iter().map(|(name, value)| {
         let value = if list(&name) { Value::List(value.split(if name == "samplers" { ';' } else { '\u{1f}' }).map(|part| Value::Text(part.as_bytes().to_vec())).collect()) }
@@ -1217,9 +1228,7 @@ pub fn load_cli_settings(fields: Vec<(String, String)>, speaker: &mut Speaker) -
     }).collect());
     let made = settings(&body, &speaker.settings)?;
     let more = extra(&body, &speaker.extra, speaker)?;
-    speaker.nudges = (float(&body, "presence_penalty", -2.0, 2.0)?.unwrap_or(0.0), float(&body, "frequency_penalty", -2.0, 2.0)?.unwrap_or(0.0));
-    (speaker.settings, speaker.extra) = (made, more);
-    Ok(())
+    Ok((made, more, (float(&body, "presence_penalty", -2.0, 2.0)?.unwrap_or(0.0), float(&body, "frequency_penalty", -2.0, 2.0)?.unwrap_or(0.0))))
 }
 
 /// A string in JSON.

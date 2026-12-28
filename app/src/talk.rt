@@ -1,19 +1,28 @@
 //! A conversation in the terminal: the user's messages, the commands, and how an answer is shown. Who answers is a `Partner`.
 
+use crate::words::{COMMANDS, LEVELS, SETTINGS, command_of, complete, first_word, help, path_of};
 use aids::{Editor, Key, Keyboard, Step};
+use figures::Figures;
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
 use watch::terminal::{self, Keys};
 
+/// The numbers of an answer, and why it was slow, if it was.
+pub type Told = (Figures, Option<String>);
+
 pub trait Partner {
-    /// Answers a message, and shows the answer. If that fails, the conversation goes on without the message.
-    fn ask(&mut self, text: &str);
+    /// Answers a message, and shows the answer. If that fails, the conversation goes on without the message, and there are no numbers.
+    fn ask(&mut self, text: &str) -> Option<Told>;
     /// Begins another conversation.
     fn forget(&mut self);
     /// Takes the last message and its answer out of the conversation, and gives the message.
     fn take_back(&mut self) -> Option<String>;
     /// Adds a picture to the next message.
     fn image(&mut self, path: &str);
+    /// Changes a setting for the next answers, by the name of its field in a request. `think` is one too.
+    fn set(&mut self, name: &str, value: &str) -> Result<(), String>;
+    /// Changes what the model is told before the conversation, or takes it away.
+    fn system(&mut self, text: Option<&str>);
 }
 
 /// A model shall not steer the terminal.
@@ -24,16 +33,34 @@ pub struct Screen {
     is_shown: bool,
     is_pale: bool,
     in_thoughts: bool,
+    /// Whether the bar of the reading is in the line.
+    has_bar: bool,
     pub has_any: bool,
 }
 
 impl Screen {
     #[unconfined]
-    pub fn new() -> Screen { Screen { is_shown: std::io::stdout().is_terminal(), is_pale: std::io::stderr().is_terminal(), in_thoughts: false, has_any: false } }
+    pub fn new() -> Screen { Screen { is_shown: std::io::stdout().is_terminal(), is_pale: terminal::has_styles(), in_thoughts: false, has_bar: false, has_any: false } }
+
+    /// Shows how far the prompt is read, once that takes a while.
+    #[unconfined]
+    pub fn reads(&mut self, done: usize, known: usize, all: usize, time: f64) {
+        if !self.is_pale || self.has_any || time < 1.0 || done >= all { return; }
+        let bar: String = figures::progress(done, known, all, time).chars().take(terminal::size().0.saturating_sub(1)).collect();
+        eprint!("\r\x1b[K\x1b[2m{bar}\x1b[0m");
+        self.has_bar = true;
+    }
+
+    #[unconfined]
+    fn clear(&mut self) {
+        if self.has_bar { eprint!("\r\x1b[K"); }
+        self.has_bar = false;
+    }
 
     /// Says whether thoughts or text come next.
     #[unconfined]
     pub fn turn(&mut self, is_thought: bool) {
+        self.clear();
         self.has_any = true;
         if is_thought == self.in_thoughts { return; }
         self.in_thoughts = is_thought;
@@ -49,6 +76,7 @@ impl Screen {
 
     #[unconfined]
     pub fn end(&mut self) {
+        self.clear();
         if self.in_thoughts && self.is_pale { eprint!("\u{1b}[0m"); }
         println!();
     }
@@ -104,6 +132,15 @@ impl Input {
         let out = 'all: loop {
             let has_new = !self.waiting.is_empty();
             while let Some(key) = self.waiting.pop_front() {
+                if matches!(key, Key::Char('\t')) && self.editor.before().starts_with('/') {
+                    let (more, all) = complete(&self.editor.before());
+                    if !more.is_empty() { self.editor.press(Key::Paste(more)); }
+                    if !all.is_empty() {
+                        eprint!("{}", self.editor.close(terminal::size()));
+                        eprintln!("{}", safe(&all.join("   "), true));
+                    }
+                    continue;
+                }
                 match self.editor.press(key) {
                     Step::More => {}
                     Step::Done(text) => break 'all Some(text),
@@ -123,41 +160,199 @@ impl Input {
     }
 }
 
+/// The longest text file that `/file` takes.
+const MOST_FILE: u64 = 16 << 20;
+
+/// A text file for the next message.
+#[derive(Clone)]
+struct Attached {
+    path: String,
+    text: String,
+}
+
+#[unconfined]
+fn attached(path: &str) -> Result<Attached, String> {
+    let own = path_of(path);
+    let about = std::fs::metadata(&own).map_err(|error| format!("{path} can't be read: {error}"))?;
+    if !about.is_file() { return Err(format!("{path} isn't a file")); }
+    if about.len() > MOST_FILE { return Err(format!("{path} is larger than {} MiB", MOST_FILE >> 20)); }
+    let text = std::fs::read_to_string(&own).map_err(|_| format!("{path} isn't a text file. Pictures go with /image"))?;
+    if text.contains('\0') { return Err(format!("{path} isn't a text file. Pictures go with /image")); }
+    Ok(Attached { path: String::from(path), text })
+}
+
+/// What was sent, and what the user typed for it.
+struct Sent {
+    whole: String,
+    typed: String,
+    files: Vec<Attached>,
+}
+
+/// How many numbers are shown under an answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shows { Off, Short, All }
+
+/// A conversation, beside what its partner knows of it.
+struct Talk<'a> {
+    partner: &'a mut dyn Partner,
+    files: Vec<Attached>,
+    sent: Vec<Sent>,
+    last: Option<Told>,
+    shows: Shows,
+    is_pale: bool,
+}
+
+impl Talk<'_> {
+    #[unconfined]
+    fn quietly(&self, text: &str) { if self.is_pale { eprintln!("\x1b[2m{text}\x1b[0m") } else { eprintln!("{text}") } }
+
+    #[unconfined]
+    fn ask(&mut self, typed: &str, edits: bool) {
+        let files = std::mem::take(&mut self.files);
+        let mut whole = String::new();
+        for file in &files { whole.push_str(&format!("{}:\n```\n{}{}```\n\n", file.path, file.text, if file.text.ends_with('\n') { "" } else { "\n" })); }
+        whole.push_str(typed);
+        // Ctrl+C ends the answer, not the program.
+        if edits { terminal::answers(true); }
+        let told = self.partner.ask(&whole);
+        if edits { terminal::answers(false); }
+        self.sent.push(Sent { whole, typed: String::from(typed), files });
+        let Some((figures, why)) = &told else { return };
+        // Never in a file or a pipe.
+        if edits && self.shows != Shows::Off {
+            self.quietly(&if self.shows == Shows::All { String::from(figures.all().trim_end()) } else { figures.line() });
+            if let Some(why) = why { self.quietly(&safe(why, true)); }
+        }
+        self.last = told;
+    }
+
+    /// Takes the last question back, with its files. Gives what the user had typed.
+    fn take_back(&mut self) -> Option<String> {
+        let whole = self.partner.take_back()?;
+        while let Some(own) = self.sent.pop() {
+            if own.whole == whole {
+                self.files = own.files;
+                return Some(own.typed);
+            }
+        }
+        Some(whole)
+    }
+
+    #[unconfined]
+    fn tell_files(&self) {
+        let names: Vec<&str> = self.files.iter().map(|own| own.path.as_str()).collect();
+        if !names.is_empty() { eprintln!("({} for the next message)", safe(&names.join(", "), true)); }
+    }
+
+    /// `/set NAME VALUE`
+    #[unconfined]
+    fn set(&mut self, rest: &str) -> Result<String, String> {
+        let Some((name, value)) = rest.split_once(|letter: char| letter.is_whitespace()) else {
+            return Err(format!("/set needs a name and a value. The names: {}", SETTINGS.join(", ")));
+        };
+        let (name, value) = (name.trim_start_matches('-').replace('_', "-"), value.trim());
+        if !SETTINGS.contains(&name.as_str()) {
+            return Err(aids::nearest(&name, &SETTINGS).map_or(format!("there is no setting {name}. The names: {}", SETTINGS.join(", ")), |own| format!("there is no setting {name}. Did you mean {own}?")));
+        }
+        if name == "numbers" {
+            self.shows = match value { "off" => Shows::Off, "short" => Shows::Short, "all" => Shows::All, _ => return Err(String::from("numbers is off, short or all")) };
+        } else {
+            if !value.parse::<f64>().is_ok_and(|own| own.is_finite()) { return Err(format!("{value} is no value for {name}")); }
+            let field = match name.as_str() { "temp" => String::from("temperature"), "max-tokens" => String::from("max_tokens"), other => other.replace('-', "_") };
+            self.partner.set(&field, value)?;
+        }
+        Ok(format!("{name} is {value}"))
+    }
+}
+
 /// Talks until the user ends it. `first` is a message that is there already.
 #[unconfined]
 pub fn talk(partner: &mut dyn Partner, mut first: Option<String>) {
     let mut input = Input { edits: terminal::can_edit(), editor: Editor::default(), keyboard: Keyboard::default(), waiting: VecDeque::new() };
+    let mut own = Talk { partner, files: Vec::new(), sent: Vec::new(), last: None, shows: Shows::Short, is_pale: terminal::has_styles() };
     if let Some(text) = &first { input.editor.remember(text); }
     let mut again = String::new();
     loop {
         let Some(text) = first.take().or_else(|| input.next(&std::mem::take(&mut again))) else { break };
-        match text.trim() {
-            "" => continue,
+        if text.trim().is_empty() { continue; }
+        let Some((name, rest)) = command_of(&text) else {
+            own.ask(&text, input.edits);
+            continue;
+        };
+        let done = match name {
             "/quit" | "/exit" => break,
+            "/help" => {
+                eprint!("{}", help());
+                continue;
+            }
             "/new" => {
-                partner.forget();
-                eprintln!("(a new conversation)");
-                continue;
+                own.partner.forget();
+                own.files.clear();
+                own.sent.clear();
+                Ok(String::from("a new conversation"))
             }
-            "/back" => {
-                match partner.take_back() {
-                    None => eprintln!("(nothing to take back)"),
-                    Some(text) if input.edits => {
-                        eprintln!("(taken back)");
+            "/back" => match own.take_back() {
+                None => Ok(String::from("nothing to take back")),
+                Some(text) => {
+                    own.tell_files();
+                    if input.edits {
                         again = text;
-                    }
-                    Some(text) => eprintln!("(taken back: {text})"),
+                        Ok(String::from("taken back"))
+                    } else { Ok(format!("taken back: {text}")) }
                 }
+            },
+            "/retry" => match own.take_back() {
+                None => Ok(String::from("there is no question yet")),
+                Some(text) => {
+                    own.ask(&text, input.edits);
+                    continue;
+                }
+            },
+            "/file" => {
+                let (path, question) = first_word(rest);
+                if path.is_empty() { Err(String::from("/file needs the path of a text file")) } else {
+                    match attached(&path) {
+                        Err(error) => Err(error),
+                        Ok(file) => {
+                            own.files.push(file);
+                            if question.is_empty() { own.tell_files(); } else { own.ask(question, input.edits); }
+                            continue;
+                        }
+                    }
+                }
+            }
+            "/image" => {
+                if rest.is_empty() { Err(String::from("/image needs the path of a picture")) } else {
+                    // The whole rest is the path, if there is such a file.
+                    let path = path_of(rest);
+                    own.partner.image(&if std::path::Path::new(&path).exists() { path } else { path_of(&first_word(rest).0) });
+                    continue;
+                }
+            }
+            "/think" => if LEVELS.contains(&rest) { own.partner.set("think", rest).map(|()| format!("thinking is {rest}")) } else { Err(format!("/think is {}", LEVELS.join(", "))) },
+            "/set" => own.set(rest),
+            "/system" => {
+                own.partner.system(if rest.is_empty() { None } else { Some(rest) });
+                Ok(String::from(if rest.is_empty() { "the model is told nothing before the conversation" } else { "the model is told that from now on" }))
+            }
+            "/stats" => match &own.last {
+                None => Ok(String::from("there is no answer yet")),
+                Some((figures, why)) => {
+                    eprint!("{}", figures.all());
+                    if let Some(why) = why { eprintln!("{}", safe(why, own.is_pale)); }
+                    continue;
+                }
+            },
+            // Through a pipe, such a line may well be meant as a text.
+            _ if !input.edits => {
+                own.ask(&text, false);
                 continue;
             }
-            other => if let Some(path) = other.strip_prefix("/image ") {
-                partner.image(path.trim());
-                continue;
-            },
-        }
-        // Ctrl+C ends the answer, not the program.
-        if input.edits { terminal::answers(true); }
-        partner.ask(&text);
-        if input.edits { terminal::answers(false); }
+            _ => {
+                let names: Vec<&str> = COMMANDS.iter().map(|own| own.0).collect();
+                Err(format!("{name} isn't a command. {} A space before it sends it as a text", aids::nearest(name, &names).map_or(String::from("/help shows all."), |own| format!("Did you mean {own}?"))))
+            }
+        };
+        match done { Ok(text) | Err(text) => eprintln!("({text})") }
     }
 }

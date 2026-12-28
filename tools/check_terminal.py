@@ -53,12 +53,17 @@ class Fake(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.end_headers()
         def say(end=None, **delta): self.wfile.write(b'data: ' + json.dumps(dict(choices=[dict(delta=delta, finish_reason=end)])).encode() + b'\n\n'); self.wfile.flush()
         try:
-            say(role='assistant', content=''); say(reasoning_content='hm \x1b[5m')
+            say(role='assistant', content='')
+            if text == 'numbers':
+                for own in (dict(total=31200, cache=300, processed=10600, time_ms=4000), dict(total=31200, cache=300, processed=31200, time_ms=14000)): self.wfile.write(b'data: ' + json.dumps(dict(choices=[dict(delta={}, finish_reason=None)], prompt_progress=own)).encode() + b'\n\n'); self.wfile.flush(); time.sleep(.1)
+            say(reasoning_content='hm \x1b[5m')
             if text == 'break': return
             if text == 'later': self.wfile.write(b'data: {"error": {"message": "too much"}}\n\n'); return
             if text == 'slow':
                 for i in range(600): say(content=f'tick{i} '); time.sleep(.05)
-            say(content='you said: '); say(content=text); say('length' if text == 'long' else 'stop'); self.wfile.write(b'data: [DONE]\n\n')
+            say(content='you said: '); say(content=text); say('length' if text == 'long' else 'stop')
+            if text == 'numbers': self.wfile.write(b'data: ' + json.dumps(dict(choices=[], timings=dict(cache_n=300, prompt_n=30900, prompt_ms=14100, predicted_n=412, predicted_ms=5000, draft_n=100, draft_n_accepted=71, thought_n=230, thought_ms=2800, waited_ms=0, context_n=262144, why_slow='Slow \x1b[31m start.'))).encode() + b'\n\n')
+            self.wfile.write(b'data: [DONE]\n\n')
         except OSError: asked.append('closed')
 server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Fake); threading.Thread(target=server.serve_forever, daemon=True).start()
 here = f'127.0.0.1:{server.server_port}'; chat = sys.argv[1:2] + ['chat', here]; os.environ.pop('RATTLENODE_API_KEY', None)
@@ -87,6 +92,23 @@ code, seen, same = lines([(PROMPT, b'slow\r'), (b'tick3', b'\x03'), (PROMPT, b'n
 check('Ctrl+C ends an answer, and what came stays', code == 0 and same and b'(stopped)' in seen and 'closed' in asked and bodies()[-1]['messages'][1]['content'].startswith('tick0 tick1 tick2 tick3') and b'tick99' not in seen, (code, same, asked, seen))
 code, seen, same = lines([(PROMPT, b'half a line'), (b'line', lambda p: p.send_signal(signal.SIGTERM))]); check('a signal gives the terminal back', code == -signal.SIGTERM and same and seen.endswith(b'\x1b[?2004l'), (code, same, seen))
 code, seen, same = lines([(PROMPT, b'plain\r'), (PROMPT, b'\x04')], TERM='dumb'); check('a terminal that knows no marks gets plain lines', code == 0 and questions() == ['plain'] and b'\x1b[J' not in seen, (code, asked, seen))
+# The commands.
+code, seen, same = lines([(PROMPT, b'numbers\r'), (PROMPT, b'/set numbers off\r'), (PROMPT, b'numbers\r'), (PROMPT, b'/stats\r'), (PROMPT, b'\x04')])
+line = '412 tokens   82 tokens/s   first word 14 s   under 1% known   drafts 71% right   chat 12% full'.encode()
+check('how far the prompt is read, the numbers of an answer, and why it was slow', code == 0 and same and seen.count(line) == 1 and '10,600 of 31,200 tokens   8.0 s left'.encode() in seen and b'31,200 of 31,200' not in seen
+    and seen.count(b'Slow \xe2\x90\x9b[31m start.') == 2 and b'230 tokens in 2.8 s' in seen and bodies()[0]['return_progress'] and re.search(rb'left\x1b\[0m\r\x1b\[K\x1b\[2mhm', seen), (code, same, seen))
+code, seen, same = lines([(PROMPT, b'numbers\r'), (PROMPT, b'\x04')], NO_COLOR='1'); check('no colors if they are not wanted', code == 0 and line in seen and b'\x1b[2m' not in seen and b'left' not in seen, (code, seen))
+with tempfile.TemporaryDirectory() as folder:
+    note, picture = f'{folder}/my note.txt', f'{folder}/p.png'; open(note, 'w').write('17 marbles'); open(picture, 'wb').write(b'\x89PNG\r\n\x1a\nab'); open(f'{folder}/raw', 'wb').write(b'\xff\x00\xfe')
+    code, seen, same = lines([(PROMPT, b'/fi\t' + folder.encode() + b'/my\thow many?\r'), (PROMPT, b'/file ' + folder.encode() + b'/raw\r'), (PROMPT, b'/image ' + folder.encode() + b'/p\t\r'), (PROMPT, b'/image ' + note.encode() + b'\r'), (PROMPT, b'see\r'),
+        (PROMPT, b'/retry\r'), (PROMPT, b'/back\r'), (PROMPT, b'\x15/set temp .5\r'), (PROMPT, b'/set top_k 40\r'), (PROMPT, b'/set tmp 1\r'), (PROMPT, b'/set temp x\r'), (PROMPT, b'/think off\r'), (PROMPT, b'/think lots\r'), (PROMPT, b'/system Be brief.\r'), (PROMPT, b'again\r'),
+        (PROMPT, b'/new\r'), (PROMPT, b'/system\r'), (PROMPT, b'/etc/fstab?\r'), (PROMPT, b'/retri\r'), (PROMPT, b'/r\t\r'), (PROMPT, b'/help\r'), (PROMPT, b'/s\t'), (b'/stats\r\n', b'\x15/quit\r')])
+    all_ = bodies(); shown = [dict(type='image_url', image_url=dict(url='data:image/png;base64,iVBORw0KGgphYg==')), dict(type='text', text='see')]
+    check('/file with the Tab key, and what is no text', len(all_) == 6 and all_[0]['messages'][0]['content'] == f'{note}:\n```\n17 marbles\n```\n\nhow many?' and b"raw isn't a text file" in seen, (len(all_), all_[:1], seen))
+    check('/image and /retry', len(all_) == 6 and all_[1]['messages'][-1]['content'] == shown == all_[2]['messages'][-1]['content'] and len(all_[1]['messages']) == len(all_[2]['messages']) == 3 and b"isn't a PNG or JPEG" in seen, all_[1:3])
+    check('/set, /think and /system', len(all_) == 6 and all_[3]['temperature'] == .5 and all_[3]['top_k'] == 40 and all_[3]['reasoning_effort'] == 'none' and all_[3]['messages'][0] == dict(role='system', content='Be brief.') and all_[3]['messages'][-1]['content'][1]['text'] == 'again'
+        and all(x in seen for x in (b'Did you mean temp?', b'(x is no value for temp)', b'(/think is off, low, medium, high, max)')), (all_[3:4], seen))
+    check('a path is no command, and a wrong command is told', code == 0 and same and len(all_) == 6 and all_[4]['messages'] == [dict(role='user', content='/etc/fstab?')] == all_[5]['messages'] and b"/retri isn't a command. Did you mean /retry?" in seen and b'/set   /system   /stats' in seen, (code, same, all_[4:], seen))
 # What the screen shows after changes in lines that wrap, against the text itself.
 for name, text, columns, high in (('a long line', 'abcdefghij' * 9, 20, 24), ('one that ends at the edge', 'x' * 38, 20, 24), ('wide characters', '\u6f22a' * 25, 21, 24), ('more than the screen has', ''.join(f'{i:03} ' for i in range(150)), 20, 8)):
     keys = [x.encode() for x in text] + [LEFT] * 30 + [b'-'] + [RIGHT] * 5 + [b'\x7f', b'\x1b[F', b'\r']

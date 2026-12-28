@@ -1,0 +1,119 @@
+//! The commands of a conversation in the terminal, and what the Tab key adds.
+
+/// The commands, what follows them, and what they do.
+pub const COMMANDS: [(&str, &str, &str); 12] = [
+    ("/help", "", "shows this"),
+    ("/file", "PATH [QUESTION]", "puts a text file before the question, or before the next one"),
+    ("/image", "PATH", "adds a picture to the next message"),
+    ("/retry", "", "answers the last question again"),
+    ("/back", "", "takes the last question and its answer back"),
+    ("/new", "", "begins another conversation"),
+    ("/think", "LEVEL", "how much it thinks: off, low, medium, high or max"),
+    ("/set", "NAME VALUE", "a setting for the next answers, such as `/set temp 0.7`, or `/set numbers off`, `short` or `all`"),
+    ("/system", "TEXT", "tells the model how to answer. Without a text, that is taken away"),
+    ("/stats", "", "all numbers of the last answer"),
+    ("/quit", "", "ends. Ctrl+D does too"),
+    ("/exit", "", "the same as /quit"),
+];
+pub const LEVELS: [&str; 5] = ["off", "low", "medium", "high", "max"];
+/// What `/set` changes, with the names of the flags. The number of tokens is `-n`.
+pub const SETTINGS: [&str; 25] = [
+    "temp", "top-k", "top-p", "min-p", "repeat-penalty", "repeat-last-n", "presence-penalty", "frequency-penalty", "dry-multiplier", "dry-base", "dry-allowed-length", "dry-penalty-last-n",
+    "xtc-probability", "xtc-threshold", "typical-p", "top-n-sigma", "dynatemp-range", "dynatemp-exponent", "adaptive-target", "adaptive-decay", "mirostat", "mirostat-tau", "mirostat-eta",
+    "max-tokens", "numbers",
+];
+
+pub fn help() -> String {
+    let mut out = String::new();
+    for (name, more, what) in &COMMANDS[..COMMANDS.len() - 1] { out.push_str(&format!("  {:<24}{what}\n", format!("{name} {more}"))); }
+    out.push_str("A line that ends with \\ goes on in the next. Tab completes commands and file names, and Ctrl+C stops an answer.\n");
+    out
+}
+
+/// The first word after a command, and what follows it. A path with spaces stands in quotes, or has a \ before each.
+pub fn first_word(text: &str) -> (String, &str) {
+    let text = text.trim_start();
+    for quote in ['"', '\''] {
+        if let Some(rest) = text.strip_prefix(quote) {
+            if let Some((word, rest)) = rest.split_once(quote) { return (String::from(word), rest.trim_start()); }
+        }
+    }
+    let (mut word, mut is_marked) = (String::new(), false);
+    for (at, letter) in text.char_indices() {
+        if is_marked { word.push(letter); is_marked = false; continue; }
+        if letter == '\\' { is_marked = true; continue; }
+        if letter.is_whitespace() { return (word, text[at..].trim_start()); }
+        word.push(letter);
+    }
+    (word, "")
+}
+
+/// A path as the user typed it, where `~` is the user's folder.
+pub fn path_of(word: &str) -> String {
+    match (word.strip_prefix("~/"), std::env::var("HOME")) { (Some(rest), Ok(home)) => format!("{home}/{rest}"), _ => String::from(word) }
+}
+
+/// The command that a message begins with, and the rest. Nothing if the message is a text: also `/etc/fstab` is one.
+pub fn command_of(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim_end();
+    let (name, rest) = text.split_once(|letter: char| letter.is_whitespace()).unwrap_or((text, ""));
+    let word = name.strip_prefix('/')?;
+    if !word.is_empty() && word.chars().all(|letter| letter.is_ascii_lowercase()) { Some((name, rest.trim())) } else { None }
+}
+
+/// What several words begin with alike.
+fn common(all: &[String]) -> String {
+    let Some(first) = all.first() else { return String::new() };
+    let mut end = first.len();
+    for other in &all[1..] {
+        let same = first.char_indices().zip(other.chars()).find(|((_, one), other)| one != other).map_or(first.len().min(other.len()), |((at, _), _)| at);
+        end = end.min(same);
+    }
+    String::from(&first[..end])
+}
+
+/// The names in a folder that begin like the path, as they are typed.
+#[unconfined]
+fn files(word: &str) -> Vec<String> {
+    let (folder, start) = match word.rfind('/') { Some(at) => (&word[..at + 1], &word[at + 1..]), None => ("", word) };
+    let Ok(entries) = std::fs::read_dir(if folder.is_empty() { String::from(".") } else { path_of(folder) }) else { return Vec::new() };
+    let mut out: Vec<String> = entries.filter_map(|entry| {
+        let entry = entry.ok()?;
+        let name = entry.file_name().into_string().ok()?;
+        if !name.starts_with(start) || (name.starts_with('.') && start.is_empty()) || name.chars().any(|letter| letter.is_control()) { return None; }
+        let is_folder = std::fs::metadata(entry.path()).is_ok_and(|own| own.is_dir());
+        Some(format!("{folder}{name}{}", if is_folder { "/" } else { "" }))
+    }).collect();
+    out.sort();
+    out
+}
+
+/// What the Tab key adds to a line, and all that would fit if that is nothing.
+#[unconfined]
+pub fn complete(before: &str) -> (String, Vec<String>) {
+    let Some((name, rest)) = before.split_once(' ') else {
+        if !before.starts_with('/') { return (String::new(), Vec::new()); }
+        return added(before, COMMANDS.iter().map(|own| String::from(own.0)).filter(|own| own.starts_with(before)).collect(), " ");
+    };
+    let of = |all: &[&str]| all.iter().map(|own| String::from(*own)).filter(|own| own.starts_with(rest)).collect::<Vec<String>>();
+    match name {
+        "/think" => added(rest, of(&LEVELS), ""),
+        "/set" if !rest.contains(' ') => added(rest, of(&SETTINGS), " "),
+        "/file" | "/image" => {
+            let (word, more) = first_word(rest);
+            // Behind the path, or within quotes, there is nothing to complete.
+            if !more.is_empty() || rest.starts_with(['"', '\'']) || (rest.ends_with(' ') && !rest.ends_with("\\ ")) { return (String::new(), Vec::new()); }
+            let (add, all) = added(&word, files(&word), " ");
+            let marked = if add.ends_with(' ') { format!("{} ", add[..add.len() - 1].replace(' ', "\\ ")) } else { add.replace(' ', "\\ ") };
+            (marked, all)
+        }
+        _ => (String::new(), Vec::new()),
+    }
+}
+
+fn added(typed: &str, all: Vec<String>, end: &str) -> (String, Vec<String>) {
+    let same = common(&all);
+    let more = String::from(same.get(typed.len()..).unwrap_or(""));
+    if all.len() == 1 { return (if same.ends_with('/') { more } else { more + end }, Vec::new()); }
+    if more.is_empty() { (more, all) } else { (more, Vec::new()) }
+}
