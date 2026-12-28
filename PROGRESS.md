@@ -1258,3 +1258,8 @@ Asked for by the owner. Branch `formats-2026-12-28`, with local `main` (`23585f2
 - **Learned:** NemoChonk needed `--cache-gib 0` for its check, since other programs left too little RAM. A rebuild in another worktree while a baseline uses its program can change the baseline, so its speeds were measured again.
 - **Muse Glimmer's drafter with the NVFP4 file** (`--draft model --draft-k 2`), one prompt, 300 tokens at temperature 0: the same text with and without it, 31.9 and 23.7 tok/s, 165 of 210 drafted tokens kept.
 - **Not checked:** the long check of 10,000 tokens (`tools/check_generation_muse.sh`) with the NVFP4 file.
+
+### Everything in `main`, and the documents checked against the code (2026-12-28)
+- **Asked for by the owner:** all finished work in `main`, all documents up to date. Every branch was compared with `main`. Only one finished feature was missing: Qwen4 reading ahead by default (`ahead-default-2026-12-27`), now merged. What stays out, and why, is under "Next step".
+- **Checked with Qwen4 on both cards:** `AHEAD_ONLY=1 tools/check_ahead.py` all ok: some time after a long task with tools the first token came after 0.23 instead of 9.30 s, and a message sent at once after it waited 19.34 instead of 18.14 s (one run). `tools/check_server.py` with `--draft model`: all checks pass.
+- **Documents:** two passes over the guides and the plans against the code found about 50 places that were out of date, all corrected. `docs/FEATURES.md` was counted again: 174 features are here, 18 partly, 107 missing. Its rows marked "Works" weren't tried again one by one.
