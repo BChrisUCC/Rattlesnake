@@ -196,10 +196,24 @@ impl Store {
         }
     }
 
+    /// Takes in an answer that isn't written yet, only if fewer than `most` background answers are currently running.
+    pub fn begin_if_under(&self, id: &str, body: String, background: bool, streams: bool, most: usize) -> Option<Arc<Entry>> {
+        let mut all = self.all.lock().unwrap();
+        let active = all.iter().filter(|own| own.background && !own.is_over()).count();
+        if background && active >= most { return None; }
+        let state = State { body, is_over: false, events: Vec::new(), link: None };
+        let entry = Arc::new(Entry { id: String::from(id), background, streams, own: AtomicUsize::new(0), cancelled: AtomicBool::new(false), state: Mutex::new(state), news: Condvar::new() });
+        all.push_back(entry.clone());
+        Some(entry)
+    }
+
     pub fn delete(&self, id: &str) -> bool {
         let mut all = self.all.lock().unwrap();
         let Some(at) = all.iter().position(|own| own.id == id) else { return false };
-        if let Some(gone) = all.remove(at) { gone.cancelled.store(true, Ordering::Relaxed); }
+        if let Some(gone) = all.remove(at) {
+            gone.cancelled.store(true, Ordering::Relaxed);
+            gone.news.notify_all();
+        }
         true
     }
 

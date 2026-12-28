@@ -202,6 +202,7 @@ impl NemoChonk {
         let known = sequence.early.is_some() && sequence.early == tokens.first().copied() && tokens.len() == 1 && !trace.watches();
         if !known { sequence.forget_early(&self.config, self.kept)?; }
         if sequence.tokens + tokens.len() > self.context {
+            self.hint = None;
             return Err(CardError::TooLong);
         }
         // A new text begins, or its answer goes on.
@@ -225,10 +226,15 @@ impl NemoChonk {
             }
         }
         for number in done..ends.len() {
-            if trace.stops() { return Err(CardError::Stopped); }
+            if trace.stops() {
+                self.hint = None;
+                return Err(CardError::Stopped);
+            }
             let (part, wanted) = part(number);
             self.batch(workers, sequence, part, wanted, next, trace)?;
         }
+        // Clear any unconsumed hint if overlap() handled every batch.
+        if done == ends.len() { self.hint = None; }
         // The answer needs the experts more.
         if self.lent { self.fit(sequence, end, false)?; }
         Ok(())
@@ -336,21 +342,30 @@ impl NemoChonk {
             let fixed = Fixed { goes_on: from > 0, ..fixed };
             run(&fixed, &mut self.blocks[from..to], from, &sequence.states[from..to], &mut self.scratch[near], room, counts, Some(&mut *workers), trace, 1, sequence.tokens, true)
         };
-        sequence.keep(config, self.kept, cut)?;
+        if let Err(err) = sequence.keep(config, self.kept, cut) {
+            let _ = end_scores(COMMON..PLACES, &self.scores, &mut self.made);
+            return Err(err);
+        }
         let first = FIRST.min(cut);
-        // From here on, `pieces` gives the states from before the token.
-        sequence.early = guess;
-        if let Some(guess) = guess { part(guess, 0, first, sequence, room, counts)?; }
-        end_scores(COMMON..PLACES, &self.scores, &mut self.made)?;
+        // Speculative pass: keep `sequence.early` cleared until the full early pass and stream read-back succeed.
+        sequence.early = None;
+        let guess_res = match guess {
+            Some(guess) => part(guess, 0, first, sequence, room, counts),
+            None => Ok(()),
+        };
+        let tail_res = end_scores(COMMON..PLACES, &self.scores, &mut self.made);
+        guess_res?;
+        tail_res?;
         let sure = next.first(&self.made, &mut self.likely);
         if sure != guess {
             sequence.forget_early(config, self.kept)?;
-            sequence.early = sure;
             if let Some(sure) = sure { part(sure, 0, first, sequence, room, counts)?; }
         }
-        if sure.is_none() { return Ok(()); }
-        part(sure.unwrap_or(0), first, cut, sequence, room, counts)?;
-        get_floats(&self.scratch[near].streams, config.hidden * config.streams, &mut sequence.streams, &mut room.bytes)
+        let Some(sure_tok) = sure else { return Ok(()) };
+        part(sure_tok, first, cut, sequence, room, counts)?;
+        get_floats(&self.scratch[near].streams, config.hidden * config.streams, &mut sequence.streams, &mut room.bytes)?;
+        sequence.early = Some(sure_tok);
+        Ok(())
     }
 
     /// The first block of the second card, if that card has all experts of its blocks.
@@ -364,7 +379,10 @@ impl NemoChonk {
     #[unconfined]
     fn both(&mut self, workers: &mut Workers, sequence: &mut NemoChonkSequence, cut: usize, hint: u32, next: Coming) -> Result<(), CardError> {
         let config = &self.config;
-        sequence.keep(config, self.kept, cut)?;
+        if let Err(err) = sequence.keep(config, self.kept, cut) {
+            let _ = end_scores(COMMON..PLACES, &self.scores, &mut self.made);
+            return Err(err);
+        }
         let before = sequence.tokens;
         sequence.tokens += 1;
         let (near, far) = (self.blocks[0].card, self.blocks[cut].card);
@@ -414,11 +432,11 @@ impl NemoChonk {
             }
         });
         self.counts.add(far_counts);
-        if read != NOTHING { sequence.early = Some(read); }
         let sure = sure?;
-        if sure.is_none() || sure != sequence.early { return sequence.forget_early(config, self.kept); }
+        if read == NOTHING || sure != Some(read) { return sequence.forget_early(config, self.kept); }
         let room = &mut self.rooms[0];
         get_floats(&self.scratch[near].streams, config.hidden * config.streams, &mut sequence.streams, &mut room.bytes)?;
+        sequence.early = Some(read);
         // How long a wrong token was worked on is up to chance. So only now, the right one's experts count for the slots, and the same text gets
         // the same slots each time.
         let mut taken = room.taken.chunks_exact(config.experts_used);
@@ -743,34 +761,39 @@ fn run_group(
     let lengths: Vec<usize> = sizes.iter().map(|&(n, _)| n).collect();
     for number in 0..many {
         s.turn_to(number);
-        put_floats(&mut s.streams, &room.held[number].streams, &mut room.bytes)?;
+        let sent = put_floats(&mut s.streams, &room.held[number].streams, &mut room.bytes);
         s.turn_to(number);
+        sent?;
     }
     for (at, block) in blocks.iter_mut().enumerate() {
         for (number, &(n, before)) in sizes.iter().enumerate() {
             s.turn_to(number);
-            block.input.mix(config, &s.streams, &s.x, n)?;
-            if let Work::Experts { before, routing, experts, .. } = &mut block.work {
-                before.mix(config, &s.streams, &s.early, n)?;
-                routing.choose(config, s, &experts.map, n)?;
-                let chosen = &mut room.held[number].chosen;
-                get_numbers(&s.experts, n * used, chosen, &mut room.bytes)?;
-                experts.note(chosen, used, fixed.learns, counts);
-            }
-            match (&block.memory, &states[at]) {
-                (Memory::Recurrent(layer), State::Recurrent { recent, memory }) => layer.run(config, s, recent, memory, n)?,
-                (Memory::Attention(layer), State::Attention { keys, values, indexer_keys }) => {
-                    layer.run(config, s, [keys, values, indexer_keys], fixed.kept, fixed.context, n, before)?
+            let step = (|| -> Result<(), CardError> {
+                block.input.mix(config, &s.streams, &s.x, n)?;
+                if let Work::Experts { before, routing, experts, .. } = &mut block.work {
+                    before.mix(config, &s.streams, &s.early, n)?;
+                    routing.choose(config, s, &experts.map, n)?;
+                    let chosen = &mut room.held[number].chosen;
+                    get_numbers(&s.experts, n * used, chosen, &mut room.bytes)?;
+                    experts.note(chosen, used, fixed.learns, counts);
                 }
-                _ => panic!("a block has another kind of state"),
-            }
-            block.output.add(config, &s.streams, &s.y, n)?;
-            if let Work::Dense { input, output, layer } = &mut block.work {
-                input.mix(config, &s.streams, &s.x, n)?;
-                layer.run(s, n)?;
-                output.add(config, &s.streams, &s.y, n)?;
-            }
+                match (&block.memory, &states[at]) {
+                    (Memory::Recurrent(layer), State::Recurrent { recent, memory }) => layer.run(config, s, recent, memory, n)?,
+                    (Memory::Attention(layer), State::Attention { keys, values, indexer_keys }) => {
+                        layer.run(config, s, [keys, values, indexer_keys], fixed.kept, fixed.context, n, before)?
+                    }
+                    _ => panic!("a block has another kind of state"),
+                }
+                block.output.add(config, &s.streams, &s.y, n)?;
+                if let Work::Dense { input, output, layer } = &mut block.work {
+                    input.mix(config, &s.streams, &s.x, n)?;
+                    layer.run(s, n)?;
+                    output.add(config, &s.streams, &s.y, n)?;
+                }
+                Ok(())
+            })();
             s.turn_to(number);
+            step?;
         }
         let Work::Experts { input, output, routing, experts, pool, .. } = &mut block.work else { continue };
         let pool = Own(config, pool);
@@ -786,12 +809,16 @@ fn run_group(
         drop(members);
         for (number, &n) in lengths.iter().enumerate() {
             s.turn_to(number);
-            input.mix(config, &s.streams, &s.x, n)?;
-            routing.shared.run(s, n)?;
-            s.group.sum(&room.held[number].sorted, &s.shares, &s.sum, n, used, config.latent, false)?;
-            routing.finish(config, s, n)?;
-            output.add(config, &s.streams, &s.y, n)?;
+            let step = (|| -> Result<(), CardError> {
+                input.mix(config, &s.streams, &s.x, n)?;
+                routing.shared.run(s, n)?;
+                s.group.sum(&room.held[number].sorted, &s.shares, &s.sum, n, used, config.latent, false)?;
+                routing.finish(config, s, n)?;
+                output.add(config, &s.streams, &s.y, n)?;
+                Ok(())
+            })();
             s.turn_to(number);
+            step?;
         }
         let n = lengths[many - 1];
         if fixed.learns && experts.move_in(moves(n, last), &pool, counts, &mut room.bytes)? { s.pending_move = true; }

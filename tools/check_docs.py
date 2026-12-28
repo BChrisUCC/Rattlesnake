@@ -95,6 +95,9 @@ def check_engine_crates(errors: list[str]) -> None:
         p.name for p in engine_dir.iterdir()
         if p.is_dir() and (p / "BUILD.bazel").is_file()
     )
+    if not crates:
+        fail(errors, "no engine crates found under engine/*/BUILD.bazel")
+        return
 
     project_text = (ROOT / "PROJECT.md").read_text(encoding="utf-8")
     parts_match = re.search(
@@ -105,6 +108,9 @@ def check_engine_crates(errors: list[str]) -> None:
     parts_section = parts_match.group(1) if parts_match else ""
 
     trust_text = (ROOT / "TRUST.md").read_text(encoding="utf-8")
+    if "## Trusted without proof" not in trust_text:
+        fail(errors, "TRUST.md is missing '## Trusted without proof' heading")
+        return
     trust_top = trust_text.split("## Trusted without proof", 1)[0]
 
     for crate in crates:

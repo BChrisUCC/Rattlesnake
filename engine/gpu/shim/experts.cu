@@ -24,7 +24,7 @@ __global__ void route(const float *scores, const uint32_t *map, uint32_t *chosen
     if (use_cache) {
         for (int e = tid; e < experts; e += 256) {
             float v = own[e];
-            cached[e] = isnan(v) ? 0.0f : (best == -INFINITY ? 0.0f : expf(v - best));
+            cached[e] = isnan(v) ? 0.0f : (best == -INFINITY ? 0.0f : (best == INFINITY ? (v == INFINITY ? 1.0f : 0.0f) : expf(v - best)));
         }
         __syncthreads();
     }
@@ -40,7 +40,7 @@ __global__ void route(const float *scores, const uint32_t *map, uint32_t *chosen
                 w = cached[e];
             } else {
                 float v = own[e];
-                w = isnan(v) ? 0.0f : (best == -INFINITY ? 0.0f : expf(v - best));
+                w = isnan(v) ? 0.0f : (best == -INFINITY ? 0.0f : (best == INFINITY ? (v == INFINITY ? 1.0f : 0.0f) : expf(v - best)));
             }
             uint64_t code = (uint64_t)__float_as_uint(w) << 32 | (uint32_t)(experts - e);
             if (code < last && code > mine) mine = code;
@@ -414,10 +414,10 @@ __global__ void outer_q80(const uint8_t *__restrict__ downs, const uint32_t *__r
     int first = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * ROWS, lane = threadIdx.x % 32, many = min(rows - first, ROWS), groups = blocks * 4;
     if (many <= 0) return;
     size_t size = (size_t)blocks * 34;
-    const uint8_t *own = downs + ((size_t)slot * rows + first) * size;
-    const float4 *in = (const float4 *)(x + (size_t)blockIdx.y * blocks * 32);
-    int shift = (uintptr_t)(own + (lane >> 2) * 34 + 2) & 7;
     bool there = slot < (uint32_t)room;
+    const uint8_t *own = there ? downs + ((size_t)slot * rows + first) * size : nullptr;
+    const float4 *in = (const float4 *)(x + (size_t)blockIdx.y * blocks * 32);
+    int shift = there ? ((uintptr_t)(own + (lane >> 2) * 34 + 2) & 7) : 0;
     float sums[ROWS] = {}, by = shares[blockIdx.y];
     if (there) for (int start = lane; start < groups; start += 32 * AHEAD) {
         float4 a[AHEAD], b[AHEAD];
@@ -549,7 +549,7 @@ uint32_t shim_gate_share(const Allocation *scores, const Allocation *shares, uin
 // `gates` and `ups` have the same shape and format, and lie in one allocation. Each has `room` experts, one after another.
 uint32_t shim_inner(const Allocation *weights, const Packed *gates, const Packed *ups, uint32_t room, const Allocation *slots,
                     const Allocation *x, const Allocation *out, uint32_t n, uint32_t used) {
-    if (gates->format != ups->format) return cudaErrorInvalidValue;
+    if (gates->format != ups->format || gates->block_len != ups->block_len || gates->block_size != ups->block_size || gates->blocks != ups->blocks || gates->rows != ups->rows) return cudaErrorInvalidValue;
     START(weights)
 #define RUN(Format) (start_inner<Format, true>(weights, gates, ups, room, slots, x, out, n, used), cudaGetLastError())
     FOR_FORMAT(gates->format, gates->block_len, gates->block_size, RUN)

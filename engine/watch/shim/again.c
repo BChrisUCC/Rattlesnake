@@ -105,7 +105,8 @@ int32_t watch_run(const uint8_t *words, size_t len, const uint8_t *variables, si
         while (ends[0].fd >= 0 || ends[1].fd >= 0) {
             int64_t left = end - now_ms();
             if (left <= 0) { is_late = 1; break; }
-            if (poll(ends, 2, (int)left) < 0 && errno != EINTR) break;
+            int wait_ms = left > 2147483647 ? 2147483647 : (int)left;
+            if (poll(ends, 2, wait_ms) < 0 && errno != EINTR) break;
             for (int i = 0; i < 2; i++) {
                 if (ends[i].fd < 0 || !ends[i].revents) continue;
                 size_t free_bytes = room[i] - (size_t)sizes[i];

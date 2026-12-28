@@ -13,7 +13,7 @@ fail() { printf 'Not installed: %s\n' "$*" >&2; exit 1; }
 links() {
     data=${XDG_DATA_HOME:-$HOME/.local/share}
     printf '%s\n' "$bin/rattlesnake" "$bin/rattlenode"
-    printf '%s\n' "$data/bash-completion/completions/rattlesnake" "${XDG_CONFIG_HOME:-$HOME/.config}/fish/completions/rattlesnake.fish"
+    printf '%s\n' "$data/bash-completion/completions/rattlesnake" "${XDG_CONFIG_HOME:-$HOME/.config}/fish/completions/rattlesnake.fish" "$data/zsh/site-functions/_rattlesnake"
 }
 is_ours() { [ -L "$1" ] && case $(readlink "$1") in "$own"/*) true ;; *) false ;; esac; }
 
@@ -28,7 +28,7 @@ case ${1:-} in
     [ -L "$own/before" ] && [ -x "$own/before/rattlenode" ] || fail "there is no version before."
     now=$(readlink "$own/current") before=$(readlink "$own/before")
     ln -sfn "$before" "$own/current"; ln -sfn "$now" "$own/before"
-    say "This is $("$bin/rattlesnake" version) now."
+    say "This is $("$own/current/rattlenode" version) now."
     exit 0 ;;
 -*) fail "it takes a file, --back or --remove." ;;
 esac
@@ -43,7 +43,9 @@ esac
 command -v xz >/dev/null || fail "the program xz is missing (package xz-utils or xz)."
 if [ -r /proc/driver/nvidia/version ]; then say "Linux, processor and NVIDIA driver are fine."; else say "Linux and processor are fine. No NVIDIA driver is loaded: without it, models run on the processor alone, which is slow."; fi
 
-work=$(mktemp -d); trap 'rm -rf "$work"' EXIT INT TERM
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT; trap 'rm -rf "$work"; exit 130' INT TERM
+skip_checksum=0
+if [ "${1:-}" = "--skip-checksum" ]; then skip_checksum=1; shift; fi
 if [ $# -gt 0 ]; then
     [ -f "$1" ] || fail "there is no file $1."
     file=$1 sums=$(dirname "$1")/SHA256SUMS
@@ -58,7 +60,11 @@ if [ -f "$sums" ]; then
     want=$(sed -n "s/^\([0-9a-f]\{64\}\)  $NAME\$/\1/p" "$sums") have=$(sha256sum < "$file" | cut -d' ' -f1)
     [ -n "$want" ] && [ "$want" = "$have" ] || fail "the archive's checksum is wrong. It may be damaged, so load it again."
     say "The checksum is right."
-else say "There is no SHA256SUMS beside the archive, so it isn't compared."; fi
+elif [ "$skip_checksum" = 1 ]; then
+    say "Skipping SHA256SUMS comparison (--skip-checksum)."
+else
+    fail "there is no SHA256SUMS beside the archive (pass --skip-checksum to install without verifying)."
+fi
 
 mkdir -p "$work/new" "$own" "$bin"
 tar -xJf "$file" -C "$work/new" --no-same-owner --strip-components=1 || fail "the archive can't be unpacked."
@@ -67,7 +73,7 @@ version=$("$work/new/rattlesnake" version) || fail "the program doesn't start on
 number=$(printf '%s' "$version" | cut -d' ' -f2 | tr -cd '0-9A-Za-z.-')
 # A folder of its own for each build, so that a running server keeps its files.
 folder=$own/$number-$(sha256sum < "$work/new/rattlenode" | cut -c1-8)
-if [ ! -d "$folder" ]; then rm -rf "$folder.new"; cp -R "$work/new" "$folder.new"; mv "$folder.new" "$folder"; fi
+if [ ! -d "$folder" ]; then staging="$folder.new.$$"; rm -rf "$staging"; cp -R "$work/new" "$staging"; mv "$staging" "$folder"; fi
 now=$(readlink "$own/current" 2>/dev/null || true)
 if [ -n "$now" ] && [ "$now" != "$folder" ]; then ln -sfn "$now" "$own/before"; fi
 ln -sfn "$folder" "$own/current"
@@ -83,5 +89,6 @@ put "$own/current/rattlenode" "$bin/rattlesnake"
 put "$own/current/rattlenode" "$bin/rattlenode"
 put "$own/current/completions/rattlesnake.bash" "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/rattlesnake"
 put "$own/current/completions/rattlesnake.fish" "${XDG_CONFIG_HOME:-$HOME/.config}/fish/completions/rattlesnake.fish"
+put "$own/current/completions/rattlesnake.zsh" "${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions/_rattlesnake"
 say "Installed: $version, in $own."
 case :$PATH: in *":$bin:"*) say "Start with:  rattlesnake" ;; *) say "Start with:  $bin/rattlesnake" "$bin isn't in PATH yet. Most Linux versions add it at the next login." ;; esac

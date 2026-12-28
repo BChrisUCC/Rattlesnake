@@ -35,14 +35,11 @@ fn block_of(name: &str) -> Option<(usize, &str)> {
 }
 
 /// A setting that has one number for all blocks, or one for each.
-fn for_block(file: &Gguf, key: &str, block: usize) -> u64 {
+fn for_block(file: &Gguf, key: &str, block: usize) -> Option<u64> {
     if let Some(number) = file.number(key.as_bytes()) {
-        return number;
+        return Some(number);
     }
-    match file.words(key.as_bytes()) {
-        Some(words) => words.get(block).copied().unwrap_or(0) as u64,
-        None => 0,
-    }
+    file.words(key.as_bytes()).and_then(|words| words.get(block).copied().map(|w| w as u64))
 }
 
 /// `None` if the files don't describe a mixture of experts as both target models do.
@@ -99,14 +96,18 @@ pub fn needs(headers: &[&Gguf], context: u64) -> Option<Needs> {
             let size = number("ssm.state_size")?;
             let inner = number("ssm.inner_size")?;
             let channels = headers.iter().find_map(|header| header.tensor(format!("blk.{block}.ssm_conv1d.weight").as_bytes()))?;
-            own.state = inner * size * 4 + (channels.shape[0] - 1) * channels.shape[1] * 4;
+            let mat = inner.checked_mul(size)?.checked_mul(4)?;
+            let conv = channels.shape[0].checked_sub(1)?.checked_mul(channels.shape[1])?.checked_mul(4)?;
+            own.state = mat.checked_add(conv)?;
         } else {
             // Default KV cache format is F32 (4 bytes per element); arrange.rt overrides when KV types differ.
-            let heads = for_block(first, &key("attention.head_count_kv"), block);
-            let wide = number("attention.key_length")? + number("attention.value_length")?;
+            let heads = for_block(first, &key("attention.head_count_kv"), block)?;
+            let wide = number("attention.key_length")?.checked_add(number("attention.value_length")?)?;
             let indexer = number("attention.indexer.key_length").unwrap_or(0);
-            let group = for_block(first, &key("attention.compress_ratios"), block).max(1);
-            own.state = context * heads * wide * 4 + context.div_ceil(group) * indexer * 4;
+            let group = for_block(first, &key("attention.compress_ratios"), block).unwrap_or(1).max(1);
+            let kv = context.checked_mul(heads)?.checked_mul(wide)?.checked_mul(4)?;
+            let idx = context.div_ceil(group).checked_mul(indexer)?.checked_mul(4)?;
+            own.state = kv.checked_add(idx)?;
         }
     }
     Some(needs)

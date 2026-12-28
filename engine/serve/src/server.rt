@@ -173,9 +173,15 @@ fn crossing(origin: &str) -> String { format!("Access-Control-Allow-Origin: {ori
 /// What a browser asks before such a page may send its request: the methods and the headers. `*` doesn't stand for `Authorization`.
 const PREFLIGHT: &str = "Access-Control-Allow-Methods: GET, POST, DELETE\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Api-Key, Anthropic-Version, Anthropic-Beta, *\r\nAccess-Control-Max-Age: 600\r\n";
 
-/// Whether two texts are the same. The time it takes doesn't tell where they differ.
+/// Whether two texts are the same. The time it takes doesn't tell where they differ or their lengths.
 fn is_same(one: &[u8], other: &[u8]) -> bool {
-    one.len() == other.len() && one.iter().zip(other).fold(0u8, |all, (a, b)| all | (a ^ b)) == 0
+    let mut diff = one.len() ^ other.len();
+    for i in 0..one.len().max(other.len()) {
+        let a = one.get(i).copied().unwrap_or(0);
+        let b = other.get(i).copied().unwrap_or(0);
+        diff |= (a ^ b) as usize;
+    }
+    diff == 0
 }
 
 /// Takes connections until the program ends.
@@ -1277,12 +1283,11 @@ fn numbered_as(shared: &Shared, kind: &str) -> (String, Duration) {
 fn answer(stream: &mut Client, shared: &Arc<Shared>, jobs: &Sender<Work>, ask: Ask, sent: Sent) -> std::io::Result<()> {
     let (id, now) = numbered_now(shared, ask.form);
     if !ask.keeps.background { return write(Goes::Client(stream), shared, jobs, ask, id, now, sent); }
-    if shared.stored.counts().1 >= MOST_BACKGROUND {
-        return respond_with(stream, 503, "application/json", "", &shared.retry(), &failure(ask.form, &format!("{MOST_BACKGROUND} answers are being written in the background already"), true));
-    }
     let body = Story::new(&id, now.as_secs(), &quoted(&shared.speaker.name), &ask.repeats).whole("queued", "null", "null");
     let streams = ask.streams;
-    let entry = shared.stored.begin(&id, body.clone(), true, streams);
+    let Some(entry) = shared.stored.begin_if_under(&id, body.clone(), true, streams, MOST_BACKGROUND) else {
+        return respond_with(stream, 503, "application/json", "", &shared.retry(), &failure(ask.form, &format!("{MOST_BACKGROUND} answers are being written in the background already"), true));
+    };
     let (own_shared, own_jobs, own_entry, own_id) = (shared.clone(), jobs.clone(), entry.clone(), id.clone());
     let begun = std::thread::Builder::new().spawn(move || { let _ = write(Goes::Kept(&own_entry), &own_shared, &own_jobs, ask, own_id, now, sent); });
     if begun.is_err() {
@@ -1533,7 +1538,9 @@ fn one(
                 if let Some(all) = &mut teller.tokens { all.push(token); }
                 if ask.shows_tokens && !ask.streams { own_tokens.push(token); }
                 if let Some(chance) = &chance { worth += chance.own.max(-9999.0); }
-                let is_thought = output.is_thinking() && token != shared.speaker.closes;
+                let is_thought = output.is_thinking()
+                    && token != shared.speaker.closes
+                    && (shared.speaker.family != crate::Family::MuseGlimmer || (token != shared.speaker.tool_open && token != shared.speaker.opens));
                 if is_thought {
                     thoughts += 1;
                     teller.figures.thoughts += 1;
@@ -1626,10 +1633,14 @@ fn one(
     if let Some(follows) = ask.follows.as_ref().filter(|_| ahead::is_on() && ask.wishes.reuses && ask.tries == 1) {
         // After a call, the next message is its result, and the thoughts stay.
         if end == End::Finished && is_timed && !saw_tool_call && output.stopped.is_none() {
-            let (follows, speaker, jobs, wishes) = (follows.clone(), shared.speaker.clone(), jobs.clone(), ask.wishes);
-            // By itself, so that the client doesn't wait for it.
+            let (follows, speaker, jobs, wishes, ending) = (follows.clone(), shared.speaker.clone(), jobs.clone(), ask.wishes, shared.ending.clone());
+            // By itself, so that the client doesn't wait for it. Skip queueing if shutdown started.
             let _ = std::thread::Builder::new().spawn(move || {
-                if let Some(ahead) = follows.after(&speaker, &said, &wishes) { let _ = jobs.send(Work::Ahead(ahead)); }
+                if let Some(ahead) = follows.after(&speaker, &said, &wishes) {
+                    if !ending.load(Ordering::SeqCst) {
+                        let _ = jobs.send(Work::Ahead(ahead));
+                    }
+                }
             });
         }
     }
@@ -1642,11 +1653,11 @@ fn one(
     let stop = output.stopped.as_ref().map_or(String::from("null"), |stop| quoted(stop));
     let reason = match (ask.form, output.stopped.is_some(), saw_tool_call, output.tool_limit_reached, end) {
         (Form::Messages, true, _, _, _) => "stop_sequence",
-        (Form::Messages, _, true, _, End::Finished) | (Form::Messages, _, true, true, _) => "tool_use",
+        (Form::Messages, _, true, _, End::Finished | End::Token(_)) | (Form::Messages, _, true, true, _) => "tool_use",
         (Form::Messages, _, _, _, End::Finished | End::Token(_)) => "end_turn",
         (Form::Messages, _, _, _, _) => "max_tokens",
         (_, true, _, _, _) => "stop",
-        (Form::Chat | Form::Responses, _, true, _, End::Finished) | (Form::Chat | Form::Responses, _, true, true, _) => "tool_calls",
+        (Form::Chat | Form::Responses, _, true, _, End::Finished | End::Token(_)) | (Form::Chat | Form::Responses, _, true, true, _) => "tool_calls",
         (_, _, _, _, End::Finished | End::Token(_)) => "stop",
         _ => "length",
     };
@@ -1750,7 +1761,7 @@ fn one(
                 blocks.push(format!("{{\"type\":\"text\",\"text\":{}}}", quoted(&text)));
             }
             for c in &tool_calls {
-                let args = if c.arguments.is_empty() { "{}" } else { &c.arguments };
+                let args = if !c.arguments.is_empty() && json::parse(c.arguments.as_bytes()).is_some() { c.arguments.as_str() } else { "{}" };
                 blocks.push(format!("{{\"type\":\"tool_use\",\"id\":{},\"name\":{},\"input\":{}}}", quoted(&c.id), quoted(&c.name), args));
             }
             blocks.join(",")

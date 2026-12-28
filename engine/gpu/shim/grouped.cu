@@ -704,7 +704,7 @@ extern "C" {
 uint32_t shim_grouped_inner(const Allocation *weights, const Packed *gates, const Packed *ups, uint32_t room, const Allocation *tiles, uint32_t first,
                             uint32_t n64, uint32_t n32, uint32_t n16, uint32_t n8, const Allocation *tokens, const Allocation *x, const Allocation *out,
                             uint32_t n, uint32_t uses) {
-    REFUSE_IF(gates->format != ups->format || gates->block_len != ups->block_len || gates->block_size != ups->block_size)
+    REFUSE_IF(gates->format != ups->format || gates->block_len != ups->block_len || gates->block_size != ups->block_size || gates->blocks != ups->blocks || gates->rows != ups->rows)
     START(weights)
     return inner(weights, place<uint8_t>(weights, gates->at), ups, room, {(const Tile *)tiles->address + first, {n64, n32, n16, n8}}, tokens, x, out, n, uses);
 }

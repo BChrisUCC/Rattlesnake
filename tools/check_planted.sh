@@ -11,7 +11,7 @@ plant() { # NAME CRATE FILE OLD NEW
   python3 - "$planted/$1/src/$3" "$4" "$5" <<'P'
 import sys
 path, old, new = sys.argv[1:]; text = open(path).read()
-assert text.count(old) >= 1, f'not found: {old}'
+assert text.count(old) == 1, f'expected exactly 1 match for: {old}'
 open(path, 'w').write(text.replace(old, new, 1))
 P
   names+=("$1:$2")
@@ -46,6 +46,10 @@ plant pictures_too_many_pixels  pictures lib.rt     'Some(count) if count <= mos
 plant pictures_text_of_padding  pictures base64.rt  'while padding < 2 && end > 0 &&' 'while padding < 2 &&'
 plant template_find_past_end template  chars.rt   'if bytes.len() - at < what.len() {' 'if bytes.len() < what.len() {'
 plant template_bad_count     template  numbers.rt 'if number > 0 { number as usize }' 'if number != 0 { number as usize }'
+if [ "${#names[@]}" -eq 0 ]; then
+  echo "FAILED: no planted bugs matched crate filter '${only}'" >&2
+  exit 1
+fi
 targets=(); for name in "${names[@]}"; do targets+=("//$planted/$name"); done
 ref/bin/bazel build --keep_going --jobs=${JOBS:-4} --distdir="$PWD/ref/distdir" --disk_cache="$HOME/.cache/rattle-disk" \
   --color=no --curses=no "${targets[@]}" > logs/planted.log 2>&1 || true

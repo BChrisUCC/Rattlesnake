@@ -113,6 +113,8 @@ def parse_rt_externs():
                     if ty not in RATTLE_TO_C:
                         raise ValueError(f'Unknown Rattle FFI type {ty!r} in {path}:{name}')
                     c_params.extend(RATTLE_TO_C[ty])
+                if name in decls:
+                    raise ValueError(f'Duplicate Rattle FFI declaration {name!r} in {path}')
                 decls[name] = (ret, c_params, os.path.relpath(path, ROOT))
     return decls
 
@@ -120,6 +122,9 @@ def parse_rt_externs():
 def main():
     cu = parse_cu_externs()
     rt = parse_rt_externs()
+    if not rt:
+        print('FAILED: no Rattle FFI declarations found')
+        sys.exit(1)
     errors = 0
     for name, (rt_ret, rt_params, rt_file) in sorted(rt.items()):
         if name not in cu:
@@ -127,7 +132,7 @@ def main():
             errors += 1
             continue
         cu_ret, cu_params, cu_file = cu[name]
-        expected_ret = {'u32': 'uint32_t'}.get(rt_ret, rt_ret)
+        expected_ret = RATTLE_TO_C.get(rt_ret, [rt_ret])[0]
         if cu_ret != expected_ret:
             print(f'ERROR: {name} return type mismatch: {rt_file} has {rt_ret}, {cu_file} has {cu_ret}')
             errors += 1

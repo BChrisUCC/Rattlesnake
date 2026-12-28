@@ -23,7 +23,7 @@
   before it allocates, and names any unsupported quant type. Parsers get proofs and fuzzing.
 - **Chat input and tool payloads are untrusted text.** They must never turn into control tokens. Qwen4's official encoder and
   NemoChonk's Tekken encoder separate control tokens from data, and Muse Glimmer's format breaks up `<|` in them as its template does; the names of declared tools and in `tool_choice` are restricted to `[A-Za-z0-9_.-]{1,128}` and
-  duplicates are rejected (names in earlier calls aren't checked, and are written as data); tool declarations, tool arguments, and tool results are parsed through the AnTT-proven
+  duplicates are rejected (names in earlier assistant calls are checked with the same rule too); tool declarations, tool arguments, and tool results are parsed through the AnTT-proven
   `engine/json` parser (nesting cap 64) and serialized as data text rather than control tokens.
   Schemas, patterns, GBNF grammars and structural tags are compiled through the AnTT-proven `engine/grammar` crate with hard caps
   (depth 96, 32,768 nodes, stack 256, 512 cursors, 512 branches; patterns nest at most 32 deep and repeat at most 2,000 times; a grammar
@@ -79,7 +79,7 @@
   number each time, and requests only to this server, and pictures only from the browser's own memory (`blob:`), for those that the user added. It writes all it gets as text, never as HTML, and keeps the key only in its own memory.
   Chats are stored unencrypted in the browser (IndexedDB). Another program that later uses the same address and port could read them. Temporary chats are never stored. `/numbers` and `/experts` have no text of a request.
 - **Logs:** `--log-file` has no prompts, answers or keys. `--log-prompts` (off by default, with a warning at the start) has all prompts and answers as plain text. The server's own keys are
-  replaced in it, but other secrets that somebody writes into a prompt aren't. Both files get mode 0600.
+  replaced in it (including JSON-escaped `\/` forms), but other secrets that somebody writes into a prompt aren't. Both files get mode 0600.
 - **The report of a crash** (mode 0600) has the flags without the texts among them, the names of the model files, the cards, the memory and the last 50 lines of the log. The message of a panic is cut before a
   value that it would print. Nothing sends it anywhere.
 - **Foreign code:** CUDA and the C shim can break every guarantee. All lengths, alignments and budgets are checked in

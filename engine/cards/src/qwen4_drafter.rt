@@ -305,31 +305,44 @@ impl Drafter {
         if n > 1 { layers::copy_part(&with.s.streams, ((n - 1) * wide) as u64, &with.s.streams, 0, wide as u64)?; }
         let State::Attention { sums, .. } = &past.state else { return Err(CardError::Place("the drafter's state")) };
         let mut right = 1.0f32;
-        for step in 0..most.min(REDO - 1) {
-            if step > 0 {
-                // It goes on from its own guess, and forgets it later.
-                if step == 1 { past.sums.copy_from(sums)?; }
-                layers::copy_part(&with.s.streams, 0, &past.hidden, 0, wide as u64)?;
-                let number = past.next - past.first + step - 1;
-                self.run(&past.state, &past.hidden, 0, &out[step - 1..], number, past.next + step - 1, with)?;
+        let mut saved_sums = false;
+        let run_steps = (|| -> Result<(), CardError> {
+            for step in 0..most.min(REDO - 1) {
+                if step > 0 {
+                    // It goes on from its own guess, and forgets it later.
+                    if step == 1 {
+                        past.sums.copy_from(sums)?;
+                        saved_sums = true;
+                    }
+                    layers::copy_part(&with.s.streams, 0, &past.hidden, 0, wide as u64)?;
+                    let number = past.next - past.first + step - 1;
+                    self.run(&past.state, &past.hidden, 0, &out[step - 1..], number, past.next + step - 1, with)?;
+                }
+                self.last.run(with.config, with.s, 1, false)?;
+                if self.rare > RARE || !first_scores(output, &with.s.x, vocabulary, COMMON, scores, &mut self.guessed)? {
+                    self.guessed.clear();
+                    add_scores(output, &with.s.x, 1, 1, with.config.hidden, vocabulary, scores, &mut self.guessed, &mut with.room.bytes)?;
+                }
+                likeliest(&self.guessed, CHOICES, &mut self.best);
+                let Some(&(token, top)) = self.best.iter().max_by(|a, b| a.1.total_cmp(&b.1)) else { break };
+                if !top.is_finite() { break; }
+                let chance = 1.0 / self.best.iter().map(|&(_, score)| (score - top).exp()).sum::<f32>();
+                let drawn = self.coming.as_ref().and_then(|coming| coming.guess(step, &self.best));
+                let (token, chance) = drawn.unwrap_or((token, chance));
+                out.push(token);
+                chances.push(chance);
+                right *= chance;
+                if right < LEAST { break; }
             }
-            self.last.run(with.config, with.s, 1, false)?;
-            if self.rare > RARE || !first_scores(output, &with.s.x, vocabulary, COMMON, scores, &mut self.guessed)? {
-                self.guessed.clear();
-                add_scores(output, &with.s.x, 1, 1, with.config.hidden, vocabulary, scores, &mut self.guessed, &mut with.room.bytes)?;
-            }
-            likeliest(&self.guessed, CHOICES, &mut self.best);
-            let Some(&(token, top)) = self.best.iter().max_by(|a, b| a.1.total_cmp(&b.1)) else { break };
-            if !top.is_finite() { break; }
-            let chance = 1.0 / self.best.iter().map(|&(_, score)| (score - top).exp()).sum::<f32>();
-            let drawn = self.coming.as_ref().and_then(|coming| coming.guess(step, &self.best));
-            let (token, chance) = drawn.unwrap_or((token, chance));
-            out.push(token);
-            chances.push(chance);
-            right *= chance;
-            if right < LEAST { break; }
+            Ok(())
+        })();
+        if saved_sums {
+            let restored = sums.copy_from(&past.sums);
+            run_steps?;
+            restored?;
+        } else {
+            run_steps?;
         }
-        if out.len() > 1 { sums.copy_from(&past.sums)?; }
         Ok(())
     }
 }

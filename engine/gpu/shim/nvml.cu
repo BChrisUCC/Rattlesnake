@@ -49,7 +49,10 @@ static bool handle(int device, nvmlDevice_t *it) {
     if (device < 0 || device >= CARDS || !library().works) return false;
     if (!found[device]) {
         char bus[32];
-        if (cudaDeviceGetPCIBusId(bus, sizeof bus, device) != cudaSuccess) return false;
+        if (cudaDeviceGetPCIBusId(bus, sizeof bus, device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
         if (library().by_bus(bus, &handles[device]) != NVML_SUCCESS) return false;
         found[device] = true;
     }

@@ -1,11 +1,12 @@
 // ---- connecting apps. The texts are those of `setup` (engine/aids/src/setup.rt), with this server's address and model, and tools/check_page.py compares them.
 const KEYNAME = 'RATTLENODE_API_KEY';
+const sh = (value) => /^[A-Za-z0-9._\/:@-]+$/.test(value) ? value : `'${String(value).replace(/'/g, "'\\''")}'`;
 /** What `setup` prints for a program. `most` is the longest text, if it is known. No text ever has the key itself. */
 const SETUP = {
   'claude-code': (root, name, hasKey, most) => `# In the shell before \`claude\`, or as "env" in ~/.claude/settings.json (there write the key itself).
-export ANTHROPIC_BASE_URL=${root}
+export ANTHROPIC_BASE_URL=${sh(root)}
 export ANTHROPIC_AUTH_TOKEN=${hasKey ? `"$${KEYNAME}"` : 'none'}
-${['ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL'].map(own => `export ${own}=${name}\n`).join('')}export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+${['ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL'].map(own => `export ${own}=${sh(name)}\n`).join('')}export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 # Leaves out fields that only Anthropic's own service takes.
 export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1
 # Leaves out a line at the start of the prompt that differs between chats, so that a new chat needn't read the system prompt again.

@@ -732,13 +732,14 @@ uint32_t shim_multiply(const Allocation *weights, const Packed *it, const Alloca
         if (count == 1 && !wide) {
             static int cc[8];
             int dev = weights->device;
-            if (dev >= 0 && dev < 8 && !cc[dev]) {
+            if (dev >= 0 && dev < 8 && !__atomic_load_n(&cc[dev], __ATOMIC_RELAXED)) {
                 int maj = 0, min = 0;
-                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-                cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
-                cc[dev] = maj * 10 + min;
+                if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess
+                    && cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+                    __atomic_store_n(&cc[dev], maj * 10 + min, __ATOMIC_RELAXED);
+                }
             }
-            if (dev >= 0 && dev < 8 && cc[dev] < 70) {
+            if (dev >= 0 && dev < 8 && __atomic_load_n(&cc[dev], __ATOMIC_RELAXED) > 0 && __atomic_load_n(&cc[dev], __ATOMIC_RELAXED) < 70) {
                 if (it->rows >= 6000) {
                     multiply_q6k_decode<4, 8><<<((it->rows + 7) / 8 + 3) / 4, 128>>>(w, it->blocks, it->rows, in, out);
                 } else {

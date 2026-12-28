@@ -61,6 +61,8 @@ int32_t others_start(const uint8_t *words, size_t size) {
         word += strlen(word) + 1;
     }
     int nothing = open("/dev/null", O_RDWR | O_CLOEXEC);
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    if (max_fd < 3 || max_fd > 65536) max_fd = 1024;
     pid_t parent = getpid(), process = nothing < 0 ? -1 : fork();
     if (process == 0) {
         /* Between fork and exec only what is safe in a program with several threads. */
@@ -68,6 +70,7 @@ int32_t others_start(const uint8_t *words, size_t size) {
         if (getppid() != parent) _exit(127);
         dup2(nothing, 0);
         dup2(nothing, 1);
+        for (int fd = 3; fd < (int)max_fd; fd++) close(fd);
         signal(SIGPIPE, SIG_DFL);
         signal(SIGINT, SIG_DFL);
         execvp(arguments[0], arguments);

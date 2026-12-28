@@ -159,7 +159,10 @@ impl Model {
     #[unconfined]
     pub fn vectors(&mut self, texts: &[&[u32]], see: &mut dyn FnMut(&[f32])) -> Result<Vec<Vec<f32>>, Error> {
         let mut rows = self.last_rows(texts, see)?;
-        for row in &mut rows { l2_normalize(row, 1e-12); }
+        for row in &mut rows {
+            l2_normalize(row, 1e-12);
+            if row.iter().any(|v| !v.is_finite()) { return Err(Error::Model("non-finite embedding vector")); }
+        }
         Ok(rows)
     }
 
@@ -168,11 +171,14 @@ impl Model {
     pub fn scores(&mut self, asks: &[&[u32]]) -> Result<Vec<f32>, Error> {
         let rows = self.last_rows(asks, &mut |_| ())?;
         let Some(judge) = &self.judge else { return Err(Error::Model("not a reranker")) };
-        Ok(rows.iter().map(|row| {
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
             let mut both = [product(row, &judge[..self.width]), product(row, &judge[self.width..])];
             softmax(&mut both);
-            both[0]
-        }).collect())
+            if !both[0].is_finite() { return Err(Error::Model("non-finite rerank score")); }
+            out.push(both[0]);
+        }
+        Ok(out)
     }
 
     /// The last row of each text on the processor.
