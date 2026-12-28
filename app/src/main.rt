@@ -3,6 +3,7 @@
 //! `rattlenode`: answers one prompt, or serves OpenAI's and Anthropic's interfaces on this computer.
 
 mod config;
+mod control;
 mod loading;
 mod remote;
 mod start;
@@ -271,6 +272,7 @@ fn stop(message: &str) -> ! {
         if !ASKS.load(Ordering::SeqCst) { break; }
         std::thread::sleep(Duration::from_millis(5));
     }
+    control::fell(message);
     std::process::exit(1)
 }
 
@@ -507,6 +509,9 @@ fn serve_models(options: &Options, path: &str) {
     note_cards();
     let ending = Arc::new(AtomicBool::new(false));
     watch(ending.clone(), options.watches_input);
+    let all = settings.models.iter().map(|own| (own.name.clone(), own.flags.clone())).collect();
+    let address = control::address(&options.host, listener.local_addr().map_or(options.port, |own| own.port()));
+    if !options.watches_input { let _ = control::open(control::Way::Several(all), "", &address, options.port, !options.keys.is_empty(), control::Room::now(), ending.clone()); }
     let idle = options.unload_after.filter(|own| *own > 0).map(Duration::from_secs);
     router::serve(listener, router::Options { program, host: options.host.clone(), port: options.port, keys: options.keys.clone(), origins: options.origins.clone(), idle, settings }, ending);
 }
@@ -535,6 +540,8 @@ fn state_folder() -> Option<String> {
 /// Begins the log's file, and prepares the report that a crash leaves.
 #[unconfined]
 fn watch_over(options: &Options, arguments: &[String]) {
+    // A plan for a server that runs writes nothing into its files.
+    if control::is_beside() { return; }
     if let Some(path) = &options.log_file {
         match LogFile::open(path, MOST_LOG) { Ok(file) => watch::set_file(file), Err(error) => stop(&error) }
     }
@@ -639,6 +646,7 @@ fn aid(words: &[String]) {
 
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
+    if words.first().is_some_and(|own| own == "serve") { control::begin(); }
     let words = match words.first().map(|own| own.as_str()) {
         Some("run" | "serve") if !words[1..].iter().any(|own| own == "-h" || own == "--help") => match start::start(&words) { Ok(own) => own.flags, Err(error) => stop(&error) },
         Some("run" | "serve") => vec![String::from("--help")],
@@ -808,7 +816,7 @@ fn split_of(options: &Options) -> Split {
 
 /// The RAM that the model may take.
 fn ram_for(options: &Options) -> u64 {
-    let ram = options.ram.unwrap_or_else(|| cpu::available_memory().unwrap_or(0).saturating_sub(4 << 30));
+    let ram = options.ram.unwrap_or_else(|| control::free_ram().saturating_sub(4 << 30));
     ram.saturating_sub(if options.serves || options.chats || options.prompt_cache.is_some() { options.cache } else { 0 })
 }
 
@@ -982,6 +990,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
         let left = planned::<E>(options, paths, options.context).ok().and_then(|own| own.1).map_or(0, |plan| plan.disk);
         Some(loading::Loading::begin(&format!("Loading {}", speaker.name), size.saturating_sub(left)))
     } else { None };
+    let room = if options.serves { Some(control::Room::now()) } else { None };
     let opened = E::open_drafting(paths, drafter, split_of(options), options.batch, options.context, options.kept, ram);
     if let Some(bar) = &mut bar { bar.end(); }
     let (mut engine, plan) = match opened {
@@ -1040,10 +1049,27 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     if let Some(listener) = listener {
         let port = listener.local_addr().map(|addr| addr.port()).unwrap_or(options.port);
         watch::always(&format!("listening on http://{}:{port}", options.host));
+        let ending = Arc::new(AtomicBool::new(false));
+        // Not for a program that starts this one and talks to it, such as the server for several models.
+        let link = match room {
+            Some(room) if !options.watches_input => {
+                // What was measured for the values between the kernels, as `arrange` puts it together.
+                let mut devices: Vec<i32> = engine.places().iter().map(|place| place.device).filter(|own| *own >= 0).collect();
+                devices.dedup();
+                let beside = |device: i32| if beside_on(options) == Some(device) { options.eyes_room + options.beside_room } else { 0 };
+                let taken: Vec<(i32, u64)> = plan.iter().flat_map(|own| devices.iter().zip(&own.on_gpu)).map(|(&device, own)| (device, own[3].saturating_sub(cards::SPARE + options.spare + beside(device)))).collect();
+                let words: Vec<String> = std::env::args().skip(1).collect();
+                control::open(control::Way::of(&words), &speaker.name, &control::address(&options.host, port), port, !options.keys.is_empty(), room.without(&taken), ending.clone())
+            }
+            _ => None,
+        };
         if is_shown {
             let host = if options.host.contains(':') { format!("[{}]", options.host) } else { options.host.clone() };
             eprintln!("Address for apps  http://{host}:{port}/v1   (only for this computer, {})", if options.keys.is_empty() { "no key" } else { "with your key" });
-            eprintln!("Name of the model {}\nIn the browser    http://{host}:{port}\nCtrl+C stops it.\n", speaker.name);
+            eprintln!("Name of the model {}\nIn the browser    http://{host}:{port}", speaker.name);
+            // With the code that lets the page change them, so this address isn't for others.
+            if let Some(link) = &link { eprintln!("Its settings      {link}"); }
+            eprintln!("Ctrl+C stops it.\n");
         }
         watch::ready();
         // Nobody waits for this text, but the program needs what is heard of it, or else it isn't written.
@@ -1053,7 +1079,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
         if let Some(starts) = &speaker.starts { let _ = jobs.send(Work::Starts(starts.all(options.context, speaker.tokenizer.len()))); }
         let prompts = options.log_prompts.as_ref().map(|path| match LogFile::open(path, options.log_prompts_mib.unwrap_or(256).saturating_mul(1 << 20)) { Ok(file) => file, Err(error) => stop(&error) });
         if let Some(path) = &options.log_prompts { watch::always(&format!("warning: {path} gets the prompt and the answer of each request, as plain text. Whoever can read it can read those")); }
-        let (ending, patience) = (Arc::new(AtomicBool::new(false)), Duration::from_secs(options.patience));
+        let patience = Duration::from_secs(options.patience);
         watch(ending.clone(), options.watches_input);
         let (speaker, shown, keys, origins, answers) = (speaker.clone(), numbers.clone(), options.keys.clone(), options.origins.clone(), options.answers);
         // Spawn HTTP listener BEFORE core-pinning so network/JSON/tokenizer threads don't preempt compute workers on P-cores.
@@ -1062,6 +1088,9 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
         let mut workers = Workers::new(options.threads);
         let draft = options.drafts();
         if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, draft, keeping) { broken(&format!("the model's thread ended: {error:?}")); }
+        // First what the model took is given back, and what is kept of the chats is written.
+        drop((engine, workers));
+        if link.is_some() { control::after(port); }
         return;
     }
     let mut workers = Workers::new(options.threads);

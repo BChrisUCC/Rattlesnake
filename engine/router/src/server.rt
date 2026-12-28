@@ -91,6 +91,7 @@ fn respond(stream: &mut TcpStream, answer: &Answer, crossing: &str) -> std::io::
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
@@ -259,6 +260,13 @@ fn connection(stream: &mut TcpStream, shared: &Shared, more: &mut String) -> Opt
     let is_page = method == "GET" && matches!(path.as_str(), "/" | "/page");
     let may = shared.keys.is_empty() || path == "/health" || is_page || given.is_some_and(|given| shared.keys.iter().fold(false, |found, key| found | is_same(key.as_bytes(), given)));
     if !may { return Some(refuse(form, 401, "this server needs its API key")); }
+    if watch::settings::is_about(&path) {
+        if head.length > watch::settings::MOST_BODY { return Some(refuse(form, 413, "the body is too long")); }
+        if head.length > 0 && !receive_body(stream, &mut bytes, &head) { return None; }
+        let is_json = head.kind.is_some_and(|kind| bytes_of(&bytes, kind).split(|&byte| byte == b';').next().unwrap_or(&[]).trim_ascii().eq_ignore_ascii_case(b"application/json"));
+        let (status, body) = watch::settings::answer(&method, &path, &bytes[..head.body], &bytes[head.body..head.body + head.length], is_json, allowed.is_some());
+        return Some(Answer { status, ..good(body) });
+    }
     // Those about an answer that is there or being written are for the loaded model. In the line they could come too late.
     let is_about_answer = path == "/v1/chat/completions/control" || (path.starts_with("/v1/responses/") && path != "/v1/responses/input_tokens");
     match (path.as_str(), method.as_str()) {
@@ -268,7 +276,7 @@ fn connection(stream: &mut TcpStream, shared: &Shared, more: &mut String) -> Opt
             Ok((more, body)) => Answer { status: 200, kind: "text/html; charset=utf-8", body, more },
             Err(_) => refuse(form, 500, "Linux gives no random numbers"),
         }),
-        ("/openapi.json", "GET") => return Some(good(String::from(watch::OPENAPI))),
+        ("/openapi.json", "GET") => return Some(good(watch::openapi())),
         ("/health" | "/models" | "/v1/models" | "/" | "/page" | "/openapi.json", _) => return Some(refuse(form, 405, "nothing here for this method")),
         ("/numbers" | "/experts", other) if other != "GET" => return Some(refuse(form, 405, "nothing here for this method")),
         ("/models/load" | "/models/unload", "POST") => {}

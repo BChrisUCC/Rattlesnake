@@ -246,6 +246,7 @@ fn respond_with(stream: &mut Client, status: u16, kind: &str, id: &str, more: &s
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
@@ -378,6 +379,11 @@ fn connection(stream: &mut Client, shared: &Arc<Shared>, jobs: &Sender<Work>) ->
                 return respond_with(stream, 200, "text/plain", "", PREFLIGHT, "");
             } else if !may {
                 (401, failure(form.unwrap_or(Form::Chat), "this server needs its API key", false))
+            } else if watch::settings::is_about(&path) {
+                // Its body is short. A longer one isn't read at all.
+                if head.length > watch::settings::MOST_BODY { return respond(stream, 413, "application/json", &failure(Form::Chat, "the body is too long", false)); }
+                if head.length > 0 && !receive_body(stream, &mut bytes, &head) { return Ok(()); }
+                watch::settings::answer(&method, &path, &bytes[..head.body], &bytes[head.body..head.body + head.length], is_json, allowed.is_some())
             } else if shared.ending.load(Ordering::SeqCst) && method == "POST" && (form.is_some() || beside_ask.is_some()) {
                 (503, failure(form.unwrap_or(Form::Chat), "the server is ending", true))
             } else if let Some(own) = path.strip_prefix("/v1/responses/").filter(|_| aside.is_none()) {
@@ -483,7 +489,7 @@ fn connection(stream: &mut Client, shared: &Arc<Shared>, jobs: &Sender<Work>) ->
                         let own = shared.numbers.lock().unwrap().clone();
                         (200, experts(&own))
                     }
-                    "/openapi.json" => (200, String::from(watch::OPENAPI)),
+                    "/openapi.json" => (200, watch::openapi()),
                     "/metrics" => return respond(stream, 200, "text/plain; version=0.0.4", &(metrics(&shared.numbers) + &beside_metrics(shared) + &shared.watch.metrics())),
                     "/v1/models" => {
                         // Clients read how long a text may be from one of the last three: OpenRouter's name for it, vLLM's, and llama.cpp's.

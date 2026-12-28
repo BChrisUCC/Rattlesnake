@@ -1,0 +1,552 @@
+//! The settings behind the page of a server that runs: what they are and why, checking and writing new ones, and starting again with them. If the
+//! program can't start with the new ones, those from before come back, once. Who may ask is decided in `watch::settings`.
+
+use crate::{config, start};
+use aids::catalog::{Known, by_name};
+use json::Value;
+use router::{Entry, Own, changed};
+use serve::quoted;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use watch::again::{Ran, again, run};
+use watch::settings::{Owner, fresh_code, refusal, set_owner};
+
+/// All settings with their names and descriptions, for the page and for the checks here. `tools/check_web_settings.py` compares it with the flags.
+const TABLE: &str = include_str!("settings.json");
+/// What a start after a restart from the page gets: `try` or `back`, and the code. The other has the reason why the new settings didn't work.
+const RESTART: &str = "RATTLESNAKE_RESTART";
+const REASON: &str = "RATTLESNAKE_RESTART_WHY";
+/// The free memory that a plan may count on, while a model takes it. The cards are read in `memory.cu`.
+const PLAN_CARDS: &str = "RATTLESNAKE_PLAN_CARDS";
+const PLAN_RAM: &str = "RATTLESNAKE_PLAN_RAM";
+/// Those that count for all models, so that they stand before the first `[NAME]` of the file.
+const COMMON: [&str; 5] = ["models-folder", "unload-after", "port", "host", "api-key-file"];
+/// Settings that stand for others.
+const WHOLE: [&str; 3] = ["use", "keep-chats", "pictures"];
+const MOST_VALUE: usize = 4096;
+/// Seconds for one check. It only reads the headers of the model's files, but a sleeping drive takes a while.
+const PATIENCE: u32 = 60;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase { Usual, Tries, Back }
+
+struct Begun {
+    phase: Phase,
+    code: String,
+    /// Why the settings before these didn't work.
+    reason: String,
+    /// The settings file as this start read it.
+    text: String,
+}
+
+static BEGUN: Mutex<Begun> = Mutex::new(Begun { phase: Phase::Usual, code: String::new(), reason: String::new(), text: String::new() });
+static IS_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// Before anything else of a start: whether the page asked for it, and what the settings are.
+#[unconfined]
+pub fn begin() {
+    let mut own = BEGUN.lock().unwrap();
+    own.text = config::text().unwrap_or_default();
+    let Ok(word) = std::env::var(RESTART) else { return };
+    let Some((phase, code)) = word.split_once(':') else { return };
+    if code.len() != 32 || !code.bytes().all(|byte| byte.is_ascii_hexdigit()) { return; }
+    own.phase = match phase { "try" => Phase::Tries, "back" => Phase::Back, _ => return };
+    own.code = String::from(code);
+    own.reason = std::env::var(REASON).unwrap_or_default();
+}
+
+fn arguments() -> Vec<String> { std::env::args().collect() }
+
+fn beside(what: &str) -> Option<String> { config::path().map(|path| format!("{path}.{what}")) }
+
+/// Called when a start fails. If the page's new settings were tried, those from before come back and the program starts again with them.
+#[unconfined]
+pub fn fell(message: &str) {
+    let code = {
+        let mut own = BEGUN.lock().unwrap();
+        if own.phase != Phase::Tries { return; }
+        // Whatever happens now, it isn't tried another time.
+        own.phase = Phase::Back;
+        own.code.clone()
+    };
+    let (Some(before), Some(failed), Ok(now)) = (beside("before"), beside("failed"), config::text()) else { return };
+    let Ok(old) = std::fs::read_to_string(&before) else { return };
+    // The same ones would only fail again.
+    if old == now { return; }
+    if let Err(error) = std::fs::write(&failed, &now) { watch::warn(&format!("{failed} can't be written: {error}")); }
+    if let Err(error) = config::write(&old) { return watch::error(&error); }
+    let _ = std::fs::remove_file(&before);
+    watch::warn(&format!("The new settings didn't work, so those from before are used again. The new ones are in {failed}"));
+    let reason: String = message.chars().filter(|own| *own != '\0').collect();
+    let error = again(&arguments(), &[format!("{RESTART}=back:{code}"), format!("{REASON}={reason}")]);
+    watch::error(&format!("the program can't start again: {error}"));
+}
+
+/// After the server's end: starts again in the same place if the page asked for that. Ctrl+C in the meantime counts more.
+#[unconfined]
+pub fn after(port: u16) {
+    if IS_ASKED.load(Ordering::SeqCst) && !gpu::end_asked() {
+        watch::info("starting again, as the settings page asked for");
+        let code = BEGUN.lock().unwrap().code.clone();
+        let error = again(&arguments(), &[format!("{RESTART}=try:{code}"), String::from(REASON)]);
+        watch::error(&format!("the program can't start again: {error}"));
+        std::process::exit(1);
+    }
+    if let Some(path) = link_file(port) { let _ = std::fs::remove_file(path); }
+}
+
+/// The memory that is free before the model is loaded: that of the cards as `FREE:ALL:CAPABILITY,...`, and the RAM.
+pub struct Room {
+    cards: Vec<gpu::Card>,
+    ram: u64,
+}
+
+impl Room {
+    pub fn now() -> Room { Room { cards: gpu::cards().unwrap_or_default(), ram: cpu::available_memory().unwrap_or(0) } }
+
+    /// Takes away what the values between the kernels need, which a plan beside a model can't measure. `taken` has it for the cards that are used.
+    pub fn without(mut self, taken: &[(i32, u64)]) -> Room {
+        for card in &mut self.cards {
+            for own in taken { if own.0 == card.device { card.free = card.free.saturating_sub(own.1); } }
+        }
+        self
+    }
+}
+
+/// The RAM that is free, or that a plan beside a model may count on.
+pub fn free_ram() -> u64 {
+    match std::env::var(PLAN_RAM).ok().and_then(|own| own.parse().ok()) { Some(own) => own, None => cpu::available_memory().unwrap_or(0) }
+}
+
+/// Whether this program only makes a plan for a server that runs.
+pub fn is_beside() -> bool { std::env::var_os(PLAN_RAM).is_some() }
+
+/// What the server was started with.
+pub enum Way {
+    /// `serve NAME`, whose settings are in the user's file.
+    Named(String),
+    /// `-m FILE` and flags.
+    Flags,
+    /// `--models FILE`, with each model's name and flags.
+    Several(Vec<(String, Vec<(String, String)>)>),
+}
+
+impl Way {
+    pub fn of(words: &[String]) -> Way {
+        if words.first().map(|own| own.as_str()) != Some("serve") { return Way::Flags; }
+        match start::parted(words).0.into_iter().next() { Some(name) => Way::Named(name), None => Way::Flags }
+    }
+}
+
+struct Control {
+    way: Way,
+    code: String,
+    /// The name of the model for people, and what the page needs of the start.
+    title: String,
+    address: String,
+    port: u16,
+    has_key: bool,
+    room: Room,
+    started: u128,
+    ending: Arc<AtomicBool>,
+    /// One change at a time.
+    changes: Mutex<()>,
+}
+
+fn link_file(port: u16) -> Option<String> { crate::state_folder().map(|own| format!("{own}/settings-link-{port}")) }
+
+/// Writes a file that only the user can read. It takes the place of another one.
+#[unconfined]
+fn write_own(path: &str, text: &str) -> std::io::Result<()> {
+    if let Some((folder, _)) = path.rsplit_once('/') { std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?; }
+    let new = format!("{path}.new");
+    let _ = std::fs::remove_file(&new);
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
+    file.write_all(text.as_bytes())?;
+    std::fs::rename(&new, path)
+}
+
+/// From now on the page can ask for the settings. Gives the link that lets it in.
+#[unconfined]
+pub fn open(way: Way, title: &str, address: &str, port: u16, has_key: bool, room: Room, ending: Arc<AtomicBool>) -> Option<String> {
+    let (code, tried) = {
+        let mut own = BEGUN.lock().unwrap();
+        if own.code.is_empty() {
+            match fresh_code() {
+                Ok(code) => own.code = code,
+                Err(error) => { watch::warn(&format!("the settings can't be opened in the browser: /dev/urandom can't be read: {error}")); return None; }
+            }
+        }
+        let tried = own.phase == Phase::Tries;
+        // It runs, so nothing has to come back any more.
+        own.phase = Phase::Usual;
+        (own.code.clone(), tried)
+    };
+    if tried {
+        if let Some(before) = beside("before") { let _ = std::fs::remove_file(before); }
+        forget_keys();
+    }
+    let link = format!("{address}/#settings={code}");
+    match link_file(port) {
+        Some(path) => if let Err(error) = write_own(&path, &format!("{link}\n")) { watch::warn(&format!("{path} can't be written: {error}")); },
+        None => {}
+    }
+    let started = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |own| own.as_millis());
+    set_owner(Box::new(Control { way, code, title: String::from(title), address: String::from(address), port, has_key, room, started, ending, changes: Mutex::new(()) }));
+    Some(link)
+}
+
+/// One line of the table.
+struct Row {
+    key: String,
+    auto: String,
+    /// Why it can't be changed here, if so.
+    locked: Option<String>,
+}
+
+fn text_of(value: &Value, name: &str) -> Option<String> { value.get(name.as_bytes()).and_then(|own| own.text()).map(|own| String::from_utf8_lossy(own).into_owned()) }
+
+fn table() -> Vec<Row> {
+    let Some(all) = json::parse(TABLE.as_bytes()) else { return Vec::new() };
+    let mut out = Vec::new();
+    for group in all.get(b"groups").and_then(|own| own.list()).unwrap_or(&[]) {
+        for own in group.get(b"settings").and_then(|own| own.list()).unwrap_or(&[]) {
+            out.push(Row { key: text_of(own, "key").unwrap_or_default(), auto: text_of(own, "auto").unwrap_or_default(), locked: text_of(own, "locked") });
+        }
+    }
+    out
+}
+
+/// The value of one setting, and where it comes from.
+struct Shown {
+    value: String,
+    automatic: String,
+    source: &'static str,
+    /// The setting that stands for this one, or the variable.
+    by: String,
+    is_common: bool,
+    why: Option<String>,
+}
+
+impl Shown {
+    fn write(&self) -> String {
+        format!(
+            "{{\"value\":{},\"automatic\":{},\"source\":\"{}\",\"by\":{},\"for\":\"{}\",\"locked\":{}}}", quoted(&self.value), quoted(&self.automatic), self.source, quoted(&self.by),
+            if self.is_common { "all" } else { "model" }, self.why.as_ref().map_or(String::from("null"), |own| quoted(own)),
+        )
+    }
+}
+
+/// The flags that were typed, without dashes.
+fn typed() -> Vec<(String, String)> {
+    let words = arguments();
+    let own = if words.get(1).is_some_and(|own| own == "serve") { start::parted(&words[1..]).1 } else { words[1..].to_vec() };
+    let (mut out, mut at) = (Vec::new(), 0);
+    while at < own.len() {
+        let Some(name) = own[at].strip_prefix("--") else { at += 1; continue };
+        let is_single = start::is_single(&own[at]);
+        out.push((String::from(name), if is_single { String::from("yes") } else { own.get(at + 1).cloned().unwrap_or_default() }));
+        at += if is_single { 1 } else { 2 };
+    }
+    out
+}
+
+fn without(own: &Own, name: &str) -> Own {
+    let kept = |entries: &Vec<Entry>| entries.iter().filter(|one| one.name != name).cloned().collect::<Vec<Entry>>();
+    Own { common: kept(&own.common), models: own.models.iter().map(|(model, entries)| (model.clone(), kept(entries))).collect() }
+}
+
+/// Why a flag or a variable holds a setting, if so.
+fn held(name: &str, typed: &[(String, String)]) -> Option<(&'static str, String, String)> {
+    let is_typed = |own: &str| typed.iter().any(|one| one.0 == own);
+    let by = match name {
+        _ if is_typed(name) => name,
+        _ if name.starts_with("draft-") && is_typed("draft") => "draft",
+        "pictures" if is_typed("mmproj") => "mmproj",
+        "keep-chats" if is_typed("cache-disk") => "cache-disk",
+        _ => {
+            let variable = config::variable(name);
+            if !std::env::var(&variable).is_ok_and(|own| !own.is_empty()) { return None; }
+            return Some(("environment", format!("The variable {variable} sets it. It counts more than the settings file."), variable));
+        }
+    };
+    Some(("flag", format!("--{by} stands in the command that started the server. It counts more than the settings file."), String::from(by)))
+}
+
+/// All settings of the next start with this model.
+#[unconfined]
+fn values(own: &Own, name: &str) -> Result<BTreeMap<String, Shown>, String> {
+    let (path, known) = start::located(name, own)?;
+    let typed = typed();
+    let layered = |own: &Own| config::layered(own, name, known, &path, true);
+    let now = layered(own)?;
+    let value_in = |own: &[config::Setting], name: &str| own.iter().find(|one| one.name == name).map(|one| one.value.clone());
+    let section = config::section(own, name, known);
+    let mut out = BTreeMap::new();
+    for Row { key, auto, .. } in table() {
+        let entry = |entries: &[Entry]| entries.iter().find(|one| one.name == key).map(|one| one.value.clone());
+        let (in_model, in_common) = (section.and_then(|own| entry(&own.1)), entry(&own.common));
+        let is_common = if in_model.is_some() { false } else { in_common.is_some() || COMMON.contains(&key.as_str()) || (known.is_none() && section.is_none()) };
+        let held = held(&key, &typed);
+        let found = now.iter().find(|one| one.name == key);
+        let shown = if let Some((source, why, by)) = held {
+            let value = if source == "environment" { std::env::var(&by).unwrap_or_default() } else { typed.iter().rev().find(|one| one.0 == key).map_or(String::new(), |one| one.1.clone()) };
+            Shown { value, automatic: auto, source, by, is_common, why: Some(why) }
+        } else if let Some(value) = in_model.or(in_common) {
+            let automatic = layered(&without(own, &key)).ok().and_then(|own| value_in(&own, &key)).unwrap_or(auto);
+            Shown { value, automatic, source: "file", by: String::new(), is_common, why: None }
+        } else if let Some(found) = found {
+            // Another setting that stands for this one, unless it was chosen for the model.
+            let by = if found.from == "automatic" { "" } else { WHOLE.into_iter().find(|own| is_part(own, &key)).unwrap_or("") };
+            Shown { value: found.value.clone(), automatic: found.value.clone(), source: if by.is_empty() { "automatic" } else { "other" }, by: String::from(by), is_common, why: None }
+        } else { Shown { value: auto.clone(), automatic: auto, source: "automatic", by: String::new(), is_common, why: None } };
+        out.insert(key, shown);
+    }
+    Ok(out)
+}
+
+fn is_part(whole: &str, name: &str) -> bool { matches!((whole, name), ("use", "ctx-size" | "draft" | "cache-gib") | ("keep-chats", "cache-disk") | ("pictures", "mmproj")) }
+
+/// The values of a start whose settings aren't in the user's file.
+fn fixed(flags: &[(String, String)]) -> BTreeMap<String, Shown> {
+    table().into_iter().map(|own| {
+        let given = flags.iter().rev().find(|one| one.0 == own.key).map(|one| one.1.clone());
+        let source = if given.is_some() { "flag" } else { "automatic" };
+        (own.key, Shown { value: given.unwrap_or(own.auto.clone()), automatic: own.auto, source, by: String::new(), is_common: false, why: None })
+    }).collect()
+}
+
+fn written(values: &BTreeMap<String, Shown>) -> String {
+    format!("{{{}}}", values.iter().map(|(name, own)| format!("{}:{}", quoted(name), own.write())).collect::<Vec<_>>().join(","))
+}
+
+/// What a program said, without its name before it and without the line of a file that isn't there any more.
+fn plain(text: &str, place: &str) -> String {
+    let text = text.trim();
+    let text = [format!("{}: ", crate::own_name()), String::from("rattlenode: "), String::from("rattlesnake: ")].iter().find_map(|own| text.strip_prefix(own.as_str())).unwrap_or(text);
+    let text = text.replace(&format!("{place}, "), "").replace(place, "the settings file");
+    match text.rsplit_once(" (from the ") { Some((start, rest)) if rest.ends_with(')') && !rest[..rest.len() - 1].contains(')') => String::from(start), _ => text }
+}
+
+/// What a check found: remarks, and the plan of the memory.
+struct Checked {
+    notes: Vec<String>,
+    plan: String,
+}
+
+impl Control {
+    fn name(&self) -> Result<&str, (u16, String)> {
+        match &self.way { Way::Named(name) => Ok(name), _ => Err(refusal(409, &self.reason().unwrap_or_default(), "settings_fixed")) }
+    }
+
+    /// Why nothing can be saved, if so.
+    fn reason(&self) -> Option<String> {
+        match &self.way {
+            Way::Named(_) => None,
+            Way::Flags => Some(String::from("This server was started with a model file and flags, so its settings are in that command. Start it with `serve` and the model's name to change them here.")),
+            Way::Several(_) => Some(String::from("This server has several models, whose settings are in the file that was given with --models. Change them there, and start the server again.")),
+        }
+    }
+
+    /// Tries a start with new settings in a program of its own, up to the point where the model would be loaded.
+    #[unconfined]
+    fn check(&self, text: &str) -> Result<Checked, (u16, String)> {
+        let failed = |message: &str| refusal(500, &format!("The settings can't be checked, so nothing was saved: {message}"), "settings_check");
+        let Some(place) = beside(&format!("try-{}", std::process::id())) else { return Err(failed("HOME isn't set")) };
+        write_own(&place, text).map_err(|error| failed(&format!("{place} can't be written: {error}")))?;
+        let mut words = arguments();
+        let cards: Vec<String> = self.room.cards.iter().map(|own| format!("{}:{}:{}", own.free, own.total, own.capability)).collect();
+        let variables = [format!("RATTLESNAKE_SETTINGS={place}"), String::from(RESTART), String::from(REASON), format!("{PLAN_CARDS}={}", cards.join(",")), format!("{PLAN_RAM}={}", self.room.ram)];
+        // All models first, since the file is for all of them.
+        let all = run(&[words[0].clone(), String::from("config"), String::from("check")], &variables, PATIENCE);
+        words.push(String::from("--show-plan"));
+        let own = match &all { Ok(Ran { status: 0, .. }) => run(&words, &variables, PATIENCE), _ => all };
+        let _ = std::fs::remove_file(&place);
+        let Ran { status, out, errors } = own.map_err(|error| failed(&error))?;
+        let lines: Vec<String> = errors.lines().filter(|own| !own.trim().is_empty()).map(|own| plain(own, &place)).collect();
+        match status {
+            0 => Ok(Checked { notes: lines, plan: out }),
+            1 => {
+                let message = lines.last().cloned().unwrap_or_default();
+                let is_room = message.starts_with("the model doesn't fit");
+                Err(refusal(400, if message.is_empty() { "the program refuses these settings, and doesn't say why" } else { &message }, if is_room { "settings_room" } else { "settings_value" }))
+            }
+            other => Err(failed(&format!("the program ended with status {other}"))),
+        }
+    }
+
+    #[unconfined]
+    fn changed(&self, body: &[u8], key_file: &mut Option<String>) -> Result<String, (u16, String)> {
+        let name = self.name()?;
+        let wrong = |message: String| refusal(400, &message, "settings_value");
+        let Some(body) = json::parse(body) else { return Err(wrong(String::from("the body isn't JSON"))) };
+        let Some(Value::Object(changes)) = body.get(b"changes") else { return Err(wrong(String::from("`changes` has to be an object with names and values"))) };
+        if changes.is_empty() { return Err(wrong(String::from("there is nothing to change"))); }
+        let is_dry = body.get(b"dry") == Some(&Value::Bool(true));
+        let before = config::text().map_err(|error| refusal(500, &error, "settings_file"))?;
+        let own = config::understood(&before).map_err(|error| refusal(409, &format!("The settings file has a mistake, so it has to be put right by hand first: {error}"), "settings_file"))?;
+        let known = by_name(name).or_else(|| start::located(name, &own).ok().and_then(|own| own.1));
+        let (table, typed) = (table(), typed());
+        let mut after = if before.is_empty() { String::from(config::START) } else { before.clone() };
+        for (key, value) in changes {
+            let key = String::from_utf8_lossy(key).into_owned();
+            let value = match value {
+                Value::Null => None,
+                Value::Bool(own) => Some(String::from(if *own { "yes" } else { "no" })),
+                Value::Number(own) | Value::Text(own) => Some(String::from_utf8_lossy(own).trim_matches(' ').to_string()),
+                _ => return Err(wrong(format!("`{key}` has to be a text, a number, true, false or null"))),
+            };
+            if let Some(own) = &value {
+                if own.is_empty() { return Err(wrong(format!("`{key}` has no value. null makes it automatic again"))); }
+                if own.len() > MOST_VALUE { return Err(wrong(format!("the value of `{key}` is longer than {MOST_VALUE} bytes"))); }
+                if own.chars().any(|own| own.is_control() || own == '\u{2028}' || own == '\u{2029}') { return Err(wrong(format!("the value of `{key}` has a line break or an invisible character"))); }
+            }
+            // A new key itself goes to a file of its own, and only its path to the settings.
+            let (key, value) = match (key.as_str(), value) {
+                ("api-key", None) => (String::from("api-key-file"), None),
+                ("api-key", Some(own)) => {
+                    if !(8..=512).contains(&own.len()) || !own.bytes().all(|byte| byte.is_ascii_graphic()) { return Err(wrong(String::from("a key has 8 to 512 letters, digits and signs, without a space"))); }
+                    let code = fresh_code().map_err(|error| refusal(500, &format!("/dev/urandom can't be read: {error}"), "settings_file"))?;
+                    let Some(path) = config::path().and_then(|path| path.rsplit_once('/').map(|own| format!("{}/{KEY_FILE}{}", own.0, &code[..8]))) else { return Err(refusal(500, "HOME isn't set, so there is no place for the key", "settings_file")) };
+                    write_own(&path, &format!("{own}\n")).map_err(|error| refusal(500, &format!("{path} can't be written: {error}"), "settings_file"))?;
+                    *key_file = Some(path.clone());
+                    (String::from("api-key-file"), Some(path))
+                }
+                (_, value) => (key, value),
+            };
+            let Some(row) = table.iter().find(|own| own.key == key) else { return Err(wrong(config::unknown(&key))) };
+            if let Some(why) = &row.locked { return Err(refusal(409, &format!("`{key}` can't be changed here. {why}"), "settings_locked")); }
+            if let Some((_, why, _)) = held(&key, &typed) { return Err(refusal(409, &format!("`{key}` can't be changed here. {why}"), "settings_locked")); }
+            after = placed(&after, &own, name, known, &key, value.as_deref());
+        }
+        config::understood(&after).map_err(|error| wrong(error))?;
+        let Checked { notes, plan } = self.check(&after)?;
+        if is_dry {
+            if let Some(path) = key_file.take() { let _ = std::fs::remove_file(path); }
+        } else { config::write(&after).map_err(|error| refusal(500, &error, "settings_file"))?; }
+        let notes: Vec<String> = notes.iter().map(|own| quoted(own)).collect();
+        Ok(format!("{{\"saved\":{},\"waiting\":{},\"notes\":[{}],\"plan\":{},\"text\":{}}}", !is_dry, !is_dry && self.waits(), notes.join(","), quoted(&plan), quoted(&after)))
+    }
+
+    /// Whether the file isn't any more what this start read.
+    fn waits(&self) -> bool { config::text().is_ok_and(|own| own != BEGUN.lock().unwrap().text) }
+
+    /// Where the server is after the next start.
+    fn next_address(&self) -> String {
+        let Ok(own) = config::read() else { return self.address.clone() };
+        let typed = typed();
+        let value = |name: &str| typed.iter().rev().find(|one| one.0 == name).map(|one| one.1.clone()).or_else(|| config::common(&own, name));
+        address(&value("host").unwrap_or(String::from("127.0.0.1")), value("port").and_then(|own| own.parse().ok()).unwrap_or(8080))
+    }
+}
+
+/// What the names of the files with keys begin with that are made here.
+const KEY_FILE: &str = "api-key-";
+
+/// Removes the keys that were replaced here, once the server runs with the new one.
+#[unconfined]
+fn forget_keys() {
+    let (Some(path), Ok(text)) = (config::path(), config::text()) else { return };
+    let Some((folder, _)) = path.rsplit_once('/') else { return };
+    let Ok(files) = std::fs::read_dir(folder) else { return };
+    for file in files.flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        let is_ours = name.strip_prefix(KEY_FILE).is_some_and(|own| own.len() == 8 && own.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        if is_ours && !text.contains(&name) { let _ = std::fs::remove_file(file.path()); }
+    }
+}
+
+pub fn address(host: &str, port: u16) -> String { if host.contains(':') { format!("http://[{host}]:{port}") } else { format!("http://{host}:{port}") } }
+
+/// The file's text with one change: where the setting stands already, else for this model, or for all if it isn't a model's.
+fn placed(text: &str, own: &Own, name: &str, known: Option<&'static Known>, key: &str, value: Option<&str>) -> String {
+    let section = config::section(own, name, known);
+    let has = |entries: &[Entry]| entries.iter().any(|one| one.name == key);
+    let model = section.map(|one| one.0.as_str()).or(known.map(|known| known.name));
+    let Some(value) = value else {
+        // In both places, or it wouldn't be automatic.
+        let text = changed(text, None, key, None);
+        return match model { Some(own) => changed(&text, Some(own), key, None), None => text };
+    };
+    let is_common = !section.is_some_and(|own| has(&own.1)) && (has(&own.common) || COMMON.contains(&key));
+    changed(text, if is_common { None } else { model }, key, Some(value))
+}
+
+impl Owner for Control {
+    fn code(&self) -> &str { &self.code }
+
+    fn hint(&self) -> String {
+        format!(
+            "The settings need the code of this start. It is in the link that the program prints in its terminal, and in the file settings-link-{} in its own folder, usually ~/.local/state/rattlenode",
+            self.port
+        )
+    }
+
+    #[unconfined]
+    fn show(&self) -> (u16, String) {
+        let (failed, text) = {
+            let own = BEGUN.lock().unwrap();
+            (own.reason.clone(), config::text())
+        };
+        let mut reason = self.reason();
+        let (own, mut models) = (match &self.way {
+            Way::Named(name) => match config::read().and_then(|own| values(&own, name)) {
+                Ok(own) => own,
+                Err(error) => {
+                    reason = Some(format!("The settings file has a mistake, so it has to be put right by hand first: {error}"));
+                    fixed(&typed())
+                }
+            },
+            Way::Flags => fixed(&typed()),
+            Way::Several(_) => fixed(&typed()),
+        }, Vec::new());
+        if let Way::Several(all) = &self.way {
+            for (name, flags) in all { models.push(format!("{{\"name\":{},\"values\":{}}}", quoted(name), written(&fixed(flags)))); }
+        }
+        let cards: Vec<String> = self.room.cards.iter().filter(|own| gpu::runs(own.capability)).map(|own| {
+            let name = gpu::card_name(own.device).map_or(format!("Card {}", own.device), |name| String::from_utf8_lossy(&name).into_owned());
+            format!("[\"{}\",{}]", own.device, quoted(&name))
+        }).collect();
+        let is_named = matches!(self.way, Way::Named(_));
+        let or_null = |text: Option<String>| text.map_or(String::from("null"), |own| quoted(&own));
+        let failed = if failed.is_empty() { String::from("null") } else { format!("{{\"message\":{},\"file\":{}}}", quoted(&failed), quoted(&beside("failed").unwrap_or_default())) };
+        (200, format!(
+            "{{\"started\":\"{}\",\"model\":{},\"can_save\":{},\"reason\":{},\"has_key\":{},\"waiting\":{},\"failed\":{failed},\"file\":{},\"text\":{},\"cards\":[{}],\"models\":[{}],\"values\":{},\"table\":{}}}",
+            self.started, quoted(&self.title), reason.is_none(), or_null(reason), self.has_key, is_named && self.waits(), or_null(config::path().filter(|_| is_named)), or_null(text.ok().filter(|_| is_named)),
+            cards.join(","), models.join(","), written(&own), TABLE.trim(),
+        ))
+    }
+
+    #[unconfined]
+    fn change(&self, body: &[u8]) -> (u16, String) {
+        let _one = self.changes.lock().unwrap();
+        let mut key_file = None;
+        match self.changed(body, &mut key_file) {
+            Ok(own) => (200, own),
+            Err(refusal) => {
+                if let Some(path) = key_file { let _ = std::fs::remove_file(path); }
+                refusal
+            }
+        }
+    }
+
+    #[unconfined]
+    fn restart(&self) -> (u16, String) {
+        let _one = self.changes.lock().unwrap();
+        if let Err(refusal) = self.name() { return refusal; }
+        let place = beside("before").unwrap_or_default();
+        if let Err(error) = write_own(&place, &BEGUN.lock().unwrap().text) { return refusal(500, &format!("{place} can't be written, so the settings from before couldn't come back: {error}"), "settings_file"); }
+        let ending = self.ending.clone();
+        // A moment later, so that this answer goes out first.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            IS_ASKED.store(true, Ordering::SeqCst);
+            ending.store(true, Ordering::SeqCst);
+        });
+        (200, format!("{{\"restarting\":true,\"started\":\"{}\",\"address\":{}}}", self.started, quoted(&self.next_address())))
+    }
+}
