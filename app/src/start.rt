@@ -53,8 +53,9 @@ pub fn start(words: &[String]) -> Result<Start, String> {
     }
     let has = |name: &str| own.iter().any(|own| own == name);
     if has("-m") || has("--model") || has("--models") { return Err(format!("`{}` takes the model itself: {} qwen4, or the path of a file", words[0], words[0])); }
-    if plain.is_empty() { return Err(format!("`{}` needs a model: {} qwen4, or the path of a file. `list` shows the models", words[0], words[0])); }
     let settings = config::read()?;
+    if plain.is_empty() && serves { return all(own, &settings); }
+    if plain.is_empty() { return Err(format!("`{}` needs a model: {} qwen4, or the path of a file. `list` shows the models", words[0], words[0])); }
     let (path, known) = located(&plain[0], &settings, true)?;
     let mut flags = vec![String::from("-m"), path.clone()];
     flags.extend(config::flags(&config::layered(&settings, &plain[0], known, &path, serves)?, &|name| has(name))?);
@@ -80,6 +81,43 @@ pub fn start(words: &[String]) -> Result<Start, String> {
     }
     flags.extend(own);
     Ok(Start { flags, known })
+}
+
+/// The options that are for the server itself when it has several models. The others are for each model.
+const COMMON: [&str; 8] = ["host", "port", "api-key-file", "allow-origin", "unload-after", "log-level", "log-file", "crash-folder"];
+
+/// `serve` without a model: all models of this computer, each loaded when it is asked for. They become a file as `--models` takes it.
+#[unconfined]
+fn all(own: Vec<String>, settings: &Own) -> Result<Start, String> {
+    if let Some(flag) = own.iter().find(|own| own.starts_with("--") && !COMMON.contains(&own[2..].as_ref())) {
+        return Err(format!("`serve` without a model serves all, so {flag} doesn't go with it. `serve qwen4 {flag} ...` is for one, and `config set` for all"));
+    }
+    let mut out = String::from("# Written by `serve` at each start. To change something: config set\n");
+    let mut names = Vec::new();
+    for (name, known) in config::models(settings) {
+        let Ok((path, _)) = located(&name, settings, false) else { continue };
+        out.push_str(&format!("\n[{name}]\nmodel = {path}\n"));
+        for config::Setting { name, value, .. } in config::layered(settings, &name, known, &path, true)? {
+            if COMMON.contains(&name.as_str()) { continue; }
+            // Options without a value are written as true or false in that file.
+            let value = match value.as_str() { "yes" if config::SWITCHES.contains(&name.as_str()) => "true", "no" if config::SWITCHES.contains(&name.as_str()) => "false", other => other };
+            out.push_str(&format!("{name} = {value}\n"));
+        }
+        names.push(name);
+    }
+    if names.is_empty() { return Err(String::from("there is no model on this computer yet. `pull qwen4` gets one, and `config set models-folder FOLDER` says where others are")); }
+    let folder = crate::state_folder().ok_or("HOME isn't set, so there is no place for the list of models")?;
+    let path = format!("{folder}/all-models.ini");
+    std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&path, &out)).map_err(|error| format!("{path} can't be written: {error}"))?;
+    eprintln!("Serving {}. Each one is loaded when it is asked for, which takes some seconds.", names.join(", "));
+    let mut flags = vec![String::from("--serve"), String::from("--models"), path];
+    for name in COMMON {
+        if own.iter().any(|own| own[..] == format!("--{name}")) { continue; }
+        if let Some(value) = config::common(settings, name) { flags.extend([format!("--{name}"), value]); }
+    }
+    if !own.iter().chain(&flags).any(|own| own == "--log-file") { flags.extend([String::from("--log-file"), String::from("auto")]); }
+    flags.extend(own);
+    Ok(Start { flags, known: None })
 }
 
 /// `list` and `info MODEL`.
