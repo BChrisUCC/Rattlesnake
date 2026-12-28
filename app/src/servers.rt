@@ -106,10 +106,16 @@ fn told(own: &Running, numbers: &Value) -> String {
     let float = |path: &[&str]| float_at(numbers, path).unwrap_or(0.0);
     let doing = match text_at(numbers, &["state"]).as_deref() { Some("writing") => format!("writing, {:.0} tokens/s", float(&["now", "written"])), Some("reading") => format!("reading a prompt, {:.0} tokens/s", float(&["now", "read"])), _ => String::from("ready for a question") };
     let waiting = match count(&["requests", "waiting"]) { 0 => String::new(), own => format!(", {own} waiting") };
-    let mut out = format!("{}   {doing}{waiting}\n", own.model);
+    // A server for several models tells the numbers of the one that is loaded.
+    let loaded = text_at(numbers, &["model"]).filter(|name| *name != own.model);
+    let is_here = at(numbers, &["uptime"]).is_some();
+    let doing = match &loaded { _ if is_here => doing, Some(name) => format!("{name} is loading"), None => String::from("no model is loaded. The first question loads one") };
+    let name = match loaded { Some(name) if is_here => format!("{}, {name} is loaded", own.model), _ => own.model.clone() };
+    let mut out = format!("{name}   {doing}{waiting}\n");
     let mut row = |name: &str, value: String| out.push_str(&format!("  {name:<17}{value}\n"));
     row("Address for apps", format!("http://{}/v1", own.address));
     row("In the browser", format!("http://{}", own.address));
+    if !is_here { return out; }
     row("Runs for", seconds(float(&["uptime"])));
     row("Answers", format!("{}{}, {} tokens written", grouped(count(&["requests", "answered"]) as usize), match count(&["requests", "failed"]) { 0 => String::new(), own => format!(", {own} failed") }, grouped(count(&["tokens", "written"]) as usize)));
     if float(&["last", "written"]) > 0.0 { row("Last answer", format!("{:.0} tokens/s, first word after {}", float(&["last", "written"]), seconds(float(&["last", "first_token"])))); }

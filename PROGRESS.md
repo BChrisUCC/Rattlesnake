@@ -145,7 +145,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - `tools/settings.py` for each model: batch size, threads and draft length. Another batch size for Qwen4 needs its accuracy check, as its top token is at 99.02%.
 - Short requests before a long one: whether any wait shows in daily use (`rattlenode_wait_seconds`). Round 8 of the feature plan, several answers at once, only if it does.
 
-**Being built on `release-2026-12-27`:** the settings tab and the statistics of the web page. After that stage 3 (`pull`, first start) and stage 4 (package, guides) of `docs/RELEASE_PLAN.md`.
+**Left in `docs/RELEASE_PLAN.md`:** a build container (4.1), a test pack for other cards (4.3), speeds with one card (4.5), checks on GitHub (4.7), and the release itself.
 
 **Open, for the owner to decide:** merging `release-2026-12-27` and `ahead-default-2026-12-27`, whether `RATTLE_FOLLOW` and `RATTLE_SHARED_DRAW` become the default, and whether `PROMPT.md` takes up the features that were built after v1.0 on the owner's word.
 
@@ -1191,3 +1191,21 @@ Branch `release-2026-12-27` on top of `main` at `cf76c09`, local. The owner acce
 - **NemoChonk's tool calls** (`tools/score_calls.py`, `--ctx-size 65536 --batch-size 2048 --threads 8`): 31 of 33 right. Both others are choices of the model that the task doesn't count: it wrote a file anew instead of editing it, and read 200 lines
   instead of the whole file. No call was broken.
 - **Not checked:** the apps themselves (Unsloth, Jan, Zed, Open WebUI) against this build, a real card without kernels, browsers other than Chromium.
+
+### First release: the parts together, and tests with the real models (2026-12-27)
+Branch `release-2026-12-27`, with `release-stats-2026-12-27` and `release-settings-2026-12-27` merged into it. All local.
+- **Settings on the page:** `GET` and `POST /settings`, `POST /restart` (`app/src/control.rt`, `app/src/settings.json`, `watch/shim/again.c`): 79 options with a description. New values are tried by a second program that only plans, with the memory that was free before the model was
+  loaded. The program then starts itself again in the same process, and the settings from before come back if that fails. That covers starts that end with a message, not a crash.
+- **Statistics:** `engine/tally`, `/stats`, `rattlenode stats` and a page. A line of numbers for each answer, at most 64 MiB, no text. `config set count-answers no` turns it off.
+- **All models:** `serve` without a name. **First start:** `rattlenode` alone shows which models fit. **Apps:** `connect claude-code` with `--undo`, and `setup` also for Zed, Unsloth Studio, Open WebUI and Jan.
+- **Package:** `tools/package.sh` and `tools/install.sh` (no root, going back, removing). Tried on this computer and in a Debian 13 container without network, with this computer's `xz` and `libstdc++` in it.
+- **Front page:** `README.md` is short now, and the guide with all options is `docs/GUIDE.md`. `doctor` estimates the RAM from the files and the cards instead of fixed numbers, and takes names. Crash reports keep only the last part of each path.
+- **Without a model, all exit 0:** `check_docs.py`, `check_settings.py`, `check_servers.py`, `check_terminal.py`, `check_pull.py`, `check_stats.py`, `check_page.py`, `check_openapi.py`, `check_watch_parts.py`, `check_router.py`, `check_web_settings.py`, `//tests/aids:trial`.
+- **With Qwen4:** `check_setup.py ... --ctx-size 65536` all ok, with Claude Code itself and `connect` there and back. From the page and over HTTP: 262,144 to 65,536 tokens and 8 to 7 threads, back after 11 to 13 s in the same process. 1,048,576 tokens are refused with the
+  size that fits, a running answer ends before the restart, and the cards are given back at the end. Muse Glimmer the same, back after 6.5 s.
+- **All three through one server,** each asked twice in turns: right answers. A change took 9 to 12 s to Qwen4, 14 to 21 s to Muse Glimmer (with its thoughts) and 17 to 20 s to NemoChonk.
+- **Long text with Qwen4** (`tools/check_score.py`, the first 16,384 tokens of this file, perplexity over all, and past 8,192): both cards 5.15750 and 5.35838, RTX 3060 Ti alone 5.15940 and 5.36024, P100 alone 5.15737 and 5.35887, processor alone 5.15697 and 5.35525
+  (1,233 s). The largest difference is 0.09%.
+- **Learned:** a program that asks CUDA for the cards' memory keeps about 390 MB of them for as long as it runs. The server for several models did that for the settings page, and no longer does. For the same reason a second program that asks the cards while a model fills them can make
+  that one run out of memory (seen once with the P100 alone), so the first start doesn't ask while a server runs. `doctor` and `cards` still do.
+- A constant that holds very much text can't be proved: the page's program passed with 134 KB and failed with 160 KB, so it is in two constants now. The description of the server failed near 64 KB.
