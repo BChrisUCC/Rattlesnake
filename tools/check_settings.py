@@ -25,6 +25,8 @@ with tempfile.TemporaryDirectory() as home:
         code, out, err = run('config', *words); check(f'refuses config {" ".join(words)}', code == 1 and why in err and not os.path.exists(file), (code, out, err))
     code, out, err = run('config', 'set', 'models-folder', '~/own'); check('a folder of the user', code == 0 and 'Q4_0' in run('list')[1], (out, err, run('list')))
     a = shown('muse'); check('a drafter beside the model', 'dflash-x' in str(a['draft-model']) and a['ctx-size'][0].startswith('163840'), a)
+    code, out, err = run('config', 'set', 'pictures', 'yes'); code, out, err = run('serve', 'muse'); check('pictures without their file', code == 1 and 'mmproj' in err and 'line' in err, err)
+    open(f'{home}/own/muse/mmproj-BF16.gguf', 'w').write('GGUF'); check('pictures with it', 'mmproj-BF16' in str(shown('muse').get('mmproj')), shown('muse')); run('config', 'reset', 'pictures')
     run('config', 'set', 'threads', '6'); run('config', 'set', 'qwen', 'threads', '4'); run('config', 'set', 'qwen4', 'temp', '0.7'); text = open(file).read()
     check('set writes into the right section', text.count('[qwen4]\n') == 2 and text.endswith('[qwen4]\nthreads = 4\ntemp = 0.7\n') and '\nmodels-folder = ~/own\nthreads = 6\n' in text, text)
     a, b, c = shown('qwen4'), shown('nemochonk'), shown('qwen4', RATTLESNAKE_THREADS='3')

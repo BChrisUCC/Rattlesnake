@@ -118,7 +118,7 @@ function take(run, event) {
   return false;
 }
 /** The server's own times, in the names of this page. */
-const timed = own => own ? { speed: own.predicted_per_second, rspeed: own.prompt_n > 0 ? own.prompt_per_second : null, first: own.prompt_ms / 1e3, tried: own.draft_n, accepted: own.draft_n_accepted } : {};
+const timed = own => own ? { speed: own.predicted_per_second, rspeed: own.prompt_n > 0 ? own.prompt_per_second : null, first: own.prompt_ms / 1e3, tried: own.draft_n, accepted: own.draft_n_accepted, ...(own.waited_ms >= 1e3 ? { waited: own.waited_ms / 1e3 } : {}), hits: own.experts_on_cards, slow: own.why_slow } : {};
 
 /** An answer that nobody keeps: it ends with this page. It brings its times along. */
 async function writeOnce(run, body) {
@@ -187,7 +187,7 @@ function end(run, { stat, usage, error, isLost }) {
   run.isOver = true; RUNS.delete(chat.id); chat.changed = Date.now();
   // A server that can't be reached may still write. Then the answer can be looked for later.
   if (!isLost) chat.pending = null;
-  if (stat) { own.stat = { ...own.stat, ...stat, ...(run.waited >= 1 ? { waited: run.waited } : {}) }; settle(own, chat); if (usage?.read != null) chat.used = usage.read + usage.written; }
+  if (stat) { own.stat = { ...own.stat, ...(run.waited >= 1 ? { waited: run.waited } : {}), ...stat }; settle(own, chat); if (usage?.read != null) chat.used = usage.read + usage.written; }
   if (error) own.error = error;
   own.when = Date.now(); keep(chat); drawAll(own);
   say(error ? 'The answer failed' : stat.end === 'stopped' ? 'Stopped' : 'The answer is finished');
@@ -214,10 +214,11 @@ async function count(run) {
     await pause(120);
   }
 }
-/** Says in words why an answer started late, if the server's numbers tell. */
+/** Says in words why an answer started late or was slow: the server's own words, or else what its numbers tell. */
 function settle(own, chat) {
   const { stat } = own, fresh = stat.read - stat.known, asked = chat.msgs[chat.msgs.indexOf(own) - 1]; delete own.why;
-  if (stat.waited >= 2 && stat.waited > (stat.first ?? 0)) own.why = `Slow start: it waited about ${n(stat.waited)} s for another answer.`;
+  if (stat.slow) own.why = stat.slow;
+  else if (stat.waited >= 2 && stat.waited > (stat.first ?? 0)) own.why = `Slow start: it waited about ${n(stat.waited)} s for another answer.`;
   else if (stat.first >= 3 && fresh >= 1000) own.why = asked?.files?.length ? `Slow start: the file was new, so ${n(fresh)} tokens had to be read. The next question usually starts at once.` : `Slow start: ${n(fresh)} tokens were new to the server and had to be read.`;
 }
 
@@ -275,7 +276,7 @@ async function addFiles(list) {
   for (const file of list) {
     try {
       if (PICTURE.test(file.type) && file.type !== 'image/svg+xml') {
-        if (isReady() && S.props?.modalities?.vision === false) { toast('This model can\'t see pictures here. The server was started without its picture part.'); continue; }
+        if (isReady() && S.props?.modalities?.vision === false) { toast('This model can\'t see pictures here. For that, run: rattlenode config set pictures yes, and start the server again.'); continue; }
         box.files.push({ name: file.name || 'picture', blob: await picture(file) });
       } else {
         if (file.size > MOST_TEXT) { toast(`${file.name} is too long. A text file can have 8 MiB.`); continue; }
@@ -313,7 +314,7 @@ function facts(own) {
   const has = (name, value, text) => value != null && [name, text(value)];
   return h('div', { class: 'facts' }, [has('Writing', own.speed || null, one => n(one, 1) + ' tokens/s'), has('Reading', own.rspeed || null, one => n(one) + ' tokens/s'), has('First word after', own.first, one => n(one + (own.waited ?? 0), 1) + ' s'),
     has('Waited for others', own.waited, one => 'about ' + n(one, 1) + ' s'), has('Newly read', own.read == null ? null : own.read - own.known, one => n(one) + ' tokens'), has('Already known', own.read ? own.known / own.read : null, one => n(one * 100) + '%'),
-    has('Written', own.written, one => n(one) + ' tokens'), has('Of them thoughts', own.thoughts || null, one => n(one) + ' tokens'), has('Guesses that were right', own.tried > 0 ? own.accepted / own.tried : null, one => n(one * 100) + '%'), has('Ended', own.end, one => one)]
+    has('Written', own.written, one => n(one) + ' tokens'), has('Of them thoughts', own.thoughts || null, one => n(one) + ' tokens'), has('Guesses that were right', own.tried > 0 ? own.accepted / own.tried : null, one => n(one * 100) + '%'), has('Experts found on the cards', own.hits, one => n(one * 100) + '%'), has('Ended', own.end, one => one)]
     .filter(Boolean).map(([name, value]) => h('div', {}, h('span', { class: 'soft' }, name), h('b', { class: 'num' }, value))));
 }
 
