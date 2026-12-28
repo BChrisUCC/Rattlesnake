@@ -385,7 +385,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
 | 20.1 | One prompt from the terminal, a file or a pipe | llama.cpp, Ollama, Strata | Works |  |  |
-| 20.2 | Chat in the terminal | llama.cpp, Ollama, Strata, Basalt | Works |  | `--chat`, or `rattlenode chat` with a server that runs. With a line editor |
+| 20.2 | Chat in the terminal | llama.cpp, Ollama, Strata, Basalt | Works |  | `--chat`, or `rattlenode chat` with a server that runs. With a line editor, commands, and numbers under each answer |
 | 20.3 | Chat page in the browser | llama.cpp, KoboldCpp, Ollama, LM Studio, TextGen, Basalt | Missing | 9 |  |
 | 20.4 | Page with live numbers | llama.cpp, Basalt, oMLX, Infernix | Works |  | At `/` |
 | 20.5 | Desktop app | LM Studio, Ollama, KoboldCpp, oMLX | Missing | 9 |  |

@@ -32,16 +32,35 @@ rattlenode -m MODEL-00001-of-00002.gguf --chat
 rattlenode -m MODEL-00001-of-00002.gguf --serve
 rattlenode chat
 ```
-`--models FILE` serves several models (below). Without `-p` and `-f`, the message comes from a pipe. In a `--chat`, each line is a message (one that ends with `\` goes on in the next line), `/new` begins
-another conversation, `/back` takes back the last question and its answer, and `/quit` or Ctrl-D ends it. `--stop TEXT` ends an answer before that text, and `--think-most N` ends the thoughts after N tokens.
+`--models FILE` serves several models (below). Without `-p` and `-f`, the message comes from a pipe. In a `--chat`, each line is a message (one that ends with `\` goes on in the next line). `--stop TEXT` ends an answer before that text, and `--think-most N` ends the thoughts after N tokens.
 With N from 128 on, the model gets a last sentence there that says it has to answer now. `--think-end TEXT` changes it, and an empty text leaves it out.
 Without `--think-most`, thoughts end early enough to leave room for the answer: a quarter of `-n`, but at most 8,000 tokens, and none if `-n` is below 512. `--answer-room N` sets another number, and 0 turns it off. The server does the same with `max_tokens`.
 Thoughts that go round in circles end too: when the same piece of up to 256 tokens comes at least five times in a row, and 256 tokens or more in all.
 
 `rattlenode chat [ADDRESS [NAME]]` is the same conversation with a server that runs already on this computer (default `127.0.0.1:8080`), so it loads no model. It takes `--system TEXT`,
-`-n N` and `--think LEVEL`, and the key from `RATTLENODE_API_KEY`. Pictures only go with `--chat`.
+`-n N` and `--think LEVEL`, and the key from `RATTLENODE_API_KEY`.
 
-In a terminal, both have a line editor: the arrow keys, Home, End and Delete, Ctrl-A, E, U, K and W, and up and down for the earlier messages. A pasted text of several lines is one message, and
+Commands in both:
+
+| Command | What it does |
+|---|---|
+| `/help` | Shows all commands |
+| `/file PATH [QUESTION]` | Puts a text file of at most 16 MiB before the question, or before the next one |
+| `/image PATH` | Adds a PNG or JPEG picture to the next message |
+| `/retry` | Answers the last question again |
+| `/back` | Takes back the last question and its answer |
+| `/new` | Begins another conversation |
+| `/think LEVEL` | `off`, `low`, `medium`, `high` or `max` |
+| `/set NAME VALUE` | A setting for the next answers, such as `/set temp 0.7` or `/set max-tokens 4000`, with the names of the options |
+| `/system TEXT` | Tells the model how to answer. Without a text, that is taken away |
+| `/stats` | All numbers of the last answer |
+| `/quit`, Ctrl+D | Ends |
+
+In a terminal, a pale line under each answer has its numbers: `412 tokens   82 tokens/s   first word 14 s   under 1% known   drafts 71% right   chat 12% full`. *Known* is the part of the
+prompt that was remembered. If the answer was slow, a second line says why. `/set numbers off` turns both off, and `/set numbers all` shows everything. While a long prompt is read, a bar shows how far it is
+and the time that is left. Nothing of this goes into a pipe or a file. `NO_COLOR=1` turns off the pale text and the bar.
+
+In a terminal, both have a line editor: Tab completes commands and file names, the arrow keys, Home, End and Delete, Ctrl-A, E, U, K and W, and up and down for the earlier messages. A pasted text of several lines is one message, and
 `/back` puts the question into the line again. Ctrl+C ends an answer that is being written, and what came of it stays in the conversation. At the prompt, Ctrl+C ends the program.
 
 The answer goes to standard output, the model's thoughts and the speeds to standard error. `--help` lists all options. The

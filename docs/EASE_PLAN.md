@@ -1,6 +1,6 @@
 # Plan for easier use, apps and statistics
 
-Written 2026-12-27 from `main` at `cf76c09`. It adds to `docs/RELEASE_PLAN.md`. The owner's answer of the same day is worked in: no speed card, and the website can change every setting of the server. Nothing in it is built, and no model was run for it: what is said about today was read in the code, and what is said about other programs in their sources or documents. Screens are sketches with made-up figures. Sizes (small, medium, large) are estimates.
+Written 2026-12-27 from `main` at `cf76c09`. It adds to `docs/RELEASE_PLAN.md`. The owner's answer of the same day is worked in: no speed card, and the website can change every setting of the server. On the evening of that day the owner accepted all recommendations, and the building began: section 5 says what is done. No model was run for the plan: what is said about today was read in the code, and what is said about other programs in their sources or documents. Screens are sketches with made-up figures. Sizes (small, medium, large) are estimates.
 
 ## 1. Summary
 
@@ -12,6 +12,8 @@ Written 2026-12-27 from `main` at `cf76c09`. It adds to `docs/RELEASE_PLAN.md`. 
 - **What could set it apart:** saying in words why an answer was slow, and energy for each answer. A short search found energy for each answer in no other product.
 
 ## 2. Decisions
+
+All settled as recommended (owner, 2026-12-27).
 
 | # | Question | Recommendation |
 |---|---|---|
@@ -156,7 +158,7 @@ Fits: 7.0 of 8.0 GB, 9.8 of 12.0 GB, 17 GB of RAM
 | Step | Work | Files | Needs |
 |---|---|---|---|
 | A | 3.1, 3.2, 3.3, 3.4 | `engine/serve`, `engine/router` | nothing. 3.4: decision 7 |
-| B | 1.1 to 1.5, 2.2 | `app/`, `engine/aids`, a new small crate | nothing |
+| B (**done**, 2026-12-27) | 1.1 to 1.5, 2.2 | `app/`, `engine/aids`, a new small crate | nothing |
 | C | 4.1, 4.3, 4.4 | `engine/watch` (own page) | decisions 6 and 11. The line of B |
 | D | 2.1, 2.3, 3.5, 3.6 | `app/`, `engine/cards`, `engine/aids` | after B, together with stage 2 of the release plan |
 | F | 4.2, 4.5 | `engine/router`, `engine/watch`, `app/` | C, and the settings file (2.2, 2.3 of the release plan) |

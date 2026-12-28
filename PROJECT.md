@@ -99,7 +99,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Zeros, and Muse Glimmer's next token (2026-12-27) | NemoChonk skips zeros by default: 52.2 → 53.9 tok/s. Muse Glimmer's first card reads a token while the drafter works: 32.0 → 33.5 tok/s |
 | Room for the answer | Thoughts without a limit leave a quarter of the allowed tokens for the answer, at most 8,000 (`--answer-room`), and end when they go round in circles |
 | After a restart | `--starts FILE` reads the system prompts of the last chats again while nobody asks |
-| Terminal | `rattlenode chat` talks with a running server. A line editor, `/back`, and Ctrl+C ends an answer |
+| Terminal | `rattlenode chat` talks with a running server. A line editor, commands such as `/file`, `/retry` and `/set`, the numbers under each answer and why it was slow, and Ctrl+C ends an answer |
 | Muse Glimmer's drafter | Lends its memory to chats of more than about 84,000 tokens, so 163,840 are allowed with it |
 
 ## Still to do
@@ -130,7 +130,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | `AGENTS.md`, `CLAUDE.md`, `.agents/` | AI agent rules, subagent workflow, and `.md` sync skill (`tools/check_docs.py` verifies consistency) |
 | `TRUST.md`, `SECURITY.md` | What is proved, tested or only trusted, and the rules for the network |
 | `ref/`, `logs/` | Tools for the tests and their output, not in git |
-| `*.bak-*` | Earlier versions of the specification and the log |
+| `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md` | Apache-2.0, and the work of others in this project |
 
 ### The parts of the engine
 | Task | Folders in `engine/` |
@@ -149,5 +149,6 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Texts as vectors and ranking of documents, with models of their own | `embed` |
 | Chat templates from a model's file or an own file (`--chat-template`) | `template` |
 | The commands for daily use, such as `doctor` and `check`, and the logic of a chat's line editor | `aids` |
+| The numbers of an answer in words, and why it was slow | `figures` |
 
 The model files are outside of this folder, in `/mnt/Models/hub` (NVMe; old `/mnt/Stuff/Models/hub` paths symlink to them), and Rattle is in `/mnt/Stuff/rattle`.

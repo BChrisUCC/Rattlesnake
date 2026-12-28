@@ -1,6 +1,6 @@
 # Plan for the public release
 
-Written 2026-12-27 from commit `411c626` (branch `capy-2026-12-27`), which contained all finished work. It was merged into `main` the same day. This is a plan: nothing in it is built.
+Written 2026-12-27 from commit `411c626` (branch `capy-2026-12-27`), which contained all finished work. It was merged into `main` the same day. On the evening of that day the owner accepted all recommendations, and the building began on `release-2026-12-27`: the work list says what is done.
 Easier use, apps, statistics and the chat page are in `docs/EASE_PLAN.md`, which changes decisions 3, 6 and 7 and adds decision 11.
 No model was loaded for it. Marks: **ran** = tried today, **read** = seen in the code only, **estimate** = calculated. Sizes: small, medium, large.
 
@@ -21,7 +21,7 @@ No model was loaded for it. Marks: **ran** = tried today, **read** = seen in the
 
 ## 2. Decisions for the owner
 
-The plan assumes the recommended answer until you choose another.
+All settled as recommended (owner, 2026-12-27). Renting a card (4) and each upload stay separate decisions.
 
 | # | Question | Choices and what they cost | Recommendation |
 |---|---|---|---|
@@ -152,11 +152,11 @@ All present flags, `cards`, `model`, `check`, `setup`, `chat`, `service`, the `r
 | # | What the user gets | Today, with evidence | Change | Size, lane, needs | Risk | Done when |
 |---|---|---|---|---|---|---|
 | 1.1 | All finished work in one place | Merged on 2026-12-27, except 02edf01 of `ahead` (documents and checks only) | Merge that too | small, - | low | `git log main..ahead-2026-12-26` is empty |
-| 1.2 | Permission to use it | No `LICENSE` ever. No MIT text for `muse_draft.cu` and `muse_drafter.rt`, no notice in `grids.rt` and `grids.h`, no Apache text for three proofs | `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, corrected file heads | small, D, decision 1 | lawyer's points in section 7 | Each source in the notices has its text |
-| 1.3 | Errors without a crash | `app/src/main.rt:472` asks CUDA in a thread while `stop` ends the program. This cause is likely, not proven | Start it after the file is known to be good, or wait for it | small, P | low | 100 starts with a wrong name leave no crash report |
-| 1.4 | Unsupported cards are left out, and told | `runs()` is only used in `aids/cards.rt:65` and `doctor.rt:52`, not in `arrange.rt:29` or `muse_glimmer_pass.rt:1325`. `main.rt:583` takes any CUDA error as "no card" | One filter for all, at most two cards, a line about the processor | small, C then P | medium: the filter sits before all loading | Test with made-up cards. Later a real RTX 20 or 50 |
-| 1.5 | Errors in words | `main.rt:555` prints debug text. `doctor` and `model` know the reasons | Use their texts. Exit code 1 from `doctor` if something is bad | small, P | low | All messages of section 3 in a test |
-| 1.6 | No false hints | `serve.sh:24` promises `HOST=0.0.0.0`, which the program refuses. `README.md:117` is wrong about drafts. Four `*.bak-*` files are public | Correct and delete. `check_docs.py` expects those files, so change it too | small, D | none | `check_docs.py`, and a search for the texts |
+| 1.2 **done** | Permission to use it | No `LICENSE` ever. No MIT text for `muse_draft.cu` and `muse_drafter.rt`, no notice in `grids.rt` and `grids.h`, no Apache text for three proofs | `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, corrected file heads | small, D, decision 1 | lawyer's points in section 7 | Each source in the notices has its text |
+| 1.3 **done** | Errors without a crash | `app/src/main.rt:472` asks CUDA in a thread while `stop` ends the program. This cause is likely, not proven | Start it after the file is known to be good, or wait for it | small, P | low | 100 starts with a wrong name leave no crash report |
+| 1.4 **done** | Unsupported cards are left out, and told | `runs()` is only used in `aids/cards.rt:65` and `doctor.rt:52`, not in `arrange.rt:29` or `muse_glimmer_pass.rt:1325`. `main.rt:583` takes any CUDA error as "no card" | One filter for all, at most two cards, a line about the processor | small, C then P | medium: the filter sits before all loading | Test with made-up cards. Later a real RTX 20 or 50 |
+| 1.5 **done** | Errors in words | `main.rt:555` prints debug text. `doctor` and `model` know the reasons | Use their texts. Exit code 1 from `doctor` if something is bad | small, P | low | All messages of section 3 in a test |
+| 1.6 **done** | No false hints | `serve.sh:24` promises `HOST=0.0.0.0`, which the program refuses. `README.md:117` is wrong about drafts. Four `*.bak-*` files are public | Correct and delete. `check_docs.py` expects those files, so change it too | small, D | none | `check_docs.py`, and a search for the texts |
 | 1.7 | Answers known to be right | No score comparison of Qwen4 past 8,192 tokens since its reading changed. NemoChonk's tool calls never scored. One card alone not checked since 2026-12-19 | Run these three checks on the merged program | medium, needs the cards | could find a fault: that's the purpose | Results in `PROGRESS.md` |
 
 ### Stage 2: names, defaults and settings (must). It replaces the run scripts for the owner

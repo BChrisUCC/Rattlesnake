@@ -211,7 +211,7 @@ This project spans many sessions, tools, and context resets.
   - `TRUST.md` and `SECURITY.md` (every `engine/` crate, AnTT proof boundaries, FFI/async stream assumptions, parser limits)
   - `docs/BENCHMARKS.md` and `docs/SPEEDUPS.md` (measured speeds, negative/measure-first results, optimization status)
   - `docs/BUILD.md` and `docs/RATTLE_CHEATSHEET.md` (new test/check commands and verified Rattle/AnTT patterns)
-  - `PROMPT.md` (when scope, capabilities, or workflow rules evolve; never edit historical `*.bak-*` snapshots)
+  - `PROMPT.md` (when scope, capabilities, or workflow rules evolve)
 - **Automated check & git discipline:** Run `python3 tools/check_docs.py` after updating `.md` files, and commit completed milestones or coherent checkpoints with a clear message naming the work unit.
 </cross_session_continuity>
 
