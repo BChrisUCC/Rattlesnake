@@ -123,6 +123,16 @@ A model that doesn't fit is refused before it is read, with what is too small (t
 If 15 GB more are free, Qwen4 also reads its lookup table once after the start, so that Linux keeps it in memory. Other programs can take that memory back at any time.
 
 ## Serve a model, for Unsloth and others
+These scripts serve the site at `http://127.0.0.1:8080` and open it in the browser:
+```sh
+./site-qwen4.sh
+./site-muse-glimmer.sh
+./site-nemochonk.sh
+./site-all.sh           # all models: each is loaded when the site asks it something
+```
+They find the model files in `/mnt/Models/hub`, or in the folder that `RATTLESNAKE_MODELS_FOLDER` names. `QWEN4=FILE`, `MUSE_GLIMMER=FILE` and `NEMOCHONK=FILE` before the script's name take another file,
+`PORT=8081` another port, and `OPEN=0` leaves the browser closed. They use the best settings, and the site's Settings page can change them. Options of the program can follow the script's name.
+
 `rattlenode serve qwen4` starts the server with the same settings as these older scripts:
 ```sh
 ./run-qwen4.sh

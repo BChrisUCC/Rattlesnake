@@ -121,7 +121,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-27 | NemoChonk starts on the next token early; long prompts in groups by default; Muse Glimmer's drafter by default | On `capy-2026-12-27`, measured | 46.6 to 50.2 tok/s with the same texts. 7 to 9% faster reading from 32,000 tokens on. Muse Glimmer 24.5 to 29 to 35 tok/s |
 | 2026-12-27 | NemoChonk's first card works on a hinted token beside the second card | On `capy-2026-12-27`, measured | 50.1 to 52.0 tok/s on new text, 48.7 to 58.8 on repeated text |
 | 2026-12-27 | NemoChonk skips zeros by default, Muse Glimmer's first card reads a token while the drafter works | **Done**, merged into `main` 2026-12-27 | NemoChonk 52.2 to 53.9 tok/s, Muse Glimmer with its drafter 32.0 to 33.5 |
-| 2026-12-27 | First release, stage 1 and first features: license, repairs, models by name, settings file, numbers under each answer, loading screen, web page | On `release-2026-12-27`, checked with all three models, not merged | Qwen4 writes 80.4 to 81.4 tok/s, `main` 77.9 to 81.1 in the same runs |
+| 2026-12-27 | First release, stage 1 and first features: license, repairs, models by name, settings file, numbers under each answer, loading screen, web page | **Done**, merged into `main` 2026-12-27, checked with all three models, not merged | Qwen4 writes 80.4 to 81.4 tok/s, `main` 77.9 to 81.1 in the same runs |
 
 ## Open issues / blockers (2026-12-27)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -1216,3 +1216,6 @@ Branch `release-2026-12-27`, with `release-stats-2026-12-27` and `release-settin
 - **Not checked:** a whole model with `pull` from Hugging Face, the windows of Jan, Zed and Open WebUI, cards other than the two here, browsers other than Chromium, Muse Glimmer and NemoChonk on one card alone.
 - **`--model FILE` with `run` and `serve`** (asked for by the owner), at any place among the flags, and `rattlenode --model FILE` alone in a terminal starts a talk with the best settings. `serve --model FILE --show-plan` gives the same plan as `serve qwen4 --show-plan`,
   and a talk with the real Qwen4 worked. `check_settings.py`, `check_terminal.py`, `check_web_settings.py` exit 0.
+- **Scripts that serve the site** (asked for by the owner): `site-qwen4.sh`, `site-muse-glimmer.sh`, `site-nemochonk.sh` and `site-all.sh`, with `tools/site.sh`. They find the model files, start `serve --model FILE` (or `serve` for all) and open the browser. Each was started with
+  the real model: the page came, the browser was called once, "17 times 3" was answered with 51, and SIGTERM ended it with exit 0.
+- **Merged into `main`** 2026-12-27, with the owner's yes.
