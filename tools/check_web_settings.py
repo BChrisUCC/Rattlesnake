@@ -36,7 +36,7 @@ def tiny(path):
 # The table that the page shows, against the flags that the program takes.
 table = json.load(open(f'{root}/app/src/settings.json')); rows = [row for group in table['groups'] for row in group['settings']]; keys = [row['key'] for row in rows]
 usual = {k: v for k, v in os.environ.items() if not k.startswith(('RATTLE', 'HF_', 'XDG_'))}
-flags = {word[2:] for word in re.split(r'[^A-Za-z0-9-]', subprocess.run([program, 'help', 'all'], capture_output=True, text=True, timeout=30).stdout) if word.startswith('--') and len(word) > 2} - {'undo'}   # that one belongs to `connect`
+flags = {word[2:] for word in re.split(r'[^A-Za-z0-9-]', subprocess.run([program, 'help', 'all'], capture_output=True, text=True, timeout=30).stdout) if word.startswith('--') and len(word) > 2} - {'undo', 'follow', 'json'}   # these belong to `connect`, `logs` and `stats`
 names = {line.split()[0] for line in subprocess.run([program, 'config', 'names'], capture_output=True, text=True, timeout=30).stdout.split('\n\n')[0].splitlines()}
 check('each flag is in the table, or among those that are no setting of a server', not flags - set(keys) - set(table['elsewhere']), flags - set(keys) - set(table['elsewhere']))
 check('the table has no unknown name', not set(keys) - flags - names and not set(table['elsewhere']) - flags, (set(keys) - flags - names, set(table['elsewhere']) - flags))
