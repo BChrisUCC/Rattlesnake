@@ -90,11 +90,10 @@ The owner asked for this page on 2026-12-27.
 
 | Part | Missing in the server |
 |---|---|
-| Settings | List of options with name, sentence, kind, limits, value and source. Saving, checking and falling back. Memory figures for values that aren't used yet |
-| Status | History of answers with the name of the app (2.5), reasons for slow starts (2.2), the log on the page |
-| Statistics | Turning the counting off from the page. Today it shows the line for the terminal |
+| Settings | Built on 2026-12-27, except live memory bars while a value changes, "Show as a command" and "Bring in a file" |
+| Status | The log on the page |
+| Statistics | Built on 2026-12-27. Turning the counting off is a setting ("Count answers for the statistics"), under Server |
 | Connect | "Last asked" for each app |
-| Chat | "Continue" with `continue_final_message` (refused today with 400) |
 
 Order: Chat and Connect with step C of the plan, Settings with step F, and the simple Status page from today's live page. Statistics come with step G. Experts map, branches and import can follow after the release.
 

@@ -2,6 +2,7 @@
 //! Checks of the computer before a model is loaded, each with a line and what to do. Nothing is changed.
 
 use crate::cards::no_card;
+use crate::catalog::{KNOWN, needs};
 use gpu::runs;
 use crate::header::{open, shards};
 use crate::model::{size, support};
@@ -13,9 +14,6 @@ use std::os::linux;
 const GIB: u64 = 1 << 30;
 /// What the program leaves free beside what it takes (`--ram-gib`'s default).
 const LEFT: u64 = 4;
-/// RAM in GiB that each model takes with its run script, from docs/BENCHMARKS.md: what was measured while running with the
-/// script's context, and its room for earlier chats (8, 2 and 2 GiB).
-const NEEDS: [(&str, &str, u64); 3] = [("qwen4exp", "Qwen4", 28), ("nemochonk", "NemoChonk", 48), ("muse-glimmer", "Muse Glimmer", 6)];
 /// The default of --cache-disk-gib and --save-chats-gib.
 const CHATS: u64 = 20;
 
@@ -42,7 +40,9 @@ fn read(path: &str) -> String {
     fs::read_to_string(path).unwrap_or_default()
 }
 
-fn check_cards(out: &mut Report) {
+/// Gives the free memory of the cards that can be used.
+fn check_cards(out: &mut Report) -> u64 {
+    let mut usable = 0;
     let version = read("/proc/driver/nvidia/version");
     let driver = version.lines().next().and_then(|line| line.split_ascii_whitespace().find(|word| word.contains('.') && word.starts_with(|one: char| one.is_ascii_digit())));
     match driver {
@@ -52,6 +52,7 @@ fn check_cards(out: &mut Report) {
     match gpu::cards() {
         Ok(cards) if !cards.is_empty() => {
             for card in cards {
+                if runs(card.capability) { usable += card.free; }
                 if !runs(card.capability) {
                     out.bad(format!("card {} has compute capability {}, for which the kernels aren't built. Leave it out with --gpu", card.device, card.capability));
                 } else if card.total.saturating_sub(card.free) > GIB {
@@ -63,22 +64,23 @@ fn check_cards(out: &mut Report) {
         }
         _ => out.bad(format!("{}. Without a card, use --backend cpu", no_card(None).unwrap_or_default())),
     }
+    usable
 }
 
-/// `architecture` of the model that was given, if one was.
-fn check_memory(out: &mut Report, architecture: Option<&str>) {
+/// `architecture` of the model that was given, if one was, and the free memory of the cards. The needs are estimates, without room for earlier chats.
+fn check_memory(out: &mut Report, architecture: Option<&str>, cards: u64) {
     let Some(free) = cpu::available_memory() else { return out.note(String::from("the free RAM can't be read from /proc/meminfo")) };
-    let wanted: Vec<&(&str, &str, u64)> = NEEDS.iter().filter(|one| architecture.map_or(true, |own| own == one.0)).collect();
+    let wanted: Vec<(&str, u64)> = KNOWN.iter().filter(|own| architecture.map_or(true, |word| word == own.architecture)).map(|own| (own.title, needs(own, cards) + LEFT * GIB)).collect();
     if wanted.is_empty() {
         return out.note(format!("{} of RAM are free. What this model needs isn't known", size(free)));
     }
-    let list = |those: &[&(&str, &str, u64)]| those.iter().map(|one| format!("{} {} GiB", one.1, one.2 + LEFT)).collect::<Vec<_>>().join(", ");
-    let (fit, short): (Vec<_>, Vec<_>) = wanted.into_iter().partition(|one| free >= (one.2 + LEFT) * GIB);
+    let list = |those: &[(&str, u64)]| those.iter().map(|one| format!("{} (about {} GiB)", one.0, one.1.div_ceil(GIB))).collect::<Vec<_>>().join(", ");
+    let (fit, short): (Vec<_>, Vec<_>) = wanted.into_iter().partition(|one| free >= one.1);
     let free = size(free);
     if short.is_empty() {
-        out.ok(format!("{free} of RAM are free, enough for {} (with the {LEFT} GiB that stay free)", list(&fit)));
+        out.ok(format!("{free} of RAM are free, enough for {}", list(&fit)));
     } else if fit.is_empty() {
-        out.bad(format!("{free} of RAM are free, too little for {}. Close programs, or use smaller --ctx-size and --cache-gib", list(&short)));
+        out.bad(format!("{free} of RAM are free, too little for {}. Close programs, or take a smaller model: `list` shows them", list(&short)));
     } else {
         out.note(format!("{free} of RAM are free: enough for {}, not for {}. Close programs for those", list(&fit), list(&short)));
     }
@@ -198,9 +200,9 @@ fn check_model(out: &mut Report, first: &str) -> Option<String> {
 /// Checks the computer, and the model's files if its first one is given. Also says whether nothing is bad.
 pub fn doctor(model: Option<&str>) -> (String, bool) {
     let mut out = Report(String::new(), false);
-    check_cards(&mut out);
+    let cards = check_cards(&mut out);
     let architecture = model.and_then(|first| check_model(&mut out, first));
-    check_memory(&mut out, architecture.as_deref());
+    check_memory(&mut out, architecture.as_deref(), cards);
     check_locking(&mut out);
     check_swap(&mut out);
     check_processor(&mut out);

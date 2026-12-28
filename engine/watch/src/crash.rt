@@ -14,11 +14,20 @@ mod shim {
 /// The values of these flags are what the user says to the model.
 const PRIVATE: [&str; 5] = ["-p", "--prompt", "--system", "--stop", "--think-end"];
 
-/// The arguments of the program without what the user says to the model.
+/// The text without the user's own folder, which often has their name: a report is made to be shown to others.
+#[unconfined]
+fn short(text: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(home) if home.trim_end_matches('/').len() > 1 => text.replace(home.trim_end_matches('/'), "~"),
+        _ => String::from(text),
+    }
+}
+
+/// The arguments of the program without what the user says to the model, and of each path only its last part.
 pub fn clean(arguments: &[String]) -> String {
     let (mut out, mut hides) = (Vec::with_capacity(arguments.len()), false);
     for word in arguments {
-        out.push(if hides { "(left out)" } else { word.as_str() });
+        out.push(if hides { String::from("(left out)") } else { match word.trim_end_matches('/').rsplit_once('/') { Some((_, last)) => format!(".../{last}"), None => word.clone() } });
         hides = !hides && PRIVATE.contains(&word.as_str());
     }
     out.join(" ")
@@ -31,8 +40,8 @@ pub fn prepare(folder: &str, about: &str) -> bool {
         let text = format!("{info}");
         eprintln!("{text}");
         // What a failed `unwrap` shows could be anything.
-        let short = match text.split_once("value: ") { Some((start, _)) => start, None => text.as_str() };
-        shim::watch_reason(short.as_bytes());
+        let part = match text.split_once("value: ") { Some((start, _)) => start, None => text.as_str() };
+        shim::watch_reason(short(part).as_bytes());
     }));
     shim::watch_ready(folder.as_bytes(), about.as_bytes()) == 0
 }
@@ -40,7 +49,8 @@ pub fn prepare(folder: &str, about: &str) -> bool {
 /// What the cards are doing, for the report.
 pub fn set_cards(text: &str) { shim::watch_state(text.as_bytes()); }
 
-pub(crate) fn note(line: &str) { shim::watch_note(line.as_bytes()); }
+#[unconfined]
+pub(crate) fn note(line: &str) { shim::watch_note(short(line).as_bytes()); }
 
 /// Writes the report for an end that isn't a signal. Gives its path.
 #[unconfined]

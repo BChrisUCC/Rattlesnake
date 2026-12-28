@@ -176,7 +176,7 @@ All present flags, `cards`, `model`, `check`, `setup`, `chat`, `service`, the `r
 | 3.1 **done** | `pull qwen4` | Nothing. Rattle has no encryption for web connections and can't start programs, but the router's C code can | Start `curl`. Resume, compare SHA-256 (Hugging Face gives it), check free space first, show progress. Pinned file versions, shared folder layout | large, P, 2.1, decision 5 | Hugging Face changes its pages. Keep the by-hand way | Break off at half, go on, damage a byte: it is noticed |
 | 3.2 **done**, with estimates instead of the planner | The guided first start | `which model? See --help` (ran) | Joins `doctor`, the plan and `pull`. The plan must also work for a model that isn't there yet, and for the processor alone | medium, P, 3.1 | A wrong recommendation costs 35 GB. So a cautious one | Made-up PCs give the right advice |
 | 3.3 **done** | `connect claude-code` writes and tests | `setup` prints for 7 programs, `--check` tests | Write Claude Code's JSON with backup and undo. The others: print, then test | medium, P, 2.1 | harms a foreign file: backup, and refuse if it can't be read | Connect, undo: the file is as before to the byte |
-| 3.4 | A `doctor` that fits any PC | RAM needs are fixed numbers from this PC (`doctor.rt:15`) | Ask the planner, add the fix to each line. Explain locked memory, which most Linux versions limit | small, P, 3.2 | low | Plans for 4 made-up PCs |
+| 3.4 **done** | A `doctor` that fits any PC | RAM needs are fixed numbers from this PC (`doctor.rt:15`) | Ask the planner, add the fix to each line. Explain locked memory, which most Linux versions limit | small, P, 3.2 | low | Plans for 4 made-up PCs |
 
 ### Stage 4: package and public page (must)
 | # | What the user gets | Today, with evidence | Change | Size, lane, needs | Risk | Done when |
@@ -186,7 +186,7 @@ All present flags, `cards`, `model`, `check`, `setup`, `chat`, `service`, the `r
 | 4.3 | It says honestly which cards work | Only an RTX 3060 Ti and a Tesla P100 were ever used | A test pack without a model (kernels against exact math), then one rented RTX 40. A GTX 10 from a volunteer | medium, C and B, decision 4 | A fault on other cards | Test pack passes. Until then: "should work" |
 | 4.4 **front page done** | A page that a newcomer understands | `README.md` has 324 lines | One page, then guides for models, settings, apps, problems, building. Logs and plans to `docs/dev/` | medium, D, stages 2 and 3 | broken links: one commit, `check_docs.py` adapted | A stranger follows it (section 6) |
 | 4.5 | Honest speeds | No current number for one card alone | Measure each model on one card and on two, and RAM, with the finished program | small, needs the cards, 4.1 | none | Table with settings and hardware |
-| 4.6 | Safe bug reports | Crash reports hold full paths, often with the login name | `report` and crash files shorten paths. Issue forms, private security reports on GitHub, change log | small, P and D | low | A report with a planted name doesn't show it |
+| 4.6 (paths **done**) | Safe bug reports | Crash reports hold full paths, often with the login name | `report` and crash files shorten paths. Issue forms, private security reports on GitHub, change log | small, P and D | low | A report with a planted name doesn't show it |
 | 4.7 | Checks on GitHub | None | Documents, notices, and starting the finished package. Building there isn't possible (16 GB RAM, 6 hours). Never a runner on the owner's PC | small, B | none | A planted mistake is found |
 
 ### Should have, soon after
