@@ -16,7 +16,7 @@ const h = (kind, more = {}, ...kids) => {
 const btn = (text, act, kind = 'btn', more = {}) => h('button', { type: 'button', class: kind || null, onclick: act, ...more }, text);
 const n = (value, digits = 0) => Number(value).toLocaleString('en', { minimumFractionDigits: digits, maximumFractionDigits: digits });
 const pause = ms => new Promise(done => setTimeout(done, ms));
-const ICON = { chat: 'M4 5h16v11H9l-5 4z', status: 'M3 13h4l3-8 4 14 3-6h4', connect: 'M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4', find: 'M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM15.5 15.5L20 20' };
+const ICON = { chat: 'M4 5h16v11H9l-5 4z', status: 'M3 13h4l3-8 4 14 3-6h4', stats: 'M5 20v-7M12 20V4M19 20v-11', connect: 'M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4', find: 'M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM15.5 15.5L20 20' };
 const draw = (kind, more = {}) => { const own = document.createElementNS('http://www.w3.org/2000/svg', kind); for (const [name, value] of Object.entries(more)) own.setAttribute(name, value); return own; };
 const icon = name => { const own = draw('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' }); own.append(draw('path', { d: ICON[name] })); return own; };
 const say = text => { $('live').textContent = text; };

@@ -1,10 +1,11 @@
 """tools/fake_server.py: a server without a model for tools/check_page.py. It gives the page as the program does, and answers in the shapes that
 engine/serve and engine/router have, with made-up words. What it is asked in the last question says how it answers (`answer_for`)."""
-import base64, json, os, re, subprocess, threading, time
+import atexit, base64, json, os, random, re, shutil, subprocess, tempfile, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PARTS = f"{ROOT}/bazel-bin/tests/watch/parts"
+SUMS = f"{ROOT}/bazel-bin/tests/tally/sums"
 CONTEXT = 262144
 
 
@@ -94,6 +95,24 @@ def pieces(text, size=5): return [text[at:at + size] for at in range(0, len(text
 class Stopped(Exception): pass
 
 
+def lines_of_answers(models=("Qwen4-35B-A3B", "NemoChonk-95B", "Muse Glimmer"), days=90, seed=1):
+    """Made-up lines of the statistics for so many days until now, with some settings that were changed."""
+    rng, now, out = random.Random(seed), time.time(), []
+    speeds = {name: (90, 52, 31, 60, 44, 70, 20)[at % 7] for at, name in enumerate(models)}
+    changes = [(24, models[0], "draft", "none", "model"), (12, models[1 % len(models)], "ctx-size", "262144", "65536"), (8, models[0], "threads", "8", "12"), (8, models[0], "RATTLE_AHEAD", "", "1")] if days > 30 else []
+    for day in range(days):
+        for _ in range(rng.randint(6, 26)):
+            at = now - day * 86400 - rng.random() * 43200 - 60; model = rng.choices(models, [6, 3, 1, 1, 1, 1, 1][:len(models)])[0]; app = rng.choice(["claude-cli", "Web page", "OpenAI", "Other"])
+            chat = int(500 + rng.random() ** 2 * 150000); slow = rng.choice([None] * 7 + ["new", "changed", "mixed", "turn", "load"]); read = int(chat * rng.random()) if slow in ("new", "changed", "mixed") else min(chat, rng.randint(20, 1500))
+            speed = speeds[model] * (1 - 0.3 * chat / 160000) * rng.uniform(0.85, 1.15) * (1.2 if model == models[0] and day < 24 else 1); written = rng.randint(20, 1800); thoughts = int(written * rng.random() * 0.7); reading, writing = read / 1800, written / speed
+            own = dict(at=round(at, 3), model=model, app=app, chat=chat, known=chat - read, read=read, written=written, thoughts=thoughts, waited=rng.uniform(2, 12) if slow in ("turn", "load") else 0, reading=reading, thinking=thoughts / speed, writing=writing, end="stop")
+            if slow: own["slow"] = slow
+            if rng.random() < 0.97: own["joules"] = round((reading + writing) * rng.uniform(190, 260), 1)
+            out.append(own)
+    out += [dict(at=round(now - ago * 86400, 3), model=model, change=name, **{"from": before, "to": after}) for ago, model, name, before, after in changes]
+    return sorted(out, key=lambda own: own["at"])
+
+
 class State:
     """What a server knows. `several` makes it one for several models, and `keeps` is off as with --keep-answers 0."""
     def __init__(self, several=False, key=None, keeps=True):
@@ -103,6 +122,8 @@ class State:
         self.loaded, self.loading, self.count, self.begun = None if several else "Qwen4-35B-A3B", None, 0, time.time()
         self.own = dict(read=0, known=0, written=0, answered=0, failed=0, tried=0, accepted=0, first=0.0, read_speed=0.0, write_speed=0.0)
         self.down = False
+        # The lines of the statistics, which the program's own code adds up.
+        self.folder, self.counting, self.sums = tempfile.mkdtemp(prefix="fake-stats-"), True, []; atexit.register(shutil.rmtree, self.folder, True)
 
     def numbers(self):
         if not self.loaded: return dict(model=self.loading, state="loading" if self.loading else "empty")
@@ -116,6 +137,15 @@ class State:
             chats=dict(ram=6, ram_bytes=5 << 30, disk=2, disk_bytes=700 << 20), memory=dict(ram=21 << 30, ram_highest=23 << 30, swap=0),
             cards=[dict(card=0, name="NVIDIA GeForce RTX 3060 Ti", load=71, heat=61, power=142.4, power_limit=200.0, used=7624 << 20, total=8192 << 20), dict(card=1, name="Tesla P100-PCIE-12GB", load=None, heat=54, power=118.0, power_limit=None, used=10900 << 20, total=12288 << 20)],
             experts=dict(hits=0.8412, copies=812), drafts=dict(tried=own["tried"], accepted=own["accepted"], share=own["accepted"] / own["tried"] if own["tried"] else None))
+
+    def note(self, lines):
+        for own in lines:
+            with open(f"{self.folder}/{time.strftime('%Y-%m', time.gmtime(own['at']))}.jsonl", "a") as file: file.write(json.dumps(own, separators=(",", ":")) + "\n")
+
+    def stats(self, query):
+        self.sums.append(query); wish = [query.get(name) or "-" for name in ("from", "to", "model", "app")]
+        raw = subprocess.run([SUMS, "sums", self.folder, str(int(time.time()) + 1), *wish], capture_output=True, check=True, timeout=30).stdout
+        return dict(counting=self.counting, **json.loads(raw))
 
     def models(self):
         if not self.several: return [dict(id=name, object="model", created=0, owned_by="local", max_model_len=CONTEXT, meta=dict(n_ctx=CONTEXT)) for name in ("Qwen4-35B-A3B", "qwen4")]
@@ -188,6 +218,8 @@ def handler(state):
             if path in ("/", "/page"): heads, body = page(); return self.give(200, body, "text/html; charset=utf-8", heads)
             if path == "/v1/models": return self.give(200, dict(object="list", data=state.models()))
             if path == "/numbers": return self.give(200, state.numbers())
+            if path == "/stats": return self.give(200, state.stats({name: urllib.parse.unquote_plus(value) for name, value in query.items()}))
+            if path == "/stats/table": return self.give(200, subprocess.run([SUMS, "table", state.folder, urllib.parse.unquote_plus(query.get("model", "")) or "-"], capture_output=True, check=True, timeout=30).stdout.decode(), "text/csv; charset=utf-8")
             if path == "/slots": return self.give(200, [dict(id=0, n_ctx=CONTEXT, is_processing=bool(state.running), requests=list(state.running))] if state.loaded else [])
             if path == "/experts": return self.give(200, dict(blocks=[dict(block=block, card=int(block > 17), experts=64, slots=30 + block % 9, uses=None if block == 47 else 9000 + block, hits=None if block == 47 else round(0.62 + 0.36 * abs((block * 7 % 20) / 10 - 1), 4)) for block in range(48)] if state.loaded else []))
             if path == "/props": return self.give(200, state.props()) if state.loaded else self.refuse(503, "no model is loaded. A request that needs one loads it, and so does POST /models/load")
@@ -199,6 +231,9 @@ def handler(state):
 
         def do_DELETE(self):
             if not self.may(): return
+            if self.path == "/stats":
+                for name in os.listdir(state.folder): os.remove(f"{state.folder}/{name}")
+                return self.give(200, dict(deleted=True))
             id = self.path.rsplit("/", 1)[1]
             if state.kept.pop(id, None) is None: return self.refuse(404, f"no answer with the id `{id}` is kept here")
             state.deleted.append(id); self.give(200, dict(id=id, object="response", deleted=True))

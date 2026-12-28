@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """check_page.py [--shots]: opens the page of the server in a headless Chromium and uses it as a person would, against tools/fake_server.py, so
-without a model or a card. Needs `tools/build.sh //tests/watch:parts` and Chromium. With --shots it puts pictures of the pages into logs/page/."""
+without a model or a card. Needs `tools/build.sh //tests/watch:parts //tests/tally:sums` and Chromium. With --shots it puts pictures of the pages into logs/page/."""
 import json, os, re, struct, subprocess, sys, tempfile, time, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from browser import Browser
-from fake_server import ROOT, State, page, serve
+from fake_server import ROOT, State, lines_of_answers, page, serve
 
 bad = 0
 def check(name, ok, seen=""):
@@ -204,14 +204,50 @@ def pages(browser):
     is_quiet("status and apps", tab, root); tab.close(); server.shutdown()
 
 
+def stats(browser):
+    """The statistics. Their sums come from the program's own code, over made-up lines."""
+    state = State(); lines = lines_of_answers(); state.note(lines); answers = [own for own in lines if "written" in own]; server, root = serve(state); tab = browser.tab(root + "/#stats"); PAGE = "document.getElementById('stats')"
+    text = tab.until(f"{PAGE}?.querySelector('.hero') && {PAGE}.innerText"); midnight = time.mktime((*time.localtime()[:3], 0, 0, 0, 0, 0, -1)); since = lambda days: time.mktime((*time.localtime(midnight + 43200 - days * 86400)[:3], 0, 0, 0, 0, 0, -1)); written = lambda days: sum(own["written"] for own in answers if own["at"] >= since(days - 1))
+    check("the statistics begin with the last 7 days", f"{written(7):,}" in text and "tokens written in the last 7 days" in text and ("than the 7 days before" in text or "about as before" in text), text[:400])
+    check("all parts are there", all(word in text for word in ("Usual speed of Qwen4-35B-A3B", "Usual wait for the first word", "Waiting saved by known text", "estimated", "Energy of the cards", "Without the processor and the RAM", "Tokens written", "Writing speed", "Did your changes help?", "Where the time went", "Why some answers started late", "Speed and length of the chat", "When you use it", "Compared", "Records", "Busiest day", "claude-cli", "Only numbers are kept")), text)
+    check("a changed setting has its result", "Guess ahead" in text and "none → model" in text and re.search(r"▲ \d+% faster", text) and "RATTLE_AHEAD" in text and "not set → 1" in text and "262,144 → 65,536" in text, tab.do("document.getElementById('card-changes').innerText"))
+    for key, name in (("1", "today"), ("30", "in the last 30 days"), ("all", "since ")):
+        tab.click(f"document.getElementById('span-{key}')"); text = tab.until(f"{PAGE}.querySelector('.hero')?.innerText.includes({json.dumps('tokens written ' + name)}) && {PAGE}.innerText"); days = {"1": 1, "30": 30, "all": 1000}[key]
+        check(f"the time can be chosen: {name}", f"{written(days):,}" in text and ("counted since" in text) == (key == "all"), text[:400])
+    tab.click("document.getElementById('span-7')"); tab.until(f"{PAGE}.innerText.includes('in the last 7 days')")
+    tab.do("{ const own = document.getElementById('pick-model'); own.focus(); own.value = 'NemoChonk-95B'; own.dispatchEvent(new Event('change')); }"); text = tab.until(f"{PAGE}.innerText.includes('Usual speed of NemoChonk-95B') && {PAGE}.innerText"); only = sum(own["written"] for own in answers if own["at"] >= since(6) and own["model"] == "NemoChonk-95B")
+    colours = tab.do("[...new Set([...document.querySelectorAll('#card-use .col i')].map(own => own.style.background))]"); check("a model can be chosen, and keeps its colour", f"{only:,}" in text and colours == ["var(--m-nemochonk)"] and tab.do("document.activeElement.id") == "pick-model", (only, colours, text[:300]))
+    tab.do("{ const own = document.getElementById('pick-model'); own.value = ''; own.dispatchEvent(new Event('change')); }"); tab.until(f"{PAGE}.innerText.includes('Usual speed of Qwen4')")
+    for key in ("use", "speed", "time", "slow", "length", "first", "hours"):
+        tab.click(f"document.getElementById('turn-{key}')"); rows = tab.do(f"document.querySelectorAll('#card-{key} tbody tr').length"); check(f"the chart `{key}` has a table", rows > 1, rows); tab.click(f"document.getElementById('turn-{key}')")
+    # The mouse and the keys tell the same.
+    tab.do("document.querySelector('#card-use .col:last-child').focus()"); tip = tab.until("!document.getElementById('tip').hidden && document.getElementById('tip').innerText"); label = tab.do("document.activeElement.getAttribute('aria-label')")
+    tab.do("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))"); other = tab.do("[document.activeElement.getAttribute('aria-label'), document.getElementById('tip').innerText.split('\\n')[0], document.querySelectorAll('#card-use .col[tabindex=\"0\"]').length]")
+    check("a column tells its values, and the arrows go to the next", tip.split("\n")[0] in label and other[0] != label and other[0].startswith(other[1]) and other[2] == 1, (tip, label, other))
+    tab.do("{ const own = document.querySelector('.plot.line'); own.focus(); own.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })); }"); tip = tab.do("document.getElementById('tip').innerText"); check("the curve tells its values with the arrows", "tokens/s" in tip and "Qwen4-35B-A3B" in tip and tab.do("document.getElementById('live').textContent").startswith(tip.split("\n")[0]), tip)
+    for what in ("answers", "time", "energy"): tab.do(f"{{ const own = document.getElementById('pick-what'); own.value = '{what}'; own.dispatchEvent(new Event('change')); }}"); check(f"the columns count {what}", tab.do("document.querySelectorAll('#card-use .col i').length") > 3)
+    tab.click("document.getElementById('by-models')"); check("models are compared too", "NemoChonk-95B" in tab.do("document.getElementById('card-compared').innerText"))
+    tab.do("{ const own = document.getElementById('price'); own.value = '0,35'; own.dispatchEvent(new Event('change')); }"); check("a price gives the costs", re.search(r"kWh, costs \d+\.\d\d|Wh, costs \d+\.\d\d", tab.do(f"{PAGE}.querySelector('.tiles').innerText")), tab.do(f"{PAGE}.querySelector('.tiles').innerText"))
+    tab.do("URL.createObjectURL = blob => { blob.text().then(text => { window.saved = text; }); return 'blob:none'; }; HTMLAnchorElement.prototype.click = function () { window.savedAs = this.download; }"); tab.click("document.getElementById('save-table')"); table = tab.until("window.saved && window.savedAs && window.saved")
+    check("the lines can be saved as a table", tab.do("window.savedAs").endswith(".csv") and table.startswith("at,model,app,") and table.count("\n") == len(lines) + 1, (table[:300], table.count("\n"), len(lines)))
+    is_quiet("statistics", tab, root)
+    tab.click("document.getElementById('turn-off')"); text = tab.until("document.querySelector('dialog[open]')?.innerText"); check("it says how to turn the counting off", "config set count-answers no" in text and "can’t be undone" in text and "Delete all" in text, text); tab.press("Close"); check("closing deletes nothing", os.listdir(state.folder))
+    tab.click("document.getElementById('turn-off')"); tab.press("Delete all"); text = tab.until(f"{PAGE}.innerText.includes('Nothing is counted yet') && {PAGE}.innerText"); check("all can be deleted", not os.listdir(state.folder), text)
+    # Few answers, no energy, many models, and names that want to be more than names.
+    names = ['<img src=x onerror="window.hurt=1">', "=1+1", "x" * 128, "\u202egnp.exe", "qwen4 a", "qwen4 b", "muse"]; own = lines_of_answers(names, 3, 4); [one.pop("joules", None) for one in own]; state.note(own); state.counting = False; tab.wrong.clear(); tab.press("Chat"); tab.press("Statistics"); text = tab.until(f"{PAGE}.querySelector('.hero') && {PAGE}.innerText")
+    check("strange names stay names, and nothing is guessed", tab.do("window.hurt ?? null") is None and tab.do(f"!{PAGE}.querySelector('img')") and "⟨U+202E⟩gnp.exe" in text and "not known" in text and "doesn’t count its answers" in text and "counted since" in text and "Did your changes help?" not in text, text[:600]); check("long names need no scrolling sideways", is_narrow(tab)); tab.size(390, 844); check("and not on a phone", is_narrow(tab))
+    colours = tab.do("[...document.querySelectorAll('#card-use .legend i')].map(own => own.style.background)"); check("seven models have six colours and a grey one", len(set(colours)) == 7 and colours.count("var(--soft)") == 1, colours)
+    is_quiet("strange statistics", tab, root); tab.close(); state = State(); server, root = serve(state); tab = browser.tab(root + "/#stats"); tab.until(f"{PAGE}?.innerText.includes('Nothing is counted yet')"); check("without lines the page says so", True); is_quiet("no statistics", tab, root); tab.close(); server.shutdown()
+
+
 def shots(browser):
     """Pictures of each page, wide and on a phone, in both looks. None may have to be scrolled sideways."""
-    state = State(); server, root = serve(state); tab = browser.tab(root); ask(tab, "Why does this loop crash?"); ask(tab, "rich please"); ask(tab, "file please"); tab.until("document.body.innerText.includes('Slow start')"); check("a slow start is explained", "the file was new" not in tab.do(LAST + ".innerText"), tab.do(LAST + ".innerText"))
+    state = State(); state.note(lines_of_answers()); server, root = serve(state); tab = browser.tab(root); ask(tab, "Why does this loop crash?"); ask(tab, "rich please"); ask(tab, "file please"); tab.until("document.body.innerText.includes('Slow start')"); check("a slow start is explained", "the file was new" not in tab.do(LAST + ".innerText"), tab.do(LAST + ".innerText"))
     for wide, high in ((1280, 800), (390, 844)):
         for dark in (False, True):
             tab.size(wide, high); tab.look(dark, still=True)
-            for name in ("Chat", "Status", "Connect"):
-                tab.press(name); tab.until({"Chat": "!!document.querySelector('.answer')", "Status": "document.querySelectorAll('.heat > div').length === 48", "Connect": "!!document.getElementById('steps')"}[name]); time.sleep(0.25)
+            for name in ("Chat", "Status", "Statistics", "Connect"):
+                tab.press(name); tab.until({"Chat": "!!document.querySelector('.answer')", "Status": "document.querySelectorAll('.heat > div').length === 48", "Statistics": "!!document.querySelector('#stats .hero')", "Connect": "!!document.getElementById('steps')"}[name]); time.sleep(0.25)
                 check(f"{name} at {wide} px{', dark' if dark else ''} needs no scrolling sideways", is_narrow(tab), tab.do("[...document.querySelectorAll('body *')].filter(own => own.getBoundingClientRect().right > innerWidth + 1).slice(0, 5).map(own => own.outerHTML.slice(0, 120))"))
                 if "--shots" in sys.argv: tab.shoot(f"{ROOT}/logs/page/{name.lower()}-{wide}{'-dark' if dark else ''}.png")
     tab.press("Chat"); tab.press("Chats"); tab.until("document.getElementById('list').getBoundingClientRect().left >= 0"); time.sleep(0.1)
@@ -225,7 +261,7 @@ policy(); browser = Browser()
 try:
     with tempfile.TemporaryDirectory() as folder:
         only = [own for own in sys.argv[1:] if not own.startswith("-")]
-        for name, work in (("talk", lambda: talk(browser, folder)), ("broken", lambda: broken(browser)), ("hostile", lambda: hostile(browser)), ("several", lambda: several(browser)), ("locked", lambda: locked(browser)), ("pages", lambda: pages(browser)), ("shots", lambda: shots(browser))):
+        for name, work in (("talk", lambda: talk(browser, folder)), ("broken", lambda: broken(browser)), ("hostile", lambda: hostile(browser)), ("several", lambda: several(browser)), ("locked", lambda: locked(browser)), ("pages", lambda: pages(browser)), ("stats", lambda: stats(browser)), ("shots", lambda: shots(browser))):
             if not only or name in only: part(name, work)
 finally: browser.close()
 print("all right" if not bad else f"{bad} FAILED"); sys.exit(bool(bad))

@@ -1,6 +1,6 @@
 // ---- the frame. A further page is one more line here.
-const PAGES = [{ key: 'chat', name: 'Chat', show: showChat }, { key: 'status', name: 'Status', show: showStatus }, { key: 'connect', name: 'Connect', show: showConnect }];
-const show = () => { shut(); PAGES.find(own => own.key === S.view).show(); };
+const PAGES = [{ key: 'chat', name: 'Chat', show: showChat }, { key: 'status', name: 'Status', show: showStatus }, { key: 'stats', name: 'Statistics', show: showStats }, { key: 'connect', name: 'Connect', show: showConnect }];
+const show = () => { shut(); leaveStats(); PAGES.find(own => own.key === S.view).show(); };
 function go(view) { S.view = view; if (view !== 'chat') S.open = false; rail(); show(); address(); }
 /** The page and the chat stand in the address, so that a reload comes back to them. */
 function address() { const chat = nowChat(), own = '#' + S.view + (S.view === 'chat' && chat && !chat.temp && chat.msgs.length ? '/' + chat.id : ''); if (location.hash !== own) history.replaceState(null, '', own); document.title = (S.view === 'chat' && chat?.msgs.length ? chat.title : PAGES.find(one => one.key === S.view).name) + ' · Rattlesnake'; }
@@ -41,7 +41,7 @@ async function look() {
   let isNew = false; const before = [S.gone, S.locked].join();
   try { isNew = await lookModels(); S.gone = false; S.locked = false; } catch (error) { S.gone = !error.status; }
   if (before !== [S.gone, S.locked].join()) { isNew = true; banner(); }
-  if (isNew) { top(); if (S.view === 'connect') showConnect(); if (S.view === 'chat' && $('msgs')) { drawEffort(); drawRing(); drawSend(); if (!nowChat().msgs.length) drawAll(); if (S.opts && !$('opts').contains(document.activeElement)) showChat(); } if (S.view === 'status' && !S.gone) lookNumbers(); }
+  if (isNew) { top(); if (S.view === 'connect') showConnect(); if (S.view === 'chat' && $('msgs')) { drawEffort(); drawRing(); drawSend(); if (!nowChat().msgs.length) drawAll(); if (S.opts && !$('opts').contains(document.activeElement)) showChat(); } if (S.view === 'status' && !S.gone) lookNumbers(); if (S.view === 'stats' && !S.gone && !S.locked) showStats(); }
   isLooking = false; lookTimer = setTimeout(look, S.loading ? 1000 : document.hidden ? 60000 : S.gone ? 3000 : 10000);
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { look(); if (S.view === 'status') lookNumbers(); } });

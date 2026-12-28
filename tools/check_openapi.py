@@ -89,7 +89,7 @@ for name in sorted(name for name in described if not re.search(rf"\b{name}\b", s
 ids = [own["operationId"] for path in doc["paths"].values() for own in path.values()]
 if len(ids) != len(set(ids)): wrong.append("two operations have the same operationId")
 for name in re.findall(r'"\$ref": "([^"]*)"', json.dumps(doc)):
-    if not name.startswith("#/components/schemas/") or name.rsplit("/", 1)[1] not in schemas: wrong.append(f"{name} leads nowhere")
+    if name not in {f"#/components/{kind}/{own}" for kind in ("schemas", "responses") for own in doc["components"][kind]}: wrong.append(f"{name} leads nowhere")
 
 if wrong: raise SystemExit("\n".join(wrong))
 print(f"OK: {len(paths)} paths and {len(described)} fields of requests are described")
