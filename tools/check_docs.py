@@ -28,6 +28,7 @@ REQUIRED_FILES = [
     "PROMPT.md",
     "PROGRESS.md",
     "README.md",
+    "docs/GUIDE.md",
     "LICENSE",
     "NOTICE",
     "THIRD_PARTY_NOTICES.md",

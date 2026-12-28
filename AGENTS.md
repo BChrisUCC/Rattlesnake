@@ -30,7 +30,8 @@ Every user-visible, architectural, proof, or performance change **must** update 
 | `PROGRESS.md` | Canonical engineering log & status | Any milestone, feature, bugfix, measurement, decision, or blocker occurs |
 | `PROJECT.md` | 1-page executive snapshot & directory map | Headline speeds/load times, feature status, crate folders under `engine/`, or open priorities change |
 | `PROMPT.md` | Living specification & AI workflow protocol | Scope, CLI/server flags, proved-crate list, acceptance gates, or AI workflow rules evolve |
-| `README.md` | End-user CLI & server guide | CLI flags, run scripts, HTTP/SSE endpoints, tool-calling behavior, or headline load/decode speeds change |
+| `README.md` | The front page for newcomers, short | Requirements, install, the first commands or headline speeds change |
+| `docs/GUIDE.md` | End-user CLI & server guide | CLI flags, run scripts, HTTP/SSE endpoints, tool-calling behavior, or headline load/decode speeds change |
 | `TRUST.md` | Formal verification & FFI trust table | A crate under `engine/` is added/changed, proof coverage shifts, or CUDA shim FFI / async ordering changes |
 | `SECURITY.md` | Network, parser, and sandboxing rules | HTTP/JSON/GGUF/grammar limits, tool validation, or network bindings change |
 | `LICENSE`, `NOTICE` | The project's license (Apache-2.0) and its short notice | The owner changes the license, or a part's notice has to be passed on |

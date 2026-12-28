@@ -23,7 +23,7 @@ def ask(messages, most=80, **other):
     return (m.get('reasoning_content') or '') + (m['content'] or ''), r['usage']['prompt_tokens'], r['usage']['prompt_tokens_details']['cached_tokens'], time.time() - start
 files = lambda: sorted(os.listdir(folder)) if os.path.isdir(folder) else []
 size = lambda: sum(os.path.getsize(f'{folder}/{f}') for f in files() if os.path.exists(f'{folder}/{f}'))
-text = open('README.md').read()[:16000] + open('SECURITY.md').read()
+text = open('docs/GUIDE.md').read()[:16000] + open('SECURITY.md').read()
 first = [dict(role='user', content=text + '\n\nWhich folder modes does this text name for chats on the disk?')]
 try:
     start(32768)

@@ -20,7 +20,7 @@ Check every change in `git status -sb` and `git diff` against the project's docu
 2. **If headline speeds, load times, feature status, or `engine/` crates changed:**
    - Update `PROJECT.md` (`Where it stands` table, `Done` table, `Still to do`, `The parts of the engine` crate list, and top `as of YYYY-MM-DD` date).
    - Update `docs/BENCHMARKS.md` (top `updated YYYY-MM-DD` date + dated update section) and `docs/SPEEDUPS.md` (top status table + dated section).
-   - Update `README.md` if user-visible load times, tok/s claims, CLI flags, or API behavior changed.
+   - Update `docs/GUIDE.md` (and `README.md`, the short front page) if user-visible load times, tok/s claims, CLI flags, or API behavior changed.
 3. **If `engine/` crates, AnTT proofs, or CUDA FFI / async invariants changed:**
    - Update `TRUST.md` (ensure every directory under `engine/` appears in the first table, and document any new FFI or async stream assumptions under `Trusted without proof`).
    - Update `SECURITY.md` if parser caps, grammar limits, tool validation, or network checks changed.

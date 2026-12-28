@@ -1,390 +1,85 @@
 # Rattlesnake
 
-A from-scratch LLM inference engine in Rattle and CUDA for consumer GPUs plus CPU. It runs Qwen4-35B-A3B and NemoChonk (mixture-of-experts GGUF models) and Muse Glimmer 1.5 (a dense one) with fast prefill, prompt caching and an OpenAI-compatible server for Unsloth.
+Talk with large language models on your own computer: in the terminal, in the browser, or with your apps. It is made for one or two NVIDIA cards that are too small for
+the whole model. The parts that a model uses most lie on the cards, and the processor computes the others. Nothing leaves the computer.
 
-The program itself is called `rattlenode`. It has a command line and a server, for three models on one computer:
-
-- **Qwen4-35B-A3B** (`UD-Q4_K_M`, two files)
-- **NemoChonk-Nano-95B-A7B-Preview** (`UD-Q4_K_XL`, two files)
-- **Muse-Glimmer-1.5-30B** (`UD-Q4_K_XL`, single file, 14.61 GiB; `UD-Q6_K_XL` works too, with `MUSE_GLIMMER=FILE ./run-muse-glimmer.sh`)
-
-Other models are refused. The engine is made for one machine: an RTX 3060 Ti (8 GB), a Tesla P100 (12 GB), an Intel CPU with
-AVX2 and 64 GB of RAM. It keeps the experts that are used most on the cards, and computes the others on the CPU.
-A short chat leaves the cards more room for experts than a long one, so it is a little faster.
-Muse Glimmer has no experts, and its `UD-Q4_K_XL` file fits on the two cards as a whole.
-Besides the formats of these files, the program reads Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K and the IQ1 to IQ3 formats (`docs/FORMATS.md`).
-
-**It is a research project.** The readers for model files, JSON and HTTP and the checks before each kernel are proved. The
-numbers are only tested, and Rattle itself is an unaudited preview. Read `TRUST.md` and `SECURITY.md` before you rely on it.
-
-## Build
-`docs/BUILD.md` says how to set up Rattle and CUDA. Then:
-```sh
-tools/build.sh //app:rattlenode
 ```
-The program is `bazel-bin/app/rattlenode`. The build fails if a proof does.
-
-## Use
-```sh
-rattlenode                                            # shows which models fit this computer, and starts one
-rattlenode list                                       # the models it knows, and where they are
-rattlenode pull qwen4                                 # gets a model from Hugging Face, 35 GB
-rattlenode run qwen4                                  # talk with a model
-rattlenode run qwen4 "Name three rivers in Germany."  # one answer
-rattlenode serve qwen4                                # for the browser, http://127.0.0.1:8080, and for apps, http://127.0.0.1:8080/v1
-rattlenode serve                                      # the same for all models, each loaded when it is asked for
-rattlenode connect claude-code                        # lets Claude Code use the server. --undo takes it back
-rattlenode status                                     # what runs, how fast, and the memory it takes
-rattlenode stop                                       # ends it, and gives the cards back
+rattlesnake                        shows which models fit this computer, gets one if you say yes, and starts it
+rattlesnake run qwen4              talk with a model
+rattlesnake serve qwen4            the same in the browser, http://127.0.0.1:8080, and for apps
 ```
-`rattlenode help` shows the most important, `rattlenode help draft` what has to do with a word, and `rattlenode help all` everything.
 
-The models are `qwen4`, `muse-glimmer` and `nemochonk`, or the path of a file. `run` and `serve` choose the best settings for a model that they know: the longest chat that fits (up to 262,144 tokens, 163,840 with
-Muse Glimmer), its drafter, threads, and RAM for earlier chats. A flag behind it wins: `rattlenode run qwen4 --temp 0 --ctx-size 65536`. With `--image FILE`, the model's picture part is found by itself.
-`pull` compares each file's SHA-256 checksum, goes on where it was stopped, and with `--pictures` also gets the part that sees. `run` and `serve` offer it when a model is missing, and nothing is loaded without a yes.
-Other GGUF files come with `rattlenode pull unsloth/Qwen4-35B-A3B-GGUF Q4_K_M`, a project and a part of the file's name. It needs `curl`.
-Models are looked for in Hugging Face's folder (`~/.cache/huggingface/hub`, `HF_HOME`, `HF_HUB_CACHE`) and in one of your own: `rattlenode config set models-folder FOLDER`. `rattlenode info qwen4` describes one.
+**This is a research preview.** It is written from scratch in Rattle and CUDA. The readers for model files, JSON and HTTP and the checks before each kernel are proved. The numbers are only tested,
+and Rattle itself is an unaudited preview. `TRUST.md` says what is proved, and `SECURITY.md` what the server protects against.
 
-**Settings that stay** are in `~/.config/rattlesnake/settings.ini`, which any editor can change, or `config`:
+## What you need
+- Linux on an x86-64 processor with AVX2, with glibc 2.38 or newer: Ubuntu 24.04, Debian 13, Fedora 39, Arch and others.
+- An NVIDIA card with a driver from version 525 on. Only an RTX 3060 Ti (8 GB) and a Tesla P100 (12 GB) were ever used. GTX 10, RTX 30 and RTX 40 should work, and other cards are left out with a message.
+  Without a card, models run on the processor alone, which is slow.
+- Room for a model:
+
+| Name | Model | Download | RAM | Good for |
+|---|---|---|---|---|
+| `qwen4` | Qwen4 35B A3B | 35 GB | 32 GB | the best start: fast, with pictures and tools |
+| `muse-glimmer` | Muse Glimmer 1.5 30B | 18 GB | 16 GB, if two cards with 20 GB together hold it | the smallest. Slow where it doesn't fit on the cards |
+| `nemochonk` | NemoChonk Nano 95B | 53 GB | 64 GB | the largest |
+
+Other models are refused. Other GGUF files of these three work too, see [the guide](docs/GUIDE.md).
+
+## Install
+There is no release to download yet. Until then, build it (`docs/BUILD.md`), and install the archive for your user, without root:
 ```sh
-rattlenode config                                     # all settings, and where each comes from
-rattlenode config set port 8081                       # for all models, from the next start on
-rattlenode config set qwen4 temp 0.7                  # for one model
-rattlenode config set pictures yes                    # models see pictures, if their mmproj file lies beside them
-rattlenode config set use fast                        # long (automatic), fast (65,536 tokens, reads faster) or small (32,768 tokens, no drafter)
-rattlenode config reset qwen4 temp                    # automatic again
+tools/package.sh bazel-bin/app/rattlenode out
+out/install.sh out/rattlesnake-linux-x86_64.tar.xz
 ```
-`config names` lists all of them. A flag counts more than an environment variable such as `RATTLESNAKE_PORT`, that more than the model's part of the file, and that more than its first lines.
-A wrong name or value is refused before it is written, and one that was typed into the file is told with its line.
+`install.sh --back` returns to the version before, and `install.sh --remove` takes the program away, but no models, chats or settings.
 
-With `-m`, nothing is chosen by itself, and the settings file isn't read:
+## Start
 ```sh
-rattlenode -m MODEL-00001-of-00002.gguf -p "Name three rivers in Germany."
-rattlenode -m MODEL-00001-of-00002.gguf -p "What does this do?" -f program.py
-rattlenode -m MODEL-00001-of-00002.gguf --chat
-rattlenode -m MODEL-00001-of-00002.gguf --serve
-rattlenode chat
+rattlesnake pull qwen4                      # gets the model from Hugging Face, and compares its checksums. Ctrl+C stops, and the same command goes on
+rattlesnake run qwen4                       # a conversation. /help shows its commands
+rattlesnake serve qwen4                     # open http://127.0.0.1:8080
+rattlesnake status                          # what runs, how fast, and the memory it takes
+rattlesnake stop                            # ends it, and gives the cards back
+rattlesnake doctor                          # if something doesn't work
 ```
-`--models FILE` serves several models (below). Without `-p` and `-f`, the message comes from a pipe. In a `--chat`, each line is a message (one that ends with `\` goes on in the next line). `--stop TEXT` ends an answer before that text, and `--think-most N` ends the thoughts after N tokens.
-With N from 128 on, the model gets a last sentence there that says it has to answer now. `--think-end TEXT` changes it, and an empty text leaves it out.
-Without `--think-most`, thoughts end early enough to leave room for the answer: a quarter of `-n`, but at most 8,000 tokens, and none if `-n` is below 512. `--answer-room N` sets another number, and 0 turns it off. The server does the same with `max_tokens`.
-Thoughts that go round in circles end too: when the same piece of up to 256 tokens comes at least five times in a row, and 256 tokens or more in all.
+Models that are here already are found in Hugging Face's folder, or in one that you name: `rattlesnake config set models-folder FOLDER`.
+The best settings for a model are chosen by themselves. `rattlesnake help` shows more, and `rattlesnake help WORD` what has to do with a word.
 
-`rattlenode chat [ADDRESS [NAME]]` is the same conversation with a server that runs already on this computer (default `127.0.0.1:8080`), so it loads no model. It takes `--system TEXT`,
-`-n N` and `--think LEVEL`, and the key from `RATTLENODE_API_KEY`.
-
-Commands in both:
-
-| Command | What it does |
-|---|---|
-| `/help` | Shows all commands |
-| `/file PATH [QUESTION]` | Puts a text file of at most 16 MiB before the question, or before the next one |
-| `/image PATH` | Adds a PNG or JPEG picture to the next message |
-| `/retry` | Answers the last question again |
-| `/back` | Takes back the last question and its answer |
-| `/new` | Begins another conversation |
-| `/think LEVEL` | `off`, `low`, `medium`, `high` or `max` |
-| `/set NAME VALUE` | A setting for the next answers, such as `/set temp 0.7` or `/set max-tokens 4000`, with the names of the options |
-| `/system TEXT` | Tells the model how to answer. Without a text, that is taken away |
-| `/stats` | All numbers of the last answer |
-| `/quit`, Ctrl+D | Ends |
-
-In a terminal, a pale line under each answer has its numbers: `412 tokens   82 tokens/s   first word 14 s   under 1% known   drafts 71% right   chat 12% full`. *Known* is the part of the
-prompt that was remembered. If the answer was slow, a second line says why. `/set numbers off` turns both off, and `/set numbers all` shows everything. While a long prompt is read, a bar shows how far it is
-and the time that is left. Nothing of this goes into a pipe or a file. `NO_COLOR=1` turns off the pale text and the bar.
-
-In a terminal, both have a line editor: Tab completes commands and file names, the arrow keys, Home, End and Delete, Ctrl-A, E, U, K and W, and up and down for the earlier messages. A pasted text of several lines is one message, and
-`/back` puts the question into the line again. Ctrl+C ends an answer that is being written, and what came of it stays in the conversation. At the prompt, Ctrl+C ends the program.
-
-The answer goes to standard output, the model's thoughts and the speeds to standard error. `--help` lists all options. The
-important ones are `--backend auto|cuda|cpu`, `--gpu N` for one card only, `--ctx-size`, `--ram-gib` and `--think`.
-
-Commands that need no server: `rattlenode doctor [MODEL.gguf]` checks whether this computer is ready, `cards` lists the graphics cards, `model MODEL.gguf` describes a file,
-`check MODEL.gguf` looks for broken numbers in all weights, `setup PROGRAM [ADDRESS [NAME]]` prints the settings of a coding program for this server, `service [options]` prints a systemd unit, and
-`completion bash|zsh|fish` a script for the shell. They only print, and change nothing.
-`setup` asks the server for its longest text if one runs (else `--ctx-size N`), and `setup PROGRAM --check` tries a running server with a question, a tool call and a stream.
-
-Newer options:
-
-| Option | |
-|---|---|
-| `--json-schema FILE`, `--grammar FILE` | With `-p` or `-f`: the answer is JSON that fits the schema, or follows the GBNF rules |
-| `--prompt-cache FILE` | With `-p` or `-f`: goes on from the text in this file if the prompt begins with it, and saves the text there |
-| `--save-chats FOLDER`, `--save-chats-gib N` (20) | With `--serve`: clients can save chats under a name |
-| `--cache-order unused\|fewest` | Which chat goes first when the RAM for chats is full |
-| `--keep-answers MIB` (64) | RAM for answers of the Responses form that a client can come back to, 0 for none |
-| `--end-after SECONDS` (30), `--end-with-stdin` | How the server ends |
-| `--alias NAME`, `--no-warmup` | Another name for the model; no short text written at the start |
-| `--repeat-last-n`, `--dry-*`, `--xtc-*`, `--typical-p`, `--top-n-sigma`, `--dynatemp-*`, `--adaptive-*`, `--mirostat*`, `--samplers` | Further ways to draw tokens, as in llama.cpp. All are off by default |
-| `--models FILE`, `--unload-after SEC` | Several models, one at a time |
-| `--show-plan`, `--first-blocks N`, `--ctx-size auto` | Where the model's parts would go, without loading it; how many blocks the first of two cards gets; the longest text that the memory allows |
-| `--mmproj FILE`, `--mmproj-device auto\|cpu\|N`, `--image-max-tokens N` (576), `--image FILE` | Pictures (below) |
-| `--chat-template FILE\|own` | Writes chats with a Jinja template instead of the built-in one (below) |
-| `--embeddings FILE`, `--rerank FILE`, `--embeddings-max-tokens N` (4096) | With `--serve`: a second model that turns texts into vectors, one that ranks documents, and the longest text for the two (below) |
-| `--allow-origin NAME` | Lets pages and apps in that send exactly this `Origin`, such as `tauri://localhost` for Jan. Can be given several times, none by default. Read `SECURITY.md` first |
-| `RATTLENODE_API_KEY` (in the environment) | A key that clients have to send, beside those of `--api-key-file` |
-
-`--cores all-fast|fast|any` says where the threads may run. `--cache-type-k` and `--cache-type-v` choose how the cards keep
-the keys and values of earlier tokens: `f32`, `f16` or `q8_0`. **`f32` (the default) is the v1-certified format for full
-FP32-reference parity.** `f16` and `q8_0` are available opt-in (they keep prompt perplexity within 1%, though rounding flips
-MoE routing choices vs FP32 KV, so a startup warning is printed). The CPU backend doesn't have them.
-
-`--draft ngram --draft-k 4` turns on adaptive suffix-lookup speculative decoding (default `none`). On Qwen4 it gave back changed code at 119 instead of
-79 tok/s, with the same text (2026-12-24). Other text is written about as fast as without. It uses ~62 MiB extra VRAM lazily.
-Muse Glimmer gives back changed code at about 40 instead of 25 tok/s, with the same text, and writes other text as fast as without.
-`--draft model` lets Qwen4 draft with an extra layer that its GGUF already has. `run-qwen4.sh` does this. Six short questions were written at 85 to 119 instead of 77 to 83 tok/s, and changed code at
-126 instead of 79, with the same answers (2026-12-24). It takes 0.7 GB on the second card, which was free there, and prompts are read about 3% slower. NemoChonk has no drafter here.
-`--draft model --draft-model FILE` lets Muse Glimmer draft with its `dflash` file. Six short questions were written at 28 to 35 instead of
-25 tok/s, with the same answers. `run-muse-glimmer.sh` does this if the file lies beside the model (`DRAFT=ngram` for the chat's text alone). It takes about 2.2 GB on the cards. 1.7 GB of that are weights, whose room a chat of more than about 84,000 tokens needs itself, so it is then written without drafts, and prompts are read about 12% slower. `--draft-k` is the most
-tokens the model's drafter guesses, 2 by default. Where the last 8 tokens stood earlier in the chat, up to 6 tokens are drafted from there instead, whatever `--draft-k` says.
-The default `--batch-size` is `1024` and the most is `2048`, which `run-nemochonk.sh` uses.
-
-The first run has to read the model from the disk, 15 to 50 GB (about 6 s for Qwen4 and 12 s for NemoChonk from NVMe; Muse Glimmer takes 3.4 s once Linux has the file in memory).
-The program takes at most as much RAM as is free, less 4 GB. `--ram-gib` sets another limit. Without earlier chats and with the run scripts' context, Qwen4 needs about 21 GB, NemoChonk 50 GB and Muse Glimmer 4 GB. With its 2 GiB for earlier chats, `run-nemochonk.sh` starts only if about 55 GB are free.
-A model that doesn't fit is refused before it is read, with what is too small (the RAM or the cards' memory), how much is missing at least, and a `--ctx-size` that would fit if there is one. `--show-plan` tells the same.
-If 15 GB more are free, Qwen4 also reads its lookup table once after the start, so that Linux keeps it in memory. Other programs can take that memory back at any time.
-
-## Serve a model, for Unsloth and others
-`rattlenode serve qwen4` starts the server with the same settings as these older scripts:
+## Your apps
+The server speaks the forms of OpenAI, Anthropic and Ollama. The page's tab "Connect" has the steps for each app, and so has the terminal:
 ```sh
-./run-qwen4.sh
-./run-nemochonk.sh
-./run-muse-glimmer.sh
+rattlesnake connect claude-code             # writes the settings into Claude Code's file. connect --undo claude-code takes them back
+rattlesnake setup zed                       # also codex, opencode, continue, aider, cline, unsloth, open-webui, jan and openai
 ```
-The scripts look for the files where they are on the author's computer. `QWEN4=FILE`, `NEMOCHONK=FILE` and `MUSE_GLIMMER=FILE` before the script's name give another place (the first file of two).
-Run one at a time, since each takes both cards. It is ready once it prints `listening`. Ctrl+C or SIGTERM stops it: running answers may finish for `--end-after` seconds (30), and a second signal ends it at once.
+Only this computer can reach the server.
 
+## Settings
+```sh
+rattlesnake config                          # all settings, and where each comes from
+rattlesnake config set qwen4 temp 0.7       # for one model
+rattlesnake config set use fast             # for all: long (automatic), fast or small
+```
+
+## How fast is it?
+Tokens a second with both cards named above, an Intel processor with 8 fast cores and 64 GB of RAM, measured from 2026-12-23 to 27 without drafts (`docs/BENCHMARKS.md`):
+
+| | Qwen4 | NemoChonk | Muse Glimmer |
+|---|---|---|---|
+| Writing after a short prompt | 83 | 52 | 25 |
+| Reading 8,000 tokens | 764 | 524 | 287 |
+
+A second question in the same chat only reads what is new. One card alone is slower.
+
+## More
 | | |
 |---|---|
-| Address (base URL) | `http://127.0.0.1:8080/v1` |
-| API key | none, leave it empty |
-| Model names | `Qwen4-35B-A3B`, `NemoChonk-Nano-95B-A7B-Preview`, `Muse-Glimmer-1.5-30B`. The server answers to any name |
+| [The whole guide](docs/GUIDE.md) | all commands, options, the server's addresses, pictures, several models, drafts, logs |
+| [Building it](docs/BUILD.md) | Rattle, CUDA, proofs and checks |
+| `SECURITY.md`, `TRUST.md` | what is protected, and what is proved |
+| `PROJECT.md`, `PROGRESS.md` | how it is built, what was measured, and what is left |
 
-In Unsloth Studio: Settings, Connections, Add Provider, llama.cpp. Enter the address above, and pick the model from the list. With the type
-llama.cpp, the switch for thinking works for Qwen4 (NemoChonk always thinks). With Custom, it isn't sent unless you set it up there.
-OpenAI and Anthropic tool calling (`tools`, incremental streaming `tool_calls`/`tool_use`, `role: "tool"`/`tool_result` with `is_error`, `parallel_tool_calls`/`disable_parallel_tool_use`, `tool_choice` with `"auto"`, `"none"`, `"required"`, Anthropic's `{"type": "any"}` or a named tool, and `strict: true` schema-constrained arguments via the AnTT-proved `engine/grammar` crate) are supported for all three models. Don't load a model in Unsloth itself at the
-same time, since it needs the same cards.
-
-A chat can have 262,144 tokens, and 163,840 with Muse Glimmer, which writes at half the speed with more than about 180,000. `CONTEXT=65536 ./run-qwen4.sh` saves about 8 GB of RAM
-with Qwen4 and NemoChonk and reads prompts faster (`docs/BENCHMARKS.md`), `PORT=8081 ./run-qwen4.sh` uses another port,
-`BATCH=512` overrides the prefill batch size (default `1024`, `2048` for NemoChonk and `512` for Muse Glimmer), and `DRAFT=ngram|none` (and `model` for Qwen4 and Muse Glimmer) / `DRAFT_K=N` configures
-speculative decoding (`run-qwen4.sh` enables `model`, `k=2`, and so does `run-muse-glimmer.sh` if the `dflash` file lies beside the model, else `ngram`, `k=4`; `run-nemochonk.sh` keeps `none`). `THREADS=N` sets the threads on the processor (8, and 16 for Muse Glimmer). Other options of the
-program can follow the script's name. `tools/check_unsloth.py` tests a running server with Unsloth's own client code.
-
-### Earlier chats are remembered
-The server keeps what the model remembers of the last chats, so a next question only needs its new tokens to be read, also after another chat
-in between. Nothing has to be switched on. Without `--cache-disk` it stays in RAM only, and is gone when the server stops.
-
-- It works for texts with the same start: the next question, the same question again, an edited one, or another question about a long document.
-  The model can go back to the end of each earlier prompt and to about every 8,192nd token of a long one, at most 8 places a chat.
-  Chats that share a start of 1,024 tokens or more, such as a system prompt, go on from there from the third one on.
-  What is after that place is read again.
-- `CACHE=4 ./run-qwen4.sh` sets how many GiB of RAM it may take (`--cache-gib`, 0 for none). The scripts allow 8 for Qwen4 and 2 for
-  NemoChonk and Muse Glimmer. If it is full, the chats that weren't used for the longest time go first. They also go when the computer has less than 2 GiB of RAM free.
-- `CACHE_DISK=DIR ./run-qwen4.sh` also keeps chats of 1,024 tokens or more in files in that folder, so that they are known after a restart
-  (`--cache-disk DIR`, with `--serve` or `--chat`, and only on the cards). `CACHE_DISK_GIB=N` is the most that all files take (`--cache-disk-gib`, default 20).
-  The ones not used for the longest time are deleted first. A chat is written when RAM has no room for it any more, and after 20 seconds without a request,
-  so one that is stopped sooner isn't there. With f32 keys and values, 10,000 tokens of Qwen4 take about 400 MB, and 64 MB more for each place to go back to.
-  A new folder is made for you alone. One that others can look into is refused, and so is one that another running server uses. **The files hold your chats without encryption** (`SECURITY.md`).
-  They only fit the same model files and `--cache-type-k`/`-v`. Another context or number of cards doesn't matter, unless Muse Glimmer's blocks move between the cards and the CPU.
-- **The first answer after a restart:** `--starts FILE` (with `--serve`) keeps the system prompts and tools of the last 3 kinds of chats as token numbers in a file, and reads them after a start while nobody asks for anything. The file isn't encrypted, and only you can read it.
-- Answers have the number of tokens that weren't read again: `usage.prompt_tokens_details.cached_tokens` in OpenAI's form and
-  `cache_read_input_tokens` in Anthropic's. `/metrics` has the sum, and the memory in use.
-- `"cache_prompt": false` in a request reads its whole prompt again.
-
-## Server
-It listens on `http://127.0.0.1:8080`, only for programs on this computer. With `--api-key-file F`, clients also have to send one of the keys in that file (one a line), as
-`Authorization: Bearer KEY` or `X-Api-Key: KEY`. Only `/health` and the page stay open, and the page shows nothing without the key. The key in `RATTLENODE_API_KEY` counts too.
-
-| Path | |
-|---|---|
-| `POST /v1/chat/completions` | OpenAI's form, also as a stream. Thoughts are in `reasoning_content`; full tool calling (`auto`, `none`, `required`, named, `parallel_tool_calls`, `strict: true`, incremental SSE) |
-| `POST /v1/responses` | OpenAI's newer form, also as a stream, with items for thoughts, texts and calls of functions. Answers are kept in RAM, so a request can go on with `previous_response_id`; `store: false` keeps none. `background: true` writes while nobody listens (16 at once at most). `/v1/responses/input_tokens` counts |
-| `POST /v1/completions` | Continues a text, without the chat format. `prompt` can also be a list of token numbers, or a list of prompts |
-| `POST /v1/messages` | Anthropic's form, also as a stream, with blocks for thoughts, text, `tool_use`, and `tool_result` (`is_error`, `auto`/`none`/`any`/named, `disable_parallel_tool_use`, `strict: true`, incremental SSE) |
-| `POST /v1/messages/count_tokens` | How many tokens a message has, in Anthropic's form |
-| `POST /tokenize`, `/detokenize` | llama.cpp's: `{"content": "text"}` gives `{"tokens": [..]}`, and back |
-| `POST /v1/embeddings` | OpenAI's: texts as vectors (below), with `--embeddings FILE` |
-| `POST /v1/rerank`, `/v2/rerank`, `/rerank` | Cohere's and Jina's: documents in the order of how well they answer a question (below), with `--rerank FILE` |
-| `GET`, `DELETE /v1/responses/ID`, `GET .../input_items`, `POST .../cancel` | For kept answers. A background stream can be read again with `?stream=true&starting_after=N` |
-| `POST /slots/0?action=save`, `restore`, `erase` | llama.cpp's: saved chats (below). `POST /reset_prefix_cache` is vLLM's way to empty |
-| `GET /chats`, `DELETE /chats/NAME` | The saved chats, both with `?cache_salt=` for a client's own |
-| `POST /api/chat`, `/api/generate`, `/api/embed`, `/api/show`, `GET /api/tags`, `/api/ps`, `/api/version` | Ollama's form (below) |
-| `POST /v1/chat/completions/control` | `{"action": "reasoning_end", "id": ID}` ends the thoughts of a running answer |
-| `POST /apply-template`, `GET /props`, `/slots` | The finished prompt, facts about the server with the chat template and what it can do (`chat_template_caps`), and the running requests |
-| `GET /v1/models`, `/health`, `/metrics` | The models with the length of a text (`context_length`), and `/metrics` in Prometheus' form |
-| `GET /`, `/page` | The page for the browser: chat, status, and how to connect apps |
-| `GET /numbers`, `/experts` | What that page shows, as JSON |
-| `GET /openapi.json` | All paths and the fields of requests, in OpenAPI's form |
-
-It understands `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `seed`, `max_tokens`, `stop` (or
-`stop_sequences`), `reasoning_effort`, and Anthropic's `thinking` switch. From llama.cpp it also knows `repeat_penalty` and
-`chat_template_kwargs` with `enable_thinking` (with `--chat-template` also further variables, below). Without them, the model file's defaults count.
-`n` gives several answers to a prompt, one after another, each with the next seed. A request can have 32 answers at most, all prompts together.
-If the last message is an answer, the model goes on with it, and only the new text comes back. NemoChonk may think first.
-Thoughts end after `thinking.budget_tokens` tokens in Anthropic's form, or `thinking_token_budget` in OpenAI's. With 128 or more, the closing sentence of `--think-end` counts among them.
-One answer is written at a time, and others wait. If a client leaves, the model stops for it: within about a batch while its prompt is read, and at once while it waits or its answer is written. A client that closes only its sending side counts as gone.
-A stream opens at once, and sends a comment (`: still at work`) after every 5 silent seconds while a long prompt is read.
-`logprobs` gives how likely the model found each token of the answer's text, before the settings above changed that, and `top_logprobs` up to 20 of the likeliest ones (chat and completions, whole or streamed). Thoughts come with them if `thinking_logprobs` asks, and `post_sampling_probs` gives the odds after the settings.
-What isn't supported is refused with status 400 and not ignored: fields that the server doesn't know, and some schema limits (below). `docs/FEATURES.md` lists what is missing.
-Two settings for programs that work in many steps are off by default, as they change answers. `close_thoughts` closes the thoughts once if the model ends its answer inside them, and lets it go on.
-`note_repeats` tells the model when the same tool call gave the same result three times. Both can be set in a request, or for all with `--close-thoughts` and `--note-repeats`.
-In CLI mode, `--tools FILE --tool-choice auto|none|required|<name>` enables tool calling and emits structured JSON on stdout.
-NemoChonk and Muse Glimmer can't stop thinking. A request to turn it off is refused with status 400, except for `enable_thinking`, which they ignore.
-
-### Chat templates
-`--chat-template FILE` writes chats with the Jinja template in FILE instead of the built-in one, and `--chat-template own` with the one in the model's file.
-It works with the three model families only, and answers and tool calls are still read in the family's form. So a template has to keep that form for them.
-- Only the template's own marks become control tokens. Text from messages, tools and `chat_template_kwargs` can't.
-- An answer as the last message is continued. `continue_final_message: true` with `add_generation_prompt: false`, as Unsloth Studio and Open WebUI send them, says the same.
-- `chat_template_kwargs` can set any further variable of the template. It can't set `messages`, `tools`, `add_generation_prompt`, `enable_thinking`, `reasoning_effort` or `preserve_thinking`
-  this way, which the server fills itself (from the request's usual fields), nor any name that ends in `_token`, since such a text would count as the template's.
-- `strftime_now` gives UTC. A template that raises an exception gives status 400 with its text.
-- Pictures stand where the template puts its mark. A template that doesn't show each picture once is refused.
-
-### Pictures and videos
-All three models can see pictures, each with the picture part that belongs to it, a second GGUF file: `--mmproj mmproj-BF16.gguf`.
-Pictures are PNG or JPEG files inside the request, as `image_url` with a `data:` address, `input_image`, Anthropic's `image` or Ollama's `images`. The server opens no address.
-A video comes as its frames, `{"type": "video_url", "video_url": {"url": "data:video/jpeg;base64,FRAME,FRAME,...", "fps": 2}}`. Video files can't be read.
-Qwen4 and Muse Glimmer see videos. They take the frames in pairs, with the time before each pair, and Muse Glimmer gives a pair 144 rows at most. NemoChonk sees only pictures, and a video gets status 400.
-A picture has 64 to 576 tokens, or as many as `--image-max-tokens` allows (4096 at most). A picture's `detail` in OpenAI's chat form (beside the `url`) and Responses form (beside the picture) can ask for less: `low` gives at most 128 tokens, `high`, `original` and `auto` what `--image-max-tokens` allows, and other values get status 400.
-The first card looks at them. On the 3060 Ti a picture of 896x896 takes 0.7 s with Qwen4, 2.6 s with Muse Glimmer and 2.4 s with NemoChonk, and on the P100 2.1, 5.0 and 5.4 s.
-`--mmproj-device` chooses another card or the processor. The processor is much slower: NemoChonk and Muse Glimmer need about 30 to 73 s there for a small picture. In the terminal, `--image FILE` goes with `-p`, `-f` or `--chat`, and `/image FILE` adds one to the next message of a chat.
-Muse Glimmer's order of its learned positions isn't proven against the official code for pictures that aren't square (`PROGRESS.md`).
-
-### Further request fields
-With llama.cpp's or vLLM's names:
-
-- Drawing: `repeat_last_n`, `dry_*`, `xtc_probability`, `xtc_threshold`, `typical_p`, `top_n_sigma`, `dynatemp_*`, `adaptive_*`, `mirostat*`, `samplers`, and `thinking_sampling` for the thoughts.
-- Limits: `min_tokens`, `ignore_eos`, `stop_token_ids`, `include_stop_str_in_output`, `bad_words`, `banned_tokens`, `allowed_token_ids`, `repetition_detection`, `t_max_predict_ms`, `max_time`, `token_healing`, `best_of`.
-- What comes back: `echo`, `prompt_logprobs`, `return_token_ids`, `timings_per_token`, `return_progress`, `response_fields`, and the header `X-Request-Id`. `preserve_thinking` keeps earlier thoughts in the chat.
-
-### Answers of a fixed shape
-`response_format` (`json_object`, `json_schema`, `structural_tag`), `text.format` in the Responses form, Anthropic's `output_config.format`, vLLM's `guided_json`, `guided_regex`,
-`guided_choice`, `guided_grammar`, `guided_json_object`, `structured_outputs` and `structural_tag`, and llama.cpp's `json_schema` and `grammar` (GBNF). Only one of them a request.
-The shape holds for the answer, not for the thoughts before it.
-```sh
-curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
-  "messages": [{"role": "user", "content": "Name a river and its length in km."}],
-  "response_format": {"type": "json_schema", "json_schema": {"schema": {"type": "object",
-    "properties": {"name": {"type": "string"}, "km": {"type": "integer", "minimum": 1}},
-    "required": ["name", "km"], "additionalProperties": false}}}}'
-```
-A schema with a limit that the grammar can't hold is refused: `not`, `if`, `dependencies`, `dependentRequired`, `dependentSchemas`, `multipleOf`, `uniqueItems`, `contains`,
-`patternProperties` and `propertyNames`. A reference to another address is refused too.
-
-### Saved chats
-```sh
-./run-qwen4.sh --save-chats ~/chats
-# After an answer: save the last text under a name, and load it again later, also after a restart.
-curl -X POST 'http://127.0.0.1:8080/slots/0?action=save' -H 'Content-Type: application/json' -d '{"filename": "rivers"}'
-curl -X POST 'http://127.0.0.1:8080/slots/0?action=restore' -H 'Content-Type: application/json' -d '{"filename": "rivers"}'
-```
-With `messages` or `prompt` in the body, `save` is about that text. `erase` empties the RAM for chats, and with `{"disk": true}` also the folder of `--cache-disk`.
-A name has 1 to 128 of `A-Z a-z 0-9 . _ -` and doesn't start with a dot. The files aren't encrypted (`SECURITY.md`). Saved chats need the cards.
-A request with `cache_salt` only ever gets what was read with the same salt. `cache_control` (`ephemeral`, `ttl` `5m` or `1h`) and `prompt_cache_retention` (`in_memory`, `24h`) say what to keep longer.
-
-### Several models
-```ini
-# Lines before the first section hold for all models. Keys are the flags without dashes.
-ctx-size = 32768
-
-[qwen]
-model = /mnt/Models/.../Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
-alias = default
-load-on-start = true
-
-[muse]
-model = /mnt/Models/.../Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
-
-# A set: another name for a model, with fields that a request gets if it has none. The values are JSON.
-[brief]
-base = qwen
-max_tokens = 200
-```
-```sh
-rattlenode --models models.ini --unload-after 600
-curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{"model": "brief", "messages": [{"role": "user", "content": "Hello"}]}'
-```
-Only `--host`, `--port`, `--api-key-file`, `--allow-origin`, `--end-with-stdin`, `--unload-after`, `--log-level`, `--log-file` and `--crash-folder` go with `--models`. A request loads the model that it names. One model is loaded at a time,
-each in a program of its own, so that everything it took is free when it ends. Requests wait in one line, and a change waits until the running answers are finished.
-`GET /models` shows the states, and `POST /models/load` and `/models/unload` (`{"model": "muse"}`) change them.
-
-### Embeddings and reranking
-Further models do this, beside the one that writes. `--embeddings FILE` is for vectors and `--rerank FILE` for ranking. `/v1/models` lists them too.
-```sh
-curl http://127.0.0.1:8080/v1/embeddings -H 'Content-Type: application/json' -d '{"input": ["a cat", "a dog"], "dimensions": 256}'
-curl http://127.0.0.1:8080/v1/rerank -H 'Content-Type: application/json' -d '{"query": "What purrs?", "documents": ["a dog", "a cat"], "top_n": 1, "return_documents": true}'
-```
-`input` is a text, a list of texts, or token numbers, which are taken as they are. All vectors have length 1, also with fewer `dimensions`. `encoding_format` can be `float` or `base64`.
-`documents` are texts, or objects with `text`. The results have `index` and `relevance_score` (0 to 1), the best first, and `instruction` says what to look for.
-A request has at most 2,048 texts or documents. One that is too long for the model is refused, with its count of tokens and the limit. A field that isn't known is refused too.
-
-The two models are Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B (Q8_0 files of 639 MB). Their weights stay in RAM and go to the card layer by layer.
-The card is that of `--mmproj-device`, and `cpu` there or `--backend cpu` means the processor. `--embeddings-max-tokens` (4096, 64 to 32768) is the
-longest text, and decides the room on the card. 8 texts with 1,876 tokens took 0.40 s on the 3060 Ti, 0.74 s on the P100 and 13.8 s on the processor,
-and one short text 0.06 s and 0.15 s on the cards (2026-12-24). While Qwen4 writes and vectors are asked for without a pause, it writes about 15
-instead of 80 tokens/s, with the same text. Text isn't brought to the NFC form, so letters written with separate accents get other tokens than in the
-official tokenizer.
-
-### Ollama's form
-For programs that only speak it, with one model or several. Answers are streamed as lines of JSON unless `"stream": false`.
-```sh
-curl http://127.0.0.1:8080/api/chat -d '{"model": "qwen", "messages": [{"role": "user", "content": "Hello"}], "stream": false}'
-```
-`format` (`"json"` or a schema), `think`, `tools` and most `options` work. `keep_alive: 0` without a text unloads the model (only with `--models`).
-`/api/embed` gives vectors with `--embeddings FILE`, and cuts texts that are too long unless `"truncate": false`. Its `options` change nothing. The older `/api/embeddings` isn't there.
-Model files can't be pulled, made or deleted through it (status 501).
-
-### Watching it
-Open `http://127.0.0.1:8080/` in a browser.
-- **Chat:** answers as they are written, thoughts folded, tables and code with "Copy", text files and pictures, editing a question, branches, and the numbers of each answer. An answer goes on while the page is
-  reloaded. Chats stay in this browser, unencrypted. Those begun with "Temporary" are never stored.
-- **Status:** what the server does now, the speeds of the last five minutes, waiting requests, memory, load, heat and power of each card. It never shows prompts or answers.
-- **Connect:** the address, the model's name and ready texts for apps.
-
-If the server has a key, the page asks for it and forgets it when you close or reload it. `rattlenode status` shows the same numbers in the terminal, with `--json` for programs, and `rattlenode logs --follow` the log
-of a server that was started with `serve NAME`.
-- `--log-level error|warn|info|debug` chooses what is told (default `info`). `--log-file FILE` writes the same lines to a file, with the time. After 16 MiB it is renamed to `FILE.1`.
-- `--log-prompts FILE` writes a line of JSON for each request: its prompt and answer, when it came (`came`, seconds since 1970), how long it waited, read and wrote
-  (`waited_ms`, `reading_ms`, `writing_ms`), its counts of tokens (`prompt_tokens`, `known_tokens`, `answer_tokens`), and under `request` the address and body that were sent,
-  without the server's key. It is off unless you ask for it, only you can read the file, and it **isn't encrypted**. Before it grows past 256 MiB (`--log-prompts-mib N`)
-  it becomes `FILE.1`, in place of the one before.
-- `tools/replay.py FILE [--server ADDRESS] [--at-pace] [--limit N]` sends those requests again and compares the times, the tokens and the text. The text is only
-  expected to be the same with temperature 0 or a seed.
-- If the program crashes, it writes a report without prompts and answers into `~/.local/state/rattlenode` (`--crash-folder DIR` for another one) and tells its path.
-- `/health` answers with status 503 if a step of the model takes more than 5 minutes. `rattlenode service` prints a systemd unit with a watchdog, so that systemd then starts the server again.
-  With `--models`, the program that starts the others asks the loaded model's `/health` every 10 seconds. If a step hangs, it ends that model's program, and the next request starts it again.
-- `/metrics` counts tokens for which the model gave scores that aren't numbers (`rattlenode_bad_scores_total`), which the log tells too. They point to a broken file or card.
-- `tools/timeline.sh 40G OUT.json bazel-bin/app/rattlenode ...` records what each card and the processor do, for https://ui.perfetto.dev. It needs `nsys` of CUDA 12.9.
-- `tools/report.sh` measures the speeds of all three models, and compares them with the last report.
-- If more than 32 connections are open, the server answers with status 503 and `Retry-After`, the seconds until another try makes sense.
-
-With `--models`, `--log-level`, `--log-file` and `--crash-folder` are for the program that starts the others. As lines in the settings file they are for a model.
-
-## Speed
-Both cards, without drafts, measured on 2026-12-23 and 24. Tokens a second, with the run scripts' context for Qwen4 and NemoChonk, and with a shorter one:
-
-| After a prompt of | Qwen4, 262,144 | 65,536 | NemoChonk, 262,144 | 65,536 | Muse Glimmer, 32,768 |
-|---|---|---|---|---|---|
-| 300 tokens, writing | 82 | 83 | 49 | 49 | 25 |
-| 2,048 tokens, writing | 79 | 79 | 54 | 54 | 25 |
-| 8,000 tokens, writing | 79 | 79 | 47 | 48 | 24 |
-| 2,048 tokens, reading | 617–629 | 638 | 369–396 | 456 | 343 |
-| 8,000 tokens, reading | 707 | 764 | 534–551 | 524 | 287 |
-
-`--prefer-loaded 0.1` lets NemoChonk write about 13% faster: experts that lie on the cards count more in its choice. Its answers differ then, also from one time to the next, and
-2,498 tokens of text were as likely as before (perplexity +0.09%, give or take 0.53%). It is off unless you ask for it.
-
-With its script's 163,840 tokens, Muse Glimmer writes 24.4 after 300 tokens and reads them at 217 instead of 256. The longer prompts weren't measured with that.
-
-Since 2026-12-27, NemoChonk writes about 10% faster (52 instead of 47 tokens a second with 65,536), since the first card starts on the next token before the second one is done, and more where a text repeats itself. Skipping zeros on the processor adds about 3%. Muse Glimmer's drafter writes about 5% faster than before (33.5 instead of 32.0 on average). The table is older.
-
-`docs/BENCHMARKS.md` has the details. `tools/speed.sh qwen4|nemochonk|muse LABEL` measures one model again, with the shorter contexts unless `--ctx-size N` follows, and `tools/bench.sh` Qwen4 and NemoChonk on each card and the CPU.
-
-## Files
-`engine/` has the parts, `app/` the program, `tests/` and `tools/` the checks, `PROGRESS.md` the results of each milestone, and `AGENTS.md` the AI workflow and documentation rules.
-`PROJECT.md` says what is done and what is left.
+`engine/` has the parts, `app/` the program, `tests/` and `tools/` the checks, and `AGENTS.md` the rules for work with AI.
 
 ## License
 Apache-2.0 (`LICENSE`). Work of others: `THIRD_PARTY_NOTICES.md`.
