@@ -1214,3 +1214,5 @@ Branch `release-2026-12-27`, with `release-stats-2026-12-27` and `release-settin
 - **Unsloth Studio's own code** (its version of 2026-12-27) against `serve qwen4`: all works, now also switching the thoughts off through a connection of the type Custom. `check_unsloth.py` was brought up to date with that.
 - **Server and terminal with Qwen4 after both merges:** `check_server.py ... --draft model` 57 ok, `check_terminal.py ... --ctx-size 16384` 41 ok, `check_stats.py ... --ctx-size 65536` all ok, each exit 0.
 - **Not checked:** a whole model with `pull` from Hugging Face, the windows of Jan, Zed and Open WebUI, cards other than the two here, browsers other than Chromium, Muse Glimmer and NemoChonk on one card alone.
+- **`--model FILE` with `run` and `serve`** (asked for by the owner), at any place among the flags, and `rattlenode --model FILE` alone in a terminal starts a talk with the best settings. `serve --model FILE --show-plan` gives the same plan as `serve qwen4 --show-plan`,
+  and a talk with the real Qwen4 worked. `check_settings.py`, `check_terminal.py`, `check_web_settings.py` exit 0.

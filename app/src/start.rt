@@ -37,7 +37,7 @@ pub fn is_single(name: &str) -> bool {
     matches!(name, "--raw" | "--chat" | "--serve" | "--show-plan" | "--no-warmup" | "--end-with-stdin" | "--close-thoughts" | "--note-repeats" | "--ignore-eos" | "-h" | "--help")
 }
 
-/// What was typed after `run` or `serve`: the texts, and the flags with their values.
+/// What was typed after `run` or `serve`: the texts, and the flags with their values. The model comes first, also if it was given with `--model`.
 pub fn parted(words: &[String]) -> (Vec<String>, Vec<String>) {
     let (mut plain, mut own, mut at): (Vec<String>, Vec<String>, usize) = (Vec::new(), Vec::new(), 1);
     while at < words.len() {
@@ -49,6 +49,11 @@ pub fn parted(words: &[String]) -> (Vec<String>, Vec<String>) {
         } else { plain.push(word.clone()); }
         at += 1;
     }
+    // Without a value, the flag stays, and the start says so.
+    if let Some(at) = own.iter().position(|own| own == "-m" || own == "--model").filter(|&at| at + 1 < own.len()) {
+        plain.insert(0, own.remove(at + 1));
+        own.remove(at);
+    }
     (plain, own)
 }
 
@@ -58,7 +63,8 @@ pub fn start(words: &[String]) -> Result<Start, String> {
     let serves = words[0] == "serve";
     let (plain, mut own) = parted(words);
     let has = |name: &str| own.iter().any(|own| own == name);
-    if has("-m") || has("--model") || has("--models") { return Err(format!("`{}` takes the model itself: {} qwen4, or the path of a file", words[0], words[0])); }
+    if has("-m") || has("--model") { return Err(String::from("--model needs one model: its name, or the path of a file")); }
+    if has("--models") { return Err(format!("`{}` doesn't take --models. `{0} --model FILE` is for one model, and `{1} --models FILE` for several", words[0], crate::own_name())); }
     let settings = config::read()?;
     if plain.is_empty() && serves { return all(own, &settings); }
     if plain.is_empty() { return Err(format!("`{}` needs a model: {} qwen4, or the path of a file. `list` shows the models", words[0], words[0])); }
@@ -74,7 +80,7 @@ pub fn start(words: &[String]) -> Result<Start, String> {
     }
     let question = plain[1..].join(" ");
     if serves {
-        if !question.is_empty() { return Err(format!("`serve` takes one model and flags, not \"{question}\"")); }
+        if !question.is_empty() { return Err(format!("`serve` takes one model and flags, not also \"{question}\"")); }
         flags.push(String::from("--serve"));
         if !own.iter().chain(&flags).any(|own| own == "--log-file") { flags.extend([String::from("--log-file"), String::from("auto")]); }
     } else if !question.is_empty() {

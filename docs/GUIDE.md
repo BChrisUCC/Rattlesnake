@@ -17,7 +17,7 @@ rattlenode stop                                       # ends it, and gives the c
 ```
 `rattlenode help` shows the most important, `rattlenode help draft` what has to do with a word, and `rattlenode help all` everything.
 
-The models are `qwen4`, `muse-glimmer` and `nemochonk`, or the path of a file. `run` and `serve` choose the best settings for a model that they know: the longest chat that fits (up to 262,144 tokens, 163,840 with
+The models are `qwen4`, `muse-glimmer` and `nemochonk`, or the path of a file: `rattlenode serve --model /path/to/model.gguf` (of several parts, the first). `--model` works with `run` too, and alone in a terminal it starts a talk. `run` and `serve` choose the best settings for a model that they know: the longest chat that fits (up to 262,144 tokens, 163,840 with
 Muse Glimmer), its drafter, threads, and RAM for earlier chats. A flag behind it wins: `rattlenode run qwen4 --temp 0 --ctx-size 65536`. With `--image FILE`, the model's picture part is found by itself.
 `pull` compares each file's SHA-256 checksum, goes on where it was stopped, and with `--pictures` also gets the part that sees. `run` and `serve` offer it when a model is missing, and nothing is loaded without a yes.
 Other GGUF files come with `rattlenode pull unsloth/Qwen4-35B-A3B-GGUF Q4_K_M`, a project and a part of the file's name. It needs `curl`.

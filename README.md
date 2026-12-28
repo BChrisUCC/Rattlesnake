@@ -44,6 +44,7 @@ rattlesnake stop                            # ends it, and gives the cards back
 rattlesnake doctor                          # if something doesn't work
 ```
 Models that are here already are found in Hugging Face's folder, or in one that you name: `rattlesnake config set models-folder FOLDER`.
+Or point to a file: `rattlesnake serve --model /path/to/model.gguf`.
 The best settings for a model are chosen by themselves. `rattlesnake help` shows more, and `rattlesnake help WORD` what has to do with a word.
 
 ## Your apps

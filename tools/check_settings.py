@@ -26,6 +26,8 @@ with tempfile.TemporaryDirectory() as home:
         code, out, err = run('config', *words); check(f'refuses config {" ".join(words)}', code == 1 and why in err and not os.path.exists(file), (code, out, err))
     code, out, err = run('config', 'set', 'models-folder', '~/own'); check('a folder of the user', code == 0 and 'Q4_0' in run('list')[1], (out, err, run('list')))
     a = shown('muse'); check('a drafter beside the model', 'dflash-x' in str(a['draft-model']) and a['ctx-size'][0].startswith('163840'), a)
+    for words in (['serve', '--model', '/no/such.gguf'], ['run', '-m', '/no/such.gguf', 'hello'], ['serve', '--threads', '4', '--model', '/no/such.gguf']): code, out, err = run(*words); check(f'a file by its flag: {" ".join(words)}', code == 1 and 'there is no file /no/such.gguf' in err, err)
+    code, out, err = run('serve', '--model'); check('the flag without a file', code == 1 and '--model needs one model' in err, err)
     code, out, err = run('config', 'set', 'pictures', 'yes'); code, out, err = run('serve', 'muse'); check('pictures without their file', code == 1 and 'mmproj' in err and 'line' in err, err)
     open(f'{home}/own/muse/mmproj-BF16.gguf', 'w').write('GGUF'); check('pictures with it', 'mmproj-BF16' in str(shown('muse').get('mmproj')), shown('muse')); run('config', 'reset', 'pictures')
     run('config', 'set', 'threads', '6'); run('config', 'set', 'qwen', 'threads', '4'); run('config', 'set', 'qwen4', 'temp', '0.7'); text = open(file).read()
