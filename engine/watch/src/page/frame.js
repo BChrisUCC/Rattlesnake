@@ -1,5 +1,5 @@
 // ---- the frame. A further page is one more line here.
-const PAGES = [{ key: 'chat', name: 'Chat', show: showChat }, { key: 'status', name: 'Status', show: showStatus }, { key: 'stats', name: 'Statistics', show: showStats }, { key: 'connect', name: 'Connect', show: showConnect }];
+const PAGES = [{ key: 'chat', name: 'Chat', show: showChat }, { key: 'status', name: 'Status', show: showStatus }, { key: 'stats', name: 'Statistics', show: showStats }, { key: 'settings', name: 'Settings', show: showSettings }, { key: 'connect', name: 'Connect', show: showConnect }];
 const show = () => { shut(); leaveStats(); PAGES.find(own => own.key === S.view).show(); };
 function go(view) { S.view = view; if (view !== 'chat') S.open = false; rail(); show(); address(); }
 /** The page and the chat stand in the address, so that a reload comes back to them. */
@@ -53,7 +53,7 @@ function search() {
   const words = $('palq').value.toLowerCase().split(/\s+/).filter(Boolean);
   const every = [['New chat', 'Ctrl+Shift+O', () => newChat()], ['Temporary chat', 'Is never stored', () => newChat(true)], ...PAGES.map(({ key, name }) => ['Go to ' + name, 'Page', () => go(key)]), ['Chat options', 'Creativity, longest answer', () => { S.opts = true; go('chat'); }], ['Choose a model', model() ?? '', () => showModels()],
     ...S.models.filter(own => own.status?.value === 'unloaded' && own.id === own.root).map(own => ['Load ' + own.id, 'Model', () => { S.want = own.id; order('load', own.id); top(); }]), ...(S.several && S.loaded ? [['Unload ' + S.loaded, 'Frees the cards', () => { if (S.want === S.loaded) S.want = null; order('unload', S.loaded); }]] : []),
-    ...CHATS.filter(own => own.msgs.length).map(own => [own.title, 'Chat', () => openChat(own.id)]), ...Object.entries(APPS).map(([app, own]) => ['Connect ' + own[0], 'App', () => { S.app = app; go('connect'); }]), ['Delete all chats', 'Asks first', removeAll]];
+    ...CHATS.filter(own => own.msgs.length).map(own => [own.title, 'Chat', () => openChat(own.id)]), ...Object.entries(APPS).map(([app, own]) => ['Connect ' + own[0], 'App', () => { S.app = app; go('connect'); }]), ...findSettings(), ['Delete all chats', 'Asks first', removeAll]];
   picks = every.filter(own => words.every(word => (own[0] + ' ' + own[1]).toLowerCase().includes(word))).slice(0, 40); pick = 0; paintPicks();
 }
 function paintPicks() {
@@ -73,6 +73,7 @@ document.addEventListener('keydown', event => {
   else if ((event.ctrlKey || event.metaKey) && event.shiftKey && word === 'o') { event.preventDefault(); newChat(); }
   else if (event.key === 'Escape') { if (document.querySelector('.pop')) shut(); else if (S.open) { S.open = false; $('chat')?.classList.remove('open'); } else if (S.view === 'chat' && runOf(nowChat())) stop(nowChat()); }
   else if (event.key === '/' && !event.ctrlKey && !event.altKey && !event.metaKey && S.view === 'chat' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) { event.preventDefault(); $('ask')?.focus(); }
+  else if (event.key === '/' && S.view === 'settings' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) { event.preventDefault(); $('setq')?.focus(); }
 });
 // Another tab stored, deleted or read a chat.
 others?.addEventListener('message', async ({ data }) => {

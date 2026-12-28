@@ -63,6 +63,8 @@
 - **Servers on this computer (`status`, `stop`, `logs`):** each server leaves a file in `~/.local/state/rattlenode/servers` (folder 0700, files 0600) with its number, address and model, and no key.
   `stop` only signals a program that still has the number and the time of its beginning from that file, through a handle (`pidfd`), so a number that was given again hits nobody else.
   `serve NAME` keeps its log beside it, without prompts, answers or keys.
+- **The page's settings:** `/settings` and `/restart` need the code of this start (128 random bits, header `X-Settings-Code`) besides the API key, and refuse apps let in with `--allow-origin`. The code is in the link that `serve` prints
+  in the terminal, and in `~/.local/state/rattlenode/settings-link-PORT` (0600). The page keeps it in the tab's `sessionStorage`. Keys are never sent to the page. A new key gets a file of its own (0600).
 - **Statistics:** `serve MODEL` keeps numbers and the names of the model and the app for each answer in `~/.local/state/rattlenode/stats` (folder 0700, files 0600, at most 64 MiB), never text, paths or keys. `config set count-answers no` stops it, and
   `stats clear` deletes them. Pages let in with `--allow-origin` can read them, but not delete them.
 - **Downloads (`pull`):** nothing is loaded without that command or a yes. The program starts `curl` directly, not through a shell, with `-q` (no settings of the user's), only over HTTPS also after

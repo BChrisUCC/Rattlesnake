@@ -1,0 +1,49 @@
+#![dialect(Rust)]
+//! This program started a second time: beside this one, to see what a start would say, or in its place, under the same number.
+
+mod shim {
+    unsafe extern "C" {
+        pub safe fn watch_run(words: &[u8], variables: &[u8], out: &mut [u8], errors: &mut [u8], sizes: &mut [u64], seconds: u32) -> i32;
+        pub safe fn watch_again(words: &[u8], variables: &[u8]) -> i32;
+    }
+}
+
+/// How a program ended, and the texts that it wrote.
+pub struct Ran {
+    /// Its status, or 128 and the signal that ended it.
+    pub status: i32,
+    pub out: String,
+    pub errors: String,
+}
+
+/// Texts that each end with a zero. None if one has a zero inside.
+fn joined(texts: &[String]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for text in texts {
+        if text.bytes().any(|byte| byte == 0) { return None; }
+        out.extend_from_slice(text.as_bytes());
+        out.push(0);
+    }
+    Some(out)
+}
+
+/// Runs this program with other arguments, the first of which is its name. Of its environment, `NAME=VALUE` changes a variable and `NAME` takes it away.
+#[unconfined]
+pub fn run(words: &[String], variables: &[String], seconds: u32) -> Result<Ran, String> {
+    let (Some(words), Some(variables)) = (joined(words), joined(variables)) else { return Err(String::from("a text has a zero inside")) };
+    let (mut out, mut errors, mut sizes) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16], [0u64; 2]);
+    let status = shim::watch_run(&words, &variables, &mut out, &mut errors, &mut sizes, seconds);
+    // Linux's number for a time that is over.
+    if status == -110 { return Err(format!("the check wasn't done after {seconds} s")); }
+    if status < 0 { return Err(format!("the program can't be started for the check: {}", std::io::Error::from_raw_os_error(-status))); }
+    let text = |bytes: &[u8], size: u64| String::from_utf8_lossy(&bytes[..(size as usize).min(bytes.len())]).into_owned();
+    Ok(Ran { status, out: text(&out, sizes[0]), errors: text(&errors, sizes[1]) })
+}
+
+/// Starts this program again in its own place. Only comes back with a reason why that isn't possible.
+#[unconfined]
+pub fn again(words: &[String], variables: &[String]) -> String {
+    let (Some(words), Some(variables)) = (joined(words), joined(variables)) else { return String::from("a text has a zero inside") };
+    let error = shim::watch_again(&words, &variables);
+    std::io::Error::from_raw_os_error(error.wrapping_neg()).to_string()
+}

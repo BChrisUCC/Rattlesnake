@@ -319,6 +319,8 @@ Open `http://127.0.0.1:8080/` in a browser.
 - **Chat:** answers as they are written, thoughts folded, tables and code with "Copy", text files and pictures, editing a question, branches, and the numbers of each answer. An answer goes on while the page is
   reloaded. Chats stay in this browser, unencrypted. Those begun with "Temporary" are never stored.
 - **Status:** what the server does now, the speeds of the last five minutes, waiting requests, memory, load, heat and power of each card. It never shows prompts or answers.
+- **Settings:** all options of the server with a description, for a server that was started with `serve MODEL`. Open it with the link that `serve` prints, which has a code. New values are checked first. "Save and restart" loads the model again,
+  and if that fails, the settings from before come back. Programs use `GET` and `POST /settings` and `POST /restart` with the header `X-Settings-Code`.
 - **Connect:** the address, the model's name and ready texts for apps.
 
 If the server has a key, the page asks for it and forgets it when you close or reload it. `rattlenode status` shows the same numbers in the terminal, with `--json` for programs, and `rattlenode logs --follow` the log

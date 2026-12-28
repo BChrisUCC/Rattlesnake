@@ -145,7 +145,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Text to tokens and back, choosing the next one | `tokenizer`, `chat`, `sampling` |
 | Server, fixed shapes and tool schemas, remembered and saved chats | `http`, `json`, `grammar`, `serve`, `reuse` |
 | The statistics: the kept lines of numbers and their sums | `tally` |
-| The log, the report of a crash, the live page and the description of the server | `watch` (C code in `watch/shim` writes the report, sets the terminal for a chat's line editor, and asks another server to end) |
+| The log, the report of a crash, the live page and the description of the server | `watch` (C code in `watch/shim` writes the report, sets the terminal for a chat's line editor, asks another server to end, and starts the program again) |
 | Several models behind one port, one loaded at a time | `router` (C code in `router/shim` starts their programs) |
 | Pictures: reading PNG and JPEG and resizing, and the model's picture part | `pictures`, `sight` |
 | Texts as vectors and ranking of documents, with models of their own | `embed` |

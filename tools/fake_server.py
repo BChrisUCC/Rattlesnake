@@ -2,6 +2,7 @@
 engine/serve and engine/router have, with made-up words. What it is asked in the last question says how it answers (`answer_for`)."""
 import atexit, base64, json, os, random, re, shutil, subprocess, tempfile, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from fake_settings import Settings
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PARTS = f"{ROOT}/bazel-bin/tests/watch/parts"
@@ -121,7 +122,7 @@ class State:
         self.kept, self.running, self.asked, self.deleted, self.cancelled = {}, [], [], [], []
         self.loaded, self.loading, self.count, self.begun = None if several else "Qwen4-35B-A3B", None, 0, time.time()
         self.own = dict(read=0, known=0, written=0, answered=0, failed=0, tried=0, accepted=0, first=0.0, read_speed=0.0, write_speed=0.0)
-        self.down = False
+        self.down = False; self.settings = Settings(self)
         # The lines of the statistics, which the program's own code adds up.
         self.folder, self.counting, self.sums = tempfile.mkdtemp(prefix="fake-stats-"), True, []; atexit.register(shutil.rmtree, self.folder, True)
 
@@ -212,10 +213,16 @@ def handler(state):
             if state.key and not is_open and self.headers.get("Authorization") != f"Bearer {state.key}": self.refuse(401, "this server needs its API key"); return False
             return True
 
+        def lets_change(self):
+            state.settings.port = self.server.server_address[1]
+            if self.headers.get("X-Settings-Code") == state.settings.code: return True
+            self.refuse(403, "That isn't the code of this start of the server", "settings_code"); return False
+
         def do_GET(self):
             path, _, query = self.path.partition("?"); query = dict(part.split("=", 1) for part in query.split("&") if "=" in part)
             if not self.may(): return
             if path in ("/", "/page"): heads, body = page(); return self.give(200, body, "text/html; charset=utf-8", heads)
+            if path == "/settings": return self.lets_change() and self.give(200, state.settings.show())
             if path == "/v1/models": return self.give(200, dict(object="list", data=state.models()))
             if path == "/numbers": return self.give(200, state.numbers())
             if path == "/stats": return self.give(200, state.stats({name: urllib.parse.unquote_plus(value) for name, value in query.items()}))
@@ -249,6 +256,10 @@ def handler(state):
                 return self.give(200, dict(id=id, status="cancelled"))
             if self.headers.get("Content-Type") != "application/json": return self.refuse(415, "the Content-Type has to be application/json")
             body = json.loads(data)
+            if self.path in ("/settings", "/restart"):
+                if not self.lets_change(): return
+                if self.path == "/restart": return self.give(200, state.settings.restart())
+                status, own = state.settings.change(body); return self.give(200, own) if status == 200 else self.refuse(status, own, "settings_value")
             if self.path == "/models/load": threading.Thread(target=state.load, args=(body["model"],)).start(); return self.give(200, dict(success=True))
             if self.path == "/models/unload": state.loaded = None; return self.give(200, dict(success=True))
             state.asked.append((self.path, body))

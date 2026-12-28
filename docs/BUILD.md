@@ -278,6 +278,7 @@ tools/capped.sh 4G python3 tools/check_watch_parts.py   # the log, crash reports
 tools/capped.sh 6G python3 tools/check_page.py [--shots]           # the page in a headless Chromium, without a model (needs //tests/watch:parts)
 tools/package.sh bazel-bin/app/rattlenode OUT_FOLDER   # the archive of a release with install.sh and SHA256SUMS. Refuses paths of this computer. Uploads nothing
 tools/capped.sh 45G python3 tools/check_stats.py bazel-bin/app/rattlenode [NAME]   # the statistics (needs //tests/tally:sums and //tests/serve:beside, check_page.py the first too). With a name also with a real server
+tools/capped.sh 6G python3 tools/check_web_settings.py bazel-bin/app/rattlenode   # settings and restart behind the page, with a tiny made-up model, no card
 tools/capped.sh 6G python3 tools/check_pull.py bazel-bin/app/rattlenode       # downloads against a stand-in for Hugging Face that breaks, damages and refuses
 tools/capped.sh 45G python3 tools/check_score.py bazel-bin/app/rattlenode MODEL.gguf 16384 PROGRESS.md "both=" "first=--gpu 0" "processor=--backend cpu"   # perplexity of a long text, computed in several ways
 tools/capped.sh 6G python3 tools/check_settings.py bazel-bin/app/rattlenode   # models by name and the settings file, in a folder of its own, without a model

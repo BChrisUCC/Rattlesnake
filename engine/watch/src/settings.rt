@@ -1,0 +1,101 @@
+#![dialect(Rust)]
+//! Who may read and change the settings over the network: only a page or program that knows a code, which is new at each start. The server for one
+//! model and that for several ask here, after their own checks of `Host`, `Origin` and the API key. What the settings are is for the program to say.
+
+use std::sync::OnceLock;
+use std::time::Duration;
+
+/// The longest body of such a request.
+pub const MOST_BODY: usize = 1 << 16;
+/// The header with the code.
+const HEADER: &[u8] = b"x-settings-code";
+/// How long a wrong code takes, so that nobody can try many.
+const DELAY: u64 = 300;
+
+/// What holds the settings.
+pub trait Owner {
+    fn code(&self) -> &str;
+    /// Where the user finds the code, in words.
+    fn hint(&self) -> String;
+    /// All settings, as JSON.
+    fn show(&self) -> (u16, String);
+    /// Checks changes, and writes them unless they are only to be checked.
+    fn change(&self, body: &[u8]) -> (u16, String);
+    /// Ends the server and starts it again.
+    fn restart(&self) -> (u16, String);
+}
+
+static OWNER: OnceLock<Box<dyn Owner + Send + Sync>> = OnceLock::new();
+
+/// From now on, the settings can be asked for. Only the first call counts.
+pub fn set_owner(owner: Box<dyn Owner + Send + Sync>) { let _ = OWNER.set(owner); }
+
+/// Whether a request is about the settings.
+pub fn is_about(path: &str) -> bool { matches!(path, "/settings" | "/restart") }
+
+/// 32 random hexadecimal digits.
+#[unconfined]
+pub fn fresh_code() -> std::io::Result<String> {
+    let mut bytes = [0u8; 16];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Whether two texts are the same. The time it takes doesn't tell where they differ.
+fn is_same(one: &[u8], other: &[u8]) -> bool {
+    one.len() == other.len() && one.iter().zip(other).fold(0u8, |all, (a, b)| all | (a ^ b)) == 0
+}
+
+/// The code in the head of a request, which was read and found right before. None if there isn't exactly one.
+fn code_in(head: &[u8]) -> Option<&[u8]> {
+    let mut found = head.split(|&byte| byte == b'\n').skip(1).filter_map(|line| {
+        let colon = line.iter().position(|&byte| byte == b':')?;
+        if line[..colon].eq_ignore_ascii_case(HEADER) { Some(line[colon + 1..].trim_ascii()) } else { None }
+    });
+    match (found.next(), found.next()) { (Some(own), None) => Some(own), _ => None }
+}
+
+fn quoted(text: &str) -> String {
+    let mut out = String::from("\"");
+    for letter in text.chars() {
+        match letter {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            own if (own as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", own as u32)),
+            own => out.push(own),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A refusal in the form of OpenAI's errors.
+pub fn refusal(status: u16, message: &str, code: &str) -> (u16, String) {
+    let kind = if status >= 500 { "server_error" } else { "invalid_request_error" };
+    (status, format!("{{\"error\":{{\"message\":{},\"type\":\"{kind}\",\"param\":null,\"code\":{}}}}}", quoted(message), quoted(code)))
+}
+
+/// Answers a request about the settings. `head` is all before its body. `is_guest` is whether it comes from an origin of `--allow-origin`, which is
+/// let in for the models and not for this.
+#[unconfined]
+pub fn answer(method: &str, path: &str, head: &[u8], body: &[u8], is_json: bool, is_guest: bool) -> (u16, String) {
+    if is_guest { return refusal(403, "the settings are only for this server's own page", "settings_origin"); }
+    let Some(owner) = OWNER.get() else { return refusal(404, "this server has no settings that can be asked for", "settings_none") };
+    if !matches!((method, path), ("GET", "/settings") | ("POST", _)) { return refusal(405, "nothing here for this method", "settings_method"); }
+    match code_in(head) {
+        None => return refusal(403, &owner.hint(), "settings_code"),
+        Some(given) if !is_same(given, owner.code().as_bytes()) => {
+            std::thread::sleep(Duration::from_millis(DELAY));
+            return refusal(403, &format!("That isn't the code of this start of the server. {}", owner.hint()), "settings_code");
+        }
+        Some(_) => {}
+    }
+    // Also without a body, since no page of another address may send this kind without asking first.
+    if method == "POST" && !is_json { return refusal(415, "the Content-Type has to be application/json", "settings_kind"); }
+    match (method, path) {
+        ("GET", _) => owner.show(),
+        (_, "/settings") => owner.change(body),
+        _ => owner.restart(),
+    }
+}

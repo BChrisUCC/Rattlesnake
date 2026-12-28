@@ -240,20 +240,78 @@ def stats(browser):
     is_quiet("strange statistics", tab, root); tab.close(); state = State(); server, root = serve(state); tab = browser.tab(root + "/#stats"); tab.until(f"{PAGE}?.innerText.includes('Nothing is counted yet')"); check("without lines the page says so", True); is_quiet("no statistics", tab, root); tab.close(); server.shutdown()
 
 
+def settings(browser):
+    """The settings: getting in, finding, changing, saving with a restart, and what is said if the new ones don't work."""
+    state = State(); own = state.settings; server, root = serve(state); tab = browser.tab(root); tab.press("Settings"); tab.until("document.body.innerText.includes('Go to the terminal')"); check("without the link, the page says how to get in", not tab.do("document.body.innerText.includes('Creativity')"))
+    field = lambda key: f"document.getElementById('set-{key}')"; row = lambda key: f"document.getElementById('row-{key}')"; bar = "document.getElementById('save')"
+    put = lambda key, value: (tab.do(f"{field(key)}.focus(); {field(key)}.select()"), tab.type(value) if value else tab.do(f"{field(key)}.value = ''; {field(key)}.dispatchEvent(new Event('input'))"))
+    tab.do("document.getElementById('setcode').focus()"); tab.type("f" * 32); tab.key("Enter"); tab.until("document.body.innerText.includes('Go to the terminal') && document.getElementById('setcode').value === ''"); check("a wrong code opens nothing", tab.do("sessionStorage.length") == 0)
+    tab.do(f"location.hash = '#settings={own.code}'"); tab.until("!!document.getElementById('row-temp')"); kept = tab.do("JSON.stringify([location.href, { ...localStorage }, document.cookie, document.documentElement.outerHTML, history.length])")
+    check("the link of the terminal opens them, and the code leaves the address", own.code not in kept and tab.do("location.hash") == "#settings", kept[:300]); tab.reload(); tab.until("!!document.getElementById('row-temp')"); check("a reload of this tab stays in", True)
+    other = browser.tab(root + "/#settings"); other.until("!!document.getElementById('setcode')"); check("another tab has to have the link too", True); other.close()
+    names = [one["name"] for one in own.show()["table"]["groups"]]; seen = 0
+    for name in names:
+        tab.click(f"[...document.querySelectorAll('#groups .g')].find(own => own.firstChild.textContent === {json.dumps(name)})"); tab.until(f"document.querySelector('#rows h1').textContent === {json.dumps(name)}")
+        if tab.do("!!document.getElementById('more')"): tab.click("document.getElementById('more')")
+        seen += tab.do("document.querySelectorAll('.row').length"); left = tab.do("[...document.querySelectorAll('.row')].filter(own => !own.querySelector('label b').textContent || !own.querySelector('.note').textContent || !own.querySelector('.ctl').firstChild || !document.getElementById(own.querySelector('label').htmlFor)).map(own => own.id)"); check(f"{name}: each setting has a name, a text and a field", not left, left)
+    check("every setting is in one of the groups", seen == len(own.values()), seen)
+    tab.do("document.getElementById('setq').focus()"); tab.type("unlikely"); tab.until("document.querySelectorAll('.row').length > 0 && document.querySelectorAll('.row').length < 9"); check("search finds by the texts", tab.do("!!document.getElementById('row-top-p')"))
+    tab.do("document.getElementById('setq').select()"); tab.type("log-level"); tab.until("!!document.getElementById('set-log-level')"); check("one that was typed is locked, with the reason", tab.do(field("log-level") + ".disabled") and "command" in tab.do(row("log-level") + ".innerText"))
+    tab.do("document.getElementById('setq').select()"); tab.type("nonsense"); tab.until("document.body.innerText.includes('No setting is like that')")
+    tab.click("document.querySelector('#groups .g')"); tab.until("!!document.querySelector('.pre')"); text = tab.do(row("temp") + ".innerText"); check("where a value comes from", "saved" in text and "automatic: 1" in text and tab.do(field("ctx-size") + ".placeholder") == "262,144, or what fits", text)
+
+    # Changes, in one bar.
+    put("temp", "3"); check("a value that can't be is told at once, and can't be saved", "From 0 to 2" in tab.do(row("temp") + ".innerText") and tab.do(f"[...{bar}.querySelectorAll('button')].filter(own => own.disabled).length") == 2 and tab.do("document.activeElement.id") == "set-temp", tab.do(bar + "?.innerText"))
+    put("temp", "0.8"); put("threads", "4"); tab.click("document.querySelectorAll('.pre button')[2]"); tab.until(bar + ".textContent.includes('3 changes')"); tab.press("Review"); tab.until(bar + ".textContent.includes('blocks 0 to 17')"); text = tab.do(bar + ".innerText")
+    check("Review shows the old and the new values, and what goes where", all(word in text for word in ("Creativity", "0.5 → 0.8", "6 → 4", "Long chats → Small")) and own.asked[-1] == dict(changes=dict(temp="0.8", threads="4", use="small"), dry=True), (text, own.asked[-1]))
+    tab.click(row("threads") + ".querySelector('.meta button')"); tab.until(bar + ".textContent.includes('2 changes')"); check("one change can be undone", tab.do(field("threads") + ".value") == "6"); tab.press("Discard"); tab.until(f"!{bar}"); check("or all", tab.do(field("temp") + ".value") == "0.5" and own.saved == {"temp": "0.5", "threads": "6"})
+    tab.press("Back to automatic", row("temp")); tab.until("!!" + bar); check("a saved one can become automatic again", tab.do(field("temp") + ".value") == "1"); tab.press("Only save"); tab.until("document.body.innerText.includes('wait for the next start')"); check("saving without a restart says so", own.saved == {"threads": "6"} and own.asked[-1] == dict(changes=dict(temp=None)) and own.restarts == 0, own.asked[-1])
+    put("ctx-size", "1048576"); tab.press("Save and restart"); tab.until(bar + ".textContent.includes('fit')"); check("the server's refusal is shown as text, and nothing is lost", "<b>here</b>" in tab.do(bar + ".innerText") and tab.do(field("ctx-size") + ".value") == "1048576" and own.restarts == 0); tab.press("Discard")
+    tab.press("Show as a file"); tab.until("!!document.querySelector('dialog[open] pre')"); check("the file", "threads = 6" in tab.do("document.querySelector('dialog[open] pre').textContent")); tab.key("Escape"); tab.until("!document.querySelector('dialog[open]')")
+
+    # The restart.
+    put("threads", "4"); tab.press("Save and restart"); tab.until("document.body.innerText.includes('Running answers are finished first')"); tab.until("document.body.innerText.includes('Loading Qwen4-35B-A3B with the new settings')"); check("meanwhile nothing can be changed twice", tab.do(f"!{bar}"))
+    tab.until(f"!document.querySelector('.wait') && {field('threads')}.value === '4'"); check("it comes back with the new settings", own.restarts == 1 and own.running == {"threads": "4"}, own.running)
+    put("port", "9"); tab.press("Save and restart"); tab.until("document.body.innerText.includes('The server has a new address')"); check("a new address comes as a link with the code", tab.do("document.querySelector('.wait a').getAttribute('href')") == f"http://127.0.0.1:9/#settings={own.code}")
+    tab.until("document.body.innerText.includes('did not work')"); text = tab.do("document.getElementById('notes').innerText"); check("what went wrong is told, as text, and the change can be put right", "port 9 is taken <img" in text and tab.do(field("port") + ".value") == "9" and tab.do("window.hurt === undefined") and own.saved == {"threads": "4"}, text); tab.press("Discard")
+    tab.press("Set a key"); tab.until("!!document.querySelector('dialog[open] #newkey')"); tab.press("Make one up", "document.querySelector('dialog[open]')"); made = tab.do("document.getElementById('newkey').value"); tab.press("Use this key"); tab.until("!!" + bar); tab.press("Review"); check("a new key isn't shown again", made.startswith("rs-") and made not in tab.do("document.documentElement.outerHTML") and "a new key" in tab.do(bar + ".innerText"), tab.do(bar + ".innerText"))
+    tab.press("Save and restart"); tab.until(f"!document.querySelector('.wait') && {row('api-key-file')}.innerText.includes('A key is set')"); check("the page goes on with the new key", state.key == made and tab.do("!document.querySelector('dialog[open]')") and made not in tab.do("JSON.stringify([{ ...sessionStorage }, { ...localStorage }])"))
+
+    # Keys only, and the search over everything.
+    tab.key("k", ctrl=True); tab.until("document.getElementById('pal').open"); tab.type("processor threads"); tab.key("Enter"); tab.until("document.getElementById('setq').value === 'threads'"); check("Ctrl+K finds a setting", True)
+    tab.do("document.activeElement.blur()"); tab.key("/"); check("/ goes to the search", tab.do("document.activeElement.id") == "setq"); tab.do("document.getElementById('setq').select()"); tab.type("close-thoughts"); tab.until("!!" + field("close-thoughts")); tab.do(field("close-thoughts") + ".focus()"); tab.key(" "); check("the space bar turns a switch, which keeps the focus", tab.until("!!" + bar) and tab.do(field("close-thoughts") + ".checked && document.activeElement.id === 'set-close-thoughts'"), tab.do("document.activeElement.outerHTML")); seen = []
+    for _ in range(8): tab.key("Tab"); seen.append(tab.do("(() => { const own = document.activeElement; if (own === document.body) return ['', true]; const look = getComputedStyle(own); return [own.textContent.slice(0, 20) || own.id, look.outlineStyle !== 'none' || look.boxShadow !== 'none']; })()"))
+    check("each stop of Tab can be seen, and the bar is among them", all(own[1] for own in seen) and "Save and restart" in [own[0] for own in seen], seen); tab.press("Discard")
+    own.code = "f" * 32; tab.press("Chat"); tab.press("Settings"); tab.until("document.body.innerText.includes('Go to the terminal')"); check("the code of an old start is forgotten", tab.do("sessionStorage.length") == 0)
+    is_quiet("settings", tab, root, but=("ERR_EMPTY_RESPONSE", "ERR_CONNECTION", "403", "400", "401")); tab.close(); server.shutdown()
+
+    # A start with flags, and one with several models.
+    state = State(); state.settings.kind = "flags"; server, root = serve(state); tab = browser.tab(f"{root}/#settings={state.settings.code}"); tab.until("!!document.getElementById('row-temp')")
+    check("a start with flags is only shown, with the reason", tab.do("[...document.querySelectorAll('.row input, .row select, .row .ctl button, .pre button')].every(own => own.disabled)") and "`serve`" in tab.do("document.getElementById('notes').innerText")); tab.close(); server.shutdown()
+    state = State(several=True); state.settings.kind = "several"; server, root = serve(state); tab = browser.tab(f"{root}/#settings={state.settings.code}"); tab.until("!!document.getElementById('setof')"); check("each of several models can be looked at", tab.do("[...document.getElementById('setof').options].map(own => own.textContent)") == ["one", "two"]); tab.close(); server.shutdown()
+
+
 def shots(browser):
     """Pictures of each page, wide and on a phone, in both looks. None may have to be scrolled sideways."""
-    state = State(); state.note(lines_of_answers()); server, root = serve(state); tab = browser.tab(root); ask(tab, "Why does this loop crash?"); ask(tab, "rich please"); ask(tab, "file please"); tab.until("document.body.innerText.includes('Slow start')"); check("a slow start is explained", "the file was new" not in tab.do(LAST + ".innerText"), tab.do(LAST + ".innerText"))
+    state = State(); state.note(lines_of_answers()); server, root = serve(state); tab = browser.tab(root); ask(tab, "Why does this loop crash?"); ask(tab, "rich please"); ask(tab, "file please"); tab.until("document.body.innerText.includes('Slow start')"); tab.do(f"location.hash = '#settings={state.settings.code}'"); tab.until("!!document.getElementById('row-temp')"); tab.press("Chat"); check("a slow start is explained", "the file was new" not in tab.do(LAST + ".innerText"), tab.do(LAST + ".innerText"))
     for wide, high in ((1280, 800), (390, 844)):
         for dark in (False, True):
             tab.size(wide, high); tab.look(dark, still=True)
-            for name in ("Chat", "Status", "Statistics", "Connect"):
-                tab.press(name); tab.until({"Chat": "!!document.querySelector('.answer')", "Status": "document.querySelectorAll('.heat > div').length === 48", "Statistics": "!!document.querySelector('#stats .hero')", "Connect": "!!document.getElementById('steps')"}[name]); time.sleep(0.25)
+            for name in ("Chat", "Status", "Statistics", "Settings", "Connect"):
+                tab.press(name); tab.until({"Settings": "!!document.getElementById('row-temp')", "Chat": "!!document.querySelector('.answer')", "Status": "document.querySelectorAll('.heat > div').length === 48", "Statistics": "!!document.querySelector('#stats .hero')", "Connect": "!!document.getElementById('steps')"}[name]); time.sleep(0.25)
                 check(f"{name} at {wide} px{', dark' if dark else ''} needs no scrolling sideways", is_narrow(tab), tab.do("[...document.querySelectorAll('body *')].filter(own => own.getBoundingClientRect().right > innerWidth + 1).slice(0, 5).map(own => own.outerHTML.slice(0, 120))"))
                 if "--shots" in sys.argv: tab.shoot(f"{ROOT}/logs/page/{name.lower()}-{wide}{'-dark' if dark else ''}.png")
     tab.press("Chat"); tab.press("Chats"); tab.until("document.getElementById('list').getBoundingClientRect().left >= 0"); time.sleep(0.1)
     if "--shots" in sys.argv: tab.shoot(f"{ROOT}/logs/page/list-390-dark.png")
     tab.click("document.querySelector('#found .t')"); tab.press("Chat options"); tab.until("!!document.getElementById('opts')"); check("the options fit on a phone", is_narrow(tab))
     if "--shots" in sys.argv: tab.shoot(f"{ROOT}/logs/page/options-390-dark.png")
+    tab.press("Settings"); tab.until("!!document.getElementById('setq')"); check("the search fits on a phone", tab.do("document.getElementById('setq').getBoundingClientRect().right <= innerWidth && document.getElementById('chip').offsetWidth > 100"), tab.do("document.getElementById('top').innerText")); tab.press("Groups"); tab.until("document.getElementById('groups').getBoundingClientRect().left >= 0"); time.sleep(0.1)
+    if "--shots" in sys.argv: tab.shoot(f"{ROOT}/logs/page/groups-390-dark.png")
+    tab.click("[...document.querySelectorAll('#groups .g')][3]"); tab.until("!!document.getElementById('more')"); tab.click("document.getElementById('more')"); field = "document.getElementById('set-cache-gib')"; tab.do(f"({field}).focus()"); tab.type("5"); tab.until("!!document.getElementById('save')"); tab.press("Review"); tab.until("document.getElementById('save').textContent.includes('blocks 0')")
+    for wide, high in ((390, 844), (1280, 800)):
+        for dark in (True, False):
+            tab.size(wide, high); tab.look(dark, still=True); time.sleep(0.2); check(f"changes at {wide} px{', dark' if dark else ''} need no scrolling sideways", is_narrow(tab))
+            if "--shots" in sys.argv: tab.shoot(f"{ROOT}/logs/page/changes-{wide}{'-dark' if dark else ''}.png")
     is_quiet("pictures", tab, root); tab.close(); server.shutdown()
 
 
@@ -261,7 +319,7 @@ policy(); browser = Browser()
 try:
     with tempfile.TemporaryDirectory() as folder:
         only = [own for own in sys.argv[1:] if not own.startswith("-")]
-        for name, work in (("talk", lambda: talk(browser, folder)), ("broken", lambda: broken(browser)), ("hostile", lambda: hostile(browser)), ("several", lambda: several(browser)), ("locked", lambda: locked(browser)), ("pages", lambda: pages(browser)), ("stats", lambda: stats(browser)), ("shots", lambda: shots(browser))):
+        for name, work in (("talk", lambda: talk(browser, folder)), ("broken", lambda: broken(browser)), ("hostile", lambda: hostile(browser)), ("several", lambda: several(browser)), ("locked", lambda: locked(browser)), ("pages", lambda: pages(browser)), ("stats", lambda: stats(browser)), ("settings", lambda: settings(browser)), ("shots", lambda: shots(browser))):
             if not only or name in only: part(name, work)
 finally: browser.close()
 print("all right" if not bad else f"{bad} FAILED"); sys.exit(bool(bad))

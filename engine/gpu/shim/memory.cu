@@ -2,6 +2,8 @@
 // copies go through pinned memory.
 // Each function returns 0 or CUDA's error number.
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cuda.h>
 #include <map>
@@ -330,10 +332,28 @@ uint32_t shim_watch_end() {
 
 uint32_t shim_end_asked() { return ends_asked != 0; }
 
-uint32_t shim_count(int32_t *count) { return cudaGetDeviceCount(count); }
+// The cards as a plan shall see them that is made while a model is still on them: `FREE:ALL:CAPABILITY,...` in RATTLESNAKE_PLAN_CARDS, in the order of
+// their numbers. The driver isn't asked then. Gives how many there are, or -1 without this.
+static int32_t planned_cards(int32_t device, uint64_t *values) {
+    const char *own = getenv("RATTLESNAKE_PLAN_CARDS");
+    if (!own) return -1;
+    int32_t count = 0;
+    unsigned long long card[3];
+    for (int size = 0; sscanf(own, "%llu:%llu:%llu%n", &card[0], &card[1], &card[2], &size) == 3; own += size + (own[size] == ',')) {
+        if (count == device) for (int i = 0; i < 3; i++) values[i] = card[i];
+        count++;
+    }
+    return count;
+}
+
+uint32_t shim_count(int32_t *count) {
+    if ((*count = planned_cards(-1, nullptr)) >= 0) return 0;
+    return cudaGetDeviceCount(count);
+}
 
 // Free bytes, all bytes, and the compute capability as 60 or 86.
 uint32_t shim_describe(int32_t device, uint64_t *values, size_t) {
+    if (planned_cards(device, values) > device) return 0;
     cudaError_t error = cudaSetDevice(device);
     if (error) return error;
     size_t free, total;
