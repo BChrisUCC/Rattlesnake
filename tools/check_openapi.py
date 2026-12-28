@@ -21,6 +21,7 @@ def alternatives(text): return re.findall(r'"([a-z_]+)"', text)
 
 
 doc = json.load(open(f"{ROOT}/engine/watch/src/openapi.json"))
+doc["paths"] |= json.load(open(f"{ROOT}/engine/watch/src/openapi_settings.json"))
 schemas = doc["components"]["schemas"]
 
 
@@ -33,8 +34,8 @@ def body(path): return fields(doc["paths"].get(path, {}).get("post", {}).get("re
 
 
 # The paths.
-serve, router = code("engine/serve/src/server.rt"), code("engine/router/src/server.rt")
-paths = {own for own in re.findall(r'"(/[a-z0-9_/.-]*)"', serve + router) if not own.startswith(("/proc", "/dev/")) and (own == "/" or not own.endswith("/"))}
+serve, router, settings = code("engine/serve/src/server.rt"), code("engine/router/src/server.rt"), code("engine/watch/src/settings.rt") + code("app/src/control.rt")
+paths = {own for own in re.findall(r'"(/[a-z0-9_/.-]*)"', serve + router + settings) if not own.startswith(("/proc", "/dev/")) and (own == "/" or not own.endswith("/"))}
 ollama = found("words behind /api/", (word for line in re.findall(r'\("(?:GET|POST)", ("[a-z" |]+)\) =>', serve) for word in alternatives(line)), 6)
 paths |= {f"/api/{word}" for word in ollama}
 kept = re.search(r'matches!\(what, ([^)]*)\)', serve)
@@ -69,6 +70,7 @@ wanted["/tokenize"] = found("fields of /tokenize", re.findall(r'field\(body, "([
 wanted["/detokenize"] = found("fields of /detokenize", re.findall(r'field\(body, "([a-z_]+)"', join), 1)
 control = serve[serve.index("fn control("):]
 wanted["/v1/chat/completions/control"] = found("fields of control", re.findall(r'word\("([a-z_]+)"\)', control[:control.index("\n}\n")]), 2)
+wanted["/settings"] = found("fields of /settings", re.findall(r'body\.get\(b"([a-z_]+)"\)', settings), 2)
 for name, own in (("embeddings", ["/v1/embeddings"]), ("ollama_embed", ["/api/embed"]), ("rerank", ["/v1/rerank", "/v2/rerank", "/rerank"])):
     names = re.search(rf"pub fn {name}\(.*?known\(body, &\[(.*?)\]\)", embed, re.S)
     for path in own: wanted[path] = found(f"fields of {path}", alternatives(names[1] if names else ""), 5)
@@ -82,7 +84,7 @@ for name in sorted(names - set(schemas["OllamaRequest"]["properties"]["options"]
 described = set().union(*(body(path) for path in doc["paths"]))
 read = found("fields that are read", re.findall(r'(?:field|float|whole|truth|strings|few|reach|tokens)\(&?body, "([a-z_0-9]+)"', wishes + api + responses + turned + embed), 60)
 for name in sorted(read - described): wrong.append(f"the field {name} is read by the code and not in the description")
-source = wishes + api + responses + turned + embed + serve + router
+source = wishes + api + responses + turned + embed + serve + router + settings
 for name in sorted(name for name in described if not re.search(rf"\b{name}\b", source)): wrong.append(f"the field {name} is in the description and not in the code")
 
 # The description itself.
