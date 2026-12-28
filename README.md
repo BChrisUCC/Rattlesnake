@@ -32,6 +32,8 @@ rattlenode pull qwen4                                 # gets a model from Huggin
 rattlenode run qwen4                                  # talk with a model
 rattlenode run qwen4 "Name three rivers in Germany."  # one answer
 rattlenode serve qwen4                                # for the browser, http://127.0.0.1:8080, and for apps, http://127.0.0.1:8080/v1
+rattlenode serve                                      # the same for all models, each loaded when it is asked for
+rattlenode connect claude-code                        # lets Claude Code use the server. --undo takes it back
 rattlenode status                                     # what runs, how fast, and the memory it takes
 rattlenode stop                                       # ends it, and gives the cards back
 ```

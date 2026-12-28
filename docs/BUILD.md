@@ -276,6 +276,7 @@ $PY tools/check_web.py bazel-bin/tests/web/web      # the readers of JSON and HT
 tools/capped.sh 4G python3 tools/check_router.py    # the server for several models, with programs that act as models (//tests/router/...), 8 s
 tools/capped.sh 4G python3 tools/check_watch_parts.py   # the log, crash reports and the cards' numbers, without a model (//tests/watch:parts)
 tools/capped.sh 6G python3 tools/check_page.py [--shots]           # the page in a headless Chromium, without a model (needs //tests/watch:parts)
+tools/package.sh bazel-bin/app/rattlenode OUT_FOLDER   # the archive of a release with install.sh and SHA256SUMS. Refuses paths of this computer. Uploads nothing
 tools/capped.sh 6G python3 tools/check_pull.py bazel-bin/app/rattlenode       # downloads against a stand-in for Hugging Face that breaks, damages and refuses
 tools/capped.sh 45G python3 tools/check_score.py bazel-bin/app/rattlenode MODEL.gguf 16384 PROGRESS.md "both=" "first=--gpu 0" "processor=--backend cpu"   # perplexity of a long text, computed in several ways
 tools/capped.sh 6G python3 tools/check_settings.py bazel-bin/app/rattlenode   # models by name and the settings file, in a folder of its own, without a model
