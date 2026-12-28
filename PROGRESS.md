@@ -23,7 +23,7 @@ The project and its repository are called **Rattlesnake** (owner, 2026-12-20). T
 - Models are on `/mnt/Models/hub/` (NVMe, verified by SHA-256 on 2026-12-20). The 4 backing blobs under `/mnt/Stuff/Models/hub/blobs/` were replaced with symlinks to `/mnt/Models/hub/` (freed 83 GiB on `/mnt/Stuff`, 124G free then, 16G on 2026-12-23).
 - **Draft models (owner, 2026-12-24):** wanted in the feature plan for all three models. This replaces "no draft models" of 2026-12-22. What they can gain is measured before anything is built. Muse Glimmer's is built and off by default, Qwen4's is built and on in its run script. NemoChonk's would gain nothing. Drafts from earlier text (`--draft ngram`) stay, and are on in the run script of Muse Glimmer.
 - **Context of the run scripts (owner, 2026-12-23):** 262,144 tokens for Qwen4 and NemoChonk. Muse Glimmer has 163,840, since it doesn't fit on the cards with more than about 180,000.
-- **Muse Glimmer runs from `UD-Q4_K_XL` (owner, 2026-12-22)** instead of `UD-Q6_K_XL`. NVFP4 isn't wanted for now.
+- **Muse Glimmer runs from `UD-Q4_K_XL` (owner, 2026-12-22)** instead of `UD-Q6_K_XL`. NVFP4 is read too since 2026-12-28, at the owner's wish.
 - **Mismatch report accepted (owner, 2026-12-18)**, see `docs/MISMATCH.md`:
   - Weights are read with `pread64`. `mlock` and thread pinning go in the C shim.
   - The CUDA binary links libc, and its verdict covers MIR only, with the C code trusted.
@@ -47,7 +47,7 @@ The project and its repository are called **Rattlesnake** (owner, 2026-12-20). T
 `/mnt/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/`
 - `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (15,686,273,120 bytes, 14.61 GiB: all matrices Q4_K, norms F32)
 - Before: `Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf` (24.4430 GiB: Q8_0 13.86 GiB, Q6_K 10.49 GiB, Q5_K 0.07 GiB, F32 0.01 GiB, inventory in `docs/inventory/muse_glimmer_unsloth.txt`). It was on `/mnt/Stuff` and is in the home folder's trash since 2026-12-22. The engine still reads it.
-- `Muse-Glimmer-1.5-30B-NVFP4.gguf` lies there too. The engine can't read it (`docs/FEATURES.md` 2.15).
+- `Muse-Glimmer-1.5-30B-NVFP4.gguf` lies there too. The engine reads it since 2026-12-28 (branch `formats-2026-12-28`): all matrices NVFP4, the token table Q8_0.
 - `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (1.7546 GiB, 81 tensors, arch `dflash` DFlash2 variant: Q4_K, BF16, F32; optional speculative draft)
 - `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` (3.5882 GiB, 810 tensors, arch `clip`; read with `--mmproj` since 2026-12-24)
 

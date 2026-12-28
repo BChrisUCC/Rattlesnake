@@ -330,6 +330,32 @@ Skipping zeros on the processor (`RATTLE_TURN`, later that day, 512 tokens writt
 
 Reading in groups of two batches (one run each): 32,000 tokens at 600.6 instead of 559.3, and 100,000 at 517.1 instead of 472.9. Before the marks stopped making the cards wait, they were 481 and 390.
 
+## 2026-12-28: Muse Glimmer in NVFP4, and Q6_K experts
+
+`tools/speed.sh muse`, 64 tokens written after each text, no drafts, nothing else running, 0 bytes in swap. Both files in turns. The kernel for one vector
+was made faster between the two rounds, and reading wasn't changed.
+
+| After | NVFP4 reads | `UD-Q4_K_XL` reads | NVFP4 writes, first round | second round | `UD-Q4_K_XL` writes |
+|---|---|---|---|---|---|
+| 300 tokens | 229 to 236 tok/s | 250 to 258 | 21.8 | **23.8** | 25.2 to 25.5 |
+| 2,048 | 298 to 300 | 341 to 345 | 21.4 | **23.0** | 24.7 to 24.8 |
+| 8,000 | 250 | 287 | 21.1 | not measured | 24.2 |
+
+One vector times a matrix (`tools/probe/nvprobe.cu`), microseconds, 4 rows for each warp:
+
+| Matrix | 3060 Ti: Q4_K, NVFP4 before, after | P100: Q4_K, NVFP4 before, after |
+|---|---|---|
+| 6,656 x 19,968 | 144, 160, 145 | 213, 247, 217 |
+| 19,968 x 6,656 | 149, 181, 167 | 224, 259, 270 |
+| 6,656 x 4,096 | 36, 38, 36 | 61, 75, 59 |
+| 4,096 x 6,656 | 35, 37, 35 | 61, 66, 60 |
+
+Only the P100's 19,968 columns gained nothing.
+
+**Q6_K experts with the 3060 Ti's Tensor Cores**, a Qwen4 UD-Q5_K_XL file, `tools/speed.sh qwen4` with a text of 8,000 tokens five times, the first run
+left out as a warm-up: 711.5, 710.9, 712.5 and 702.9 tok/s without (`RATTLE_Q6_TENSOR=0`), and 741.4, 743.4 and 741.4 with them (the second run, 608.7, still
+waited for table rows from the drive, 7.6 instead of 0.7 microseconds each, and is left out too). That is 4.6% more.
+
 ## Muse Glimmer 1.5 (30B, `UD-Q4_K_XL`, 14.61 GiB) — 2026-12-22 and 2026-12-23
 
 `tools/speed.sh muse` with the run script's settings (`--ctx-size 32768 --batch-size 512 --threads 16`), greedy, no drafts, `f32` KV, nothing else running,

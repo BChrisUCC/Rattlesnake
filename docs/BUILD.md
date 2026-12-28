@@ -30,6 +30,7 @@ tools/replay.py LOGFILE [--server ADDRESS] [--at-pace]         # sends the reque
 #   rowprobe, attentionprobe, mixprobe [CARD]; smallprobe, copyprobe, lastprobe CARD; readerprobe CARD Q4_K|Q5_K|MXFP4 [EXPERTS_ON_THE_CARD]
 #   fewq8probe [CARD]: Q8_0 products of 2 to 5 vectors, likewise
 #   fewprobe [CARD]: Q4_K products of 2 to 16 vectors, with the bits of one vector at a time
+#   nvprobe [CARD]: NVFP4 products of 1 to 8 vectors beside Q4_K's, with the error against FP64
 #   q4kprobe, tileprobe, attnprobe [CARD]: Muse Glimmer's products and attention, with the error against FP64
 nsys profile -t cuda -s none -o FILE PROGRAM && nsys export --type sqlite FILE.nsys-rep && python3 tools/probe/card_time.py FILE.sqlite 1
 python3 tools/slots_hits.py qwen4|nemochonk FIRST_BLOCK END_BLOCK SLOTS,...              # expected hits by slots
@@ -133,9 +134,9 @@ python3 tools/check_written.py logs/cards_written tests/golden/greedy/texts.json
 tools/gpu_profile.sh 21 150 250   # with //tests/cards:write built and a text as token numbers in logs/one_ids
 ```
 
-The kernels alone, on card 0 or 1 (`DEVICE`). `SPLIT` stores Q8_0 as the engine does. `CLOSE` allows that several vectors at once
+The kernels alone, on card 0 or 1 (`DEVICE`). `SPLIT` stores Q8_0 and NVFP4 as the engine does. NVFP4 is tried with several scales of the matrix (`SCALE`, set by the script). `CLOSE` allows that several vectors at once
 round differently (by 1e-6 of the products' sizes), which the 3060 Ti's Tensor Cores, the P100's kernels for many vectors and for Q6_K, and the kernel for one vector and Q4_K need. `RATTLE_TENSOR=0` turns those off, in
-the engine too. `RATTLE_TILES=0` turns the kernels for many vectors off, and `1` uses them for small matrices too, for tests.
+the engine too. `RATTLE_Q6_TENSOR=0` turns off only the 3060 Ti's Tensor Cores for Q6_K experts. `RATTLE_TILES=0` turns the kernels for many vectors off, and `1` uses them for small matrices too, for tests.
 `RATTLE_EARLY=0`, `RATTLE_HINTS=0` and `RATTLE_TOGETHER=1` turn off NemoChonk's early start on the next token, its start on hinted tokens and its groups of batches, to compare.
 `RATTLE_EARLY=0` also stops Muse Glimmer's first card from reading a token while the drafter works. `RATTLE_TURN=0` leaves NemoChonk's outer matrices in rows. They are turned in RAM by default, so that the processor skips zeros (`docs/SPEEDUPS.md`). `tools/check_zeros.sh` measures it on an idle computer, with `tests/gpu:turned` for the copies to the cards.
 `RATTLE_AHEAD=1` lets the server read the start of a Qwen4 chat's next prompt after an answer, and `RATTLE_AHEAD=log` only logs how much a new message has read again. `RATTLE_FOLLOW=1` lets drafts from the text keep their place where a copy differs and use changed names. `tools/check_ahead.py PROGRAM QWEN4` measures both on an idle computer (`docs/SPEEDUPS.md`).
@@ -238,6 +239,7 @@ tools/capped.sh 6G ref/.venv/bin/python tools/check_chat_muse_glimmer.py bazel-b
 G=tests/golden/muse_glimmer     # its prompts.json was made by tools/reference/muse_glimmer_prompts.py from an older PROMPT.md
 THREADS=16 tools/capped.sh 30G ref/.venv/bin/python -u tools/reference/muse_glimmer_golden.py "$MODEL" $G/prompts.json $G
 BATCH=512 tools/capped.sh 30G ref/.venv/bin/python tools/check_qwen4.py bazel-bin/tests/cards/check "$MODEL" $G tests/golden/work_muse
+# The NVFP4 file has other weights, so it needs outputs of its own: MODEL=...-NVFP4.gguf and G=tests/golden/muse_nvfp4 in both lines.
 FEED=5 BATCH=128 tools/capped.sh 30G ref/.venv/bin/python tools/check_qwen4.py bazel-bin/tests/cards/check "$MODEL" $G tests/golden/work_muse   # 5 tokens at a time, as with drafts
 tools/check_generation_muse.sh   # first 32 tokens and 10,000-token perplexity, about half an hour
 # CLI & live HTTP/SSE server + ATEM strict tool-calling gate:
