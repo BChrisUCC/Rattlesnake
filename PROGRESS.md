@@ -1212,3 +1212,5 @@ Branch `release-2026-12-27`, with `release-stats-2026-12-27` and `release-settin
 - **Speed:** `TOKENS=128 tools/speed.sh qwen4`, `main` (`cf76c09`) and this branch in turns, twice each: writing 80.8 and 79.0 against 79.6 and 80.6 tok/s, reading 620 to 655 against 553 to 657 (one slow reading right after a start, the other three 645 to 657). With `serve qwen4`
   and the statistics on and off in turns, 8 answers of 200 tokens each: 90.4 and 90.1 tok/s.
 - **Unsloth Studio's own code** (its version of 2026-12-27) against `serve qwen4`: all works, now also switching the thoughts off through a connection of the type Custom. `check_unsloth.py` was brought up to date with that.
+- **Server and terminal with Qwen4 after both merges:** `check_server.py ... --draft model` 57 ok, `check_terminal.py ... --ctx-size 16384` 41 ok, `check_stats.py ... --ctx-size 65536` all ok, each exit 0.
+- **Not checked:** a whole model with `pull` from Hugging Face, the windows of Jan, Zed and Open WebUI, cards other than the two here, browsers other than Chromium, Muse Glimmer and NemoChonk on one card alone.
