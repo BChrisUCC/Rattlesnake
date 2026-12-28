@@ -1,0 +1,179 @@
+#![dialect(Rust)]
+//! The models that the program knows by name: their files, where those are on this computer, and the settings that are best for each.
+
+use crate::header::{open, shards};
+use crate::nearest::nearest;
+use std::fs;
+
+pub struct Known {
+    pub name: &'static str,
+    /// Other words for it that a user may type.
+    pub also: &'static [&'static str],
+    pub title: &'static str,
+    /// The word in the file's header.
+    pub architecture: &'static str,
+    /// Its project on Hugging Face.
+    pub project: &'static str,
+    /// What the names of its files begin with, and the first file of the version that is recommended.
+    pub start: &'static str,
+    pub best: &'static str,
+    /// The longest text in tokens, the tokens that are read at once, the threads, and GiB of RAM for earlier chats.
+    pub context: usize,
+    pub batch: usize,
+    pub threads: usize,
+    pub chats: u64,
+}
+
+pub const KNOWN: [Known; 3] = [
+    Known {
+        name: "qwen4", also: &["qwen", "qwen4-35b", "qwen4-35b-a3b"], title: "Qwen4 35B", architecture: "qwen4exp", project: "unsloth/Qwen4-35B-A3B-GGUF", start: "Qwen4-35B-A3B-",
+        best: "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", context: 262144, batch: 1024, threads: 8, chats: 8,
+    },
+    Known {
+        name: "muse-glimmer", also: &["muse", "glimmer", "muse-glimmer-1.5", "muse-glimmer-1.5-30b"], title: "Muse Glimmer 1.5 30B", architecture: "muse-glimmer", project: "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+        start: "Muse-Glimmer-1.5-30B-", best: "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", context: 163840, batch: 512, threads: 16, chats: 2,
+    },
+    Known {
+        name: "nemochonk", also: &["nemo", "nemotron", "nemochonk-nano", "nemochonk-nano-95b-a7b", "nemochonk-nano-95b-a7b-preview"], title: "NemoChonk Nano 95B", architecture: "nemochonk",
+        project: "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", start: "NemoChonk-Nano-95B-A7B-Preview-", best: "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+        context: 262144, batch: 2048, threads: 8, chats: 2,
+    },
+];
+
+/// The model with this name, however it is written.
+pub fn by_name(word: &str) -> Option<&'static Known> {
+    let word = word.to_ascii_lowercase();
+    KNOWN.iter().find(|own| own.name == word || own.also.contains(&word.as_str()))
+}
+
+fn by_architecture(word: &str) -> Option<&'static Known> { KNOWN.iter().find(|own| own.architecture == word) }
+
+/// The folders in which models are looked for: the user's own one first, then those of Hugging Face's programs.
+#[unconfined]
+pub fn folders(own: Option<&str>) -> Vec<String> {
+    let set = |name: &str| std::env::var(name).ok().filter(|own| own.starts_with('/'));
+    let home = set("HOME");
+    let mut out = Vec::new();
+    if let Some(own) = own { out.push(match (own.strip_prefix("~/"), &home) { (Some(rest), Some(home)) => format!("{home}/{rest}"), _ => String::from(own) }); }
+    out.extend(set("HF_HUB_CACHE"));
+    out.extend(set("HF_HOME").map(|own| format!("{own}/hub")));
+    out.extend(home.map(|own| format!("{own}/.cache/huggingface/hub")));
+    let mut seen: Vec<String> = Vec::new();
+    for own in out { if !seen.contains(&own) { seen.push(own); } }
+    seen
+}
+
+fn names(folder: &str) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(folder) else { return Vec::new() };
+    let mut out: Vec<String> = entries.filter_map(|entry| entry.ok()?.file_name().into_string().ok()).collect();
+    out.sort();
+    out
+}
+
+/// A model on this computer.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Found {
+    pub path: String,
+    pub bytes: u64,
+}
+
+/// The first files of a model's versions in one folder and those right under it, if all of their parts are there.
+fn within(folder: &str, start: &str, depth: usize, out: &mut Vec<Found>) {
+    for name in names(folder) {
+        let path = format!("{folder}/{name}");
+        if name.starts_with(start) && name.ends_with(".gguf") {
+            let is_first = !name.contains("-of-") || name.contains("-00001-of-");
+            let sizes: Vec<Option<u64>> = shards(&path).iter().map(|own| fs::metadata(own).ok().filter(|own| own.is_file()).map(|own| own.len())).collect();
+            if is_first && sizes.iter().all(|own| own.is_some()) { out.push(Found { path, bytes: sizes.iter().flatten().sum() }); }
+        } else if depth > 0 && !name.starts_with('.') && fs::metadata(&path).is_ok_and(|own| own.is_dir()) { within(&path, start, depth - 1, out); }
+    }
+}
+
+/// All versions of a model in these folders, the recommended one first.
+pub fn versions(own: &Known, folders: &[String]) -> Vec<Found> {
+    let mut out = Vec::new();
+    for folder in folders {
+        // As Hugging Face's programs lay them, and files that the user put there.
+        within(&format!("{folder}/models--{}/snapshots", own.project.replace('/', "--")), own.start, 2, &mut out);
+        for name in names(folder) {
+            if name.starts_with("models--") || name.starts_with("datasets--") || name == "blobs" || name.starts_with('.') { continue; }
+            let path = format!("{folder}/{name}");
+            if fs::metadata(&path).is_ok_and(|own| own.is_dir()) { within(&path, own.start, 1, &mut out); }
+        }
+        within(folder, own.start, 0, &mut out);
+    }
+    let mut kept: Vec<Found> = Vec::new();
+    for one in out { if !kept.contains(&one) { kept.push(one); } }
+    kept.sort_by_key(|one| !one.path.ends_with(own.best));
+    kept
+}
+
+/// A file with this in its name beside a model, such as its drafter: in the same folder, or in the one above.
+fn beside(path: &str, fits: &dyn Fn(&str) -> bool) -> Option<String> {
+    let mut folder = path.rsplit_once('/').map_or(".", |own| own.0);
+    for _ in 0..2 {
+        if let Some(name) = names(folder).into_iter().find(|name| name.ends_with(".gguf") && fits(name)) { return Some(format!("{folder}/{name}")); }
+        folder = folder.rsplit_once('/')?.0;
+    }
+    None
+}
+
+/// The picture part of a model.
+pub fn eyes(path: &str) -> Option<String> { beside(path, &|name| name.starts_with("mmproj-") && name.contains("BF16")).or_else(|| beside(path, &|name| name.starts_with("mmproj-"))) }
+
+/// What the user meant: a file, or a name.
+pub enum Meant {
+    File(String, Option<&'static Known>),
+    /// Known, but not on this computer.
+    Missing(&'static Known),
+}
+
+/// The model for a word of the user, or what is wrong with it.
+#[unconfined]
+pub fn meant(word: &str, folders: &[String]) -> Result<Meant, String> {
+    if let Some(own) = by_name(word) {
+        return Ok(match versions(own, folders).into_iter().next() { Some(found) => Meant::File(found.path, Some(own)), None => Meant::Missing(own) });
+    }
+    if fs::metadata(word).is_ok_and(|own| own.is_file()) {
+        let own = open(word).ok().and_then(|(_, header)| header.value("general.architecture").map(String::from));
+        return Ok(Meant::File(String::from(word), own.and_then(|own| by_architecture(&own))));
+    }
+    if word.contains('/') || word.ends_with(".gguf") { return Err(format!("there is no file {word}")); }
+    let all: Vec<&str> = KNOWN.iter().flat_map(|own| std::iter::once(own.name).chain(own.also.iter().copied())).collect();
+    let near = nearest(&word.to_ascii_lowercase(), &all).and_then(by_name).map_or(String::new(), |own| format!(" Did you mean {}?", own.name));
+    Err(format!("there is no model or file \"{word}\".{near} The models: {}", KNOWN.iter().map(|own| own.name).collect::<Vec<&str>>().join(", ")))
+}
+
+/// The best settings for a model on a computer with so many threads and so much RAM, as flags without dashes and their values.
+pub fn settings(own: &Known, path: &str, threads: usize, ram: u64) -> Vec<(String, String)> {
+    let mut out: Vec<(&str, String)> = vec![
+        ("ctx-size", format!("most:{}", own.context)), ("batch-size", own.batch.to_string()), ("threads", own.threads.min(threads).max(1).to_string()),
+        ("cache-gib", own.chats.min((ram >> 30) / 7).max(1).to_string()),
+    ];
+    match own.architecture {
+        "qwen4exp" => out.extend([("draft", String::from("model")), ("draft-k", String::from("2"))]),
+        "muse-glimmer" => match beside(path, &|name| name.starts_with("dflash-")) {
+            Some(drafter) => out.extend([("draft", String::from("model")), ("draft-model", drafter), ("draft-k", String::from("2"))]),
+            None => out.extend([("draft", String::from("ngram")), ("draft-k", String::from("4"))]),
+        },
+        _ => {}
+    }
+    out.into_iter().map(|(name, value)| (String::from(name), value)).collect()
+}
+
+/// `list`: the models that are known, and where they are.
+#[unconfined]
+pub fn list(folders: &[String]) -> String {
+    let mut out = String::new();
+    for own in &KNOWN {
+        let all = versions(own, folders);
+        if all.is_empty() { out.push_str(&format!("{:<14}{:<22}not on this computer\n", own.name, own.title)); }
+        for (at, found) in all.iter().enumerate() {
+            let version = found.path.rsplit('/').next().unwrap_or("").strip_prefix(own.start).unwrap_or("").split("-00001-of-").next().unwrap_or("").trim_end_matches(".gguf");
+            // Another version than the first one is started by its path.
+            let (name, title) = if at == 0 { (own.name, own.title) } else { ("", "") };
+            out.push_str(&format!("{name:<14}{title:<22}{version:<14}{:>7.1} GB   {}\n", found.bytes as f64 / 1e9, found.path));
+        }
+    }
+    out
+}
