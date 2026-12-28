@@ -259,6 +259,10 @@ fn connection(stream: &mut TcpStream, shared: &Shared) -> Option<Answer> {
         ("/models/load" | "/models/unload", _) => return Some(refuse(form, 405, "use POST here")),
         ("/api/version", "GET") => return Some(good(String::from("{\"version\":\"0.13.0\"}"))),
         ("/api/tags" | "/api/ps", "GET") => return Some(good(ollama_list(shared, path == "/api/ps"))),
+        // The template and the abilities of another model than the one that was named would mislead.
+        ("/props", "GET") if asked_model(&bytes, &head).and_then(|name| shared.settings.find(&name).map(|own| own.0)).is_some_and(|model| shared.keeper.states()[model].0 != "loaded") => {
+            return Some(refuse(form, 503, "this model isn't loaded. A request that needs it loads it, and so does POST /models/load"));
+        }
         (_, "POST") if !is_about_answer => {}
         _ => {
             if head.length > 0 && !receive_body(stream, &mut bytes, &head) { return None; }
@@ -311,6 +315,21 @@ fn connection(stream: &mut TcpStream, shared: &Shared) -> Option<Answer> {
         bytes.extend_from_slice(&filled);
     }
     ask(stream, shared, &bytes, &head, form, found.map(|own| own.0))
+}
+
+/// The value of `model` behind the question mark of an address, if it is there.
+fn asked_model(bytes: &[u8], head: &Head) -> Option<String> {
+    let rest = bytes.get(head.path.end..)?.strip_prefix(b"?")?;
+    let query = &rest[..rest.iter().position(|&byte| byte == b' ')?];
+    let value = query.split(|&byte| byte == b'&').find_map(|own| own.strip_prefix(b"model="))?;
+    let (mut out, mut at) = (Vec::with_capacity(value.len()), 0);
+    while at < value.len() {
+        // A byte that can't stand in an address comes as % and two digits.
+        let escaped = if value[at] == b'%' { value.get(at + 1..at + 3).and_then(|own| std::str::from_utf8(own).ok()).and_then(|own| u8::from_str_radix(own, 16).ok()) } else { None };
+        out.push(escaped.unwrap_or(if value[at] == b'+' { b' ' } else { value[at] }));
+        at += if escaped.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Whether a time to keep a model is none: 0, "0", "0s" and the like.
@@ -417,7 +436,7 @@ fn list(shared: &Shared) -> String {
         let model = &shared.settings.models[number];
         let (state, failed) = states[number];
         let aliases: Vec<String> = model.aliases.iter().map(|alias| quoted(alias)).collect();
-        let context = model.context().map_or(String::new(), |most| format!(",\"max_model_len\":{most},\"meta\":{{\"n_ctx\":{most}}}"));
+        let context = model.context().map_or(String::new(), |most| format!(",\"context_length\":{most},\"max_model_len\":{most},\"meta\":{{\"n_ctx\":{most}}}"));
         let failed = failed.map_or(String::new(), |status| format!(",\"failed\":true,\"exit_code\":{status}"));
         out.push(format!(
             "{{\"id\":{},\"object\":\"model\",\"created\":0,\"owned_by\":\"local\",\"root\":{},\"aliases\":[{}],\"status\":{{\"value\":\"{state}\"{failed}}}{context}}}",

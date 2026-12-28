@@ -5,7 +5,7 @@ use crate::embed::{Embedder, Ranker};
 use crate::layout::{Asked, Layout};
 use crate::seen::Eyes;
 use crate::starts::Starts;
-use chat::{Effort, Message};
+use chat::{Call, Effort, Message, Role};
 use gguf::Gguf;
 use json::Value;
 use sampling::{Extra, Settings};
@@ -65,6 +65,8 @@ pub struct Speaker {
     pub ranks_name: String,
     /// The chat template in place of the built-in one.
     pub layout: Option<Layout>,
+    /// The text of the model's own chat template, or of the one in its place. Empty if the file has none.
+    pub template: String,
     /// Non-control tokens bucketed by their first byte (256 entries) for fast constrained decoding.
     pub first_byte: Vec<Vec<u32>>,
     /// The same tokens in the order of their bytes, each with how many of its first bytes the one before has too.
@@ -103,6 +105,7 @@ impl Speaker {
             min_p: 0.0,
         };
         let name = text(b"general.name").unwrap_or_else(|| String::from("local-model"));
+        let template = text(b"tokenizer.chat_template").unwrap_or_default();
         let mut first_byte: Vec<Vec<u32>> = vec![Vec::new(); 256];
         for id in 0..tokenizer.len() as u32 {
             if tokenizer.is_control(id) {
@@ -124,7 +127,7 @@ impl Speaker {
         }
         let mut last_words = Vec::new();
         tokenizer.encode(THOUGHTS_END, false, &mut last_words);
-        Some(Speaker { family, name, last_words, tokenizer, ends: all, opens, closes, tool_open, tool_close, context, settings, extra: Extra::default(), nudges: (0.0, 0.0), mends: false, answer_room: ANSWER_ROOM, starts: None, notes: false, aliases: Vec::new(), eyes: None, embeds: None, embeds_name: String::new(), ranks: None, ranks_name: String::new(), layout: None, first_byte, in_order })
+        Some(Speaker { family, name, last_words, tokenizer, ends: all, opens, closes, tool_open, tool_close, context, settings, extra: Extra::default(), nudges: (0.0, 0.0), mends: false, answer_room: ANSWER_ROOM, starts: None, notes: false, aliases: Vec::new(), eyes: None, embeds: None, embeds_name: String::new(), ranks: None, ranks_name: String::new(), layout: None, template, first_byte, in_order })
     }
 
     /// Other last words for thoughts that a limit ends. None if the text is empty.
@@ -141,7 +144,51 @@ impl Speaker {
         };
         let token = |key: &[u8]| file.number(key).map(|own| own as u32);
         self.layout = Some(Layout::new(source, &self.tokenizer, token(b"tokenizer.ggml.bos_token_id"), token(b"tokenizer.ggml.eos_token_id"))?);
+        self.template = String::from_utf8_lossy(source).into_owned();
         Ok(())
+    }
+
+    /// What a chat with this model can have, as JSON with llama.cpp's names for it (`caps` in its `common/jinja/caps.h`). Nothing is taken on trust:
+    /// it says what comes to stand in the text that the model would read, whichever template makes it.
+    pub fn abilities(&self) -> String {
+        let one = |role: Role, content: &str, reasoning: &str, calls: Vec<Call>, call_id: Option<&str>| Message {
+            role, content: vec![String::from(content)], pictures: Vec::new(), reasoning: String::from(reasoning), calls, call_id: call_id.map(String::from),
+        };
+        let ask = || one(Role::User, "Hello", "", Vec::new(), None);
+        let read = |messages: &[Message], tools: &[String], effort: Effort| self.conversation(messages, tools, effort, true, None).ok();
+        let has = |tokens: &Option<Vec<u32>>, word: &str| tokens.as_ref().is_some_and(|tokens| {
+            let text: Vec<u8> = tokens.iter().flat_map(|&token| self.tokenizer.bytes(token)).copied().collect();
+            text.windows(word.len()).any(|part| part == word.as_bytes())
+        });
+        let system = read(&[one(Role::System, "zebra system", "", Vec::new(), None), ask()], &[], Effort::High);
+        // Thoughts before the last answer, which some formats drop.
+        let thoughts = read(&[ask(), one(Role::Assistant, "Hi", "zebra thought", Vec::new(), None), ask(), one(Role::Assistant, "Hi", "", Vec::new(), None), ask()], &[], Effort::High);
+        let tool = String::from("{\"type\": \"function\", \"function\": {\"name\": \"zebra_tool\", \"description\": \"A tool\", \"parameters\": {\"type\": \"object\", \"properties\": {\"text\": {\"type\": \"string\"}}}}}");
+        let tools = read(&[ask()], &[tool.clone()], Effort::High);
+        let call = |id: &str, value: &str| Call { id: Some(String::from(id)), name: String::from("zebra_tool"), json: format!("{{\"text\": \"{value}\"}}"), arguments: vec![(String::from("text"), String::from(value))] };
+        let called = |calls: Vec<Call>| {
+            let mut messages = vec![ask(), one(Role::Assistant, "", "", calls.clone(), None)];
+            messages.extend(calls.iter().map(|call| one(Role::Tool, "done", "", Vec::new(), call.id.as_deref())));
+            read(&messages, &[tool.clone()], Effort::High)
+        };
+        let (single, both) = (called(vec![call("call00001", "zebra one")]), called(vec![call("call00001", "zebra one"), call("call00002", "zebra two")]));
+        // Of levels that are the same for the model, the highest one is told. `minimal` and `xhigh` are taken too, as `low` and `max`.
+        let (mut levels, mut refused): (Vec<(&str, Vec<u32>)>, Vec<&str>) = (Vec::new(), Vec::new());
+        for (name, effort) in [("none", Effort::Off), ("low", Effort::Low), ("medium", Effort::Medium), ("high", Effort::High), ("max", Effort::Highest)] {
+            let Some(tokens) = read(&[ask()], &[], effort) else {
+                refused.push(name);
+                continue;
+            };
+            match levels.iter_mut().find(|own| own.1 == tokens) { Some(own) => own.0 = name, None => levels.push((name, tokens)) }
+        }
+        let list = |names: Vec<&str>| names.iter().map(|name| format!("\"{name}\"")).collect::<Vec<_>>().join(",");
+        let has_levels = levels.iter().filter(|own| own.0 != "none").count() > 1;
+        // The server takes a text or a list of parts, and arguments as a text or an object, and gives each template what it wants.
+        format!(
+            "{{\"supports_string_content\":true,\"supports_typed_content\":true,\"supports_object_arguments\":true,\"supports_system_role\":{},\"supports_tools\":{},\"supports_tool_calls\":{},\"supports_parallel_tool_calls\":{},\"supports_preserve_reasoning\":{},\"supports_reasoning_effort\":{has_levels},\"reasoning_effort_levels\":[{}],\"reasoning_effort_rejected\":[{}]}}",
+            has(&system, "zebra system"), has(&tools, "zebra_tool"), has(&single, "zebra one"), has(&both, "zebra one") && has(&both, "zebra two"), has(&thoughts, "zebra thought"),
+            list(levels.iter().map(|own| own.0).collect()), list(refused),
+        )
     }
 
     /// The conversation's tokens, up to where the model's answer starts.
