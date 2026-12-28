@@ -2,6 +2,7 @@
 #![dialect(Rust)]
 //! `rattlenode`: answers one prompt, or serves OpenAI's and Anthropic's interfaces on this computer.
 
+mod loading;
 mod remote;
 mod start;
 mod talk;
@@ -960,7 +961,17 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
         watch::warn("warning: only f32 KV cache is certified for full FP32-reference parity; f16/q8_0 pass the 1% perplexity gate but drift on MoE routing");
     }
     let drafter = if options.draft == "model" { Some(options.draft_model.as_deref().unwrap_or("")) } else { None };
-    let (mut engine, plan) = match E::open_drafting(paths, drafter, split_of(options), options.batch, options.context, options.kept, ram) {
+    // A person sees a bar and a short table, and everybody else the lines of the log.
+    let is_shown = watch::terminal::has_styles() && !options.has_level && options.log_file.is_none();
+    let mut bar = if is_shown {
+        let size: u64 = paths.iter().map(|path| std::fs::metadata(path).map_or(0, |own| own.len())).sum();
+        // What stays on the drive isn't read now.
+        let left = planned::<E>(options, paths, options.context).ok().and_then(|own| own.1).map_or(0, |plan| plan.disk);
+        Some(loading::Loading::begin(&format!("Loading {}", speaker.name), size.saturating_sub(left)))
+    } else { None };
+    let opened = E::open_drafting(paths, drafter, split_of(options), options.batch, options.context, options.kept, ram);
+    if let Some(bar) = &mut bar { bar.end(); }
+    let (mut engine, plan) = match opened {
         Ok(opened) => opened,
         Err(error) => refused::<E>(options, paths, options.context, &error),
     };
@@ -989,8 +1000,11 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     if let Some(disk) = &mut disk { disk.hold(holds); }
     let files = if options.saves.is_some() || options.prompt_cache.is_some() { Some((own, holds, options.saves.clone().map(|folder| (folder, options.saves_most)))) } else { None };
     let keeping = Keeping { limit: cache as usize, order: options.order, disk, files, looker };
-    watch::info(&format!("{} loaded in {:.1} s, at most {} tokens in a text", speaker.name, start.elapsed().as_secs_f64(), options.context));
-    if let Some(plan) = &plan {
+    if is_shown {
+        loading::show(engine.places(), plan.is_some());
+        eprintln!("\n{} is ready after {}. A chat can have {} tokens.", speaker.name, figures::seconds(start.elapsed().as_secs_f64()), figures::grouped(options.context));
+    } else { watch::info(&format!("{} loaded in {:.1} s, at most {} tokens in a text", speaker.name, start.elapsed().as_secs_f64(), options.context)); }
+    if let Some(plan) = plan.as_ref().filter(|_| !is_shown) {
         // The plan in bytes. What it calls states is the KV cache and what the recurrent blocks remember.
         watch::info(&format!("{:8}{:>16}{:>16}{:>16}{:>16}{:>16}", "bytes", "weights", "KV and states", "experts", "scratch", "sum"));
         for (which, [dense, state, experts, scratch]) in plan.on_gpu.iter().enumerate() {
@@ -1013,6 +1027,11 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     if let Some(listener) = listener {
         let port = listener.local_addr().map(|addr| addr.port()).unwrap_or(options.port);
         watch::always(&format!("listening on http://{}:{port}", options.host));
+        if is_shown {
+            let host = if options.host.contains(':') { format!("[{}]", options.host) } else { options.host.clone() };
+            eprintln!("Address for apps  http://{host}:{port}/v1   (only for this computer, {})", if options.keys.is_empty() { "no key" } else { "with your key" });
+            eprintln!("Name of the model {}\nIn the browser    http://{host}:{port}\nCtrl+C stops it.\n", speaker.name);
+        }
         watch::ready();
         // Nobody waits for this text, but the program needs what is heard of it, or else it isn't written.
         let (warm, _warmed) = events(4);
@@ -1280,6 +1299,8 @@ struct Local {
     seen: Vec<Seen>,
     turns: Vec<Turn>,
     asked: u64,
+    /// The tokens of the last text with its answer.
+    length: usize,
 }
 
 impl Local {
@@ -1332,7 +1353,10 @@ impl Partner for Local {
                 let mut own = message(Role::Assistant, &text);
                 own.reasoning = thoughts;
                 self.messages.push(own);
-                let figures = Figures { is_later: !self.turns.is_empty(), ..figures };
+                // What stood in the text before this one, as far as it reaches, would have been known if nothing had changed.
+                let again = self.length.min(figures.known + figures.read).saturating_sub(figures.known);
+                let figures = Figures { is_later: !self.turns.is_empty(), again: Some(again), ..figures };
+                self.length = figures.known + figures.read + figures.written;
                 self.turns.push(turn);
                 Some((figures, figures.why_slow()))
             }
@@ -1349,6 +1373,7 @@ impl Partner for Local {
         self.images.clear();
         self.seen.clear();
         self.turns.clear();
+        self.length = 0;
     }
 
     fn take_back(&mut self) -> Option<String> {
@@ -1399,6 +1424,6 @@ fn converse(talker: Talker) {
     let (images, first) = (talker.options.images.clone(), talker.options.prompt.clone());
     // The numbers under each answer say what the log would say between them.
     if watch::terminal::can_edit() && !talker.options.has_level && !talker.options.log_file.is_some() { watch::set_level(Level::Warn); }
-    if watch::terminal::can_edit() { eprintln!("Ready. /help shows the commands, and Ctrl+D ends."); }
-    talk(&mut Local { talker, messages, images, seen: Vec::new(), turns: Vec::new(), asked: 0 }, first);
+    if watch::terminal::can_edit() { eprintln!("/help shows the commands, and Ctrl+D ends."); }
+    talk(&mut Local { talker, messages, images, seen: Vec::new(), turns: Vec::new(), asked: 0, length: 0 }, first);
 }

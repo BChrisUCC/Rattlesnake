@@ -1,0 +1,85 @@
+//! What the terminal shows while a model is loaded, and where it went. Another reader than a person gets the lines of the log instead.
+
+use cards::Place;
+use figures::seconds;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const WIDE: u64 = 24;
+
+/// The bytes that this program has read so far, from the drive or from what Linux keeps of it.
+#[unconfined]
+fn read_bytes() -> u64 {
+    std::fs::read_to_string("/proc/self/io").ok().and_then(|own| own.lines().find_map(|line| line.strip_prefix("rchar: ").and_then(|own| own.parse().ok()))).unwrap_or(0)
+}
+
+pub struct Loading {
+    is_over: Arc<AtomicBool>,
+    shows: Option<JoinHandle<()>>,
+}
+
+fn gb(bytes: u64) -> String { format!("{:.1}", bytes as f64 / 1e9) }
+
+impl Loading {
+    /// Shows how much of so many bytes is read, until `end`.
+    #[unconfined]
+    pub fn begin(title: &str, all: u64) -> Loading {
+        let is_over = Arc::new(AtomicBool::new(false));
+        let (over, title, before, begun) = (is_over.clone(), String::from(title), read_bytes(), Instant::now());
+        let shows = std::thread::Builder::new().spawn(move || {
+            while !over.load(Ordering::SeqCst) {
+                // The rest, such as making room on the cards, isn't counted in bytes.
+                let (done, time) = (read_bytes().saturating_sub(before).min(all), begun.elapsed().as_secs_f64());
+                let full = if all > 0 { done * WIDE / all } else { 0 };
+                let speed = if done > 0 && time > 0.0 { done as f64 / time } else { 0.0 };
+                let left = if done >= all { String::from("   nearly ready") } else if time > 1.0 && speed > 0.0 { format!("   {:.1} GB/s   {} left", speed / 1e9, seconds((all - done) as f64 / speed)) } else { String::new() };
+                let line: String = format!("{title}   {}{}   {} of {} GB{left}", "━".repeat(full as usize), "─".repeat((WIDE - full) as usize), gb(done), gb(all)).chars().take(watch::terminal::size().0.saturating_sub(1)).collect();
+                eprint!("\r\x1b[K{line}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            eprint!("\r\x1b[K");
+        }).ok();
+        Loading { is_over, shows }
+    }
+
+    #[unconfined]
+    pub fn end(&mut self) {
+        self.is_over.store(true, Ordering::SeqCst);
+        if let Some(own) = self.shows.take() { let _ = own.join(); }
+    }
+}
+
+/// `blocks 0 to 17`, or several such ranges.
+fn blocks(places: &[Place], device: i32) -> String {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (at, _) in places.iter().enumerate().filter(|own| own.1.device == device) {
+        match ranges.last_mut() { Some(own) if own.1 + 1 == at => own.1 = at, _ => ranges.push((at, at)) }
+    }
+    let all: Vec<String> = ranges.iter().map(|own| if own.0 == own.1 { own.0.to_string() } else { format!("{} to {}", own.0, own.1) }).collect();
+    if all.is_empty() { String::from("nothing of it") } else { format!("blocks {}", all.join(", ")) }
+}
+
+fn row(name: &str, used: u64, total: u64, what: &str) -> String {
+    let full = if total > 0 { (used * 20 / total).min(20) as usize } else { 0 };
+    format!("  {name:<16}{}{}  {:>5} of {:>5} GB   {what}", "█".repeat(full), "░".repeat(20 - full), gb(used), gb(total))
+}
+
+/// Where the model went.
+#[unconfined]
+pub fn show(places: &[Place], experts: bool) {
+    if let Ok(cards) = gpu::cards() {
+        let names = serve::cards();
+        for card in &cards {
+            // The names come from the driver, which can count in another order than CUDA. Then the memory tells which one is meant.
+            let name = names.iter().filter(|own| own.state.total.is_some_and(|total| total.abs_diff(card.total) < 1 << 30)).map(|own| own.name.trim_start_matches("NVIDIA ").trim_start_matches("GeForce ")).collect::<Vec<&str>>();
+            let name = if name.len() == 1 { String::from(name[0]) } else { format!("card {}", card.device) };
+            eprintln!("{}", row(&name.chars().take(15).collect::<String>(), card.total.saturating_sub(card.free), card.total, &blocks(places, card.device)));
+        }
+    }
+    let all = crate::all_memory();
+    let own = std::fs::read_to_string("/proc/self/status").ok().and_then(|own| cpu::kib_of(&own, "VmRSS")).unwrap_or(0) << 10;
+    let on_host = places.is_empty() || places.iter().any(|own| own.device < 0);
+    eprintln!("{}", row("RAM", own, all, if places.is_empty() { "the whole model" } else if on_host { "the other blocks" } else if experts { "the other experts" } else { "what the cards don't need" }));
+}
