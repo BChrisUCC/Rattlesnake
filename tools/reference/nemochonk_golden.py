@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# A port of math from vLLM (Apache-2.0, the vLLM project's contributors), see THIRD_PARTY_NOTICES.md.
 """An FP32 port of NemoChonk's official math (vllm/models/mistral/mistral_large5/nvidia at 16916ca8, whose kernels can't run on
 this machine), layer by layer on the dequantized GGUF weights. Test-only reference, never linked into the engine. Where a step is
 taken from, with the official names: streams `WideResidualConnection.write` and `.read_normed`, GDP `_expand_householder_updates`,

@@ -1,5 +1,6 @@
 // The packed formats on a card. `unpack` gives 8 weights of a row, starting at the weight 8 * g.
 // 32 neighbouring threads read neighbouring bytes, so a warp loads whole cache lines.
+// The block layouts follow ggml (MIT, the ggml authors), see THIRD_PARTY_NOTICES.md.
 #pragma once
 #include <cuda_fp16.h>
 #include <stdint.h>

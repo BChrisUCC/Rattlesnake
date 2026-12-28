@@ -1,3 +1,4 @@
+# The pattern is copied from llama.cpp (MIT, the ggml authors), see THIRD_PARTY_NOTICES.md.
 """NemoChonk's tokenizer in tiktoken, which mistral_common's Tekkenizer is built on. The vocabulary comes from the GGUF, and the
 pattern from llama.cpp's notes on `tekken-num3`, since the official tekken.json isn't on this machine."""
 import os, sys

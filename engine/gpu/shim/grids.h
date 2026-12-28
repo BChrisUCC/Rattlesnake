@@ -1,4 +1,5 @@
 // Written by tools/make_grids.py. Each entry has the sizes of 8 (or 4) neighbouring weights as bytes, the first one lowest.
+// Tables from llama.cpp's gguf-py (MIT, the ggml authors), see THIRD_PARTY_NOTICES.md.
 #pragma once
 #include <stdint.h>
 

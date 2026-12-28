@@ -6,6 +6,7 @@ import numpy as np
 sys.path.insert(0, sys.argv[1] if len(sys.argv) > 1 else '/mnt/Stuff/llama.cpp/gguf-py')
 from gguf import quants
 NOTE = '// Written by tools/make_grids.py. Each entry has the sizes of 8 (or 4) neighbouring weights as bytes, the first one lowest.\n'
+NOTE += '// Tables from llama.cpp\'s gguf-py (MIT, the ggml authors), see THIRD_PARTY_NOTICES.md.\n'
 rust, card = '//! The tables of the IQ formats.\n' + NOTE, NOTE + '#pragma once\n#include <stdint.h>\n'
 for name, one in (('IQ1', quants.IQ1_S), ('IQ2_XXS', quants.IQ2_XXS), ('IQ2_XS', quants.IQ2_XS), ('IQ2_S', quants.IQ2_S), ('IQ3_XXS', quants.IQ3_XXS), ('IQ3_S', quants.IQ3_S)):
     one.init_grid(); grid = one.grid.reshape(one.grid_shape).astype(np.int8); wide = grid.shape[1]; bits = 8 * wide
