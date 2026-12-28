@@ -12,11 +12,12 @@ pub struct Setting {
 }
 
 /// Names that aren't flags: what the program makes of them is in `layered`.
-const OWN: [(&str, &str); 5] = [
+const OWN: [(&str, &str); 6] = [
     ("use", "long (the longest chats that fit), fast (65,536 tokens, reads long prompts faster) or small (32,768 tokens, no drafter, 1 GiB for earlier chats)"),
     ("models-folder", "a folder with models, beside that of Hugging Face"),
     ("pictures", "yes or no: whether the model can see pictures. Its file for that, mmproj-....gguf, has to lie beside the model"),
     ("keep-chats", "yes or no: whether the server knows earlier chats after a restart. They are stored unencrypted"),
+    ("count-answers", "yes or no: whether the server writes a line of numbers for each answer, for `stats` and the page. None has any text, and all stay on this computer"),
     ("unload-after", "for `serve` without a model: seconds without a question after which the cards are given back"),
 ];
 /// Flags that are for one start only, or that say what the program does.
@@ -25,9 +26,9 @@ const NEVER: [&str; 24] = [
     "check", "stop", "alias", "allow-origin", "unload-after",
 ];
 /// Those that only the server has.
-const SERVERS: [&str; 16] = [
+const SERVERS: [&str; 17] = [
     "host", "port", "api-key-file", "save-chats", "save-chats-gib", "starts", "log-prompts", "log-prompts-mib", "keep-answers", "note-repeats", "end-after", "no-warmup", "embeddings", "rerank",
-    "embeddings-max-tokens", "keep-chats",
+    "embeddings-max-tokens", "keep-chats", "count-answers",
 ];
 const SWITCHES: [&str; 4] = ["close-thoughts", "note-repeats", "ignore-eos", "no-warmup"];
 
@@ -126,6 +127,7 @@ pub fn layered(own: &Own, name: &str, known: Option<&'static Known>, path: &str,
         let threads = std::thread::available_parallelism().map_or(8, |own| own.get());
         for (name, value) in settings(known, path, threads, crate::all_memory()) { put(&name, &value, String::from("automatic")); }
     }
+    if serves { put("count-answers", "yes", String::from("automatic")); }
     let mut chosen: Vec<(String, String, String)> = own.common.iter().map(|entry| (entry.name.clone(), entry.value.clone(), format!("settings file, line {}", entry.line))).collect();
     if let Some((_, entries)) = section(own, name, known) {
         for entry in entries.iter().filter(|own| own.name != "model") { chosen.push((entry.name.clone(), entry.value.clone(), format!("settings file, line {}", entry.line))); }
@@ -152,6 +154,14 @@ pub fn layered(own: &Own, name: &str, known: Option<&'static Known>, path: &str,
                 "yes" | "true" => if let Some(folder) = crate::state_folder() { put("cache-disk", &format!("{folder}/chats"), from.clone()); },
                 "no" | "false" => {}
                 _ => return Err(format!("`keep-chats` is yes or no, not `{value}` ({from})")),
+            }
+            continue;
+        }
+        if name == "count-answers" {
+            match value.as_str() {
+                "yes" | "true" => put(name, "yes", from.clone()),
+                "no" | "false" => put(name, "no", from.clone()),
+                _ => return Err(format!("`count-answers` is yes or no, not `{value}` ({from})")),
             }
             continue;
         }
@@ -206,6 +216,9 @@ const START: &str = "\
 
 # Keep chats after a restart. They are stored unencrypted.
 # keep-chats = no
+
+# Numbers of each answer for `stats` and the page, without any text.
+# count-answers = yes
 
 # port = 8080
 

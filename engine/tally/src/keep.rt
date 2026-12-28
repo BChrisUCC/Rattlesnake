@@ -1,0 +1,193 @@
+#![dialect(Rust)]
+//! Where the lines are: a file for each month in a folder that only its owner can open. A thread of its own writes them, so that no answer waits for a disk.
+
+use std::fs::{DirBuilder, OpenOptions, Permissions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// The most bytes of all months, for about 280,000 answers. Beyond them, the oldest month goes.
+pub const MOST: u64 = 64 << 20;
+/// After so many lines, it is looked whether they still fit.
+const LOOKS: usize = 500;
+/// While a disk hangs, so many lines wait. Further ones are lost.
+const WAITING: usize = 1000;
+
+/// Whether a file's name is that of a month, such as 2026-12.jsonl.
+fn is_month(name: &str) -> bool {
+    let own = name.as_bytes();
+    own.len() == 13 && name.ends_with(".jsonl") && own[4] == b'-' && [0, 1, 2, 3, 5, 6].iter().all(|&at| own[at].is_ascii_digit())
+}
+
+/// The files of the months with their bytes, the oldest first.
+#[unconfined]
+pub fn months(folder: &str) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = Vec::new();
+    let Ok(list) = std::fs::read_dir(folder) else { return out };
+    for own in list {
+        let Ok(own) = own else { continue };
+        let name = own.file_name().to_string_lossy().into_owned();
+        let Some(status) = own.metadata().ok().filter(|own| own.is_file() && is_month(&name)) else { continue };
+        out.push((format!("{folder}/{name}"), status.len()));
+    }
+    out.sort();
+    out
+}
+
+/// Deletes all months and what was kept of the settings. Gives how many files went.
+#[unconfined]
+pub fn clear(folder: &str) -> Result<usize, String> {
+    let (mut gone, mut failed) = (0, None);
+    for path in months(folder).into_iter().map(|own| own.0).chain([crate::settings::file(folder)]) {
+        match std::fs::remove_file(path.as_str()) {
+            Ok(()) => gone += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => failed = Some(format!("{path} can't be deleted: {error}")),
+        }
+    }
+    match failed { None => Ok(gone), Some(error) => Err(error) }
+}
+
+/// Makes the folder if it isn't there, and closes it to others.
+#[unconfined]
+pub fn open_folder(folder: &str) -> std::io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
+    if std::fs::metadata(folder)?.mode() & 0o77 != 0 { std::fs::set_permissions(folder, Permissions::from_mode(0o700))?; }
+    Ok(())
+}
+
+/// Adds one line with one call to Linux, so that lines of several servers can't mix.
+#[unconfined]
+fn add(folder: &str, time: Duration, line: &str) -> std::io::Result<()> {
+    let path = format!("{folder}/{}.jsonl", &watch::stamp(time)[..7]);
+    let mut options = OpenOptions::new();
+    options.append(true).create(true).mode(0o600);
+    let mut file = match options.open(path.as_str()) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => { open_folder(folder)?; options.open(path.as_str())? }
+        Err(error) => return Err(error),
+    };
+    if file.metadata()?.mode() & 0o77 != 0 { std::fs::set_permissions(path.as_str(), Permissions::from_mode(0o600))?; }
+    if file.write(line.as_bytes())? < line.len() { return Err(std::io::Error::other("the disk is full")); }
+    Ok(())
+}
+
+/// Deletes the oldest months until the rest fits. False if the month `now` alone is too long, which stays.
+#[unconfined]
+fn fit(folder: &str, most: u64, now: &str) -> bool {
+    let all = months(folder);
+    let mut size: u64 = all.iter().map(|own| own.1).sum();
+    for (path, own) in &all {
+        if size <= most { return true; }
+        if path.ends_with(&format!("/{now}.jsonl")) { continue; }
+        if std::fs::remove_file(path.as_str()).is_ok() { watch::info(&format!("the statistics take more than {} MiB, so {path} is deleted", most >> 20)); }
+        size -= own;
+    }
+    size <= most
+}
+
+struct Line {
+    waiting: Vec<(Duration, String)>,
+    /// Whether some of them are being written now.
+    is_busy: bool,
+}
+
+/// Writes lines on a thread of its own.
+pub struct Keeper {
+    folder: String,
+    most: u64,
+    line: Mutex<Line>,
+    news: Condvar,
+    /// Answers that will still bring a line.
+    open: AtomicUsize,
+    warned: AtomicBool,
+}
+
+/// An answer that will bring a line, or none if nothing comes of it. The end of the program waits for it.
+pub struct Coming(Arc<Keeper>);
+
+impl Drop for Coming {
+    fn drop(&mut self) { self.0.open.fetch_sub(1, Ordering::SeqCst); }
+}
+
+fn now() -> Duration { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default() }
+
+impl Keeper {
+    /// `most` is after how many bytes the oldest month goes. `settings` are those of this start (see `chosen`), which are compared with those of the
+    /// model's last start.
+    #[unconfined]
+    pub fn begin(folder: &str, most: u64, model: &str, settings: Vec<(String, String)>) -> Arc<Keeper> {
+        let own = Arc::new(Keeper { folder: String::from(folder), most, line: Mutex::new(Line { waiting: Vec::new(), is_busy: true }), news: Condvar::new(), open: AtomicUsize::new(0), warned: AtomicBool::new(false) });
+        let (keeper, model) = (own.clone(), String::from(model));
+        let begun = std::thread::Builder::new().spawn(move || {
+            let time = now();
+            match open_folder(&keeper.folder).map_err(|error| error.to_string()).and_then(|()| crate::settings::note_start(&keeper.folder, &model, time.as_secs_f64(), &settings)) {
+                Ok(lines) => for line in lines { keeper.told(add(&keeper.folder, time, &line).map_err(|error| error.to_string())); },
+                Err(error) => keeper.told(Err(error)),
+            }
+            keeper.run();
+        });
+        if begun.is_err() { own.told(Err(String::from("no thread is left for them"))); }
+        own
+    }
+
+    /// Something went wrong, which is said once.
+    #[unconfined]
+    fn told(&self, result: Result<(), String>) {
+        let Err(error) = result else { return };
+        if !self.warned.swap(true, Ordering::Relaxed) { watch::warn(&format!("the statistics can't be written to {}: {error}. Answers aren't harmed", self.folder)); }
+    }
+
+    #[unconfined]
+    fn run(&self) {
+        let (mut count, mut fits, mut month) = (0usize, true, String::new());
+        loop {
+            let mut line = self.line.lock().unwrap();
+            line.is_busy = false;
+            self.news.notify_all();
+            while line.waiting.is_empty() { line = self.news.wait(line).unwrap(); }
+            line.is_busy = true;
+            let all = std::mem::take(&mut line.waiting);
+            drop(line);
+            for (time, text) in all {
+                let own = String::from(&watch::stamp(time)[..7]);
+                if count % LOOKS == 0 || own != month {
+                    fits = fit(&self.folder, self.most, &own);
+                    if !fits { self.told(Err(format!("this month has more than {} MiB, so its further answers aren't counted. `stats clear` deletes all", self.most >> 20))); }
+                    month = own;
+                }
+                count += 1;
+                if fits { self.told(add(&self.folder, time, &text).map_err(|error| error.to_string())); }
+            }
+        }
+    }
+
+    /// Says that a line will come.
+    pub fn expect(self: &Arc<Keeper>) -> Coming {
+        self.open.fetch_add(1, Ordering::SeqCst);
+        Coming(self.clone())
+    }
+
+    /// Takes a line. It is written a moment later.
+    #[unconfined]
+    pub fn add(&self, line: String) {
+        let mut own = self.line.lock().unwrap();
+        if own.waiting.len() < WAITING { own.waiting.push((now(), line)); }
+        drop(own);
+        self.news.notify_all();
+    }
+
+    /// Waits until all lines are written, but not for longer than this.
+    #[unconfined]
+    pub fn finish(&self, patience: Duration) {
+        let since = Instant::now();
+        while since.elapsed() < patience {
+            let line = self.line.lock().unwrap();
+            if self.open.load(Ordering::SeqCst) == 0 && line.waiting.is_empty() && !line.is_busy { return; }
+            drop(line);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}

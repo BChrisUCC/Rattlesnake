@@ -1,0 +1,74 @@
+#![dialect(Rust)]
+//! The energy that the cards take for an answer, out of the power that the thread of the live page reads anyway.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+/// An answer that is being written.
+struct Open {
+    number: u64,
+    begun: Instant,
+    /// The last power that was read, in watts.
+    last: Option<(Instant, f64)>,
+    joules: f64,
+    count: usize,
+    /// False once a card didn't tell its power.
+    is_known: bool,
+}
+
+pub struct Meter {
+    /// The cards that the model is on.
+    devices: Vec<i32>,
+    open: Mutex<Vec<Open>>,
+    next: AtomicU64,
+}
+
+impl Meter {
+    pub fn new(mut devices: Vec<i32>) -> Meter {
+        devices.sort();
+        devices.dedup();
+        Meter { devices, open: Mutex::new(Vec::new()), next: AtomicU64::new(1) }
+    }
+
+    /// The power of the model's cards together, or none if one of them doesn't tell it.
+    pub fn power(&self, of: impl Fn(i32) -> Option<f64>) -> Option<f64> {
+        if self.devices.is_empty() { return None; }
+        self.devices.iter().map(|&device| of(device)).sum()
+    }
+
+    /// Whether an answer needs to know the power.
+    pub fn is_open(&self) -> bool { !self.devices.is_empty() && !self.open.lock().unwrap().is_empty() }
+
+    /// The model begins with an answer. `end` has to get the number in any case.
+    #[unconfined]
+    pub fn begin(&self, now: Instant) -> u64 {
+        let number = self.next.fetch_add(1, Ordering::Relaxed);
+        self.open.lock().unwrap().push(Open { number, begun: now, last: None, joules: 0.0, count: 0, is_known: true });
+        number
+    }
+
+    /// The power was read. Between two readings, it is taken to change evenly. Answers that are open at the same time share it, so that none of it is
+    /// counted twice.
+    pub fn note(&self, now: Instant, watts: Option<f64>) {
+        let mut open = self.open.lock().unwrap();
+        let watts = watts.map(|own| own / open.len().max(1) as f64);
+        for own in open.iter_mut() {
+            let Some(watts) = watts else { own.is_known = false; continue };
+            own.joules += match own.last {
+                Some((then, last)) => (last + watts) / 2.0 * now.saturating_duration_since(then).as_secs_f64(),
+                None => watts * now.saturating_duration_since(own.begun).as_secs_f64(),
+            };
+            (own.last, own.count) = (Some((now, watts)), own.count + 1);
+        }
+    }
+
+    /// The answer is over. Gives its joules if the power was read at least twice meanwhile, since one reading alone says too little.
+    pub fn end(&self, number: u64, now: Instant) -> Option<f64> {
+        let mut open = self.open.lock().unwrap();
+        let at = open.iter().position(|own| own.number == number)?;
+        let own = open.remove(at);
+        let (then, watts) = own.last.filter(|_| own.is_known && own.count >= 2)?;
+        Some(own.joules + watts * now.saturating_duration_since(then).as_secs_f64())
+    }
+}

@@ -3,6 +3,7 @@
 //! A thread of its own collects them. The one that runs the model neither waits for it nor hears of it.
 
 use crate::api::quoted;
+use crate::meter::Meter;
 use crate::run::Numbers;
 use gpu::CardState;
 use std::collections::VecDeque;
@@ -13,7 +14,7 @@ use watch::{Lasts, Waits};
 
 /// For so many seconds, the speeds of each second are kept.
 const HISTORY: usize = 300;
-/// While somebody looks, the cards are asked each second, and else only now and then, for the report of a crash.
+/// While somebody looks or an answer's energy is counted, the cards are asked each second, and else only now and then, for the report of a crash.
 const LOOKED: u64 = 30;
 const SELDOM: u64 = 10;
 
@@ -90,6 +91,8 @@ pub struct Watch {
     cards: Mutex<Vec<Known>>,
     /// The second since the start when somebody last asked for the numbers.
     asked: AtomicU64,
+    /// The energy of the answers that are being written.
+    pub meter: Meter,
 }
 
 /// What the request at the front is doing.
@@ -103,10 +106,12 @@ pub struct Doing {
 
 impl Watch {
     #[unconfined]
-    pub fn new() -> Watch {
+    /// `devices` are the cards that the model is on.
+    pub fn new(devices: Vec<i32>) -> Watch {
         Watch {
             begun: Instant::now(), read: AtomicU64::new(0), written: AtomicU64::new(0), waits: Mutex::new(Waits::default()), lasts: Mutex::new(Lasts::default()),
             history: Mutex::new(History::default()), cards: Mutex::new(Vec::new()), asked: AtomicU64::new(0),
+            meter: Meter::new(devices),
         }
     }
 
@@ -115,8 +120,9 @@ impl Watch {
     pub fn run(&self) {
         let (mut before, mut since, mut second) = ([0u64; 2], Instant::now(), 0u64);
         loop {
-            if second % SELDOM == 0 || self.begun.elapsed().as_secs() < self.asked.load(Ordering::Relaxed) + LOOKED {
+            if second % SELDOM == 0 || self.begun.elapsed().as_secs() < self.asked.load(Ordering::Relaxed) + LOOKED || self.meter.is_open() {
                 let now = cards();
+                self.meter.note(Instant::now(), self.meter.power(|device| now.iter().find(|own| own.device == device)?.state.power.map(|own| own as f64 / 1e3)));
                 watch::set_cards(&told(&now));
                 *self.cards.lock().unwrap() = now;
             }

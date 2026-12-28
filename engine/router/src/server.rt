@@ -4,7 +4,7 @@
 use crate::keeper::{Keeper, Launch, Refused};
 use crate::pass::{Passed, has_left, pass_on};
 use crate::settings::{Set, Settings};
-use http::{Head, Read as Request, bytes_of, is_local, is_word, read};
+use http::{Head, Read as Request, Span, bytes_of, is_local, is_word, read};
 use json::Value;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -28,11 +28,14 @@ pub struct Options {
     /// A model that nobody has used for this long is unloaded.
     pub idle: Option<Duration>,
     pub settings: Settings,
+    /// Where the statistics are.
+    pub stats: tally::Place,
 }
 
 struct Shared {
     keeper: Arc<Keeper>,
     settings: Settings,
+    stats: tally::Place,
     keys: Vec<String>,
     origins: Vec<String>,
     port: u16,
@@ -123,7 +126,7 @@ fn is_same(one: &[u8], other: &[u8]) -> bool {
 /// Takes connections until `ending` is set. Then the loaded model finishes its answers and ends, and this returns.
 #[unconfined]
 pub fn serve(listener: TcpListener, options: Options, ending: Arc<AtomicBool>) {
-    let Options { program, host, port, keys, origins, idle, settings } = options;
+    let Options { program, host, port, keys, origins, idle, settings, stats } = options;
     let address = listener.local_addr().ok();
     let port = address.map_or(port, |own| own.port());
     let models = settings.models.iter().map(|model| Launch { name: model.name.clone(), arguments: model.arguments() }).collect();
@@ -154,7 +157,7 @@ pub fn serve(listener: TcpListener, options: Options, ending: Arc<AtomicBool>) {
         }
     });
     if waker.is_err() { watch::warn("no thread to end the server, which then only ends after another request"); }
-    let shared = Arc::new(Shared { keeper, settings, keys, origins, port, open: AtomicUsize::new(0) });
+    let shared = Arc::new(Shared { keeper, settings, stats, keys, origins, port, open: AtomicUsize::new(0) });
     while !ending.load(Ordering::SeqCst) {
         let Ok((mut stream, _)) = listener.accept() else {
             std::thread::sleep(Duration::from_millis(50));
@@ -270,6 +273,18 @@ fn connection(stream: &mut TcpStream, shared: &Shared, more: &mut String) -> Opt
         }),
         ("/openapi.json", "GET") => return Some(good(String::from(watch::OPENAPI))),
         ("/health" | "/models" | "/v1/models" | "/" | "/page" | "/openapi.json", _) => return Some(refuse(form, 405, "nothing here for this method")),
+        ("/stats" | "/stats/table", _) => {
+            let query = bytes_of(&bytes, Span { start: head.path.end, end: bytes[head.path.end..].iter().position(|&byte| byte == b' ' || byte == b'\r').map_or(head.path.end, |length| head.path.end + length) });
+            return Some(match tally::asked(&shared.stats, &method, &path, query.strip_prefix(b"?").unwrap_or(&[]), allowed.is_some()) {
+                tally::Reply::Good(body) => good(body),
+                tally::Reply::Refused(status, message) => refuse(form, status, &message),
+                tally::Reply::Table(wish) => {
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/csv; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n{more}Connection: close\r\n\r\n");
+                    let _ = stream.write_all(head.as_bytes()).and_then(|()| tally::table(&shared.stats, &wish, &mut |part| stream.write_all(part)));
+                    return None;
+                }
+            });
+        }
         ("/numbers" | "/experts", other) if other != "GET" => return Some(refuse(form, 405, "nothing here for this method")),
         ("/models/load" | "/models/unload", "POST") => {}
         ("/models/load" | "/models/unload", _) => return Some(refuse(form, 405, "use POST here")),
@@ -403,13 +418,18 @@ fn fill(body: Value, set: &Set, model: &str) -> Vec<u8> {
 #[unconfined]
 fn ask(stream: &mut TcpStream, shared: &Shared, bytes: &[u8], head: &Head, form: Form, model: Option<usize>, more: &str) -> Option<Answer> {
     let mut is_second = false;
+    // The page of this server names it as its origin.
+    let is_page = head.origin.is_some_and(|origin| bytes_of(bytes, origin).strip_prefix(b"http://").is_some_and(|host| is_local(host, shared.port)));
+    let loads = model.is_some_and(|model| shared.keeper.states()[model].0 != "loaded");
+    let since = Instant::now();
     loop {
         let permit = match shared.keeper.enter(model, || has_left(stream)) {
             Ok(permit) => permit,
             Err(Refused::Left) => return None,
             Err(Refused::Failed(why)) => return Some(refuse(form, 503, &why)),
         };
-        let passed = pass_on(stream, permit.port, &permit.child.key, bytes, head, more);
+        let note = format!("waited={:.3}{}{}", since.elapsed().as_secs_f64(), if loads { " loads" } else { "" }, if is_page { " page" } else { "" });
+        let passed = pass_on(stream, permit.port, &permit.child.key, bytes, head, more, &note);
         if matches!(passed, Passed::Done | Passed::Left) { return None; }
         // The connection closes a moment before the end of the program is known. The next request shall find that out, not this program again.
         let has_ended = permit.child.wait_end(Duration::from_secs(2));
@@ -426,7 +446,7 @@ fn ask(stream: &mut TcpStream, shared: &Shared, bytes: &[u8], head: &Head, form:
 #[unconfined]
 fn ask_loaded(stream: &mut TcpStream, shared: &Shared, bytes: &[u8], head: &Head, form: Form, path: &str, more: &str) -> Option<Answer> {
     if let Some((child, port)) = shared.keeper.now() {
-        if matches!(pass_on(stream, port, &child.key, bytes, head, more), Passed::Done | Passed::Left) { return None; }
+        if matches!(pass_on(stream, port, &child.key, bytes, head, more, ""), Passed::Done | Passed::Left) { return None; }
     }
     Some(match path {
         "/slots" => good(String::from("[]")),

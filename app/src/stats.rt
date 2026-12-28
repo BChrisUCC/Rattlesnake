@@ -1,0 +1,146 @@
+//! `stats`: what the lines of the statistics add up to, in the terminal.
+
+use figures::{grouped, seconds};
+use json::Value;
+use std::io::{IsTerminal, Write};
+use tally::{Place, Wish, clear, days_ago, months, summed};
+
+/// Where the lines are.
+pub fn folder() -> Option<String> { crate::state_folder().map(|own| format!("{own}/stats")) }
+
+const USE: &str = "it is `stats [today|week|month|all] [--json]` or `stats clear [--yes]`";
+
+fn number(own: &Value, name: &str) -> f64 { own.get(name.as_bytes()).and_then(|own| own.number()).and_then(|own| std::str::from_utf8(own).ok()).and_then(|own| own.parse().ok()).unwrap_or(0.0) }
+
+/// A number that can be missing.
+fn maybe(own: &Value, name: &str) -> Option<f64> { own.get(name.as_bytes()).and_then(|own| own.number()).map(|_| number(own, name)) }
+
+fn text(own: &Value, name: &str) -> String { own.get(name.as_bytes()).and_then(|own| own.text()).map_or(String::new(), |own| String::from_utf8_lossy(own).into_owned()) }
+
+fn list<'a>(own: &'a Value, name: &str) -> &'a [Value] { own.get(name.as_bytes()).and_then(|own| own.list()).unwrap_or(&[]) }
+
+fn speed(own: Option<f64>) -> String { own.map_or(String::from("-"), |own| if own < 100.0 { format!("{own:.1}") } else { format!("{own:.0}") }) }
+
+fn long(own: f64) -> String {
+    if own >= 7200.0 { format!("{:.1} hours", own / 3600.0) } else if own >= 120.0 { format!("{:.0} minutes", own / 60.0) } else { seconds(own) }
+}
+
+fn energy(joules: f64) -> String {
+    let hours = joules / 3600.0;
+    if hours >= 1000.0 { format!("{:.2} kWh", hours / 1000.0) } else if hours >= 10.0 { format!("{hours:.0} Wh") } else { format!("{hours:.1} Wh") }
+}
+
+fn day(at: f64) -> String {
+    let at = at as i64;
+    watch::stamp(std::time::Duration::from_secs((at + watch::zone(at)).max(0) as u64)).chars().take(10).collect()
+}
+
+fn answers(count: f64) -> String { format!("{} {}", grouped(count as usize), if count == 1.0 { "answer" } else { "answers" }) }
+
+/// What is said of each cause of a slow start.
+fn cause(name: &str) -> &'static str {
+    match name {
+        "new" => "new text to read",
+        "changed" => "the chat's earlier part had changed or wasn't known any more",
+        "mixed" => "much of the chat was new or wasn't known any more",
+        "turn" => "another answer came first",
+        _ => "the model had to be loaded",
+    }
+}
+
+#[unconfined]
+pub fn command(words: &[String]) -> Result<String, String> {
+    let Some(folder) = folder() else { return Err(String::from("HOME isn't set, so there is no place for the statistics")) };
+    let (mut plain, mut is_json, mut is_sure): (Vec<&str>, bool, bool) = (Vec::new(), false, false);
+    for word in words {
+        match word.as_str() { "--json" => is_json = true, "--yes" => is_sure = true, own if own.starts_with('-') => return Err(format!("`stats` doesn't take {own}: {USE}")), own => plain.push(own) }
+    }
+    let (from, days) = match plain[..] {
+        ["clear"] if !is_json => return delete(&folder, is_sure),
+        _ if is_sure => return Err(format!("--yes only goes with `stats clear`: {USE}")),
+        ["today"] => (Some(days_ago(0)), "Today"),
+        [] | ["week"] => (Some(days_ago(6)), "The last 7 days"),
+        ["month"] => (Some(days_ago(29)), "The last 30 days"),
+        ["all"] => (None, "All days"),
+        _ => return Err(String::from(USE)),
+    };
+    let sums = summed(&Place { folder: Some(folder.clone()), counts: !months(&folder).is_empty() }, &Wish { from, ..Wish::default() });
+    if is_json {
+        // Whether a server counts isn't known here.
+        return Ok(sums.replacen("\"counting\":true,", "", 1).replacen("\"counting\":false,", "", 1));
+    }
+    let Some(all) = json::parse(sums.as_bytes()) else { return Err(String::from("the sums can't be understood")) };
+    Ok(told(&all, days))
+}
+
+#[unconfined]
+fn delete(folder: &str, is_sure: bool) -> Result<String, String> {
+    if months(folder).is_empty() {
+        clear(folder)?;
+        return Ok(String::from("There are no statistics."));
+    }
+    if !is_sure {
+        if !std::io::stdin().is_terminal() { return Err(String::from("`stats clear` asks first, and here is nobody to answer. `stats clear --yes` deletes without a question")); }
+        print!("This deletes all statistics of this computer. It can't be undone. Go on? [y/N] ");
+        let _ = std::io::stdout().flush();
+        let mut own = String::new();
+        if std::io::stdin().read_line(&mut own).is_err() || !matches!(own.trim(), "y" | "Y" | "yes") { return Ok(String::from("Nothing was deleted.")); }
+    }
+    clear(folder)?;
+    Ok(String::from("All statistics are deleted."))
+}
+
+/// The table and the sentences.
+fn told(all: &Value, days: &str) -> String {
+    let nothing = Value::Null;
+    let now = all.get(b"now").unwrap_or(&nothing);
+    let mut out = String::new();
+    if number(all, "all") == 0.0 {
+        out.push_str("Nothing is counted yet. `rattlenode serve MODEL` counts each answer, unless the setting count-answers is no.\n");
+    } else if number(now, "answers") == 0.0 {
+        out.push_str(&format!("{days}: no answers. The first one of all was on {}.\n", day(number(all, "since"))));
+    } else {
+        out.push_str(&format!("{days}: {}, {} tokens written\n\n", answers(number(now, "answers")), grouped(number(now, "written") as usize)));
+        let models = list(now, "models");
+        let wide = models.iter().map(|own| text(own, "name").chars().count()).max().unwrap_or(0).clamp(5, 40);
+        out.push_str(&format!("{:<wide$}  {:>8}  {:>12}  {:>12}  {:>12}  {:>15}\n", "Model", "Answers", "Written", "Read", "Tokens/s", "First word"));
+        for own in models {
+            let name: String = text(own, "name").chars().take(40).collect();
+            out.push_str(&format!(
+                "{name:<wide$}  {:>8}  {:>12}  {:>12}  {:>12}  {:>15}\n", grouped(number(own, "answers") as usize), grouped(number(own, "written") as usize), grouped(number(own, "read") as usize),
+                speed(maybe(own, "speed")), format!("after {}", seconds(number(own, "first"))),
+            ));
+        }
+        out.push_str("Speeds and waits are the usual ones: half of the answers were faster, half slower.\n\n");
+        let saved = number(now, "saved");
+        if saved >= 1.0 { out.push_str(&format!("Waiting saved: about {}, since {} tokens of the chats were known. Estimated from how fast each model usually reads.\n", long(saved), grouped(number(now, "known") as usize))); }
+        let (measured, count) = (number(now, "measured"), number(now, "answers"));
+        if let Some(joules) = maybe(now, "joules") {
+            let of = if measured < count { format!(", known for {} of {}", grouped(measured as usize), answers(count)) } else { String::new() };
+            out.push_str(&format!("Energy of the cards: {}{of}. The processor and the RAM take more, which isn't measured.\n", energy(joules)));
+        }
+        let slow: Vec<&Value> = list(all, "slow").iter().filter(|own| number(own, "answers") > 0.0).collect();
+        if !slow.is_empty() {
+            out.push_str("\nWhy some answers began late\n");
+            for own in slow { out.push_str(&format!("  {:<62}{:>14}, {} in all\n", cause(&text(own, "cause")), answers(number(own, "answers")), long(number(own, "seconds")))); }
+        }
+        let records: Vec<String> = list(all, "records").iter().filter_map(|own| {
+            let value = number(own, "value");
+            let what = match text(own, "name").as_str() {
+                "fastest" => format!("Fastest answer      {} tokens/s", speed(Some(value))),
+                "longest" => format!("Longest answer      {} tokens", grouped(value as usize)),
+                "thinking" => format!("Longest thoughts    {} tokens", grouped(value as usize)),
+                "chat" => format!("Longest chat        {} tokens", grouped(value as usize)),
+                "saved" => format!("Most waiting saved  about {}", long(value)),
+                "day" => return Some(format!("  Busiest day         {}, {}\n", answers(value), day(number(own, "at")))),
+                _ => return None,
+            };
+            Some(format!("  {what}, {}, {}\n", text(own, "model"), day(number(own, "at"))))
+        }).collect();
+        if !records.is_empty() { out.push_str(&format!("\nRecords\n{}", records.concat())); }
+    }
+    let skipped = number(all, "skipped");
+    if skipped > 0.0 { out.push_str(&format!("\n{} couldn't be read and {} left out.\n", if skipped == 1.0 { String::from("1 line") } else { format!("{} lines", grouped(skipped as usize)) }, if skipped == 1.0 { "is" } else { "are" })); }
+    if matches!(all.get(b"cut"), Some(Value::Bool(true))) { out.push_str("\nThere are more answers than can be counted at once, so the oldest ones are left out.\n"); }
+    out
+}
