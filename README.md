@@ -27,6 +27,7 @@ The program is `bazel-bin/app/rattlenode`. The build fails if a proof does.
 ## Use
 ```sh
 rattlenode list                                       # the models it knows, and where they are
+rattlenode pull qwen4                                 # gets a model from Hugging Face, 35 GB
 rattlenode run qwen4                                  # talk with a model
 rattlenode run qwen4 "Name three rivers in Germany."  # one answer
 rattlenode serve qwen4                                # for the browser, http://127.0.0.1:8080, and for apps, http://127.0.0.1:8080/v1
@@ -37,6 +38,8 @@ rattlenode stop                                       # ends it, and gives the c
 
 The models are `qwen4`, `muse-glimmer` and `nemochonk`, or the path of a file. `run` and `serve` choose the best settings for a model that they know: the longest chat that fits (up to 262,144 tokens, 163,840 with
 Muse Glimmer), its drafter, threads, and RAM for earlier chats. A flag behind it wins: `rattlenode run qwen4 --temp 0 --ctx-size 65536`. With `--image FILE`, the model's picture part is found by itself.
+`pull` compares each file's SHA-256 checksum, goes on where it was stopped, and with `--pictures` also gets the part that sees. `run` and `serve` offer it when a model is missing, and nothing is loaded without a yes.
+Other GGUF files come with `rattlenode pull unsloth/Qwen4-35B-A3B-GGUF Q4_K_M`, a project and a part of the file's name. It needs `curl`.
 Models are looked for in Hugging Face's folder (`~/.cache/huggingface/hub`, `HF_HOME`, `HF_HUB_CACHE`) and in one of your own: `rattlenode config set models-folder FOLDER`. `rattlenode info qwen4` describes one.
 
 **Settings that stay** are in `~/.config/rattlesnake/settings.ini`, which any editor can change, or `config`:

@@ -1186,4 +1186,8 @@ Branch `release-2026-12-27` on top of `main` at `cf76c09`, local. The owner acce
 - **Learned:** a check started with `&` in a shell has Ctrl+C ignored, and so have its programs (`check_terminal.py` resets it now). `--remote_upload_local_results=false` doesn't keep Bazel from writing into `--disk_cache`: that filled `/home`. Building with `--output_base` on another disk and `--disk_cache=` avoids it.
 - **Servers:** `status`, `stop` and `logs` (`app/src/servers.rt`, `watch/shim/others.c`). `check_servers.py bazel-bin/app/rattlenode qwen4`: all ok, with a real server. A foreign program with the same number is left alone.
 - **Short help:** `help`, `help WORD`, `help all`. The shell completions still come from the long text.
+- **Downloads:** `pull MODEL` and `pull PROJECT WORD` (`app/src/pull.rt`) with `curl` and `sha256sum`, in Hugging Face's own folders. `tools/check_pull.py`: all 19 ok against a stand-in on this computer (broken connections, a damaged
+  file, Ctrl+C and going on, refusals). The names, sizes and checksums of the nine known files were compared with Hugging Face's answers, and listing a real project works. No whole model was loaded from there.
+- **NemoChonk's tool calls** (`tools/score_calls.py`, `--ctx-size 65536 --batch-size 2048 --threads 8`): 31 of 33 right. Both others are choices of the model that the task doesn't count: it wrote a file anew instead of editing it, and read 200 lines
+  instead of the whole file. No call was broken.
 - **Not checked:** the apps themselves (Unsloth, Jan, Zed, Open WebUI) against this build, a real card without kernels, browsers other than Chromium.

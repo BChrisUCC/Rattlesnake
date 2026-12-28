@@ -1,0 +1,251 @@
+//! `pull`: gets a model's files from Hugging Face. `curl` does the talking, since the program has no encryption of its own, and `sha256sum` the comparing.
+//! The files are laid as Hugging Face's own programs do it, so that those find them too. A file only gets its name once its checksum is right.
+
+use aids::catalog::{Known, by_name, folders};
+use aids::{at, count_at, text_at};
+use crate::config;
+use figures::seconds;
+use json::Value;
+use std::io::{IsTerminal, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// A file to get.
+struct Wanted {
+    path: String,
+    size: u64,
+    sha256: String,
+}
+
+struct Project {
+    name: String,
+    version: String,
+    files: Vec<Wanted>,
+}
+
+/// What must stay free on the drive.
+const SPARE: u64 = 1 << 30;
+
+fn gb(bytes: u64) -> String { format!("{:.1}", bytes as f64 / 1e9) }
+
+/// The address of Hugging Face, or of a mirror that the user's other programs use too.
+fn hub() -> String { std::env::var("HF_ENDPOINT").ok().filter(|own| own.starts_with("https://") || own.starts_with("http://127.0.0.1:")).map_or(String::from("https://huggingface.co"), |own| String::from(own.trim_end_matches('/'))) }
+
+/// Waits for a program that was started, and gives its status. `each` is called ten times a second.
+#[unconfined]
+fn wait(process: i32, each: &mut dyn FnMut()) -> i32 {
+    loop {
+        if let Some(status) = watch::others::ended(process) { return status; }
+        each();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Gets an address into a file, from where the file ends. Gives curl's status.
+#[unconfined]
+fn fetch(address: &str, to: &str, most: Option<u64>, each: &mut dyn FnMut()) -> Result<i32, String> {
+    // -q first: the user's own settings for curl could send things along that aren't meant for this. Only encrypted, but for a mirror on this computer.
+    let kinds = if address.starts_with("http://127.0.0.1:") { "=http,https" } else { "=https" };
+    let most = most.map(|own| own.to_string());
+    let mut words = vec!["curl", "-q", "--fail", "--silent", "--show-error", "--location", "--proto", kinds, "--proto-redir", kinds, "--user-agent", "rattlesnake", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "60"];
+    if let Some(most) = &most { words.extend(["--max-filesize", most]); }
+    words.extend(["--continue-at", "-", "--output", to, "--", address]);
+    let process = watch::others::start(&words).ok_or("curl can't be started")?;
+    Ok(wait(process, each))
+}
+
+/// What went wrong, in words that help. `None` if another try can help.
+fn fault(status: i32, address: &str) -> Option<String> {
+    match status {
+        127 => Some(String::from("this needs the program curl, which every Linux has a package for")),
+        22 => Some(format!("{address} was refused, see the number above: 404 isn't there, 401 and 403 need a login, 429 and 5xx mean to try later")),
+        23 => Some(String::from("the file can't be written. Is the drive full?")),
+        130 | 143 => Some(String::from("stopped. The same command goes on from here")),
+        6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 | 92 => None,
+        other => Some(format!("curl ended with status {other} for {address}")),
+    }
+}
+
+/// Whether a file has this checksum. A name with a line's end can't be asked about, and none has one here.
+#[unconfined]
+fn is_right(file: &str, sha256: &str, each: &mut dyn FnMut()) -> Result<bool, String> {
+    let list = format!("{file}.sum");
+    std::fs::write(&list, format!("{sha256}  {file}\n")).map_err(|error| format!("{list} can't be written: {error}"))?;
+    let status = watch::others::start(&["sha256sum", "--check", "--status", "--strict", &list]).map(|own| wait(own, each));
+    let _ = std::fs::remove_file(&list);
+    match status { Some(0) => Ok(true), Some(1) => Ok(false), Some(130 | 143) => Err(String::from("stopped. The same command goes on from here")), _ => Err(String::from("this needs the program sha256sum, which is in the package coreutils")) }
+}
+
+/// Only what can stand in an address and in a path without meaning anything else there.
+fn is_plain(text: &str) -> bool {
+    !text.is_empty() && text.len() < 300 && text.bytes().all(|own| own.is_ascii_alphanumeric() || b"-_./".contains(&own)) && text.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.starts_with('-'))
+}
+
+fn is_hash(text: &str, length: usize) -> bool { text.len() == length && text.bytes().all(|own| own.is_ascii_digit() || (b'a'..=b'f').contains(&own)) }
+
+/// Another project: its version of today, and the files with this in their names.
+#[unconfined]
+fn looked_up(name: &str, word: &str, folder: &str) -> Result<Project, String> {
+    if name.split('/').count() != 2 || !is_plain(name) { return Err(format!("`{name}` isn't the name of a project, such as unsloth/Qwen4-35B-A3B-GGUF")); }
+    let note = format!("{folder}/.rattlesnake-{}", std::process::id());
+    let mut ask = |path: &str| {
+        let address = format!("{}/api/models/{name}{path}", hub());
+        let _ = std::fs::remove_file(&note);
+        let status = fetch(&address, &note, Some(16 << 20), &mut || {})?;
+        let answer = std::fs::read(&note).ok().and_then(|own| json::parse(&own));
+        let _ = std::fs::remove_file(&note);
+        if status != 0 { return Err(fault(status, &address).unwrap_or_else(|| String::from("Hugging Face doesn't answer. Is there a connection to the internet?"))); }
+        answer.ok_or_else(|| format!("{address} gives something that isn't JSON"))
+    };
+    let version = text_at(&ask("")?, &["sha"]).filter(|own| is_hash(own, 40)).ok_or("Hugging Face doesn't tell the project's version")?;
+    let Value::List(all) = ask(&format!("/tree/{version}?recursive=true"))? else { return Err(String::from("Hugging Face doesn't tell the project's files")) };
+    let mut files: Vec<Wanted> = all.iter().filter_map(|own| Some(Wanted { path: text_at(own, &["path"])?, size: count_at(own, &["lfs", "size"])?, sha256: text_at(own, &["lfs", "oid"])? }))
+        .filter(|own| own.path.ends_with(".gguf") && is_plain(&own.path) && is_hash(&own.sha256, 64)).collect();
+    let lower = word.to_ascii_lowercase();
+    let is_wanted = |own: &Wanted| own.path.to_ascii_lowercase().contains(&lower);
+    if word.is_empty() || !files.iter().any(|own| is_wanted(own)) {
+        let list: String = files.iter().map(|own| format!("\n  {:>6} GB  {}", gb(own.size), own.path)).collect();
+        return Err(if files.is_empty() { format!("{name} has no GGUF files") } else { format!("which file of {name}? A part of its name behind the project's is enough:{list}") });
+    }
+    files.retain(|own| is_wanted(own));
+    // One version only, which may have several parts.
+    let kind = |path: &str| path.rsplit_once("-of-").map_or(String::from(path), |own| String::from(own.0.rsplit_once('-').map_or(own.0, |own| own.0)));
+    let first = kind(&files[0].path);
+    if files.iter().any(|own| kind(&own.path) != first) {
+        let list: String = files.iter().map(|own| format!("\n  {:>6} GB  {}", gb(own.size), own.path)).collect();
+        return Err(format!("several files have \"{word}\" in their names. Which one?{list}"));
+    }
+    Ok(Project { name: String::from(name), version, files })
+}
+
+fn pinned(known: &Known, with_eyes: bool) -> Project {
+    let files = known.files.iter().chain(if with_eyes { Some(&known.eyes) } else { None }).map(|own| Wanted { path: String::from(own.path), size: own.size, sha256: String::from(own.sha256) }).collect();
+    Project { name: String::from(known.project), version: String::from(known.version), files }
+}
+
+struct Bar {
+    all: u64,
+    begun: Instant,
+    /// What was there before this start doesn't count for the speed.
+    before: u64,
+    is_shown: bool,
+    told: Instant,
+}
+
+impl Bar {
+    #[unconfined]
+    fn show(&mut self, done: u64, what: &str) {
+        let time = self.begun.elapsed().as_secs_f64();
+        let speed = if time > 1.0 { done.saturating_sub(self.before) as f64 / time } else { 0.0 };
+        let left = if speed > 1e4 { format!("   {:.0} MB/s   {} left", speed / 1e6, seconds(self.all.saturating_sub(done) as f64 / speed)) } else { String::new() };
+        if self.is_shown {
+            let full = if self.all > 0 { (done.min(self.all) * 24 / self.all) as usize } else { 0 };
+            let line: String = format!("{what}   {}{}   {} of {} GB{left}", "━".repeat(full), "─".repeat(24 - full), gb(done), gb(self.all)).chars().take(watch::terminal::size().0.saturating_sub(1)).collect();
+            eprint!("\r\x1b[K{line}");
+        } else if self.told.elapsed() > Duration::from_secs(30) {
+            self.told = Instant::now();
+            eprintln!("{what}: {} of {} GB{left}", gb(done), gb(self.all));
+        }
+    }
+
+    fn clear(&self) { if self.is_shown { eprint!("\r\x1b[K"); } }
+}
+
+fn length(path: &str) -> u64 { std::fs::metadata(path).map_or(0, |own| own.len()) }
+
+/// Gets the files that aren't there yet. Gives the path of the first one.
+#[unconfined]
+fn get(project: &Project, folder: &str) -> Result<String, String> {
+    let own = format!("{folder}/models--{}", project.name.replace('/', "--"));
+    let (blobs, snapshot) = (format!("{own}/blobs"), format!("{own}/snapshots/{}", project.version));
+    for path in [&blobs, &snapshot] { std::fs::create_dir_all(path).map_err(|error| format!("{path} can't be made: {error}"))?; }
+    let place = |file: &Wanted| format!("{snapshot}/{}", file.path);
+    let part = |file: &Wanted| format!("{blobs}/{}.incomplete", file.sha256);
+    // A file with its name and its size was compared when it came.
+    let missing: Vec<&Wanted> = project.files.iter().filter(|file| length(&place(file)) != file.size).collect();
+    let all: u64 = missing.iter().map(|file| file.size).sum();
+    let mut done: u64 = 0;
+    let before: u64 = missing.iter().map(|file| length(&part(file)).max(length(&format!("{blobs}/{}", file.sha256))).min(file.size)).sum();
+    if let Some(room) = watch::others::room(&blobs) {
+        let needed = all - before;
+        if needed > 0 && room < needed + SPARE { return Err(format!("{folder} has {} GB free, and {} more GB would be needed. `config set models-folder FOLDER` chooses another place", gb(room), gb(needed + SPARE - room))); }
+    }
+    let mut bar = Bar { all, begun: Instant::now(), before, is_shown: watch::terminal::has_styles(), told: Instant::now() };
+    if !missing.is_empty() { eprintln!("Getting {} of {} GB from {}/{} into {folder}\nCtrl+C stops, and the same command goes on later.", if before > 0 { format!("the other {}", gb(all - before)) } else { gb(all) }, gb(all), hub(), project.name); }
+    for file in &missing {
+        let (blob, part) = (format!("{blobs}/{}", file.sha256), part(file));
+        let address = format!("{}/{}/resolve/{}/{}", hub(), project.name, project.version, file.path);
+        let mut is_again = false;
+        while length(&blob) != file.size {
+            let mut tries = 0;
+            while length(&part) < file.size {
+                let had = length(&part);
+                let status = fetch(&address, &part, Some(file.size), &mut || bar.show(done + length(&part), "Loading"))?;
+                if status == 0 { break; }
+                if let Some(fault) = fault(status, &address) { bar.clear(); return Err(fault); }
+                // A break in the connection. As long as something came, it is tried again and again.
+                tries = if length(&part) > had { 0 } else { tries + 1 };
+                if tries >= 6 { bar.clear(); return Err(String::from("the connection broke, and six more tries didn't help. The same command goes on from here")); }
+                std::thread::sleep(Duration::from_secs(1 << tries));
+            }
+            bar.show(done + file.size, "Checking");
+            if length(&part) == file.size && is_right(&part, &file.sha256, &mut || {}).map_err(|error| { bar.clear(); error })? {
+                std::fs::rename(&part, &blob).map_err(|error| format!("{blob} can't be written: {error}"))?;
+                break;
+            }
+            bar.clear();
+            let _ = std::fs::remove_file(&part);
+            if is_again { return Err(format!("{} came with a wrong checksum twice, so it was thrown away. The connection or the drive may be broken", file.path)); }
+            is_again = true;
+            eprintln!("The checksum of {} is wrong, so it is loaded once more.", file.path);
+        }
+        done += file.size;
+    }
+    bar.clear();
+    // Only now, so that no model is found that lacks a part. The links show from their own folders to the files, so that the whole folder can be moved.
+    for file in &missing {
+        let link = place(file);
+        if let Some((above, _)) = link.rsplit_once('/') { std::fs::create_dir_all(above).map_err(|error| format!("{above} can't be made: {error}"))?; }
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(format!("{}blobs/{}", "../".repeat(file.path.matches('/').count() + 2), file.sha256), &link).map_err(|error| format!("{link} can't be written: {error}"))?;
+    }
+    Ok(place(&project.files[0]))
+}
+
+/// Where new models go: the user's folder, or that of Hugging Face's programs.
+#[unconfined]
+fn target(own: &router::Own) -> Result<String, String> {
+    let folder = folders(config::common(own, "models-folder").as_deref()).into_iter().next().ok_or("HOME isn't set, so there is no place for models")?;
+    std::fs::create_dir_all(&folder).map_err(|error| format!("{folder} can't be made: {error}"))?;
+    Ok(folder)
+}
+
+/// Asks whether a model shall be loaded that isn't here. None where nobody can answer, or if the user says no.
+#[unconfined]
+pub fn offer(known: &'static Known) -> Option<Result<String, String>> {
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() { return None; }
+    let size: u64 = known.files.iter().map(|own| own.size).sum();
+    eprint!("{} isn't on this computer. Get it now from {}/{}? {} GB, license: {}. [y/N] ", known.title, hub(), known.project, gb(size), known.license);
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    if !["y", "yes"].contains(&line.trim().to_lowercase().as_str()) { return Some(Err(String::from("nothing was loaded"))); }
+    Some(config::read().and_then(|own| target(&own)).and_then(|folder| get(&pinned(known, false), &folder)))
+}
+
+/// `pull MODEL [--pictures]` or `pull PROJECT WORD`.
+#[unconfined]
+pub fn command(words: &[String]) -> Result<String, String> {
+    let with_eyes = words.iter().any(|own| own == "--pictures");
+    let plain: Vec<&str> = words.iter().map(|own| own.as_str()).filter(|own| *own != "--pictures").collect();
+    if let Some(flag) = plain.iter().find(|own| own.starts_with('-')) { return Err(format!("`pull` doesn't know {flag}. It takes --pictures")); }
+    let own = config::read()?;
+    let (project, name) = match plain[..] {
+        [name] if by_name(name).is_some() => { let known = by_name(name).unwrap(); (pinned(known, with_eyes), String::from(known.name)) }
+        [name] if name.contains('/') => (looked_up(name, "", &target(&own)?)?, String::new()),
+        [name, word] if name.contains('/') => (looked_up(name, word, &target(&own)?)?, String::new()),
+        _ => return Err(String::from("`pull` takes a model that `list` shows, such as qwen4, or a project on Hugging Face and a part of a file's name: pull unsloth/Qwen4-35B-A3B-GGUF Q4_K_M")),
+    };
+    let path = get(&project, &target(&own)?)?;
+    Ok(format!("All files are here, and their checksums are right. Start it with: {} run {}", crate::own_name(), if name.is_empty() { path } else { name }))
+}

@@ -1,4 +1,4 @@
-/* Other servers of this program that run on this computer. */
+/* Other programs on this computer: servers of this program that run already, and those that load files from the web. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -7,7 +7,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* When a program began, in ticks since the computer started. 0 if there is none with this number. */
@@ -42,4 +45,52 @@ int32_t others_end(int32_t process, uint64_t begun) {
     int error = others_begun(process) != begun ? ESRCH : syscall(SYS_pidfd_send_signal, handle, SIGTERM, 0, 0) != 0 ? errno : 0;
     close(handle);
     return -error;
+}
+
+/* Starts a program that ends with this one. `words` are texts that each end with a zero: the program and its arguments. It gets nothing to read, and what
+   it prints is only shown if it is an error. Ctrl+C reaches it too, since it stays in the same group. Gives its number, or an error below 0. */
+int32_t others_start(const uint8_t *words, size_t size) {
+    size_t count = 0;
+    for (size_t i = 0; i < size; i++) count += words[i] == 0;
+    if (!count || words[size - 1] != 0) return -EINVAL;
+    char **arguments = calloc(count + 1, sizeof(char *));
+    if (!arguments) return -ENOMEM;
+    const char *word = (const char *)words;
+    for (size_t i = 0; i < count; i++) {
+        arguments[i] = (char *)word;
+        word += strlen(word) + 1;
+    }
+    int nothing = open("/dev/null", O_RDWR | O_CLOEXEC);
+    pid_t parent = getpid(), process = nothing < 0 ? -1 : fork();
+    if (process == 0) {
+        /* Between fork and exec only what is safe in a program with several threads. */
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (getppid() != parent) _exit(127);
+        dup2(nothing, 0);
+        dup2(nothing, 1);
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        execvp(arguments[0], arguments);
+        _exit(127);
+    }
+    int error = process < 0 ? errno : 0;
+    if (nothing >= 0) close(nothing);
+    free(arguments);
+    return error ? -error : process;
+}
+
+/* How a program that was started here ended: its status, 128 and the signal that ended it, or -1 if it still runs. */
+int32_t others_ended(int32_t process) {
+    int status = 0;
+    pid_t own = process > 1 ? waitpid(process, &status, WNOHANG) : -1;
+    if (own == 0) return -1;
+    if (own != process) return 255;
+    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
+}
+
+/* The bytes that this user can still store in a folder. */
+uint64_t others_room(const uint8_t *folder, size_t size) {
+    struct statvfs own;
+    if (!size || folder[size - 1] != 0 || statvfs((const char *)folder, &own) != 0) return 0;
+    return (uint64_t)own.f_bavail * own.f_frsize;
 }

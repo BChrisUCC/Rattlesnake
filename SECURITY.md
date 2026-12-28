@@ -63,6 +63,10 @@
 - **Servers on this computer (`status`, `stop`, `logs`):** each server leaves a file in `~/.local/state/rattlenode/servers` (folder 0700, files 0600) with its number, address and model, and no key.
   `stop` only signals a program that still has the number and the time of its beginning from that file, through a handle (`pidfd`), so a number that was given again hits nobody else.
   `serve NAME` keeps its log beside it, without prompts, answers or keys.
+- **Downloads (`pull`):** nothing is loaded without that command or a yes. The program starts `curl` directly, not through a shell, with `-q` (no settings of the user's), only over HTTPS also after
+  redirects, and with a limit on the size. `HF_ENDPOINT` can name another HTTPS address, or a plain one on this computer. No token is sent, so projects that need a login are refused.
+  The three known models have their version, sizes and SHA-256 checksums in the program. For other projects they come from Hugging Face, so they only show a broken download, not a harmful file.
+  Paths and checksums from there may only have plain letters, and no part that begins with a dot. A file gets its place after `sha256sum` agreed.
 - **The settings file** (`~/.config/rattlesnake/settings.ini`) is the user's own, like a shell's: whoever can write it chooses how the program starts. Keys belong in a file of their own (`api-key-file`).
 - **The page** is one text in the program and names no other address. Its `Content-Security-Policy` allows only its own script and style, by a new random
   number each time, and requests only to this server, and pictures only from the browser's own memory (`blob:`), for those that the user added. It writes all it gets as text, never as HTML, and keeps the key only in its own memory.

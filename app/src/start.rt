@@ -16,16 +16,19 @@ pub struct Start {
 fn places(own: &Own) -> Vec<String> { folders(config::common(own, "models-folder").as_deref()) }
 
 #[unconfined]
-pub fn located(word: &str, own: &Own) -> Result<(String, Option<&'static Known>), String> {
+pub fn located(word: &str, own: &Own, offers: bool) -> Result<(String, Option<&'static Known>), String> {
     let folders = places(own);
     // A model with a section of its own in the settings.
     let named = config::own_model(own, word);
     match meant(named.as_deref().unwrap_or(word), &folders)? {
         Meant::File(path, known) => Ok((path, known)),
-        Meant::Missing(known) => Err(format!(
-            "{} isn't on this computer. Looked in {}. Its files are at https://huggingface.co/{} ({}). If they are in another folder: config set models-folder FOLDER",
-            known.title, folders.join(", "), known.project, known.best,
-        )),
+        Meant::Missing(known) => match if offers { crate::pull::offer(known) } else { None } {
+            Some(path) => Ok((path?, Some(known))),
+            None => Err(format!(
+                "{} isn't on this computer. Looked in {}. `pull {}` gets it from Hugging Face. If it is in another folder: config set models-folder FOLDER",
+                known.title, folders.join(", "), known.name,
+            )),
+        },
     }
 }
 
@@ -52,7 +55,7 @@ pub fn start(words: &[String]) -> Result<Start, String> {
     if has("-m") || has("--model") || has("--models") { return Err(format!("`{}` takes the model itself: {} qwen4, or the path of a file", words[0], words[0])); }
     if plain.is_empty() { return Err(format!("`{}` needs a model: {} qwen4, or the path of a file. `list` shows the models", words[0], words[0])); }
     let settings = config::read()?;
-    let (path, known) = located(&plain[0], &settings)?;
+    let (path, known) = located(&plain[0], &settings, true)?;
     let mut flags = vec![String::from("-m"), path.clone()];
     flags.extend(config::flags(&config::layered(&settings, &plain[0], known, &path, serves)?, &|name| has(name))?);
     if let Some(known) = known {
@@ -86,7 +89,7 @@ pub fn tell(words: &[String]) -> Result<String, String> {
         [first] if first == "list" || first == "ls" => Ok(list(&places(&config::read()?))),
         [first] if first == "version" => Ok(crate::version()),
         [first, model] if first == "info" || first == "show" => {
-            let (path, known) = located(model, &config::read()?)?;
+            let (path, known) = located(model, &config::read()?, false)?;
             let mut out = known.map_or(String::new(), |own| format!("{} ({}), https://huggingface.co/{}\n", own.title, own.name, own.project));
             out.push_str(&aids::model(&aids::shards(&path))?);
             Ok(out)

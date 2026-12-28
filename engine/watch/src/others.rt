@@ -1,10 +1,13 @@
 #![dialect(Rust)]
-//! Whether another program still runs, and asking it to end. A program's number is given again after its end, so the time when it began belongs to it.
+//! Whether another program still runs, asking it to end, and starting one. A program's number is given again after its end, so the time when it began belongs to it.
 
 mod shim {
     unsafe extern "C" {
         pub safe fn others_begun(process: i32) -> u64;
         pub safe fn others_end(process: i32, begun: u64) -> i32;
+        pub safe fn others_start(words: &[u8]) -> i32;
+        pub safe fn others_ended(process: i32) -> i32;
+        pub safe fn others_room(folder: &[u8]) -> u64;
     }
 }
 
@@ -13,3 +16,22 @@ pub fn begun(process: i32) -> Option<u64> { Some(shim::others_begun(process)).fi
 
 /// Asks it to end, as Ctrl+C does. False if it is gone, or if it isn't this user's.
 pub fn end(process: i32, begun: u64) -> bool { shim::others_end(process, begun) == 0 }
+
+fn ended_words(words: &[&str]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for word in words {
+        if word.contains('\0') { return None; }
+        out.extend_from_slice(word.as_bytes());
+        out.push(0);
+    }
+    Some(out)
+}
+
+/// Starts a program that ends with this one, and gives its number.
+pub fn start(words: &[&str]) -> Option<i32> { Some(shim::others_start(&ended_words(words)?)).filter(|own| *own > 0) }
+
+/// Its status, once it has ended. 127 if it couldn't be started.
+pub fn ended(process: i32) -> Option<i32> { Some(shim::others_ended(process)).filter(|own| *own >= 0) }
+
+/// The bytes that can still be stored in a folder.
+pub fn room(folder: &str) -> Option<u64> { Some(shim::others_room(&ended_words(&[folder])?)).filter(|own| *own > 0) }
