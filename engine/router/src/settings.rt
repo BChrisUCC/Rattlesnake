@@ -99,14 +99,20 @@ fn take_name(names: &mut BTreeMap<String, usize>, number: usize, name: &str) -> 
     }
 }
 
-/// A flag for a model's program.
-fn flag(line: &Line) -> Result<(String, String), String> {
+/// A line's name and value, if no comment stands behind the value.
+fn commented(line: &Line) -> Result<(String, String), String> {
     let Line { number, key, value } = line;
-    if key == ORIGIN { return wrong(*number, "`allow-origin` can't be set here, since it counts for all models. It is a flag beside --models"); }
-    if OWN.contains(&key.as_str()) { return wrong(*number, &format!("`{key}` can't be set here, since the router chooses it for each model")); }
-    // A flag with the comment as a part of its value would be refused much later, and less clearly.
     if value.contains(" #") || value.contains(" ;") || value.contains("\t#") || value.contains("\t;") { return wrong(*number, "a comment needs a line of its own"); }
     Ok((key.clone(), value.clone()))
+}
+
+/// A flag for a model's program.
+fn flag(line: &Line) -> Result<(String, String), String> {
+    let Line { number, key, .. } = line;
+    if OWN.contains(&key.as_str()) { return wrong(*number, &format!("`{key}` can't be set here, since the router chooses it for each model")); }
+    if key == ORIGIN { return wrong(*number, "`allow-origin` can't be set here, since it counts for all models. It is a flag beside --models"); }
+    // A flag with the comment as a part of its value would be refused much later, and less clearly.
+    commented(line)
 }
 
 /// The lines of the file, in sections. What comes before the first one is given beside them.
@@ -228,4 +234,71 @@ impl Model {
 
     /// The most tokens in a text, if the settings say it.
     pub fn context(&self) -> Option<u64> { self.flags.iter().find(|(key, _)| key == "ctx-size").and_then(|(_, value)| value.parse().ok()) }
+}
+
+/// A line of the user's own settings file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub line: usize,
+    pub name: String,
+    pub value: String,
+}
+
+/// The user's own settings: those for all models, and those of each model.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Own {
+    pub common: Vec<Entry>,
+    pub models: Vec<(String, Vec<Entry>)>,
+}
+
+/// Understands the user's own settings file, or tells what is wrong with it and in which line. Which names there are is for the caller to say.
+pub fn own_settings(text: &str) -> Result<Own, String> {
+    if text.len() > MOST_FILE { return Err(String::from("the settings file is longer than 1 MiB")); }
+    let (common, sections) = sections(text.strip_prefix('\u{feff}').unwrap_or(text))?;
+    let entries = |lines: Vec<Line>| lines.into_iter().map(|line| {
+        // A flag with the comment as a part of its value would be refused much later, and less clearly.
+        let (name, value) = commented(&line)?;
+        Ok(Entry { line: line.number, name, value })
+    }).collect::<Result<Vec<Entry>, String>>();
+    let mut out = Own { common: entries(common)?, models: Vec::new() };
+    let mut names: BTreeMap<String, usize> = BTreeMap::new();
+    for section in sections {
+        take_name(&mut names, section.number, &section.name)?;
+        out.models.push((section.name, entries(section.lines)?));
+    }
+    Ok(out)
+}
+
+/// The file's text with a setting changed, added or taken away, and all else as it was. `model` is the section, none for all models.
+pub fn changed(text: &str, model: Option<&str>, name: &str, value: Option<&str>) -> String {
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let is_head = |line: &str| line.trim().starts_with('[');
+    let from = match model {
+        None => 0,
+        Some(own) => match lines.iter().position(|line| line.trim().strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).is_some_and(|name| name.trim() == own)) {
+            Some(at) => at + 1,
+            None => {
+                if value.is_none() { return String::from(text); }
+                if lines.last().is_some_and(|line| !line.trim().is_empty()) { lines.push(String::new()); }
+                lines.push(format!("[{own}]"));
+                lines.len()
+            }
+        },
+    };
+    let end = lines[from..].iter().position(|line| is_head(line)).map_or(lines.len(), |at| from + at);
+    let is_it = |line: &String| !line.trim().starts_with(['#', ';']) && line.split_once('=').is_some_and(|own| own.0.trim() == name);
+    let found = lines[from..end].iter().position(|line| is_it(line)).map(|at| from + at);
+    match (found, value) {
+        (Some(at), Some(value)) => lines[at] = format!("{name} = {value}"),
+        (Some(at), None) => { lines.remove(at); }
+        (None, Some(value)) => {
+            // Behind the section's last line that isn't empty.
+            let at = lines[from..end].iter().rposition(|line| !line.trim().is_empty()).map_or(from, |at| from + at + 1);
+            lines.insert(at, format!("{name} = {value}"));
+        }
+        (None, None) => {}
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() { out.push('\n'); }
+    out
 }

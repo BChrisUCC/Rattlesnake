@@ -2,6 +2,7 @@
 #![dialect(Rust)]
 //! `rattlenode`: answers one prompt, or serves OpenAI's and Anthropic's interfaces on this computer.
 
+mod config;
 mod loading;
 mod remote;
 mod start;
@@ -30,10 +31,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const HELP: &str = "\
 rattlenode run MODEL [\"QUESTION\"] [options]      talks with you, or answers one question. MODEL is qwen4, muse-glimmer, nemochonk or a file
 rattlenode serve MODEL [options]                 serves on this computer, for apps and coding programs. Both choose the best settings for a model
-                                                 that they know, and options change them. The models are looked for in RATTLESNAKE_MODELS and in
-                                                 Hugging Face's folder
+                                                 that they know, and options change them. The models are looked for in Hugging Face's folder and in
+                                                 that of `config set models-folder FOLDER`
 rattlenode list                                  shows the models that are known, and where they are
 rattlenode info MODEL                            describes a model
+rattlenode config [show MODEL]                   shows the settings, and where each comes from. config set [MODEL] NAME VALUE changes one for all later
+                                                 starts, config reset [MODEL] NAME takes that back, config names lists them, config check tries them
 rattlenode -m MODEL.gguf -p PROMPT [options]     answers one prompt, and chooses nothing by itself
 rattlenode -m MODEL.gguf --chat [options]        talks with you in the terminal
 rattlenode -m MODEL.gguf --serve [options]       serves on this computer
@@ -263,7 +266,7 @@ fn note_cards() {
 }
 
 fn stop(message: &str) -> ! {
-    watch::error(&format!("{}: {message}", own_name()));
+    watch::error(&format!("{}: {message}{}", own_name(), config::source_of(message)));
     for _ in 0..1000 {
         if !ASKS.load(Ordering::SeqCst) { break; }
         std::thread::sleep(Duration::from_millis(5));
@@ -280,7 +283,7 @@ fn parsed<T: std::str::FromStr>(name: &str, value: String) -> T {
 }
 
 /// All flags that the help names.
-fn flags() -> Vec<&'static str> {
+pub fn flags() -> Vec<&'static str> {
     HELP.split(|letter: char| !(letter.is_ascii_alphanumeric() || letter == '-')).filter(|word| word.len() > 1 && word.starts_with('-') && *word != "--").collect()
 }
 
@@ -331,10 +334,16 @@ fn options(words: &[String]) -> Options {
             "--system" => out.system = Some(value),
             "-n" | "--predict" => out.most = parsed(&name, value),
             "--think" => out.effort = effort_of(&value).unwrap_or_else(|| stop("--think is off, low, medium, high or max")),
-            "--temp" => out.drawn.push((String::from("temperature"), value)),
+            "--temp" => {
+                let _ = parsed::<f64>(&name, value.clone());
+                out.drawn.push((String::from("temperature"), value));
+            }
             "--repeat-penalty" | "--top-k" | "--top-p" | "--min-p" | "--presence-penalty" | "--frequency-penalty" | "--repeat-last-n" | "--dry-multiplier" | "--dry-base"
             | "--dry-allowed-length" | "--dry-penalty-last-n" | "--xtc-probability" | "--xtc-threshold" | "--typical-p" | "--top-n-sigma" | "--dynatemp-range" | "--dynatemp-exponent"
-            | "--adaptive-target" | "--adaptive-decay" | "--mirostat" | "--mirostat-tau" | "--mirostat-eta" | "--samplers" => out.drawn.push((name[2..].replace('-', "_"), value)),
+            | "--adaptive-target" | "--adaptive-decay" | "--mirostat" | "--mirostat-tau" | "--mirostat-eta" | "--samplers" => {
+                if name != "--samplers" && !value.parse::<f64>().is_ok_and(|own| own.is_finite()) { stop(&format!("`{value}` is no value for {name}")); }
+                out.drawn.push((name[2..].replace('-', "_"), value));
+            }
             "--end-after" => out.patience = parsed(&name, value),
             "--keep-answers" => out.answers = parsed::<usize>(&name, value).saturating_mul(1 << 20),
             "--alias" => out.aliases.push(value),
@@ -584,7 +593,7 @@ fn set_up(words: &[String]) -> Result<String, String> {
     aids::setup(tool, address, model, has_key, context)
 }
 
-const WORDS: [&str; 15] = ["run", "serve", "list", "info", "doctor", "cards", "model", "check", "completion", "setup", "chat", "service", "version", "ls", "show"];
+const WORDS: [&str; 16] = ["config", "run", "serve", "list", "info", "doctor", "cards", "model", "check", "completion", "setup", "chat", "service", "version", "ls", "show"];
 
 /// The words that can stand first. They need no model in memory, and all but `chat` only print something.
 #[unconfined]
@@ -602,6 +611,10 @@ fn aid(words: &[String]) {
         "check" => aids::check_weights(&aids::shards(&one("a model file")), |line| eprintln!("{line}")),
         "completion" => aids::completion(&one("bash, zsh or fish"), HELP),
         "setup" => set_up(&words[1..]),
+        "config" => config::command(&words[1..], &|flags| {
+            let words: Vec<String> = ["-m", "x", "--serve"].iter().map(|own| String::from(*own)).chain(flags.iter().cloned()).collect();
+            options(&words);
+        }),
         "list" | "ls" | "info" | "show" | "version" => start::tell(words),
         "chat" => remote::chat(&words[1..]).map(|()| std::process::exit(0)),
         "service" => match std::env::current_exe() {

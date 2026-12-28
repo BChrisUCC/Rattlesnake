@@ -33,7 +33,7 @@ rattlenode serve qwen4                                # for apps, on http://127.
 ```
 The models are `qwen4`, `muse-glimmer` and `nemochonk`, or the path of a file. `run` and `serve` choose the best settings for a model that they know: the longest chat that fits (up to 262,144 tokens, 163,840 with
 Muse Glimmer), its drafter, threads, and RAM for earlier chats. A flag behind it wins: `rattlenode run qwen4 --temp 0 --ctx-size 65536`. With `--image FILE`, the model's picture part is found by itself.
-Models are looked for in `RATTLESNAKE_MODELS=FOLDER` and in Hugging Face's folder (`~/.cache/huggingface/hub`, `HF_HOME`, `HF_HUB_CACHE`). `rattlenode info qwen4` describes one.
+Models are looked for in Hugging Face's folder (`~/.cache/huggingface/hub`, `HF_HOME`, `HF_HUB_CACHE`) and in one of your own: `rattlenode config set models-folder FOLDER`. `rattlenode info qwen4` describes one.
 
 With `-m`, nothing is chosen by itself:
 ```sh

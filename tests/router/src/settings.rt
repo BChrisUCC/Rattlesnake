@@ -2,7 +2,7 @@
 #![dialect(Rust)]
 //! Checks what is read from settings files, and that each mistake is refused with its line. Ends with 0 if all is right.
 
-use router::{origin, settings};
+use router::{changed, origin, own_settings, settings};
 
 const GOOD: &str = "\u{feff}# for all models
 ctx-size = 32768
@@ -65,7 +65,23 @@ const BAD: [(&str, usize, &str); 34] = [
     ("[a]\nmodel = x\nalias = it's", 3, "quotes"),
 ];
 
+/// The user's own settings file, and its changes.
+fn own() {
+    let text = "# mine\nport = 8081\n\n[qwen4]\n# ctx-size = 5\ntemp = 0.7\n\n[big one]\nmodel = /a.gguf\n";
+    let own = own_settings(text).unwrap();
+    assert!(own.common.len() == 1 && own.common[0].line == 2 && own.common[0].value == "8081");
+    assert!(own.models.len() == 2 && own.models[0].0 == "qwen4" && own.models[0].1[0].line == 6 && own.models[1].1[0].name == "model");
+    for (bad, why) in [("port 1\n", "line 1"), ("a = 1\na = 2\n", "line 2"), ("[x]\n[x]\n", "line 2"), ("temp = 1 # hot\n", "comment")] { assert!(own_settings(bad).unwrap_err().contains(why), "{bad}"); }
+    assert_eq!(changed(text, None, "port", Some("9")), text.replace("8081", "9"));
+    assert_eq!(changed(text, None, "threads", Some("4")), text.replace("8081\n", "8081\nthreads = 4\n"));
+    assert_eq!(changed(text, Some("qwen4"), "ctx-size", Some("128")), text.replace("0.7\n", "0.7\nctx-size = 128\n"));
+    assert_eq!(changed(text, Some("qwen4"), "temp", None), text.replace("temp = 0.7\n", ""));
+    assert_eq!(changed(text, Some("new"), "temp", Some("1")), format!("{text}\n[new]\ntemp = 1\n"));
+    assert!(changed(text, Some("new"), "temp", None) == text && changed(text, None, "temp", None) == text && changed("", None, "a", Some("b")) == "a = b\n");
+}
+
 fn main() {
+    own();
     let own = settings(GOOD).unwrap();
     assert!(own.models.len() == 2 && own.sets.len() == 1 && own.on_start == Some(0));
     let words = |number: usize| own.models[number].arguments().join("|");

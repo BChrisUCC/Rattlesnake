@@ -1,0 +1,290 @@
+//! The user's settings: which file they are in, which one counts, and the commands that show and change them.
+//! A flag counts more than the environment, that more than the model's section in the file, that more than its first lines, and all more than what is chosen automatically.
+
+use aids::catalog::{Known, by_name, settings};
+use router::{Entry, Own, changed, own_settings};
+use std::sync::Mutex;
+
+pub struct Setting {
+    pub name: String,
+    pub value: String,
+    pub from: String,
+}
+
+/// Names that aren't flags: what the program makes of them is in `layered`.
+const OWN: [(&str, &str); 4] = [
+    ("use", "long (the longest chats that fit), fast (65,536 tokens, reads long prompts faster) or small (32,768 tokens, no drafter, 1 GiB for earlier chats)"),
+    ("models-folder", "a folder with models, beside that of Hugging Face"),
+    ("keep-chats", "yes or no: whether the server knows earlier chats after a restart. They are stored unencrypted"),
+    ("unload-after", "for `serve` without a model: seconds without a question after which the cards are given back"),
+];
+/// Flags that are for one start only, or that say what the program does.
+const NEVER: [&str; 24] = [
+    "model", "prompt", "file", "chat", "raw", "predict", "serve", "models", "help", "version", "show-plan", "bench", "image", "json-schema", "grammar", "tools", "tool-choice", "prompt-cache", "end-with-stdin",
+    "check", "stop", "alias", "allow-origin", "unload-after",
+];
+/// Those that only the server has.
+const SERVERS: [&str; 16] = [
+    "host", "port", "api-key-file", "save-chats", "save-chats-gib", "starts", "log-prompts", "log-prompts-mib", "keep-answers", "note-repeats", "end-after", "no-warmup", "embeddings", "rerank",
+    "embeddings-max-tokens", "keep-chats",
+];
+const SWITCHES: [&str; 4] = ["close-thoughts", "note-repeats", "ignore-eos", "no-warmup"];
+
+/// Where each setting of this start came from, so that a refused value can be found.
+static SOURCES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// What is added to a message about a setting that wasn't typed as a flag.
+#[unconfined]
+pub fn source_of(message: &str) -> String {
+    let words: Vec<&str> = message.split(|own: char| !(own.is_ascii_alphanumeric() || own == '-' || own == '_')).collect();
+    let sources = SOURCES.lock().unwrap();
+    sources.iter().find(|(name, _)| words.iter().any(|word| word.strip_prefix("--") == Some(name.as_str()) || (name == "temp" && *word == "temperature") || (word.contains('_') && word.replace('_', "-") == *name)))
+        .map_or(String::new(), |own| format!(" (from the {})", own.1))
+}
+
+/// All names that a setting can have.
+pub fn names() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = crate::flags().into_iter().filter_map(|own| own.strip_prefix("--")).filter(|own| !NEVER.contains(own)).collect();
+    out.extend(OWN.iter().map(|own| own.0));
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[unconfined]
+pub fn path() -> Option<String> {
+    let set = |name: &str| std::env::var(name).ok().filter(|own| own.starts_with('/'));
+    set("RATTLESNAKE_SETTINGS").or_else(|| set("XDG_CONFIG_HOME").map(|own| format!("{own}/rattlesnake/settings.ini"))).or_else(|| set("HOME").map(|own| format!("{own}/.config/rattlesnake/settings.ini")))
+}
+
+#[unconfined]
+fn text() -> Result<String, String> {
+    let Some(path) = path() else { return Ok(String::new()) };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(format!("{path} can't be read: {error}")),
+    }
+}
+
+/// The file, with each name checked.
+#[unconfined]
+pub fn read() -> Result<Own, String> { understood(&text()?).map_err(|error| format!("{}, {error}", path().unwrap_or_default())) }
+
+fn understood(text: &str) -> Result<Own, String> {
+    let own = own_settings(text)?;
+    let names = names();
+    let check = |entry: &Entry, in_model: bool| {
+        if names.contains(&entry.name.as_str()) || (in_model && entry.name == "model") {
+            if in_model && ["models-folder", "unload-after", "port", "host", "api-key-file"].contains(&entry.name.as_str()) { return Err(format!("line {}: `{}` counts for all models, so it stands before the first `[NAME]`", entry.line, entry.name)); }
+            return Ok(());
+        }
+        Err(format!("line {}: {}", entry.line, unknown(&entry.name)))
+    };
+    for entry in &own.common { check(entry, false)?; }
+    for (name, entries) in &own.models {
+        for entry in entries { check(entry, true)?; }
+        if by_name(name).is_none() && !entries.iter().any(|own| own.name == "model") {
+            return Err(format!("[{name}] is no model that is known. One of your own needs `model = FILE.gguf` below its name"));
+        }
+    }
+    Ok(own)
+}
+
+fn unknown(name: &str) -> String {
+    match aids::nearest(name, &names()) { Some(own) => format!("there is no setting `{name}`. Did you mean `{own}`?"), None => format!("there is no setting `{name}`. `config names` lists them") }
+}
+
+/// The section of a model: that with its name, or with another word for it.
+fn section<'a>(own: &'a Own, name: &str, known: Option<&'static Known>) -> Option<&'a (String, Vec<Entry>)> {
+    own.models.iter().find(|one| one.0 == name || known.is_some_and(|known| by_name(&one.0).is_some_and(|other| other.name == known.name)))
+}
+
+/// The file of a model that the user named in the settings.
+pub fn own_model(own: &Own, name: &str) -> Option<String> { own.models.iter().find(|one| one.0 == name)?.1.iter().find(|entry| entry.name == "model").map(|entry| crate::words::path_of(&entry.value)) }
+
+/// One of the settings that count for all models, from the environment or the file.
+#[unconfined]
+pub fn common(own: &Own, name: &str) -> Option<String> {
+    std::env::var(variable(name)).ok().filter(|own| !own.is_empty()).or_else(|| own.common.iter().find(|entry| entry.name == name).map(|entry| entry.value.clone()))
+}
+
+fn variable(name: &str) -> String { format!("RATTLESNAKE_{}", name.to_ascii_uppercase().replace('-', "_")) }
+
+/// All settings with which a model starts, apart from the flags that were typed.
+#[unconfined]
+pub fn layered(own: &Own, name: &str, known: Option<&'static Known>, path: &str, serves: bool) -> Result<Vec<Setting>, String> {
+    let mut out: Vec<Setting> = Vec::new();
+    let mut put = |name: &str, value: &str, from: String| {
+        match out.iter_mut().find(|own| own.name == name) {
+            Some(own) => (own.value, own.from) = (String::from(value), from),
+            None => out.push(Setting { name: String::from(name), value: String::from(value), from }),
+        }
+    };
+    if let Some(known) = known {
+        let threads = std::thread::available_parallelism().map_or(8, |own| own.get());
+        for (name, value) in settings(known, path, threads, crate::all_memory()) { put(&name, &value, String::from("automatic")); }
+    }
+    let mut chosen: Vec<(String, String, String)> = own.common.iter().map(|entry| (entry.name.clone(), entry.value.clone(), format!("settings file, line {}", entry.line))).collect();
+    if let Some((_, entries)) = section(own, name, known) {
+        for entry in entries.iter().filter(|own| own.name != "model") { chosen.push((entry.name.clone(), entry.value.clone(), format!("settings file, line {}", entry.line))); }
+    }
+    for name in names() {
+        let variable = variable(name);
+        if let Some(value) = std::env::var(&variable).ok().filter(|own| !own.is_empty()) { chosen.push((String::from(name), value, format!("environment, {variable}"))); }
+    }
+    // The named choice comes first, so that a single setting changes it.
+    if let Some((_, value, from)) = chosen.iter().rev().find(|own| own.0 == "use") {
+        match value.as_str() {
+            "long" => {}
+            "fast" => put("ctx-size", "most:65536", from.clone()),
+            "small" => {
+                for (name, value) in [("ctx-size", "most:32768"), ("draft", "none"), ("cache-gib", "1")] { put(name, value, from.clone()); }
+            }
+            _ => return Err(format!("`use` is long, fast or small, not `{value}` ({from})")),
+        }
+    }
+    for (name, value, from) in &chosen {
+        if ["use", "models-folder", "unload-after"].contains(&name.as_str()) || (!serves && SERVERS.contains(&name.as_str())) { continue; }
+        if name == "keep-chats" {
+            match value.as_str() {
+                "yes" | "true" => if let Some(folder) = crate::state_folder() { put("cache-disk", &format!("{folder}/chats"), from.clone()); },
+                "no" | "false" => {}
+                _ => return Err(format!("`keep-chats` is yes or no, not `{value}` ({from})")),
+            }
+            continue;
+        }
+        put(name, value, from.clone());
+    }
+    // The other settings of drafts only fit the way of drafting that they came with.
+    let drafts = out.iter().find(|own| own.name == "draft").map(|own| (own.value.clone(), own.from.clone()));
+    if let Some((_, from)) = drafts.filter(|own| own.1 != "automatic") { out.retain(|own| !["draft-k", "draft-model"].contains(&own.name.as_str()) || own.from != "automatic" || from == "automatic"); }
+    Ok(out)
+}
+
+/// The settings as flags. Those that were typed count more, so theirs are left out here.
+#[unconfined]
+pub fn flags(settings: &[Setting], typed: &dyn Fn(&str) -> bool) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for Setting { name, value, from } in settings {
+        if typed(&format!("--{name}")) || (name.starts_with("draft-") && typed("--draft")) { continue; }
+        if from != "automatic" { SOURCES.lock().unwrap().push((name.clone(), from.clone())); }
+        if SWITCHES.contains(&name.as_str()) {
+            match value.as_str() { "true" | "yes" => out.push(format!("--{name}")), "false" | "no" => {} _ => return Err(format!("--{name} is yes or no, not `{value}`")) }
+            continue;
+        }
+        out.extend([format!("--{name}"), value.clone()]);
+    }
+    Ok(out)
+}
+
+/// What a new file begins with.
+const START: &str = "\
+# Rattlesnake's settings. A line without # counts. Everything else is chosen automatically.
+# `config show` tells what is used, and why. `config names` lists all settings.
+
+# long: the longest chats that fit (automatic).  fast: 65536 tokens, reads long prompts faster.
+# small: 32768 tokens, no drafter, 1 GiB for earlier chats.
+# use = long
+
+# Where models are, beside the folder of Hugging Face.
+# models-folder = ~/models
+
+# Keep chats after a restart. They are stored unencrypted.
+# keep-chats = no
+
+# port = 8080
+
+# What follows the name of a model counts only for that one:
+# [qwen4]
+# temp = 0.7
+";
+
+#[unconfined]
+fn write(text: &str) -> Result<String, String> {
+    let Some(path) = path() else { return Err(String::from("HOME isn't set, so there is no place for the settings")) };
+    if let Some((folder, _)) = path.rsplit_once('/') { std::fs::create_dir_all(folder).map_err(|error| format!("{folder} can't be made: {error}"))?; }
+    // Beside it first, so that a full disk can't leave half a file. A link to another place stays one.
+    let place = std::fs::canonicalize(&path).map_or(path.clone(), |own| own.display().to_string());
+    let new = format!("{place}.new");
+    std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, &place)).map_err(|error| format!("{path} can't be written: {error}"))?;
+    Ok(path)
+}
+
+/// `config ...`. `checks` ends the program with a message if some flags are wrong.
+#[unconfined]
+pub fn command(words: &[String], checks: &dyn Fn(&[String])) -> Result<String, String> {
+    let words: Vec<&str> = words.iter().map(|own| own.as_str()).collect();
+    let is_model = |own: &Own, name: &str| by_name(name).is_some() || own.models.iter().any(|one| one.0 == name);
+    match words[..] {
+        ["path"] => Ok(path().unwrap_or_default()),
+        ["names"] => Ok(names().iter().map(|name| OWN.iter().find(|own| own.0 == *name).map_or(format!("{name}\n"), |own| format!("{name:<24}{}\n", own.1))).collect::<String>() + "\nThose without a text are flags too: `--help` explains them.\n"),
+        ["edit"] => {
+            let is_new = text()?.is_empty();
+            if is_new { write(START)?; }
+            Ok(format!("The settings are in {}. Any editor can change them, and `config check` says whether all is right.", path().unwrap_or_default()))
+        }
+        ["check"] => {
+            let own = read()?;
+            for (name, known) in models(&own) { checks(&flags(&layered(&own, &name, known, "", true)?, &|_| false)?); }
+            Ok(String::from("the settings are fine"))
+        }
+        [] | ["show"] | ["show", _] => {
+            let own = read()?;
+            let wanted = words.get(1).copied();
+            if let Some(name) = wanted { if !is_model(&own, name) { return Err(format!("there is no model \"{name}\". `list` shows the models")); } }
+            let mut out = String::new();
+            for (name, known) in models(&own) {
+                if wanted.is_some_and(|own| own != name && by_name(own).map(|own| own.name) != known.map(|own| own.name)) { continue; }
+                out.push_str(&format!("[{name}]\n"));
+                let path = own_model(&own, &name).or_else(|| known.and_then(|known| aids::catalog::versions(known, &aids::catalog::folders(common(&own, "models-folder").as_deref())).into_iter().next()).map(|own| own.path)).unwrap_or_default();
+                for one in layered(&own, &name, known, &path, true)? {
+                    let value = match one.value.strip_prefix("most:") { Some(most) => format!("{most}, or what fits"), None => one.value };
+                    let value = if value.len() > 40 { format!("...{}", value.chars().skip(value.chars().count() - 36).collect::<String>()) } else { value };
+                    out.push_str(&format!("  {:<22}{value:<42}{}\n", one.name, one.from));
+                }
+                out.push('\n');
+            }
+            out.push_str(&format!("The settings file: {}{}\n", path_shown(), if text()?.is_empty() { " (not there yet. `config set NAME VALUE` makes it)" } else { "" }));
+            Ok(out)
+        }
+        ["set", ref rest @ ..] | ["reset", ref rest @ ..] if (1..=3).contains(&rest.len()) => {
+            let own = read()?;
+            let sets = words[0] == "set";
+            let (model, rest) = if is_model(&own, rest[0]) { (Some(rest[0]), &rest[1..]) } else { (None, rest) };
+            let (name, value) = match (sets, rest) {
+                (true, [name, value]) => (name.trim_start_matches('-'), Some(*value)),
+                (false, [name]) => (name.trim_start_matches('-'), None),
+                _ => return Err(format!("it is `config {} [MODEL] NAME{}`", words[0], if sets { " VALUE" } else { "" })),
+            };
+            if !names().contains(&name) { return Err(unknown(name)); }
+            let known = model.and_then(by_name);
+            let model = model.map(|own_name| section(&own, own_name, known).map_or(known.map_or(own_name, |known| known.name), |one| one.0.as_str()));
+            let before = text()?;
+            let after = changed(if before.is_empty() { START } else { &before }, model, name, value);
+            // Nothing is written that a start would refuse.
+            let new = understood(&after)?;
+            for (name, known) in models(&new) {
+                let flags = flags(&layered(&new, &name, known, "", true).map_err(|error| String::from(error.split(" (settings file").next().unwrap_or("")))?, &|_| false)?;
+                // The line isn't in the file yet, so no message shall name it.
+                SOURCES.lock().unwrap().clear();
+                checks(&flags);
+            }
+            let path = write(&after)?;
+            Ok(match value {
+                Some(value) => format!("{name} is {value}{} from the next start on. It is in {path}", model.map_or(String::new(), |own| format!(" for {own}"))),
+                None => format!("{name} is chosen automatically again{}", model.map_or(String::new(), |own| format!(" for {own}"))),
+            })
+        }
+        _ => Err(String::from("`config` takes show [MODEL], set [MODEL] NAME VALUE, reset [MODEL] NAME, names, check, edit or path")),
+    }
+}
+
+fn path_shown() -> String { path().unwrap_or_else(|| String::from("none, since HOME isn't set")) }
+
+/// All models that can have settings: those that are known, and the user's own.
+pub fn models(own: &Own) -> Vec<(String, Option<&'static Known>)> {
+    let mut out: Vec<(String, Option<&'static Known>)> = aids::catalog::KNOWN.iter().map(|known| (String::from(known.name), Some(known))).collect();
+    out.extend(own.models.iter().filter(|one| by_name(&one.0).is_none()).map(|one| (one.0.clone(), None)));
+    out
+}
