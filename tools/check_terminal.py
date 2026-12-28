@@ -4,7 +4,7 @@ program without a server: a conversation, prompts from a file and a pipe, stop t
 import fcntl, http.server, json, os, pty, re, select, signal, struct, subprocess, sys, tempfile, termios, threading, time, unicodedata
 # A shell that starts this with `&` has Ctrl+C ignored, and the programs below would inherit that.
 signal.signal(signal.SIGINT, signal.default_int_handler)
-bad = 0; program = sys.argv[1:2] + ['-m'] + sys.argv[2:]; asked = []; PROMPT = b'\n> '; UP, DOWN, RIGHT, LEFT = (b'\x1b[' + x for x in (b'A', b'B', b'C', b'D'))
+bad = 0; program = sys.argv[1:2] + ['-m'] + sys.argv[2:]; asked = []; loads = []; PROMPT = b'\n> '; UP, DOWN, RIGHT, LEFT = (b'\x1b[' + x for x in (b'A', b'B', b'C', b'D'))
 def check(name, ok, seen=''):
     global bad; bad += not ok; print(('ok     ' if ok else 'FAILED ') + name + ('' if ok else f': {str(seen)[-900:]}'), flush=True)
 def run(args, given=''):
@@ -48,13 +48,16 @@ def screen(data, columns, lines):
 class Fake(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_): pass
     def give(self, status, body): self.send_response(status); self.end_headers(); self.wfile.write(json.dumps(body).encode())
-    def do_GET(self): self.give(*((200, dict(data=[dict(id='made-up')])) if self.headers.get('Authorization') in (None, 'Bearer right') else (401, dict(error=dict(message='wrong key')))))
+    def do_GET(self):
+        if self.path == '/numbers': return self.give(200, dict(model='made-up', state='loading' if loads else 'ready'))
+        self.give(*((200, dict(data=[dict(id='made-up')])) if self.headers.get('Authorization') in (None, 'Bearer right') else (401, dict(error=dict(message='wrong key')))))
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length']))); asked.append(body); text = body['messages'][-1]['content']
         if text == 'fail': return self.give(400, dict(error=dict(message='no \x1b[31m luck')))
         self.send_response(200); self.end_headers()
         def say(end=None, **delta): self.wfile.write(b'data: ' + json.dumps(dict(choices=[dict(delta=delta, finish_reason=end)])).encode() + b'\n\n'); self.wfile.flush()
         try:
+            if text == 'load': loads.append(1); time.sleep(3); loads.clear(); time.sleep(1.5)
             say(role='assistant', content='')
             if text == 'numbers':
                 for own in (dict(total=31200, cache=300, processed=10600, time_ms=4000), dict(total=31200, cache=300, processed=31200, time_ms=14000)): self.wfile.write(b'data: ' + json.dumps(dict(choices=[dict(delta={}, finish_reason=None)], prompt_progress=own)).encode() + b'\n\n'); self.wfile.flush(); time.sleep(.1)
@@ -96,10 +99,13 @@ code, seen, same = lines([(PROMPT, b'half a line'), (b'line', lambda p: p.send_s
 code, seen, same = lines([(PROMPT, b'plain\r'), (PROMPT, b'\x04')], TERM='dumb'); check('a terminal that knows no marks gets plain lines', code == 0 and questions() == ['plain'] and b'\x1b[J' not in seen, (code, asked, seen))
 # The commands.
 code, seen, same = lines([(PROMPT, b'numbers\r'), (PROMPT, b'/set numbers off\r'), (PROMPT, b'numbers\r'), (PROMPT, b'/stats\r'), (PROMPT, b'\x04')])
-line = '412 tokens   82 tokens/s   first word 14 s   under 1% known   drafts 71% right   chat 12% full'.encode()
-check('how far the prompt is read, the numbers of an answer, and why it was slow', code == 0 and same and seen.count(line) == 1 and '10,600 of 31,200 tokens   8.0 s left'.encode() in seen and b'31,200 of 31,200' not in seen
-    and seen.count(b'Slow \xe2\x90\x9b[31m start.') == 2 and b'230 tokens in 2.8 s' in seen and bodies()[0]['return_progress'] and re.search(rb'left\x1b\[0m\r\x1b\[K\x1b\[2mhm', seen), (code, same, seen))
+line, second = b'read 30,900 tokens in 14 s, 2,191 tokens/s   under 1% known   first word 14 s', b'wrote 412 tokens in 5.0 s, 82 tokens/s   drafts 71% right   total 19 s   chat 12% full'
+check('how far the prompt is read, the numbers of an answer, and why it was slow', code == 0 and same and seen.count(line) == seen.count(second) == 1 and b'10,600 of 31,200 tokens   8.0 s left   2,575 tokens/s' in seen and b'   34%   ' not in seen and b'  33%   ' in seen and b'31,200 of 31,200' not in seen
+    and seen.count(b'Slow \xe2\x90\x9b[31m start.') == 2 and b'230 tokens in 2.8 s' in seen and bodies()[0]['return_progress'] and re.search(rb'tokens/s\x1b\[0m\x1b\[K\r\x1b\[K\x1b\[2mhm', seen), (code, same, seen))
 code, seen, same = lines([(PROMPT, b'numbers\r'), (PROMPT, b'\x04')], NO_COLOR='1'); check('no colors if they are not wanted', code == 0 and line in seen and b'\x1b[2m' not in seen and b'left' not in seen, (code, seen))
+code, seen, same = lines([(PROMPT, b'load\r'), (PROMPT, b'slow\r'), (b'tick9', b'\x03'), (PROMPT, b'\x04')])
+check('a server that loads the model first, and times without its numbers', code == 0 and same and re.search(rb'Loading the model  .*Waiting  .*model loaded in [2-4]\.\d s   first word [0-3]\.\d s', seen, re.S) and len(re.findall(rb'total \d\.\d s', seen)) == 2 and b'Loading' not in seen.split(b'> slow')[-1], (code, same, seen))
+code, seen, same = lines([(PROMPT, b'numbers\r'), (PROMPT, b'\x04')], columns=40); check('a narrow window: the bar stays in its line', code == 0 and all(len(re.sub(r'\x1b\[[\d;?]*[A-Za-z]', '', own)) < 40 for own in seen.decode().split('\r') if 'Reading' in own), seen)
 with tempfile.TemporaryDirectory() as folder:
     note, picture = f'{folder}/my note.txt', f'{folder}/p.png'; open(note, 'w').write('17 marbles'); open(picture, 'wb').write(b'\x89PNG\r\n\x1a\nab'); open(f'{folder}/raw', 'wb').write(b'\xff\x00\xfe')
     code, seen, same = lines([(PROMPT, b'/fi\t' + folder.encode() + b'/my\thow many?\r'), (PROMPT, b'/file ' + folder.encode() + b'/raw\r'), (PROMPT, b'/image ' + folder.encode() + b'/p\t\r'), (PROMPT, b'/image ' + note.encode() + b'\r'), (PROMPT, b'see\r'),
