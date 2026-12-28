@@ -29,13 +29,29 @@ The program is `bazel-bin/app/rattlenode`. The build fails if a proof does.
 rattlenode list                                       # the models it knows, and where they are
 rattlenode run qwen4                                  # talk with a model
 rattlenode run qwen4 "Name three rivers in Germany."  # one answer
-rattlenode serve qwen4                                # for apps, on http://127.0.0.1:8080/v1
+rattlenode serve qwen4                                # for the browser, http://127.0.0.1:8080, and for apps, http://127.0.0.1:8080/v1
+rattlenode status                                     # what runs, how fast, and the memory it takes
+rattlenode stop                                       # ends it, and gives the cards back
 ```
+`rattlenode help` shows the most important, `rattlenode help draft` what has to do with a word, and `rattlenode help all` everything.
+
 The models are `qwen4`, `muse-glimmer` and `nemochonk`, or the path of a file. `run` and `serve` choose the best settings for a model that they know: the longest chat that fits (up to 262,144 tokens, 163,840 with
 Muse Glimmer), its drafter, threads, and RAM for earlier chats. A flag behind it wins: `rattlenode run qwen4 --temp 0 --ctx-size 65536`. With `--image FILE`, the model's picture part is found by itself.
 Models are looked for in Hugging Face's folder (`~/.cache/huggingface/hub`, `HF_HOME`, `HF_HUB_CACHE`) and in one of your own: `rattlenode config set models-folder FOLDER`. `rattlenode info qwen4` describes one.
 
-With `-m`, nothing is chosen by itself:
+**Settings that stay** are in `~/.config/rattlesnake/settings.ini`, which any editor can change, or `config`:
+```sh
+rattlenode config                                     # all settings, and where each comes from
+rattlenode config set port 8081                       # for all models, from the next start on
+rattlenode config set qwen4 temp 0.7                  # for one model
+rattlenode config set pictures yes                    # models see pictures, if their mmproj file lies beside them
+rattlenode config set use fast                        # long (automatic), fast (65,536 tokens, reads faster) or small (32,768 tokens, no drafter)
+rattlenode config reset qwen4 temp                    # automatic again
+```
+`config names` lists all of them. A flag counts more than an environment variable such as `RATTLESNAKE_PORT`, that more than the model's part of the file, and that more than its first lines.
+A wrong name or value is refused before it is written, and one that was typed into the file is told with its line.
+
+With `-m`, nothing is chosen by itself, and the settings file isn't read:
 ```sh
 rattlenode -m MODEL-00001-of-00002.gguf -p "Name three rivers in Germany."
 rattlenode -m MODEL-00001-of-00002.gguf -p "What does this do?" -f program.py
@@ -172,7 +188,7 @@ in between. Nothing has to be switched on. Without `--cache-disk` it stays in RA
 
 ## Server
 It listens on `http://127.0.0.1:8080`, only for programs on this computer. With `--api-key-file F`, clients also have to send one of the keys in that file (one a line), as
-`Authorization: Bearer KEY` or `X-Api-Key: KEY`. Only `/health` and the live page stay open, and the page shows nothing without the key. The key in `RATTLENODE_API_KEY` counts too.
+`Authorization: Bearer KEY` or `X-Api-Key: KEY`. Only `/health` and the page stay open, and the page shows nothing without the key. The key in `RATTLENODE_API_KEY` counts too.
 
 | Path | |
 |---|---|
@@ -191,7 +207,7 @@ It listens on `http://127.0.0.1:8080`, only for programs on this computer. With 
 | `POST /v1/chat/completions/control` | `{"action": "reasoning_end", "id": ID}` ends the thoughts of a running answer |
 | `POST /apply-template`, `GET /props`, `/slots` | The finished prompt, facts about the server with the chat template and what it can do (`chat_template_caps`), and the running requests |
 | `GET /v1/models`, `/health`, `/metrics` | The models with the length of a text (`context_length`), and `/metrics` in Prometheus' form |
-| `GET /`, `/page` | A page to look at in a browser, see below |
+| `GET /`, `/page` | The page for the browser: chat, status, and how to connect apps |
 | `GET /numbers`, `/experts` | What that page shows, as JSON |
 | `GET /openapi.json` | All paths and the fields of requests, in OpenAPI's form |
 
@@ -315,8 +331,14 @@ curl http://127.0.0.1:8080/api/chat -d '{"model": "qwen", "messages": [{"role": 
 Model files can't be pulled, made or deleted through it (status 501).
 
 ### Watching it
-Open `http://127.0.0.1:8080/` in a browser. The page shows what the server does now, the speeds of the last five minutes, waiting requests, memory, load, heat and power of each card, and
-how often each block found its experts on a card. It never shows prompts or answers. If the server has a key, the page asks for it and forgets it when you close it.
+Open `http://127.0.0.1:8080/` in a browser.
+- **Chat:** answers as they are written, thoughts folded, tables and code with "Copy", text files and pictures, editing a question, branches, and the numbers of each answer. An answer goes on while the page is
+  reloaded. Chats stay in this browser, unencrypted. Those begun with "Temporary" are never stored.
+- **Status:** what the server does now, the speeds of the last five minutes, waiting requests, memory, load, heat and power of each card. It never shows prompts or answers.
+- **Connect:** the address, the model's name and ready texts for apps.
+
+If the server has a key, the page asks for it and forgets it when you close or reload it. `rattlenode status` shows the same numbers in the terminal, with `--json` for programs, and `rattlenode logs --follow` the log
+of a server that was started with `serve NAME`.
 - `--log-level error|warn|info|debug` chooses what is told (default `info`). `--log-file FILE` writes the same lines to a file, with the time. After 16 MiB it is renamed to `FILE.1`.
 - `--log-prompts FILE` writes a line of JSON for each request: its prompt and answer, when it came (`came`, seconds since 1970), how long it waited, read and wrote
   (`waited_ms`, `reading_ms`, `writing_ms`), its counts of tokens (`prompt_tokens`, `known_tokens`, `answer_tokens`), and under `request` the address and body that were sent,
@@ -357,3 +379,6 @@ Since 2026-12-27, NemoChonk writes about 10% faster (52 instead of 47 tokens a s
 ## Files
 `engine/` has the parts, `app/` the program, `tests/` and `tools/` the checks, `PROGRESS.md` the results of each milestone, and `AGENTS.md` the AI workflow and documentation rules.
 `PROJECT.md` says what is done and what is left.
+
+## License
+Apache-2.0 (`LICENSE`). Work of others: `THIRD_PARTY_NOTICES.md`.

@@ -29,6 +29,35 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// What a newcomer needs. `help all` has the rest.
+const SHORT: &str = "\
+Rattlesnake runs language models on this computer.
+
+  rattlenode run qwen4                 talk with a model in the terminal
+  rattlenode run qwen4 \"QUESTION\"      answer one question
+  rattlenode serve qwen4               serve it for the browser and for apps, at http://127.0.0.1:8080
+  rattlenode list                      the models, and where they are
+
+  rattlenode status                    what runs, how fast, and the memory it takes
+  rattlenode stop                      end it, and give the cards back
+  rattlenode logs                      what the server told
+  rattlenode config                    the settings, and where each comes from
+  rattlenode config set NAME VALUE     change one for all later starts
+  rattlenode setup claude-code         the settings with which an app uses the server
+  rattlenode doctor                    is this computer ready?
+
+Often used after run and serve:
+  --ctx-size 65536      a shorter chat, which leaves more room on the cards
+  --think low           less thinking: off, low, medium, high or max
+  --temp 0.7            how free the choice of words is
+  --port 8081           another address for the server
+  --image FILE          a picture for the first question
+  --mmproj auto         a server that can see pictures
+
+  rattlenode help WORD  explains what has to do with a word, such as: help draft
+  rattlenode help all   explains every command and option
+";
+
 const HELP: &str = "\
 rattlenode run MODEL [\"QUESTION\"] [options]      talks with you, or answers one question. MODEL is qwen4, muse-glimmer, nemochonk or a file
 rattlenode serve MODEL [options]                 serves on this computer, for apps and coding programs. Both choose the best settings for a model
@@ -45,6 +74,7 @@ rattlenode -m MODEL.gguf -p PROMPT [options]     answers one prompt, and chooses
 rattlenode -m MODEL.gguf --chat [options]        talks with you in the terminal
 rattlenode -m MODEL.gguf --serve [options]       serves on this computer
 rattlenode --models FILE [options]               serves several models, one at a time
+rattlenode help [WORD]                           the most important, what has to do with a word, or with `help all` this text
 rattlenode doctor [MODEL.gguf]                   checks whether this computer is ready
 rattlenode cards                                 lists the graphics cards
 rattlenode model MODEL.gguf                      describes a model file
@@ -296,7 +326,7 @@ pub fn flags() -> Vec<&'static str> {
 fn unknown(name: &str) -> String {
     match aids::nearest(name, &flags()) {
         Some(own) if own != name => format!("{name} isn't known. Did you mean {own}?"),
-        _ => format!("{name} isn't known. See --help"),
+        _ => format!("{name} isn't known. `help all` lists all options"),
     }
 }
 
@@ -312,7 +342,7 @@ fn options(words: &[String]) -> Options {
     while let Some(name) = args.next() {
         match name.as_str() {
             "-h" | "--help" => {
-                print!("{HELP}");
+                print!("{SHORT}");
                 std::process::exit(0)
             }
             "--raw" => { out.raw = true; continue; }
@@ -426,7 +456,7 @@ fn options(words: &[String]) -> Options {
         return out;
     }
     if out.unload_after.is_some() { stop("--unload-after only goes with --models"); }
-    if out.model.is_empty() { stop("which model? See --help"); }
+    if out.model.is_empty() { stop("which model? `run qwen4` starts one, and `list` shows them"); }
     if let Some(path) = file {
         let Ok(text) = std::fs::read_to_string(&path) else { stop(&format!("{path} can't be read as text")) };
         out.prompt = Some(match out.prompt.take() { Some(first) => format!("{first}\n\n{text}"), None => text });
@@ -606,7 +636,25 @@ fn set_up(words: &[String]) -> Result<String, String> {
     aids::setup(tool, address, model, has_key, context)
 }
 
-const WORDS: [&str; 20] = ["status", "ps", "stop", "logs", "config", "run", "serve", "list", "info", "doctor", "cards", "model", "check", "completion", "setup", "chat", "service", "version", "ls", "show"];
+const WORDS: [&str; 21] = ["help", "status", "ps", "stop", "logs", "config", "run", "serve", "list", "info", "doctor", "cards", "model", "check", "completion", "setup", "chat", "service", "version", "ls", "show"];
+
+/// The parts of the long help that have to do with a word.
+fn help(word: &str) -> Result<String, String> {
+    if word == "all" { return Ok(String::from(HELP)); }
+    let word = word.trim_start_matches('-').to_lowercase();
+    let mut parts: Vec<String> = Vec::new();
+    for line in HELP.lines() {
+        let room = line.len() - line.trim_start().len();
+        // A line that begins far to the right goes on with the one above.
+        match parts.last_mut() { Some(own) if room > 8 => { own.push('\n'); own.push_str(line); } _ => parts.push(String::from(line)) }
+    }
+    let has = |text: &str| text.to_lowercase().contains(&word);
+    // Where the word is the name of something, all that only mentions it is left out.
+    let named: Vec<&String> = parts.iter().filter(|own| has(own.trim_start().split("  ").next().unwrap_or(""))).collect();
+    let found = if named.is_empty() { parts.iter().filter(|own| has(own)).collect() } else { named };
+    if word.is_empty() || found.is_empty() { return Err(format!("the help says nothing about \"{word}\". `help all` has all of it")); }
+    Ok(found.into_iter().map(|own| own.as_str()).collect::<Vec<&str>>().join("\n") + "\n")
+}
 
 /// The words that can stand first. They need no model in memory, and all but `chat` only print something.
 #[unconfined]
@@ -623,6 +671,7 @@ fn aid(words: &[String]) {
         "model" => aids::model(&aids::shards(&one("a model file"))),
         "check" => aids::check_weights(&aids::shards(&one("a model file")), |line| eprintln!("{line}")),
         "completion" => aids::completion(&one("bash, zsh or fish"), HELP),
+        "help" => match words { [_] => Ok(String::from(SHORT)), [_, own] => help(own), _ => Err(String::from("`help` takes one word")) },
         "setup" => set_up(&words[1..]),
         "status" | "ps" | "stop" | "logs" => servers::command(words),
         "config" => config::command(&words[1..], &|flags| {
@@ -635,7 +684,7 @@ fn aid(words: &[String]) {
             Ok(program) => aids::service(&program.to_string_lossy(), &words[1..]),
             Err(error) => Err(format!("the program's own path isn't known: {error}")),
         },
-        "doctor" | "cards" => Err(format!("`{first}` doesn't take that. See --help")),
+        "doctor" | "cards" => Err(format!("`{first}` doesn't take that. `help all` explains it")),
         other if other.starts_with('-') => return,
         other => stop(&match aids::nearest(other, &WORDS) {
             Some(own) => format!("unknown command \"{other}\". Did you mean {own}?"),
@@ -657,6 +706,7 @@ fn main() {
         Some("run" | "serve") if !words[1..].iter().any(|own| own == "-h" || own == "--help") => match start::start(&words) { Ok(own) => own.flags, Err(error) => stop(&error) },
         Some("run" | "serve") => vec![String::from("--help")],
         Some("-V" | "--version") => vec![String::from("version")],
+        None => vec![String::from("help")],
         _ => words,
     };
     aid(&words);

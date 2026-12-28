@@ -164,10 +164,10 @@ All present flags, `cards`, `model`, `check`, `setup`, `chat`, `service`, the `r
 |---|---|---|---|---|---|---|
 | 2.1 **done** | `run qwen4`, `serve qwen4`, `list`, `info` | Refused as unknown (ran) | A catalog in `engine/aids`: three models, files, sizes, checksums, license, defaults. Picture files are in the same Hugging Face folders (`mmproj-*.gguf`). Finds files in the Hugging Face folder, own folder and by path | medium, P, 1.5 | low | All three start by name, and a file by path |
 | 2.2 **done** | Best speed without settings | Defaults only in `run-*.sh` | Options know "not set" (`main.rt:138-400`). Values by model, context by what fits | medium, P, 2.1 | medium: touches all flags | `--show-plan` by name equals that of the scripts on this PC. A small RAM limit gives a smaller context |
-| 2.3 | One settings file | Only `--models FILE` | Extend `engine/router/src/settings.rt`. `config` commands | medium, P, 2.2 | low | Each source wins in the right order, and a wrong line is named |
-| 2.4 | `status`, `stop`, `logs`, `--version` | None. Version is a fixed "1.0" (`main.rt:447`) | A file with the process number, a signal, version with commit and date | small, P | must never end a foreign process | Start, status, stop, twice |
-| 2.5 | Short help and "did you mean" | One text of about 110 lines | Topics. The shell completions are made from this text, so test them | small, P | low | Completion tests, five typing mistakes |
-| 2.6 | It says what it is doing | Nothing on the screen while loading (read) | Progress for loading and long prompts | small, P | low | Nothing silent for over 2 s |
+| 2.3 **done** | One settings file | Only `--models FILE` | Extend `engine/router/src/settings.rt`. `config` commands | medium, P, 2.2 | low | Each source wins in the right order, and a wrong line is named |
+| 2.4 **done** | `status`, `stop`, `logs`, `--version` | None. Version is a fixed "1.0" (`main.rt:447`) | A file with the process number, a signal, version with commit and date | small, P | must never end a foreign process | Start, status, stop, twice |
+| 2.5 **done** | Short help and "did you mean" | One text of about 110 lines | Topics. The shell completions are made from this text, so test them | small, P | low | Completion tests, five typing mistakes |
+| 2.6 **done** | It says what it is doing | Nothing on the screen while loading (read) | Progress for loading and long prompts | small, P | low | Nothing silent for over 2 s |
 | 2.7 | `serve` with all models, loaded on request, and `unload-after` for one model | The router exists, but NemoChonk never ran in it | `serve` always goes through it. The website's settings need this | medium, P, 2.3 | a second program in between | `check_models.py` with all three |
 
 ### Stage 3: download and first start (must)

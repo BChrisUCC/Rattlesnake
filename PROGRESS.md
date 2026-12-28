@@ -145,7 +145,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - `tools/settings.py` for each model: batch size, threads and draft length. Another batch size for Qwen4 needs its accuracy check, as its top token is at 99.02%.
 - Short requests before a long one: whether any wait shows in daily use (`rattlenode_wait_seconds`). Round 8 of the feature plan, several answers at once, only if it does.
 
-**Being built on `release-2026-12-27`:** the settings tab and the statistics of the web page, `status`, `stop` and `logs`. After that stage 3 (`pull`, first start) and stage 4 (package, guides) of `docs/RELEASE_PLAN.md`.
+**Being built on `release-2026-12-27`:** the settings tab and the statistics of the web page. After that stage 3 (`pull`, first start) and stage 4 (package, guides) of `docs/RELEASE_PLAN.md`.
 
 **Open, for the owner to decide:** merging `release-2026-12-27` and `ahead-default-2026-12-27`, whether `RATTLE_FOLLOW` and `RATTLE_SHARED_DRAW` become the default, and whether `PROMPT.md` takes up the features that were built after v1.0 on the owner's word.
 
@@ -1184,4 +1184,6 @@ Branch `release-2026-12-27` on top of `main` at `cf76c09`, local. The owner acce
 - **Checks:** `check_page.py` 110 ok, `check_settings.py` 30, `check_terminal.py` 29 (and with Qwen4 before the settings file), `check_watch.py` without a model 21, `check_watch_parts.py` 39, `check_router.py`, `check_openapi.py`, `check_docs.py`: all exit 0. `check_server.py` with Qwen4 and `--draft model`: all pass, before the web page was merged.
 - **Speed:** `TOKENS=128 tools/speed.sh qwen4`, `main` and this branch in turns, two runs each over the same six texts: writing 77.9 and 81.1 against 81.4 and 80.4 tok/s, reading 522 and 540 against 538 and 539, the same 82.89% of the experts on the cards, no swap. No math was changed, so the accuracy gates were not run again.
 - **Learned:** a check started with `&` in a shell has Ctrl+C ignored, and so have its programs (`check_terminal.py` resets it now). `--remote_upload_local_results=false` doesn't keep Bazel from writing into `--disk_cache`: that filled `/home`. Building with `--output_base` on another disk and `--disk_cache=` avoids it.
+- **Servers:** `status`, `stop` and `logs` (`app/src/servers.rt`, `watch/shim/others.c`). `check_servers.py bazel-bin/app/rattlenode qwen4`: all ok, with a real server. A foreign program with the same number is left alone.
+- **Short help:** `help`, `help WORD`, `help all`. The shell completions still come from the long text.
 - **Not checked:** the apps themselves (Unsloth, Jan, Zed, Open WebUI) against this build, a real card without kernels, browsers other than Chromium.

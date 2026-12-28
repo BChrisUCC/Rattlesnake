@@ -41,9 +41,9 @@ All settled as recommended (owner, 2026-12-27).
 ### 2. Loading, numbers and reports
 | # | What you get | Today | Use | Size | When |
 |---|---|---|---|---|---|
-| 2.1 | **Loading screen**: what is read, how far, where the model goes | Silent until it is loaded, then a table in bytes with up to 11 digits | 5 | medium: each of the three models has to tell how far it is | R |
+| 2.1 **done** | **Loading screen**: what is read, how far, where the model goes | Silent until it is loaded, then a table in bytes with up to 11 digits | 5 | medium: each of the three models has to tell how far it is | R |
 | 2.2 | **"Why was that slow?"** in one line of words | The facts exist: waited, read again, room for experts, swap | 5 | small to medium | R |
-| 2.3 | `status`: model, address, memory on cards and in RAM, chats, speed now | `/numbers` has it all, no command shows it | 4 | small | R (is 2.4 in the release plan) |
+| 2.3 **done** | `status`: model, address, memory on cards and in RAM, chats, speed now | `/numbers` has it all, no command shows it | 4 | small | R (is 2.4 in the release plan) |
 | 2.4 | `top`: the same live, with curves, in the terminal | Only the page in the browser | 3 | small to medium | U |
 | 2.5 | `stats`: today, week, all time, by model, records, time saved by known text | 5 minutes of history, lost at the end | 5 | medium | R |
 | 2.6 | `bench MODEL`: three text lengths, three runs, and a comparison with the last time | `--bench` needs files with token numbers. `tools/report.sh` does it for the owner | 4 | medium | U |
@@ -69,10 +69,10 @@ The design, with a clickable version, is in [WEB_DESIGN.md](WEB_DESIGN.md).
 
 | # | What you get | Today | Use | Size | When |
 |---|---|---|---|---|---|
-| 4.1 | **Basic page**: answers as they are written, stop, thoughts folded, code blocks with "copy", new chat, list of chats, edit and ask again, pictures and text files, level of thinking, system text, numbers under each answer | The live page shows only the server | 5 | medium to large, about 900 to 1,300 lines | R |
+| 4.1 **done** | **Basic page**: answers as they are written, stop, thoughts folded, code blocks with "copy", new chat, list of chats, edit and ask again, pictures and text files, level of thinking, system text, numbers under each answer | The live page shows only the server | 5 | medium to large, about 900 to 1,300 lines | R |
 | 4.2 | **Settings tab: every option of the server**, with search, plain explanations, today's value and where it comes from | None. Options are only flags, or lines in the file of `--models` | 5 | large | R |
-| 4.3 | An answer goes on if the page is reloaded | The server can do it: `/v1/responses` with `background`, and `starting_after` | 4 | small, with 4.1 | R |
-| 4.4 | "Connect an app" with address, model name and ready texts | None | 4 | small | R |
+| 4.3 **done** | An answer goes on if the page is reloaded | The server can do it: `/v1/responses` with `background`, and `starting_after` | 4 | small, with 4.1 | R |
+| 4.4 **done** | "Connect an app" with address, model name and ready texts | None | 4 | small | R |
 | 4.5 | Change the model on the page | `/models/load` exists with `--models` | 4 | small, comes with 4.2 | R |
 | 4.6 | Search, rename, export and import of chats | - | 3 | small | U |
 | 4.7 | **Statistics page** (asked for by the owner): use, speeds, waiting and its causes, energy, records, and whether a changed setting helped. See [WEB_DESIGN.md](WEB_DESIGN.md), section 4 | The live page has the last 5 minutes | 5 | medium | R |
@@ -159,8 +159,8 @@ Fits: 7.0 of 8.0 GB, 9.8 of 12.0 GB, 17 GB of RAM
 |---|---|---|---|
 | A (**done**, 2026-12-27) | 3.1, 3.2, 3.3, 3.4 | `engine/serve`, `engine/router` | nothing. 3.4: decision 7 |
 | B (**done**, 2026-12-27) | 1.1 to 1.5, 2.2 | `app/`, `engine/aids`, a new small crate | nothing |
-| C | 4.1, 4.3, 4.4 | `engine/watch` (own page) | decisions 6 and 11. The line of B |
-| D | 2.1, 2.3, 3.5, 3.6 | `app/`, `engine/cards`, `engine/aids` | after B, together with stage 2 of the release plan |
+| C (**done**, 2026-12-27) | 4.1, 4.3, 4.4 | `engine/watch` (own page) | decisions 6 and 11. The line of B |
+| D (2.1 and 2.3 **done**) | 2.1, 2.3, 3.5, 3.6 | `app/`, `engine/cards`, `engine/aids` | after B, together with stage 2 of the release plan |
 | F | 4.2, 4.5 | `engine/router`, `engine/watch`, `app/` | C, and the settings file (2.2, 2.3 of the release plan) |
 | G | 2.5, 2.7, 4.7 | `engine/serve`, `engine/watch`, `app/` | C and decision 11. 2.5 first, since numbers can only be shown from the day on which they are kept |
 | E | all marked U | - | after the release |

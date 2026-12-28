@@ -275,6 +275,9 @@ $PY tools/check_chat_nemochonk.py bazel-bin/tests/chat/turns NEMOCHONK_SHARD1   
 $PY tools/check_web.py bazel-bin/tests/web/web      # the readers of JSON and HTTP
 tools/capped.sh 4G python3 tools/check_router.py    # the server for several models, with programs that act as models (//tests/router/...), 8 s
 tools/capped.sh 4G python3 tools/check_watch_parts.py   # the log, crash reports and the cards' numbers, without a model (//tests/watch:parts)
+tools/capped.sh 6G python3 tools/check_page.py [--shots]           # the page in a headless Chromium, without a model (needs //tests/watch:parts)
+tools/capped.sh 6G python3 tools/check_settings.py bazel-bin/app/rattlenode   # models by name and the settings file, in a folder of its own, without a model
+tools/capped.sh 45G python3 tools/check_servers.py bazel-bin/app/rattlenode [NAME]   # status, stop and logs. With a name such as qwen4 also with a real server
 tools/check_openapi.py                              # is each path and request field of the code in engine/watch/src/openapi.json? Runs nothing
 tools/capped.sh 40G python3 tools/check_watch.py bazel-bin/app/rattlenode [MODEL [OPTIONS]]   # the live page, numbers, logs, waiting times, crash report. Without a model only a part, 2 s
 $PY tools/check_bad_models.py bazel-bin/app/rattlenode SHARD1 SHARD2 WORK_FOLDER   # damaged model files

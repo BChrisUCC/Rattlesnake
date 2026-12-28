@@ -60,8 +60,13 @@
   flags are used.
 - **Pictures:** they are read only with `--mmproj`, by the proved `engine/pictures`. They have to be in the request (base64): the server opens no address and no file for a client. At most 50 million pixels each,
   and 64 pictures or pairs of video frames in a request. A picture's tokens come from the SHA-256 of its pixels, so remembered text is never used for another picture.
-- **The live page** is one text in the program and names no other address. Its `Content-Security-Policy` allows only its own script and style, by a new random
-  number each time, and requests only to this server. It writes all it gets as text, never as HTML, and keeps the key only in its own memory. `/numbers` and `/experts` have no text of a request.
+- **Servers on this computer (`status`, `stop`, `logs`):** each server leaves a file in `~/.local/state/rattlenode/servers` (folder 0700, files 0600) with its number, address and model, and no key.
+  `stop` only signals a program that still has the number and the time of its beginning from that file, through a handle (`pidfd`), so a number that was given again hits nobody else.
+  `serve NAME` keeps its log beside it, without prompts, answers or keys.
+- **The settings file** (`~/.config/rattlesnake/settings.ini`) is the user's own, like a shell's: whoever can write it chooses how the program starts. Keys belong in a file of their own (`api-key-file`).
+- **The page** is one text in the program and names no other address. Its `Content-Security-Policy` allows only its own script and style, by a new random
+  number each time, and requests only to this server, and pictures only from the browser's own memory (`blob:`), for those that the user added. It writes all it gets as text, never as HTML, and keeps the key only in its own memory.
+  Chats are stored unencrypted in the browser (IndexedDB). Another program that later uses the same address and port could read them. Temporary chats are never stored. `/numbers` and `/experts` have no text of a request.
 - **Logs:** `--log-file` has no prompts, answers or keys. `--log-prompts` (off by default, with a warning at the start) has all prompts and answers as plain text. The server's own keys are
   replaced in it, but other secrets that somebody writes into a prompt aren't. Both files get mode 0600.
 - **The report of a crash** (mode 0600) has the flags without the texts among them, the names of the model files, the cards, the memory and the last 50 lines of the log. The message of a panic is cut before a
