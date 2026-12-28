@@ -1233,3 +1233,4 @@ Branch `release-2026-12-27`, with `release-stats-2026-12-27` and `release-settin
 - **Bars** (`app/src/bar.rt`) with percent, speed and time left: loading, reading a prompt, `pull` and its checksums, `check`. A piece that moves to and fro while a picture is looked at, or while `chat` waits for a server that loads the model first (it asks `/numbers` once a second).
 - **A single question that fails** says why now. Before, the program only ended with status 1.
 - **Checks:** `//tests/figures:check`, `//tests/aids:trial`, `check_terminal.py` without a model (31, three of them new or changed), `check_pull.py`: exit 0.
+- **With Qwen4 on both cards,** in a terminal: a talk, a text of 11,550 tokens, `/stats` and a single question. Bars and numbers came as described, the model was ready after 7.1 s. `check_terminal.py` with the model as well: all ok.
