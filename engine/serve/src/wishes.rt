@@ -10,7 +10,8 @@ use std::time::Duration;
 
 /// Fields that are read here, for the forms that have a conversation.
 const ASKED: &str = " messages system tools tool_choice parallel_tool_calls reasoning_effort thinking thinking_token_budget thinking_budget_tokens enable_thinking \
-    preserve_thinking close_thoughts note_repeats chat_template_kwargs thinking_sampling thinking_logprobs ";
+    preserve_thinking close_thoughts note_repeats chat_template_kwargs thinking_sampling thinking_logprobs \
+    continue_final_message add_generation_prompt ";
 /// And for all forms.
 const READ: &str = " model n temperature top_k top_p min_p repetition_penalty repeat_penalty presence_penalty frequency_penalty logit_bias logprobs top_logprobs seed stream \
     stream_options cache_prompt cache_salt cache_control prompt_cache_retention max_tokens max_completion_tokens stop response_format output_format output_config json_schema grammar guided_json guided_regex guided_choice \
@@ -202,6 +203,17 @@ pub fn wanted(body: &Value, speaker: &Speaker, banned: Vec<u32>, most: Option<u6
         .filter(|&time| time > 0).map(Duration::from_millis);
     out.time = float(body, "max_time", 0.001, 1e6)?.map(Duration::from_secs_f32);
     Ok(out)
+}
+
+/// Whether the two fields that vLLM and llama.cpp have for going on with the last answer fit the chat. An answer at the end is continued in any
+/// case, so together they only say so once more. `add_generation_prompt` is true if it is missing, unless the other one is there.
+pub fn check_continue(body: &Value, ends_with_answer: bool) -> Result<(), String> {
+    let continues = truth(body, "continue_final_message")?;
+    let begins = if field(body, "add_generation_prompt").is_some() { truth(body, "add_generation_prompt")? } else { !continues };
+    if continues && begins { return Err(String::from("`continue_final_message` and `add_generation_prompt` can't both be true: an answer is either continued or begun")); }
+    if continues && !ends_with_answer { return Err(String::from("`continue_final_message` needs a last message with the role `assistant`, which is the answer to continue")); }
+    if !continues && !begins { return Err(String::from("`add_generation_prompt: false` only goes with `continue_final_message: true` and an answer as the last message")); }
+    Ok(())
 }
 
 /// Whether the thoughts of earlier answers stay in the chat. `None` is what the model's own format does.
