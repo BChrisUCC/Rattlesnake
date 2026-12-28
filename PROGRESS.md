@@ -47,7 +47,7 @@ The project and its repository are called **Rattlesnake** (owner, 2026-12-20). T
 `/mnt/Models/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/`
 - `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (15,686,273,120 bytes, 14.61 GiB: all matrices Q4_K, norms F32)
 - Before: `Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf` (24.4430 GiB: Q8_0 13.86 GiB, Q6_K 10.49 GiB, Q5_K 0.07 GiB, F32 0.01 GiB, inventory in `docs/inventory/muse_glimmer_unsloth.txt`). It was on `/mnt/Stuff` and is in the home folder's trash since 2026-12-22. The engine still reads it.
-- `Muse-Glimmer-1.5-30B-NVFP4.gguf` lies there too. The engine reads it since 2026-12-28 (branch `formats-2026-12-28`): all matrices NVFP4, the token table Q8_0.
+- `Muse-Glimmer-1.5-30B-NVFP4.gguf` lies there too. The engine reads it since 2026-12-28 (`docs/FORMATS.md`): all matrices NVFP4, the token table Q8_0.
 - `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (1.7546 GiB, 81 tensors, arch `dflash` DFlash2 variant: Q4_K, BF16, F32; optional speculative draft)
 - `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` (3.5882 GiB, 810 tensors, arch `clip`; read with `--mmproj` since 2026-12-24)
 
@@ -122,7 +122,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-27 | NemoChonk's first card works on a hinted token beside the second card | On `capy-2026-12-27`, measured | 50.1 to 52.0 tok/s on new text, 48.7 to 58.8 on repeated text |
 | 2026-12-27 | NemoChonk skips zeros by default, Muse Glimmer's first card reads a token while the drafter works | **Done**, merged into `main` 2026-12-27 | NemoChonk 52.2 to 53.9 tok/s, Muse Glimmer with its drafter 32.0 to 33.5 |
 | 2026-12-27 | First release, stage 1 and first features: license, repairs, models by name, settings file, numbers under each answer, loading screen, web page | **Done**, merged into `main` 2026-12-27, checked with all three models, not merged | Qwen4 writes 80.4 to 81.4 tok/s, `main` 77.9 to 81.1 in the same runs |
-| 2026-12-28 | NVFP4, and Tensor Cores for Q6_K experts | On `formats-2026-12-28`, measured, not merged | Muse Glimmer in NVFP4 writes 23.5 tok/s (`UD-Q4_K_XL` 25.2) and passes the accuracy check. A Qwen4 file with Q6_K experts reads about 4% faster |
+| 2026-12-28 | NVFP4, and Tensor Cores for Q6_K experts | **Done**, merged into `main` 2026-12-28 | Muse Glimmer in NVFP4 writes 23.5 tok/s (`UD-Q4_K_XL` 25.2) and passes the accuracy check. A Qwen4 file with Q6_K experts reads about 4% faster |
 
 ## Open issues / blockers (2026-12-27)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -1238,7 +1238,7 @@ Branch `release-2026-12-27`, with `release-stats-2026-12-27` and `release-settin
 - **Merged into `main`** 2026-12-28, with the owner's yes, together with the other versions of the models.
 
 ### NVFP4, and Tensor Cores for Q6_K experts (2026-12-28)
-Asked for by the owner. Branch `formats-2026-12-28`, with local `main` (`23585f2`) merged in. Not merged into `main`, not pushed.
+Asked for by the owner. Branch `formats-2026-12-28`, with local `main` (`23585f2`) merged in. Merged into `main` 2026-12-28 with the owner's yes, not pushed.
 - **NVFP4** (GGUF type 40) is read on the processor and both cards. The scale of each matrix (`NAME.scale`) is carried in unused bits of its rows (`docs/FORMATS.md`). Refused with a clear message: NVFP4 without its scale, a scale on another format, matrices under 512 columns.
   FP8, MXFP8 and other unknown types are refused by name.
 - **Kernels:** one vector with 4 rows for each warp and the next loads ahead, 2 to 4 vectors with 8 rows, FP16 Tensor Cores (`halves.h`) for more on the 3060 Ti, tiles on the P100. The first version for one vector wrote 21.5 tok/s, 13% slower than `UD-Q4_K_XL`.
