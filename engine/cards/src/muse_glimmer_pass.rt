@@ -290,8 +290,7 @@ struct PinnedBlock {
 
 impl PinnedBlock {
     #[unconfined]
-    fn load(config: &Config, files: &Files, number: usize) -> Result<PinnedBlock, CardError> {
-        let staged = stage_gpu_block(config, files, number)?;
+    fn from_staged(staged: &StagedGpuBlock) -> Result<PinnedBlock, CardError> {
         let total: usize = staged.matrices.iter().map(|m| m.bytes.len().next_multiple_of(256)).sum();
         let mut bytes = Vec::with_capacity(total);
         let mut parts = Vec::with_capacity(8);
@@ -302,7 +301,12 @@ impl PinnedBlock {
         }
         let bytes = Arc::new(bytes);
         let pinned = Pinned::new(bytes.clone())?;
-        Ok(PinnedBlock { bytes, _pinned: pinned, parts, norms: staged.norms })
+        Ok(PinnedBlock { bytes, _pinned: pinned, parts, norms: staged.norms.clone() })
+    }
+
+    #[unconfined]
+    fn load(config: &Config, files: &Files, number: usize) -> Result<PinnedBlock, CardError> {
+        PinnedBlock::from_staged(&stage_gpu_block(config, files, number)?)
     }
 }
 
@@ -1607,10 +1611,10 @@ impl Engine for MuseGlimmer {
         let cpu_ids: Vec<usize> = places.iter().enumerate().filter(|(_, p)| p.device < 0).map(|(i, _)| i).collect();
         let (gpu0_n, gpu1_n, cpu_n) = (gpu0_ids.len(), gpu1_ids.len(), cpu_ids.len());
 
-        let load_gpu_pipelined = |dev: i32, ids: Vec<usize>| -> Result<(Vec<(usize, PlacedBlock)>, f64, f64, f64), CardError> {
+        let load_gpu_pipelined = |dev: i32, ids: Vec<usize>, keep: &[usize]| -> Result<(Vec<(usize, PlacedBlock)>, Vec<(usize, PinnedBlock)>, f64, f64, f64), CardError> {
             let t = Instant::now();
             if ids.is_empty() {
-                return Ok((Vec::new(), 0.0, 0.0, 0.0));
+                return Ok((Vec::new(), Vec::new(), 0.0, 0.0, 0.0));
             }
             let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(StagedGpuBlock, f64), CardError>>(2);
             let cfg_ref = &config;
@@ -1645,10 +1649,14 @@ impl Engine for MuseGlimmer {
                 }
                 drop(tx);
                 let mut out = Vec::new();
+                let mut kept = Vec::new();
                 let mut up_tot = 0.0f64;
                 while let Ok(staged) = rx.recv() {
                     let (staged, _) = staged?;
                     let num = staged.number;
+                    if keep.contains(&num) {
+                        kept.push((num, PinnedBlock::from_staged(&staged)?));
+                    }
                     let tu = Instant::now();
                     out.push((num, PlacedBlock::Gpu(GpuBlock::upload(cfg_ref, dev, staged)?)));
                     up_tot += tu.elapsed().as_secs_f64();
@@ -1657,18 +1665,24 @@ impl Engine for MuseGlimmer {
                 for h in handles {
                     st_max = st_max.max(h.join().unwrap());
                 }
-                Ok((out, t.elapsed().as_secs_f64(), st_max, up_tot))
+                Ok((out, kept, t.elapsed().as_secs_f64(), st_max, up_tot))
             })
         };
 
+        let fast_load = !std::env::var("RATTLE_FAST_LOAD").is_ok_and(|t| t == "0");
+        let want_pin: Vec<usize> = lent.iter().chain(&visiting).copied().collect();
+        let pin_from_gpu0: &[usize] = if fast_load { &want_pin } else { &[] };
+        let pin_from_gpu1: &[usize] = if fast_load { &want_pin } else { &[] };
+        // Only read blocks not already staged on GPU 0/1 (CPU blocks, or all when RATTLE_FAST_LOAD=0).
+        let pin_fallback: Vec<usize> = want_pin.iter().copied().filter(|id| !fast_load || (!gpu0_ids.contains(id) && !gpu1_ids.contains(id))).collect();
         let away = devices.iter().copied().find(|&device| device != drafts_on);
         let (r_gpu0, r_gpu1, r_other, r_cpu, r_pinned, r_head, r_drafter) = std::thread::scope(|s| {
             let cfg_ref = &config;
             let files_ref = &files;
             let hh = s.spawn(move || head_on.map(|dev| Head::load(files_ref, cfg_ref, dev, batch, vocabulary)).transpose());
             let hd = s.spawn(move || drafter.map(|files| Drafter::load(files, drafts_on, away, batch, shared.is_some())).transpose());
-            let h0 = s.spawn(|| load_gpu_pipelined(0, gpu0_ids));
-            let h1 = s.spawn(|| load_gpu_pipelined(1, gpu1_ids));
+            let h0 = s.spawn(|| load_gpu_pipelined(0, gpu0_ids, pin_from_gpu0));
+            let h1 = s.spawn(|| load_gpu_pipelined(1, gpu1_ids, pin_from_gpu1));
             let ho = s.spawn(move || -> Result<Vec<(usize, PlacedBlock)>, CardError> {
                 let mut out = Vec::with_capacity(other_gpu_ids.len());
                 for (num, dev) in other_gpu_ids {
@@ -1686,7 +1700,8 @@ impl Engine for MuseGlimmer {
                 Ok((out, t.elapsed().as_secs_f64()))
             });
             // Two threads for the blocks that a card fetches from RAM. Without them the processor does its blocks itself.
-            let (all, next) = (lent.iter().chain(&visiting).copied().collect::<Vec<usize>>(), std::sync::atomic::AtomicUsize::new(0));
+            let all = &pin_fallback;
+            let next = std::sync::atomic::AtomicUsize::new(0);
             let pinned = std::thread::scope(|inner| {
                 let one = || {
                     let mut out: Vec<(usize, PinnedBlock)> = Vec::new();
@@ -1701,8 +1716,8 @@ impl Engine for MuseGlimmer {
             });
             (h0.join().unwrap(), h1.join().unwrap(), ho.join().unwrap(), hc.join().unwrap(), pinned, hh.join().unwrap(), hd.join().unwrap())
         });
-        let (v0, t_gpu0, st0, up0) = r_gpu0?;
-        let (v1, t_gpu1, st1, up1) = r_gpu1?;
+        let (v0, p0, t_gpu0, st0, up0) = r_gpu0?;
+        let (v1, p1, t_gpu1, st1, up1) = r_gpu1?;
         let vo = r_other?;
         let head = r_head?;
         let drafter = r_drafter?;
@@ -1717,6 +1732,8 @@ impl Engine for MuseGlimmer {
         let guests = match (host, r_pinned) {
             (Some(host), (Ok(mut pinned), Ok(others))) if !lent.is_empty() => {
                 pinned.extend(others);
+                pinned.extend(p0);
+                pinned.extend(p1);
                 pinned.sort_by_key(|(number, _)| *number);
                 let (own, loaded) = pinned.into_iter().partition(|(number, _)| lent.contains(number));
                 Guests::new(&config, &blocks, host, own, loaded, context, borrowed)?

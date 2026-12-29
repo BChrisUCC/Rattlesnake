@@ -420,9 +420,11 @@ uint32_t shim_write(const Allocation *to, uint64_t at, const uint8_t *from, size
 
 // Lets all cards read this memory on their own. It has to stay as it is until `shim_unpin`.
 uint32_t shim_pin(const uint8_t *from, size_t len) {
-    std::lock_guard<std::mutex> own(pinned_lock);
     cudaError_t error = cudaHostRegister((void *)from, len, cudaHostRegisterPortable);
-    if (!error) pinned.push_back({from, len});
+    if (!error) {
+        std::lock_guard<std::mutex> own(pinned_lock);
+        pinned.push_back({from, len});
+    }
     return error;
 }
 

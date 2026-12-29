@@ -54,10 +54,28 @@ impl Matrix {
         let shared = matrices[0].bytes.clone();
         drop(matrices);
         let mut bytes = Arc::try_unwrap(shared).expect("nobody else has these bytes");
-        let mut before = vec![0u8; bytes.len() / count];
-        for own in bytes.chunks_exact_mut(before.len()) {
-            before.copy_from_slice(own);
-            turned::turn(&before, columns, rows, own);
+        let each = bytes.len() / count;
+        let fast = !std::env::var("RATTLE_FAST_LOAD").is_ok_and(|t| t == "0");
+        if fast && count >= 16 {
+            let workers = 8usize.min(count);
+            let per = (count + workers - 1) / workers;
+            std::thread::scope(|s| {
+                for slice in bytes.chunks_mut(per * each) {
+                    s.spawn(move || {
+                        let mut before = vec![0u8; each];
+                        for own in slice.chunks_exact_mut(each) {
+                            before.copy_from_slice(own);
+                            turned::turn(&before, columns, rows, own);
+                        }
+                    });
+                }
+            });
+        } else {
+            let mut before = vec![0u8; each];
+            for own in bytes.chunks_exact_mut(each) {
+                before.copy_from_slice(own);
+                turned::turn(&before, columns, rows, own);
+            }
         }
         let mut turned = Matrix::several(quant, columns, rows, count, bytes);
         for own in &mut turned { own.turned = true; }
