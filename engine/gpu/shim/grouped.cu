@@ -135,7 +135,85 @@ __device__ __forceinline__ void mxfp4_run_s8(const uint8_t *row, int block_idx, 
     lo = mxfp4_nibble_s8(w);
     hi = mxfp4_nibble_s8(w >> 4);
 }
+// Reads a turned MXFP4 block's 4 columns for INT8 Tensor Core MMA (exact same values as `mxfp4_run_s8`).
+// Turned layout (engine/compute/src/turned.rt): group b starts at b * rows * 17; `rows` scale bytes come first,
+// then 32 columns of `rows / 2` bytes where row r's nibble is at `(r / 32) * 16 + (r % 16)` shifted by `(r & 16) ? 4 : 0`.
+__device__ __forceinline__ void mxfp4_run_s8_turned(const uint8_t *mat, int rows, int row, int block_idx, int own, uint32_t &lo, uint32_t &hi, float &scale) {
+    const uint8_t *grp = mat + (size_t)block_idx * rows * 17;
+    uint32_t e = grp[row];
+    scale = __uint_as_float(e < 2 ? 0x00200000u * (e + 1) : (e - 1) << 23);
+    const int half_rows = rows >> 1;
+    const int row_byte = ((row >> 5) << 4) + (row & 15);
+    const int shift = (row & 16) >> 2;
+    const uint8_t *col_lo = grp + rows + (own * 4) * half_rows + row_byte;
+    const uint8_t *col_hi = col_lo + 16 * half_rows;
+    uint32_t wl = ((col_lo[0] >> shift) & 15u)
+                | (((col_lo[half_rows] >> shift) & 15u) << 8)
+                | (((col_lo[2 * half_rows] >> shift) & 15u) << 16)
+                | (((col_lo[3 * half_rows] >> shift) & 15u) << 24);
+    uint32_t wh = ((col_hi[0] >> shift) & 15u)
+                | (((col_hi[half_rows] >> shift) & 15u) << 8)
+                | (((col_hi[2 * half_rows] >> shift) & 15u) << 16)
+                | (((col_hi[3 * half_rows] >> shift) & 15u) << 24);
+    lo = mxfp4_nibble_s8(wl);
+    hi = mxfp4_nibble_s8(wh);
+}
+
 #endif
+
+// Loads a 32-column strip of 64 rows from a turned MXFP4 matrix into `Strip`.
+template <int VECTORS>
+__device__ __forceinline__ void load_rows_mxfp4_turned(Strip<VECTORS> &strip, const uint8_t *mat, int rows, int first, int start) {
+    const int block_idx = start >> 5;
+    const int half_rows = rows >> 1;
+    const uint8_t *grp = mat + (size_t)block_idx * rows * 17;
+    const uint8_t *codes = grp + rows;
+    static constexpr int8_t LUT[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    for (int at = threadIdx.x; at < TILE_ROWS * 4; at += 4 * VECTORS) {
+        int r_local = at % TILE_ROWS, part = at / TILE_ROWS;
+        int row = first + r_local;
+        float scale = 0.0f;
+        int row_byte = 0, shift = 0;
+        if (row < rows) {
+            uint32_t e = grp[row];
+            scale = __uint_as_float(e < 2 ? 0x00200000u * (e + 1) : (e - 1) << 23);
+            row_byte = ((row >> 5) << 4) + (row & 15);
+            shift = (row & 16) >> 2;
+        }
+        int base_col = part * 8;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            float v = 0.0f;
+            if (row < rows) {
+                int q = (codes[(base_col + j) * half_rows + row_byte] >> shift) & 15;
+                v = scale * (float)LUT[q];
+            }
+            strip.w[base_col + j][r_local] = v;
+        }
+    }
+}
+
+template <int VECTORS>
+__global__ void grouped_outer_mxfp4_turned(const uint8_t *downs, const Tile *tiles, const float *x, float *out, int blocks, int rows, uint32_t room, uint32_t uses) {
+    __shared__ __align__(16) Strip<VECTORS> strip;
+    const Tile tile = tiles[blockIdx.y];
+    if (tile.slot >= room || tile.count > VECTORS || tile.first > uses || tile.count > uses - tile.first) return;
+    const int columns = blocks * 32, first_row = blockIdx.x * TILE_ROWS;
+    const size_t at = (size_t)tile.slot * rows * blocks * 17;
+    float sums[16] = {};
+    for (int start = 0; start < columns; start += STRIP) {
+        load_vectors(strip, x, columns, start, [=](int i) { return (uint32_t)i < tile.count ? (int)(tile.first + i) : -1; });
+        load_rows_mxfp4_turned(strip, downs + at, rows, first_row, start);
+        __syncthreads();
+        add_strip(strip, sums);
+        __syncthreads();
+    }
+    for (int r = 0; r < 4; r++) for (int i = 0; i < 4; i++) {
+        int row = first_row + threadIdx.x % 16 * 4 + r;
+        uint32_t use = threadIdx.x / 16 * 4 + i;
+        if (row < rows && use < tile.count) out[(size_t)(tile.first + use) * rows + row] = sums[4 * r + i];
+    }
+}
 
 // INT8 Tensor Core grouped MoE inner (up + optional gate) for MXFP4 on sm_80+.
 // Each run of 32 columns is exactly 1 MXFP4 block (17 bytes), with no min term.
@@ -246,8 +324,8 @@ __global__ void grouped_tensor_mxfp4_inner(const uint8_t *gates, const uint8_t *
 #endif
 }
 
-// INT8 Tensor Core grouped MoE outer (down) for MXFP4 on sm_80+.
-template <int EIGHTS>
+// INT8 Tensor Core grouped MoE outer (down) for MXFP4 on sm_80+. When TURNED=true, reads column-major turned MXFP4 directly.
+template <int EIGHTS, bool TURNED = false>
 __global__ void grouped_tensor_mxfp4_outer(const uint8_t *downs, const Tile *tiles, const float *x, float *out, int blocks, int rows, uint32_t room, uint32_t uses) {
 #if GROUPED_TENSOR
     constexpr int STAGES = 4;
@@ -262,8 +340,9 @@ __global__ void grouped_tensor_mxfp4_outer(const uint8_t *downs, const Tile *til
     const size_t row_size = (size_t)blocks * 17;
     const size_t mat_size = (size_t)rows * row_size;
     const uint8_t *dn_base = downs + (size_t)tile.slot * mat_size;
-    const uint8_t *dn_lo = dn_base + min(row_base, rows - 1) * row_size;
-    const uint8_t *dn_hi = dn_base + min(row_base + 8, rows - 1) * row_size;
+    const int row_lo = min(row_base, rows - 1), row_hi = min(row_base + 8, rows - 1);
+    const uint8_t *dn_lo = dn_base + row_lo * row_size;
+    const uint8_t *dn_hi = dn_base + row_hi * row_size;
     float acc[EIGHTS][4] = {};
     for (int rstart = 0; rstart < runs; rstart += STAGES) {
         int my_run = rstart + warp;
@@ -296,8 +375,13 @@ __global__ void grouped_tensor_mxfp4_outer(const uint8_t *downs, const Tile *til
             int run_abs = rstart + r;
             uint32_t a[4];
             float s_lo, s_hi;
-            mxfp4_run_s8(dn_lo, run_abs, own, a[0], a[2], s_lo);
-            mxfp4_run_s8(dn_hi, run_abs, own, a[1], a[3], s_hi);
+            if constexpr (TURNED) {
+                mxfp4_run_s8_turned(dn_base, rows, row_lo, run_abs, own, a[0], a[2], s_lo);
+                mxfp4_run_s8_turned(dn_base, rows, row_hi, run_abs, own, a[1], a[3], s_hi);
+            } else {
+                mxfp4_run_s8(dn_lo, run_abs, own, a[0], a[2], s_lo);
+                mxfp4_run_s8(dn_hi, run_abs, own, a[1], a[3], s_hi);
+            }
             for (int e = 0; e < EIGHTS; e++) {
                 int c[4] = {}, high[4];
                 uint32_t b0 = bytes[e][2][r][group][own], b1 = bytes[e][2][r][group][own + 4];
@@ -635,13 +719,22 @@ static void start_tensor_mxfp4_inner(const uint8_t *gates, const uint8_t *ups, c
     else grouped_tensor_mxfp4_inner<EIGHTS, false><<<grid, 128>>>(gates, ups, tiles, tokens, x, out, it->blocks, it->rows, room, n, uses);
 }
 
-template <int EIGHTS>
+template <int EIGHTS, bool TURNED = false>
 static void start_tensor_mxfp4_outer(const uint8_t *downs, const Runs &runs, int run, const float *x, float *out, const Packed *it, uint32_t room, uint32_t uses) {
     const Tile *tiles = runs.tiles;
     for (int before = 0; before < run; before++) tiles += runs.many[before];
     if (!runs.many[run]) return;
     dim3 grid((it->rows + 63) / 64, runs.many[run]);
-    grouped_tensor_mxfp4_outer<EIGHTS><<<grid, 128>>>(downs, tiles, x, out, it->blocks, it->rows, room, uses);
+    grouped_tensor_mxfp4_outer<EIGHTS, TURNED><<<grid, 128>>>(downs, tiles, x, out, it->blocks, it->rows, room, uses);
+}
+
+template <int VECTORS>
+static void start_outer_mxfp4_turned(const uint8_t *downs, const Runs &runs, int run, const float *x, float *out, const Packed *it, uint32_t room, uint32_t uses) {
+    const Tile *tiles = runs.tiles;
+    for (int before = 0; before < run; before++) tiles += runs.many[before];
+    if (!runs.many[run]) return;
+    dim3 grid((it->rows + TILE_ROWS - 1) / TILE_ROWS, runs.many[run]);
+    grouped_outer_mxfp4_turned<VECTORS><<<grid, 4 * VECTORS>>>(downs, tiles, x, out, it->blocks, it->rows, room, uses);
 }
 
 template <typename Format, int VECTORS>
@@ -751,6 +844,26 @@ uint32_t shim_grouped_outer(const Allocation *weights, const Packed *downs, uint
     FOR_FORMAT(downs->format, downs->block_len, downs->block_size, RUN)
 #undef RUN
 #undef ONE
+}
+
+uint32_t shim_grouped_outer_turned(const Allocation *weights, const Packed *downs, uint32_t room, const Allocation *tiles, uint32_t first, uint32_t n64,
+                                   uint32_t n32, uint32_t n16, uint32_t n8, const Allocation *x, const Allocation *out, uint32_t uses) {
+    REFUSE_IF(downs->format != 39 || downs->block_len != 32 || downs->block_size != 17 || !downs->blocks || downs->blocks % 16 || downs->rows % 64)
+    START(weights)
+    const uint8_t *down = place<uint8_t>(weights, downs->at);
+    Runs runs = {(const Tile *)tiles->address + first, {n64, n32, n16, n8}};
+    if (has_tensor(weights->device)) {
+        start_tensor_mxfp4_outer<8, true>(down, runs, 0, F(x), F(out), downs, room, uses);
+        start_tensor_mxfp4_outer<4, true>(down, runs, 1, F(x), F(out), downs, room, uses);
+        start_tensor_mxfp4_outer<2, true>(down, runs, 2, F(x), F(out), downs, room, uses);
+        start_tensor_mxfp4_outer<1, true>(down, runs, 3, F(x), F(out), downs, room, uses);
+        return cudaGetLastError();
+    }
+    start_outer_mxfp4_turned<64>(down, runs, 0, F(x), F(out), downs, room, uses);
+    start_outer_mxfp4_turned<32>(down, runs, 1, F(x), F(out), downs, room, uses);
+    start_outer_mxfp4_turned<16>(down, runs, 2, F(x), F(out), downs, room, uses);
+    start_outer_mxfp4_turned<8>(down, runs, 3, F(x), F(out), downs, room, uses);
+    return cudaGetLastError();
 }
 
 uint32_t shim_combine(const Allocation *results, const Allocation *places, const Allocation *shares, const Allocation *out, uint32_t n, uint32_t used,

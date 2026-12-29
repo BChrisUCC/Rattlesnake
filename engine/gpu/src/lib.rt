@@ -182,6 +182,19 @@ mod shim {
                 × (((n * used) * (downs.now.blocks * downs.now.block_len)) * 4 ≤ x.now.len)
                 × ((n * downs.now.rows) * 4 ≤ out.now.len)
             };
+        pub safe fn shim_outer_turned(
+            weights: &Allocation, downs: &Packed, room: u32, slots: &Allocation, shares: &Allocation, x: &Allocation, out: &Allocation,
+            n: u32, used: u32, adds: u32,
+        ) -> u32
+            requires {
+                (slots.now.device ≡ weights.now.device) × (shares.now.device ≡ weights.now.device)
+                × (x.now.device ≡ weights.now.device) × (out.now.device ≡ weights.now.device)
+                × (downs.now.at + room * (downs.now.rows * (downs.now.blocks * downs.now.block_size)) ≤ weights.now.len)
+                × ((n * used) * 4 ≤ slots.now.len)
+                × ((n * used) * 4 ≤ shares.now.len)
+                × (((n * used) * (downs.now.blocks * downs.now.block_len)) * 4 ≤ x.now.len)
+                × ((n * downs.now.rows) * 4 ≤ out.now.len)
+            };
         /// `tiles` has three numbers each: the slot, the first use and how many uses. The kernel leaves out a tile that goes past the
         /// uses or the slots, and a use of a token past `n`.
         pub safe fn shim_grouped_inner(
@@ -215,6 +228,18 @@ mod shim {
                 × ((uses * ups.now.rows) * 4 ≤ out.now.len)
             };
         pub safe fn shim_grouped_outer(
+            weights: &Allocation, downs: &Packed, room: u32, tiles: &Allocation, first: u32, n64: u32, n32: u32, n16: u32, n8: u32,
+            x: &Allocation, out: &Allocation, uses: u32,
+        ) -> u32
+            requires {
+                (tiles.now.device ≡ weights.now.device)
+                × (x.now.device ≡ weights.now.device) × (out.now.device ≡ weights.now.device)
+                × (downs.now.at + room * (downs.now.rows * (downs.now.blocks * downs.now.block_size)) ≤ weights.now.len)
+                × (((first + (n64 + (n32 + (n16 + n8)))) * 3) * 4 ≤ tiles.now.len)
+                × ((uses * (downs.now.blocks * downs.now.block_len)) * 4 ≤ x.now.len)
+                × ((uses * downs.now.rows) * 4 ≤ out.now.len)
+            };
+        pub safe fn shim_grouped_outer_turned(
             weights: &Allocation, downs: &Packed, room: u32, tiles: &Allocation, first: u32, n64: u32, n32: u32, n16: u32, n8: u32,
             x: &Allocation, out: &Allocation, uses: u32,
         ) -> u32
@@ -756,6 +781,7 @@ pub struct Experts {
     ups: Matrix,
     downs: Matrix,
     room: u32,
+    downs_turned: bool,
 }
 
 /// A part of a list of tiles: where it starts, and how many there are with up to 64, 32, 16 and 8 uses, in this order.
@@ -834,7 +860,17 @@ impl Experts {
 
     /// The matrices are those of slot 0.
     pub fn new(gates: Option<Matrix>, ups: Matrix, downs: Matrix, room: u32) -> Experts {
-        Experts { gates, ups, downs, room }
+        Experts { gates, ups, downs, room, downs_turned: false }
+    }
+
+    /// Marks whether `downs` is stored in turned (column-major) MXFP4 layout on the GPU, avoiding `turn_back`.
+    pub fn with_turned(mut self, turned: bool) -> Experts {
+        self.downs_turned = turned;
+        self
+    }
+
+    pub fn set_turned(&mut self, turned: bool) {
+        self.downs_turned = turned;
     }
 
     /// Puts an expert into a slot, after the kernels that were started before. False if it doesn't fit there, and then the slot
@@ -864,7 +900,7 @@ impl Experts {
         let gates = match &self.gates { Some(gates) => Some(gates.moved(buffer, 0)), None => None };
         let ups = self.ups.moved(buffer, gate.checked_mul(room)?);
         let downs = self.downs.moved(buffer, before_down.checked_mul(room)?);
-        Some(Experts { gates, ups, downs, room: room as u32 })
+        Some(Experts { gates, ups, downs, room: room as u32, downs_turned: self.downs_turned })
     }
 
     pub fn room(&self) -> u32 {
@@ -880,7 +916,10 @@ impl Experts {
             (None, None) => true,
             _ => false,
         };
-        Ok(put && put_in_slot(&self.ups, slot, up, false, ahead)? && put_in_slot(&self.downs, slot, down, turned, ahead)?)
+        if self.downs_turned && !turned {
+            return Ok(false);
+        }
+        Ok(put && put_in_slot(&self.ups, slot, up, false, ahead)? && put_in_slot(&self.downs, slot, down, turned && !self.downs_turned, ahead)?)
     }
 
     /// The results of many uses at once, sorted by expert, one after another in `out`. `inner` is scratch. Use i has the input of token
@@ -927,7 +966,11 @@ impl Experts {
                 weights, ups, self.room, &tiles.it, first, n64, n32, n16, n8, &tokens.it, &x.it, &inner.it, n, uses,
             ))?,
         }
-        started(shim::shim_grouped_outer(down_weights, downs, self.room, &tiles.it, first, n64, n32, n16, n8, &inner.it, &out.it, uses))
+        if self.downs_turned {
+            started(shim::shim_grouped_outer_turned(down_weights, downs, self.room, &tiles.it, first, n64, n32, n16, n8, &inner.it, &out.it, uses))
+        } else {
+            started(shim::shim_grouped_outer(down_weights, downs, self.room, &tiles.it, first, n64, n32, n16, n8, &inner.it, &out.it, uses))
+        }
     }
 
     /// The results of `used` experts for each of `n` tokens, with their shares. `inner` is scratch. With `adds` they are
@@ -971,6 +1014,10 @@ impl Experts {
             None => started(shim::shim_inner_square(weights, ups, self.room, &slots.it, &x.it, &inner.it, n, used))?,
         }
         let adds = if adds { 1 } else { 0 };
-        started(shim::shim_outer(down_weights, downs, self.room, &slots.it, &shares.it, &inner.it, &out.it, n, used, adds))
+        if self.downs_turned {
+            started(shim::shim_outer_turned(down_weights, downs, self.room, &slots.it, &shares.it, &inner.it, &out.it, n, used, adds))
+        } else {
+            started(shim::shim_outer(down_weights, downs, self.room, &slots.it, &shares.it, &inner.it, &out.it, n, used, adds))
+        }
     }
 }

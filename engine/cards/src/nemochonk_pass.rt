@@ -948,8 +948,9 @@ impl Engine for NemoChonk {
         let next = Arc::new(AtomicUsize::new(0));
         let results: Arc<Mutex<Vec<Option<Result<(Block, bool), CardError>>>>> =
             Arc::new(Mutex::new((0..config.blocks).map(|_| None).collect()));
-        // `RATTLE_TURN=0` leaves them in rows, to compare. The products round a little differently.
+        // `RATTLE_TURN=0` leaves them in rows, to compare. `RATTLE_TURN_GROUPED=0` un-turns copies on the GPU via `turn_back`.
         let turns = !std::env::var("RATTLE_TURN").is_ok_and(|text| text == "0");
+        let turn_gpu = turns && !std::env::var("RATTLE_TURN_GROUPED").is_ok_and(|text| text == "0");
         let workers = LOADERS.min(config.blocks.max(1));
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
@@ -980,6 +981,7 @@ impl Engine for NemoChonk {
                         },
                         Second::Experts => {
                             let pool = Pool::read(true, &config_arc, files.clone(), number)?;
+                            let keep_only_gpu = stays(place, config_arc.experts, elastic);
                             let (experts, stretch) = if place.slots == 0 {
                                 (None, None)
                             } else {
@@ -993,8 +995,10 @@ impl Engine for NemoChonk {
                                 }
                                 (Some(experts), stretch)
                             };
-                            if stays(place, config_arc.experts, elastic) { pool.forget(); } else if turns { pool.turn(); }
+                            if keep_only_gpu { pool.forget(); } else if turns { pool.turn(); }
+                            let guests_turned = !keep_only_gpu && turn_gpu && pool.expert(&config_arc, 0)?.down.is_turned();
                             let mut cached = Cached::new(place.device, config_arc.experts, place.slots, experts, stretch, &guests_by_card[card])?;
+                            if guests_turned { cached.set_guests_turned(true); }
                             ok = cached.pin_memory(&Own(&config_arc, &pool))?;
                             Work::Experts {
                                 before: Reader::read(&config_arc, &loader, &name("hc_moe_read.weight"), &name("ffn_pre_exp_norm.weight"))?,

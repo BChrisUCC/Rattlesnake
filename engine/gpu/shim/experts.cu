@@ -518,6 +518,95 @@ void start_outer(const Allocation *weights, const Packed *downs, uint32_t room, 
     outer<Format><<<dim3(downs->rows, n), used == 1 ? 32 : 256>>>(down, U(slots), F(shares), F(x), F(out), downs->blocks, downs->rows, used, room, adds);
 }
 
+// Turned MXFP4 version of `outer_first<MXFP4, 4>` (exact same warp/reduction order and bits, zero `turn_back`).
+// Because `rows % 64 == 0` and `first` is a multiple of 4, all 4 rows of a half-warp lie in 4 contiguous bytes (one aligned `uint32_t` load per column!).
+template <int ROWS>
+__global__ void outer_first_mxfp4_turned(const uint8_t *__restrict__ downs, const uint32_t *__restrict__ slots, const float *__restrict__ shares, const float *__restrict__ x, float *__restrict__ out, int blocks, int rows, int used, int room, int adds) {
+    __shared__ float share[16][2 * ROWS], parts[16];
+    __shared__ bool there[16];
+    int columns = blocks * 32, n = threadIdx.x / 32, half = threadIdx.x / 16 % 2, first = (blockIdx.x * 2 + half) * ROWS;
+    int v = run_of<2>(threadIdx.x % 16);
+    int half_rows = rows >> 1;
+    int rb = ((first >> 5) << 4) + (first & 15);
+    int sh = (first & 16) >> 2;
+    size_t mat_size = (size_t)rows * blocks * 17, at = (size_t)blockIdx.y * used + n;
+    uint32_t slot = slots[at];
+    float by = shares[at], own[ROWS][2] = {};
+    if (slot < (uint32_t)room && first < rows) {
+        const uint8_t *mat = downs + (size_t)slot * mat_size;
+        const float4 *in = (const float4 *)(x + at * columns) + 2 * v;
+        int col_base = (v & 1) * 8;
+        int blk = v >> 2;
+        const size_t step = (size_t)8 * rows * 17;
+        const uint8_t *grp = mat + (size_t)blk * rows * 17;
+        for (int left = columns / 8; left > 0; left -= 32, grp += step, in += 64) {
+            float4 a = in[0], b = in[1], c = in[4], d = in[5];
+            uint32_t sc4 = *(const uint32_t *)(grp + first);
+            const uint8_t *cl = grp + rows + col_base * half_rows + rb;
+            const uint8_t *ch = cl + 16 * half_rows;
+            uint32_t l0 = (*(const uint32_t *)(cl + 0 * half_rows) >> sh) & 0x0f0f0f0fu;
+            uint32_t l1 = (*(const uint32_t *)(cl + 1 * half_rows) >> sh) & 0x0f0f0f0fu;
+            uint32_t l2 = (*(const uint32_t *)(cl + 2 * half_rows) >> sh) & 0x0f0f0f0fu;
+            uint32_t l3 = (*(const uint32_t *)(cl + 3 * half_rows) >> sh) & 0x0f0f0f0fu;
+            uint32_t l4 = (*(const uint32_t *)(cl + 4 * half_rows) >> sh) & 0x0f0f0f0fu;
+            uint32_t l5 = (*(const uint32_t *)(cl + 5 * half_rows) >> sh) & 0x0f0f0f0fu;
+            uint32_t l6 = (*(const uint32_t *)(cl + 6 * half_rows) >> sh) & 0x0f0f0f0fu;
+            uint32_t l7 = (*(const uint32_t *)(cl + 7 * half_rows) >> sh) & 0x0f0f0f0fu;
+            uint32_t h0 = (*(const uint32_t *)(ch + 0 * half_rows) >> sh) & 0x0f0f0f0fu;
+            uint32_t h1 = (*(const uint32_t *)(ch + 1 * half_rows) >> sh) & 0x0f0f0f0fu;
+            uint32_t h2 = (*(const uint32_t *)(ch + 2 * half_rows) >> sh) & 0x0f0f0f0fu;
+            uint32_t h3 = (*(const uint32_t *)(ch + 3 * half_rows) >> sh) & 0x0f0f0f0fu;
+            uint32_t h4 = (*(const uint32_t *)(ch + 4 * half_rows) >> sh) & 0x0f0f0f0fu;
+            uint32_t h5 = (*(const uint32_t *)(ch + 5 * half_rows) >> sh) & 0x0f0f0f0fu;
+            uint32_t h6 = (*(const uint32_t *)(ch + 6 * half_rows) >> sh) & 0x0f0f0f0fu;
+            uint32_t h7 = (*(const uint32_t *)(ch + 7 * half_rows) >> sh) & 0x0f0f0f0fu;
+            #pragma unroll
+            for (int k = 0; k < ROWS; k++) {
+                int sh8 = 8 * k;
+                uint32_t e = (sc4 >> sh8) & 255u;
+                float scale = __uint_as_float((e + 4u) << 23), less = -1.5f * scale;
+                uint32_t s_lo0 = ((l0 >> sh8) & 15u) | (((l1 >> sh8) & 15u) << 4) | (((l2 >> sh8) & 15u) << 8) | (((l3 >> sh8) & 15u) << 12);
+                uint32_t s_lo1 = ((l4 >> sh8) & 15u) | (((l5 >> sh8) & 15u) << 4) | (((l6 >> sh8) & 15u) << 8) | (((l7 >> sh8) & 15u) << 12);
+                uint32_t s_hi0 = ((h0 >> sh8) & 15u) | (((h1 >> sh8) & 15u) << 4) | (((h2 >> sh8) & 15u) << 8) | (((h3 >> sh8) & 15u) << 12);
+                uint32_t s_hi1 = ((h4 >> sh8) & 15u) | (((h5 >> sh8) & 15u) << 4) | (((h6 >> sh8) & 15u) << 8) | (((h7 >> sh8) & 15u) << 12);
+                float low[8], high[8];
+                uint32_t lp0 = prmt(0xccc8c4c0u, 0xf0e0d8d0u, s_lo0) & prmt(0xb4b8bcc0u, 0x90a0a8b0u, s_lo0 ^ 0x8888u);
+                uint32_t lp1 = prmt(0xccc8c4c0u, 0xf0e0d8d0u, s_lo1) & prmt(0xb4b8bcc0u, 0x90a0a8b0u, s_lo1 ^ 0x8888u);
+                uint32_t hp0 = prmt(0xccc8c4c0u, 0xf0e0d8d0u, s_hi0) & prmt(0xb4b8bcc0u, 0x90a0a8b0u, s_hi0 ^ 0x8888u);
+                uint32_t hp1 = prmt(0xccc8c4c0u, 0xf0e0d8d0u, s_hi1) & prmt(0xb4b8bcc0u, 0x90a0a8b0u, s_hi1 ^ 0x8888u);
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    low[j]      = fmaf(scale, placed(lp0, j), less);
+                    low[4 + j]  = fmaf(scale, placed(lp1, j), less);
+                    high[j]     = fmaf(scale, placed(hp0, j), less);
+                    high[4 + j] = fmaf(scale, placed(hp1, j), less);
+                }
+                own[k][0] = eight(low, a, b, own[k][0]);
+                own[k][1] = eight(high, c, d, own[k][1]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < ROWS; k++) {
+        float all = pair_sum<2>(own[k][0], own[k][1]);
+        if (threadIdx.x % 16 == 0) share[n][half * ROWS + k] = all;
+    }
+    if (threadIdx.x % 32 == 0) { parts[n] = by; there[n] = slot < (uint32_t)room; }
+    __syncthreads();
+    int k = threadIdx.x;
+    first = blockIdx.x * 2 * ROWS;
+    if (k < 2 * ROWS && first + k < rows) {
+        float all = 0;
+        for (int w = 0; w < 8; w++) {
+            float sum = 0;
+            for (int m = w; m < used; m += 8) if (there[m]) sum = fmaf(share[m][k], parts[m], sum);
+            all = w ? all + sum : sum;
+        }
+        size_t to = (size_t)blockIdx.y * rows + first + k;
+        out[to] = adds ? out[to] + all : all;
+    }
+}
+
 extern "C" {
 
 uint32_t shim_route(const Allocation *scores, const Allocation *map, const Allocation *chosen, const Allocation *slots, const Allocation *shares,
@@ -570,6 +659,16 @@ uint32_t shim_outer(const Allocation *weights, const Packed *downs, uint32_t roo
 #define RUN(Format) (start_outer<Format>(weights, downs, room, slots, shares, x, out, n, used, adds), cudaGetLastError())
     FOR_FORMAT(downs->format, downs->block_len, downs->block_size, RUN)
 #undef RUN
+}
+
+uint32_t shim_outer_turned(const Allocation *weights, const Packed *downs, uint32_t room, const Allocation *slots, const Allocation *shares,
+                           const Allocation *x, const Allocation *out, uint32_t n, uint32_t used, uint32_t adds) {
+    if (downs->format != 39 || downs->block_len != 32 || downs->block_size != 17 || !downs->blocks || downs->blocks % 16 || downs->rows % 64) return cudaErrorInvalidValue;
+    if (used <= 1 || used > 16) return cudaErrorInvalidValue;
+    START(weights)
+    outer_first_mxfp4_turned<4><<<dim3((downs->rows + 7) / 8, n), used * 32>>>(
+        place<uint8_t>(weights, downs->at), U(slots), F(shares), F(x), F(out), downs->blocks, downs->rows, used, room, adds);
+    return cudaGetLastError();
 }
 
 }
