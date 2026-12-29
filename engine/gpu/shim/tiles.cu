@@ -193,9 +193,11 @@ uint32_t tile_multiply(const uint8_t *weights, const Packed *it, const float *x,
     cudaError_t error = cudaGetDevice(&device);
     if (error) return error;
     if (!has_tensor(device)) {
+        static const char *fix_spills = getenv("RATTLE_FIX_SPILLS");
+        const bool guard = !(fix_spills && *fix_spills == '0');
 #define AHEAD(Part) return ahead_tiles<Part><<<dim3(across, (count + 63) / 64), 128>>>(weights, it->blocks, it->rows, x, y, count), cudaGetLastError()
-        if (it->format == 12 && fits_ahead<Q4Strip>(weights, it)) AHEAD(Q4Strip);
-        if (it->format == 140 && it->blocks >= 8 && fits_ahead<NvStrip>(weights, it)) AHEAD(NvStrip);
+        if (it->format == 12 && (!guard || count > 32) && fits_ahead<Q4Strip>(weights, it)) AHEAD(Q4Strip);
+        if (it->format == 140 && (!guard || count > 32) && it->blocks >= 8 && fits_ahead<NvStrip>(weights, it)) AHEAD(NvStrip);
         // For up to 32 vectors `tile_product` takes 25 to 26% less time with Q8_0, since half of the tile would be empty here.
         if (it->format == 108 && count > 32 && fits_ahead<Q8Strip>(weights, it)) AHEAD(Q8Strip);
 #undef AHEAD

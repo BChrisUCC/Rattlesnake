@@ -539,11 +539,11 @@ __global__ void multiply_nvfp4(const uint8_t *__restrict__ weights, int blocks, 
     if (row >= rows) return;
     int many = min(rows - row, ROWS), runs = blocks * 4;
     size_t size = (size_t)blocks * 36, columns = (size_t)blocks * 64;
-    // Rows past the end repeat the last one, and their results are dropped.
-    const uint8_t *own[ROWS];
+    // Rows past the end repeat the last one, and their results are dropped. Keep a single base pointer to avoid ROWS*2 pointer registers.
+    const uint8_t *base = weights + row * size;
     uint32_t tops[ROWS];
     #pragma unroll
-    for (int k = 0; k < ROWS; k++) { own[k] = weights + (row + min(k, many - 1)) * size; tops[k] = 0; }
+    for (int k = 0; k < ROWS; k++) { tops[k] = 0; }
     float sums[ROWS][VECTORS] = {};
     struct Run { float4 in[VECTORS][4]; uint2 q[ROWS]; uint32_t scales[ROWS]; };
     const auto load = [&](int g, Run &run) {
@@ -553,8 +553,9 @@ __global__ void multiply_nvfp4(const uint8_t *__restrict__ weights, int blocks, 
             for (int e = 0; e < 4; e++) run.in[v][e] = ((const float4 *)(x + v * columns))[4 * g + e];
         #pragma unroll
         for (int k = 0; k < ROWS; k++) {
-            run.q[k] = ((const uint2 *)own[k])[g];
-            run.scales[k] = own[k][blocks * 32 + g];
+            const uint8_t *ptr = base + (size_t)min(k, many - 1) * size;
+            run.q[k] = ((const uint2 *)ptr)[g];
+            run.scales[k] = ptr[blocks * 32 + g];
         }
     };
     Run next;
@@ -774,11 +775,18 @@ uint32_t shim_multiply(const Allocation *weights, const Packed *it, const Alloca
 #undef START_Q8S
         return cudaGetLastError();
     }
-    if (aligned_q4k && count == 1 && !wide) {
+    if (aligned_q4k && count == 1) {
+        static const char *fix_spills = getenv("RATTLE_FIX_SPILLS");
+        const bool fast_wide = wide && !(fix_spills && *fix_spills == '0');
+        if (!wide || fast_wide) {
 #define START_ONE(ROWS) multiply_q4k_one<ROWS><<<(it->rows + 4 * ROWS - 1) / (4 * ROWS), 128>>>(w, it->blocks, it->rows, in, out)
-        if (has_tensor(weights->device)) START_ONE(2); else if (it->blocks >= 64) START_ONE(8); else START_ONE(4);
+            if (wide) START_ONE(1);
+            else if (has_tensor(weights->device)) START_ONE(2);
+            else if (it->blocks >= 64) START_ONE(8);
+            else START_ONE(4);
 #undef START_ONE
-        return cudaGetLastError();
+            return cudaGetLastError();
+        }
     }
     // Three formats with slow tables gain nothing from 6 vectors on.
     if (count <= (it->format == 18 || it->format == 21 || it->format == 29 ? 5 : 16) && !wide && it->block_len == 256 && (uintptr_t)w % 16 == 0) {

@@ -1383,7 +1383,7 @@ const LEAST_BOTH: usize = 16384;
 fn place(
     config: &Config, files: &Files, vocabulary: usize, drafter: Option<&str>, split: Split, batch: usize, context: usize,
 ) -> Result<Placed, CardError> {
-    // Cap per-GPU scratch batch to 128 to maximize GPU block residency (~38 MiB/card scratch).
+    // Cap per-GPU scratch batch to 128 to maximize GPU block residency and P100 tile locality (256/512 regressed 8k prefill by -6.3%/-23.5%).
     let batch = batch.max(1).min(context.max(1)).min(128);
     let kv_width = config.kv_heads * config.head_size;
     let scratch_bytes = GpuScratch::bytes(config, batch);
@@ -2009,18 +2009,27 @@ impl Engine for MuseGlimmer {
         // The drafter's card has its work now, and the first one has nothing to do.
         self.start_early(workers, sequence, last)?;
         let Some(drafter) = &mut self.drafter else { return Ok(()) };
-        self.room.x.clear();
-        drafter.states(count + 1, &mut self.room.x)?;
-        let guessed = began.elapsed();
         self.guesses.clear();
-        let states = &self.room.x[hidden..];
         if let Some(head) = &mut self.head {
-            put_floats(&mut head.x, states, &mut self.room.bytes)?;
-            add_scores(&head.output, &head.x, count, count, hidden, self.vocabulary, &mut head.scores, &mut self.guesses, &mut self.room.bytes)?;
+            let fast_draft = !std::env::var("RATTLE_MUSE_FAST_DRAFT").is_ok_and(|t| t == "0");
+            if fast_draft && drafter.device == head.x.device() {
+                // `drafter.normed` is already on the same GPU as `head.output`: avoid D2H -> H2D roundtrip.
+                add_scores(&head.output, drafter.normed_buffer(), count + 1, count, hidden, self.vocabulary, &mut head.scores, &mut self.guesses, &mut self.room.bytes)?;
+            } else {
+                self.room.x.clear();
+                drafter.states(count + 1, &mut self.room.x)?;
+                let states = &self.room.x[hidden..];
+                put_floats(&mut head.x, states, &mut self.room.bytes)?;
+                add_scores(&head.output, &head.x, count, count, hidden, self.vocabulary, &mut head.scores, &mut self.guesses, &mut self.room.bytes)?;
+            }
         } else if let Some(output) = &self.output {
+            self.room.x.clear();
+            drafter.states(count + 1, &mut self.room.x)?;
+            let states = &self.room.x[hidden..];
             let _span = Span::new("scores on the processor");
             self.guesses.extend_from_slice(&workers.multiply(output, &factors(states, hidden)));
         }
+        let guessed = began.elapsed();
         let scored = began.elapsed();
         drafter.choose(last, &self.guesses, self.vocabulary, out, chances)?;
         if std::env::var_os("RATTLE_PROFILE").is_some() {
