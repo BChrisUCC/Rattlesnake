@@ -103,6 +103,108 @@ __global__ void tensor_product(const uint8_t *weights, int blocks, int rows, con
 #endif
 }
 
+#if TENSOR
+__device__ __forceinline__ void cp_async16(void *smem_ptr, const void *gmem_ptr) {
+    uint32_t smem_addr = __cvta_generic_to_shared(smem_ptr);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr));
+}
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n");
+}
+template <int N> __device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+}
+
+// Double-buffered `cp.async.cg.shared.global` variant of `tensor_product` for sm_80+ when rows are 16-byte aligned (`blocks % 8 == 0`).
+// Each warp pipelines its 16 rows x 32 bytes (32 x 16-byte async copies, 1 per lane) behind the previous run's INT8 Tensor Core MMAs.
+template <int WARPS, int EIGHTS>
+__global__ void tensor_product_cpasync(const uint8_t *__restrict__ weights, int blocks, int rows, const float *__restrict__ x, float *__restrict__ y, int count) {
+    __shared__ uint32_t bytes[EIGHTS][3][WARPS][8][8];
+    __shared__ float scales[EIGHTS][WARPS][8];
+    __shared__ __align__(16) uint8_t wbuf[2][WARPS][16][32];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, group = lane / 4, own = lane % 4;
+    const int first = blockIdx.y * 8 * EIGHTS, row0 = (blockIdx.x * WARPS + warp) * 16, row = row0 + group;
+    const size_t size = (size_t)blocks * 34;
+    const uint8_t *upper = weights + min(row, rows - 1) * size, *lower = weights + min(row + 8, rows - 1) * size;
+    const int lr = lane >> 1, lh = lane & 1;
+    const uint8_t *my_src_row = weights + min(row0 + lr, rows - 1) * size + lh * 16;
+    auto stage_run = [&](int buf, int run) {
+        cp_async16(wbuf[buf][warp][lr] + lh * 16, my_src_row + run * 32);
+        cp_async_commit();
+    };
+    float sums[EIGHTS][4] = {};
+    for (int start = 0; start < blocks; start += WARPS) {
+        // Start fetching run 0 of this stage while warps load and quantize activations `x`.
+        stage_run(0, start);
+        int mine = start + warp;
+        if (mine < blocks) for (int e = 0; e < EIGHTS; e++) {
+            int vector = first + 8 * e + group;
+            float v[8] = {};
+            if (vector < count) {
+                const float4 *in = (const float4 *)(x + (size_t)vector * blocks * 32 + mine * 32 + own * 8);
+                float4 p = in[0], q = in[1];
+                v[0] = p.x; v[1] = p.y; v[2] = p.z; v[3] = p.w; v[4] = q.x; v[5] = q.y; v[6] = q.z; v[7] = q.w;
+            }
+            uint32_t top = 0;
+            for (int i = 0; i < 8; i++) top = max(top, __float_as_uint(v[i]) & 0x7fffffffu);
+            top = max(top, __shfl_xor_sync(0xffffffffu, top, 1));
+            top = max(top, __shfl_xor_sync(0xffffffffu, top, 2));
+            float most = __uint_as_float(top), inverse = most > 1e-30f ? WHOLE / most : 0.0f;
+            uint32_t parts[3][2] = {};
+            for (int i = 0; i < 8; i++) {
+                uint32_t whole = (uint32_t)__float2int_rn(v[i] * inverse);
+                for (int part = 0; part < 3; part++) parts[part][i / 4] |= ((whole >> (8 * part)) & 255) << (8 * (i % 4));
+            }
+            for (int part = 0; part < 3; part++) {
+                bytes[e][part][warp][group][2 * own] = parts[part][0];
+                bytes[e][part][warp][group][2 * own + 1] = parts[part][1];
+            }
+            if (own == 0) scales[e][warp][group] = most > 1e-30f ? most / WHOLE : top > 0x7f800000u ? most : 0.0f;
+        }
+        __syncthreads();
+        const int lim = min(WARPS, blocks - start);
+        int buf = 0;
+        for (int r = 0; r < lim; r++) {
+            int run = start + r;
+            const bool has_next = (r + 1 < lim);
+            if (has_next) {
+                stage_run(buf ^ 1, run + 1);
+                cp_async_wait<1>();
+            } else {
+                cp_async_wait<0>();
+            }
+            __syncwarp();
+            const uint32_t *up = (const uint32_t *)wbuf[buf][warp][group];
+            const uint32_t *down = (const uint32_t *)wbuf[buf][warp][group + 8];
+            uint32_t a[4] = {up[own], down[own], up[own + 4], down[own + 4]};
+            float scale_up = half_at(upper + blocks * 32 + run * 2), scale_down = half_at(lower + blocks * 32 + run * 2);
+            #pragma unroll
+            for (int e = 0; e < EIGHTS; e++) {
+                int c[4] = {}, high[4];
+                uint32_t b0 = bytes[e][2][r][group][own], b1 = bytes[e][2][r][group][own + 4];
+                MMA(s8, "s8");
+                for (int i = 0; i < 4; i++) { high[i] = c[i]; c[i] = 0; }
+                b0 = bytes[e][1][r][group][own]; b1 = bytes[e][1][r][group][own + 4];
+                MMA(s8, "u8");
+                for (int i = 0; i < 4; i++) c[i] *= 256;
+                b0 = bytes[e][0][r][group][own]; b1 = bytes[e][0][r][group][own + 4];
+                MMA(s8, "u8");
+                for (int i = 0; i < 4; i++) {
+                    float whole = fmaf((float)high[i], 65536.0f, (float)c[i]);
+                    sums[e][i] = fmaf((i < 2 ? scale_up : scale_down) * scales[e][r][2 * own + i % 2], whole, sums[e][i]);
+                }
+            }
+            buf ^= 1;
+        }
+        __syncthreads();
+    }
+    for (int e = 0; e < EIGHTS; e++) for (int i = 0; i < 4; i++) {
+        int vector = first + 8 * e + 2 * own + i % 2, to = i < 2 ? row : row + 8;
+        if (vector < count && to < rows) y[(size_t)vector * rows + to] = sums[e][i];
+    }
+}
+#endif
+
 // Q4_K on Tensor Cores, as `tensor_product` does it for Q8_0: the weights are whole numbers from 0 to 15, and each run of 32 inputs becomes whole
 // numbers of 24 bits. A run gives scale * sum(q * x) - min * sum(x), and both sums are exact. Needs sm_80 or later, a row that starts at a multiple
 // of 16 bytes, and WARPS = 8, a block of 256 weights at a time. On the 3060 Ti it takes 60 to 85% less time than tiles in FP32, and the error is alike:
@@ -603,6 +705,14 @@ cudaError_t tensor_multiply(const uint8_t *weights, uint64_t blocks, uint64_t ro
     // Blocks that take 32 vectors at once load the weights a quarter as often. They need enough work to keep the card busy.
     bool many = count > 16 && (rows + 127) / 128 * ((count + 31) / 32) >= 47;
     uint64_t across = many ? (count + 31) / 32 : (count + 7) / 8;
+#if TENSOR
+    static const char *cp_env = getenv("RATTLE_CP_ASYNC");
+    const bool use_cp = !(cp_env && *cp_env == '0') && ((uintptr_t)weights & 15) == 0 && (blocks % 8 == 0);
+    if (many && use_cp) {
+        tensor_product_cpasync<8, 4><<<dim3((rows + 127) / 128, across), 256>>>(weights, blocks, rows, x, y, count);
+        return cudaGetLastError();
+    }
+#endif
     if (many) tensor_product<8, 4><<<dim3((rows + 127) / 128, across), 256>>>(weights, blocks, rows, x, y, count);
     else tensor_product<8, 1><<<dim3((rows + 127) / 128, across), 256>>>(weights, blocks, rows, x, y, count);
     return cudaGetLastError();
