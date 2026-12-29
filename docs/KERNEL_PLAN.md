@@ -318,3 +318,11 @@ is within the noise of whole runs, so the total is judged by all kept steps toge
 ## 7. Decisions for Chris
 
 None that block the work. All ideas keep the same bits and the same precision. Later: merging this branch and `speed-2026-12-22` into `main`.
+
+## 8. Post-review kernel updates (G1, G2, G6 — 2026-12-29)
+
+Merged locally into `main` (`5d2dfed`, not pushed):
+- **Turned MXFP4 guest layout (`G1`, `shim_outer_turned` / `shim_grouped_outer_turned`, `RATTLE_TURN_GROUPED`):** keeps resident `experts` row-major (avoids the decode regression seen when turning resident experts: 45.6–72.0 vs 81.8 tok/s) while keeping prefill `guests` in turned layout to skip all `turn_back` calls. With `RATTLE_TOGETHER_FROM=4` (down from 8), NemoChonk 8k prefill rose `529.4 → 560.0 tok/s` (+5.8%) and 300-token prefill `241.8 → 264.6 tok/s` (+9.4%).
+- **Double-buffered `cp.async.cg.shared.global` (`G6`, `tensor_product_cpasync<8, 4>` in `engine/gpu/shim/tensor.cu`, `RATTLE_CP_ASYNC`):** on `sm_80+` with `blocks % 8 == 0` (16-byte aligned Q8_0 rows; MXFP4 rows are 17-byte blocks so skipped), pipelines 32×16-byte copies per warp (+8 KB shmem → 33 KB total). NemoChonk 8k prefill rose `556.7 → 611.4 tok/s` (+9.8% over `G1`; **620.0 tok/s** combined on `main`).
+- **`G2` kernel & register fixes (`RATTLE_FIX_SPILLS`, `RATTLE_MUSE_FAST_DRAFT`):** `outer_first` for `Q4_K`/`Q5_K` (`experts.cu`, Qwen4 write 128 `73.4 → 75.2 tok/s`), `multiply_nvfp4<8,4>` base+stride (`products.cu`, `251 → 239` regs, 0 spills via `ptxas -v`), `Q4Strip`/`NvStrip` `count > 32` guard (`tiles.cu`), and `multiply_q4k_one<1>` for `wide` (`products.cu`).
+- **Dropped in `G2`:** replacing `multiply_q4k_few<8, 6/7>` with `<4, 6/7>` regressed Muse 8k verify passes `53.4 → 49.1 tok/s` (-8.1%) because `<8, 6/7>` loads `x` once for 8 rows; reverted.

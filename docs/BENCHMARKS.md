@@ -1,4 +1,4 @@
-# Benchmarks (2026-12-19, updated 2026-12-27)
+# Benchmarks (2026-12-19, updated 2026-12-29)
 
 The sections are in the order of their dates, but for the last three (Muse Glimmer's two files, and passes of a few tokens with Qwen4's drafter), and a later one replaces the speeds of an earlier one.
 Since the evening of 2026-12-23 the run scripts have a context of 262,144 tokens, and 163,840 for Muse Glimmer. In the sections before "what a context of 262,144 tokens costs",
@@ -502,3 +502,22 @@ Time for the blocks of 1 / 4 / 8 / 16 / 32 tokens before the change: 185 / 345 /
 - All 8 Muse Glimmer CUDA kernels (`engine/gpu/shim/muse_glimmer.cu`) pass CPU vs GPU parity on both RTX 3060 Ti (`sm_86`) and Tesla P100 (`sm_60`) within `1.43e-6`. Arch-tuned `multiply_q6k_decode` (`KROWS=2` on `sm_86`, `KROWS=4/8` on `sm_60` to avoid 24 KB L1/Tex thrashing) + deferred-scale `multiply_q80split` pass `tools/check_kernels.py` bit-exact (`1.2e-8`–`1.6e-8` max product error on both cards and CPU).
 - Per-stage steady timing (`RATTLE_PROFILE=1`, `n=1` decode ~199 ms): `gpu0=16.4 ms`, `gpu1=46.5 ms`, `cpu=97–105 ms` (95% of 39.3 GB/s DDR RAM BW), `output=32–35 ms`.
 - Model file currently resides on SATA `/mnt/Stuff` (567 MB/s); moving to NVMe `/mnt/Models` would reduce cold-cache reads further.
+
+## 2026-12-29 update (speed review groups `G1`–`G6`, commit `5d2dfed`)
+
+Dual-GPU runs on `bench_300_8k.ids`, `TOKENS=64`, 0 bytes in swap (`ctx=65536` for Qwen4/NemoChonk, `ctx=32768` with `dflash k=2` for Muse Glimmer `UD-Q4_K_XL`). Raw logs: `/mnt/Stuff/reports/speed-review-2026-12-28/`.
+
+| Model & config | Load | 300 read (tok/s) | 8k read (tok/s) | 8k TTFT | 8.3k read (tok/s) | Write 64 / 64 / 128 (tok/s) | Hits |
+|---|---|---|---|---|---|---|---|
+| NemoChonk baseline (`TURN_GROUPED=0, FROM=8`, mean of 2) | 14.2 s | 241.8 | 529.4 | 15.11 s | 507.5 | 83.7 / 81.7 / 82.7 | 64.68% |
+| NemoChonk `G1` (`TURN_GROUPED=1, FROM=4`, mean of 2) | 13.6 s | 264.6 (+9.4%) | 560.0 (+5.8%) | 14.29 s | 538.3 (+6.1%) | 82.9 / 81.1 / 82.0 | 64.68% |
+| NemoChonk `G1+G6` (`CP_ASYNC=1`, mean of 2) | 15.1 s | 262.7 | 611.4 (+9.8% vs `G1`) | 13.09 s | 583.3 | 83.7 / 81.9 / 82.7 | 64.68% |
+| **NemoChonk combined `main` (`5d2dfed`)** | **13.1 s** | **289.8** | **620.0 (+17.1%)** | **12.90 s** | **595.4** | **82.9 / 83.1 / 83.0** | 65.01% |
+| **Qwen4 combined `main` (`5d2dfed`, `b=1024`)** | **5.8 s** | **359.9** | **851.0** | **9.40 s** | **811.0** | **82.3 / 68.1 / 74.5** | 90.23% |
+| Muse `UD-Q4_K_XL` baseline (`FAST_DRAFT=0, FIX_SPILLS=0`) | 4.0 s | 197.4 | 279.6 | 28.61 s | 275.5 | 39.0 / 52.4 / 44.7 | — |
+| **Muse `UD-Q4_K_XL` combined `main` (`5d2dfed`)** | **4.5 s** | **201.9** | **291.5 (+4.1%)** | **27.45 s** | **286.9** | **39.5 / 53.7 / 45.6** | — |
+
+Isolated A/B checks:
+- **G2 (`g2_iso.log`):** Qwen4 `FIX_SPILLS=0 → 1` write 128 `73.4 → 75.2 tok/s` (+2.5%); Muse `FAST_DRAFT=0 → 1` write 64 after 8k `52.4 → 53.1 tok/s` (+1.3%).
+- **G3 (`g3_g6_ab.log`):** warm load Qwen4 `6.6 → 6.2 s` (`-6.1%`); NemoChonk `14.4 → 14.4 s`, Muse `4.7 → 4.7 s` (page cache warm).
+- **G5 (`g3_g6_ab.log`, `temp=0.7, min_p=0.005, top_k=0`):** NemoChonk write 128 `75.5/79.0 → 78.8/78.8` (mean `77.3 → 78.8 tok/s`, +1.9%).

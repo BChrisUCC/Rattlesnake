@@ -1,6 +1,6 @@
 # The Rattlesnake project
 
-An overview, as of 2026-12-28. `PROGRESS.md` has the measurements and decisions behind it, `PROMPT.md` the full specification, `AGENTS.md` the AI workflow and documentation sync rules, and `README.md` how to use the program.
+An overview, as of 2026-12-29. `PROGRESS.md` has the measurements and decisions behind it, `PROMPT.md` the full specification, `AGENTS.md` the AI workflow and documentation sync rules, and `README.md` how to use the program.
 
 ## What we are working towards
 Rattlesnake is one program, `rattlenode`, that runs large language models on this computer, without llama.cpp or another engine in it:
@@ -107,6 +107,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Times and bars in the terminal (2026-12-28) | Loading, reading, downloads and checks show a bar, and each message its times and speeds |
 | NVFP4 (2026-12-28) | These files are read too: Muse Glimmer writes 23.5 tok/s with one, 25.2 with the usual file. Q6_K experts use the 3060 Ti's Tensor Cores |
 | Muse Glimmer's drafter | Lends its memory to chats of more than about 84,000 tokens, so 163,840 are allowed with it |
+| Speed review groups `G1`–`G6` (2026-12-29, `5d2dfed`) | Local merge into `main` (not pushed): hybrid turned MXFP4 guests, `together()` `8→4`, double-buffered `cp.async` in `tensor_product`, `outer_first` `Q4_K`/`Q5_K`, zero-roundtrip Muse draft, NVFP4 reg reduction, parallel `turn_all`/unlocked `shim_pin`/single-read Muse load, conservative `min_p` sampling cutoff. NemoChonk 8k prefill **620.0 tok/s** (was 529.4, +17.1%), Qwen4 8k **851.0 tok/s** (top-1 **99.7190%**), Muse `UD-Q4_K_XL` 8k **291.5 tok/s** (+4.1%) |
 
 ## Still to do
 **Optional next, not decided**
