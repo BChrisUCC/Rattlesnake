@@ -83,6 +83,11 @@ impl Room {
 fn weigh_all(scores: &[f32], best: f64, inv_temp: f64, least: f64, weights: &mut Vec<f64>) -> f64 {
     if weights.len() != scores.len() { weights.resize(scores.len(), ABSENT); }
     let (bests, factor, leasts) = (f64x4::splat(best), f64x4::splat(inv_temp), f64x4::splat(least));
+    let fast = !std::env::var("RATTLE_FAST_SAMPLE").is_ok_and(|t| t == "0");
+    // Conservative cutoff slightly below best + ln(least) / inv_temp so borderline tokens still run exp() exactly.
+    let cutoff = if fast && least > 0.0 && inv_temp > 0.0 { best + (least.ln() - 1e-6) / inv_temp } else { f64::NEG_INFINITY };
+    let cutoffs = f64x4::splat(cutoff);
+    let absents = f64x4::splat(ABSENT);
     let mut total = 0.0;
     let parts = scores.chunks_exact(4);
     let rest = parts.remainder();
@@ -90,13 +95,17 @@ fn weigh_all(scores: &[f32], best: f64, inv_temp: f64, least: f64, weights: &mut
     for (part, to) in parts.zip(weights.chunks_exact_mut(4)) {
         let some = f64x4::from_array([part[0] as f64, part[1] as f64, part[2] as f64, part[3] as f64]);
         let is_there = some.simd_gt(f64x4::splat(f64::NEG_INFINITY));
+        if fast && !(is_there & some.simd_ge(cutoffs)).any() {
+            absents.copy_to_slice(to);
+            continue;
+        }
         let values = ((is_there.select(some, bests) - bests) * factor).exp();
-        let values = (is_there & values.simd_ge(leasts)).select(values, f64x4::splat(ABSENT));
+        let values = (is_there & values.simd_ge(leasts)).select(values, absents);
         values.copy_to_slice(to);
         for value in values.to_array() { total += value; }
     }
     for (&score, to) in rest.iter().zip(weights[whole..].iter_mut()) {
-        let value = if score > f32::NEG_INFINITY { ((score as f64 - best) * inv_temp).exp() } else { ABSENT };
+        let value = if score > f32::NEG_INFINITY && (!fast || score as f64 >= cutoff) { ((score as f64 - best) * inv_temp).exp() } else { ABSENT };
         *to = if value >= least { value } else { ABSENT };
         total += *to;
     }

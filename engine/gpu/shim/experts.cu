@@ -496,8 +496,10 @@ template <typename Format>
 void start_outer(const Allocation *weights, const Packed *downs, uint32_t room, const Allocation *slots, const Allocation *shares, const Allocation *x,
                  const Allocation *out, uint32_t n, uint32_t used, uint32_t adds) {
     const uint8_t *down = place<uint8_t>(weights, downs->at);
-    if constexpr (std::is_same_v<Format, MXFP4>) {
-        if (used > 1 && used <= 16 && can_read<Format>(down, downs)) {
+    static const char *fix_spills = getenv("RATTLE_FIX_SPILLS");
+    const bool more_outer = !(fix_spills && *fix_spills == '0');
+    if constexpr (std::is_same_v<Format, MXFP4> || std::is_same_v<Format, Q45K<false>> || std::is_same_v<Format, Q45K<true>>) {
+        if ((std::is_same_v<Format, MXFP4> || more_outer) && used > 1 && used <= 16 && can_read<Format>(down, downs)) {
             outer_first<Format, 4><<<dim3((downs->rows + 7) / 8, n), used * 32>>>(down, U(slots), F(shares), F(x), F(out), downs->blocks, downs->rows, used, room, adds);
             return;
         }

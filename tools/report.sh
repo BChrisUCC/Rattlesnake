@@ -40,8 +40,16 @@ def script_of(name):
         found = re.search(rf'^{word}=(?:\$\{{{word}:-)?([\w.]+)\}}?$', text, re.M)
         return found[1] if found else other
     model = re.search(r'^MODEL=\$\{\w+:-(.+)\}$', text, re.M)[1]
+    draft = own('DRAFT_DEFAULT', 'none')
+    draft_k = own('DRAFT_K_DEFAULT', '4')
+    # run-muse-glimmer.sh upgrades DRAFT_DEFAULT to `model` when the dflash file exists beside the model.
+    if name == 'muse' and 'dflash' in text:
+        dflash = os.path.join(os.path.dirname(model), 'dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf')
+        if os.access(dflash, os.R_OK):
+            draft = 'model'
+            draft_k = '2'
     options = ['--ctx-size', own('CONTEXT_DEFAULT'), '--batch-size', own('BATCH_DEFAULT', '1024'), '--threads', own('THREADS', '8'),
-               '--draft', own('DRAFT_DEFAULT', 'none'), '--draft-k', own('DRAFT_K_DEFAULT', '4')]
+               '--draft', draft, '--draft-k', draft_k]
     return options, model
 
 
