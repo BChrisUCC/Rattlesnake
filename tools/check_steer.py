@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """check_steer.py PROGRAM [CARD_PROGRAM DEVICE]: tries engine/steer (tests/steer:check) on files made here: sound ones, broken ones, the steps against 64-bit
 math, the marks of settings, and LoRA adapters. It needs no model, and takes some seconds. With CARD_PROGRAM (tests/steer:card), the kernel is tried on that card too."""
-import concurrent.futures, os, struct, subprocess, sys, tempfile
+import concurrent.futures, json, os, struct, subprocess, sys, tempfile
 import numpy as np
 
 program = os.path.abspath(sys.argv[1])
@@ -69,6 +69,16 @@ say(read(good, 0, 1)[0] == 1, 'no direction in the layers is refused')
 rows = np.stack([unit(), unit()])
 code, out = read(gguf('rows.gguf', OWN, [('blk.3.ffn.direction', [HIDDEN, 2], rows), ('blk.3.ffn.strength', [2], [0.5, 2.0])]))
 say(code == 0 and [line.split()[7] for line in out.splitlines()[1:]] == ['0.5', '2'], f'two directions in one place {out}')
+# NInfer-all's form: the directions are the columns, and the model's name has its size.
+NINFER = {'general.type': 'adapter', 'general.architecture': 'qwen4exp_nano', 'adapter.type': 'ninfer.direction'}
+powers = ('blk.3.ffn_output.strength', [2], [0.5, 2.0])
+form = [('blk.3.ffn_output.basis', [2, HIDDEN], rows.T), powers, ('blk.2.attn_output.basis', [1, HIDDEN], one[2])]
+same = gguf('same.gguf', OWN, [('blk.3.ffn.direction', [HIDDEN, 2], rows), ('blk.3.ffn.strength', [2], [0.5, 2.0]), one])
+code, out = read(gguf('ninfer.gguf', NINFER, form))
+say(code == 0 and out.split()[1] == read(same)[1].split()[1], f"NInfer-all's directions are the same as in this program's own form {out if code else ''}")
+for what, pairs, tensors in (('for another model', {**NINFER, 'general.architecture': 'nemochonk_nano'}, form), ('for a model whose name only begins alike', {**NINFER, 'general.architecture': 'qwen4expo'}, form),
+                             ('with rows instead of columns', NINFER, [('blk.3.ffn_output.basis', [HIDDEN, 2], rows)]), ('with names of the own form', NINFER, [one])):
+    code, out = read(gguf('ninfer_bad.gguf', pairs, tensors)); say(code == 1, f"refused: NInfer-all's directions {what}")
 control = gguf('control.gguf', VECTOR, [(f'direction.{n}', [HIDDEN], unit() * 3) for n in range(1, BLOCKS)])
 code, out = read(control)
 say(code == 0 and [line.split()[:3] for line in out.splitlines()[1:]] == [[str(n), 'State', 'Add'] for n in range(1, BLOCKS)], 'a control vector')
@@ -162,6 +172,36 @@ bad = {
 }
 for at, (what, (pairs, tensors)) in enumerate(bad.items()):
     code, out = adapter(gguf(f'l{at}.gguf', pairs, tensors)); say(code == 1 and out.startswith('refused: '), f'refused: {what}')
+
+code, out = adapter(gguf('ninfer.gguf', NINFER, form)); say(code == 1 and '--steer' in out, f'directions given as an adapter: {out}')
+
+# The converter from PEFT's form, with its own order of joined experts.
+def peft(where, tensors, **config):
+    os.makedirs(os.path.join(folder, where), exist_ok=True); head, data = {}, b''
+    for name, values in tensors.items():
+        raw = np.ascontiguousarray(values, np.float32).tobytes(); head[name] = {'dtype': 'F32', 'shape': list(values.shape), 'data_offsets': [len(data), len(data) + len(raw)]}; data += raw
+    head = json.dumps(head).encode()
+    with open(os.path.join(folder, where, 'adapter_model.safetensors'), 'wb') as f: f.write(struct.pack('<Q', len(head)) + head + data)
+    config = {'peft_type': 'LORA', 'base_model_name_or_path': 'Qwen/Qwen4-35B-A3B', 'r': 2, 'lora_alpha': 3, 'bias': 'none', **config}
+    with open(os.path.join(folder, where, 'adapter_config.json'), 'w') as f: json.dump(config, f)
+    to = os.path.join(folder, f'{where}.gguf'); done = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'convert_lora.py'), os.path.join(folder, where), to], capture_output=True, text=True)
+    return done.returncode, to, done.stderr
+LAYER = 'base_model.model.model.language_model.layers.'
+qa, qb, ea, eb = (rng.normal(size=s).astype(np.float32) for s in ((2, COLUMNS), (24, 2), (5, 2, 24), (5, COLUMNS, 2)))
+linear = {LAYER + '0.self_attn.q_proj.lora_A.weight': qa, LAYER + '0.self_attn.q_proj.lora_B.weight': qb}
+joined = {LAYER + '1.mlp.experts.lora_A.weight': ea.reshape(10, 24), LAYER + '1.mlp.experts.lora_B.weight': eb.transpose(1, 2, 0).reshape(COLUMNS, 10)}
+code, to, why = peft('peft', {**linear, **joined}, target_parameters=['model.layers.1.mlp.experts.down_proj'])
+want = gguf('want.gguf', {**LORA, 'adapter.lora.alpha': 0.0}, [('blk.0.attn_q.weight.lora_a', [COLUMNS, 2], qa), ('blk.0.attn_q.weight.lora_b', [2, 24], qb * np.float32(1.5)),
+    ('blk.1.ffn_down_exps.weight.lora_a', [24, 2, 5], ea), ('blk.1.ffn_down_exps.weight.lora_b', [2, COLUMNS, 5], eb * np.float32(1.5))])
+say(code == 0 and adapter(to)[0] == 0 and adapter(to)[1].split()[1] == adapter(want)[1].split()[1], f'an adapter converted from the form of PEFT {why}')
+ga, gb = rng.normal(size=(1, COLUMNS)).astype(np.float32), rng.normal(size=(9, 1)).astype(np.float32); ka, kb = rng.normal(size=(2, COLUMNS)).astype(np.float32), rng.normal(size=(18, 2)).astype(np.float32)
+qkv, gate = ({LAYER + f'0.linear_attn.{part}.lora_A.weight': x, LAYER + f'0.linear_attn.{part}.lora_B.weight': y} for part, x, y in (('in_proj_qkv', ka, kb), ('in_proj_z', ga, gb)))
+code, to, why = peft('peft_joined', {**qkv, **gate}, rank_pattern={'in_proj_z': 1}); block = np.zeros((27, 3), np.float32); block[:18, :2] = kb * np.float32(1.5); block[18:, 2:] = gb * np.float32(3)
+data = open(to, 'rb').read() if code == 0 else b''
+say(b'blk.0.attn_qkv_gate.weight.lora_a' in data and block.tobytes() in data and np.concatenate([ka, ga]).tobytes() in data, f'the converter joins queries, keys, values and gate as the model has them {why}')
+for what, tensors, config in (('DoRA', linear, {'use_dora': True}), ('an unknown part', {**linear, LAYER + '0.mlp.gate.lora_A.weight': qa, LAYER + '0.mlp.gate.lora_B.weight': qb}, {}), ('another model', linear, {'base_model_name_or_path': 'a/Llama'}),
+                              ('one half', dict(list(linear.items())[:1]), {}), ("the experts' other matrices", joined, {'target_parameters': ['mlp.experts.up_proj']}), ('another rank than the config says', linear, {'r': 4})):
+    code, to, why = peft('peft_bad', tensors, **config); say(code != 0 and why.startswith('convert_lora.py: ') and not os.path.exists(to), f'the converter refuses {what}: {why.strip()[-120:]}')
 
 worst = 0.0
 path, out = os.path.join(folder, 'x.bin'), os.path.join(folder, 'y.bin')

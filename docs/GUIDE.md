@@ -296,8 +296,10 @@ and holds from the next answer on, never within one:
 Remembered chats, on the disk too, belong to the exact strengths that they were read with. So after a change the chat is read once more, and after a change back the earlier one is still there if there was room.
 A chat that was saved under a name can only be loaded with the strengths of its time.
 
-Two kinds of files work. The program's own has a direction for the attention part or the feed-forward part of a layer (`docs/FORMATS.md`). llama.cpp's control vectors
+Three kinds of files work. The program's own has a direction for the attention part or the feed-forward part of a layer (`docs/FORMATS.md`). llama.cpp's control vectors
 (`general.architecture` = `controlvector`) are added X times to the state after a layer. For NemoChonk, which llama.cpp loads such a file for without any effect, they do have one here.
+
+NInfer-all's direction adapters (`adapter.type` = `ninfer.direction`) are the third kind: here they belong to `--steer`, not to `--lora`, and 1 takes out as much as their maker chose.
 
 **Making such a file.** If someone changed a model, for example so that it refuses less, this compares their file with the normal one:
 ```sh
@@ -330,6 +332,12 @@ It can be given several times, also together with `--steer`, and needs the cards
 - in the terminal with `/lora 0.5`, `/lora off`, or `/lora NAME 0.5`;
 - in a request with `"lora": [{"id": 0, "scale": 0.5}]`. Adapters that aren't in the list are off for this answer, and an empty list changes nothing. The ids come from `GET /lora-adapters`;
 - for all clients with `POST /lora-adapters` and the same as the body. There, an empty list turns all off.
+
+Many adapters are published in PEFT's form instead (`adapter_model.safetensors` and `adapter_config.json`). `tools/convert_lora.py` turns those for the three models into GGUF, with nothing but numpy, and names what it can't turn:
+```sh
+python3 tools/convert_lora.py FOLDER adapter.gguf
+```
+It knows the parts for Qwen4's routed experts, all in one matrix there, and NemoChonk's names in vLLM. An adapter belongs to the model it was made from: one that updates somebody's changed model does something else to the normal one.
 
 Unlike llama.cpp, the program refuses an id that doesn't exist, and at the start an adapter with a part that it can't use, with the part's name. Those are the table of token embeddings and norms.
 An adapter's part for a block that only drafts is left out with a warning, since no answer depends on it.

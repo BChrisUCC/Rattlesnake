@@ -78,3 +78,5 @@ A GGUF file, version 3, with these entries. Anything else in it is refused, and 
 | `blk.N.PLACE.center` | F32, a number for each row, 0 without it: how much of the direction stays when it is removed |
 
 What the part writes, `y`, becomes `y - X * strength * (y . v - center) * v`, for one row `v` after another. `rattlenode directions` and `--contrast` write such files.
+
+NInfer-all's files with `adapter.type` = `ninfer.direction` are read too. There `blk.N.attn_output.basis` and `blk.N.ffn_output.basis` hold the directions as columns, so the count comes first in the shape, each with a `strength` tensor and no center. `general.architecture` may have a size after the model's name, such as `nemochonk_nano`.

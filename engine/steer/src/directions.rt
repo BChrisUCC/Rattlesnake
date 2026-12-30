@@ -6,6 +6,9 @@
 //! strength that the user sets, and `blk.N.PLACE.center` (0 without it) is how much of the direction stays when it is removed. Both have one number for
 //! each row. Several rows act one after another, so they should be square to each other.
 //!
+//! NInfer-all's direction adapters (`adapter.type` = `ninfer.direction`) hold the same: `blk.N.attn_output.basis` and `blk.N.ffn_output.basis`, whose columns
+//! are the directions, each with a `strength` tensor. They have no center.
+//!
 //! A control vector has `general.architecture` = `controlvector` and `direction.N`, which is added to the state after block N, counted from 0.
 //! Block 0 never has one.
 
@@ -60,6 +63,9 @@ pub struct Shape<'a> {
 /// How far a direction's length may be from 1. It is made exactly 1 then.
 const SLACK: f64 = 0.01;
 
+/// The kind of NInfer-all's adapters that are directions.
+pub(crate) const NINFER: &str = "ninfer.direction";
+
 /// The most directions for one place.
 const MOST_ROWS: u64 = 64;
 
@@ -70,13 +76,18 @@ pub fn read_directions(path: &str, shape: Shape, layers: Option<(usize, usize)>)
     let architecture = file.text("general.architecture");
     let mut all = if architecture.as_deref() == Some("controlvector") {
         control_vector(&file, shape)?
+    } else if file.text("adapter.type").as_deref() == Some(NINFER) {
+        // It writes the names with their size, such as nemochonk_nano.
+        let fits = architecture.as_deref().is_some_and(|own| own == shape.architecture || own.strip_prefix(shape.architecture).is_some_and(|rest| rest.starts_with('_')));
+        if !fits { return file.unfit(&format!("is for a model of the kind {}, but this one is {}", architecture.as_deref().unwrap_or("?"), shape.architecture)); }
+        own(&file, shape, true)?
     } else {
         if file.text("general.type").as_deref() != Some("steer") { return file.unfit("has no directions: it is neither a file of this program for them nor a control vector"); }
         if file.header.number(b"steer.version") != Some(1) { return file.unfit("was made for another version of this program"); }
         if architecture.as_deref() != Some(shape.architecture) {
             return file.unfit(&format!("is for a model of the kind {}, but this one is {}", architecture.as_deref().unwrap_or("?"), shape.architecture));
         }
-        own(&file, shape)?
+        own(&file, shape, false)?
     };
     if all.is_empty() { return file.unfit("has no directions"); }
     if let Some((first, last)) = layers { all.retain(|own| own.block >= first && own.block <= last); }
@@ -129,22 +140,30 @@ fn control_vector(file: &Opened, shape: Shape) -> Result<Vec<Direction>, Unfit> 
 }
 
 #[unconfined]
-fn own(file: &Opened, shape: Shape) -> Result<Vec<Direction>, Unfit> {
+fn own(file: &Opened, shape: Shape, ninfer: bool) -> Result<Vec<Direction>, Unfit> {
+    let (mixer, ffn, direction) = if ninfer { ("attn_output", "ffn_output", "basis") } else { ("mixer", "ffn", "direction") };
     let (mut all, mut extras) = (Vec::new(), Vec::new());
     for tensor in file.header.tensors() {
         let name = file.name_of(tensor)?;
         let parts: Vec<&str> = name.split('.').collect();
         let (block, at, what) = match parts[..] {
-            ["blk", block, place, what] => (number(block), match place { "mixer" => Some(At::Mixer), "ffn" => Some(At::Ffn), _ => None }, what),
+            ["blk", block, place, what] => {
+                let at = if place == mixer { Some(At::Mixer) } else if place == ffn { Some(At::Ffn) } else { None };
+                (number(block), at, if what == direction { "direction" } else if what == "direction" || (ninfer && what == "center") { "" } else { what })
+            }
             _ => (None, None, ""),
         };
         let (Some(block), Some(at)) = (block, at) else { return file.unfit(&format!("has {name}, which this program doesn't know")) };
         if block >= shape.blocks { return file.unfit(&format!("has {name}, but the model has only {} layers", shape.blocks)); }
         match what {
             "direction" => {
-                let count = tensor.shape[1];
+                let count = tensor.shape[if ninfer { 0 } else { 1 }];
                 if count == 0 || count > MOST_ROWS { return file.unfit(&format!("has {name} with {count} directions, and this program takes 1 to {MOST_ROWS}")); }
-                for row in file.floats(&name, tensor, [shape.hidden as u64, count, 1, 1])?.chunks_exact(shape.hidden) {
+                let rows = if ninfer {
+                    let columns = file.floats(&name, tensor, [count, shape.hidden as u64, 1, 1])?;
+                    (0..count as usize).flat_map(|at| columns.iter().skip(at).step_by(count as usize).copied()).collect()
+                } else { file.floats(&name, tensor, [shape.hidden as u64, count, 1, 1])? };
+                for row in rows.chunks_exact(shape.hidden) {
                     let length = row.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
                     if (length - 1.0).abs() > SLACK { return file.unfit(&format!("has {name} with the length {length:.3} instead of 1")); }
                     let vector = row.iter().map(|&x| (x as f64 / length) as f32).collect();
