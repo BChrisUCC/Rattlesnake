@@ -1,0 +1,35 @@
+#![dialect(Rust)]
+//! `find NORMAL CHANGED FIRST LAST THREADS [OUT]`, with all files of a model separated by commas: the directions of some blocks, and all their numbers
+//! one after another in OUT.
+
+#![targets("x86_64-linux")]
+
+use directions::{Change, Found, Unfound, find, places};
+use shards::Files;
+
+#[unconfined]
+fn main() {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let open = |own: &str| Files::open(&own.split(',').map(String::from).collect::<Vec<_>>()).unwrap();
+    let (normal, changed) = (open(&words[0]), open(&words[1]));
+    let number = |at: usize| words[at].parse::<usize>().unwrap();
+    let show = |own: &Found| {
+        let strengths: Vec<String> = own.taken.iter().map(|own| format!("{:.4}", own.1)).collect();
+        println!("{} {} count {} strengths {} stands_out {:.2} fits {:.4} share {:.4} size {:.4}", own.block, own.place, own.low.len(), strengths.join(","), own.stands_out, own.fits, own.share, own.size);
+    };
+    let mut out: Vec<u8> = Vec::new();
+    for place in places(&normal).unwrap().1.iter().filter(|own| own.block >= number(2) && own.block <= number(3)) {
+        match find(&Change { normal: &normal, changed: &changed }, place, number(4)) {
+            Ok(own) => {
+                print!("{} ", if own.taken.is_empty() { "other" } else { "taken" });
+                show(&own);
+                for low in &own.low { out.extend(low.0.iter().flat_map(|x| x.to_le_bytes())); }
+            }
+            Err(Unfound::Same) => println!("same {} {}", place.block, place.name),
+            Err(Unfound::Noise { size, stands_out, fits }) => println!("noise {} {} size {size:.4} stands_out {stands_out:.2} fits {fits:.4}", place.block, place.name),
+            Err(Unfound::Failed(why)) => println!("failed {why:?}"),
+            Err(Unfound::Uneven(name)) => println!("uneven {name}"),
+        }
+    }
+    if let Some(path) = words.get(5) { std::fs::write(path, &out).unwrap(); }
+}

@@ -1,0 +1,100 @@
+#![dialect(Rust)]
+//! Writes what was found as a GGUF file: directions as `engine/steer` reads them, or a LoRA adapter in llama.cpp's form.
+
+use crate::find::Found;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+
+fn text(out: &mut Vec<u8>, own: &str) {
+    out.extend_from_slice(&(own.len() as u64).to_le_bytes());
+    out.extend_from_slice(own.as_bytes());
+}
+
+fn key(out: &mut Vec<u8>, name: &str, kind: u32, value: &[u8]) {
+    text(out, name);
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(value);
+}
+
+/// A tensor of floats, with the length of a row first in its shape. The numbers are only made when they are written, since experts have many.
+struct Tensor<'a> {
+    name: String,
+    shape: Vec<u64>,
+    rows: Box<dyn Fn(&mut dyn FnMut(&[f32]) -> std::io::Result<()>) -> std::io::Result<()> + 'a>,
+}
+
+const WHOLE: u32 = 4;
+const FLOAT: u32 = 6;
+const TEXT: u32 = 8;
+
+/// Writes a file that isn't there yet.
+#[unconfined]
+fn put(path: &str, kind: &str, architecture: &str, own: (&str, u32, Vec<u8>), more: Option<(&str, &str)>, tensors: &[Tensor]) -> Result<(), String> {
+    let value = |own: &str| { let mut out = Vec::new(); text(&mut out, own); out };
+    let mut head = b"GGUF".to_vec();
+    head.extend_from_slice(&3u32.to_le_bytes());
+    for count in [tensors.len(), 3 + more.iter().count()] { head.extend_from_slice(&(count as u64).to_le_bytes()); }
+    key(&mut head, "general.type", TEXT, &value(kind));
+    key(&mut head, "general.architecture", TEXT, &value(architecture));
+    key(&mut head, own.0, own.1, &own.2);
+    if let Some((name, own)) = more { key(&mut head, name, TEXT, &value(own)); }
+    let mut at = 0u64;
+    for own in tensors {
+        text(&mut head, &own.name);
+        head.extend_from_slice(&(own.shape.len() as u32).to_le_bytes());
+        for size in &own.shape { head.extend_from_slice(&size.to_le_bytes()); }
+        head.extend_from_slice(&0u32.to_le_bytes());
+        head.extend_from_slice(&at.to_le_bytes());
+        at += (own.shape.iter().product::<u64>() * 4).next_multiple_of(32);
+    }
+    head.resize(head.len().next_multiple_of(32), 0);
+    let made = || -> std::io::Result<()> {
+        let mut out = BufWriter::new(File::options().write(true).create_new(true).open(path)?);
+        out.write_all(&head)?;
+        for own in tensors {
+            let mut bytes = 0usize;
+            (own.rows)(&mut |row| {
+                bytes += row.len() * 4;
+                out.write_all(&row.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
+            })?;
+            assert!(bytes as u64 == own.shape.iter().product::<u64>() * 4, "a tensor has a wrong length");
+            out.write_all(&vec![0u8; bytes.next_multiple_of(32) - bytes])?;
+        }
+        out.flush()?;
+        out.get_ref().sync_all()
+    };
+    made().map_err(|error| format!("can't write {path}: {error}"))
+}
+
+/// The directions that were taken out, for `--steer`. Places without any are left out.
+#[unconfined]
+pub fn write_directions(path: &str, architecture: &str, all: &[Found]) -> Result<(), String> {
+    let mut tensors = Vec::new();
+    for own in all.iter().filter(|own| !own.taken.is_empty()) {
+        let (name, count) = (format!("blk.{}.{}", own.block, own.place), own.taken.len() as u64);
+        tensors.push(Tensor { name: format!("{name}.direction"), shape: vec![own.taken[0].0.len() as u64, count], rows: Box::new(move |put| own.taken.iter().try_for_each(|own| put(&own.0))) });
+        tensors.push(Tensor { name: format!("{name}.strength"), shape: vec![count], rows: Box::new(move |put| put(&own.taken.iter().map(|own| own.1).collect::<Vec<f32>>())) });
+    }
+    put(path, "steer", architecture, ("steer.version", WHOLE, 1u32.to_le_bytes().to_vec()), None, &tensors)
+}
+
+/// The whole change as an adapter: with the scale 1, the normal model does what the changed one does.
+#[unconfined]
+pub fn write_adapter(path: &str, architecture: &str, all: &[Found]) -> Result<(), String> {
+    let mut tensors = Vec::new();
+    for own in all {
+        let (rank, rows) = (own.low.len(), own.low[0].0.len());
+        for part in &own.parts {
+            let shape = |a: usize, b: usize| if part.count > 1 { vec![a as u64, b as u64, part.count as u64] } else { vec![a as u64, b as u64] };
+            tensors.push(Tensor { name: format!("{}.lora_a", part.name), shape: shape(part.columns, rank), rows: Box::new(move |put| {
+                for expert in 0..part.count { for low in &own.low { put(&low.1[part.first + expert * part.columns..][..part.columns])?; } }
+                Ok(())
+            }) });
+            tensors.push(Tensor { name: format!("{}.lora_b", part.name), shape: shape(rank, rows), rows: Box::new(move |put| {
+                let same: Vec<f32> = (0..rows).flat_map(|row| own.low.iter().map(move |low| low.0[row])).collect();
+                (0..part.count).try_for_each(|_| put(&same))
+            }) });
+        }
+    }
+    put(path, "adapter", architecture, ("adapter.lora.alpha", FLOAT, 0f32.to_le_bytes().to_vec()), Some(("adapter.type", "lora")), &tensors)
+}

@@ -2,8 +2,9 @@
 //! Files with directions: this program's own, and llama.cpp's control vectors.
 //!
 //! The own form is a GGUF file with `general.type` = `steer`, `general.architecture` = the model's, `steer.version` = 1, and for a block N and a
-//! place (`mixer` or `ffn`) `blk.N.PLACE.direction`, of the length 1. `blk.N.PLACE.strength` (1 without it) is multiplied with the strength that
-//! the user sets, and `blk.N.PLACE.center` (0 without it) is how much of the direction stays when it is removed. Both have one number.
+//! place (`mixer` or `ffn`) `blk.N.PLACE.direction`, one or a few rows of the length 1. `blk.N.PLACE.strength` (1 without it) is multiplied with the
+//! strength that the user sets, and `blk.N.PLACE.center` (0 without it) is how much of the direction stays when it is removed. Both have one number for
+//! each row. Several rows act one after another, so they should be square to each other.
 //!
 //! A control vector has `general.architecture` = `controlvector` and `direction.N`, which is added to the state after block N, counted from 0.
 //! Block 0 never has one.
@@ -58,6 +59,9 @@ pub struct Shape<'a> {
 
 /// How far a direction's length may be from 1. It is made exactly 1 then.
 const SLACK: f64 = 0.01;
+
+/// The most directions for one place.
+const MOST_ROWS: u64 = 64;
 
 /// Reads a file. With `layers`, only the directions of these blocks count, the first and the last one included.
 #[unconfined]
@@ -138,24 +142,27 @@ fn own(file: &Opened, shape: Shape) -> Result<Vec<Direction>, Unfit> {
         if block >= shape.blocks { return file.unfit(&format!("has {name}, but the model has only {} layers", shape.blocks)); }
         match what {
             "direction" => {
-                let mut vector = file.floats(&name, tensor, [shape.hidden as u64, 1, 1, 1])?;
-                let length = vector.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
-                if (length - 1.0).abs() > SLACK { return file.unfit(&format!("has {name} with the length {length:.3} instead of 1")); }
-                for x in &mut vector { *x = (*x as f64 / length) as f32; }
-                all.push(Direction { block, at, how: How::Along { center: 0.0 }, factor: 1.0, vector });
+                let count = tensor.shape[1];
+                if count == 0 || count > MOST_ROWS { return file.unfit(&format!("has {name} with {count} directions, and this program takes 1 to {MOST_ROWS}")); }
+                for row in file.floats(&name, tensor, [shape.hidden as u64, count, 1, 1])?.chunks_exact(shape.hidden) {
+                    let length = row.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
+                    if (length - 1.0).abs() > SLACK { return file.unfit(&format!("has {name} with the length {length:.3} instead of 1")); }
+                    let vector = row.iter().map(|&x| (x as f64 / length) as f32).collect();
+                    all.push(Direction { block, at, how: How::Along { center: 0.0 }, factor: 1.0, vector });
+                }
             }
             "strength" | "center" => {
-                let value = file.floats(&name, tensor, [1, 1, 1, 1])?[0];
-                extras.push((block, at, what == "center", value, name));
+                if tensor.shape[0] > MOST_ROWS { return file.unfit(&format!("has {name} with too many numbers")); }
+                extras.push((block, at, what == "center", file.floats(&name, tensor, [tensor.shape[0], 1, 1, 1])?, name));
             }
             _ => return file.unfit(&format!("has {name}, which this program doesn't know")),
         }
     }
-    for (block, at, is_center, value, name) in extras {
-        let Some(own) = all.iter_mut().find(|own: &&mut Direction| own.block == block && own.at == at) else {
-            return file.unfit(&format!("has {name} without its direction"));
-        };
-        if is_center { own.how = How::Along { center: value }; } else { own.factor = value; }
+    for (block, at, is_center, values, name) in extras {
+        let mut own: Vec<&mut Direction> = all.iter_mut().filter(|own| own.block == block && own.at == at).collect();
+        if own.is_empty() { return file.unfit(&format!("has {name} without its direction")); }
+        if own.len() != values.len() { return file.unfit(&format!("has {name} with {} numbers for {} directions", values.len(), own.len())); }
+        for (own, value) in own.iter_mut().zip(values) { if is_center { own.how = How::Along { center: value }; } else { own.factor = value; } }
     }
     Ok(all)
 }

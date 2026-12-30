@@ -73,8 +73,8 @@ A GGUF file, version 3, with these entries. Anything else in it is refused, and 
 | `general.type` | `steer` |
 | `general.architecture` | The model's |
 | `steer.version` | 1 (whole number) |
-| `blk.N.mixer.direction`, `blk.N.ffn.direction` | F32, as long as the model's inner state, of the length 1. For what the attention or recurrent part of layer N writes, or its experts or feed-forward part |
-| `blk.N.PLACE.strength` | F32, one number, 1 without it. The user's X is multiplied with it |
-| `blk.N.PLACE.center` | F32, one number, 0 without it: how much of the direction stays when it is removed |
+| `blk.N.mixer.direction`, `blk.N.ffn.direction` | F32, up to 64 rows as long as the model's inner state, each of the length 1. For what the attention or recurrent part of layer N writes, or its experts or feed-forward part |
+| `blk.N.PLACE.strength` | F32, a number for each row, 1 without it. The user's X is multiplied with it |
+| `blk.N.PLACE.center` | F32, a number for each row, 0 without it: how much of the direction stays when it is removed |
 
-What the part writes, `y`, becomes `y - X * strength * (y . v - center) * v`.
+What the part writes, `y`, becomes `y - X * strength * (y . v - center) * v`, for one row `v` after another. `rattlenode directions` writes such files.

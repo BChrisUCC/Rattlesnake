@@ -1,0 +1,327 @@
+#![dialect(Rust)]
+//! The main directions of a change, by power iteration.
+//!
+//! A model is often changed by taking directions out of what a layer writes: with one direction `v`, each matrix `W` that writes there becomes
+//! `W - s * v * (v^T W)`. For all input that is the same as `y - s * (y . v) * v` on the sum `y` of what they write. So the difference `D` of all these
+//! matrices has `v` as its main direction, and the row `v^T D` is `-s` times the row `v^T W`. Whether that is so tells if the change is of this kind.
+//! With several directions at once, `Q` for a square set of them, `Q^T D` is `-S (Q^T W)` with a small symmetric `S`. Its own directions and
+//! strengths are those of the change.
+//! If `D` has few directions but isn't of this kind, it is the product of two thin matrices, a LoRA.
+//!
+//! Both files are usually rounded, each in its own way. That noise has no direction, but it can be larger than the change, and it is large where a row of
+//! `W` is long. So all rows are divided by their length before the search. The change has as many main directions then too.
+
+use compute::Matrix;
+use shards::{Files, LoadError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// So many directions are followed, and as many can be found.
+const MOST: usize = 4;
+const PASSES: usize = 14;
+/// So many rows are one piece of work.
+const PIECE: usize = 256;
+/// Without a fit, the last direction has to be so much stronger than the next one, or else there is only noise.
+const CLEAR: f64 = 3.0;
+/// So much of the change along each direction has to be what taking directions out does. By chance it is one in so many as the matrices have columns.
+const FITS: f64 = 0.9;
+
+/// The matrices that write at a place of a block.
+pub struct Place {
+    pub block: usize,
+    /// `mixer` or `ffn`.
+    pub name: &'static str,
+    pub tensors: Vec<String>,
+}
+
+/// What was made of the normal matrices: other files.
+pub struct Change<'a> {
+    pub normal: &'a Files,
+    pub changed: &'a Files,
+}
+
+/// One of the matrices of a place, and where its columns begin among those of all. Experts lie one after another.
+pub struct Part {
+    pub name: String,
+    pub first: usize,
+    pub columns: usize,
+    pub count: usize,
+}
+
+pub struct Found {
+    pub block: usize,
+    pub place: &'static str,
+    /// What was taken out, if the change is of that kind: directions of the length 1, square to each other, with their strengths. With these, the
+    /// normal model does what the changed one does.
+    pub taken: Vec<(Vec<f32>, f32)>,
+    /// The change as a product: for each direction what is written, and how much of it each column gives.
+    pub low: Vec<(Vec<f32>, Vec<f32>)>,
+    pub parts: Vec<Part>,
+    /// How much stronger the last direction is than the next one, and how much of the change along the worst direction is what taking them out does.
+    pub stands_out: f64,
+    pub fits: f64,
+    /// The part of the whole difference that they explain. The rest is what rounding did, or something else that can't be told from it.
+    pub share: f64,
+    /// How large the whole difference is against the matrices.
+    pub size: f64,
+}
+
+pub enum Unfound {
+    /// All matrices are the same in both.
+    Same,
+    /// There is a difference, but it has no direction.
+    Noise { size: f64, stands_out: f64, fits: f64 },
+    Failed(LoadError),
+    /// The matrices that write here have different numbers of rows.
+    Uneven(String),
+}
+
+/// The places of a model of this kind, by the tensors that it has. None if the kind isn't known.
+pub fn places(files: &Files) -> Option<(String, Vec<Place>)> {
+    let header = files.header();
+    let architecture = String::from_utf8_lossy(header.bytes_if_in(header.text(b"general.architecture")?)?).into_owned();
+    let (mixers, ffns): (&[&str], &[&str]) = match architecture.as_str() {
+        "qwen4exp" => (&["ssm_out", "attn_output"], &["ffn_down_shexp", "ffn_down_exps"]),
+        // What its routed experts write goes through `ffn_latent_up`.
+        "nemochonk" => (&["attn_output"], &["ffn_down", "ffn_down_shexp", "ffn_latent_up"]),
+        "muse-glimmer" => (&["attn_output"], &["ffn_down"]),
+        _ => return None,
+    };
+    let blocks = header.number(format!("{architecture}.block_count").as_bytes())? as usize;
+    let mut out = Vec::new();
+    for block in 0..blocks {
+        for (name, all) in [("mixer", mixers), ("ffn", ffns)] {
+            let tensors: Vec<String> = all.iter().map(|own| format!("blk.{block}.{own}.weight")).filter(|own| files.has(own)).collect();
+            if !tensors.is_empty() { out.push(Place { block, name, tensors }); }
+        }
+    }
+    Some((architecture, out))
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f64 { a.iter().zip(b).map(|(&a, &b)| a as f64 * b as f64).sum() }
+
+/// One matrix of the normal model and the same of the other, and where its columns begin among those of all.
+struct Pair {
+    normal: Matrix,
+    changed: Matrix,
+    first: usize,
+}
+
+type All = [Vec<f64>; MOST];
+
+/// What a pass over all rows adds up.
+struct Sums {
+    /// The products of the directions with the difference and with the normal matrices.
+    changes: All,
+    normals: All,
+    /// The square of the length of each row of the normal matrices.
+    lengths: Vec<f64>,
+    /// The squares of the difference and of the normal matrices.
+    squares: [f64; 2],
+}
+
+fn empty(size: usize) -> All { std::array::from_fn(|_| vec![0.0; size]) }
+
+fn add(to: &mut [f64], by: f64, from: &[f32]) { for (to, &x) in to.iter_mut().zip(from) { *to += by * x as f64; } }
+
+/// Runs `work` for all pieces of rows, on so many threads, and gives what each thread made.
+fn spread<T: Send>(pairs: &[Pair], threads: usize, make: impl Fn() -> T + Sync, work: impl Fn(&mut T, &Pair, usize) + Sync) -> Vec<T> {
+    let pieces: Vec<(usize, usize)> = pairs.iter().enumerate().flat_map(|(at, pair)| (0..pair.normal.rows).step_by(PIECE).map(move |row| (at, row))).collect();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let all: Vec<_> = (0..threads.max(1)).map(|_| scope.spawn(|| {
+            let mut own = make();
+            while let Some(&(at, first)) = pieces.get(next.fetch_add(1, Ordering::Relaxed)) {
+                for row in first..(first + PIECE).min(pairs[at].normal.rows) { work(&mut own, &pairs[at], row); }
+            }
+            own
+        })).collect();
+        all.into_iter().map(|own| own.join().unwrap()).collect()
+    })
+}
+
+fn difference(pair: &Pair, row: usize) -> (Vec<f32>, Vec<f32>) {
+    let (normal, mut other) = (pair.normal.unpack(row), pair.changed.unpack(row));
+    for (other, own) in other.iter_mut().zip(&normal) { *other -= own; }
+    (other, normal)
+}
+
+/// The products of `v` with both, where each row is multiplied with its part of `shrinks` first.
+fn sums(pairs: &[Pair], columns: usize, threads: usize, v: &All, shrinks: &[f64], wants_normals: bool) -> Sums {
+    let make = || Sums { changes: empty(columns), normals: empty(if wants_normals { columns } else { 0 }), lengths: vec![0.0; shrinks.len()], squares: [0.0; 2] };
+    let parts = spread(pairs, threads, make, |sums, pair, row| {
+        let (d, w) = difference(pair, row);
+        let own = pair.first..pair.first + d.len();
+        let shrink = shrinks[row];
+        for (at, v) in v.iter().enumerate() {
+            add(&mut sums.changes[at][own.clone()], v[row] * shrink, &d);
+            if wants_normals { add(&mut sums.normals[at][own.clone()], v[row] * shrink, &w); }
+        }
+        let long = dot(&w, &w);
+        sums.lengths[row] += long;
+        sums.squares[0] += dot(&d, &d) * shrink * shrink;
+        sums.squares[1] += long * shrink * shrink;
+    });
+    let mut all = make();
+    let join = |to: &mut [f64], from: &[f64]| for (to, from) in to.iter_mut().zip(from) { *to += from; };
+    for part in &parts {
+        for (to, from) in all.changes.iter_mut().zip(&part.changes) { join(to, from); }
+        for (to, from) in all.normals.iter_mut().zip(&part.normals) { join(to, from); }
+        join(&mut all.lengths, &part.lengths);
+        join(&mut all.squares, &part.squares);
+    }
+    all
+}
+
+fn length(own: &[f64]) -> f64 { own.iter().map(|x| x * x).sum::<f64>().sqrt() }
+
+fn product(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(a, b)| a * b).sum() }
+
+/// Makes the directions of the length 1 and square to each other, the first one as it is.
+fn square(mut all: All) -> All {
+    for at in 0..MOST {
+        // Twice, since what is left after the first time can be small.
+        for _ in 0..2 {
+            for before in 0..at {
+                let same = product(&all[before], &all[at]);
+                let (first, rest) = all.split_at_mut(at);
+                for (x, own) in rest[0].iter_mut().zip(&first[before]) { *x -= same * own; }
+            }
+        }
+        let long = length(&all[at]).max(f64::MIN_POSITIVE);
+        for x in &mut all[at] { *x /= long; }
+    }
+    all
+}
+
+type Small = [[f64; MOST]; MOST];
+
+/// Solves `s * m = c` for the first `size` rows and columns, where `m` is symmetric and positive.
+fn solve(c: &Small, m: &Small, size: usize) -> Small {
+    let (mut m, mut s) = (*m, [[0.0; MOST]; MOST]);
+    // Turned around: `m * s^T = c^T`.
+    for a in 0..size { for b in 0..size { s[a][b] = c[b][a]; } }
+    for at in 0..size {
+        let best = (at..size).max_by(|&a, &b| m[a][at].abs().total_cmp(&m[b][at].abs())).unwrap_or(at);
+        m.swap(at, best);
+        s.swap(at, best);
+        let by = if m[at][at] == 0.0 { 0.0 } else { 1.0 / m[at][at] };
+        for x in 0..size { m[at][x] *= by; s[at][x] *= by; }
+        for row in 0..size {
+            if row == at { continue; }
+            let by = m[row][at];
+            for x in 0..size { m[row][x] -= by * m[at][x]; s[row][x] -= by * s[at][x]; }
+        }
+    }
+    let mut out = [[0.0; MOST]; MOST];
+    for a in 0..size { for b in 0..size { out[a][b] = s[b][a]; } }
+    out
+}
+
+/// The own directions of a symmetric matrix in the columns of the second one, and their numbers on the diagonal of the first (Jacobi).
+fn own_directions(mut a: Small, size: usize) -> (Small, Small) {
+    let mut turned = [[0.0; MOST]; MOST];
+    for at in 0..MOST { turned[at][at] = 1.0; }
+    for _ in 0..30 {
+        for p in 0..size {
+            for q in p + 1..size {
+                if a[p][q].abs() < 1e-14 { continue; }
+                let angle = 0.5 * (2.0 * a[p][q]).atan2(a[q][q] - a[p][p]);
+                let (sin, cos) = (angle.sin(), angle.cos());
+                for k in 0..size { let (x, y) = (a[k][p], a[k][q]); a[k][p] = cos * x - sin * y; a[k][q] = sin * x + cos * y; }
+                for k in 0..size { let (x, y) = (a[p][k], a[q][k]); a[p][k] = cos * x - sin * y; a[q][k] = sin * x + cos * y; }
+                for k in 0..size { let (x, y) = (turned[k][p], turned[k][q]); turned[k][p] = cos * x - sin * y; turned[k][q] = sin * x + cos * y; }
+            }
+        }
+    }
+    (a, turned)
+}
+
+/// The change along the first `size` directions as `-s` times the normal matrices, with a symmetric `s`, and how much of the worst one that is.
+fn as_taken(made: &Sums, size: usize) -> (Small, f64) {
+    let (mut c, mut m) = ([[0.0; MOST]; MOST], [[0.0; MOST]; MOST]);
+    for a in 0..size { for b in 0..size { c[a][b] = -product(&made.changes[a], &made.normals[b]); m[a][b] = product(&made.normals[a], &made.normals[b]); } }
+    let mut s = solve(&c, &m, size);
+    for a in 0..size { for b in 0..a { let mean = 0.5 * (s[a][b] + s[b][a]); s[a][b] = mean; s[b][a] = mean; } }
+    let mut worst = 1.0f64;
+    for a in 0..size {
+        let whole = product(&made.changes[a], &made.changes[a]);
+        let left: f64 = (0..made.changes[a].len()).map(|at| (made.changes[a][at] + (0..size).map(|b| s[a][b] * made.normals[b][at]).sum::<f64>()).powi(2)).sum();
+        worst = worst.min(if whole > 0.0 { 1.0 - left / whole } else { 0.0 });
+    }
+    (s, worst)
+}
+
+/// The directions of a place. `threads` work on it.
+#[unconfined]
+pub fn find(change: &Change, place: &Place, threads: usize) -> Result<Found, Unfound> {
+    let (mut pairs, mut parts): (Vec<Pair>, Vec<Part>) = (Vec::new(), Vec::new());
+    let (mut columns, mut rows) = (0, 0);
+    for name in &place.tensors {
+        let shape = change.normal.headers().iter().find_map(|own| own.tensor(name.as_bytes())).map(|own| own.shape).ok_or_else(|| Unfound::Failed(LoadError::Missing(name.clone())))?;
+        let [wide, high, count, _] = shape.map(|own| own as usize);
+        let load = |files: &Files| files.several(name, wide, high, count).map_err(Unfound::Failed);
+        let (normal, changed) = (load(change.normal)?, load(change.changed)?);
+        if rows != 0 && rows != high { return Err(Unfound::Uneven(name.clone())); }
+        rows = high;
+        parts.push(Part { name: name.clone(), first: columns, columns: wide, count });
+        for (normal, changed) in normal.into_iter().zip(changed) {
+            pairs.push(Pair { normal, changed, first: columns });
+            columns += wide;
+        }
+    }
+    // Any start does that isn't square to the directions. These numbers are the same each time.
+    let mut state = 0x9e3779b97f4a7c15u64;
+    let mut noise = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 33) as f64 / (1u64 << 30) as f64 - 1.0
+    };
+    let mut v = square(std::array::from_fn(|_| (0..rows).map(|_| noise()).collect()));
+    let first = sums(&pairs, columns, threads, &v, &vec![1.0; rows], false);
+    if first.squares[0] == 0.0 { return Err(Unfound::Same); }
+    // Each row is divided by its length.
+    let shrinks: Vec<f64> = first.lengths.iter().map(|&long| if long > 0.0 { 1.0 / long.sqrt() } else { 0.0 }).collect();
+    let mut last = sums(&pairs, columns, threads, &v, &shrinks, false);
+    for _ in 0..PASSES {
+        let ups = spread(&pairs, threads, || empty(rows), |out, pair, row| {
+            let (d, _) = difference(pair, row);
+            for (out, down) in out.iter_mut().zip(&last.changes) { out[row] += shrinks[row] * d.iter().zip(&down[pair.first..]).map(|(&d, u)| d as f64 * u).sum::<f64>(); }
+        });
+        let mut next = empty(rows);
+        for up in &ups { for (to, from) in next.iter_mut().zip(up) { for (to, from) in to.iter_mut().zip(from) { *to += from; } } }
+        let next = square(next);
+        let same = product(&next[0], &v[0]).abs();
+        v = next;
+        last = sums(&pairs, columns, threads, &v, &shrinks, false);
+        if 1.0 - same < 1e-9 { break; }
+    }
+    // From the strongest to the weakest.
+    let mut order: Vec<(f64, usize)> = last.changes.iter().map(|own| product(own, own)).zip(0..MOST).collect();
+    order.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let strong: Vec<f64> = order.iter().map(|own| own.0).collect();
+    let size = (last.squares[0] / last.squares[1]).sqrt();
+    let next_to = |count: usize| if count < MOST { strong[count - 1] / strong[count].max(f64::MIN_POSITIVE) } else { 1.0 };
+    // What is written, with the rows as they are. The first so many of `flat` span the same as the first so many of these.
+    let long: All = std::array::from_fn(|at| v[order[at].1].iter().zip(&shrinks).map(|(&x, &by)| if by > 0.0 { x / by } else { 0.0 }).collect());
+    let flat = square(long.clone());
+    let made = sums(&pairs, columns, threads, &flat, &vec![1.0; rows], true);
+    let share = |count: usize| strong[..count].iter().sum::<f64>() / last.squares[0];
+    let single = |own: Vec<f64>| own.into_iter().map(|x| x as f32).collect::<Vec<f32>>();
+    let mix = |all: &All, by: &Small, at: usize, count: usize| -> Vec<f64> { (0..all[0].len()).map(|x| (0..count).map(|k| by[k][at] * all[k][x]).sum()).collect() };
+    let tried: Vec<(Small, f64)> = (1..=MOST).map(|count| as_taken(&made, count)).collect();
+    if let Some(count) = (1..=MOST).rev().find(|&count| tried[count - 1].1 >= FITS) {
+        let (strengths, turned) = own_directions(tried[count - 1].0, count);
+        let (mut taken, mut low) = (Vec::new(), Vec::new());
+        for at in 0..count {
+            let (vector, strength) = (mix(&flat, &turned, at, count), strengths[at][at]);
+            let gives = mix(&made.normals, &turned, at, count).into_iter().map(|x| -strength * x).collect();
+            taken.push((single(vector.clone()), strength as f32));
+            low.push((single(vector), single(gives)));
+        }
+        return Ok(Found { block: place.block, place: place.name, taken, low, parts, stands_out: next_to(count), fits: tried[count - 1].1, share: share(count), size });
+    }
+    let best = (1..MOST).max_by(|&a, &b| next_to(a).total_cmp(&next_to(b))).unwrap_or(1);
+    let (stands_out, fits) = (next_to(best), tried[best - 1].1);
+    if stands_out < CLEAR { return Err(Unfound::Noise { size, stands_out, fits }); }
+    let low = (0..best).map(|at| (single(flat[at].clone()), single(made.changes[at].clone()))).collect();
+    Ok(Found { block: place.block, place: place.name, taken: Vec::new(), low, parts, stands_out, fits, share: share(best), size })
+}

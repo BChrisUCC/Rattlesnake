@@ -1,0 +1,65 @@
+//! `rattlenode directions NORMAL CHANGED --out FILE`: finds the directions in which a changed model differs from the one it was made of, for `--steer`,
+//! or the same change as a LoRA adapter. Only the processor works, and both files are only read.
+
+use ::directions::{Change, Found, Unfound, find, places, write_adapter, write_directions};
+use shards::Files;
+use std::time::Instant;
+
+#[unconfined]
+fn open(first: &str) -> Result<Files, String> { Files::open(&aids::shards(first)).map_err(|error| format!("{first}: {}", cards::CardError::Load(error))) }
+
+fn line(own: &Found) -> String {
+    let what = if own.taken.is_empty() {
+        format!("{} of another kind", own.low.len())
+    } else {
+        format!("taken out {} times", own.taken.iter().map(|own| format!("{:.2}", own.1)).collect::<Vec<String>>().join(" and "))
+    };
+    format!("{:>5}  {:<5}  {:>5.1}%  {:>7.1}%  {:>10.2}%  {what}", own.block, own.place, 100.0 * own.fits.max(0.0), 100.0 * own.share, 100.0 * own.size)
+}
+
+#[unconfined]
+pub fn command(words: &[String]) -> Result<String, String> {
+    let usage = || String::from("`directions` needs the normal model, the changed one, and --out FILE. `help directions` explains it");
+    let (mut paths, mut out, mut threads, mut is_lora, mut is_whole, mut layers) = (Vec::new(), None, 8usize, false, false, (0usize, usize::MAX));
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--out" => out = Some(words.next().ok_or_else(usage)?),
+            "--threads" => threads = words.next().and_then(|own| own.parse().ok()).filter(|&own| own >= 1 && own <= 256).ok_or_else(|| String::from("--threads goes from 1 to 256"))?,
+            "--layers" => layers = words.next().and_then(|own| own.split_once('-')).and_then(|(first, last)| Some((first.parse().ok()?, last.parse().ok()?))).ok_or_else(|| String::from("--layers is like 10-30"))?,
+            "--lora" => is_lora = true,
+            "--whole" => is_whole = true,
+            own if own.starts_with("--") => return Err(format!("`directions` doesn't know {own}")),
+            _ => paths.push(word),
+        }
+    }
+    if is_lora && is_whole { return Err(String::from("--whole is only for directions, not for --lora")); }
+    let (&[normal, changed], Some(out)) = (&paths[..], out) else { return Err(usage()) };
+    if std::path::Path::new(out).exists() { return Err(format!("{out} is there already")); }
+    let (normal, changed) = (open(normal)?, open(changed)?);
+    let unknown = || String::from("the model is of a kind that this program doesn't know");
+    let ((kind, all), (other, _)) = (places(&normal).ok_or_else(unknown)?, places(&changed).ok_or_else(unknown)?);
+    if kind != other { return Err(format!("the first model is of the kind {kind} and the second one {other}")); }
+    println!("layer  part     fits  explains  whole change  directions");
+    let (start, mut found, mut same, mut noise) = (Instant::now(), Vec::new(), 0, 0);
+    for place in all.iter().filter(|own| own.block >= layers.0 && own.block <= layers.1) {
+        match find(&Change { normal: &normal, changed: &changed }, place, threads) {
+            Ok(own) => { println!("{}", line(&own)); found.push(own); }
+            Err(Unfound::Same) => same += 1,
+            Err(Unfound::Noise { size, .. }) => { println!("{:>5}  {:<5}                    {:>10.2}%  none", place.block, place.name, 100.0 * size); noise += 1; }
+            Err(Unfound::Failed(why)) => return Err(format!("{}", cards::CardError::Load(why))),
+            Err(Unfound::Uneven(name)) => return Err(format!("{name} has another number of rows than what else writes there")),
+        }
+    }
+    let others = found.iter().filter(|own| own.taken.is_empty()).count();
+    println!("{} parts with directions taken out, {others} changed in another way, {same} the same, {noise} with a change without directions, such as rounding, {:.0} s", found.len() - others, start.elapsed().as_secs_f64());
+    if found.is_empty() { return Err(String::from("nothing is written, since the change has no directions")); }
+    if is_lora {
+        write_adapter(out, &kind, &found)?;
+        return Ok(format!("{out} is written, a LoRA adapter with the whole change"));
+    }
+    if others > 0 { return Err(String::from("nothing is written, since taking directions out doesn't make all of this change. With --lora it is written as an adapter")); }
+    if is_whole { for own in found.iter_mut().flat_map(|own| &mut own.taken) { own.1 = 1.0; } }
+    write_directions(out, &kind, &found)?;
+    Ok(format!("{out} is written. --steer {out}:1 {}", if is_whole { "takes these directions out completely, and :2 reverses them" } else { "does to the normal model what was done to the changed one. With --whole it would take the directions out completely, and :2 reverse them" }))
+}

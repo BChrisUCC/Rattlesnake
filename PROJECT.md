@@ -154,6 +154,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Several models behind one port, one loaded at a time | `router` (C code in `router/shim` starts their programs) |
 | Pictures: reading PNG and JPEG and resizing, and the model's picture part | `pictures`, `sight` |
 | Directions that are weakened, removed or reversed while a model runs, and how much each counts | `steer` |
+| Finding such directions by comparing a changed model with the normal one | `directions` |
 | Texts as vectors and ranking of documents, with models of their own | `embed` |
 | Chat templates from a model's file or an own file (`--chat-template`) | `template` |
 | The commands for daily use, such as `doctor` and `check`, and the logic of a chat's line editor | `aids` |

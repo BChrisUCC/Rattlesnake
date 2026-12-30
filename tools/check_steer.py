@@ -66,6 +66,9 @@ say(read(other)[1].split()[1] != lines[0].split()[1], 'another strength in the f
 code, out = read(good, 0, 3)
 say(code == 0 and len(out.splitlines()) == 2, 'only some layers')
 say(read(good, 0, 1)[0] == 1, 'no direction in the layers is refused')
+rows = np.stack([unit(), unit()])
+code, out = read(gguf('rows.gguf', OWN, [('blk.3.ffn.direction', [HIDDEN, 2], rows), ('blk.3.ffn.strength', [2], [0.5, 2.0])]))
+say(code == 0 and [line.split()[7] for line in out.splitlines()[1:]] == ['0.5', '2'], f'two directions in one place {out}')
 control = gguf('control.gguf', VECTOR, [(f'direction.{n}', [HIDDEN], unit() * 3) for n in range(1, BLOCKS)])
 code, out = read(control)
 say(code == 0 and [line.split()[:3] for line in out.splitlines()[1:]] == [[str(n), 'State', 'Add'] for n in range(1, BLOCKS)], 'a control vector')
@@ -82,6 +85,7 @@ bad = {
     'an unknown place': gguf('b8.gguf', OWN, [('blk.2.head.direction', [HIDDEN], unit())]),
     'an unknown tensor': gguf('b9.gguf', OWN, [one, ('blk.2.mixer.bias', [1], [1.0])]),
     'a strength alone': gguf('b10.gguf', OWN, [one, ('blk.3.mixer.strength', [1], [1.0])]),
+    'fewer strengths than directions': gguf('b18.gguf', OWN, [('blk.3.ffn.direction', [HIDDEN, 2], rows), ('blk.3.ffn.strength', [1], [0.5])]),
     'half precision': gguf('b11.gguf', OWN, [('blk.2.mixer.direction', [HIDDEN], unit(), 1)]),
     'nothing in it': gguf('b12.gguf', OWN, []),
     'a layer number with a zero in front': gguf('b13.gguf', OWN, [('blk.02.mixer.direction', [HIDDEN], unit())]),

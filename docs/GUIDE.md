@@ -295,6 +295,14 @@ A chat that was saved under a name can only be loaded with the strengths of its 
 Two kinds of files work. The program's own has a direction for the attention part or the feed-forward part of a layer (`docs/FORMATS.md`). llama.cpp's control vectors
 (`general.architecture` = `controlvector`) are added X times to the state after a layer. For NemoChonk, which llama.cpp loads such a file for without any effect, they do have one here.
 
+**Making such a file.** If someone changed a model, for example so that it refuses less, this compares their file with the normal one:
+```sh
+rattlenode directions NORMAL-00001-of-00002.gguf CHANGED-00001-of-00002.gguf --out calm.gguf
+```
+It only uses the processor and changes neither file. For each layer it tells how the two differ. If directions were taken out, it writes them: then `--steer calm.gguf:1` lets the normal model do what the changed one does.
+Most such files take only a part of a direction out, such as 0.4 of it, and the table shows how much. So `:2` takes twice as much out, which is no reversal. With `--whole`, `:1` takes the directions out completely and `:2` reverses them. The two files may be rounded in different ways. If the change is of another kind, it says so and writes nothing. `--lora` then writes it as a LoRA adapter.
+`--layers 10-30` looks at a part of the layers, and `--threads N` sets how many threads work.
+
 ### Answers of a fixed shape
 `response_format` (`json_object`, `json_schema`, `structural_tag`), `text.format` in the Responses form, Anthropic's `output_config.format`, vLLM's `guided_json`, `guided_regex`,
 `guided_choice`, `guided_grammar`, `guided_json_object`, `structured_outputs` and `structural_tag`, and llama.cpp's `json_schema` and `grammar` (GBNF). Only one of them a request.
