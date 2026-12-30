@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""check_directions.py PROGRAM: engine/directions on small made-up models whose change is known. PROGRAM is bazel-bin/tests/directions/find. No card."""
+"""check_directions.py PROGRAM [RATTLENODE]: engine/directions on small made-up models whose change is known. PROGRAM is bazel-bin/tests/directions/find.
+With RATTLENODE, bazel-bin/app/rattlenode, also directions out of made-up adapters. No card."""
 import os, struct, subprocess, sys, tempfile
 import numpy as np
 
 random = np.random.default_rng(1)
 
-def gguf(path, kind, blocks, tensors):
+def gguf(path, kind, blocks, tensors, texts=()):
     tensors = {name: own.astype('<f4') for name, own in tensors.items()}
     text = lambda own: struct.pack('<Q', len(own)) + own.encode()
-    out = b'GGUF' + struct.pack('<IQQ', 3, len(tensors), 2) + text('general.architecture') + struct.pack('<I', 8) + text(kind) + text(f'{kind}.block_count') + struct.pack('<II', 4, blocks)
+    out = b'GGUF' + struct.pack('<IQQ', 3, len(tensors), 2 + len(texts)) + b''.join(text(name) + struct.pack('<I', 8) + text(own) for name, own in texts) + text('general.architecture') + struct.pack('<I', 8) + text(kind) + text(f'{kind}.block_count') + struct.pack('<II', 4, blocks)
     at = 0
     for name, own in tensors.items():
         out += text(name) + struct.pack('<I', own.ndim) + struct.pack(f'<{own.ndim}Q', *own.shape[::-1]) + struct.pack('<IQ', 0, at)
@@ -63,6 +64,56 @@ def trial(folder, noise, slack):
     check('a change of another kind', rows[6][0] == 'other' and value(rows[6], 'count') == '1', lines[6])
     check('only noise', rows[7][0] == 'noise', lines[7])
     check('rows that kept their length', rows[8][0] == 'other', lines[8])
+def read(path):
+    """The tensors of a small file whose numbers are all floats."""
+    data = open(path, 'rb').read(); at = 24; count, keys = struct.unpack_from('<QQ', data, 8)
+    def text():
+        nonlocal at; size, = struct.unpack_from('<Q', data, at); at += 8 + size; return data[at - size:at].decode()
+    for _ in range(keys):
+        text(); kind, = struct.unpack_from('<I', data, at); at += 4
+        if kind == 8: text()
+        else: at += 4
+    tensors = []
+    for _ in range(count):
+        name = text(); size, = struct.unpack_from('<I', data, at); shape = struct.unpack_from(f'<{size}Q', data, at + 4); at += 4 + 8 * size + 4
+        tensors.append((name, shape, *struct.unpack_from('<Q', data, at))); at += 8
+    start = -(-at // 32) * 32
+    return {name: np.frombuffer(data, '<f4', int(np.prod(shape)), start + first).reshape(shape[::-1]) for name, shape, first in tensors}
+
+def adapters(folder):
+    """An adapter that takes a direction out, with the same `lora_b` everywhere, and some that do something else."""
+    unit = lambda size: (lambda v: v / np.linalg.norm(v))(random.normal(size=size))
+    v, w, own = unit(hidden), unit(hidden), {}
+    own['blk.0.attn_output.weight'], own['blk.0.ffn_down_shexp.weight'] = random.normal(size=(hidden, 128)), random.normal(size=(hidden, 96))
+    own['blk.0.ffn_down_exps.weight'] = random.normal(size=(6, hidden, 64)); own['blk.0.attn_q.weight'] = random.normal(size=(64, hidden))
+    gguf(f'{folder}/model', 'qwen4exp', 1, own)
+    def ablation(name, all):
+        a = np.stack([-by * np.einsum('r,...rc->...c', v, own[name]) for v, by in all], axis=-2); b = np.stack([v for v, _ in all], axis=-1)
+        return {f'{name}.lora_a': a, f'{name}.lora_b': np.broadcast_to(b, own[name].shape[:-1] + (len(all),))}
+    def run(what, tensors, *more):
+        out = f'{folder}/{what}.out'; gguf(f'{folder}/{what}', 'qwen4exp', 1, tensors, [('general.type', 'adapter'), ('adapter.type', 'lora')])
+        done = subprocess.run([sys.argv[2], 'directions', f'{folder}/model', '--adapter', f'{folder}/{what}', '--out', out, *more], capture_output=True, text=True, timeout=60)
+        return read(out) if os.path.exists(out) else None, done.stdout + done.stderr
+    mixer, ffn = ablation('blk.0.attn_output.weight', [(v, .8)]), ablation('blk.0.ffn_down_shexp.weight', [(w, 1.5)]) | ablation('blk.0.ffn_down_exps.weight', [(w, 1.5)])
+    got, seen = run('good', mixer | ffn)
+    fits = lambda got, place, v, by: abs(abs(got[f'blk.0.{place}.direction'][0] @ v) - 1) < 1e-5 and abs(got[f'blk.0.{place}.strength'][0] - by) < 1e-4
+    check('directions of an adapter', got and len(got) == 4 and fits(got, 'mixer', v, .8) and fits(got, 'ffn', w, 1.5), (got, seen))
+    if got:
+        # The same as the adapter for what a matrix writes.
+        x = random.normal(size=128); y = own['blk.0.attn_output.weight'] @ x; name = 'blk.0.attn_output.weight.lora_'
+        d, by = got['blk.0.mixer.direction'][0], got['blk.0.mixer.strength'][0]; want = y + mixer[name + 'b'] @ (mixer[name + 'a'] @ x)
+        check('it does what the adapter does', np.linalg.norm(y - by * (d @ y) * d - want) < 1e-4 * np.linalg.norm(y - want), (y, want))
+    got, seen = run('whole', mixer, '--whole'); check('with --whole', got and fits(got, 'mixer', v, 1), (got, seen))
+    # Two directions, square to each other.
+    u = np.linalg.qr(np.stack([v, w], axis=1))[0].T; got, seen = run('two', ablation('blk.0.attn_output.weight', [(u[0], 1.0), (u[1], .5)]))
+    check('two directions of an adapter', got and np.allclose(sorted(got['blk.0.mixer.strength']), [.5, 1], atol=1e-3), (got, seen))
+    for what, tensors in [('only one of the matrices that write', ablation('blk.0.ffn_down_shexp.weight', [(w, 1.5)])),
+                          ('other rows', {f'blk.0.attn_output.weight.lora_{half}': random.normal(size=shape) for half, shape in (('a', (1, 128)), ('b', (hidden, 1)))}),
+                          ('a matrix that does not write', mixer | {'blk.0.attn_q.weight.lora_a': random.normal(size=(1, hidden)), 'blk.0.attn_q.weight.lora_b': random.normal(size=(64, 1))})]:
+        got, seen = run(what.replace(' ', '_'), tensors); check(f'refused: {what}', got is None and 'nothing is written' in seen, seen)
+
+if len(sys.argv) > 2:
+    with tempfile.TemporaryDirectory() as folder: before = faults; adapters(folder); print(f'directions of adapters: {"ok" if faults == before else "FAILED"}')
 # Two files with about the same rounding, and then two with a coarse and different one, where a second direction can get lost.
 with tempfile.TemporaryDirectory() as folder:
     for seed in range(5):

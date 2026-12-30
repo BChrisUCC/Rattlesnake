@@ -14,7 +14,8 @@ use crate::room::{PLACES, Room, Sizes, add_scores, begin_scores, end_choices, en
 use crate::nemochonk_scratch::Scratch;
 use crate::saved::{self, Copy, Mark, Rows, Snap};
 use crate::steers::{Steers, put_on_cards};
-use crate::weight::{Weight, attach_all};
+use crate::thins::{self, Added, put_all};
+use crate::weight::{Weight, all_taken, put_adapters};
 use compute::{Expert, Workers};
 
 use gpu::layers::{AT_ONCE, Kept};
@@ -723,6 +724,7 @@ fn run(
                 routing.shared.run(s, n)?;
                 counts.tick(device, "7 shared expert")?;
                 let on_card = experts.experts.is_some();
+                let added = Added::active(&experts.added);
                 let pool = Own(config, pool);
                 if let Some(own) = &experts.experts {
                     if n >= FROM {
@@ -732,17 +734,17 @@ fn run(
                         }
                         experts.sort(&room.chosen, used, &mut room.sorted);
                         counts.streamed += room.sorted.streamed();
-                        s.group.run(&room.sorted, own, experts.guests.as_ref(), &pool, &s.shares, &s.small, &s.inner, &s.sum, n, used, config.latent, false, &mut room.bytes)?;
+                        s.group.run(&room.sorted, own, experts.guests.as_ref(), added, &pool, &s.shares, &s.small, &s.inner, &s.sum, n, used, config.latent, false, &mut room.bytes)?;
                     } else {
                         if fetched {
                             gpu::Half { device, half: 0 }.ready()?;
                             s.pending_move = false;
                             send(&mut s.slots, room.fetched.own.iter().copied(), &mut room.bytes)?;
                         }
-                        own.run(&s.slots, &s.shares, &s.small, &s.inner, &s.sum, n as u32, used as u32, false)?;
+                        thins::run(own, added, &s.experts, &s.slots, &s.shares, &s.small, &s.inner, &s.sum, n as u32, used as u32, false)?;
                         if let (true, Some(guests)) = (fetched && !room.fetched.guests.is_empty(), &experts.guests) {
                             send(&mut s.slots, room.fetched.guests.iter().copied(), &mut room.bytes)?;
-                            guests.run(&s.slots, &s.shares, &s.small, &s.inner, &s.sum, n as u32, used as u32, true)?;
+                            thins::run(guests, added, &s.experts, &s.slots, &s.shares, &s.small, &s.inner, &s.sum, n as u32, used as u32, true)?;
                             gpu::Half { device, half: 0 }.used()?;
                         }
                     }
@@ -753,7 +755,7 @@ fn run(
                     room.out.clear();
                     room.out.resize(room.x.len(), 0.0);
                     let _span = Span::new("experts on the processor");
-                    workers.add_chosen(&room.uses, |number| pool.expert(number), &room.x, &mut room.out, config.latent)?;
+                    workers.add_chosen_with(&room.uses, |number| pool.expert(number), added.map(|own| &own.host), &room.x, &mut room.out, config.latent)?;
                     if on_card {
                         // `s.small` is dead once GPU `experts.run` finishes before CPU misses add into `s.sum`.
                         put_floats(&mut s.small, &room.out, &mut room.bytes)?;
@@ -846,7 +848,7 @@ fn run_group(
         counts.streamed += room.held[0].sorted.streamed();
         let Some(own) = &experts.experts else { return Err(CardError::Place("the CPU's share")) };
         let (mut members, inner) = s.members(&room.held[..many], &lengths);
-        run_together(&mut members, own, experts.guests.as_ref(), &pool, inner, &mut room.bytes)?;
+        run_together(&mut members, own, experts.guests.as_ref(), Added::active(&experts.added), &pool, inner, &mut room.bytes)?;
         drop(members);
         for (number, &n) in lengths.iter().enumerate() {
             s.turn_to(number);
@@ -1150,13 +1152,28 @@ impl Engine for NemoChonk {
     fn attach(&mut self, directions: Vec<Arc<Directions>>, adapters: Vec<Arc<Adapter>>) -> Result<Vec<String>, CardError> {
         let made = put_on_cards(&directions, self.blocks.len(), |block| self.places.get(block).map(|place| place.device))?;
         for (block, own) in self.blocks.iter_mut().zip(made) { block.steers = own; }
-        let blocks = self.blocks.len();
-        attach_all(&mut weights(&mut self.blocks, &mut self.output), &adapters, directions.len(), blocks)
+        let mut taken = put_adapters(&mut weights(&mut self.blocks, &mut self.output), &adapters, directions.len())?;
+        let (mut all, blocks) = (Vec::new(), self.blocks.len());
+        for (number, block) in self.blocks.iter_mut().enumerate() {
+            let Work::Experts { experts, .. } = &mut block.work else { continue };
+            let names = [String::new(), format!("blk.{number}.ffn_up_exps.weight"), format!("blk.{number}.ffn_down_exps.weight")];
+            experts.added = Added::read(&adapters, directions.len(), &names, self.config.experts, &mut taken);
+            // Without any slot, the processor computes them all.
+            let device = experts.map.device();
+            if experts.experts.is_some() { all.extend(experts.added.iter_mut().map(|own| (device, own))); }
+        }
+        let notes = all_taken(&adapters, &taken, blocks)?;
+        put_all(&mut all, self.batch * self.config.experts_used)?;
+        Ok(notes)
     }
 
     fn steer(&mut self, strengths: &[f32]) {
         for block in &mut self.blocks { block.steers.set(strengths); }
         for own in weights(&mut self.blocks, &mut self.output) { own.set(strengths); }
+        for block in &mut self.blocks {
+            let Work::Experts { experts, .. } = &mut block.work else { continue };
+            if let Some(own) = &mut experts.added { own.set(strengths); }
+        }
     }
 
     fn places(&self) -> &[Place] { &self.places }

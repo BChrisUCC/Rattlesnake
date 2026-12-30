@@ -191,6 +191,20 @@ if len(sys.argv) > 2:
         others = np.r_[0:first, first + rows:step]; kept = max(kept, np.abs(got[:, others] - y[:, others]).max(initial=0))
     say(worst < 2e-6 and kept == 0, f"an adapter's part on card {sys.argv[3]} against 64-bit math: at most {worst:.2e} of the largest number")
 
+worst, effect = map(float, run('thins')[1].split())
+say(worst < 2e-6 and effect > .01, f"routed experts with an adapter on the processor against 64-bit math: at most {worst:.2e} wrong, where the adapter changes {effect:.2e} or more")
+worst, rank = run('merge')[1].split()
+say(float(worst) < 1e-6 and rank == '5', f"two adapters for the same experts, joined, add what each adds alone, at most {float(worst):.2e} wrong")
+with tempfile.TemporaryDirectory() as place:
+    lines = [own.split() for own in run('contrast', os.path.join(place, 'found.gguf'))[1].splitlines()]
+    say(lines[0][:2] == ['1', 'mixer'] and float(lines[0][2]) > .99 and abs(float(lines[0][3]) - float(lines[0][5])) < .1 and float(lines[0][4]) > 5, f"the direction between two lists of texts, and its center: {lines[0]}")
+    say(lines[1][:2] == ['2', 'ffn'] and float(lines[1][4]) < 1, f"two lists without a difference lie {float(lines[1][4]):.2f} deviations apart, and nothing is written for them")
+    ends = [float(own[0]) for own in lines[2:]]
+    say(all(abs(own - want) < .2 for own, want in zip(ends, [5, 2, -1])), f"a text of the first list at 5 along it, with the strengths 0, 1 and 2: {ends}")
+if len(sys.argv) > 2:
+    worst, effect = map(float, subprocess.run([os.path.abspath(sys.argv[2]), 'thins', sys.argv[3]], check=True, timeout=60, capture_output=True, text=True).stdout.split())
+    say(worst < 2e-6 and effect > .01, f"the same on card {sys.argv[3]}: at most {worst:.2e} wrong, where the adapter changes {effect:.2e} or more")
+
 marks = {key: run('mark', *key)[1] for key in [('0', '0'), ('-0', '0'), ('1', '0'), ('0', '1'), ('1', '1'), ('1', '2'), ('1', '-1')]}
 say(marks[('0', '0')] == marks[('-0', '0')] == 'none', 'all off has no mark')
 say(len({mark for mark in marks.values() if mark != 'none'}) == 5, 'each other setting has its own mark')

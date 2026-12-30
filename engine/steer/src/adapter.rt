@@ -4,7 +4,9 @@
 //! user's strength is multiplied with `adapter.lora.alpha / rank`, or with 1 if that is 0 or missing. Matrices of routed experts have a pair for each.
 
 use crate::open::{Opened, Unfit};
+use compute::Thin;
 use reuse::sha256;
+use std::sync::Arc;
 
 /// The most rows of `A`.
 pub const MOST_RANK: usize = 1024;
@@ -117,10 +119,14 @@ fn digest(all: &[Added]) -> [u8; 32] {
     sha256(&sums)
 }
 
-/// The bytes that these take on a card, at most, if none is for routed experts: all could be on one card.
-pub fn adapters_room(all: &[std::sync::Arc<Adapter>]) -> u64 {
-    let bytes: u64 = all.iter().flat_map(|own| &own.all).map(|own| own.bytes()).sum();
-    if bytes == 0 { 0 } else { bytes.div_ceil(2 << 20) * (2 << 20) }
+/// The bytes that these take on a card, at most: all could be on one. For experts there is scratch too, for up to `batch` tokens at once.
+pub fn adapters_room(all: &[Arc<Adapter>], batch: usize) -> u64 {
+    let own = || all.iter().flat_map(|own| &own.all);
+    let bytes: u64 = own().map(|own| own.bytes()).sum();
+    if bytes == 0 { return 0; }
+    // More than the 16 experts for a token that the models here have at most, since each buffer is rounded up.
+    let rank: usize = all.iter().map(|file| file.all.iter().filter(|own| own.name.contains("_exps.")).map(|own| 2 * own.rank).max().unwrap_or(0)).sum();
+    bytes + (batch * 20 * rank * 4) as u64 + (own().count() as u64).min(256) * (2 << 20)
 }
 
 impl Added {
@@ -136,4 +142,22 @@ impl Added {
         let low: Vec<f32> = a.chunks_exact(self.columns).map(|row| crate::act::dot(row, x)).collect();
         for (y, row) in y[self.first..].iter_mut().zip(b.chunks_exact(self.rank)) { *y += scale * crate::act::dot(row, &low); }
     }
+}
+
+/// What all files add to one tensor of a block's experts, as if it were one adapter, with all factors 0. For each of its ranks, the number of the file,
+/// from `first_file` on, and what the user's strength for that is multiplied with.
+pub fn merge(files: &[Arc<Adapter>], first_file: usize, name: &str) -> (Thin, Vec<(usize, f32)>) {
+    let all: Vec<(usize, &Added)> = files.iter().enumerate().flat_map(|(at, file)| file.all.iter().map(move |own| (first_file + at, own))).filter(|(_, own)| own.name == name).collect();
+    let Some(&(_, one)) = all.first() else { return (Thin::default(), Vec::new()) };
+    let (experts, columns, rows) = (one.experts, one.columns, one.rows);
+    let rank: usize = all.iter().map(|(_, own)| own.rank).sum();
+    let (mut a, mut b) = (Vec::with_capacity(experts * rank * columns), Vec::with_capacity(experts * rows * rank));
+    for expert in 0..experts {
+        for (_, own) in &all { a.extend_from_slice(&own.a[expert * own.rank * columns..][..own.rank * columns]); }
+        for row in expert * rows..(expert + 1) * rows {
+            for (_, own) in &all { b.extend_from_slice(&own.b[row * own.rank..][..own.rank]); }
+        }
+    }
+    let ranks: Vec<(usize, f32)> = all.iter().flat_map(|(file, own)| std::iter::repeat_n((*file, own.factor), own.rank)).collect();
+    (Thin { rank, a: Arc::new(a), b: Arc::new(b), scales: vec![0.0; rank] }, ranks)
 }

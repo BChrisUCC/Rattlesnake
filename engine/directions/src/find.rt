@@ -13,6 +13,7 @@
 
 use compute::Matrix;
 use shards::{Files, LoadError};
+use steer::{Adapter, Added};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// So many directions are followed, and as many can be found.
@@ -33,10 +34,15 @@ pub struct Place {
     pub tensors: Vec<String>,
 }
 
-/// What was made of the normal matrices: other files.
+/// What was made of the normal matrices: other files, or what an adapter with the strength 1 makes of them.
+pub enum Other<'a> {
+    Files(&'a Files),
+    Adapter(&'a Adapter),
+}
+
 pub struct Change<'a> {
     pub normal: &'a Files,
-    pub changed: &'a Files,
+    pub changed: Other<'a>,
 }
 
 /// One of the matrices of a place, and where its columns begin among those of all. Experts lie one after another.
@@ -100,10 +106,16 @@ pub fn places(files: &Files) -> Option<(String, Vec<Place>)> {
 fn dot(a: &[f32], b: &[f32]) -> f64 { a.iter().zip(b).map(|(&a, &b)| a as f64 * b as f64).sum() }
 
 /// One matrix of the normal model and the same of the other, and where its columns begin among those of all.
-struct Pair {
+struct Pair<'a> {
     normal: Matrix,
-    changed: Matrix,
+    changed: Changed<'a>,
     first: usize,
+}
+
+enum Changed<'a> {
+    Matrix(Matrix),
+    /// The normal matrix and what these add for the expert of this number.
+    Added(Vec<&'a Added>, usize),
 }
 
 type All = [Vec<f64>; MOST];
@@ -140,9 +152,26 @@ fn spread<T: Send>(pairs: &[Pair], threads: usize, make: impl Fn() -> T + Sync, 
 }
 
 fn difference(pair: &Pair, row: usize) -> (Vec<f32>, Vec<f32>) {
-    let (normal, mut other) = (pair.normal.unpack(row), pair.changed.unpack(row));
-    for (other, own) in other.iter_mut().zip(&normal) { *other -= own; }
-    (other, normal)
+    let normal = pair.normal.unpack(row);
+    let change = match &pair.changed {
+        Changed::Matrix(changed) => {
+            let mut other = changed.unpack(row);
+            for (other, own) in other.iter_mut().zip(&normal) { *other -= own; }
+            other
+        }
+        Changed::Added(all, expert) => {
+            let mut change = vec![0.0f32; normal.len()];
+            for own in all.iter().filter(|own| (own.first..own.first + own.rows).contains(&row)) {
+                let b = &own.b[(expert * own.rows + row - own.first) * own.rank..][..own.rank];
+                for (at, &b) in b.iter().enumerate() {
+                    let by = b * own.factor;
+                    for (to, &a) in change.iter_mut().zip(&own.a[(expert * own.rank + at) * own.columns..][..own.columns]) { *to += by * a; }
+                }
+            }
+            change
+        }
+    };
+    (change, normal)
 }
 
 /// The products of `v` with both, where each row is multiplied with its part of `shrinks` first.
@@ -260,7 +289,14 @@ pub fn find(change: &Change, place: &Place, threads: usize) -> Result<Found, Unf
         let shape = change.normal.headers().iter().find_map(|own| own.tensor(name.as_bytes())).map(|own| own.shape).ok_or_else(|| Unfound::Failed(LoadError::Missing(name.clone())))?;
         let [wide, high, count, _] = shape.map(|own| own as usize);
         let load = |files: &Files| files.several(name, wide, high, count).map_err(Unfound::Failed);
-        let (normal, changed) = (load(change.normal)?, load(change.changed)?);
+        let normal = load(change.normal)?;
+        let changed: Vec<Changed> = match change.changed {
+            Other::Files(files) => load(files)?.into_iter().map(Changed::Matrix).collect(),
+            Other::Adapter(own) => {
+                let all: Vec<&Added> = own.all.iter().filter(|own| own.name == *name).collect();
+                (0..count).map(|expert| Changed::Added(all.clone(), expert)).collect()
+            }
+        };
         if rows != 0 && rows != high { return Err(Unfound::Uneven(name.clone())); }
         rows = high;
         parts.push(Part { name: name.clone(), first: columns, columns: wide, count });

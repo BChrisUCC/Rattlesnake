@@ -12,7 +12,8 @@ use crate::room::{Room, Sizes, add_scores, end_choices, get_floats, get_numbers,
 use crate::saved::{self, Copy, Mark, Rows, Snap};
 use crate::scratch::Scratch;
 use crate::steers::{Steers, put_on_cards};
-use crate::weight::{Weight, attach_all};
+use crate::thins::{self, Added, put_all};
+use crate::weight::{Weight, all_taken, put_adapters};
 use compute::{Expert, Workers};
 use gpu::layers::{AT_ONCE, Kept};
 use gpu::{Buffer, Experts, Matrix, layers};
@@ -56,6 +57,7 @@ struct Block {
     /// The router and the shared gate as one matrix, if they lie so.
     gates: Option<Weight>,
     shared: Experts,
+    shared_added: Option<Added>,
     experts: Cached,
     pool: Arc<QwenPool>,
     steers: Steers,
@@ -237,6 +239,7 @@ impl Cards {
                         shared_gate: loader.matrix(&name("ffn_gate_inp_shexp.weight"), config.hidden, 1)?,
                         gates: None,
                         shared: loader.experts(&config, [name("ffn_gate_shexp.weight"), name("ffn_up_shexp.weight"), name("ffn_down_shexp.weight")], 1, &[0])?,
+                        shared_added: None,
                         experts: cached,
                         pool,
                         steers: Steers::default(),
@@ -711,7 +714,7 @@ fn run(
         // The choices go to the computer while the shared expert runs, which writes neither them nor `s.x`.
         let early = n <= FEW_TOKENS && !watches && !block.experts.is_whole();
         if early { start_choices(&s.experts, &s.expert_shares, &s.x, n * used, n * config.hidden)?; }
-        block.shared.run(&s.zeros, &s.shared_shares, &s.x, &s.inner, &s.y, n as u32, 1, false)?;
+        thins::run(&block.shared, Added::active(&block.shared_added), &s.zeros, &s.zeros, &s.shared_shares, &s.x, &s.inner, &s.y, n as u32, 1, false)?;
         counts.tick(device, "7 shared expert")?;
         let pool = Pool(config, &block.pool);
         let many = n >= FROM;
@@ -736,6 +739,7 @@ fn run(
             }
         }
         counts.tick(device, "8 choices sent back")?;
+        let added = Added::active(&block.experts.added);
         if let Some(experts) = &block.experts.experts {
             if many {
                 if s.pending_move {
@@ -744,17 +748,17 @@ fn run(
                 }
                 block.experts.sort(&room.chosen, used, &mut room.sorted);
                 counts.streamed += room.sorted.streamed();
-                s.group.run(&room.sorted, experts, block.experts.guests.as_ref(), &pool, &s.expert_shares, &s.x, &s.inner, &s.y, n, used, config.hidden, true, &mut room.bytes)?;
+                s.group.run(&room.sorted, experts, block.experts.guests.as_ref(), added, &pool, &s.expert_shares, &s.x, &s.inner, &s.y, n, used, config.hidden, true, &mut room.bytes)?;
             } else {
                 if fetched {
                     gpu::Half { device, half: 0 }.ready()?;
                     s.pending_move = false;
                     send(&mut s.slots, room.fetched.own.iter().copied(), &mut room.bytes)?;
                 }
-                experts.run(&s.slots, &s.expert_shares, &s.x, &s.inner, &s.y, n as u32, used as u32, true)?;
+                thins::run(experts, added, &s.experts, &s.slots, &s.expert_shares, &s.x, &s.inner, &s.y, n as u32, used as u32, true)?;
                 if let (true, Some(guests)) = (fetched && !room.fetched.guests.is_empty(), &block.experts.guests) {
                     send(&mut s.slots, room.fetched.guests.iter().copied(), &mut room.bytes)?;
-                    guests.run(&s.slots, &s.expert_shares, &s.x, &s.inner, &s.y, n as u32, used as u32, true)?;
+                    thins::run(guests, added, &s.experts, &s.slots, &s.expert_shares, &s.x, &s.inner, &s.y, n as u32, used as u32, true)?;
                     gpu::Half { device, half: 0 }.used()?;
                 }
             }
@@ -765,7 +769,7 @@ fn run(
             room.out.clear();
             room.out.resize(room.x.len(), 0.0);
             let _span = Span::new("experts on the processor");
-            workers.add_chosen(&room.uses, |number| pool.expert(number), &room.x, &mut room.out, config.hidden)?;
+            workers.add_chosen_with(&room.uses, |number| pool.expert(number), added.map(|own| &own.host), &room.x, &mut room.out, config.hidden)?;
             put_floats(&mut s.normed, &room.out, &mut room.bytes)?;
             layers::add(&s.y, &s.normed, (n * config.hidden) as u32)?;
         }
@@ -978,13 +982,27 @@ impl Engine for Qwen4 {
     fn attach(&mut self, directions: Vec<Arc<Directions>>, adapters: Vec<Arc<Adapter>>) -> Result<Vec<String>, CardError> {
         let made = put_on_cards(&directions, self.cards.blocks.len(), |block| self.places.get(block).map(|place| place.device))?;
         for (block, own) in self.cards.blocks.iter_mut().zip(made) { block.steers = own; }
-        let blocks = self.cards.blocks.len();
-        attach_all(&mut self.cards.weights(), &adapters, directions.len(), blocks)
+        let mut taken = put_adapters(&mut self.cards.weights(), &adapters, directions.len())?;
+        let (blocks, config) = (self.cards.blocks.len(), &self.cards.config);
+        let mut all = Vec::new();
+        for (number, block) in self.cards.blocks.iter_mut().enumerate() {
+            let names = |kind: &str| ["gate", "up", "down"].map(|part| format!("blk.{number}.ffn_{part}_{kind}.weight"));
+            block.shared_added = Added::read(&adapters, directions.len(), &names("shexp"), 1, &mut taken);
+            block.experts.added = Added::read(&adapters, directions.len(), &names("exps"), config.experts, &mut taken);
+            let device = block.experts.map.device();
+            all.extend(block.shared_added.iter_mut().chain(&mut block.experts.added).map(|own| (device, own)));
+        }
+        let notes = all_taken(&adapters, &taken, blocks)?;
+        put_all(&mut all, self.cards.batch * config.experts_used)?;
+        Ok(notes)
     }
 
     fn steer(&mut self, strengths: &[f32]) {
         for block in &mut self.cards.blocks { block.steers.set(strengths); }
         for own in self.cards.weights() { own.set(strengths); }
+        for block in &mut self.cards.blocks {
+            for own in block.shared_added.iter_mut().chain(&mut block.experts.added) { own.set(strengths); }
+        }
     }
 
     fn costs(&self) -> &'static [f32; 9] { &COSTS }

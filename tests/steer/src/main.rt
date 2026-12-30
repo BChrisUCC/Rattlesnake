@@ -4,9 +4,18 @@
 //! `check act FILE.bin SIZE STRENGTH CENTER|add OUT.bin`: the file has a vector of SIZE floats and then rows of them, which are changed along it.
 //! `check adapter ARCHITECTURE FILE NAME=COLUMNS,ROWS,EXPERTS...` says what is in an adapter for a model with these tensors, or why it is refused.
 //! `check add ARCHITECTURE FILE NAME=COLUMNS,ROWS,EXPERTS TENSOR EXPERT STRENGTH IN.bin OUT.bin`: IN has an x and then a y, to which the adapter's part is added.
+//! `check thins` compares the processor's experts with thin matrices beside theirs with 64-bit math.
+//! `check merge` compares two files for the same experts, joined into one, with each file alone.
+//! `check contrast OUT.gguf` finds directions between made-up lists, and writes and reads them.
 //! `check mark STRENGTH...` gives the marks of settings.
 
-use steer::{How, Shape, act, mark, read_adapter, read_directions};
+mod made;
+
+use compute::{Expert, Workers};
+use made::{Made, RANKS, USED, WIDTH, error};
+use std::sync::Arc;
+use directions::{Seen, contrast, write_contrasts};
+use steer::{Adapter, Added, At, How, Shape, act, mark, merge, read_adapter, read_directions};
 
 fn floats(path: &str) -> Vec<f32> {
     std::fs::read(path).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
@@ -65,6 +74,112 @@ fn main() -> u8 {
                 one.act(expert.parse().unwrap(), strength.parse().unwrap(), x, &mut y);
                 let bytes: Vec<u8> = y.iter().flat_map(|x| x.to_le_bytes()).collect();
                 std::fs::write(out, &bytes).unwrap();
+            }
+            0
+        }
+        ["thins"] => {
+            let (mut worst, mut effect) = (0.0f64, f64::MAX);
+            for (seed, ranks) in RANKS.into_iter().enumerate() {
+                for (gated, turned) in [(true, false), (true, true), (false, false), (false, true)] {
+                    // Without a gate, only its rank does nothing.
+                    if !gated && ranks[1] + ranks[2] == 0 { continue; }
+                    let made = Made::new(seed as u64 + 1, ranks);
+                    let experts = made.experts(gated, turned);
+                    let mut uses: Vec<(usize, usize, f32)> = made.uses.iter().enumerate().map(|(at, own)| (own.0, at / USED, own.1)).collect();
+                    uses.sort_by_key(|own| (own.0, own.1));
+                    let want = made.want(gated, |_| true);
+                    for (threads, few) in [(1, false), (3, false), (3, true)] {
+                        // Few uses go another way.
+                        let (uses, x) = if few { (vec![uses[0]], &made.x[..]) } else { (uses.clone(), &made.x[..]) };
+                        let mut workers = Workers::new(threads);
+                        let (mut got, mut plain) = (vec![0.0f32; x.len()], vec![0.0f32; x.len()]);
+                        let pick = |number: usize| -> Result<Arc<Expert>, ()> { Ok(experts[number].clone()) };
+                        workers.add_chosen_with(&uses, pick, Some(&made.thins), x, &mut got, WIDTH).unwrap();
+                        workers.add_chosen(&uses, pick, x, &mut plain, WIDTH).unwrap();
+                        if few {
+                            // The same as with all threads and one use at a time, whatever was computed before.
+                            let mut alone = vec![0.0f32; x.len()];
+                            Workers::new(1).add_chosen_with(&uses, pick, Some(&made.thins), x, &mut alone, WIDTH).unwrap();
+                            if alone != got { println!("one use differs between 1 and 3 threads"); return 1; }
+                            continue;
+                        }
+                        worst = worst.max(error(&got, &want));
+                        effect = effect.min(error(&plain, &want));
+                    }
+                }
+            }
+            println!("{worst:e} {effect:e}");
+            0
+        }
+        ["merge"] => {
+            let (experts, columns, rows) = (3, 40, 24);
+            let mut state = 7u64;
+            let mut numbers = |count: usize| -> Vec<f32> { (0..count).map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (state >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+            }).collect() };
+            let mut file = |ranks: &[(&str, usize, f32)]| Arc::new(Adapter { name: String::new(), digest: [0; 32], all: ranks.iter().map(|&(name, rank, factor)| Added {
+                name: String::from(name), experts, rank, columns, rows, first: 0, a: numbers(experts * rank * columns), b: numbers(experts * rows * rank), factor,
+            }).collect() });
+            let files = [file(&[("other", 1, 1.0), ("own", 3, 0.5)]), file(&[("other", 2, 1.0)]), file(&[("own", 2, 2.0)])];
+            let x = numbers(columns);
+            let (thin, ranks) = merge(&files, 1, "own");
+            // The strengths of one other file come first.
+            let strengths = [9.0f32, 0.7, 5.0, -0.3];
+            let mut worst = 0.0f64;
+            for expert in 0..experts {
+                let mut want = vec![0.0f32; rows];
+                for (file, strength) in files.iter().zip(&strengths[1..]) { for own in file.all.iter().filter(|own| own.name == "own") { own.act(expert, *strength, &x, &mut want); } }
+                let got: Vec<f32> = (0..rows).map(|row| (0..thin.rank).map(|k| {
+                    let low: f32 = thin.a[(expert * thin.rank + k) * columns..][..columns].iter().zip(&x).map(|(a, x)| a * x).sum();
+                    low * strengths[ranks[k].0] * ranks[k].1 * thin.b[(expert * rows + row) * thin.rank + k]
+                }).sum()).collect();
+                worst = worst.max(error(&got, &want.iter().map(|&x| x as f64).collect::<Vec<f64>>()));
+            }
+            println!("{worst:e} {}", thin.rank);
+            0
+        }
+        ["contrast", path] => {
+            let hidden = 64;
+            let mut state = 11u64;
+            let mut noise = || (0..12).map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (state >> 40) as f64 / (1u64 << 24) as f64
+            }).sum::<f64>() - 6.0;
+            // A direction square to a base that all texts share, along which the lists have the means 5 and 2.
+            let raw: Vec<f64> = (0..hidden).map(|_| noise()).collect();
+            let long = raw.iter().map(|x| x * x).sum::<f64>().sqrt();
+            let v: Vec<f64> = raw.iter().map(|x| x / long).collect();
+            let raw: Vec<f64> = (0..hidden).map(|_| 3.0 * noise()).collect();
+            let same: f64 = raw.iter().zip(&v).map(|(a, b)| a * b).sum();
+            let base: Vec<f64> = raw.iter().zip(&v).map(|(a, b)| a - same * b).collect();
+            let mut list = |mean: f64| {
+                let mut seen = Seen::default();
+                for _ in 0..200 {
+                    for (block, place, by) in [(1usize, "mixer", 1.0), (2, "ffn", 0.0)] {
+                        let row: Vec<f32> = (0..hidden).map(|at| (base[at] + by * mean * v[at] + 0.3 * noise()) as f32).collect();
+                        seen.all.entry((block, place)).or_default().push(row);
+                    }
+                }
+                seen
+            };
+            let found = contrast(&list(5.0), &list(2.0));
+            for own in &found {
+                let same: f64 = own.vector.iter().zip(&v).map(|(&a, b)| a as f64 * b).sum();
+                // The true mean of the second list, along what was found.
+                let by = if own.place == "mixer" { 2.0 } else { 0.0 };
+                let center: f64 = own.vector.iter().enumerate().map(|(at, &a)| a as f64 * (base[at] + by * v[at])).sum();
+                println!("{} {} {same} {} {} {center}", own.block, own.place, own.center, own.apart);
+            }
+            let clear: Vec<directions::Contrast> = found.into_iter().filter(|own| own.apart >= directions::CLEAR_APART).collect();
+            write_contrasts(path, "qwen4exp", &clear).unwrap();
+            let back = read_directions(path, Shape { architecture: "qwen4exp", blocks: 4, hidden }, None).unwrap();
+            assert!(back.all.len() == 1 && back.all[0].block == 1 && matches!(back.all[0].at, At::Mixer));
+            // What a text of the first list becomes: 1 gives it the second list's mean, and 2 as much on the other side.
+            for strength in [0.0, 1.0, 2.0] {
+                let mut y: Vec<f32> = (0..hidden).map(|at| (base[at] + 5.0 * v[at]) as f32).collect();
+                act(back.all[0].how, strength * back.all[0].factor, &back.all[0].vector, &mut y);
+                println!("{}", y.iter().zip(&v).map(|(&y, v)| y as f64 * v).sum::<f64>());
             }
             0
         }

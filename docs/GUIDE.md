@@ -122,6 +122,7 @@ More options:
 | `--embeddings FILE`, `--rerank FILE`, `--embeddings-max-tokens N` (4096) | With `--serve`: a second model that turns texts into vectors, one that ranks documents, and the longest text for the two (below) |
 | `--steer FILE:X`, `--steer-layers A-B` | Weakens, removes or reverses directions while the model runs (below) |
 | `--lora FILE:X` | Adds a LoRA adapter X times (below) |
+| `--contrast FILE`, `--against FILE`, `--out FILE` | Finds directions for `--steer` from two lists of prompts (below) |
 | `--allow-origin NAME` | Lets pages and apps in that send exactly this `Origin`, such as `tauri://localhost` for Jan. Can be given several times, none by default. Read `SECURITY.md` first |
 | `RATTLENODE_API_KEY` (in the environment) | A key that clients have to send, beside those of `--api-key-file` |
 
@@ -303,8 +304,25 @@ Two kinds of files work. The program's own has a direction for the attention par
 rattlenode directions NORMAL-00001-of-00002.gguf CHANGED-00001-of-00002.gguf --out calm.gguf
 ```
 It only uses the processor and changes neither file. For each layer it tells how the two differ. If directions were taken out, it writes them: then `--steer calm.gguf:1` lets the normal model do what the changed one does.
-Most such files take only a part of a direction out, such as 0.4 of it, and the table shows how much. So `:2` takes twice as much out, which is no reversal. With `--whole`, `:1` takes the directions out completely and `:2` reverses them. The two files may be rounded in different ways. If the change is of another kind, it says so and writes nothing. `--lora` then writes it as a LoRA adapter.
+The two files may be rounded in different ways. If the change is of another kind, it says so and writes nothing. `--lora` then writes it as a LoRA adapter.
 `--layers 10-30` looks at a part of the layers, and `--threads N` sets how many threads work.
+
+If the change came as a LoRA adapter, `rattlenode directions NORMAL.gguf --adapter ADAPTER.gguf --out calm.gguf` does the same with that. It only works if the adapter does nothing but take directions out, and says so otherwise.
+
+**What 1 and 2 do.** It depends on `--whole`, since most changed models take only a part of a direction out, such as 0.4 of it. The table shows how much.
+
+| | `:1` | `:2` |
+|---|---|---|
+| Made without `--whole` | What the changed model does, such as 0.4 taken out | Twice as much taken out, such as 0.8. That is **no reversal**, unless the changed model took out all of it |
+| Made with `--whole` | Taken out completely | **Reversed** |
+| Made with `--contrast` (next) | As much of it as in the second list, always | **Reversed** around that |
+
+**Without a changed model.** Write two files with a prompt on each line, 8 or more, better 100: some that call up the behaviour, and similar ones that don't. Then the model reads all of them on the cards, and the difference between what its layers write becomes the directions:
+```sh
+rattlenode -m MODEL.gguf --contrast refused.txt --against answered.txt --out calm.gguf
+```
+What counts is the moment before the answer begins. The lists should differ in the behaviour alone: what else differs, such as the length or the topic, goes into the directions too. The table shows how far the lists lie apart in each layer, tried on prompts that the direction wasn't made from.
+Parts below 2 are left out. `--steer-layers A-B` looks at a part of the layers, `--system`, `--think` and `--raw` change how the prompts are written, and `--steer-layers` with `--steer` later chooses among the layers.
 
 ### LoRA adapters: small files that change a model
 `--lora FILE:X` adds an adapter X times to the model while it runs, once without X, and 0 is off. It takes the GGUF files that llama.cpp takes, with its rule for their strength (`alpha / rank`), and in any number format of its converter.
@@ -313,8 +331,11 @@ It can be given several times, also together with `--steer`, and needs the cards
 - in a request with `"lora": [{"id": 0, "scale": 0.5}]`. Adapters that aren't in the list are off for this answer, and an empty list changes nothing. The ids come from `GET /lora-adapters`;
 - for all clients with `POST /lora-adapters` and the same as the body. There, an empty list turns all off.
 
-Unlike llama.cpp, the program refuses an id that doesn't exist, and at the start an adapter with a part that it can't use, with the part's name. Those are the table of token embeddings, norms, and the parts of routed experts so far.
+Unlike llama.cpp, the program refuses an id that doesn't exist, and at the start an adapter with a part that it can't use, with the part's name. Those are the table of token embeddings and norms.
 An adapter's part for a block that only drafts is left out with a warning, since no answer depends on it.
+
+Adapters for routed experts work wherever an expert is computed: on a card, as a guest there, and on the processor. Their matrices for all experts lie on the card of the block, so a large adapter leaves less room for experts and context:
+at rank 32, one for all of Qwen4's experts takes about 250 MB in each layer. `--show-plan` with `--lora` tells what is left.
 
 Off, an adapter only takes memory on the cards. On, each of its matrices is a small step more.
 

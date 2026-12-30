@@ -77,4 +77,4 @@ A GGUF file, version 3, with these entries. Anything else in it is refused, and 
 | `blk.N.PLACE.strength` | F32, a number for each row, 1 without it. The user's X is multiplied with it |
 | `blk.N.PLACE.center` | F32, a number for each row, 0 without it: how much of the direction stays when it is removed |
 
-What the part writes, `y`, becomes `y - X * strength * (y . v - center) * v`, for one row `v` after another. `rattlenode directions` writes such files.
+What the part writes, `y`, becomes `y - X * strength * (y . v - center) * v`, for one row `v` after another. `rattlenode directions` and `--contrast` write such files.

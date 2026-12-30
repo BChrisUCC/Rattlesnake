@@ -1343,3 +1343,22 @@ Step 4 on branch `steer-lora-2026-12-30`. `--lora FILE:X`, `/lora`, `lora` in a 
 - **Found on the way:** the check of `openapi.json` has to fit a text of 64 KiB, so the paths of directions and adapters moved to `openapi_settings.json`. The entry point of `add_low` first stood outside `extern "C"`. Only a program that links the kernels shows that, not the build of the libraries.
 - **Checks:** see `tools/check_steer.py` (reader with 15 broken files, parts of joined matrices, the processor's numbers against 64-bit ones to 1e-6, also from F16), `//tests/serve:beside` (requests and `/lora-adapters`), `tools/check_terminal.py` (`/lora`), `tools/check_ffi.py` (97), `tools/check_openapi.py`.
 - **Not checked, since the cards weren't free:** the kernel, answers with an adapter against llama.cpp's, and speed.
+
+### LoRA adapters on routed experts (2026-12-30)
+Step 5 on branch `steer-lora-2026-12-30`, for Qwen4 and NemoChonk. The same `--lora` files and controls.
+- **How:** the thin matrices of all experts of a block lie in one table on its card, found by the expert's number, so nothing more is copied when an expert comes into a slot or as a guest. All files for the same experts are joined into one thin matrix, with a factor for each rank, so several cost one step.
+  `engine/gpu/shim/low.cu` has `low_in` (`A x`), `inner_low` (gate and `up`, before the activation) and `outer_low` (`down`), in place of the joined kernels while an adapter is on. `Experts::run` and `run_tiles` are split into the same parts, so that everything off runs what ran before.
+  The processor does the same in `Workers::add_chosen_with`, for both layouts of its matrices.
+- **Shared experts** (`_shexp`) are ordinary matrices.
+- **Memory:** the table is the size of the adapter's file in 32 bits for the experts. It is taken off the cards' room before blocks are placed.
+- **Checks passed without a card:** `tools/check_steer.py`: the processor against 64-bit numbers with ranks from 0 to 65, with and without a gate, both layouts, one and three threads (at most 2.4e-7 wrong, where the adapter changes 7.8e-2 or more), and joined files against each alone (1.4e-7).
+  `tests/compute:experts 4 16 0` (without adapters every bit as before), `tests/serve:beside`, `tools/check_terminal.py`, `tools/check_ffi.py` (100), and the proofs of the program.
+  With a COUNT of 3 that test says FAILED once: there is one MXFP4 expert then, and a round whose results are all zero counts as nothing proved. It needs a COUNT of 4 or more.
+- **Not checked, since the cards weren't free:** the kernels (`tests/steer:card thins DEVICE` is written for that, with slots, guests in two parts, and missing experts), answers against llama.cpp, and speed.
+
+### Directions from two lists of prompts, and from an adapter (2026-12-30)
+- **`--contrast WITH --against WITHOUT --out FILE`** (`app/src/contrast.rt`, `engine/directions/src/contrast.rt`): the model reads each prompt, and what each mixer and expert part writes for the last token is kept. The direction is the difference of the two means, and `center` the second mean along it, for each place.
+  Half of the prompts make a direction and the others tell how far apart the lists lie along it, both ways round. Below 2 standard deviations the place is left out. Muse Glimmer has the trace points `mixer/out` and `ffn/out` for that now, on the cards, for guests and on the processor.
+- **`directions NORMAL --adapter FILE`:** the same search as for two files, with what the adapter adds as the difference. So it finds up to 4 directions, needs no shared `lora_b` in the file's form, and refuses adapters that change other matrices, only some of those that write, or rows that aren't those taken out.
+- **Checks passed:** `tools/check_steer.py` on made-up lists (the direction to 0.996, a text at 5 becomes 2.0 with the strength 1 and -1.0 with 2, equal lists give nothing) and `tools/check_directions.py` with made-up adapters.
+- **Not tried yet:** `--contrast` on a model. It needs the cards.

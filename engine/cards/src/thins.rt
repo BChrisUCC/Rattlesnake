@@ -1,0 +1,127 @@
+#![dialect(Rust)]
+//! What LoRA adapters add to a block's experts, for the cards and for the processor. The cards have the thin matrices of all experts, also of those
+//! without a slot, so that nothing has to be copied with an expert.
+
+use crate::block::{CardError, bytes_of};
+use compute::{Thin, Thins};
+use gpu::{Buffer, Experts, low};
+use std::cell::Cell;
+use std::sync::Arc;
+use steer::{Adapter, merge};
+
+pub struct Added {
+    /// For the processor, with the factors of now.
+    pub host: Arc<Thins>,
+    /// For the gate, `up` and `down`: which file each rank is from, and what that one's strength is multiplied with.
+    ranks: [Vec<(usize, f32)>; 3],
+    /// Whether the card has older factors. They are sent before the next kernels, which can fail and say so.
+    is_late: Cell<bool>,
+    card: Option<OnCard>,
+}
+
+struct OnCard {
+    table: Buffer,
+    /// Scratch that all blocks of a card share.
+    low: Arc<Buffer>,
+    places: [low::Thin; 3],
+}
+
+/// Names of the gate's tensor, of `up` and of `down`. An empty one is for experts without a gate.
+pub type Names = [String; 3];
+
+impl Added {
+    /// What the files have for these tensors, if anything. `taken` notes it for each file. The numbers of the files begin with `first_file`.
+    pub fn read(files: &[Arc<Adapter>], first_file: usize, names: &Names, experts: usize, taken: &mut [Vec<bool>]) -> Option<Added> {
+        let [(gate, a), (up, b), (down, c)] = names.each_ref().map(|name| merge(files, first_file, name));
+        for (file, taken) in files.iter().zip(taken) {
+            for (own, taken) in file.all.iter().zip(taken) { *taken |= names.contains(&own.name); }
+        }
+        if gate.rank + up.rank + down.rank == 0 { return None; }
+        Some(Added { host: Arc::new(Thins { experts, gate, up, down }), ranks: [a, b, c], is_late: Cell::new(true), card: None })
+    }
+
+    /// How many numbers of scratch each use needs.
+    pub fn width(&self) -> usize { (self.host.gate.rank + self.host.up.rank).max(self.host.down.rank) }
+
+    /// Copies all of it to a card. `low` has `width` floats for each use there can be at once.
+    #[unconfined]
+    pub fn put_on(&mut self, device: i32, low: Arc<Buffer>) -> Result<(), CardError> {
+        let kinds = [&self.host.gate, &self.host.up, &self.host.down];
+        let floats: usize = kinds.iter().map(|own| own.a.len() + own.b.len() + own.rank).sum();
+        let table = Buffer::floats(device, floats as u64)?;
+        let mut at = 0u64;
+        let mut places = [low::Thin::default(); 3];
+        for (place, own) in places.iter_mut().zip(kinds) {
+            *place = low::Thin { a: at, b: at + own.a.len() as u64, scales: at + (own.a.len() + own.b.len()) as u64, rank: own.rank as u32 };
+            for (first, half) in [(place.a, &own.a), (place.b, &own.b)] {
+                // In parts, since the bytes are a copy.
+                for (part, numbers) in half.chunks(1 << 20).enumerate() {
+                    if !table.write((first + ((part as u64) << 20)) * 4, &bytes_of(numbers))? { return Err(CardError::Place("adapters of experts")); }
+                }
+            }
+            at = place.scales + own.rank as u64;
+        }
+        self.card = Some(OnCard { table, low, places });
+        self.is_late.set(true);
+        Ok(())
+    }
+
+    /// From now on each file counts so much.
+    pub fn set(&mut self, strengths: &[f32]) {
+        let own = Arc::make_mut(&mut self.host);
+        for (thin, ranks) in [&mut own.gate, &mut own.up, &mut own.down].into_iter().zip(&self.ranks) {
+            for (scale, &(file, factor)) in thin.scales.iter_mut().zip(ranks) {
+                let now = strengths.get(file).copied().unwrap_or(0.0) * factor;
+                if now != *scale { self.is_late.set(true); }
+                *scale = now;
+            }
+        }
+    }
+
+    /// None while all files count nothing.
+    pub fn active(own: &Option<Added>) -> Option<&Added> { own.as_ref().filter(|own| !own.host.is_off()) }
+
+    /// For the kernels, without the matrices whose factors are all 0.
+    pub fn thins(&self) -> Result<low::Thins<'_>, CardError> {
+        let card = self.card.as_ref().ok_or(CardError::Place("adapters on the card"))?;
+        if self.is_late.get() {
+            for (place, own) in card.places.iter().zip([&self.host.gate, &self.host.up, &self.host.down]) {
+                if own.rank > 0 && !card.table.write(place.scales * 4, &bytes_of(&own.scales))? { return Err(CardError::Place("adapters of experts")); }
+            }
+            self.is_late.set(false);
+        }
+        let of = |which: usize, own: &Thin| if own.is_off() { low::Thin::default() } else { card.places[which] };
+        Ok(low::Thins { table: &card.table, low: &card.low, experts: self.host.experts as u32, gate: of(0, &self.host.gate), up: of(1, &self.host.up), down: of(2, &self.host.down) })
+    }
+}
+
+/// `Experts::run`, with what adapters add if any is on. `numbers` has the experts' numbers.
+pub fn run(
+    experts: &Experts, added: Option<&Added>, numbers: &Buffer, slots: &Buffer, shares: &Buffer, x: &Buffer, inner: &Buffer, out: &Buffer, n: u32, used: u32, adds: bool,
+) -> Result<(), CardError> {
+    match added {
+        None => experts.run(slots, shares, x, inner, out, n, used, adds)?,
+        Some(own) => experts.run_with(&own.thins()?, numbers, slots, shares, x, inner, out, n, used, adds)?,
+    }
+    Ok(())
+}
+
+/// Puts what was read on the cards. `uses` is how many uses of experts there are at once, at most.
+#[unconfined]
+pub fn put_all(all: &mut [(i32, &mut Added)], uses: usize) -> Result<(), CardError> {
+    let mut lows: Vec<(i32, Arc<Buffer>)> = Vec::new();
+    for at in 0..all.len() {
+        let device = all[at].0;
+        let low = match lows.iter().find(|own| own.0 == device) {
+            Some(own) => own.1.clone(),
+            None => {
+                let width = all.iter().filter(|own| own.0 == device).map(|own| own.1.width()).max().unwrap_or(0);
+                let made = Arc::new(Buffer::floats(device, (uses * width) as u64)?);
+                lows.push((device, made.clone()));
+                made
+            }
+        };
+        all[at].1.put_on(device, low)?;
+    }
+    Ok(())
+}

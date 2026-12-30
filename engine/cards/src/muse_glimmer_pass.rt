@@ -256,8 +256,16 @@ impl GpuBlock {
     /// Starts the whole block for `n` tokens in `s.hidden`. `kv_at` is the place of the first one in `keys` and `values`.
     #[unconfined]
     fn run(
-        &self, config: &Config, s: &mut GpuScratch, keys: &Buffer, values: &Buffer, n: usize, start_pos: usize, kv_at: u32, kv_room: u32, is_swa: bool,
+        &self, config: &Config, s: &mut GpuScratch, keys: &Buffer, values: &Buffer, n: usize, start_pos: usize, kv_at: u32, kv_room: u32, is_swa: bool, number: usize,
+        trace: &mut impl Trace,
     ) -> Result<(), CardError> {
+        let mut show = |part: &str, values: &Buffer| -> Result<(), CardError> {
+            if !trace.watches() { return Ok(()); }
+            let (mut found, mut bytes) = (Vec::new(), Vec::new());
+            get_floats(values, n * config.hidden, &mut found, &mut bytes)?;
+            trace.see(0, number, part, &found);
+            Ok(())
+        };
         let gb = self;
         let (hidden, q_width, kv_width) = (config.hidden, config.heads * config.head_size, config.kv_heads * config.head_size);
         kernels::rms_norm_weighted(&s.hidden, &gb.norms, gb.off_attn_norm, &s.normed, n as u32, hidden as u32, config.epsilon)?;
@@ -283,6 +291,7 @@ impl GpuBlock {
         )?;
         kernels::gate_sigmoid(&s.attn_out, &s.ffn_up, (n * q_width) as u64)?;
         gb.attn_output.multiply(&s.attn_out, 0, &mut s.sub, 0, n as u64)?;
+        show("mixer/out", &s.sub)?;
         gb.steers.mixer.run(&s.sub, n, hidden)?;
         kernels::post_norm_add(&s.hidden, &s.sub, &gb.norms, gb.off_post_attn, n as u32, hidden as u32, POST_NORM_EPS)?;
 
@@ -291,6 +300,7 @@ impl GpuBlock {
         gb.ffn_up.multiply(&s.normed, 0, &mut s.ffn_up, 0, n as u64)?;
         kernels::silu_mul(&s.ffn_gate, &s.ffn_up, (n * config.ffn_size) as u64)?;
         gb.ffn_down.multiply(&s.ffn_gate, 0, &mut s.sub, 0, n as u64)?;
+        show("ffn/out", &s.sub)?;
         gb.steers.ffn.run(&s.sub, n, hidden)?;
         kernels::post_norm_add(&s.hidden, &s.sub, &gb.norms, gb.off_post_ffw, n as u32, hidden as u32, POST_NORM_EPS)?;
         gb.steers.state.run(&s.hidden, n, hidden)?;
@@ -955,7 +965,7 @@ impl MuseGlimmer {
         let half = guests.half(i % 2);
         half.ready()?;
         let (kv_at, kv_room) = ((start_pos - base) as u32, (start_pos - base + n) as u32);
-        guests.guests[i].block.run(&self.config, s, &guests.rooms[2], &guests.rooms[3], n, start_pos, kv_at, kv_room, is_swa)?;
+        guests.guests[i].block.run(&self.config, s, &guests.rooms[2], &guests.rooms[3], n, start_pos, kv_at, kv_room, is_swa, visits[i].number, trace)?;
         // The next guest's keys and values go to the same place, in order with the kernels, so this block is done with it. They go before the
         // weights of the guest after it: the card copies one thing at a time, and the next guest would wait for all of those.
         guests.put_visit(&self.config, visits, i + 1, start_pos)?;
@@ -1039,7 +1049,7 @@ impl MuseGlimmer {
                     let s = self.scratches.iter_mut().find(|s| s.device == dev).unwrap();
                     let kv_room = kv_room(&self.config, number, self.context) as u32;
                     let kv_at = (if is_swa { start_pos - sequence.base } else { start_pos }) as u32;
-                    gb.run(&self.config, s, &kv.k, &kv.v, n, start_pos, kv_at, kv_room, is_swa)?;
+                    gb.run(&self.config, s, &kv.k, &kv.v, n, start_pos, kv_at, kv_room, is_swa, number, trace)?;
                     if let Some(guests) = &mut self.guests {
                         if visit {
                             if number == guests.lent[LENT - 1] {
@@ -1082,7 +1092,7 @@ impl MuseGlimmer {
                     let half = guests.half(i % 2);
                     half.ready()?;
                     let (kv_at, kv_room) = ((start_pos - base) as u32, (start_pos - base + n) as u32);
-                    guests.guests[i].block.run(&self.config, s, keys, values, n, start_pos, kv_at, kv_room, is_swa)?;
+                    guests.guests[i].block.run(&self.config, s, keys, values, n, start_pos, kv_at, kv_room, is_swa, number, trace)?;
                     half.used()?;
                     guests.fetch(i + 2)?;
                     get_floats(&s.k, n * kv_width, &mut self.room.x, &mut self.room.bytes)?;
@@ -1117,6 +1127,7 @@ impl MuseGlimmer {
                     let mut y = cb.attention.run(&self.config, workers, st, is_swa, &self.rope, &x, &lora);
                     drop(span);
                     let t2 = Instant::now();
+                    if trace.watches() { trace.see(0, number, "mixer/out", &y); }
                     act_on(&self.directions, &self.strengths, number, At::Mixer, &mut y);
                     apply_post_norm_residual(&mut self.room.found, &mut y, &cb.post_attention_norm, hidden, POST_NORM_EPS);
                     let ffn_in = apply_pre_norm(&self.room.found, &cb.ffn_norm, hidden, self.config.epsilon);
@@ -1125,6 +1136,7 @@ impl MuseGlimmer {
                     let mut ffn_out = cb.ffn.run(&self.config, workers, &ffn_in, &lora);
                     drop(span);
                     let t4 = Instant::now();
+                    if trace.watches() { trace.see(0, number, "ffn/out", &ffn_out); }
                     act_on(&self.directions, &self.strengths, number, At::Ffn, &mut ffn_out);
                     apply_post_norm_residual(&mut self.room.found, &mut ffn_out, &cb.post_ffw_norm, hidden, POST_NORM_EPS);
                     act_on(&self.directions, &self.strengths, number, At::State, &mut self.room.found);

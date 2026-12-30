@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 //! Writes what was found as a GGUF file: directions as `engine/steer` reads them, or a LoRA adapter in llama.cpp's form.
 
+use crate::contrast::Contrast;
 use crate::find::Found;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -74,6 +75,18 @@ pub fn write_directions(path: &str, architecture: &str, all: &[Found]) -> Result
         let (name, count) = (format!("blk.{}.{}", own.block, own.place), own.taken.len() as u64);
         tensors.push(Tensor { name: format!("{name}.direction"), shape: vec![own.taken[0].0.len() as u64, count], rows: Box::new(move |put| own.taken.iter().try_for_each(|own| put(&own.0))) });
         tensors.push(Tensor { name: format!("{name}.strength"), shape: vec![count], rows: Box::new(move |put| put(&own.taken.iter().map(|own| own.1).collect::<Vec<f32>>())) });
+    }
+    put(path, "steer", architecture, ("steer.version", WHOLE, 1u32.to_le_bytes().to_vec()), None, &tensors)
+}
+
+/// The directions between two lists of prompts, with how much of each stays when it is removed.
+#[unconfined]
+pub fn write_contrasts(path: &str, architecture: &str, all: &[Contrast]) -> Result<(), String> {
+    let mut tensors = Vec::new();
+    for own in all {
+        let name = format!("blk.{}.{}", own.block, own.place);
+        tensors.push(Tensor { name: format!("{name}.direction"), shape: vec![own.vector.len() as u64, 1], rows: Box::new(move |put| put(&own.vector)) });
+        tensors.push(Tensor { name: format!("{name}.center"), shape: vec![1], rows: Box::new(move |put| put(&[own.center])) });
     }
     put(path, "steer", architecture, ("steer.version", WHOLE, 1u32.to_le_bytes().to_vec()), None, &tensors)
 }
