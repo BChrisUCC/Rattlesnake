@@ -18,6 +18,15 @@ NAMES = {
 }
 TYPES = {'F32': '<f4', 'F16': '<f2', 'F64': '<f8'}
 
+# Qwen4's recurrent layers have 16 key heads of 128 numbers, and for each of them the same number of value heads. Hugging Face's model has those of a key head
+# next to each other, but in the model's file the value heads take turns with the key heads.
+KEY_HEADS, HEAD = 16, 128
+
+def turned(module, count, size):
+    """Where each number comes from, of `count` that value heads with `size` of them have."""
+    if count % (KEY_HEADS * size): stop(f'{module} has {count} numbers for its value heads, which this program does not know')
+    return np.arange(count).reshape(KEY_HEADS, -1, size).swapaxes(0, 1).ravel()
+
 def stop(why): sys.exit(f'convert_lora.py: {why}')
 
 def tensors_of(path):
@@ -83,6 +92,11 @@ def main(source, out):
             rank = config['r']; experts, rest = divmod(a.shape[0], rank)
             if rest or experts < 2: stop(f'{module} has {a.shape[0]} rows, which is no whole number of experts at the rank {rank}')
             a, b = a.reshape(experts, rank, -1), b.reshape(-1, rank, experts).transpose(2, 0, 1)
+        if kind == 'qwen4exp' and '.linear_attn.' in module:
+            if what == 'ssm_out': a = a[:, turned(module, a.shape[1], HEAD)]
+            elif what == 'attn_gate': b = b[turned(module, len(b), HEAD)]
+            elif what in ('ssm_alpha', 'ssm_beta'): b = b[turned(module, len(b), 1)]
+            else: keys = 2 * KEY_HEADS * HEAD; b = np.concatenate([b[:keys], b[keys:][turned(module, len(b) - keys, HEAD)]])
         factor = q4 if 'q4lora' in more else factor_of(config, module, rank)
         name = f'blk.{int(m[1])}.{what}.weight'
         if name in made: stop(f'two parts of it change {name}')

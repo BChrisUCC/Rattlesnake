@@ -521,3 +521,19 @@ Isolated A/B checks:
 - **G2 (`g2_iso.log`):** Qwen4 `FIX_SPILLS=0 → 1` write 128 `73.4 → 75.2 tok/s` (+2.5%); Muse `FAST_DRAFT=0 → 1` write 64 after 8k `52.4 → 53.1 tok/s` (+1.3%).
 - **G3 (`g3_g6_ab.log`):** warm load Qwen4 `6.6 → 6.2 s` (`-6.1%`); NemoChonk `14.4 → 14.4 s`, Muse `4.7 → 4.7 s` (page cache warm).
 - **G5 (`g3_g6_ab.log`, `temp=0.7, min_p=0.005, top_k=0`):** NemoChonk write 128 `75.5/79.0 → 78.8/78.8` (mean `77.3 → 78.8 tok/s`, +1.9%).
+
+## LoRA adapters and directions (2026-12-30)
+Branch `steer-lora-2026-12-30`, both cards, 65,536 tokens of context, 4 texts, 96 tokens written after each, one run each. The texts have 300 tokens, for Muse Glimmer 1,174 on average. With all off, reading and writing are as fast as before the branch.
+
+| Model | Adapter at 1 | Form | Rank | Matrices | Reading, tokens/s | Writing, tokens/s | Writing against off |
+|---|---|---|---|---|---|---|---|
+| Qwen4 | none | | | | 334 | 79.2 | |
+| Qwen4 | OpenUncensored | PEFT, converted | 2 | 78, with all routed experts | 335 | 74.4 | -6% |
+| Qwen4 | nokeepai Unbound, update 14 | its own, converted | 16 to 32 | 220 | 282 | 67.0 | -15% |
+| NemoChonk | none | | | | 251 | 55.0 | |
+| NemoChonk | OpenUncensored | PEFT, converted | 3 | 72 | 250 | 53.9 | -2% |
+| NemoChonk | WaveCut, with `--steer` | NInfer-all | 3 directions | 50 places | 256 | 53.1 | -3% |
+| Muse Glimmer | none | | | | 331 | 25.0 | |
+| Muse Glimmer | igorls Unbound | GGUF | 4 | 76 | 312 | 23.7 | -5% |
+| Muse Glimmer | meepen heretic v2 | PEFT, converted | 8 | 104 | 310 | 23.4 | -6% |
+| Muse Glimmer | grumd0 | PEFT, converted | 1 | 104 | 315 | 23.5 | -6% |

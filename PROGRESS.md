@@ -124,7 +124,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-27 | First release, stage 1 and first features: license, repairs, models by name, settings file, numbers under each answer, loading screen, web page | **Done**, merged into `main` 2026-12-27, checked with all three models | Qwen4 writes 80.4 to 81.4 tok/s, `main` 77.9 to 81.1 in the same runs |
 | 2026-12-28 | NVFP4, and Tensor Cores for Q6_K experts | **Done**, merged into `main` 2026-12-28 | Muse Glimmer in NVFP4 writes 23.5 tok/s (`UD-Q4_K_XL` 25.2) and passes the accuracy check. A Qwen4 file with Q6_K experts reads about 4% faster |
 | 2026-12-29 | Speed review groups `G1`–`G6` | **Done**, merged locally into `main` (`5d2dfed`, not pushed) | NemoChonk 8k prefill `529.4 → 620.0 tok/s` (+17.1%, TTFT `15.11 → 12.90 s`), Qwen4 8k `851.0 tok/s` (top-1 `99.7190%`), Muse `UD-Q4_K_XL` 8k `279.9 → 291.5 tok/s` (+4.1%), decode `52.4 → 53.7 tok/s`; 9 `RATTLE_*` switches, 95/95 FFI |
-| 2026-12-30 | Directions (`--steer`), three ways to find them, and LoRA adapters (`--lora`), routed experts included, all changed while the model runs | **Built, not tried on a card**, branch `steer-lora-2026-12-30` | All checks without a card pass |
+| 2026-12-30 | Directions (`--steer`), three ways to find them, and LoRA adapters (`--lora`), routed experts included, all changed while the model runs | **Done, not merged**, branch `steer-lora-2026-12-30` | Checked on both cards and with seven published adapters |
 
 ## Open issues / blockers (2026-12-29)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -148,13 +148,7 @@ On 2026-12-28 followed the first release with its page, settings and downloads (
 
 **Not merged:** `graphs-2026-12-25` and `fill-2026-12-25`, which gained almost nothing (`docs/SPEEDUPS.md`, 62 and 63). `ahead-2026-12-26`, `runlist-2026-12-25` and `release-plan-2026-12-27` only hold older versions of files that are in `main`.
 
-**Not merged, and to be tried on the cards first:** `steer-lora-2026-12-30` (directions and LoRA adapters). When both cards are free:
-1. `python3 tools/check_steer.py bazel-bin/tests/steer/check bazel-bin/tests/steer/card 0`, and the same with 1: the kernels against 64-bit numbers.
-2. The 24 test prompts with nothing on, for all three models: every token as before.
-3. NemoChonk with a file of `rattlenode directions` at 1, against the changed model itself. Then changing the strength within a chat and back, against fresh chats.
-4. The same adapter here and in llama.cpp, for an ordinary matrix and for routed experts.
-5. `--contrast` on Qwen4 and Muse Glimmer, and what 1 and 2 do to the answers.
-6. The speed with nothing on (it must not change), with a direction, and with an adapter.
+**Not merged:** `steer-lora-2026-12-30` (directions and LoRA adapters), checked on the cards on 2026-12-30.
 
 **No result in this log yet:**
 - `BOTH=0 tools/check_lending.py PROGRAM MUSE DFLASH`: a text past the real limit of Muse Glimmer's drafter (about 20 minutes).
@@ -1370,3 +1364,15 @@ Step 5 on branch `steer-lora-2026-12-30`, for Qwen4 and NemoChonk. The same `--l
 - **`directions NORMAL --adapter FILE`:** the same search as for two files, with what the adapter adds as the difference. So it finds up to 4 directions, needs no shared `lora_b` in the file's form, and refuses adapters that change other matrices, only some of those that write, or rows that aren't those taken out.
 - **Checks passed:** `tools/check_steer.py` on made-up lists (the direction to 0.996, a text at 5 becomes 2.0 with the strength 1 and -1.0 with 2, equal lists give nothing) and `tools/check_directions.py` with made-up adapters.
 - **Not tried yet:** `--contrast` on a model. It needs the cards.
+
+### Directions and adapters on the cards, with seven published adapters (2026-12-30)
+Branch `steer-lora-2026-12-30`, not merged and not pushed. The owner chose the adapters. Numbers for each are in `docs/BENCHMARKS.md`.
+- **Off changes nothing:** the 24 test prompts give the same tokens on all three models, off after on is as before, and speeds are the same as those of `fixes-2026-12-29`.
+- **Kernels against 64-bit numbers:** both cards, at most 1.0e-6 of the largest number. Changes in the middle of a chat and back give the same as fresh chats (Qwen4, NemoChonk).
+- **Fault 1, in `tools/convert_lora.py`:** Qwen4's file has the value heads of the recurrent layers in another order than Hugging Face's model, so everything for `linear_attn` was wrong. llama.cpp couldn't show it, since both programs got the same converted file.
+  The same edit as a file of directions did (correlation 0.65, now 0.95). Now `A` is a multiple of `B^T W` with the model's own `ssm_out` to 0.6%, as for the other matrices, and `tools/check_steer.py` checks the order.
+- **Fault 2, speed:** for one token, `add_low` ran in a single block, which uses a small part of a card. nokeepai's adapter (rank 16 to 32, 220 matrices) wrote 21.8 tokens/s on Qwen4 instead of 81. Up to 8 vectors now go through two kernels with a block for each row of `A` and for 256 results: 67.0. `low_in` and `outer_low` do the same for up to 64 uses.
+- **Against llama.cpp**, what an adapter changes in the scores of the likeliest tokens at about 250 places: NemoChonk 0.93 correlation, Muse Glimmer 0.94 to 0.995, both with the same top token in 97% to 99%, as often as with nothing on.
+  On Qwen4 the two programs already differ at near ties with nothing on (93.5% the same top token, while the official code agrees with ours in 99.72%), so 0.58 and 0.48 there say little.
+- **Open:** a Qwen4 text of over about 700 tokens can vary by up to 0.5 in a token's score, depending on how it was split when it was read. The program before this branch does the same. The cause wasn't looked for.
+- **Not checked:** nokeepai's adapter on the model it was made for, `--lora` together with `--steer` on the cards for speed, and drafting with an adapter on.

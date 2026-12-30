@@ -28,7 +28,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 7 | More models and formats | 23 | 13 more weight formats are read, and chat templates from files. The rest is not begun | One at a time, each with the full accuracy checks |
 | 8 | Watching and running it | 9 | Partly: the live page, logs, crash reports and numbers | Useful once other people or computers use it |
 | 9 | Apps and tools | 12 | Partly: the page in the browser, the settings file, the guided first start, and the commands for daily use | Not part of the engine itself. Other programs already do much of it |
-| 10 | Adapters | 8 | Not begun | Only useful with adapters made for these three models, which nobody has looked for yet |
+| 10 | Adapters | 8 | Partly, on a branch | LoRA and directions work with seven published adapters for these models (`docs/BENCHMARKS.md`) |
 | 11 | Speed trials | 23 | Three were measured and dropped | Beside the rest. Each stays only if it measures faster |
 
 `PROMPT.md` leaves out several of these today (several answers written at once, formats other than GGUF, access from other computers). Several requests at once are planned. The others need the owner's yes before they are built.
@@ -347,10 +347,10 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 ## 17. Adapters and changing a model
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
-| 17.1 | LoRA at start | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Frink | Partly | 10 | `--lora`, on the cards only, routed experts included. Built 2026-12-30, not yet tried on a card |
+| 17.1 | LoRA at start | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Frink | Partly | 10 | `--lora`, on the cards only, routed experts included. Checked on the cards on 2026-12-30 |
 | 17.2 | LoRA for each request, several at once | llama.cpp, vLLM, SGLang, TensorRT-LLM | Partly | 10 | `lora` in a request, as in llama.cpp |
 | 17.3 | Adding and removing LoRA while running | vLLM, SGLang, ExLlamaV3 | Missing | 10 |  |
-| 17.4 | Control vectors | llama.cpp | Partly | 10 | `--steer`, on the cards only, and `--contrast`, which makes them from two lists of prompts. Built 2026-12-30, not yet tried on a card |
+| 17.4 | Control vectors | llama.cpp | Partly | 10 | `--steer`, on the cards only, and `--contrast`, which makes them from two lists of prompts. Checked on the cards on 2026-12-30 |
 | 17.5 | Merging a LoRA into a model | llama.cpp, MLX-LM | Missing | 10 |  |
 | 17.6 | Fine-tuning | MLX-LM, KTransformers, TextGen, AirLLM | Missing | 10 | Another kind of program |
 | 17.7 | New weights while running, for training | vLLM, SGLang | Doesn't fit |  | For training clusters |

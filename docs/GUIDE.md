@@ -345,7 +345,7 @@ An adapter's part for a block that only drafts is left out with a warning, since
 Adapters for routed experts work wherever an expert is computed: on a card, as a guest there, and on the processor. Their matrices for all experts lie on the card of the block, so a large adapter leaves less room for experts and context:
 at rank 32, one for all of Qwen4's experts takes about 250 MB in each layer. `--show-plan` with `--lora` tells what is left.
 
-Off, an adapter only takes memory on the cards. On, each of its matrices is a small step more.
+Off, an adapter only takes memory on the cards. On, each of its matrices is a small step more: with the published adapters that were tried, writing is 2% to 15% slower (`docs/BENCHMARKS.md`).
 
 ### Answers of a fixed shape
 `response_format` (`json_object`, `json_schema`, `structural_tag`), `text.format` in the Responses form, Anthropic's `output_config.format`, vLLM's `guided_json`, `guided_regex`,

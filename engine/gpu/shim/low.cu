@@ -11,7 +11,8 @@ struct Uses {
     __device__ __forceinline__ uint32_t token(uint32_t use) const { return used ? use / used : tokens[use]; }
 };
 
-// The products of A with what goes into a matrix, times the scales. `each` says that every use has its own x. A block has a use.
+// The products of A with what goes into a matrix, times the scales. `each` says that every use has its own x. A block has a use, or with
+// a few uses one of its ranks, since a single block reads slowly.
 __global__ void low_in(const float *a, const float *scales, Uses uses, const float *x, uint32_t x_rows, int each, float *low, int columns, int rank, int step) {
     __shared__ float share[16];
     const uint32_t use = uses.first + blockIdx.x;
@@ -21,7 +22,8 @@ __global__ void low_in(const float *a, const float *scales, Uses uses, const flo
     a += (size_t)uses.numbers[use] * rank * columns;
     x += (size_t)row * columns;
     low += (size_t)use * step;
-    for (int k = 0; k < rank; k++, a += columns) {
+    a += (size_t)blockIdx.y * columns;
+    for (int k = blockIdx.y; k < rank; k += gridDim.y, a += (size_t)gridDim.y * columns) {
         float sum = 0;
         for (int i = threadIdx.x; i < columns; i += blockDim.x) sum = fmaf(a[i], x[i], sum);
         sum = block_sum(sum, share);
@@ -63,11 +65,12 @@ __global__ void inner_low(const uint8_t *gates, const uint8_t *ups, const float 
     if (threadIdx.x % 32 == 0) out[(size_t)use * rows + row] = GATED ? gate / (1.0f + expf(-gate)) * up : clamp_squared(up);
 }
 
-// Adds B times the products to the results, either of each use, or of each token with the shares of its uses. A block has one result.
+// Adds B times the products to the results, either of each use, or of each token with the shares of its uses. A block has one result, or 256 numbers
+// of it if there are only a few.
 __global__ void outer_low(const float *b, Uses uses, const float *shares, const float *low, float *out, int rows, int rank, uint32_t per, uint32_t end) {
     const uint32_t to = uses.first + blockIdx.x;
     out += (size_t)to * rows;
-    for (int row = threadIdx.x; row < rows; row += blockDim.x) {
+    for (int row = blockIdx.y * blockDim.x + threadIdx.x; row < rows; row += gridDim.y * blockDim.x) {
         float all = 0;
         for (uint32_t u = 0; u < per; u++) {
             const uint32_t use = to * per + u;
@@ -83,6 +86,7 @@ __global__ void outer_low(const float *b, Uses uses, const float *shares, const 
 
 // A grid has at most 65535 blocks in the second direction.
 #define MOST_USES 32768u
+#define FEW_USES 64u
 
 extern "C" {
 
@@ -91,7 +95,7 @@ uint32_t shim_low_in(const Allocation *table, uint64_t a, uint64_t scales, uint3
                      uint32_t x_rows, uint32_t each, const Allocation *low, uint32_t step, uint32_t offset) {
     START(table)
     Uses uses = {U(slots), U(numbers), U(tokens), used, first, room, experts};
-    if (first < end && rank) low_in<<<end - first, 256>>>(F(table) + a, F(table) + scales, uses, F(x), x_rows, each, F(low) + offset, columns, rank, step);
+    if (first < end && rank) low_in<<<dim3(end - first, end - first <= FEW_USES ? rank : 1), 256>>>(F(table) + a, F(table) + scales, uses, F(x), x_rows, each, F(low) + offset, columns, rank, step);
     return cudaGetLastError();
 }
 
@@ -120,7 +124,7 @@ uint32_t shim_outer_low(const Allocation *table, uint64_t b, uint32_t rank, uint
                         const Allocation *out) {
     START(table)
     Uses uses = {U(slots), U(numbers), nullptr, per, first, room, experts};
-    if (first < last && rank) outer_low<<<last - first, 256>>>(F(table) + b, uses, shared ? F(shares) : nullptr, F(low), F(out), rows, rank, per, end);
+    if (first < last && rank) outer_low<<<dim3(last - first, last - first <= FEW_USES ? (rows + 255) / 256 : 1), 256>>>(F(table) + b, uses, shared ? F(shares) : nullptr, F(low), F(out), rows, rank, per, end);
     return cudaGetLastError();
 }
 

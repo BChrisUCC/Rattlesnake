@@ -23,6 +23,8 @@ struct Low {
     room: Arc<Buffer>,
     a: u64,
     b: u64,
+    /// Scratch of its own.
+    mid: u64,
     rank: u64,
     /// The rows of the matrix that change.
     first: u64,
@@ -78,7 +80,7 @@ impl Weight {
         for own in self.added.iter().filter(|own| own.scale != 0.0) {
             let (from, to) = (own.first.max(first), (own.first + own.rows).min(first + rows));
             if from >= to { continue; }
-            let low = layers::Low { room: &own.room, a: own.a, b: own.b + (from - own.first) * own.rank, rank: own.rank as u32, columns: self.columns as u32 };
+            let low = layers::Low { room: &own.room, a: own.a, b: own.b + (from - own.first) * own.rank, mid: own.mid, rank: own.rank as u32, columns: self.columns as u32 };
             layers::add_low(&low, x, x_first, y, y_first, rows, (from - first) as u32, (to - from) as u32, count as u32, own.scale)?;
         }
         Ok(())
@@ -106,7 +108,7 @@ pub fn put_adapters(weights: &mut [&mut Weight], files: &[Arc<Adapter>], first_f
         let (mut places, mut floats) = (Vec::new(), 0u64);
         for (file, all) in files.iter().enumerate() {
             for (at, own) in all.all.iter().enumerate() {
-                if own.experts == 1 && is_here(&own.name) { places.push((file, at, floats)); floats += (own.a.len() + own.b.len()) as u64; }
+                if own.experts == 1 && is_here(&own.name) { places.push((file, at, floats)); floats += (own.a.len() + own.b.len() + 8 * own.rank) as u64; }
             }
         }
         if floats == 0 { continue; }
@@ -120,7 +122,7 @@ pub fn put_adapters(weights: &mut [&mut Weight], files: &[Arc<Adapter>], first_f
                     let fits = own.columns as u64 == weight.columns && (own.first + own.rows) as u64 <= part.rows;
                     if !fits { return Err(CardError::Place("an adapter's shape")); }
                     taken[file][at] = true;
-                    weight.added.push(Low { room: room.clone(), a: first, b: after, rank: own.rank as u64, first: part.first + own.first as u64, rows: own.rows as u64, factor: own.factor, file: first_file + file, scale: 0.0 });
+                    weight.added.push(Low { room: room.clone(), a: first, b: after, mid: after + own.b.len() as u64, rank: own.rank as u64, first: part.first + own.first as u64, rows: own.rows as u64, factor: own.factor, file: first_file + file, scale: 0.0 });
                 }
             }
         }

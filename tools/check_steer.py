@@ -194,11 +194,18 @@ code, to, why = peft('peft', {**linear, **joined}, target_parameters=['model.lay
 want = gguf('want.gguf', {**LORA, 'adapter.lora.alpha': 0.0}, [('blk.0.attn_q.weight.lora_a', [COLUMNS, 2], qa), ('blk.0.attn_q.weight.lora_b', [2, 24], qb * np.float32(1.5)),
     ('blk.1.ffn_down_exps.weight.lora_a', [24, 2, 5], ea), ('blk.1.ffn_down_exps.weight.lora_b', [2, COLUMNS, 5], eb * np.float32(1.5))])
 say(code == 0 and adapter(to)[0] == 0 and adapter(to)[1].split()[1] == adapter(want)[1].split()[1], f'an adapter converted from the form of PEFT {why}')
-ga, gb = rng.normal(size=(1, COLUMNS)).astype(np.float32), rng.normal(size=(9, 1)).astype(np.float32); ka, kb = rng.normal(size=(2, COLUMNS)).astype(np.float32), rng.normal(size=(18, 2)).astype(np.float32)
-qkv, gate = ({LAYER + f'0.linear_attn.{part}.lora_A.weight': x, LAYER + f'0.linear_attn.{part}.lora_B.weight': y} for part, x, y in (('in_proj_qkv', ka, kb), ('in_proj_z', ga, gb)))
-code, to, why = peft('peft_joined', {**qkv, **gate}, rank_pattern={'in_proj_z': 1}); block = np.zeros((27, 3), np.float32); block[:18, :2] = kb * np.float32(1.5); block[18:, 2:] = gb * np.float32(3)
+# Value head v of key head k is number 2 k + v in Hugging Face's model and k + 16 v in the file.
+place = [2 * k + v for v in range(2) for k in range(16)]; wide = [128 * own + i for own in place for i in range(128)]
+sizes = {'out_proj': (4096, 32), 'in_proj_qkv': (32, 8192), 'in_proj_z': (32, 4096), 'in_proj_b': (32, 32), 'in_proj_a': (32, 32)}
+thin = {name: [rng.normal(size=s).astype(np.float32) for s in ((1, c), (r, 1))] for name, (c, r) in sizes.items()}
+code, to, why = peft('peft_heads', {f'{LAYER}0.linear_attn.{name}.lora_{half}.weight': own for name, both in thin.items() for half, own in zip('AB', both)}, r=1, lora_alpha=1)
+def both(first, second):
+    b = np.zeros((len(first[1]) + len(second[1]), 2), np.float32); b[:len(first[1]), :1], b[len(first[1]):, 1:] = first[1], second[1]
+    return np.concatenate([first[0], second[0]]), b
+qkv, gate, beta, alpha = ((thin[name][0], thin[name][1][order]) for name, order in (('in_proj_qkv', [*range(4096), *(4096 + own for own in wide)]), ('in_proj_z', wide), ('in_proj_b', place), ('in_proj_a', place)))
+wanted = {'ssm_out': (thin['out_proj'][0][:, wide], thin['out_proj'][1]), 'attn_qkv_gate': both(qkv, gate), 'ssm_beta_alpha': both(beta, alpha)}
 data = open(to, 'rb').read() if code == 0 else b''
-say(b'blk.0.attn_qkv_gate.weight.lora_a' in data and block.tobytes() in data and np.concatenate([ka, ga]).tobytes() in data, f'the converter joins queries, keys, values and gate as the model has them {why}')
+say(all(f'blk.0.{name}.weight.lora_a'.encode() in data and all(own.tobytes() in data for own in halves) for name, halves in wanted.items()), f"the converter joins matrices as the model has them, with Qwen4's value heads in the file's order {why}")
 for what, tensors, config in (('DoRA', linear, {'use_dora': True}), ('an unknown part', {**linear, LAYER + '0.mlp.gate.lora_A.weight': qa, LAYER + '0.mlp.gate.lora_B.weight': qb}, {}), ('another model', linear, {'base_model_name_or_path': 'a/Llama'}),
                               ('one half', dict(list(linear.items())[:1]), {}), ("the experts' other matrices", joined, {'target_parameters': ['mlp.experts.up_proj']}), ('another rank than the config says', linear, {'r': 4})):
     code, to, why = peft('peft_bad', tensors, **config); say(code != 0 and why.startswith('convert_lora.py: ') and not os.path.exists(to), f'the converter refuses {what}: {why.strip()[-120:]}')
@@ -221,7 +228,9 @@ for kind in (0, 1):
 say(worst < 1e-6, f"an adapter's part on the processor against 64-bit math, from full and half precision: at most {worst:.2e} of the largest number")
 if len(sys.argv) > 2:
     worst = kept = 0.0
-    for columns, rank, rows, count, step, first in ((2048, 16, 512, 5, 512, 0), (700, 1, 300, 1, 900, 600), (33, 1024, 7, 300, 20, 11), (4096, 64, 151, 3, 151, 0)):
+    for columns, rank, rows, count, step, first in ((2048, 16, 512, 5, 512, 0), (700, 1, 300, 1, 900, 600), (33, 1024, 7, 300, 20, 11), (4096, 64, 151, 3, 151, 0),
+                                                   # A few vectors take another way than many, if the halves aren't small.
+                                                   (2048, 32, 12288, 1, 12288, 0), (2048, 32, 4095, 8, 12300, 8193), (2048, 16, 512, 9, 512, 0)):
         a, b, x, y = (rng.normal(size=shape).astype(np.float32) for shape in ((rank, columns), (rows, rank), (count, columns), (count, step)))
         np.concatenate([own.ravel() for own in (a, b, x, y)]).tofile(path)
         subprocess.run([os.path.abspath(sys.argv[2]), 'low', path, *map(str, (columns, rank, rows, count, step, first, 0.3)), out, sys.argv[3]], check=True, timeout=60)
