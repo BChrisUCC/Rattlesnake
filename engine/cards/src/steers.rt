@@ -1,0 +1,90 @@
+#![dialect(Rust)]
+//! Directions on the cards (`engine/steer`): what is done to the results of a block's parts, and to the state after it. While all strengths are 0,
+//! no kernel runs, and every bit is as without them.
+
+use crate::block::{CardError, bytes_of};
+use gpu::{Buffer, layers};
+use std::sync::Arc;
+use steer::{At, Directions, How};
+
+struct Push {
+    /// The vectors of a card share one buffer, since the driver rounds each up to whole megabytes.
+    room: Arc<Buffer>,
+    first: u64,
+    how: How,
+    factor: f32,
+    /// The number of its file, and that one's strength now.
+    file: usize,
+    strength: f32,
+}
+
+/// What is done at one place, in the order of the files.
+#[derive(Default)]
+pub struct Pushes(Vec<Push>);
+
+impl Pushes {
+    pub fn is_off(&self) -> bool { self.0.iter().all(|push| push.strength * push.factor == 0.0) }
+
+    /// Changes `rows` rows of `hidden` numbers.
+    pub fn run(&self, y: &Buffer, rows: usize, hidden: usize) -> Result<(), CardError> {
+        for push in &self.0 {
+            let strength = push.strength * push.factor;
+            if strength == 0.0 { continue; }
+            match push.how {
+                How::Along { center } => layers::steer_along(y, &push.room, push.first, rows as u32, hidden as u32, strength, center)?,
+                How::Add => layers::steer_by(y, &push.room, push.first, rows as u32, hidden as u32, strength)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn set(&mut self, strengths: &[f32]) {
+        for push in &mut self.0 { push.strength = strengths.get(push.file).copied().unwrap_or(0.0); }
+    }
+}
+
+/// All of one block.
+#[derive(Default)]
+pub struct Steers {
+    pub mixer: Pushes,
+    pub ffn: Pushes,
+    pub state: Pushes,
+}
+
+impl Steers {
+    /// From now on each file counts so much.
+    pub fn set(&mut self, strengths: &[f32]) {
+        for own in [&mut self.mixer, &mut self.ffn, &mut self.state] { own.set(strengths); }
+    }
+}
+
+/// Puts the directions of the blocks for which `device_of` names a card on it. All are off at first.
+pub fn put_on_cards(files: &[Arc<Directions>], blocks: usize, device_of: impl Fn(usize) -> Option<i32>) -> Result<Vec<Steers>, CardError> {
+    let mut made: Vec<Steers> = (0..blocks).map(|_| Steers::default()).collect();
+    let mut devices: Vec<i32> = (0..blocks).filter_map(|block| device_of(block)).collect();
+    devices.sort();
+    devices.dedup();
+    for device in devices {
+        let own: Vec<(usize, &steer::Direction)> = files.iter().enumerate().flat_map(|(file, all)| all.all.iter().map(move |own| (file, own)))
+            .filter(|(_, own)| own.block < blocks && device_of(own.block) == Some(device)).collect();
+        let floats: usize = own.iter().map(|(_, own)| own.vector.len()).sum();
+        if floats == 0 { continue; }
+        let room = Arc::new(Buffer::new(device, floats as u64 * 4)?);
+        let mut first = 0u64;
+        for (file, own) in own {
+            if !room.write(first * 4, &bytes_of(&own.vector))? { return Err(CardError::Place("directions")); }
+            let block = &mut made[own.block];
+            let place = match own.at { At::Mixer => &mut block.mixer, At::Ffn => &mut block.ffn, At::State => &mut block.state };
+            place.0.push(Push { room: room.clone(), first, how: own.how, factor: own.factor, file, strength: 0.0 });
+            first += own.vector.len() as u64;
+        }
+    }
+    Ok(made)
+}
+
+/// The same on the processor, for one place of a block.
+pub fn act_on(files: &[Arc<Directions>], strengths: &[f32], block: usize, at: At, y: &mut [f32]) {
+    for (file, strength) in files.iter().zip(strengths) {
+        for own in file.all.iter().filter(|own| own.block == block && own.at == at) { steer::act(own.how, strength * own.factor, &own.vector, y); }
+    }
+}

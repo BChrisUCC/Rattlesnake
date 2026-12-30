@@ -1,0 +1,84 @@
+//! `--contrast WITH --against WITHOUT --out FILE`: the model reads two lists of prompts, and the difference between what its layers write for them
+//! becomes a file for `--steer`.
+
+use crate::Options;
+use cards::Engine;
+use chat::Role;
+use compute::Workers;
+use ::directions::{CLEAR_APART, FEWEST, Seen, contrast, write_contrasts};
+use serve::Speaker;
+use shards::Trace;
+use std::time::Instant;
+
+/// More would take much memory and hardly say more.
+const MOST: usize = 1024;
+
+/// Keeps what each place wrote for the last token of a text, where the model is about to answer.
+struct Watcher {
+    hidden: usize,
+    layers: (usize, usize),
+    last: Vec<(usize, &'static str, Vec<f32>)>,
+}
+
+impl Trace for Watcher {
+    fn see(&mut self, _: usize, block: usize, part: &str, values: &[f32]) {
+        let place = match part { "mixer/out" => "mixer", "ffn/out" => "ffn", _ => return };
+        if block < self.layers.0 || block > self.layers.1 || values.len() < self.hidden { return; }
+        let row = values[values.len() - self.hidden..].to_vec();
+        // A long text comes in batches, and only the last one counts.
+        match self.last.iter_mut().find(|own| own.0 == block && own.1 == place) { Some(own) => own.2 = row, None => self.last.push((block, place, row)) }
+    }
+    fn chose(&mut self, _: usize, _: usize, _: &[u16]) {}
+}
+
+#[unconfined]
+fn prompts(path: &str) -> Result<Vec<String>, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| format!("can't read {path}: {error}"))?;
+    let all: Vec<String> = text.lines().map(|line| line.trim()).filter(|line| !line.is_empty()).map(String::from).collect();
+    if all.len() < FEWEST || all.len() > MOST { return Err(format!("{path} has {} prompts, one on each line. It has to be {FEWEST} to {MOST}", all.len())); }
+    Ok(all)
+}
+
+/// The two lists and the new file. This is tried before the model is loaded.
+#[unconfined]
+pub fn lists(options: &Options) -> Result<Option<([Vec<String>; 2], String)>, String> {
+    match (&options.contrast, &options.against, &options.out) {
+        (None, None, None) => Ok(None),
+        (Some(with), Some(without), Some(out)) => {
+            if std::path::Path::new(out).exists() { return Err(format!("{out} is there already")); }
+            Ok(Some(([prompts(with)?, prompts(without)?], out.clone())))
+        }
+        _ => Err(String::from("--contrast, --against and --out go together")),
+    }
+}
+
+#[unconfined]
+pub fn run<E: Engine>(engine: &mut E, workers: &mut Workers, speaker: &Speaker, options: &Options, paths: &[String], lists: &[Vec<String>; 2], out: &str) -> Result<String, String> {
+    let frame = E::frame(paths).map_err(|error| format!("can't find directions for this model: {error}"))?;
+    let start = Instant::now();
+    engine.reserve(workers);
+    let mut seen = [Seen::default(), Seen::default()];
+    for (seen, list) in seen.iter_mut().zip(lists) {
+        for prompt in list {
+            let tokens = if options.raw { speaker.plain(prompt) } else {
+                let mut messages = Vec::new();
+                if let Some(system) = &options.system { messages.push(crate::message(Role::System, system)); }
+                messages.push(crate::message(Role::User, prompt));
+                speaker.conversation(&messages, &[], options.effort, false, None)?
+            };
+            if tokens.is_empty() || tokens.len() >= engine.context() { return Err(format!("a prompt has {} tokens, and the context {}: {}", tokens.len(), engine.context(), prompt.chars().take(60).collect::<String>())); }
+            let mut watcher = Watcher { hidden: frame.hidden, layers: options.steer_layers.unwrap_or((0, usize::MAX)), last: Vec::new() };
+            let mut sequence = engine.sequence().map_err(|error| format!("{error}"))?;
+            engine.read(workers, &mut sequence, &tokens, false, &mut watcher).map_err(|error| format!("{error}"))?;
+            for (block, place, row) in watcher.last { seen.all.entry((block, place)).or_default().push(row); }
+        }
+    }
+    let mut found = contrast(&seen[0], &seen[1]);
+    println!("layer  part   apart  difference");
+    for own in &found { println!("{:>5}  {:<5}  {:>5.1}  {:>9.1}%{}", own.block, own.place, own.apart, 100.0 * own.size, if own.apart >= CLEAR_APART { "" } else { "  left out" }); }
+    found.retain(|own| own.apart >= CLEAR_APART);
+    println!("{} and {} prompts, {:.0} s", lists[0].len(), lists[1].len(), start.elapsed().as_secs_f64());
+    if found.is_empty() { return Err(String::from("nothing is written, since no part of a layer tells the two lists apart")); }
+    write_contrasts(out, frame.architecture, &found)?;
+    Ok(format!("{out} is written, with {} directions. --steer {out}:1 removes them, and :2 reverses them. --steer-layers A-B takes a part of the layers", found.len()))
+}

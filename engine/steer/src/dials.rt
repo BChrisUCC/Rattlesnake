@@ -1,0 +1,91 @@
+#![dialect(Rust)]
+//! The files that a model was started with, and how much each counts now. All threads of the server share them.
+
+use crate::act::mark;
+use std::sync::Mutex;
+
+/// No strength may be farther from 0.
+pub const MOST: f32 = 1000.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// Directions, for `Engine::attach` in the same order.
+    Steer,
+    /// A LoRA adapter.
+    Adapter,
+}
+
+pub struct Dial {
+    pub kind: Kind,
+    /// No other file of the same kind has it.
+    pub name: String,
+    pub path: String,
+    pub digest: [u8; 32],
+}
+
+/// How much each file counts for one answer, and the mark of that. Without strengths, all are off.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Setting {
+    pub strengths: Vec<f32>,
+    pub mark: Option<[u8; 32]>,
+}
+
+#[derive(Default)]
+pub struct Dials {
+    all: Vec<Dial>,
+    now: Mutex<Vec<f32>>,
+}
+
+/// Whether a file may count so much.
+pub fn is_strength(strength: f32) -> bool { strength.abs() <= MOST }
+
+impl Dials {
+    /// For files with their strengths at the start. An error is for the user.
+    pub fn new(files: Vec<(Dial, f32)>) -> Result<Dials, String> {
+        let (mut all, mut now): (Vec<Dial>, Vec<f32>) = (Vec::new(), Vec::new());
+        for (own, strength) in files {
+            if !is_strength(strength) { return Err(format!("{} can count from -{MOST} to {MOST}", own.path)); }
+            if all.iter().any(|other| other.kind == own.kind && other.name == own.name) { return Err(format!("two files have the name {}. Rename one of them", own.name)); }
+            all.push(own);
+            now.push(strength);
+        }
+        Ok(Dials { all, now: Mutex::new(now) })
+    }
+
+    pub fn all(&self) -> &[Dial] { &self.all }
+
+    /// The numbers of the files of a kind.
+    pub fn of(&self, kind: Kind) -> Vec<usize> { (0..self.all.len()).filter(|&at| self.all[at].kind == kind).collect() }
+
+    pub fn now(&self) -> Vec<f32> { self.now.lock().unwrap().clone() }
+
+    /// What goes for answers that are asked for from now on.
+    pub fn set(&self, strengths: &[f32]) {
+        let mut now = self.now.lock().unwrap();
+        for (own, &strength) in now.iter_mut().zip(strengths) { *own = strength; }
+    }
+
+    #[unconfined]
+    pub fn setting(&self, strengths: Vec<f32>) -> Setting {
+        let all: Vec<([u8; 32], f32)> = self.all.iter().zip(&strengths).map(|(own, &strength)| (own.digest, strength)).collect();
+        Setting { mark: mark(&all), strengths }
+    }
+
+    /// The one that goes for an answer that names none.
+    #[unconfined]
+    pub fn present(&self) -> Setting { self.setting(self.now()) }
+
+    /// Changes one file of a kind in `strengths`, or without a name all of them. An error is for the user.
+    pub fn change(&self, strengths: &mut [f32], kind: Kind, name: Option<&str>, strength: f32) -> Result<(), String> {
+        let what = match kind { Kind::Steer => "directions", Kind::Adapter => "adapter" };
+        if !is_strength(strength) { return Err(format!("a strength is a number from -{MOST} to {MOST}")); }
+        let own: Vec<usize> = self.of(kind).into_iter().filter(|&at| name.is_none_or(|name| self.all[at].name == name)).collect();
+        if own.is_empty() {
+            let known: Vec<&str> = self.of(kind).into_iter().map(|at| self.all[at].name.as_str()).collect();
+            if known.is_empty() { return Err(format!("the program was started without {what}")); }
+            return Err(format!("there is no file {} with {what}, only {}", name.unwrap_or(""), known.join(", ")));
+        }
+        for at in own { strengths[at] = strength; }
+        Ok(())
+    }
+}

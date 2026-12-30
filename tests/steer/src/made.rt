@@ -1,0 +1,87 @@
+#![dialect(Rust)]
+//! Made-up experts with thin matrices beside theirs, some uses of them, and what comes out in 64-bit math.
+
+use compute::{Expert, Matrix, Thin, Thins};
+use gguf::Quant;
+use std::sync::Arc;
+
+pub const WIDTH: usize = 512;
+pub const INNER: usize = 512;
+pub const EXPERTS: usize = 5;
+pub const TOKENS: usize = 70;
+pub const USED: usize = 2;
+
+pub struct Made {
+    /// All gates, all `up` and all `down`, by the experts' numbers.
+    pub bytes: [Vec<u8>; 3],
+    pub thins: Arc<Thins>,
+    pub x: Vec<f32>,
+    /// The expert and the share of each use, `USED` for each token.
+    pub uses: Vec<(usize, f32)>,
+}
+
+fn random(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+fn floats(state: &mut u64, count: usize, most: f32) -> Vec<f32> { (0..count).map(|_| ((random(state) % 2001) as f32 / 1000.0 - 1.0) * most).collect() }
+
+impl Made {
+    /// `ranks` are those for the gate, `up` and `down`.
+    pub fn new(seed: u64, ranks: [usize; 3]) -> Made {
+        let mut state = seed * 0x9e37_79b9 + 1;
+        // MXFP4: a block of 32 weights is an exponent and 16 bytes.
+        let mut packed = || (0..WIDTH * INNER / 32 * EXPERTS).flat_map(|_| {
+            let mut block = vec![121u8];
+            for _ in 0..2 { block.extend_from_slice(&random(&mut state).to_le_bytes()); }
+            block
+        }).collect::<Vec<u8>>();
+        let bytes = [packed(), packed(), packed()];
+        let mut thin = |rank: usize| Thin {
+            rank, a: Arc::new(floats(&mut state, EXPERTS * rank * WIDTH, 0.3)), b: Arc::new(floats(&mut state, EXPERTS * WIDTH * rank, 0.3)), scales: floats(&mut state, rank, 1.0),
+        };
+        let thins = Arc::new(Thins { experts: EXPERTS, gate: thin(ranks[0]), up: thin(ranks[1]), down: thin(ranks[2]) });
+        let x = floats(&mut state, TOKENS * WIDTH, 0.5);
+        let uses = (0..TOKENS).flat_map(|_| { let first = random(&mut state) as usize % EXPERTS; [(first, 0.7), ((first + 1 + random(&mut state) as usize % (EXPERTS - 1)) % EXPERTS, 0.3)] }).collect();
+        Made { bytes, thins, x, uses }
+    }
+
+    pub fn experts(&self, gated: bool, turned: bool) -> Vec<Arc<Expert>> {
+        let [gates, ups, downs] = self.bytes.each_ref().map(|own| Matrix::several(Quant::Mxfp4, WIDTH, INNER, EXPERTS, own.clone()));
+        let downs = if turned { Matrix::turn_all(downs) } else { downs };
+        gates.into_iter().zip(ups).zip(downs).map(|((gate, up), down)| Arc::new(Expert { gate: if gated { Some(gate) } else { None }, up, down })).collect()
+    }
+
+    /// For each token, only with the experts that `takes` accepts.
+    pub fn want(&self, gated: bool, takes: impl Fn(usize) -> bool) -> Vec<f64> {
+        let unpacked: Vec<[Vec<Vec<f32>>; 3]> = self.experts(true, false).iter().map(|own| [own.gate.as_ref().unwrap(), &own.up, &own.down].map(|own| (0..own.rows).map(|row| own.unpack(row)).collect())).collect();
+        let times = |weights: &[Vec<f32>], thin: &Thin, number: usize, x: &[f64]| -> Vec<f64> {
+            let dot = |row: &[f32], x: &[f64]| row.iter().zip(x).map(|(&a, &b)| a as f64 * b).sum::<f64>();
+            let low: Vec<f64> = (0..thin.rank).map(|k| thin.scales[k] as f64 * dot(&thin.a[(number * thin.rank + k) * x.len()..][..x.len()], x)).collect();
+            weights.iter().enumerate().map(|(at, row)| dot(row, x) + dot(&thin.b[(number * weights.len() + at) * thin.rank..][..thin.rank], &low)).collect()
+        };
+        let mut out = vec![0.0; TOKENS * WIDTH];
+        for (at, &(number, share)) in self.uses.iter().enumerate().filter(|(_, own)| takes(own.0)) {
+            let token = at / USED;
+            let x: Vec<f64> = self.x[token * WIDTH..][..WIDTH].iter().map(|&x| x as f64).collect();
+            let [gate, up, down] = &unpacked[number];
+            let up = times(up, &self.thins.up, number, &x);
+            let inner: Vec<f64> = if gated {
+                times(gate, &self.thins.gate, number, &x).iter().zip(up).map(|(&gate, up)| gate / (1.0 + (-gate).exp()) * up).collect()
+            } else { up.iter().map(|up| (16.0 * (up.max(0.0) / 16.0).tanh()).powi(2)).collect() };
+            for (out, value) in out[token * WIDTH..].iter_mut().zip(times(down, &self.thins.down, number, &inner)) { *out += value * share as f64; }
+        }
+        out
+    }
+}
+
+/// The size of the error as a share of the whole.
+pub fn error(got: &[f32], want: &[f64]) -> f64 {
+    let (wrong, all) = got.iter().zip(want).fold((0.0, 0.0), |(wrong, all), (&got, want)| (wrong + (got as f64 - want).powi(2), all + want * want));
+    (wrong / all).sqrt()
+}
+
+pub const RANKS: [[usize; 3]; 5] = [[3, 2, 4], [0, 3, 0], [2, 0, 0], [0, 0, 1], [40, 33, 65]];

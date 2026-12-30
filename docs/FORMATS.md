@@ -64,3 +64,20 @@ All numbers are little-endian. `half` is a 16-bit float. Every product is rounde
 - On the cards Q2_K, Q3_K and IQ1 to IQ3 have kernels of their own since 2026-12-24, as Q5_K and IQ4_XS do (`engine/gpu/shim/lanes.h`,
   and `tensor.cu` for many vectors on the 3060 Ti, but not for IQ1_M, IQ2_XS and IQ2_S; speeds in `docs/BENCHMARKS.md`). Q4_0 to Q5_1 still use the general one.
 - Unpacking is bit-exact. A product with a vector applies a run's scale to the run's sum, so it rounds differently.
+
+## Files with directions (`--steer`)
+A GGUF file, version 3, with these entries. Anything else in it is refused, and so are numbers that aren't finite.
+
+| Entry | |
+|---|---|
+| `general.type` | `steer` |
+| `general.architecture` | The model's |
+| `steer.version` | 1 (whole number) |
+| `blk.N.mixer.direction`, `blk.N.ffn.direction` | F32, up to 64 rows as long as the model's inner state, each of the length 1. For what the attention or recurrent part of layer N writes, or its experts or feed-forward part |
+| `blk.N.PLACE.strength` | F32, a number for each row, 1 without it. The user's X is multiplied with it |
+| `blk.N.PLACE.center` | F32, a number for each row, 0 without it: how much of the direction stays when it is removed |
+| `blk.N.PLACE.gap` | F32, a number for each row, only from `--contrast`: how far beyond the center the prompts of its first list lie on average. `--refusal-signal` needs it, and it changes no result. Versions before 2026-12-30 refuse a file with it |
+
+What the part writes, `y`, becomes `y - X * strength * (y . v - center) * v`, for one row `v` after another. `rattlenode directions` and `--contrast` write such files.
+
+NInfer-all's files with `adapter.type` = `ninfer.direction` are read too. There `blk.N.attn_output.basis` and `blk.N.ffn_output.basis` hold the directions as columns, so the count comes first in the shape, each with a `strength` tensor and no center. `general.architecture` may have a size after the model's name, such as `nemochonk_nano`.

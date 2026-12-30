@@ -619,6 +619,68 @@ __global__ void pair_up(const float *own, const float *streams, float *out, int 
     }
 }
 
+// Adds scale * B (A x) to some results of a matrix's product with `count` vectors. A has `rank` rows of `columns` numbers, and B has `rank` numbers for
+// each of the `rows` results from `first` on. `y` has `step` results for each vector.
+constexpr int MOST_RANK = 1024;
+__global__ void add_low(const float *a, const float *b, const float *x, float *y, uint64_t step, int columns, int rank, int rows, float scale) {
+    __shared__ float low[MOST_RANK], share[16];
+    x += (size_t)blockIdx.x * columns;
+    y += blockIdx.x * step;
+    for (int k = 0; k < rank; k++, a += columns) {
+        float sum = 0;
+        for (int i = threadIdx.x; i < columns; i += blockDim.x) sum = fmaf(a[i], x[i], sum);
+        sum = block_sum(sum, share);
+        if (threadIdx.x == 0) low[k] = sum;
+        // The next sum writes to `share` again.
+        __syncthreads();
+    }
+    for (int row = threadIdx.x; row < rows; row += blockDim.x) {
+        const float *own = b + (size_t)row * rank;
+        float sum = 0;
+        for (int k = 0; k < rank; k++) sum = fmaf(own[k], low[k], sum);
+        y[row] = fmaf(scale, sum, y[row]);
+    }
+}
+
+// The same in two kernels, with the same bits, for a few vectors: a block of `add_low` would then read both halves alone, with a small part of the
+// card's speed. Here a block has a row of A, and then 256 results. `low` has `rank` numbers for each vector.
+__global__ void low_first(const float *a, const float *x, float *low, int columns, int rank) {
+    __shared__ float share[16];
+    const int k = blockIdx.x;
+    a += (size_t)k * columns;
+    x += (size_t)blockIdx.y * columns;
+    float sum = 0;
+    for (int i = threadIdx.x; i < columns; i += blockDim.x) sum = fmaf(a[i], x[i], sum);
+    sum = block_sum(sum, share);
+    if (threadIdx.x == 0) low[(size_t)blockIdx.y * rank + k] = sum;
+}
+
+__global__ void low_then(const float *b, const float *low, float *y, uint64_t step, int rank, int rows, float scale) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    b += (size_t)row * rank;
+    low += (size_t)blockIdx.y * rank;
+    y += blockIdx.y * step + row;
+    float sum = 0;
+    for (int k = 0; k < rank; k++) sum = fmaf(b[k], low[k], sum);
+    *y = fmaf(scale, sum, *y);
+}
+
+// Changes `rows` rows of `size` numbers along one direction: y -= strength * (y . v - center) * v. With `adds`, y += strength * v instead.
+__global__ void steer(float *y, const float *v, int size, float strength, float center, int adds) {
+    __shared__ float share[16];
+    y += (size_t)blockIdx.x * size;
+    float by = strength;
+    if (!adds) {
+        float sum = 0;
+        for (int i = threadIdx.x; i < size; i += blockDim.x) sum = fmaf(y[i], v[i], sum);
+        by = -strength * (block_sum(sum, share) - center);
+        // No thread may write before all have read.
+        __syncthreads();
+    }
+    for (int i = threadIdx.x; i < size; i += blockDim.x) y[i] = fmaf(by, v[i], y[i]);
+}
+
 extern "C" {
 
 uint32_t shim_norm(const Allocation *x, const Allocation *weights, const Allocation *out, uint32_t n, uint32_t groups, uint32_t size, float epsilon) {
@@ -848,6 +910,25 @@ uint32_t shim_pair_up(const Allocation *own, const Allocation *streams, const Al
 uint32_t shim_add(const Allocation *to, const Allocation *from, uint32_t count) {
     START(to)
     add<<<(count + 255) / 256 < 4096 ? (count + 255) / 256 : 4096, 256>>>(F(to), F(from), count);
+    return cudaGetLastError();
+}
+
+// One block for each vector, or for up to 8 vectors several, unless the halves are so small that a second start would cost more.
+uint32_t shim_add_low(
+    const Allocation *low, uint64_t a, uint64_t b, uint64_t mid, uint32_t rank, uint32_t columns, const Allocation *x, uint64_t x_first, const Allocation *y, uint64_t y_first,
+    uint64_t step, uint32_t first, uint32_t rows, uint32_t count, float scale
+) {
+    START(y)
+    if (rows && count && count <= 8 && (uint64_t)rank * (columns + rows) >= 8192) {
+        low_first<<<dim3(rank, count), 256>>>(F(low) + a, F(x) + x_first, F(low) + mid, columns, rank);
+        low_then<<<dim3((rows + 255) / 256, count), 256>>>(F(low) + b, F(low) + mid, F(y) + y_first + first, step, rank, rows, scale);
+    } else if (rows && count) add_low<<<count, 256>>>(F(low) + a, F(low) + b, F(x) + x_first, F(y) + y_first + first, step, columns, rank, rows, scale);
+    return cudaGetLastError();
+}
+
+uint32_t shim_steer(const Allocation *y, const Allocation *v, uint64_t v_first, uint32_t rows, uint32_t size, float strength, float center, uint32_t adds) {
+    START(y)
+    if (rows) steer<<<rows, 256>>>(F(y), F(v) + v_first, size, strength, center, adds);
     return cudaGetLastError();
 }
 

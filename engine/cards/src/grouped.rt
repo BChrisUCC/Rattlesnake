@@ -5,6 +5,7 @@
 use crate::block::CardError;
 use crate::cached::Source;
 use crate::room::send;
+use crate::thins::Added;
 use gpu::{Buffer, CudaError, Experts, Half, Tiles, combine};
 use std::ops::Range;
 use std::sync::Arc;
@@ -28,6 +29,7 @@ struct Wave {
     tiles: Tiles,
     /// Its places in the list of guests.
     experts: Range<usize>,
+    uses: Range<u32>,
 }
 
 /// The lists here, which are filled again for each block.
@@ -46,6 +48,11 @@ pub struct Sorted {
     tokens: Vec<u32>,
     /// Where each use of each token went.
     places: Vec<u32>,
+    /// Whether `slots` and `numbers` are made, which only adapters need: the slot and the expert's number for each use, sorted as `tokens`.
+    pub lists: bool,
+    slots: Vec<u32>,
+    numbers: Vec<u32>,
+    own_uses: Range<u32>,
 }
 
 impl Sorted {
@@ -62,6 +69,10 @@ impl Sorted {
             next: Vec::with_capacity(experts),
             tokens: Vec::with_capacity(uses),
             places: Vec::with_capacity(uses),
+            lists: false,
+            slots: Vec::new(),
+            numbers: Vec::new(),
+            own_uses: 0..0,
         }
     }
 
@@ -78,6 +89,8 @@ impl Sorted {
         self.tiles.clear();
         self.waves.clear();
         self.guests.clear();
+        self.slots.clear();
+        self.numbers.clear();
         let mut all = 0;
         for expert in 0..experts {
             match slot(expert) {
@@ -87,6 +100,7 @@ impl Sorted {
             }
         }
         self.own = self.flush();
+        self.own_uses = 0..all;
         let half = guests / 2;
         if half == 0 {
             for &expert in &self.guests {
@@ -98,12 +112,13 @@ impl Sorted {
         while first < self.guests.len() {
             let experts = first..(first + half).min(self.guests.len());
             let start = self.waves.len() % 2 * half;
+            let before = all;
             for at in experts.clone() {
                 self.cut(self.guests[at], (start + at - first) as u32, &mut all);
             }
             first = experts.end;
             let tiles = self.flush();
-            self.waves.push(Wave { tiles, experts });
+            self.waves.push(Wave { tiles, experts, uses: before..all });
         }
         self.tokens.clear();
         self.tokens.resize(all as usize, 0);
@@ -121,6 +136,10 @@ impl Sorted {
     /// Cuts an expert's uses into tiles, after `all` others.
     fn cut(&mut self, expert: usize, slot: u32, all: &mut u32) {
         let count = std::mem::replace(&mut self.next[expert], *all);
+        if self.lists {
+            self.slots.resize((*all + count) as usize, slot);
+            self.numbers.resize((*all + count) as usize, expert as u32);
+        }
         let mut done = 0;
         while done < count {
             let left = count - done;
@@ -154,6 +173,8 @@ pub struct Group {
     tokens: Buffer,
     places: Buffer,
     results: Buffer,
+    /// The slots and the numbers of `Sorted`, from the first adapter on.
+    lists: Option<[Buffer; 2]>,
     pub guests: Arc<Buffer>,
 }
 
@@ -166,6 +187,7 @@ impl Group {
             tokens: Buffer::floats(device, uses as u64)?,
             places: Buffer::floats(device, uses as u64)?,
             results: Buffer::floats(device, (uses * wide) as u64)?,
+            lists: None,
             guests: Arc::new(Buffer::new(device, if n < FROM { 0 } else { GUESTS })?),
         })
     }
@@ -174,7 +196,7 @@ impl Group {
     pub fn another(&self, device: i32) -> Result<Group, CudaError> {
         let like = |buffer: &Buffer| Buffer::reserved(device, buffer.len());
         Ok(Group {
-            tiles: like(&self.tiles)?, tokens: like(&self.tokens)?, places: like(&self.places)?, results: like(&self.results)?, guests: self.guests.clone(),
+            tiles: like(&self.tiles)?, tokens: like(&self.tokens)?, places: like(&self.places)?, results: like(&self.results)?, lists: None, guests: self.guests.clone(),
         })
     }
 
@@ -187,14 +209,27 @@ impl Group {
         if !sorted.tokens.is_empty() {
             send(&mut self.tiles, sorted.tiles.iter().flatten().copied(), bytes)?;
             send(&mut self.tokens, sorted.tokens.iter().copied(), bytes)?;
+            if sorted.lists {
+                if self.lists.is_none() {
+                    let like = || Buffer::new(self.tokens.device(), self.tokens.len());
+                    self.lists = Some([like()?, like()?]);
+                }
+                let Some([slots, numbers]) = &mut self.lists else { return Err(CardError::Place("the lists for adapters")) };
+                send(slots, sorted.slots.iter().copied(), bytes)?;
+                send(numbers, sorted.numbers.iter().copied(), bytes)?;
+            }
         }
         Ok(())
     }
 
     /// Lets experts work on some of the tiles that `send_lists` sent.
     #[unconfined]
-    fn work(&self, sorted: &Sorted, which: Tiles, experts: &Experts, x: &Buffer, inner: &Buffer, n: usize) -> Result<(), CardError> {
-        if which.runs != [0; 4] {
+    fn work(&self, sorted: &Sorted, which: Tiles, uses: &Range<u32>, experts: &Experts, added: Option<&Added>, x: &Buffer, inner: &Buffer, n: usize) -> Result<(), CardError> {
+        if which.runs == [0; 4] { return Ok(()); }
+        if let Some(own) = added {
+            let (true, Some([slots, numbers])) = (sorted.lists, &self.lists) else { return Err(CardError::Place("the lists for adapters")) };
+            experts.run_tiles_with(&own.thins()?, numbers, slots, uses.start, uses.end, &self.tiles, which, &self.tokens, x, inner, &self.results, n as u32, sorted.tokens.len() as u32)?;
+        } else {
             experts.run_tiles(&self.tiles, which, &self.tokens, x, inner, &self.results, n as u32, sorted.tokens.len() as u32)?;
         }
         Ok(())
@@ -203,7 +238,7 @@ impl Group {
     /// Adds the results of the sorted uses to `out`, or puts them there. `guests` are the slots that the waves pass through.
     #[unconfined]
     pub fn run(
-        &mut self, sorted: &Sorted, experts: &Experts, guests: Option<&Experts>, source: &impl Source, shares: &Buffer, x: &Buffer, inner: &Buffer,
+        &mut self, sorted: &Sorted, experts: &Experts, guests: Option<&Experts>, added: Option<&Added>, source: &impl Source, shares: &Buffer, x: &Buffer, inner: &Buffer,
         out: &Buffer, n: usize, used: usize, wide: usize, adds: bool, bytes: &mut Vec<u8>,
     ) -> Result<(), CardError> {
         self.send_lists(sorted, bytes)?;
@@ -212,7 +247,7 @@ impl Group {
         if let (Some(guests), Some(wave)) = (guests, sorted.waves.first()) {
             copy(guests, sorted, wave, Half { device, half: 0 }, source)?;
         }
-        self.work(sorted, sorted.own, experts, x, inner, n)?;
+        self.work(sorted, sorted.own, &sorted.own_uses, experts, added, x, inner, n)?;
         if let Some(guests) = guests {
             for (number, wave) in sorted.waves.iter().enumerate() {
                 let half = Half { device, half: (number % 2) as u32 };
@@ -220,7 +255,7 @@ impl Group {
                     copy(guests, sorted, next, Half { device, half: 1 - half.half }, source)?;
                 }
                 half.ready()?;
-                self.work(sorted, wave.tiles, guests, x, inner, n)?;
+                self.work(sorted, wave.tiles, &wave.uses, guests, added, x, inner, n)?;
                 half.used()?;
             }
         }
@@ -244,7 +279,7 @@ pub struct Member<'a> {
 
 /// As `Group::run` up to the sum, for several batches whose lists have the same guests. Each guest is copied once for all of them.
 #[unconfined]
-pub fn run_together(members: &mut [Member], experts: &Experts, guests: Option<&Experts>, source: &impl Source, inner: &Buffer, bytes: &mut Vec<u8>) -> Result<(), CardError> {
+pub fn run_together(members: &mut [Member], experts: &Experts, guests: Option<&Experts>, added: Option<&Added>, source: &impl Source, inner: &Buffer, bytes: &mut Vec<u8>) -> Result<(), CardError> {
     for member in members.iter_mut() { member.group.send_lists(member.sorted, bytes)?; }
     let Some(first) = members.first() else { return Ok(()) };
     let (device, sorted) = (first.x.device(), first.sorted);
@@ -252,7 +287,7 @@ pub fn run_together(members: &mut [Member], experts: &Experts, guests: Option<&E
     if let (Some(guests), Some(wave)) = (guests, sorted.waves.first()) {
         copy(guests, sorted, wave, Half { device, half: 0 }, source)?;
     }
-    for member in members.iter() { member.group.work(member.sorted, member.sorted.own, experts, member.x, inner, member.n)?; }
+    for member in members.iter() { member.group.work(member.sorted, member.sorted.own, &member.sorted.own_uses, experts, added, member.x, inner, member.n)?; }
     let Some(guests) = guests else { return Ok(()) };
     for number in 0..sorted.waves.len() {
         let half = Half { device, half: (number % 2) as u32 };
@@ -260,7 +295,7 @@ pub fn run_together(members: &mut [Member], experts: &Experts, guests: Option<&E
             copy(guests, sorted, next, Half { device, half: 1 - half.half }, source)?;
         }
         half.ready()?;
-        for member in members.iter() { member.group.work(member.sorted, member.sorted.waves[number].tiles, guests, member.x, inner, member.n)?; }
+        for member in members.iter() { member.group.work(member.sorted, member.sorted.waves[number].tiles, &member.sorted.waves[number].uses, guests, added, member.x, inner, member.n)?; }
         half.used()?;
     }
     Ok(())

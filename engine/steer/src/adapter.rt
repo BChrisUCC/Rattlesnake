@@ -1,0 +1,164 @@
+#![dialect(Rust)]
+//! LoRA adapters in llama.cpp's form: a GGUF file with `general.type` = `adapter`, `adapter.type` = `lora`, `general.architecture` = the model's,
+//! and for a matrix `W` of the model two small ones, `NAME.lora_a` and `NAME.lora_b`. The model then computes `W x + scale * B (A x)`, where the
+//! user's strength is multiplied with `adapter.lora.alpha / rank`, or with 1 if that is 0 or missing. Matrices of routed experts have a pair for each.
+
+use crate::open::{Opened, Unfit};
+use compute::Thin;
+use reuse::sha256;
+use std::sync::Arc;
+
+/// The most rows of `A`.
+pub const MOST_RANK: usize = 1024;
+
+/// What is added to one matrix, or to the same one of all experts.
+pub struct Added {
+    /// The matrix's name in the model's file.
+    pub name: String,
+    pub experts: usize,
+    pub rank: usize,
+    pub columns: usize,
+    pub rows: usize,
+    /// Its first row in the matrix, if it only changes a part of that.
+    pub first: usize,
+    /// `rank` rows of `columns` numbers for each expert.
+    pub a: Vec<f32>,
+    /// `rows` rows of `rank` numbers for each expert.
+    pub b: Vec<f32>,
+    /// The user's strength is multiplied with it.
+    pub factor: f32,
+}
+
+pub struct Adapter {
+    pub name: String,
+    pub digest: [u8; 32],
+    pub all: Vec<Added>,
+}
+
+/// Where a matrix of an adapter lies in the model: the tensor's name, its shape for the adapter, and the first row. Some tensors are several matrices that
+/// were joined, and adapters can have them one by one, as llama.cpp takes them.
+fn spot(architecture: &str, name: &str, shape_of: &dyn Fn(&str) -> Option<[u64; 4]>) -> Option<(String, [u64; 4], u64)> {
+    if let Some(shape) = shape_of(name) { return Some((String::from(name), shape, 0)); }
+    if architecture != "qwen4exp" { return None; }
+    let (block, what) = name.strip_prefix("blk.")?.split_once('.')?;
+    let of = |what: &str| { let name = format!("blk.{block}.{what}.weight"); shape_of(&name).map(|shape| (name, shape)) };
+    let part = |(name, [columns, all, ..]): (String, [u64; 4]), first: u64, rows: u64| if first + rows <= all { Some((name, [columns, rows, 1, 1], first)) } else { None };
+    match what {
+        "ssm_beta.weight" => { let own = of("ssm_beta_alpha")?; let half = own.1[1] / 2; part(own, 0, half) }
+        "ssm_alpha.weight" => { let own = of("ssm_beta_alpha")?; let half = own.1[1] / 2; part(own, half, half) }
+        // The gate has a number for each one that goes into the last matrix.
+        "attn_qkv.weight" | "attn_gate.weight" => {
+            let (own, gate) = (of("attn_qkv_gate")?, of("ssm_out")?.1[0]);
+            let before = own.1[1].checked_sub(gate)?;
+            if what == "attn_gate.weight" { part(own, before, gate) } else { part(own, 0, before) }
+        }
+        _ => None,
+    }
+}
+
+/// Reads a file. `shape_of` gives the shape of a tensor of the model, with the length of a row first.
+#[unconfined]
+pub fn read_adapter(path: &str, architecture: &str, shape_of: &dyn Fn(&str) -> Option<[u64; 4]>) -> Result<Adapter, Unfit> {
+    let file = Opened::new(path)?;
+    if file.text("general.type").as_deref() != Some("adapter") { return file.unfit("is no adapter"); }
+    if file.text("adapter.type").as_deref() == Some(crate::directions::NINFER) { return file.unfit("has directions and no LoRA matrices, so it belongs to --steer"); }
+    if file.text("adapter.type").as_deref() != Some("lora") { return file.unfit("is an adapter of another kind than LoRA"); }
+    let own = file.text("general.architecture");
+    if own.as_deref() != Some(architecture) { return file.unfit(&format!("is for a model of the kind {}, but this one is {architecture}", own.as_deref().unwrap_or("?"))); }
+    if file.header.find(b"adapter.alora.invocation_tokens").is_some() { return file.unfit("is an adapter that only acts after certain words (aLoRA), which this program can't do"); }
+    let alpha = match file.header.find(b"adapter.lora.alpha") {
+        None => 0.0,
+        Some(_) => match file.header.float(b"adapter.lora.alpha") { Some(alpha) if alpha.is_finite() => alpha, _ => return file.unfit("has a wrong adapter.lora.alpha") },
+    };
+    let mut names = Vec::new();
+    for tensor in file.header.tensors() {
+        let name = file.name_of(tensor)?;
+        match name.strip_suffix(".lora_a").or_else(|| name.strip_suffix(".lora_b")) {
+            Some(base) => if !names.iter().any(|own| own == base) { names.push(String::from(base)); },
+            None => return file.unfit(&format!("has {name}, which is no part of a LoRA pair")),
+        }
+    }
+    if names.is_empty() { return file.unfit("has no matrices"); }
+    // The order in the file mustn't matter.
+    names.sort();
+    let mut all = Vec::new();
+    for name in names {
+        let half = |which: &str| {
+            let full = format!("{name}.lora_{which}");
+            match file.header.tensor(full.as_bytes()) { Some(tensor) => Ok((full, tensor)), None => file.unfit(&format!("has only one half of {name}")) }
+        };
+        let ((a_name, a), (b_name, b)) = (half("a")?, half("b")?);
+        let Some((name, [columns, rows, experts, 1], first)) = spot(architecture, &name, shape_of) else { return file.unfit(&format!("changes {name}, which this model doesn't have")) };
+        let rank = b.shape[0];
+        if a.shape != [columns, rank, experts, 1] || b.shape != [rank, rows, experts, 1] {
+            return file.unfit(&format!("doesn't fit {name}: the halves have the shapes {:?} and {:?}, and the model's matrix has {:?}", a.shape, b.shape, [columns, rows, experts, 1]));
+        }
+        if rank == 0 || rank > MOST_RANK as u64 { return file.unfit(&format!("has the rank {rank} for {name}, and this program knows 1 to {MOST_RANK}")); }
+        let (a, b) = (file.unpacked(&a_name, &a, a.shape)?, file.unpacked(&b_name, &b, b.shape)?);
+        let factor = if alpha != 0.0 { alpha / rank as f32 } else { 1.0 };
+        all.push(Added { name, experts: experts as usize, rank: rank as usize, columns: columns as usize, rows: rows as usize, first: first as usize, a, b, factor });
+    }
+    Ok(Adapter { name: crate::directions::name_of(path), digest: digest(&all), all })
+}
+
+#[unconfined]
+fn digest(all: &[Added]) -> [u8; 32] {
+    // Not all bytes at once, since a file can have gigabytes.
+    let mut sums = b"rattlenode adapter 1\n".to_vec();
+    for own in all {
+        sums.extend_from_slice(&(own.name.len() as u64).to_le_bytes());
+        sums.extend_from_slice(own.name.as_bytes());
+        for number in [own.experts, own.rank, own.columns, own.rows, own.first] { sums.extend_from_slice(&(number as u64).to_le_bytes()); }
+        sums.extend_from_slice(&own.factor.to_le_bytes());
+        for half in [&own.a, &own.b] {
+            for part in half.chunks(1 << 20) {
+                let bytes: Vec<u8> = part.iter().flat_map(|x| x.to_le_bytes()).collect();
+                sums.extend_from_slice(&sha256(&bytes));
+            }
+        }
+    }
+    sha256(&sums)
+}
+
+/// The bytes that these take on a card, at most: all could be on one. For experts there is scratch too, for up to `batch` tokens at once.
+pub fn adapters_room(all: &[Arc<Adapter>], batch: usize) -> u64 {
+    let own = || all.iter().flat_map(|own| &own.all);
+    let bytes: u64 = own().map(|own| own.bytes()).sum();
+    if bytes == 0 { return 0; }
+    // More than the 16 experts for a token that the models here have at most, since each buffer is rounded up.
+    let rank: usize = all.iter().map(|file| file.all.iter().filter(|own| own.name.contains("_exps.")).map(|own| 2 * own.rank).max().unwrap_or(0)).sum();
+    bytes + (batch * 20 * rank * 4) as u64 + (own().count() as u64).min(256) * (2 << 20)
+}
+
+impl Added {
+    /// The bytes on a card, with scratch for 8 vectors.
+    pub fn bytes(&self) -> u64 { (self.a.len() + self.b.len() + 8 * self.rank) as u64 * 4 }
+
+    /// Adds `strength * factor * B (A x)` to `y`, all results of the matrix, for one expert. The processor's way.
+    pub fn act(&self, expert: usize, strength: f32, x: &[f32], y: &mut [f32]) {
+        let scale = strength * self.factor;
+        if scale == 0.0 { return; }
+        assert!(x.len() == self.columns && self.first + self.rows <= y.len() && expert < self.experts);
+        let (a, b) = (&self.a[expert * self.rank * self.columns..][..self.rank * self.columns], &self.b[expert * self.rows * self.rank..][..self.rows * self.rank]);
+        let low: Vec<f32> = a.chunks_exact(self.columns).map(|row| crate::act::dot(row, x)).collect();
+        for (y, row) in y[self.first..].iter_mut().zip(b.chunks_exact(self.rank)) { *y += scale * crate::act::dot(row, &low); }
+    }
+}
+
+/// What all files add to one tensor of a block's experts, as if it were one adapter, with all factors 0. For each of its ranks, the number of the file,
+/// from `first_file` on, and what the user's strength for that is multiplied with.
+pub fn merge(files: &[Arc<Adapter>], first_file: usize, name: &str) -> (Thin, Vec<(usize, f32)>) {
+    let all: Vec<(usize, &Added)> = files.iter().enumerate().flat_map(|(at, file)| file.all.iter().map(move |own| (first_file + at, own))).filter(|(_, own)| own.name == name).collect();
+    let Some(&(_, one)) = all.first() else { return (Thin::default(), Vec::new()) };
+    let (experts, columns, rows) = (one.experts, one.columns, one.rows);
+    let rank: usize = all.iter().map(|(_, own)| own.rank).sum();
+    let (mut a, mut b) = (Vec::with_capacity(experts * rank * columns), Vec::with_capacity(experts * rows * rank));
+    for expert in 0..experts {
+        for (_, own) in &all { a.extend_from_slice(&own.a[expert * own.rank * columns..][..own.rank * columns]); }
+        for row in expert * rows..(expert + 1) * rows {
+            for (_, own) in &all { b.extend_from_slice(&own.b[row * own.rank..][..own.rank]); }
+        }
+    }
+    let ranks: Vec<(usize, f32)> = all.iter().flat_map(|(file, own)| std::iter::repeat_n((*file, own.factor), own.rank)).collect();
+    (Thin { rank, a: Arc::new(a), b: Arc::new(b), scales: vec![0.0; rank] }, ranks)
+}

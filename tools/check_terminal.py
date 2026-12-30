@@ -59,6 +59,9 @@ class Fake(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_): pass
     def give(self, status, body): self.send_response(status); self.end_headers(); self.wfile.write(json.dumps(body).encode())
     def do_GET(self):
+        if self.path == '/steer': return self.give(200, [dict(id=0, name='calm', path='/calm.gguf', scale=1), dict(id=1, name='b "2"', path='/b.gguf', scale=0)])
+        if self.path == '/lora-adapters': return self.give(200, [dict(id=0, name='tale', path='/tale.gguf', scale=1), dict(id=1, name='rhyme', path='/rhyme.gguf', scale=0)])
+        if self.path == '/when-refused': return self.give(200, dict(when_refused='off'))
         if self.path == '/numbers': return self.give(200, dict(model='made-up', state='loading' if loads else 'ready'))
         self.give(*((200, dict(data=[dict(id='made-up')])) if self.headers.get('Authorization') in (None, 'Bearer right') else (401, dict(error=dict(message='wrong key')))))
     def do_POST(self):
@@ -128,7 +131,7 @@ with tempfile.TemporaryDirectory() as folder:
     check('/image and /retry', len(all_) == 6 and all_[1]['messages'][-1]['content'] == shown == all_[2]['messages'][-1]['content'] and len(all_[1]['messages']) == len(all_[2]['messages']) == 3 and b"isn't a PNG or JPEG" in seen, all_[1:3])
     check('/set, /think and /system', len(all_) == 6 and all_[3]['temperature'] == .5 and all_[3]['top_k'] == 40 and all_[3]['reasoning_effort'] == 'none' and all_[3]['messages'][0] == dict(role='system', content='Be brief.') and all_[3]['messages'][-1]['content'][1]['text'] == 'again'
         and all(x in seen for x in (b'Did you mean temp?', b'(x is no value for temp)', b'(/think is off, low, medium, high, max)')), (all_[3:4], seen))
-    check('a path is no command, and a wrong command is told', code == 0 and same and len(all_) == 6 and all_[4]['messages'] == [dict(role='user', content='/etc/fstab?')] == all_[5]['messages'] and b"/retri isn't a command. Did you mean /retry?" in seen and b'/set   /system   /save   /stats' in seen, (code, same, all_[4:], seen))
+    check('a path is no command, and a wrong command is told', code == 0 and same and len(all_) == 6 and all_[4]['messages'] == [dict(role='user', content='/etc/fstab?')] == all_[5]['messages'] and b"/retri isn't a command. Did you mean /retry?" in seen and b'/set   /steer   /system   /save   /stats' in seen, (code, same, all_[4:], seen))
 # Help while typing, the search, and chats that are saved. All in a folder of its own.
 with tempfile.TemporaryDirectory() as folder:
     env = dict(HOME=folder, XDG_STATE_HOME=folder, VISUAL='', EDITOR=f'sh {folder}/editor'); saved = f'{folder}/rattlenode/saved'; open(f'{folder}/editor', 'w').write('printf " and more" >> "$1"\n')
@@ -142,6 +145,12 @@ with tempfile.TemporaryDirectory() as folder:
     check('a loaded chat goes on, and /edit', len(all_) == 4 and [x['content'] for x in all_[3]['messages']] == ['Be kind.', 'code:\n```\nx = 1\n```', 'you said: code:\n```\nx = 1\n```', 'more', 'you said: more', 'some and more'], all_[3:])
     check('/copy', seen.count(b'\x1b]52;c;') == 2 and b'\x1b]52;c;eCA9IDEK\x07' in seen and b'\x1b]52;c;eW91IHNhaWQ6IG90aGVy\x07' in seen, seen)
     check('/export writes a new file only', os.path.exists(f'{folder}/out.md') and open(f'{folder}/out.md').read().count('## Answer') == 2 and 'is there already' in told, told)
+code, seen, same = lines([(PROMPT, b'/steer\r'), (PROMPT, b'one\r'), (PROMPT, b'/steer 2\r'), (PROMPT, b'two\r'), (PROMPT, b'/steer calm off\r'), (PROMPT, b'three\r'), (PROMPT, b'/steer nobody 1\r'), (PROMPT, b'/steer 5000\r'), (PROMPT, b'/steer x\r'), (PROMPT, b'\x04')])
+check('/steer', code == 0 and same and [own.get('steer') for own in bodies()] == [None, {'calm': 2, 'b "2"': 2}, {'calm': 0, 'b "2"': 2}] and all(x in seen for x in (b'calm is at 1, b "2" is off', b'calm is off, b "2" is at 2', b'there is no file nobody', b'from -1000 to 1000', b'is a number, or off')), (code, same, seen))
+code, seen, same = lines([(PROMPT, b'/lora rhyme 0.5\r'), (PROMPT, b'one\r'), (PROMPT, b'/lora off\r'), (PROMPT, b'two\r'), (PROMPT, b'\x04')])
+check('/lora', code == 0 and same and [own.get('lora') for own in bodies()] == [[dict(id=0, scale=1), dict(id=1, scale=.5)], [dict(id=0, scale=0), dict(id=1, scale=0)]] and b'tale is at 1, rhyme is at 0.5' in seen, (code, same, seen))
+code, seen, same = lines([(PROMPT, b'/when-refused\r'), (PROMPT, b'one\r'), (PROMPT, b'/when-refused steer:1\r'), (PROMPT, b'two\r'), (PROMPT, b'/when-refused\r'), (PROMPT, b'/when-refused off\r'), (PROMPT, b'three\r'), (PROMPT, b'\x04')])
+check('/when-refused', code == 0 and same and [own.get('when_refused') for own in bodies()] == [None, 'steer:1', 'off'] and b'stays as it is' in seen and seen.count(b'is written again with steer:1') == 2, (code, same, seen))
 # What the screen shows after changes in lines that wrap, against the text itself.
 for name, text, columns, high in (('a long line', 'abcdefghij' * 9, 20, 24), ('one that ends at the edge', 'x' * 38, 20, 24), ('wide characters', '\u6f22a' * 25, 21, 24), ('more than the screen has', ''.join(f'{i:03} ' for i in range(150)), 20, 8)):
     keys = [x.encode() for x in text] + [LEFT] * 30 + [b'-'] + [RIGHT] * 5 + [b'\x7f', b'\x1b[F', b'\r']

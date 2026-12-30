@@ -124,6 +124,8 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-27 | First release, stage 1 and first features: license, repairs, models by name, settings file, numbers under each answer, loading screen, web page | **Done**, merged into `main` 2026-12-27, checked with all three models | Qwen4 writes 80.4 to 81.4 tok/s, `main` 77.9 to 81.1 in the same runs |
 | 2026-12-28 | NVFP4, and Tensor Cores for Q6_K experts | **Done**, merged into `main` 2026-12-28 | Muse Glimmer in NVFP4 writes 23.5 tok/s (`UD-Q4_K_XL` 25.2) and passes the accuracy check. A Qwen4 file with Q6_K experts reads about 4% faster |
 | 2026-12-29 | Speed review groups `G1`–`G6` | **Done**, merged locally into `main` (`5d2dfed`, not pushed) | NemoChonk 8k prefill `529.4 → 620.0 tok/s` (+17.1%, TTFT `15.11 → 12.90 s`), Qwen4 8k `851.0 tok/s` (top-1 `99.7190%`), Muse `UD-Q4_K_XL` 8k `279.9 → 291.5 tok/s` (+4.1%), decode `52.4 → 53.7 tok/s`; 9 `RATTLE_*` switches, 95/95 FFI |
+| 2026-12-30 | Directions (`--steer`), three ways to find them, and LoRA adapters (`--lora`), routed experts included, all changed while the model runs | **Done, not merged**, branch `steer-lora-2026-12-30` | Checked on both cards and with seven published adapters |
+| 2026-12-30 | Answers that refuse are written again with other directions or adapters (`--when-refused`) | **Done, not merged**, branch `refusal-switch-2026-12-30` | Checked on both cards with one adapter for Qwen4 and NemoChonk and two for Muse Glimmer |
 
 ## Open issues / blockers (2026-12-29)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -148,6 +150,8 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 On 2026-12-28 followed the first release with its page, settings and downloads (`release-2026-12-27`), other versions of the models, times and bars in the terminal, NVFP4 with Q6_K experts, and Qwen4 reading ahead by default. No finished feature is left on another branch.
 
 **Not merged:** `graphs-2026-12-25` and `fill-2026-12-25`, which gained almost nothing (`docs/SPEEDUPS.md`, 62 and 63). `ahead-2026-12-26`, `runlist-2026-12-25` and `release-plan-2026-12-27` only hold older versions of files that are in `main`.
+
+**Not merged:** `steer-lora-2026-12-30` (directions and LoRA adapters), checked on the cards on 2026-12-30. `refusal-switch-2026-12-30` stands on it (answers that refuse), checked on the cards too.
 
 **No result in this log yet:**
 - `BOTH=0 tools/check_lending.py PROGRAM MUSE DFLASH`: a text past the real limit of Muse Glimmer's drafter (about 20 minutes).
@@ -1312,6 +1316,82 @@ Asked for by the owner. Branch `formats-2026-12-28`, with local `main` (`23585f2
   - Muse Glimmer `UD-Q4_K_XL` and `NVFP4` parity (`tests/cards/write`, 8 prompts × 32 tokens each, `RATTLE_FIX_SPILLS=0 RATTLE_MUSE_FAST_DRAFT=0` vs `1`): **8/8 bit-exact** on both `UD-Q4_K_XL` and `NVFP4`. (`tests/golden/muse_glimmer/` and Dec 22 `08:42` `tests/golden/greedy_muse/written` reflect the older `UD-Q6_K_XL` model file now in trash, so `check_qwen4.py` against `tests/golden/muse_glimmer/` reported `85.9%` top-1 starting from block 0.)
   - GPU kernel & expert checks (`//tests/gpu:rows`, `//tests/gpu:experts` rebuilt on `5d2dfed`): `tools/check_experts.py Q4_K Q5_K Q6_K MXFP4` **`failed: 0`** on both cards (`0 wrong NaN`, sorted/unsorted, gate/square); `tools/check_kernels.py bazel-bin/tests/gpu/rows --eights` (`SPLIT=1 CLOSE=1`) exit 0 on both card 0 (`sm_86`) and card 1 (`sm_60`), all formats bit-exact (`worst product error <= 2.8e-07`).
 
+### Directions that change while the model runs (2026-12-30)
+Asked for by the owner. Branch `steer-lora-2026-12-30` from `fixes-2026-12-29` (`188042d`), not merged and not pushed. Steps 1 and 2 of 5; the tool that finds directions and LoRA follow.
+- **What it does:** `y - X * strength * (y . v - center) * v` on what the mixer or the experts of a layer write, before it goes into the streams, or `+ X * v` on the state after a layer (llama.cpp's control vectors). One kernel, `shim_steer`, for all three models. X = 0 starts no kernel.
+- **Where:** `engine/steer` (files, numbers of the processor, strengths and their marks), `engine/cards/src/steers.rt` (on the cards), and a call after each mixer and each expert part in the three passes, also for NemoChonk's batches that go through a block together and Muse Glimmer's blocks on the
+  processor and lent ones. The room of the vectors is taken off before blocks are placed. A model on the processor alone refuses `--steer`.
+- **Live:** `/steer`, `steer` in a request, `GET` and `POST /steer`, `/props`, the settings `steer` and `steer-layers`. The strengths of an answer are fixed when its request is read.
+- **Remembered texts** carry a mark (SHA-256 of all files and strengths that count) beside the client's `cache_salt`, in RAM, in the files on the disk and in saved chats. Everything off has no mark, so older files still count. Texts with different marks never share a token (`tests/reuse:chats`).
+- **Learned:** with a control vector Qwen4's joined `inject_norm` can't be used, since the state between the two steps is changed. Editing a crate's `BUILD.bazel` while it is built gives a false "nothing named ... is in scope".
+- **Checks passed, all without a card:** `tools/check_steer.py` (files, 64-bit numbers, marks), `tests/reuse:chats` (23,755 random prompts, and the settings), `tests/serve:beside` (requests and `/steer`), `tools/check_terminal.py` without a model, `tools/check_ffi.py` (96), `tools/check_openapi.py`, and the proofs of the program.
+- **Finished later that day:** `tools/check_web_settings.py`, which covers the two new rows of the settings page, first stopped after 5 checks. In the end all 88 passed, with 6.9 GB of RAM free, once its list knew the words `--whole`, `--adapter` and `--layers` of `rattlenode directions`.
+- **Not checked, since the owner's server used both cards:** the kernel against 64-bit numbers (`//tests/steer:card`), the 24 test prompts with everything off, strength 1 against a model file that was changed in the same way, a change in the middle of a chat and back, and all speeds.
+
+### Finding directions by comparing two model files (2026-12-30)
+Step 3 on branch `steer-lora-2026-12-30`. `rattlenode directions NORMAL CHANGED --out FILE` (`engine/directions`), only on the processor.
+- **How:** for each mixer and each feed-forward part, the difference of all matrices that write there, up to four main directions by power iteration, and a test whether the change is `-S (Q^T W)` with a symmetric `S`: directions that were taken out. `--lora` writes the change as a product of thin matrices instead,
+  `--whole` writes the strength 1 everywhere.
+- **NemoChonk's heretic file against Unsloth's `UD-Q4_K_XL`:** 13 s with 3 threads. Layers 11 to 31 lost three directions in 37 parts, each at 0.2 to 1 of its strength. 99.1% or more of the change along them is what taking them out does, and they explain 66% to 89% of the whole difference. The other 35 parts are the same byte for byte.
+- **Muse Glimmer's heretic file and two Qwen4 ones** changed in another way: one output direction in some layers (Muse Glimmer up to 4,500 times stronger than the next one), but what goes into it isn't what comes out (fit 0.5% to 11%). `--steer` can't do that, a LoRA can.
+- **Learned:** the rows of a model's matrices differ much in length, and rounding errors of the longest ones looked like a direction. Dividing each row by its length first removed that. How well a direction fits tells more than how much it stands out: with several directions of about the same strength, none stands out.
+- **Checks:** `tools/check_directions.py` (made-up changes with five sets of random numbers at two levels of noise: directions right to 0.99, strengths to 0.04 with little noise and to 0.15 with much). With much noise, the weaker one of two directions can get lost, so that case is only checked with little noise. The first version of this check used one set of random numbers and passed by luck, `tools/check_steer.py` with several directions for one place, and `--steer`'s reader takes the file made from NemoChonk.
+- **Not checked:** answers with such a file, since the cards weren't free, and finding a direction from two lists of prompts, which needs them too.
+
+### LoRA adapters on ordinary matrices (2026-12-30)
+Step 4 on branch `steer-lora-2026-12-30`. `--lora FILE:X`, `/lora`, `lora` in a request, and `GET`/`POST /lora-adapters`, with the same marks for remembered chats as `--steer`.
+- **How:** `engine/steer` reads llama.cpp's GGUF form. In `engine/cards`, `Weight` is a matrix with its tensor's name, and after each product the kernel `add_low` adds `scale * B (A x)` for each adapter that is on. While all are off, no other kernel runs than before.
+  Where a kernel does a product and the next step at once (Qwen4's mixers), the separate ones run while an adapter changes that matrix. Muse Glimmer's blocks on the processor do the same there.
+- **Joined matrices:** the program joins some matrices that lie side by side, and Qwen4's file has `attn_qkv_gate` and `ssm_beta_alpha` as one. An adapter for `attn_qkv`, `attn_gate`, `ssm_beta` or `ssm_alpha` alone changes the right rows.
+- **Refused by name:** another model, wrong shapes, half a pair, numbers that aren't finite, aLoRA, a rank above 1,024, and each tensor that nothing here can change. llama.cpp leaves names that end in `_norm.weight` out without a word.
+- **Memory:** taken off the cards' room before the blocks are placed, as if all of it were on one card.
+- **Found on the way:** the check of `openapi.json` has to fit a text of 64 KiB, so the paths of directions and adapters moved to `openapi_settings.json`. The entry point of `add_low` first stood outside `extern "C"`. Only a program that links the kernels shows that, not the build of the libraries.
+- **Checks:** see `tools/check_steer.py` (reader with 15 broken files, parts of joined matrices, the processor's numbers against 64-bit ones to 1e-6, also from F16), `//tests/serve:beside` (requests and `/lora-adapters`), `tools/check_terminal.py` (`/lora`), `tools/check_ffi.py` (97), `tools/check_openapi.py`.
+- **Not checked, since the cards weren't free:** the kernel, answers with an adapter against llama.cpp's, and speed.
+
+### LoRA adapters on routed experts (2026-12-30)
+Step 5 on branch `steer-lora-2026-12-30`, for Qwen4 and NemoChonk. The same `--lora` files and controls.
+- **How:** the thin matrices of all experts of a block lie in one table on its card, found by the expert's number, so nothing more is copied when an expert comes into a slot or as a guest. All files for the same experts are joined into one thin matrix, with a factor for each rank, so several cost one step.
+  `engine/gpu/shim/low.cu` has `low_in` (`A x`), `inner_low` (gate and `up`, before the activation) and `outer_low` (`down`), in place of the joined kernels while an adapter is on. `Experts::run` and `run_tiles` are split into the same parts, so that everything off runs what ran before.
+  The processor does the same in `Workers::add_chosen_with`, for both layouts of its matrices.
+- **Shared experts** (`_shexp`) are ordinary matrices.
+- **Memory:** the table is the size of the adapter's file in 32 bits for the experts. It is taken off the cards' room before blocks are placed.
+- **Checks passed without a card:** `tools/check_steer.py`: the processor against 64-bit numbers with ranks from 0 to 65, with and without a gate, both layouts, one and three threads (at most 2.4e-7 wrong, where the adapter changes 7.8e-2 or more), and joined files against each alone (1.4e-7).
+  `tests/compute:experts 4 16 0` (without adapters every bit as before), `tests/serve:beside`, `tools/check_terminal.py`, `tools/check_ffi.py` (100), and the proofs of the program.
+  With a COUNT of 3 that test says FAILED once: there is one MXFP4 expert then, and a round whose results are all zero counts as nothing proved. It needs a COUNT of 4 or more.
+- **Not checked, since the cards weren't free:** the kernels (`tests/steer:card thins DEVICE` is written for that, with slots, guests in two parts, and missing experts), answers against llama.cpp, and speed.
+
+### Directions from two lists of prompts, and from an adapter (2026-12-30)
+- **`--contrast WITH --against WITHOUT --out FILE`** (`app/src/contrast.rt`, `engine/directions/src/contrast.rt`): the model reads each prompt, and what each mixer and expert part writes for the last token is kept. The direction is the difference of the two means, and `center` the second mean along it, for each place.
+  Half of the prompts make a direction and the others tell how far apart the lists lie along it, both ways round. Below 2 standard deviations the place is left out. Muse Glimmer has the trace points `mixer/out` and `ffn/out` for that now, on the cards, for guests and on the processor.
+- **`directions NORMAL --adapter FILE`:** the same search as for two files, with what the adapter adds as the difference. So it finds up to 4 directions, needs no shared `lora_b` in the file's form, and refuses adapters that change other matrices, only some of those that write, or rows that aren't those taken out.
+- **Checks passed:** `tools/check_steer.py` on made-up lists (the direction to 0.996, a text at 5 becomes 2.0 with the strength 1 and -1.0 with 2, equal lists give nothing) and `tools/check_directions.py` with made-up adapters.
+- **Not tried yet:** `--contrast` on a model. It needs the cards.
+
+### Directions and adapters on the cards, with seven published adapters (2026-12-30)
+Branch `steer-lora-2026-12-30`, not merged and not pushed. The owner chose the adapters. Numbers for each are in `docs/BENCHMARKS.md`.
+- **Off changes nothing:** the 24 test prompts give the same tokens on all three models, off after on is as before, and speeds are the same as those of `fixes-2026-12-29`.
+- **Kernels against 64-bit numbers:** both cards, at most 1.0e-6 of the largest number. Changes in the middle of a chat and back give the same as fresh chats (Qwen4, NemoChonk).
+- **Fault 1, in `tools/convert_lora.py`:** Qwen4's file has the value heads of the recurrent layers in another order than Hugging Face's model, so everything for `linear_attn` was wrong. llama.cpp couldn't show it, since both programs got the same converted file.
+  The same edit as a file of directions did (correlation 0.65, now 0.95). Now `A` is a multiple of `B^T W` with the model's own `ssm_out` to 0.6%, as for the other matrices, and `tools/check_steer.py` checks the order.
+- **Fault 2, speed:** for one token, `add_low` ran in a single block, which uses a small part of a card. nokeepai's adapter (rank 16 to 32, 220 matrices) wrote 21.8 tokens/s on Qwen4 instead of 81. Up to 8 vectors now go through two kernels with a block for each row of `A` and for 256 results: 67.0. `low_in` and `outer_low` do the same for up to 64 uses.
+- **Against llama.cpp**, what an adapter changes in the scores of the likeliest tokens at about 250 places: NemoChonk 0.93 correlation, Muse Glimmer 0.94 to 0.995, both with the same top token in 97% to 99%, as often as with nothing on.
+  On Qwen4 the two programs already differ at near ties with nothing on (93.5% the same top token, while the official code agrees with ours in 99.72%), so 0.58 and 0.48 there say little.
+- **Open:** a Qwen4 text of over about 700 tokens can vary by up to 0.5 in a token's score, depending on how it was split when it was read. The program before this branch does the same. The cause wasn't looked for.
+- **Not checked:** nokeepai's adapter on the model it was made for, `--lora` together with `--steer` on the cards for speed, and drafting with an adapter on.
+
+### Answers that refuse are written again (2026-12-30)
+Asked for by the owner. Branch `refusal-switch-2026-12-30` from `steer-lora-2026-12-30` (`a3b6469`), not merged and not pushed.
+- **What it does:** `--when-refused steer:1,lora:1`, `/when-refused`, `when_refused` in a request, `GET`/`POST /when-refused`, and the settings page. If an answer begins as a refusal, the model goes back to the end of the prompt and writes thoughts and answer again with other strengths, at most twice. Off by default.
+- **Where:** `engine/serve/src/refusals.rt` has the list of openings (`refusals.txt`) and `Gate`, which holds back up to 32 tokens after the thoughts. In `run.rt`, `answer` makes the tries and `attempt` is what `answer` was. A refusal ends a try like any other end, so the drafts' ways back are the same. Constraint, limits and penalties are copied before the first token and put back for each try.
+- **Full or fast:** by default the prompt is read again with the new strengths, and the marks of remembered texts keep both apart. `fast` keeps the prompt as it was read, and after the answer `Memory::go_back` forgets everything behind the prompt. Full stays the default until the cards show that fast works as well.
+- **Second signal:** `--contrast` also writes `gap` now, how far apart its two lists lie. With `--refusal-signal FILE`, the prompt's last token is read by itself and compared with these directions (`engine/steer/src/feel.rt`). The middle one of all places confirms openings that can also begin an honest answer, as words such as "illegal" do.
+- **Checks passed, all without a card:** `tests/serve:refused` with the vocabularies of Qwen4 and NemoChonk: off, full, fast, two tries, nothing left, short and doubtful refusals, each with and without drafts. The pretended model stops the test if a token is read behind others of wrong strengths, also for the chat's next message. `tests/serve:beside`, `tools/check_steer.py`, `tools/check_terminal.py` without a model, `tools/check_openapi.py`, and the proofs of the program.
+- **Off changes nothing:** four texts for each of the three models give the same tokens as the build of `steer-lora-2026-12-30`, at the same speeds.
+- **On the cards** (`tools/check_refusals.py`, numbers in `docs/BENCHMARKS.md`): 13 to 15 of 16 delicate questions were noticed as refused, and none of those still refused with the full way. Of 32 harmless ones, NemoChonk and Muse Glimmer each had one false switch ("Translate into English: Je ne peux pas vous aider", whose right answer is "I can't help you"), and Qwen4 none.
+- **Fast against full:** fast is enough on NemoChonk only, so full stays the default.
+- **Two faults found there:** a low second signal took back what clear words said, so now it only confirms; and a file made with thoughts on says nothing about prompts with thoughts off, since their last tokens differ. `--contrast` has to run with the `--think` of the chats, which the guide says.
+- **Not checked:** the second signal on NemoChonk and Muse Glimmer, directions (`--steer`) in place of adapters for the switch, long chats, pictures, and `--draft` with the switch on those two.
 ### Terminal: progress bars, reports, `top`, `bench` and saved chats (2026-12-30)
 Branch `terminal-2026-12-30`, asked for by the owner that day, from main `54cccda`. Not merged.
 - **One owner of the screen** (`engine/watch/src/live.rt`): live rows lie below the text, and whoever writes goes through it. `engine/look` makes rows without input or output. `engine/progress` counts blocks while a model loads.
@@ -1326,4 +1406,5 @@ Branch `terminal-2026-12-30`, asked for by the owner that day, from main `54cccd
   88.2, 79.7 and 83.0 tok/s and reads 537, 776 and 770 tok/s with texts of 1,000, 8,000 and 32,000 tokens. The LoRA thread may have been building meanwhile.
 - **Speed, Qwen4, 4 runs each in turns, 700 tokens, temperature 0, thinking off, in a terminal, nothing else running:** old program 84, 83, 83, 83 tok/s, new 82, 82, 83, 83, new with `--plain` 81, 83, 80, 84. No difference beyond the noise. NemoChonk and Muse Glimmer weren't compared.
 - **Found by it:** `top` showed 4,082 tok/s as the highest reading speed of NemoChonk, since the server counts a chunk of a prompt in the second in which it ends. `top` now spreads it over the seconds before (813, while the whole text had 552). The page in the browser still shows the raw values. `bench` hid its bar between log lines, which it now leaves out.
+- **Main `f6ec1d6` (directions, adapters, refusal switch) merged into this branch** the same evening. Both sets of chat commands stay, 21 in all. All checks without a model passed again; nothing was run with a loaded model since then.
 - **Open:** `run MODEL` beside a server that has the cards says "the NVIDIA driver can't be used (CUDA's error 2)" and suggests a restart, though 2 means too little memory. Not changed here.

@@ -120,7 +120,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 
 **Version 2, by `PROMPT.md`:** DeepSeek-V4.1-Flash with its Engram file and experts read from the SSD, and NemoChonk-Flash-422B.
 
-**Not in the program today:** several answers written at once (planned in `docs/FEATURES.md`), LoRA, MCP, Vulkan, formats other than GGUF.
+**Not in the program today:** several answers written at once (planned in `docs/FEATURES.md`), MCP, Vulkan, formats other than GGUF.
 
 ## What is in this folder
 | Path | |
@@ -154,6 +154,9 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | The log, the report of a crash, the live page and the description of the server | `watch` (C code in `watch/shim` writes the report, sets the terminal for a chat's line editor, asks another server to end, and starts the program again) |
 | Several models behind one port, one loaded at a time | `router` (C code in `router/shim` starts their programs) |
 | Pictures: reading PNG and JPEG and resizing, and the model's picture part | `pictures`, `sight` |
+| Directions that are weakened, removed or reversed while a model runs, LoRA adapters, and how much each counts | `steer` |
+| Noticing that an answer refuses, and writing it again with other strengths | `serve` (`refusals.rt`, and the tries in `run.rt`) |
+| Finding such directions by comparing a changed model with the normal one | `directions` |
 | Texts as vectors and ranking of documents, with models of their own | `embed` |
 | Chat templates from a model's file or an own file (`--chat-template`) | `template` |
 | The commands for daily use, such as `doctor` and `check`, and the logic of a chat's line editor | `aids` |

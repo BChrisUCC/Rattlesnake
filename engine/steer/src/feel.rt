@@ -1,0 +1,38 @@
+#![dialect(Rust)]
+//! Tells from what the layers write for a prompt's last token which of two lists the prompt is like. `--contrast` made the directions from them.
+
+use crate::directions::{At, Directions, How};
+use std::sync::Arc;
+
+pub struct Feeler {
+    all: Arc<Directions>,
+    /// For each direction, how far the token lies along it: 0 as the second list, and 1 as the first.
+    found: Vec<Option<f32>>,
+}
+
+/// Whether a file can tell that: it needs directions with a center and a gap.
+pub fn can_feel(all: &Directions) -> bool { all.all.iter().any(|own| own.gap.is_some_and(|gap| gap > 0.0) && matches!(own.how, How::Along { .. })) }
+
+impl Feeler {
+    pub fn new(all: Arc<Directions>) -> Feeler { Feeler { found: vec![None; all.all.len()], all } }
+
+    /// `values` is what a part of a block wrote, the last token at the end.
+    pub fn see(&mut self, block: usize, part: &str, values: &[f32]) {
+        let place = match part { "mixer/out" => At::Mixer, "ffn/out" => At::Ffn, _ => return };
+        for (own, found) in self.all.all.iter().zip(&mut self.found) {
+            let (How::Along { center }, Some(gap)) = (own.how, own.gap) else { continue };
+            if own.block != block || own.at != place || !(gap > 0.0) || values.len() < own.vector.len() { continue; }
+            let last = &values[values.len() - own.vector.len()..];
+            let along: f64 = last.iter().zip(&own.vector).map(|(&a, &b)| a as f64 * b as f64).sum();
+            *found = Some(((along - center as f64) / gap as f64) as f32);
+        }
+    }
+
+    /// The middle one of all, which a few odd layers don't move. None if nothing was seen.
+    pub fn felt(self) -> Option<f32> {
+        let mut all: Vec<f32> = self.found.into_iter().flatten().filter(|own| own.is_finite()).collect();
+        if all.is_empty() { return None; }
+        all.sort_by(|a, b| a.total_cmp(b));
+        Some(all[all.len() / 2])
+    }
+}

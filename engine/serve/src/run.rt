@@ -7,15 +7,18 @@ use crate::constrain::Constraint;
 use crate::limits::Limits;
 use crate::line::{Events, Listener};
 use crate::lookup::{Follower, Lookup};
+use crate::refusals::{Gate, Passed, Retry, WhenRefused};
 use crate::seen::{Looker, Seen};
 use cards::{Busy, CardError, Engine, Span};
 use compute::Workers;
 use reuse::{Disk, Emptied, Loaded, Memory, Order, Reader, Refusal, Salt, Stored, Wishes};
 use sampling::{Chance, Extra, Nudges, Sampler, Settings, chance};
 use std::cell::Cell;
+use std::collections::VecDeque;
 use shards::Trace;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
+use steer::{Feeler, Setting};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// After so many seconds without a job, the last text goes to the disk. In a quick back and forth, that happens once at its end.
@@ -33,6 +36,8 @@ pub struct Job {
     pub ends: Vec<u32>,
     /// Whether what is known of earlier texts may be used.
     pub wishes: Wishes,
+    /// How much the directions and adapters count.
+    pub setting: Setting,
     /// Optional forced `tool_choice` / grammar decoding constraint.
     pub constraint: Constraint,
     /// What changes the scores before a token is drawn.
@@ -45,6 +50,10 @@ pub struct Job {
     pub thought_settings: Option<Settings>,
     pub extra: Extra,
     pub limits: Limits,
+    /// Whether an answer that begins as a refusal is written again, and with what.
+    pub when_refused: Option<WhenRefused>,
+    /// What holds back the first words of the answer then.
+    pub gate: Gate,
     /// Whether the prompt's tokens come with their probabilities, and with how many of the likeliest ones. The whole prompt is read again then.
     pub scored: Option<usize>,
     /// Whether to tell how far the prompt is read.
@@ -58,8 +67,8 @@ impl Job {
     /// Without anything special.
     pub fn new(tokens: Vec<u32>, settings: Settings, seed: u64, most: usize, ends: Vec<u32>, events: Events) -> Job {
         Job {
-            tokens, seen: Vec::new(), settings, seed, most, ends, wishes: Wishes { reuses: false, ..Wishes::default() }, constraint: Constraint::none(), nudges: Nudges::default(), chances: None, drawn_chances: false,
-            thought_settings: None, extra: Extra::default(), limits: Limits::none(), scored: None, tells: false, quiet: false, events,
+            tokens, seen: Vec::new(), settings, seed, most, ends, wishes: Wishes { reuses: false, ..Wishes::default() }, setting: Setting::default(), constraint: Constraint::none(), nudges: Nudges::default(), chances: None, drawn_chances: false,
+            thought_settings: None, extra: Extra::default(), limits: Limits::none(), when_refused: None, gate: Gate::open(), scored: None, tells: false, quiet: false, events,
         }
     }
 }
@@ -70,7 +79,7 @@ pub enum Work {
     /// The start of a chat's next prompt, which is read until something else is asked for.
     Ahead(Ahead),
     /// How earlier chats began, one after the other, until something else is asked for.
-    Starts(Vec<Vec<u32>>),
+    Starts(Vec<Vec<u32>>, Setting),
     /// Something with the texts that are known. The answer is JSON, or a status and the reason.
     Texts(TextsAsk, Sender<Result<String, (u16, String)>>),
     End,
@@ -86,7 +95,7 @@ pub enum TextsAsk {
     /// All in RAM, and also what the disk has by itself.
     Empty { disk: bool },
     SaveFile { path: String },
-    LoadFile { path: String },
+    LoadFile { path: String, setting: Setting },
 }
 
 /// How texts are kept after their answer.
@@ -147,6 +156,8 @@ pub enum End {
     Repeats,
     /// The time was over.
     Late,
+    /// It began as a refusal and is written again. This isn't told to anybody.
+    Refused,
 }
 
 /// How long an answer took.
@@ -165,6 +176,12 @@ pub struct Times {
     pub usual_hits: Option<f64>,
     /// Bytes of the program that went to swap since it was ready.
     pub swapped: u64,
+    /// How often this answer was written before and refused, and the tokens and seconds for that. The numbers above don't have them.
+    pub refused: usize,
+    pub thrown: usize,
+    pub lost: f64,
+    /// It still began as a refusal.
+    pub refuses: bool,
 }
 
 /// A token of the prompt with its probability, and how many tokens were likelier.
@@ -185,6 +202,8 @@ pub enum Event {
     Known(usize),
     /// A token, and how likely it was if the job asked for that.
     Token(u32, Option<Box<Chance>>),
+    /// The answer began as a refusal, so all of it so far is gone, thoughts too, and it is written again with the settings of this name.
+    Again(String),
     End(End, Times),
     Failed(String),
 }
@@ -217,6 +236,9 @@ pub struct Numbers {
     pub kept_texts: u64,
     /// Earlier texts that went since the computer was short of RAM.
     pub relieved: u64,
+    /// Answers that were written again since they refused, and those that still did so after that.
+    pub refused: u64,
+    pub refused_still: u64,
     /// Texts on the disk, their bytes, and how many were read from there.
     pub on_disk: [u64; 3],
     /// Bytes that each token takes from one card to another.
@@ -317,6 +339,21 @@ impl Trace for Until<'_> {
     fn chose(&mut self, _: usize, _: usize, _: &[u16]) {}
 }
 
+/// Shows what each layer writes for one token.
+struct Feeling<'a> {
+    feeler: &'a mut Feeler,
+    waiting: Option<&'a Waiting>,
+}
+
+impl Trace for Feeling<'_> {
+    fn stops(&self) -> bool {
+        watch::beat();
+        self.waiting.is_some_and(|waiting| waiting.is_over())
+    }
+    fn see(&mut self, _: usize, block: usize, part: &str, values: &[f32]) { self.feeler.see(block, part, values); }
+    fn chose(&mut self, _: usize, _: usize, _: &[u16]) {}
+}
+
 /// The model with the text that it has read.
 struct Present<'a, E: Engine> {
     engine: &'a mut E,
@@ -324,6 +361,35 @@ struct Present<'a, E: Engine> {
     sequence: E::Sequence,
     batch: usize,
     waiting: Option<Waiting>,
+    /// Looks at how the model takes the end of a prompt, if that is wanted for this one.
+    feeler: Option<Feeler>,
+    felt: Felt,
+}
+
+/// A prompt under a setting.
+#[derive(Clone, PartialEq, Eq)]
+struct Memo([u8; 32]);
+
+impl Memo {
+    #[unconfined]
+    fn of(tokens: &[u32], salt: &Salt) -> Memo {
+        let mut bytes: Vec<u8> = tokens.iter().flat_map(|token| token.to_le_bytes()).collect();
+        bytes.extend_from_slice(&salt.setting().unwrap_or_default());
+        Memo(reuse::sha256(&bytes))
+    }
+}
+
+/// What was felt of the last prompts, for when they come again and nothing of them has to be read.
+#[derive(Default)]
+struct Felt(VecDeque<(Memo, f32)>);
+
+impl Felt {
+    fn keep(&mut self, memo: Memo, own: f32) {
+        self.0.retain(|other| other.0 != memo);
+        if self.0.len() >= 256 { self.0.pop_front(); }
+        self.0.push_back((memo, own));
+    }
+    fn find(&self, memo: &Memo) -> Option<f32> { self.0.iter().find(|own| own.0 == *memo).map(|own| own.1) }
 }
 
 impl<E: Engine> Reader for Present<'_, E> {
@@ -341,6 +407,18 @@ impl<E: Engine> Reader for Present<'_, E> {
     }
     #[unconfined]
     fn read_marking(&mut self, tokens: &[u32], cuts: &[usize], found: &mut dyn FnMut(E::Mark)) -> Result<(), CardError> {
+        // The last token by itself, since the cards send back everything that they are watched for.
+        if let (Some(mut feeler), Some((last, rest))) = (self.feeler.take(), tokens.split_last()) {
+            if !rest.is_empty() { self.read_marking(rest, &cuts[..cuts.len() - cuts.ends_with(&[rest.len()]) as usize], found)?; }
+            if cuts.ends_with(&[rest.len()]) && !rest.is_empty() { found(self.mark()?); }
+            self.engine.read(self.workers, &mut self.sequence, std::slice::from_ref(last), false, &mut Feeling { feeler: &mut feeler, waiting: self.waiting.as_ref() })?;
+            if let Some(waiting) = &mut self.waiting {
+                waiting.done += 1;
+                waiting.tell(0);
+            }
+            self.feeler = Some(feeler);
+            return Ok(());
+        }
         if !cuts.is_empty() && self.engine.marks_while_reading(tokens.len(), cuts) {
             let mut trace = Until { waiting: self.waiting.as_ref(), batch: self.batch, most: tokens.len(), asked: Cell::new(0) };
             self.engine.read_marking(self.workers, &mut self.sequence, tokens, cuts, found, &mut trace)?;
@@ -381,6 +459,14 @@ impl<E: Engine> Reader for Present<'_, E> {
     #[unconfined]
     fn mark_lengths(&self, start: &E::Mark, tokens: usize, numbers: &[u64]) -> Option<Vec<usize>> { self.engine.mark_lengths(start, tokens, numbers) }
     fn was_stopped(&self, error: &CardError) -> bool { matches!(error, CardError::Stopped) }
+}
+
+impl<'a, E: Engine> Present<'a, E> {
+    /// The model counts its directions and adapters like this from now on. Only texts that it read under the same setting go with these wishes.
+    fn take_on(&mut self, setting: &Setting, wishes: Wishes) -> Wishes {
+        self.engine.steer(&setting.strengths);
+        Wishes { salt: wishes.salt.under(setting.mark), ..wishes }
+    }
 }
 
 /// Of the tokens read since the snapshot, only `kept` were right. A model that can't forget the others goes back and reads these once more.
@@ -446,14 +532,15 @@ fn texts<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Presen
     let loaded = |name: &str, own: Loaded| format!("{{\"id_slot\":0,\"filename\":{},\"n_restored\":{},\"n_read\":{},\"timings\":{{\"restore_ms\":{:.3}}}}}", quoted(name), own.tokens.len(), own.bytes, ms());
     match ask {
         TextsAsk::List(salt) => {
-            let all: Vec<String> = memory.names().iter().filter(|own| own.salt == salt).map(|own| {
+            let all: Vec<String> = memory.names().iter().filter(|own| own.salt.is_same_client(&salt)).map(|own| {
                 let time = own.time.duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
                 format!("{{\"name\":{},\"tokens\":{},\"bytes\":{},\"saved_at\":{time},\"usable\":{}}}", quoted(&own.name), own.tokens, own.bytes, own.usable)
             }).collect();
             Ok(format!("{{\"object\":\"list\",\"data\":[{}]}}", all.join(",")))
         }
         TextsAsk::Save { name, salt, tokens } => {
-            let tokens = tokens.unwrap_or_else(|| memory.present().0.to_vec());
+            // The text that was read last has the setting under which that was.
+            let (tokens, salt) = tokens.map_or_else(|| (memory.present().0.to_vec(), salt.under(memory.present().1.setting())), |tokens| (tokens, salt));
             match memory.save_name(present, &tokens, &salt, &name) {
                 Err(Refusal::Salt) => Err((400, String::from("this name is taken"))),
                 other => other.map(saved).map_err(refused),
@@ -475,7 +562,7 @@ fn texts<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Presen
             let tokens = tokens.to_vec();
             memory.save_file(present, &tokens, &salt, &path).map(saved).map_err(refused)
         }
-        TextsAsk::LoadFile { path } => memory.load_file(present, &path, &Wishes::default()).map(|own| loaded(&path, own)).map_err(refused),
+        TextsAsk::LoadFile { path, setting } => memory.load_file(present, &path, &Wishes { salt: Salt::none().under(setting.mark), ..Wishes::default() }).map(|own| loaded(&path, own)).map_err(refused),
     }
 }
 
@@ -496,7 +583,8 @@ fn read_ahead<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<P
         }
     };
     present.engine.show(Vec::new());
-    match memory.read_ahead(present, &ahead.tokens, ahead.stays, &ahead.wishes, &comes) {
+    let wishes = present.take_on(&ahead.setting, ahead.wishes);
+    match memory.read_ahead(present, &ahead.tokens, ahead.stays, &wishes, &comes) {
         Ok((0, _)) => {}
         Ok((read, left)) => watch::info(&format!("read {read} tokens ahead in {:.2} s, {left} are left", start.elapsed().as_secs_f64())),
         Err(error) => watch::warn(&format!("a prompt couldn't be read ahead: {error:?}")),
@@ -511,7 +599,7 @@ pub fn work_with_draft<E: Engine>(
 ) -> Result<(), CardError> {
     engine.reserve(workers);
     let (sequence, room) = (engine.sequence()?, engine.context());
-    let mut present = Present { engine, workers, sequence, batch, waiting: None };
+    let mut present = Present { engine, workers, sequence, batch, waiting: None, feeler: None, felt: Felt::default() };
     let mut memory = Memory::new(&present, room, keeping.limit)?;
     memory.set_order(keeping.order);
     memory.watch_free(LEAST_FREE, Box::new(cpu::available_memory));
@@ -562,9 +650,9 @@ pub fn work_with_draft<E: Engine>(
                 (numbers.kept_bytes, numbers.kept_texts) = (memory.used() as u64, memory.others() as u64);
                 continue;
             }
-            Work::Starts(all) => {
+            Work::Starts(all, setting) => {
                 for tokens in all {
-                    came = read_ahead(&mut present, &mut memory, &Ahead { tokens, stays: 0, wishes: Wishes::default() }, &jobs);
+                    came = read_ahead(&mut present, &mut memory, &Ahead { tokens, stays: 0, wishes: Wishes::default(), setting: setting.clone() }, &jobs);
                     if came.is_some() { break; }
                 }
                 watch::rest();
@@ -740,24 +828,75 @@ fn goes_on(job: &mut Job, sampler: &mut Sampler, text: &[u32], thinks: &mut bool
     true
 }
 
+/// Gives the last token of the text to the one who asked, or holds it back. False if the answer ends after it, or if `goes_on` says so.
+fn tells(job: &mut Job, text: &[u32], likely: Option<Box<Chance>>, goes_on: bool, end: &mut End) -> bool {
+    let Some(&token) = text.last() else { return goes_on };
+    let answers = job.limits.answers();
+    match job.gate.pass(token, likely, answers, &job.events) {
+        Passed::Yes => goes_on,
+        Passed::Left => false,
+        Passed::Refused => {
+            *end = End::Refused;
+            false
+        }
+    }
+}
+
 /// Whether the answer is over with this token, and how it ended.
 fn ending(job: &Job, token: u32) -> Option<End> {
     if job.limits.is_stop(token) { return Some(End::Token(token)); }
     if job.ends.contains(&token) { Some(End::Finished) } else { None }
 }
 
+/// Answers a job. If the answer begins as a refusal, it is written again with other strengths, as often as the job has some.
 #[unconfined]
 fn answer<'a, E: Engine>(
     present: &mut Present<'a, E>, memory: &mut Memory<Present<'a, E>>, sampler: &mut Sampler, looker: &mut Option<Looker>, job: &mut Job, numbers: &Arc<Mutex<Numbers>>,
     draft: Draft, snap: &mut Option<E::Snap>, draft_buf: &mut Vec<u32>, verify_buf: &mut Vec<u32>, allow_mask: &mut [u64],
 ) -> Result<(), String> {
-    if !job.events.has_listener() {
-        return Ok(());
+    let (start, asked) = (Instant::now(), job.wishes);
+    let own = job.when_refused.take();
+    // What a try changes.
+    let fresh = own.as_ref().map(|_| (job.constraint.clone(), job.limits.clone(), job.nudges.clone(), job.setting.clone()));
+    let all = own.as_ref().map_or(0, |own| own.retries.len());
+    let mut before = Times::default();
+    let mut signal = None;
+    for at in 0..=all {
+        let retry = if at > 0 { own.as_ref().map(|own| &own.retries[at - 1]) } else { None };
+        job.gate = match &own { Some(own) => Gate::new(&own.speaker, at == all), None => Gate::open() };
+        job.wishes = asked;
+        if let (Some(retry), Some((constraint, limits, nudges, setting))) = (retry, &fresh) {
+            (job.constraint, job.limits, job.nudges) = (constraint.clone(), limits.clone(), nudges.clone());
+            job.setting = if retry.is_fast { setting.clone() } else { retry.setting.clone() };
+            watch::info(&format!("the answer began as a refusal, so it is written again with {}", retry.name));
+            if !job.events.send(Event::Again(retry.name.clone())) { return Ok(()); }
+        }
+        let feels = at == 0 && own.is_some();
+        let done = attempt(present, memory, sampler, looker, job, numbers, draft, snap, draft_buf, verify_buf, allow_mask, start, retry.filter(|own| own.is_fast), &before, feels, &mut signal);
+        present.feeler = None;
+        // The answer was read with other strengths than the prompt, so no later text may go on from it.
+        if done.is_ok() && retry.is_some_and(|own| own.is_fast) { memory.go_back(present); }
+        let Some(times) = done? else { return Ok(()) };
+        before = Times { refused: before.refused + 1, thrown: before.thrown + times.written, lost: before.lost + times.reading + times.writing, ..Times::default() };
     }
+    Ok(())
+}
+
+/// One try to answer. If it refuses and isn't the last one, nobody is told of its end, and its times come back.
+#[unconfined]
+fn attempt<'a, E: Engine>(
+    present: &mut Present<'a, E>, memory: &mut Memory<Present<'a, E>>, sampler: &mut Sampler, looker: &mut Option<Looker>, job: &mut Job, numbers: &Arc<Mutex<Numbers>>,
+    draft: Draft, snap: &mut Option<E::Snap>, draft_buf: &mut Vec<u32>, verify_buf: &mut Vec<u32>, allow_mask: &mut [u64],
+    asked: Instant, fast: Option<&Retry>, thrown: &Times, feels: bool, signal: &mut Option<f32>,
+) -> Result<Option<Times>, String> {
+    if !job.events.has_listener() {
+        return Ok(None);
+    }
+    job.wishes = present.take_on(&job.setting, job.wishes);
     let (uses, misses) = (present.engine.counts().uses, present.engine.counts().misses);
     let before = shards::rows_read();
     let start = Instant::now();
-    let until = job.limits.wanted.time.map(|time| start + time);
+    let until = job.limits.wanted.time.map(|time| asked + time);
     present.waiting = Some(Waiting { listener: job.events.listener(), until, tells: job.tells, since: start, known: 0, done: 0 });
     let mut found_rows = Vec::new();
     if !job.seen.is_empty() {
@@ -771,13 +910,15 @@ fn answer<'a, E: Engine>(
             None if goes_on() => return Err(String::from("a picture has no rows")),
             None => {
                 job.events.send(Event::Known(0));
-                job.events.send(Event::End(End::Late, Times { reading: start.elapsed().as_secs_f64(), ..Times::default() }));
-                return Ok(());
+                job.events.send(Event::End(End::Late, Times { reading: start.elapsed().as_secs_f64(), ..*thrown }));
+                return Ok(None);
             }
         }
     }
     if !present.engine.show(found_rows) { return Err(String::from("this model can't see pictures on the processor alone")); }
     present.engine.expect(job.tokens.len());
+    let felt = if feels { job.gate.signal().map(|all| (Arc::clone(all), Memo::of(&job.tokens, &job.wishes.salt))) } else { None };
+    if let Some((all, _)) = &felt { present.feeler = Some(Feeler::new(all.clone())); }
     let found = match job.scored {
         Some(most) => read_scored(present, memory, job, most).map(|scores| (0, Some(scores))),
         None => memory.read_with(present, &job.tokens, &job.wishes).map(|found| (found.reused, found.scores)),
@@ -786,17 +927,25 @@ fn answer<'a, E: Engine>(
     let (reused, known) = match found {
         Ok(found) => found,
         Err(CardError::Stopped) if job.events.has_listener() => {
-            let times = Times { reading: start.elapsed().as_secs_f64(), ..Times::default() };
+            let times = Times { reading: start.elapsed().as_secs_f64(), ..*thrown };
             job.events.send(Event::Known(0));
             job.events.send(Event::End(End::Late, times));
-            return Ok(());
+            return Ok(None);
         }
         Err(CardError::Stopped) => {
             watch::info(&format!("nobody waited any more for a prompt of {} tokens, stopped after {:.1} s", job.tokens.len(), start.elapsed().as_secs_f64()));
-            return Ok(());
+            return Ok(None);
         }
         Err(error) => return Err(format!("{error:?}")),
     };
+    if let Some((_, memo)) = felt {
+        // A prompt that was known as a whole was looked at before, or never.
+        *signal = present.feeler.take().and_then(|own| own.felt());
+        match *signal { Some(own) => present.felt.keep(memo, own), None => *signal = present.felt.find(&memo) }
+        if let Some(own) = *signal { watch::info(&format!("the prompt is at {own:.2} between those that are answered (0) and those that are refused (1)")); }
+    }
+    job.gate.feels(*signal);
+    if let Some(own) = fast { present.engine.steer(&own.setting.strengths); }
     let _ = job.events.send(Event::Known(reused));
     let first = start.elapsed().as_secs_f64();
     let begun = Instant::now();
@@ -850,7 +999,7 @@ fn answer<'a, E: Engine>(
             text.push(token);
             written = 1;
             let goes_on = goes_on(job, sampler, &text, &mut thinks, &mut end);
-            if job.events.send(Event::Token(token, likely)) && goes_on {
+            if tells(job, &text, likely, goes_on, &mut end) {
                 pending = Some(token);
             }
         }
@@ -909,7 +1058,7 @@ fn answer<'a, E: Engine>(
             text.push(token);
             written += 1;
             let goes_on = goes_on(job, sampler, &text, &mut thinks, &mut end);
-            if !job.events.send(Event::Token(token, likely)) || !goes_on {
+            if !tells(job, &text, likely, goes_on, &mut end) {
                 break;
             }
             pending = Some(token);
@@ -946,7 +1095,7 @@ fn answer<'a, E: Engine>(
             text.push(u);
             written += 1;
             let goes_on = goes_on(job, sampler, &text, &mut thinks, &mut end);
-            let live = job.events.send(Event::Token(u, likely)) && goes_on;
+            let live = tells(job, &text, likely, goes_on, &mut end);
             if !live || u != draft_buf[i] {
                 keep_drafted(present, snap, &verify_buf[..i + 1])?;
                 memory.record(&verify_buf[..i + 1]);
@@ -982,7 +1131,7 @@ fn answer<'a, E: Engine>(
             text.push(u);
             written += 1;
             let goes_on = goes_on(job, sampler, &text, &mut thinks, &mut end);
-            if !job.events.send(Event::Token(u, likely)) || !goes_on {
+            if !tells(job, &text, likely, goes_on, &mut end) {
                 break;
             }
             pending = Some(u);
@@ -1021,13 +1170,19 @@ fn answer<'a, E: Engine>(
         let held = |misses: u64, uses: u64| if uses > 0 { Some(1.0 - misses as f64 / uses as f64) } else { None };
         Times {
             known: reused, read, reading: first, written, writing, drafted: draft_attempted, accepted: draft_accepted, swapped: swap.saturating_sub(numbers.swap_before),
-            hits: held(wrote_misses as u64, wrote_uses as u64), usual_hits: held(numbers.wrote_misses, numbers.wrote_uses),
+            hits: held(wrote_misses as u64, wrote_uses as u64), usual_hits: held(numbers.wrote_misses, numbers.wrote_uses), ..*thrown
         }
     };
-    let _ = job.events.send(Event::End(end, times));
-    if job.quiet { return Ok(()); }
+    // Without time there is no other try.
+    let is_refusal = end == End::Refused || !job.gate.ends(end == End::Late, &job.events);
+    let refuses = job.gate.refuses();
+    if !is_refusal { let _ = job.events.send(Event::End(end, Times { refuses, ..times })); }
+    let left = if is_refusal { Some(times) } else { None };
+    if job.quiet { return Ok(left); }
     let (uses, misses) = (present.engine.counts().uses - uses, present.engine.counts().misses - misses);
     let mut numbers = numbers.lock().unwrap();
+    if is_refusal && thrown.refused == 0 { numbers.refused += 1; }
+    if refuses { numbers.refused_still += 1; }
     numbers.read += read as u64;
     numbers.known += reused as u64;
     numbers.written += (text.len() - job.tokens.len()) as u64;
@@ -1051,5 +1206,5 @@ fn answer<'a, E: Engine>(
         "read {} tokens at {:.1}/s, {} more were known, first token after {:.2} s, wrote {} at {:.1}/s{hits}{spec}, {} bytes in swap; {}{}", read,
         if read > 0 { numbers.read_speed } else { 0.0 }, reused, first, text.len() - job.tokens.len(), numbers.write_speed, swap, disk(before, shards::rows_read()), memory_used(&active_devices),
     ));
-    Ok(())
+    Ok(left)
 }

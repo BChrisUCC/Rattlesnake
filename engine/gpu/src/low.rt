@@ -1,0 +1,226 @@
+//! The same as `layers`, for what LoRA adapters add to routed experts.
+
+use crate::layers::{fits1, fits2, fits3};
+use crate::{Buffer, Experts, Refused, Tiles, copies_fit, ends_by, started};
+
+mod shim {
+    use crate::{Allocation, Packed};
+
+    unsafe extern "C" {
+        /// A row for each use up to `end`, with `rank` numbers from `offset` on. In `table`, A has `rank` rows of `columns` for each expert.
+        pub safe fn shim_low_in(
+            table: &Allocation, a: u64, scales: u64, rank: u32, columns: u32, experts: u32, slots: &Allocation, numbers: &Allocation,
+            tokens: &Allocation, used: u32, first: u32, end: u32, room: u32, x: &Allocation, x_rows: u32, each: u32, low: &Allocation, step: u32, offset: u32,
+        ) -> u32
+            requires {
+                (slots.now.device ≡ table.now.device) × (numbers.now.device ≡ table.now.device)
+                × (tokens.now.device ≡ table.now.device) × (x.now.device ≡ table.now.device)
+                × (low.now.device ≡ table.now.device)
+                × ((a + experts * (rank * columns)) * 4 ≤ table.now.len)
+                × ((scales + 1 * rank) * 4 ≤ table.now.len)
+                × (end * 4 ≤ slots.now.len) × (end * 4 ≤ numbers.now.len) × (end * 4 ≤ tokens.now.len)
+                × ((x_rows * columns) * 4 ≤ x.now.len)
+                × ((end * step) * 4 ≤ low.now.len)
+                × (offset + rank ≤ step)
+            };
+        /// As `shim_inner`, for the uses from `first` to `end`. Without `gated`, `gates` isn't read. `table` has a row of B for each row of each expert.
+        pub safe fn shim_inner_low(
+            weights: &Allocation, gates: &Packed, ups: &Packed, gated: u32, room: u32, table: &Allocation, gate_b: u64, up_b: u64, gate_rank: u32,
+            up_rank: u32, experts: u32, slots: &Allocation, numbers: &Allocation, tokens: &Allocation, used: u32, first: u32, end: u32, x: &Allocation,
+            x_rows: u32, low: &Allocation, out: &Allocation,
+        ) -> u32
+            requires {
+                (table.now.device ≡ weights.now.device) × (slots.now.device ≡ weights.now.device)
+                × (numbers.now.device ≡ weights.now.device) × (tokens.now.device ≡ weights.now.device)
+                × (x.now.device ≡ weights.now.device) × (low.now.device ≡ weights.now.device)
+                × (out.now.device ≡ weights.now.device)
+                × (gates.now.at + room * (gates.now.rows * (gates.now.blocks * gates.now.block_size)) ≤ weights.now.len)
+                × (ups.now.at + room * (ups.now.rows * (ups.now.blocks * ups.now.block_size)) ≤ weights.now.len)
+                × ((gate_b + experts * (ups.now.rows * gate_rank)) * 4 ≤ table.now.len)
+                × ((up_b + experts * (ups.now.rows * up_rank)) * 4 ≤ table.now.len)
+                × (end * 4 ≤ slots.now.len) × (end * 4 ≤ numbers.now.len) × (end * 4 ≤ tokens.now.len)
+                × ((x_rows * (ups.now.blocks * ups.now.block_len)) * 4 ≤ x.now.len)
+                × ((end * (gate_rank + up_rank)) * 4 ≤ low.now.len)
+                × ((end * ups.now.rows) * 4 ≤ out.now.len)
+            };
+        /// For each result from `first` to `last`, `per` uses, of which those from `end` on are left out. `shares` is only read with `shared`.
+        pub safe fn shim_outer_low(
+            table: &Allocation, b: u64, rank: u32, rows: u32, experts: u32, slots: &Allocation, numbers: &Allocation, room: u32, per: u32, first: u32,
+            last: u32, end: u32, shares: &Allocation, shared: u32, low: &Allocation, out: &Allocation,
+        ) -> u32
+            requires {
+                (slots.now.device ≡ table.now.device) × (numbers.now.device ≡ table.now.device)
+                × (shares.now.device ≡ table.now.device) × (low.now.device ≡ table.now.device)
+                × (out.now.device ≡ table.now.device)
+                × ((b + experts * (rows * rank)) * 4 ≤ table.now.len)
+                × (end * 4 ≤ slots.now.len) × (end * 4 ≤ numbers.now.len) × (end * 4 ≤ shares.now.len)
+                × ((end * rank) * 4 ≤ low.now.len)
+                × ((last * rows) * 4 ≤ out.now.len)
+            };
+    }
+}
+
+/// The two thin matrices that change one matrix of each expert, as places in a table of floats: `rank` rows for A for each expert, `rank` numbers in B
+/// for each row of each expert, and `rank` factors. A rank of 0 changes nothing.
+#[derive(Clone, Copy, Default)]
+pub struct Thin {
+    pub a: u64,
+    pub b: u64,
+    pub scales: u64,
+    pub rank: u32,
+}
+
+/// What changes a block's experts. `low` is scratch with room for as many numbers for each use as the ranks of the gate and of `up` together, or of `down`.
+#[derive(Clone, Copy)]
+pub struct Thins<'a> {
+    pub table: &'a Buffer,
+    pub low: &'a Buffer,
+    pub experts: u32,
+    pub gate: Thin,
+    pub up: Thin,
+    pub down: Thin,
+}
+
+/// Uses of experts from `first` to `end`: their slots, their experts' numbers, and their tokens. `used` is how many each token has, or 0 if `tokens`
+/// has to be read.
+#[derive(Clone, Copy)]
+struct Uses<'a> {
+    slots: &'a Buffer,
+    numbers: &'a Buffer,
+    tokens: &'a Buffer,
+    used: u32,
+    first: u32,
+    end: u32,
+    room: u32,
+}
+
+/// A x for each use, whose own row of `x` it is with `each`, and its token's row otherwise.
+fn low_in(thins: &Thins, thin: Thin, columns: u32, uses: Uses, x: &Buffer, x_rows: u32, each: bool, step: u32, offset: u32) -> Result<(), Refused> {
+    let table = &thins.table.it;
+    let device = table.device;
+    let fits = fits1(&uses.slots.it, device, uses.end as u64)
+        && fits1(&uses.numbers.it, device, uses.end as u64)
+        && fits1(&uses.tokens.it, device, uses.end as u64)
+        && fits2(&x.it, device, x_rows as u64, columns as u64)
+        && fits2(&thins.low.it, device, uses.end as u64, step as u64)
+        && ends_by(thin.a, thins.experts as u64, thin.rank as u64 * columns as u64, 4, table.len)
+        && ends_by(thin.scales, 1, thin.rank as u64, 4, table.len)
+        && offset as u64 + thin.rank as u64 <= step as u64;
+    if !fits {
+        return Err(Refused::Place("low_in"));
+    }
+    started(shim::shim_low_in(
+        table, thin.a, thin.scales, thin.rank, columns, thins.experts, &uses.slots.it, &uses.numbers.it, &uses.tokens.it, uses.used, uses.first, uses.end, uses.room,
+        &x.it, x_rows, if each { 1 } else { 0 }, &thins.low.it, step, offset,
+    ))
+}
+
+/// B times what `low_in` made from the inner values, for each use or with the shares of each token's uses.
+fn outer_low(
+    thins: &Thins, rows: u32, uses: Uses, per: u32, first: u32, last: u32, shares: Option<&Buffer>, out: &Buffer,
+) -> Result<(), Refused> {
+    let (table, thin) = (&thins.table.it, thins.down);
+    let device = table.device;
+    // Without shares, another list of the same length stands for them and isn't read.
+    let by = match shares { Some(shares) => &shares.it, None => &uses.numbers.it };
+    let fits = fits1(&uses.slots.it, device, uses.end as u64)
+        && fits1(&uses.numbers.it, device, uses.end as u64)
+        && fits1(by, device, uses.end as u64)
+        && fits2(&thins.low.it, device, uses.end as u64, thin.rank as u64)
+        && fits2(&out.it, device, last as u64, rows as u64)
+        && ends_by(thin.b, thins.experts as u64, rows as u64 * thin.rank as u64, 4, table.len);
+    if !fits {
+        return Err(Refused::Place("outer_low"));
+    }
+    started(shim::shim_outer_low(
+        table, thin.b, thin.rank, rows, thins.experts, &uses.slots.it, &uses.numbers.it, uses.room, per, first, last, uses.end, by,
+        if shares.is_some() { 1 } else { 0 }, &thins.low.it, &out.it,
+    ))
+}
+
+impl Experts {
+    /// The inner values, with what changes the gate and `up`.
+    fn inner_low(&self, thins: &Thins, uses: Uses, x: &Buffer, n: u32, inner: &Buffer) -> Result<(), Refused> {
+        let (weights, ups) = (&self.ups.buffer.it, &self.ups.it);
+        let device = weights.device;
+        let (table, gate, up) = (&thins.table.it, thins.gate, thins.up);
+        let Some(columns) = ups.blocks.checked_mul(ups.block_len) else { return Err(Refused::Place("inner_low")) };
+        let Some(step) = gate.rank.checked_add(up.rank) else { return Err(Refused::Place("inner_low")) };
+        if columns > 0xffff_ffff {
+            return Err(Refused::Place("inner_low"));
+        }
+        if gate.rank > 0 { low_in(thins, gate, columns as u32, uses, x, n, false, step, 0)?; }
+        if up.rank > 0 { low_in(thins, up, columns as u32, uses, x, n, false, step, gate.rank)?; }
+        let (gates, gated) = match &self.gates {
+            Some(gates) => {
+                if gates.buffer.it.address != weights.address { return Err(Refused::Place("inner_low")); }
+                (&gates.it, 1)
+            }
+            None => (ups, 0),
+        };
+        let fits = copies_fit(weights, ups, self.room)
+            && copies_fit(weights, gates, self.room)
+            && table.device == device
+            && fits1(&uses.slots.it, device, uses.end as u64)
+            && fits1(&uses.numbers.it, device, uses.end as u64)
+            && fits1(&uses.tokens.it, device, uses.end as u64)
+            && fits3(&x.it, device, n as u64, ups.blocks, ups.block_len)
+            && fits2(&thins.low.it, device, uses.end as u64, gate.rank as u64 + up.rank as u64)
+            && fits2(&inner.it, device, uses.end as u64, ups.rows)
+            && rows_end_by(gate.b, thins.experts, ups.rows, gate.rank, table.len)
+            && rows_end_by(up.b, thins.experts, ups.rows, up.rank, table.len);
+        if !fits {
+            return Err(Refused::Place("inner_low"));
+        }
+        started(shim::shim_inner_low(
+            weights, gates, ups, gated, self.room, table, gate.b, up.b, gate.rank, up.rank, thins.experts, &uses.slots.it, &uses.numbers.it, &uses.tokens.it, uses.used,
+            uses.first, uses.end, &x.it, n, &thins.low.it, &inner.it,
+        ))
+    }
+
+    /// As `run`, with what adapters add. `numbers` has the experts' numbers, in the order of `slots`.
+    pub fn run_with(
+        &self, thins: &Thins, numbers: &Buffer, slots: &Buffer, shares: &Buffer, x: &Buffer, inner: &Buffer, out: &Buffer, n: u32, used: u32, adds: bool,
+    ) -> Result<(), Refused> {
+        let Some(end) = n.checked_mul(used) else { return Err(Refused::Place("run_with")) };
+        let uses = Uses { slots, numbers, tokens: numbers, used, first: 0, end, room: self.room };
+        let (rows, wide) = (self.downs.it.rows, self.ups.it.rows);
+        if used == 0 || rows > 0xffff_ffff || wide > 0xffff_ffff {
+            return Err(Refused::Place("run_with"));
+        }
+        if thins.gate.rank > 0 || thins.up.rank > 0 { self.inner_low(thins, uses, x, n, inner)?; } else { self.start_inner(slots, x, inner, n, used)?; }
+        self.start_outer(slots, shares, inner, out, n, used, adds)?;
+        if thins.down.rank > 0 {
+            low_in(thins, thins.down, wide as u32, uses, inner, end, true, thins.down.rank, 0)?;
+            outer_low(thins, rows as u32, uses, used, 0, n, Some(shares), out)?;
+        }
+        Ok(())
+    }
+
+    /// As `run_tiles`, with what adapters add. The tiles have the uses from `first` to `end`, whose slots and experts' numbers `slots` and `numbers` have.
+    pub fn run_tiles_with(
+        &self, thins: &Thins, numbers: &Buffer, slots: &Buffer, first: u32, end: u32, tiles: &Buffer, which: Tiles, tokens: &Buffer, x: &Buffer,
+        inner: &Buffer, out: &Buffer, n: u32, uses: u32,
+    ) -> Result<(), Refused> {
+        let own = Uses { slots, numbers, tokens, used: 0, first, end, room: self.room };
+        let (rows, wide) = (self.downs.it.rows, self.ups.it.rows);
+        if rows > 0xffff_ffff || wide > 0xffff_ffff {
+            return Err(Refused::Place("run_tiles_with"));
+        }
+        if thins.gate.rank > 0 || thins.up.rank > 0 { self.inner_low(thins, own, x, n, inner)?; } else { self.start_tiles_inner(tiles, which, tokens, x, inner, n, uses)?; }
+        self.start_tiles_outer(tiles, which, inner, out, uses)?;
+        if thins.down.rank > 0 {
+            low_in(thins, thins.down, wide as u32, own, inner, end, true, thins.down.rank, 0)?;
+            outer_low(thins, rows as u32, own, 1, first, end, None, out)?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether a table of `len` bytes has `rank` floats for each of `rows` rows of all experts from `first` on.
+fn rows_end_by(first: u64, experts: u32, rows: u64, rank: u32, len: u64) -> bool
+    ensures { result ≡ true → (first + experts * (rows * rank)) * 4 ≤ len }
+{
+    let Some(one) = rows.checked_mul(rank as u64) else { return false };
+    ends_by(first, experts as u64, one, 4, len)
+}

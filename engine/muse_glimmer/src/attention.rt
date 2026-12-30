@@ -2,6 +2,7 @@
 //! Gated GQA 16:1 attention with per-head QK RMSNorm, SWA-only RoPE (NORM), and causal / sliding-window masking.
 
 use crate::config::Config;
+use crate::model::Added;
 use compute::{Heads, Matrix, Workers, factors};
 use math::{Held, Rope, multiply_by, rms_norm, sigmoid};
 use std::sync::Arc;
@@ -98,6 +99,7 @@ impl Attention {
         is_swa: bool,
         rope: &Rope,
         x: &[f32],
+        added: &Added,
     ) -> Held<f32> {
         let count = x.len() / config.hidden;
         let q_width = config.heads * config.head_size;
@@ -107,9 +109,13 @@ impl Attention {
 
         let inputs = factors(x, config.hidden);
         let mut qs = workers.multiply(&self.queries, &inputs);
+        added("attn_q", x, &mut qs);
         let mut ks = workers.multiply(&self.keys, &inputs);
-        let vs = workers.multiply(&self.values, &inputs);
+        added("attn_k", x, &mut ks);
+        let mut vs = workers.multiply(&self.values, &inputs);
+        added("attn_v", x, &mut vs);
         let mut gate = workers.multiply(&self.gate, &inputs);
+        added("attn_gate", x, &mut gate);
 
         // Per-head QK RMSNorm (eps = 1e-5; weights already absorb qk_scale_factor).
         for head in qs.chunks_exact_mut(head_size) {
@@ -151,6 +157,8 @@ impl Attention {
         // Gated output: (sdpa_out * sigmoid(attn_gate(attn_inp))) @ attn_output.weight.
         sigmoid(&mut gate);
         multiply_by(&mut out, &gate);
-        workers.apply(&self.output, &out)
+        let mut y = workers.apply(&self.output, &out);
+        added("attn_output", &out, &mut y);
+        y
     }
 }

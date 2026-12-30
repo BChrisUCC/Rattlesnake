@@ -1,0 +1,146 @@
+#![dialect(Rust)]
+//! A matrix of a model on a card, with what LoRA adapters add to its products: `y = W x + scale * B (A x)`. While all scales are 0, no further kernel
+//! runs, and every bit is as without them.
+
+use crate::block::{CardError, bytes_of};
+use gpu::{Buffer, Matrix, Refused, layers};
+use qwen4::LoadError;
+use std::sync::Arc;
+use steer::Adapter;
+
+/// Which rows of a matrix belong to which tensor of the model's file.
+#[derive(Clone)]
+struct Part {
+    name: Arc<str>,
+    first: u64,
+    rows: u64,
+}
+
+/// The two halves of what one file adds to one tensor.
+#[derive(Clone)]
+struct Low {
+    /// All of a card share one buffer, since the driver rounds each up to whole megabytes.
+    room: Arc<Buffer>,
+    a: u64,
+    b: u64,
+    /// Scratch of its own.
+    mid: u64,
+    rank: u64,
+    /// The rows of the matrix that change.
+    first: u64,
+    rows: u64,
+    factor: f32,
+    /// The number of its file among all strengths, and `factor` times that one's strength now.
+    file: usize,
+    scale: f32,
+}
+
+pub struct Weight {
+    matrix: Matrix,
+    device: i32,
+    columns: u64,
+    rows: u64,
+    parts: Vec<Part>,
+    added: Vec<Low>,
+}
+
+impl Weight {
+    pub fn new(matrix: Matrix, device: i32, name: &str, columns: usize, rows: usize) -> Weight {
+        Weight { matrix, device, columns: columns as u64, rows: rows as u64, parts: vec![Part { name: Arc::from(name), first: 0, rows: rows as u64 }], added: Vec::new() }
+    }
+
+    /// Both as one matrix, if they lie so (`Matrix::joined`). This is done before adapters are added.
+    pub fn joined(&self, next: &Weight) -> Option<Weight> {
+        let matrix = self.matrix.joined(&next.matrix)?;
+        assert!(self.added.is_empty() && next.added.is_empty());
+        let mut parts = self.parts.clone();
+        parts.extend(next.parts.iter().map(|part| Part { first: part.first + self.rows, ..part.clone() }));
+        Some(Weight { matrix, device: self.device, columns: self.columns, rows: self.rows + next.rows, parts, added: Vec::new() })
+    }
+
+    fn is_off(&self) -> bool { self.added.iter().all(|own| own.scale == 0.0) }
+
+    /// From now on each file counts so much.
+    pub fn set(&mut self, strengths: &[f32]) {
+        for own in &mut self.added { own.scale = own.factor * strengths.get(own.file).copied().unwrap_or(0.0); }
+    }
+
+    pub fn multiply(&self, x: &Buffer, x_first: u64, y: &mut Buffer, y_first: u64, count: u64) -> Result<(), Refused> {
+        self.matrix.multiply(x, x_first, y, y_first, count)?;
+        self.add(x, x_first, y, y_first, 0, self.rows, count)
+    }
+
+    pub fn multiply_rows(&self, x: &Buffer, x_first: u64, y: &mut Buffer, y_first: u64, first: u64, rows: u64, count: u64) -> Result<(), Refused> {
+        self.matrix.multiply_rows(x, x_first, y, y_first, first, rows, count)?;
+        self.add(x, x_first, y, y_first, first, rows, count)
+    }
+
+    /// For the results from the matrix's row `first` on, of which `y` has `rows` for each vector.
+    fn add(&self, x: &Buffer, x_first: u64, y: &mut Buffer, y_first: u64, first: u64, rows: u64, count: u64) -> Result<(), Refused> {
+        for own in self.added.iter().filter(|own| own.scale != 0.0) {
+            let (from, to) = (own.first.max(first), (own.first + own.rows).min(first + rows));
+            if from >= to { continue; }
+            let low = layers::Low { room: &own.room, a: own.a, b: own.b + (from - own.first) * own.rank, mid: own.mid, rank: own.rank as u32, columns: self.columns as u32 };
+            layers::add_low(&low, x, x_first, y, y_first, rows, (from - first) as u32, (to - from) as u32, count as u32, own.scale)?;
+        }
+        Ok(())
+    }
+
+    // These join a product with the step after it, so nothing can be added between.
+    pub fn can_mix_down(&self) -> bool { self.is_off() && self.matrix.can_mix_down() }
+    pub fn can_mix_up(&self, streams: u32) -> bool { self.is_off() && self.matrix.can_mix_up(streams) }
+    pub fn mix_down(&self, x: &Buffer, low: &Buffer, shares: &Buffer, n: u32, rank: u32, streams: u32) -> Result<(), Refused> { self.matrix.mix_down(x, low, shares, n, rank, streams) }
+    pub fn mix_down_last(&self, x: &Buffer, low: &Buffer, n: u32, rank: u32, streams: u32) -> Result<(), Refused> { self.matrix.mix_down_last(x, low, n, rank, streams) }
+    pub fn mix_up(&self, low: &Buffer, normed: &Buffer, out: &Buffer, n: u32, streams: u32, hidden: u32) -> Result<(), Refused> { self.matrix.mix_up(low, normed, out, n, streams, hidden) }
+}
+
+/// Puts adapters on the cards. `weights` are all matrices of the model there, and `files` have the numbers from `first_file` on. Gives for each file which
+/// of its parts were taken by a matrix.
+#[unconfined]
+pub fn put_adapters(weights: &mut [&mut Weight], files: &[Arc<Adapter>], first_file: usize) -> Result<Vec<Vec<bool>>, CardError> {
+    let mut taken: Vec<Vec<bool>> = files.iter().map(|file| vec![false; file.all.len()]).collect();
+    let mut devices: Vec<i32> = weights.iter().map(|own| own.device).collect();
+    devices.sort();
+    devices.dedup();
+    for device in devices {
+        // Which parts are needed here, and where they begin. A joined matrix and its parts share them.
+        let is_here = |name: &str| weights.iter().any(|own| own.device == device && own.parts.iter().any(|part| &*part.name == name));
+        let (mut places, mut floats) = (Vec::new(), 0u64);
+        for (file, all) in files.iter().enumerate() {
+            for (at, own) in all.all.iter().enumerate() {
+                if own.experts == 1 && is_here(&own.name) { places.push((file, at, floats)); floats += (own.a.len() + own.b.len() + 8 * own.rank) as u64; }
+            }
+        }
+        if floats == 0 { continue; }
+        let room = Arc::new(Buffer::new(device, floats * 4)?);
+        for &(file, at, first) in &places {
+            let own = &files[file].all[at];
+            let after = first + own.a.len() as u64;
+            if !room.write(first * 4, &bytes_of(&own.a))? || !room.write(after * 4, &bytes_of(&own.b))? { return Err(CardError::Place("adapters")); }
+            for weight in weights.iter_mut().filter(|weight| weight.device == device) {
+                for part in weight.parts.iter().filter(|part| *part.name == *own.name) {
+                    let fits = own.columns as u64 == weight.columns && (own.first + own.rows) as u64 <= part.rows;
+                    if !fits { return Err(CardError::Place("an adapter's shape")); }
+                    taken[file][at] = true;
+                    weight.added.push(Low { room: room.clone(), a: first, b: after, mid: after + own.b.len() as u64, rank: own.rank as u64, first: part.first + own.first as u64, rows: own.rows as u64, factor: own.factor, file: first_file + file, scale: 0.0 });
+                }
+            }
+        }
+    }
+    Ok(taken)
+}
+
+/// Whether each part of the files was taken. The matrices of a block that only drafts need not be here: they change no answer.
+pub fn all_taken(files: &[Arc<Adapter>], taken: &[Vec<bool>], blocks: usize) -> Result<Vec<String>, CardError> {
+    let mut notes = Vec::new();
+    for (file, taken) in files.iter().zip(taken) {
+        let mut drafts = 0;
+        for (own, _) in file.all.iter().zip(taken).filter(|(_, taken)| !**taken) {
+            let block = own.name.strip_prefix("blk.").and_then(|own| own.split('.').next()).and_then(|own| own.parse::<usize>().ok());
+            if block.is_none_or(|block| block < blocks) { return Err(CardError::Load(LoadError::Unfit(own.name.clone(), format!("is changed by the adapter {}, but this program can't change that part of a model", file.name)))); }
+            drafts += 1;
+        }
+        if drafts > 0 { notes.push(format!("{drafts} matrices of the adapter {} aren't used. They only matter for drafts, and no answer changes without them", file.name)); }
+    }
+    Ok(notes)
+}

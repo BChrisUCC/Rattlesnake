@@ -1,0 +1,87 @@
+#![dialect(Rust)]
+//! Directions from what a model writes for two lists of prompts: those that call up a behaviour, and similar ones that don't.
+//!
+//! At each place the direction is the difference between the two means. The part of the second mean that lies along it is the `center`: with the strength 1,
+//! what the model writes has that much of the direction for every text, as for the second list, and with 2 as much on the other side of it.
+//! Two means of few texts always differ. So half of the texts tell the direction, and the others tell how far apart the lists lie along it.
+
+use std::collections::BTreeMap;
+
+/// What was seen at each place of the texts of one list: its block, `mixer` or `ffn`, and a row for each text.
+#[derive(Default)]
+pub struct Seen {
+    pub all: BTreeMap<(usize, &'static str), Vec<Vec<f32>>>,
+}
+
+pub struct Contrast {
+    pub block: usize,
+    pub place: &'static str,
+    /// Of the length 1. It points from the second list to the first.
+    pub vector: Vec<f32>,
+    pub center: f32,
+    /// How far apart the two means lie along it.
+    pub gap: f32,
+    /// How far apart the means lie along it, against the length of the second one.
+    pub size: f64,
+    /// How far apart texts lie that didn't make the direction, in standard deviations.
+    pub apart: f64,
+}
+
+/// Places whose texts lie less far apart than this aren't worth a direction.
+pub const CLEAR_APART: f64 = 2.0;
+
+/// Fewer texts in a list say nothing.
+pub const FEWEST: usize = 8;
+
+fn mean(rows: &[&Vec<f32>]) -> Vec<f64> {
+    let mut sum = vec![0.0; rows[0].len()];
+    for row in rows { for (sum, &x) in sum.iter_mut().zip(row.iter()) { *sum += x as f64 / rows.len() as f64; } }
+    sum
+}
+
+fn length(own: &[f64]) -> f64 { own.iter().map(|x| x * x).sum::<f64>().sqrt() }
+
+fn along(row: &[f32], v: &[f64]) -> f64 { row.iter().zip(v).map(|(&x, v)| x as f64 * v).sum() }
+
+fn between(with: &[&Vec<f32>], without: &[&Vec<f32>]) -> Option<(Vec<f64>, f64)> {
+    let mut v: Vec<f64> = mean(with).iter().zip(mean(without)).map(|(a, b)| a - b).collect();
+    let long = length(&v);
+    if !(long > 0.0) || !long.is_finite() { return None; }
+    for x in &mut v { *x /= long; }
+    Some((v, long))
+}
+
+/// The distance of the two means along `v` in standard deviations, for texts that `v` wasn't made from.
+fn apart(with: &[&Vec<f32>], without: &[&Vec<f32>], v: &[f64]) -> f64 {
+    let own = |rows: &[&Vec<f32>]| {
+        let all: Vec<f64> = rows.iter().map(|row| along(row, v)).collect();
+        let mean = all.iter().sum::<f64>() / all.len() as f64;
+        (mean, all.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (all.len() - 1) as f64)
+    };
+    let ((a, wide), (b, other)) = (own(with), own(without));
+    (a - b) / (0.5 * (wide + other)).sqrt().max(f64::MIN_POSITIVE)
+}
+
+/// Every other text, so that a list in some order is split evenly.
+fn half(rows: &[Vec<f32>], odd: usize) -> Vec<&Vec<f32>> { rows.iter().skip(odd).step_by(2).collect() }
+
+/// The directions of all places that both lists have, each with at least `FEWEST` texts. Places without any difference are left out.
+pub fn contrast(with: &Seen, without: &Seen) -> Vec<Contrast> {
+    let mut out = Vec::new();
+    for (&(block, place), rows) in &with.all {
+        let Some(others) = without.all.get(&(block, place)) else { continue };
+        if rows.len() < FEWEST || others.len() < FEWEST { continue; }
+        // Each half is judged by the direction of the other one.
+        let mut worst = f64::INFINITY;
+        for odd in 0..2 {
+            let found = between(&half(rows, odd), &half(others, odd));
+            worst = worst.min(found.map_or(0.0, |(v, _)| apart(&half(rows, 1 - odd), &half(others, 1 - odd), &v)));
+        }
+        let (rows, others): (Vec<&Vec<f32>>, Vec<&Vec<f32>>) = (rows.iter().collect(), others.iter().collect());
+        let Some((v, long)) = between(&rows, &others) else { continue };
+        let normal = mean(&others);
+        let center: f64 = normal.iter().zip(&v).map(|(a, b)| a * b).sum();
+        out.push(Contrast { block, place, vector: v.iter().map(|&x| x as f32).collect(), center: center as f32, gap: long as f32, size: long / length(&normal).max(f64::MIN_POSITIVE), apart: worst });
+    }
+    out
+}
