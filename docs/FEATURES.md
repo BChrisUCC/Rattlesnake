@@ -355,7 +355,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 17.6 | Fine-tuning | MLX-LM, KTransformers, TextGen, AirLLM | Missing | 10 | Another kind of program |
 | 17.7 | New weights while running, for training | vLLM, SGLang | Doesn't fit |  | For training clusters |
 | 17.8 | Hooks that read or change inner states | vLLM, SGLang | Partly | 10 | Only directions (`--steer`), no code of the user |
-| 17.9 | Switching off refusals | Infernix | Missing | 10 |  |
+| 17.9 | Switching off refusals | Infernix | Partly | 10 | `--when-refused`: an answer that begins as a refusal is written again with directions or an adapter of the user. Not yet tried with a model |
 
 ## 18. Several models
 | Nr. | Feature | Seen in | Here | Group | Note |

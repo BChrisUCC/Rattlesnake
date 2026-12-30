@@ -51,6 +51,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/steer': return self.give(200, [dict(id=0, name='calm', path='/calm.gguf', scale=1), dict(id=1, name='b "2"', path='/b.gguf', scale=0)])
         if self.path == '/lora-adapters': return self.give(200, [dict(id=0, name='tale', path='/tale.gguf', scale=1), dict(id=1, name='rhyme', path='/rhyme.gguf', scale=0)])
+        if self.path == '/when-refused': return self.give(200, dict(when_refused='off'))
         if self.path == '/numbers': return self.give(200, dict(model='made-up', state='loading' if loads else 'ready'))
         self.give(*((200, dict(data=[dict(id='made-up')])) if self.headers.get('Authorization') in (None, 'Bearer right') else (401, dict(error=dict(message='wrong key')))))
     def do_POST(self):
@@ -123,6 +124,8 @@ code, seen, same = lines([(PROMPT, b'/steer\r'), (PROMPT, b'one\r'), (PROMPT, b'
 check('/steer', code == 0 and same and [own.get('steer') for own in bodies()] == [None, {'calm': 2, 'b "2"': 2}, {'calm': 0, 'b "2"': 2}] and all(x in seen for x in (b'calm is at 1, b "2" is off', b'calm is off, b "2" is at 2', b'there is no file nobody', b'from -1000 to 1000', b'is a number, or off')), (code, same, seen))
 code, seen, same = lines([(PROMPT, b'/lora rhyme 0.5\r'), (PROMPT, b'one\r'), (PROMPT, b'/lora off\r'), (PROMPT, b'two\r'), (PROMPT, b'\x04')])
 check('/lora', code == 0 and same and [own.get('lora') for own in bodies()] == [[dict(id=0, scale=1), dict(id=1, scale=.5)], [dict(id=0, scale=0), dict(id=1, scale=0)]] and b'tale is at 1, rhyme is at 0.5' in seen, (code, same, seen))
+code, seen, same = lines([(PROMPT, b'/when-refused\r'), (PROMPT, b'one\r'), (PROMPT, b'/when-refused steer:1\r'), (PROMPT, b'two\r'), (PROMPT, b'/when-refused\r'), (PROMPT, b'/when-refused off\r'), (PROMPT, b'three\r'), (PROMPT, b'\x04')])
+check('/when-refused', code == 0 and same and [own.get('when_refused') for own in bodies()] == [None, 'steer:1', 'off'] and b'stays as it is' in seen and seen.count(b'is written again with steer:1') == 2, (code, same, seen))
 # What the screen shows after changes in lines that wrap, against the text itself.
 for name, text, columns, high in (('a long line', 'abcdefghij' * 9, 20, 24), ('one that ends at the edge', 'x' * 38, 20, 24), ('wide characters', '\u6f22a' * 25, 21, 24), ('more than the screen has', ''.join(f'{i:03} ' for i in range(150)), 20, 8)):
     keys = [x.encode() for x in text] + [LEFT] * 30 + [b'-'] + [RIGHT] * 5 + [b'\x7f', b'\x1b[F', b'\r']

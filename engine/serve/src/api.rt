@@ -16,6 +16,7 @@ use crate::run::TextsAsk;
 use crate::limits::Wanted;
 use crate::responses::{as_chat, keeps, repeated};
 use crate::stored::{Keeps, Store};
+use crate::refusals::Retry;
 use crate::wishes::{check_continue, extra, keeps_thoughts, settings, unknown, wanted};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -183,6 +184,8 @@ pub struct Ask {
     pub wishes: Wishes,
     /// How much the directions and adapters count.
     pub setting: Setting,
+    /// With what an answer is written again that begins as a refusal.
+    pub when_refused: Vec<Retry>,
     /// Tool schema summaries for declared tools (non-empty enables tool-call output parsing).
     pub tool_specs: Vec<ToolSpec>,
     /// Whether the model may emit multiple tool calls in a single turn.
@@ -1123,6 +1126,13 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker, store: &Store) -> 
     if wanted.endless && shape.is_some() { return Err(String::from("`ignore_eos` doesn't go with a fixed shape, which has an end")); }
     let parts = strings(body, "response_fields")?;
     if !parts.is_empty() && streams { return Err(String::from("`response_fields` can't choose the parts of a stream")); }
+    let setting = crate::wishes::setting(body, speaker)?;
+    let when_refused = crate::wishes::when_refused(body, speaker, &setting)?;
+    if field(body, "when_refused").is_some() && !when_refused.is_empty() && (continues || scored.is_some()) {
+        return Err(String::from("`when_refused` doesn't go with an answer that is continued, and not with `prompt_logprobs`"));
+    }
+    // Such an answer has begun already, and a text of the older form is none.
+    let when_refused = if continues || scored.is_some() || form == Form::Completion { Vec::new() } else { when_refused };
     Ok(Ask {
         form,
         repeats,
@@ -1158,7 +1168,8 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker, store: &Store) -> 
         parts,
         keeps_stop: truth(body, "include_stop_str_in_output")?,
         wishes: keeping(body)?,
-        setting: crate::wishes::setting(body, speaker)?,
+        setting,
+        when_refused,
         tool_specs,
         allow_parallel,
         tool_choice,

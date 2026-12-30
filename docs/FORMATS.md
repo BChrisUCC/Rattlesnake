@@ -76,6 +76,7 @@ A GGUF file, version 3, with these entries. Anything else in it is refused, and 
 | `blk.N.mixer.direction`, `blk.N.ffn.direction` | F32, up to 64 rows as long as the model's inner state, each of the length 1. For what the attention or recurrent part of layer N writes, or its experts or feed-forward part |
 | `blk.N.PLACE.strength` | F32, a number for each row, 1 without it. The user's X is multiplied with it |
 | `blk.N.PLACE.center` | F32, a number for each row, 0 without it: how much of the direction stays when it is removed |
+| `blk.N.PLACE.gap` | F32, a number for each row, only from `--contrast`: how far beyond the center the prompts of its first list lie on average. `--refusal-signal` needs it, and it changes no result. Versions before 2026-12-30 refuse a file with it |
 
 What the part writes, `y`, becomes `y - X * strength * (y . v - center) * v`, for one row `v` after another. `rattlenode directions` and `--contrast` write such files.
 

@@ -13,6 +13,7 @@ use crate::output::{Output, Piece, ToolCall};
 use crate::line::{Next, events};
 use crate::stored::{Entry, MOST_BACKGROUND, Store, page};
 use crate::run::{End, Event, Job, Numbers, Scored, TextsAsk, Times, Work};
+use crate::refusals::WhenRefused;
 use crate::responses::Story;
 use crate::speaker::{Family, Speaker};
 use crate::watching::{Doing, Noted, Watch, experts};
@@ -512,6 +513,19 @@ fn connection(stream: &mut Client, shared: &Arc<Shared>, jobs: &Sender<Work>) ->
                     }
                     _ => refuse(405, "use GET or POST here"),
                 }
+            } else if path == "/when-refused" {
+                match method.as_str() {
+                    "GET" => (200, format!("{{\"when_refused\":{}}}", when_refused(shared))),
+                    "POST" if !is_json => refuse(415, "the Content-Type has to be application/json"),
+                    "POST" => {
+                        if !receive_body(stream, &mut bytes, &head) { return Ok(()); }
+                        match change_refused(shared, &bytes[head.body..head.body + head.length]) {
+                            Ok(()) => (200, String::from("{\"success\":true}")),
+                            Err(message) => refuse(400, &message),
+                        }
+                    }
+                    _ => refuse(405, "use GET or POST here"),
+                }
             } else if method != "GET" {
                 refuse(if matches!(path.as_str(), "/health" | "/metrics" | "/v1/models" | "/props" | "/slots" | "/" | "/page" | "/numbers" | "/experts" | "/openapi.json") { 405 } else { 404 }, "nothing here for this method")
             } else {
@@ -576,6 +590,22 @@ fn turn(shared: &Shared, kind: Kind, body: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// With what answers are written again that refuse, unless they say it themselves.
+fn when_refused(shared: &Shared) -> String {
+    let own = shared.speaker.refusals.now();
+    quoted(if own.is_empty() { "off" } else { &own })
+}
+
+/// Changes that from the next answer on: `{"when_refused": "steer:1"}`, or `off`.
+fn change_refused(shared: &Shared, body: &[u8]) -> Result<(), String> {
+    let body = json::parse(body).ok_or("the body isn't JSON")?;
+    let own = field(&body, "when_refused").and_then(string).ok_or("`when_refused` has to be a text such as steer:1, or off")?;
+    let own = own.trim();
+    if crate::refusals::retries(&shared.speaker, own, &shared.speaker.dials.now())?.is_empty() && !own.is_empty() && own != "off" { return Err(String::from("the files count like this already")); }
+    shared.speaker.refusals.set(own);
+    Ok(())
+}
+
 /// Facts about the server and the model, with llama.cpp's names.
 fn props(shared: &Shared) -> String {
     let speaker = &shared.speaker;
@@ -589,8 +619,8 @@ fn props(shared: &Shared) -> String {
         more.adaptive_target, more.adaptive_decay, more.mirostat, more.mirostat_tau, more.mirostat_eta,
     );
     format!(
-        "{{\"default_generation_settings\":{{\"n_ctx\":{},\"params\":{params}}},\"steer\":{},\"total_slots\":1,\"model_alias\":{},\"model_aliases\":[{}],\"architecture\":\"{}\",\"vocabulary\":{},\"modalities\":{{\"vision\":{},\"audio\":false}},\"thinking_can_be_off\":{},\"chat_template\":{},\"chat_template_caps\":{}}}",
-        speaker.context, dials(shared, Kind::Steer), quoted(&speaker.name), aliases.join(","),
+        "{{\"default_generation_settings\":{{\"n_ctx\":{},\"params\":{params}}},\"steer\":{},\"when_refused\":{},\"total_slots\":1,\"model_alias\":{},\"model_aliases\":[{}],\"architecture\":\"{}\",\"vocabulary\":{},\"modalities\":{{\"vision\":{},\"audio\":false}},\"thinking_can_be_off\":{},\"chat_template\":{},\"chat_template_caps\":{}}}",
+        speaker.context, dials(shared, Kind::Steer), when_refused(shared), quoted(&speaker.name), aliases.join(","),
         architecture(speaker),
         speaker.tokenizer.len(), speaker.eyes.is_some(), speaker.family == Family::Qwen4, quoted(&speaker.template), speaker.abilities(),
     )
@@ -657,6 +687,8 @@ fn metrics(numbers: &Arc<Mutex<Numbers>>) -> String {
     line("requests_failed_total", "counter", "Answers that failed", own.failed.to_string());
     line("bad_scores_total", "counter", "Tokens for which the model gave scores that aren't numbers. Should be 0", watch::bad_scores().to_string());
     line("known_texts_relieved_total", "counter", "Earlier texts that went since the computer was short of RAM", own.relieved.to_string());
+    line("refused_total", "counter", "Answers that began as a refusal and were written again", own.refused.to_string());
+    line("refused_still_total", "counter", "Answers that began as a refusal and went out, since no other strengths were left", own.refused_still.to_string());
     line("prompt_tokens_total", "counter", "Tokens read", own.read.to_string());
     line("prompt_tokens_known_total", "counter", "Tokens of prompts that were known from earlier texts", own.known.to_string());
     line("known_texts_bytes", "gauge", "RAM for what is known of earlier texts", own.kept_bytes.to_string());
@@ -1023,6 +1055,8 @@ impl Teller<'_> {
     fn more(&self) -> String {
         let own = self.figures();
         let mut out = format!(",\"waited_ms\":{:.3},\"thought_n\":{},\"thought_ms\":{:.3},\"context_n\":{}", own.waited * 1e3, own.thoughts, own.thinking * 1e3, own.context);
+        if self.times.refused > 0 { out.push_str(&format!(",\"refused_n\":{},\"refused_tokens\":{},\"refused_ms\":{:.3}", self.times.refused, self.times.thrown, self.times.lost * 1e3)); }
+        if self.times.refuses { out.push_str(",\"refuses\":true"); }
         if let Some(hits) = own.hits { out.push_str(&format!(",\"experts_on_cards\":{hits:.4}")); }
         if let Some(why) = own.why_slow() { out.push_str(&format!(",\"why_slow\":{}", quoted(&why))); }
         out
@@ -1467,6 +1501,7 @@ fn one(
     let job = Job {
         wishes: Wishes { stays: ask.follows.as_ref().map(|own| own.stays), ..ask.wishes }, setting: ask.setting.clone(), constraint, nudges: ask.nudges.clone(), chances: ask.chances.or(if competes { Some(0) } else { None }), drawn_chances: ask.drawn_chances,
         thought_settings: ask.thought_settings, extra: ask.extra.clone(), limits, seen: ask.seen.clone(), scored: if is_first { ask.scored } else { None }, tells: true,
+        when_refused: WhenRefused::new(&shared.speaker, ask.when_refused.clone()),
         ..Job::new(tokens.to_vec(), ask.settings, seed, most, ends, events)
     };
     running.writes.store(false, Ordering::Relaxed);
@@ -1480,12 +1515,14 @@ fn one(
         return Ok(None);
     }
     let calls = if teller.choice == 0 { teller.id.clone() } else { format!("{}_{}", teller.id, teller.choice) };
-    let mut output = Output::new(&shared.speaker, ask.stops.clone(), ask.thinking, ask.form != Form::Completion, ask.tool_specs.clone(), ask.allow_parallel, &calls);
-    if ask.continues {
-        output.continues();
-    }
-    output.keeps_stop = ask.keeps_stop;
-    output.skips = ask.wanted.begins.len();
+    let new_output = || {
+        let mut output = Output::new(&shared.speaker, ask.stops.clone(), ask.thinking, ask.form != Form::Completion, ask.tool_specs.clone(), ask.allow_parallel, &calls);
+        if ask.continues { output.continues(); }
+        output.keeps_stop = ask.keeps_stop;
+        output.skips = ask.wanted.begins.len();
+        output
+    };
+    let mut output = new_output();
     // Some models begin each text with a mark of their own, which the client didn't write.
     let marks = tokens.first().is_some_and(|&first| shared.speaker.tokenizer.is_control(first)) as usize;
     let prompt = if ask.echoes { text_of(&shared.speaker, &tokens[marks..], &ask.wanted.begins) } else { String::new() };
@@ -1493,12 +1530,14 @@ fn one(
     let (mut worth, mut own_tokens, mut begun) = (0.0f64, Vec::new(), Instant::now());
     let (mut thoughts, mut said) = (0, String::new());
     let (mut written, mut pieces, mut end, mut saw_tool_call) = (0, Vec::new(), End::Full, false);
-    let mut chances = ask.chances.map(|_| Chances { speaker: &shared.speaker, form: ask.form, waiting: VecDeque::new(), came: prompt.len(), given: prompt.len() + ask.wanted.begins.len(), ready: Vec::new() });
-    let mut thought_chances = ask.chances.filter(|_| ask.thought_chances).map(|_| Chances { speaker: &shared.speaker, form: ask.form, waiting: VecDeque::new(), came: 0, given: 0, ready: Vec::new() });
+    let new_chances = || ask.chances.map(|_| Chances { speaker: &shared.speaker, form: ask.form, waiting: VecDeque::new(), came: prompt.len(), given: prompt.len() + ask.wanted.begins.len(), ready: Vec::new() });
+    let new_thought_chances = || ask.chances.filter(|_| ask.thought_chances).map(|_| Chances { speaker: &shared.speaker, form: ask.form, waiting: VecDeque::new(), came: 0, given: 0, ready: Vec::new() });
+    let (mut chances, mut thought_chances) = (new_chances(), new_thought_chances());
     let (mut looked, mut spoke, mut is_timed) = (Instant::now(), Instant::now(), false);
     // The times of the answers before this one.
     let earlier = teller.times;
     let before_thoughts = teller.figures.thinking;
+    let (thoughts_before, known_before, noted_before) = (teller.figures.thoughts, teller.known, teller.noted.as_ref().map_or(0, |noted| noted.known));
     loop {
         let next = heard.next_within(Duration::from_millis(LOOKS));
         if looked.elapsed() >= Duration::from_millis(LOOKS) {
@@ -1592,11 +1631,31 @@ fn one(
                 }
                 output.push(token)
             }
+            Event::Again(name) => {
+                // Only thoughts can have gone out before. The numbers begin anew too, and `Times` has those of the tries before.
+                (output, chances, thought_chances) = (new_output(), new_chances(), new_thought_chances());
+                (written, thoughts, worth, counted) = (0, 0, 0.0, 0);
+                own_tokens.clear();
+                said.clear();
+                pieces.clear();
+                teller.times = earlier;
+                teller.known = known_before;
+                (teller.figures.thoughts, teller.figures.thinking) = (thoughts_before, before_thoughts);
+                (teller.counted.tokens, teller.counted.since) = (0, None);
+                if let Some(noted) = &mut teller.noted {
+                    noted.known = noted_before;
+                    if let Some((tokens, _)) = noted.answers.last_mut() { tokens.clear(); }
+                }
+                running.written.store(0, Ordering::Relaxed);
+                running.writes.store(false, Ordering::Relaxed);
+                if ask.streams || ask.form == Form::Responses { vec![Piece::Thought(format!("\n\n(This answer began as a refusal, so it is written again with {name}.)\n\n"))] } else { continue }
+            }
             Event::End(how, times) => {
                 end = how;
                 if let Some(noted) = &mut teller.noted { noted.ended(times.reading, times.writing); }
                 teller.times = Times { reading: teller.times.reading + times.reading, written: earlier.written + times.written, writing: earlier.writing + times.writing,
-                    drafted: teller.times.drafted + times.drafted, accepted: teller.times.accepted + times.accepted, hits: times.hits, usual_hits: times.usual_hits, swapped: times.swapped, ..teller.times };
+                    drafted: teller.times.drafted + times.drafted, accepted: teller.times.accepted + times.accepted, hits: times.hits, usual_hits: times.usual_hits, swapped: times.swapped,
+                    refused: earlier.refused + times.refused, thrown: earlier.thrown + times.thrown, lost: earlier.lost + times.lost, refuses: times.refuses, ..teller.times };
                 is_timed = true;
                 teller.counted.since = None;
                 let mut last = Vec::new();

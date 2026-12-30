@@ -7,11 +7,12 @@ use crate::speaker::Speaker;
 use json::Value;
 use sampling::{Extra, Filter, Settings};
 use std::time::Duration;
+use crate::refusals::{Retry, retries};
 use steer::{Kind, Setting};
 
 /// Fields that are read here, for the forms that have a conversation.
 const ASKED: &str = " messages system tools tool_choice parallel_tool_calls reasoning_effort thinking thinking_token_budget thinking_budget_tokens enable_thinking \
-    preserve_thinking close_thoughts note_repeats chat_template_kwargs thinking_sampling thinking_logprobs \
+    when_refused preserve_thinking close_thoughts note_repeats chat_template_kwargs thinking_sampling thinking_logprobs \
     continue_final_message add_generation_prompt ";
 /// And for all forms.
 const READ: &str = " model n temperature top_k top_p min_p repetition_penalty repeat_penalty presence_penalty frequency_penalty logit_bias logprobs top_logprobs seed stream \
@@ -79,6 +80,17 @@ pub fn setting(body: &Value, speaker: &Speaker) -> Result<Setting, String> {
     // As in llama.cpp, an empty list is as none.
     if let Some(own) = field(body, "lora").filter(|own| own.list().is_none_or(|all| !all.is_empty())) { adapted(own, speaker, &mut strengths).map_err(|error| format!("`lora`: {error}"))?; }
     Ok(speaker.dials.setting(strengths))
+}
+
+/// With what the answer is written again if it refuses. `setting` is how the files count for it at first, and what the request doesn't say is as for all.
+pub fn when_refused(body: &Value, speaker: &Speaker, setting: &Setting) -> Result<Vec<Retry>, String> {
+    match field(body, "when_refused") {
+        None => retries(speaker, &speaker.refusals.now(), &setting.strengths),
+        Some(own) => {
+            let own = string(own).ok_or("`when_refused` has to be a text such as steer:1, or off")?;
+            retries(speaker, &own, &setting.strengths).map_err(|error| format!("`when_refused`: {error}"))
+        }
+    }
 }
 
 /// How much adapters count, in llama.cpp's form: `[{"id": 0, "scale": 0.5}]`. Those that aren't in the list are off, and so is one without a scale.

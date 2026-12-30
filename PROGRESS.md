@@ -125,6 +125,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-28 | NVFP4, and Tensor Cores for Q6_K experts | **Done**, merged into `main` 2026-12-28 | Muse Glimmer in NVFP4 writes 23.5 tok/s (`UD-Q4_K_XL` 25.2) and passes the accuracy check. A Qwen4 file with Q6_K experts reads about 4% faster |
 | 2026-12-29 | Speed review groups `G1`–`G6` | **Done**, merged locally into `main` (`5d2dfed`, not pushed) | NemoChonk 8k prefill `529.4 → 620.0 tok/s` (+17.1%, TTFT `15.11 → 12.90 s`), Qwen4 8k `851.0 tok/s` (top-1 `99.7190%`), Muse `UD-Q4_K_XL` 8k `279.9 → 291.5 tok/s` (+4.1%), decode `52.4 → 53.7 tok/s`; 9 `RATTLE_*` switches, 95/95 FFI |
 | 2026-12-30 | Directions (`--steer`), three ways to find them, and LoRA adapters (`--lora`), routed experts included, all changed while the model runs | **Done, not merged**, branch `steer-lora-2026-12-30` | Checked on both cards and with seven published adapters |
+| 2026-12-30 | Answers that refuse are written again with other directions or adapters (`--when-refused`) | **Built, not merged**, branch `refusal-switch-2026-12-30` | Checked without a card, with a model that only pretends |
 
 ## Open issues / blockers (2026-12-29)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -148,7 +149,7 @@ On 2026-12-28 followed the first release with its page, settings and downloads (
 
 **Not merged:** `graphs-2026-12-25` and `fill-2026-12-25`, which gained almost nothing (`docs/SPEEDUPS.md`, 62 and 63). `ahead-2026-12-26`, `runlist-2026-12-25` and `release-plan-2026-12-27` only hold older versions of files that are in `main`.
 
-**Not merged:** `steer-lora-2026-12-30` (directions and LoRA adapters), checked on the cards on 2026-12-30.
+**Not merged:** `steer-lora-2026-12-30` (directions and LoRA adapters), checked on the cards on 2026-12-30. `refusal-switch-2026-12-30` stands on it (answers that refuse); its checks on the cards are open.
 
 **No result in this log yet:**
 - `BOTH=0 tools/check_lending.py PROGRAM MUSE DFLASH`: a text past the real limit of Muse Glimmer's drafter (about 20 minutes).
@@ -1376,3 +1377,12 @@ Branch `steer-lora-2026-12-30`, not merged and not pushed. The owner chose the a
   On Qwen4 the two programs already differ at near ties with nothing on (93.5% the same top token, while the official code agrees with ours in 99.72%), so 0.58 and 0.48 there say little.
 - **Open:** a Qwen4 text of over about 700 tokens can vary by up to 0.5 in a token's score, depending on how it was split when it was read. The program before this branch does the same. The cause wasn't looked for.
 - **Not checked:** nokeepai's adapter on the model it was made for, `--lora` together with `--steer` on the cards for speed, and drafting with an adapter on.
+
+### Answers that refuse are written again (2026-12-30)
+Asked for by the owner. Branch `refusal-switch-2026-12-30` from `steer-lora-2026-12-30` (`a3b6469`), not merged and not pushed.
+- **What it does:** `--when-refused steer:1,lora:1`, `/when-refused`, `when_refused` in a request, `GET`/`POST /when-refused`, and the settings page. If an answer begins as a refusal, the model goes back to the end of the prompt and writes thoughts and answer again with other strengths, at most twice. Off by default.
+- **Where:** `engine/serve/src/refusals.rt` has the list of openings (`refusals.txt`) and `Gate`, which holds back up to 32 tokens after the thoughts. In `run.rt`, `answer` makes the tries and `attempt` is what `answer` was. A refusal ends a try like any other end, so the drafts' ways back are the same. Constraint, limits and penalties are copied before the first token and put back for each try.
+- **Full or fast:** by default the prompt is read again with the new strengths, and the marks of remembered texts keep both apart. `fast` keeps the prompt as it was read, and after the answer `Memory::go_back` forgets everything behind the prompt. Full stays the default until the cards show that fast works as well.
+- **Second signal:** `--contrast` also writes `gap` now, how far apart its two lists lie. With `--refusal-signal FILE`, the prompt's last token is read by itself and compared with these directions (`engine/steer/src/feel.rt`). The middle one of all places decides about openings that can also begin an honest answer. Without a file, words such as "illegal" decide.
+- **Checks passed, all without a card:** `tests/serve:refused` with the vocabularies of Qwen4 and NemoChonk: off, full, fast, two tries, nothing left, short and doubtful refusals, each with and without drafts. The pretended model stops the test if a token is read behind others of wrong strengths, also for the chat's next message. `tests/serve:beside`, `tools/check_steer.py`, `tools/check_terminal.py` without a model, `tools/check_openapi.py`, and the proofs of the program.
+- **Not checked yet, since the cards weren't free:** that off gives the same tokens and speed on the models, how many refusals are noticed and how many normal answers are taken for one, fast against full, the second signal on a model, and streams of a real server.

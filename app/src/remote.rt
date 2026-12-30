@@ -1,6 +1,6 @@
 //! `rattlenode chat`: a conversation with a server that runs already on this computer. It loads no model.
 
-use crate::talk::{Partner, Screen, Told, safe, talk};
+use crate::talk::{Partner, STILL, Screen, Told, safe, talk};
 use aids::{Server, at, count_at, float_at, message_of, text_at};
 use figures::Figures;
 use json::Value;
@@ -94,7 +94,7 @@ impl Partner for Remote {
             true
         };
         let (mut fault, mut is_whole, mut is_full) = (None, false, false);
-        let mut told = None;
+        let (mut told, mut refuses) = (None, false);
         let is_later = !self.turns.is_empty();
         let done = self.server.stream("/v1/chat/completions", &self.body(question, &images), Duration::from_secs(PATIENCE), &mut waits, &mut |event| {
             if event.text() == Some(b"[DONE]") {
@@ -107,7 +107,7 @@ impl Partner for Remote {
                 let count = |name: &str| count_at(own, &[name]).unwrap_or(0) as usize;
                 screen.borrow_mut().reads(count("processed"), count("cache"), count("total"), count("time_ms") as f64 / 1e3);
             }
-            if let Some(own) = at(&event, &["timings"]) { told = Some((figures_of(own, is_later), text_at(own, &["why_slow"]))); }
+            if let Some(own) = at(&event, &["timings"]) { refuses = matches!(at(own, &["refuses"]), Some(json::Value::Bool(true))); told = Some((figures_of(own, is_later), text_at(own, &["why_slow"]))); }
             for (name, is_thought) in [("reasoning_content", true), ("content", false)] {
                 let Some(part) = text_at(&event, &["choices", "0", "delta", name]).filter(|part| !part.is_empty()) else { continue };
                 first.get_or_insert_with(|| begun.elapsed().as_secs_f64());
@@ -135,6 +135,7 @@ impl Partner for Remote {
             self.images = images;
             return None;
         }
+        if refuses { eprintln!("{STILL}"); }
         if is_full { eprintln!("(stopped after the most tokens, see -n)"); }
         if ends { eprintln!("(stopped)"); }
         if !ends || screen.has_any { self.turns.push(Turn { question: String::from(question), images, thoughts, text }); } else { self.images = images; }
@@ -199,6 +200,21 @@ impl Partner for Remote {
             } }
         }
         Ok(all)
+    }
+
+    /// Each request of this chat brings its own, as above.
+    #[unconfined]
+    fn when_refused(&mut self, change: Option<&str>) -> Result<String, String> {
+        if let Some(own) = change {
+            self.put("when_refused", serve::quoted(own));
+            return Ok(String::from(own));
+        }
+        if let Some((_, own)) = self.fields.iter().find(|own| own.0 == "when_refused") { return Ok(json::parse(own.as_bytes()).as_ref().and_then(serve::string).unwrap_or_default()); }
+        match self.server.ask("/when-refused", None, Duration::from_secs(5)) {
+            Ok((200, own)) => Ok(text_at(&own, &["when_refused"]).unwrap_or_default()),
+            Ok(_) => Err(String::from("this server has nothing for that")),
+            Err(error) => Err(error),
+        }
     }
 
     fn system(&mut self, text: Option<&str>) { self.system = text.map(String::from); }

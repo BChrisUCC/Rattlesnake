@@ -83,6 +83,7 @@ bazel-bin/tests/serve/tools                      # tool-call parser + json::pars
 bazel-bin/tests/serve/calls ALL_SHARDS_OF_A_MODEL   # whether a model can write its tool calls in its own tokens while they are held to a form. Reads the vocabulary only
 bazel-bin/tests/serve/lookup                     # drafts from the text (`engine/serve/src/lookup.rt`) against a plain search of the whole text, and that they follow a changed name
 RATTLE_AHEAD=log bazel-bin/tests/serve/ahead ALL_SHARDS_OF_QWEN4   # whether what is read ahead is how the next prompt begins. Reads the vocabulary only
+bazel-bin/tests/serve/refused ALL_SHARDS_OF_QWEN4   # answers that refuse are noticed and written again, with a model that only pretends. Reads the vocabulary only
 bazel-bin/tests/serve/lookup MODEL.gguf OLD NEW [OLD NEW]...   # how many drafted tokens would be right while a model writes the file NEW after reading OLD. Reads the vocabulary only
 CUDA_VISIBLE_DEVICES= bazel-bin/tests/serve/beside  # /v1/embeddings, /api/embed and /v1/rerank of a running server, with models that only pretend
 PY=ref/.venv/bin/python

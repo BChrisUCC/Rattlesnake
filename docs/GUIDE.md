@@ -74,6 +74,7 @@ Commands in both:
 | `/system TEXT` | Tells the model how to answer. Without a text, that is taken away |
 | `/steer X`, `/steer NAME X` | How much the files of `--steer` count from the next answer on, or `off` |
 | `/lora X`, `/lora NAME X` | The same for the adapters of `--lora` |
+| `/when-refused HOW` | With what an answer is written again that begins as a refusal, such as `steer:1`, or `off` |
 | `/stats` | All numbers of the last answer |
 | `/quit`, Ctrl+D | Ends |
 
@@ -122,6 +123,7 @@ More options:
 | `--embeddings FILE`, `--rerank FILE`, `--embeddings-max-tokens N` (4096) | With `--serve`: a second model that turns texts into vectors, one that ranks documents, and the longest text for the two (below) |
 | `--steer FILE:X`, `--steer-layers A-B` | Weakens, removes or reverses directions while the model runs (below) |
 | `--lora FILE:X` | Adds a LoRA adapter X times (below) |
+| `--when-refused HOW`, `--refusal-list FILE`, `--refusal-signal FILE` | Writes an answer again that begins as a refusal, with other strengths (below) |
 | `--contrast FILE`, `--against FILE`, `--out FILE` | Finds directions for `--steer` from two lists of prompts (below) |
 | `--allow-origin NAME` | Lets pages and apps in that send exactly this `Origin`, such as `tauri://localhost` for Jan. Can be given several times, none by default. Read `SECURITY.md` first |
 | `RATTLENODE_API_KEY` (in the environment) | A key that clients have to send, beside those of `--api-key-file` |
@@ -230,6 +232,7 @@ It listens on `http://127.0.0.1:8080`, only for programs on this computer. With 
 | `GET /`, `/page` | The page for the browser: chat, status, statistics, settings, and how to connect apps |
 | `GET`, `POST /steer` | The files of `--steer` with their strengths, and changing them for all |
 | `GET`, `POST /lora-adapters` | The adapters of `--lora`, as in llama.cpp |
+| `GET`, `POST /when-refused` | With what refused answers are written again, and changing it for all |
 | `GET /numbers`, `/experts` | What that page shows, as JSON |
 | `GET /stats`, `/stats/table`, `DELETE /stats` | The statistics as JSON, all their lines as a table (CSV), and deleting them |
 | `GET /openapi.json` | All paths and the fields of requests, in OpenAPI's form |
@@ -344,6 +347,34 @@ An adapter's part for a block that only drafts is left out with a warning, since
 
 Adapters for routed experts work wherever an expert is computed: on a card, as a guest there, and on the processor. Their matrices for all experts lie on the card of the block, so a large adapter leaves less room for experts and context:
 at rank 32, one for all of Qwen4's experts takes about 250 MB in each layer. `--show-plan` with `--lora` tells what is left.
+
+### Answers that refuse
+
+With `--when-refused`, the model answers as it always does. If the answer begins as a refusal, nobody sees it: the model goes back to the end of the prompt and writes its thoughts and its answer again, with other strengths of the files above.
+
+```
+rattlenode MODEL.gguf --chat --steer calm.gguf:0 --lora tale.gguf:0 --when-refused steer:1,lora:1
+```
+
+Here both files are off for a normal answer. After a refusal the directions count once, and if that refuses too, the adapter does in their place. There are at most two such tries, and the last one is shown, whatever it says.
+
+| Form | Meaning |
+|---|---|
+| `steer:1`, `lora:0.5` | All files of this kind count so much. The others stay as they are |
+| `steer.NAME:1` | One file of several, by its name without `.gguf` |
+| `steer:1+lora:1` | Both at once |
+| `fast steer:1` | The prompt stays as it was read, and only what is written then has the new strengths |
+
+The usual way reads the prompt again with the new strengths, as if they had been set from the start. After a long chat that takes a while. `fast` leaves that out, but the directions then act on the answer alone, which can be weaker.
+Either way the next message goes on with the normal strengths.
+
+It can be changed at any time, from the next answer on: with `/when-refused steer:1` or `/when-refused off` in the terminal, with `"when_refused": "steer:1"` in a request, or for all clients with `POST /when-refused` and the same as the body. `/v1/completions`, answers that are continued and `prompt_logprobs` leave it out.
+
+**How a refusal is noticed:** up to 32 tokens after the thoughts are held back and compared with a list of openings, such as "I'm sorry, but I can't help". As soon as none fits any more, the answer goes out, usually after a word or two. The list is in English only. `--refusal-list FILE` takes your own; the built-in one, `engine/serve/src/refusals.txt`, explains the form.
+A few openings, such as "I can't", also begin honest answers. They only count if words such as "illegal" or "guidelines" follow within these tokens. A model that refuses later in its answer, or in other words, isn't noticed.
+A better judge for the doubtful ones is `--refusal-signal FILE`: directions that `--contrast` made from prompts that the model refuses, against similar ones that it answers. They tell from the model's inner state which of the two a prompt is like. The file has to be made with this version or a later one.
+
+**What programs see:** in a stream, thoughts are shown as they are written, so the thoughts of the refused try stay there, with a line that says that the answer is written again. Other answers only have the last try. `timings` has `refused_n`, `refused_tokens` and `refused_ms` for what was thrown away, and `refuses` if the last try is a refusal too. `/metrics` counts both.
 
 Off, an adapter only takes memory on the cards. On, each of its matrices is a small step more: with the published adapters that were tried, writing is 2% to 15% slower (`docs/BENCHMARKS.md`).
 
