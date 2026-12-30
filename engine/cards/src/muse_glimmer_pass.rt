@@ -7,7 +7,7 @@
 use crate::arrange::SPARE;
 use crate::block::{CardError, Short, put};
 use crate::engine::{Counts, Engine, Frame, Place, Span, Split};
-use crate::steers::{Steers, act_on, put_on_cards};
+use crate::steers::{act_learned, Steers, act_on, put_on_cards};
 use crate::weight::{Weight, all_taken, put_adapters};
 /// See `Engine::costs`.
 const COSTS: [f32; 9] = [1.31, 1.56, 1.9, 2.45, 2.9, 3.4, 3.9, 4.4, 4.9];
@@ -757,6 +757,8 @@ pub struct MuseGlimmer {
     at: usize,
     /// For the blocks on the processor. Those on the cards have their own.
     directions: Vec<Arc<Directions>>,
+    /// Those that came while the model ran, with their number.
+    learned: Vec<(usize, Arc<Directions>)>,
     adapters: Vec<Arc<Adapter>>,
     strengths: Vec<f32>,
 }
@@ -1129,6 +1131,7 @@ impl MuseGlimmer {
                     let t2 = Instant::now();
                     if trace.watches() { trace.see(0, number, "mixer/out", &y); }
                     act_on(&self.directions, &self.strengths, number, At::Mixer, &mut y);
+                    act_learned(&self.learned, &self.strengths, number, At::Mixer, &mut y);
                     apply_post_norm_residual(&mut self.room.found, &mut y, &cb.post_attention_norm, hidden, POST_NORM_EPS);
                     let ffn_in = apply_pre_norm(&self.room.found, &cb.ffn_norm, hidden, self.config.epsilon);
                     let t3 = Instant::now();
@@ -1138,8 +1141,10 @@ impl MuseGlimmer {
                     let t4 = Instant::now();
                     if trace.watches() { trace.see(0, number, "ffn/out", &ffn_out); }
                     act_on(&self.directions, &self.strengths, number, At::Ffn, &mut ffn_out);
+                    act_learned(&self.learned, &self.strengths, number, At::Ffn, &mut ffn_out);
                     apply_post_norm_residual(&mut self.room.found, &mut ffn_out, &cb.post_ffw_norm, hidden, POST_NORM_EPS);
                     act_on(&self.directions, &self.strengths, number, At::State, &mut self.room.found);
+                    act_learned(&self.learned, &self.strengths, number, At::State, &mut self.room.found);
                     let t5 = Instant::now();
                     if prof {
                         times.cpu_norm += ((t1 - t0) + (t3 - t2) + (t5 - t4)).as_secs_f64() * 1e3;
@@ -1860,6 +1865,7 @@ impl Engine for MuseGlimmer {
                 early,
                 at: 0,
                 directions: Vec::new(),
+                learned: Vec::new(),
                 adapters: Vec::new(),
                 strengths: Vec::new(),
             },
@@ -2066,14 +2072,14 @@ impl Engine for MuseGlimmer {
     #[unconfined]
     fn attach(&mut self, directions: Vec<Arc<Directions>>, adapters: Vec<Arc<Adapter>>) -> Result<Vec<String>, CardError> {
         let blocks = self.config.blocks;
-        let made = put_on_cards(&directions, blocks, |block| self.places.get(block).map(|place| place.device).filter(|&device| device >= 0))?;
+        let made = put_on_cards(&directions, 0, blocks, |block| self.places.get(block).map(|place| place.device).filter(|&device| device >= 0))?;
         for (block, own) in self.blocks.iter_mut().zip(made) {
             if let PlacedBlock::Gpu(block) = block { block.steers = own; }
         }
         // A guest is a second copy of a block, on another card or beside the processor's.
         if let Some(guests) = &mut self.guests {
             let (device, numbers): (i32, Vec<usize>) = (guests.device, guests.guests.iter().map(|guest| guest.number).collect());
-            let mut made = put_on_cards(&directions, blocks, |block| if numbers.contains(&block) { Some(device) } else { None })?;
+            let mut made = put_on_cards(&directions, 0, blocks, |block| if numbers.contains(&block) { Some(device) } else { None })?;
             for guest in &mut guests.guests { guest.block.steers = std::mem::take(&mut made[guest.number]); }
         }
         let mut taken = put_adapters(&mut self.weights(), &adapters, directions.len())?;
@@ -2092,6 +2098,24 @@ impl Engine for MuseGlimmer {
         self.strengths = vec![0.0; directions.len() + adapters.len()];
         (self.directions, self.adapters) = (directions, adapters);
         Ok(notes)
+    }
+
+    #[unconfined]
+    fn learn(&mut self, directions: &Arc<Directions>, number: usize) -> Result<(), CardError> {
+        let (blocks, files) = (self.config.blocks, std::slice::from_ref(directions));
+        let made = put_on_cards(files, number, blocks, |block| self.places.get(block).map(|place| place.device).filter(|&device| device >= 0))?;
+        let mut others = Vec::new();
+        if let Some(guests) = &self.guests {
+            let numbers: Vec<usize> = guests.guests.iter().map(|guest| guest.number).collect();
+            others = put_on_cards(files, number, blocks, |block| if numbers.contains(&block) { Some(guests.device) } else { None })?;
+        }
+        for (block, own) in self.blocks.iter_mut().zip(made) {
+            if let PlacedBlock::Gpu(block) = block { block.steers.renew(number, own); }
+        }
+        for guest in self.guests.iter_mut().flat_map(|guests| &mut guests.guests) { guest.block.steers.renew(number, std::mem::take(&mut others[guest.number])); }
+        self.learned.retain(|own| own.0 != number);
+        self.learned.push((number, directions.clone()));
+        Ok(())
     }
 
     fn steer(&mut self, strengths: &[f32]) {
