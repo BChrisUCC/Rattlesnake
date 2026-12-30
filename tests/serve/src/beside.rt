@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use steer::{Dial, Dials, Kind};
 
 const MOST: usize = 10;
 const END: u32 = 999;
@@ -105,6 +106,8 @@ fn start(has_models: bool, keys: Vec<String>, origins: &[&str]) -> u16 {
         speaker.ranks = Some(Arc::new(Mutex::new(Box::new(Digits))));
         (speaker.embeds_name, speaker.ranks_name) = (String::from("letters"), String::from("digits"));
     }
+    let dial = |name: &str, path: &str, strength: f32| (Dial { kind: Kind::Steer, name: String::from(name), path: String::from(path), digest: [strength as u8; 32] }, strength);
+    speaker.dials = Arc::new(Dials::new(vec![dial("a", "/a.gguf", 1.0), dial("b \"2\"", "/b.gguf", 0.0)]).unwrap());
     let origins = origins.iter().map(|own| String::from(*own)).collect();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -190,6 +193,34 @@ fn continued() {
     // The text ends inside the answer, with its last space.
     let made = good(port, "/apply-template", &talk(",{\"role\":\"assistant\",\"content\":\"One, two, \"}", both));
     if !at(&made, "prompt").text().unwrap().ends_with(b"One, two, ") { fail(&format!("a continued answer ends with {}", shown(at(&made, "prompt")))); }
+}
+
+/// Strengths of directions: the standing ones and those of a request, which leave the others as they are.
+fn steered() {
+    let port = start(false, Vec::new(), &[]);
+    let shows = |want: &str| {
+        let (status, told) = send(port, "GET", "/steer", "", "");
+        if status != 200 { fail(&format!("/steer: {status} {told}")); }
+        let own = json::parse(told.as_bytes()).unwrap_or_else(|| fail(&format!("/steer isn't JSON: {told}")));
+        let scales: Vec<String> = own.list().unwrap().iter().map(|own| shown(at(own, "scale"))).collect();
+        if scales.join(" ") != want { fail(&format!("/steer: got {told}, want {want}")); }
+        let props = json::parse(send(port, "GET", "/props", "", "").1.as_bytes()).unwrap_or_else(|| fail("/props isn't JSON"));
+        if shown(at(&props, "steer")) != shown(&own) { fail("/props has other strengths"); }
+    };
+    shows("1 0");
+    good(port, "/steer", "{\"b \\\"2\\\"\":-1.5}");
+    shows("1 -1.5");
+    good(port, "/steer", "2");
+    shows("2 2");
+    for (body, word) in [("{\"c\":1}", "only a, b"), ("{\"a\":\"1\"}", "a number"), ("[1]", "a number"), ("1e4", "from -1000"), ("{\"b \\\"2\\\"\":0,\"a\":1e999}", "from -1000"), ("", "JSON")] {
+        refused(port, "/steer", body, 400, word);
+    }
+    shows("2 2");
+    // Nobody writes answers here, so only what is wrong can be asked. A chat's format alone is too long for this server.
+    for (steer, word) in [("{\"c\":1}", "`steer`: there is no file c"), ("true", "`steer`: it has to be"), ("5000", "`steer`: a strength")] {
+        refused(port, "/v1/completions", &format!("{{\"prompt\":\"hi\",\"steer\":{steer}}}"), 400, word);
+    }
+    shows("2 2");
 }
 
 /// The template and the abilities in /props. This format is Qwen4's own, which has three levels of thinking.
@@ -411,6 +442,7 @@ fn main() {
     if json::parse(models.as_bytes()).and_then(|own| at(&own, "data").list().map(|own| own.len())) != Some(1) { fail(&format!("a server without further models lists {models}")); }
     continued();
     described();
+    steered();
     origins();
     println!("ok: embeddings and reranking, continued answers, /props and allowed origins");
 }

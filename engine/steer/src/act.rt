@@ -1,0 +1,49 @@
+#![dialect(Rust)]
+//! The steps on the processor, and the mark of a setting.
+
+use crate::directions::How;
+use reuse::sha256;
+use std::simd::StdFloat;
+use std::simd::prelude::*;
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut sum = f32x8::splat(0.0);
+    let wide = a.len() / 8 * 8;
+    for (a, b) in a[..wide].chunks_exact(8).zip(b[..wide].chunks_exact(8)) { sum = f32x8::from_slice(a).mul_add(f32x8::from_slice(b), sum); }
+    let mut all = sum.reduce_sum();
+    for (a, b) in a[wide..].iter().zip(&b[wide..]) { all += a * b; }
+    all
+}
+
+fn add(y: &mut [f32], v: &[f32], by: f32) {
+    let (wide, all) = (y.len() / 8 * 8, f32x8::splat(by));
+    for (y, v) in y[..wide].chunks_exact_mut(8).zip(v[..wide].chunks_exact(8)) { f32x8::from_slice(v).mul_add(all, f32x8::from_slice(y)).copy_to_slice(y); }
+    for (y, v) in y[wide..].iter_mut().zip(&v[wide..]) { *y += v * by; }
+}
+
+/// What the kernel `steer` does, for each row of `y`. Strength 0 leaves every bit as it is.
+pub fn act(how: How, strength: f32, vector: &[f32], y: &mut [f32]) {
+    if strength == 0.0 { return; }
+    assert!(!vector.is_empty() && y.len() % vector.len() == 0);
+    for row in y.chunks_exact_mut(vector.len()) {
+        let by = match how {
+            How::Along { center } => -strength * (dot(row, vector) - center),
+            How::Add => strength,
+        };
+        add(row, vector, by);
+    }
+}
+
+/// What tells texts apart that were read under different settings: each file's digest and its strength, in their order. None if all are off, so that
+/// such texts are the same as those of a program without any files.
+#[unconfined]
+pub fn mark(settings: &[([u8; 32], f32)]) -> Option<[u8; 32]> {
+    let mut bytes = b"rattlenode setting 1\n".to_vec();
+    let start = bytes.len();
+    for (digest, strength) in settings {
+        if *strength == 0.0 { continue; }
+        bytes.extend_from_slice(digest);
+        bytes.extend_from_slice(&strength.to_le_bytes());
+    }
+    if bytes.len() == start { None } else { Some(sha256(&bytes)) }
+}

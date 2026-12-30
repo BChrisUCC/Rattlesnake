@@ -153,6 +153,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | The log, the report of a crash, the live page and the description of the server | `watch` (C code in `watch/shim` writes the report, sets the terminal for a chat's line editor, asks another server to end, and starts the program again) |
 | Several models behind one port, one loaded at a time | `router` (C code in `router/shim` starts their programs) |
 | Pictures: reading PNG and JPEG and resizing, and the model's picture part | `pictures`, `sight` |
+| Directions that are weakened, removed or reversed while a model runs, and how much each counts | `steer` |
 | Texts as vectors and ranking of documents, with models of their own | `embed` |
 | Chat templates from a model's file or an own file (`--chat-template`) | `template` |
 | The commands for daily use, such as `doctor` and `check`, and the logic of a chat's line editor | `aids` |

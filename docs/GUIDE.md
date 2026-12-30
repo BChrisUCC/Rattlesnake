@@ -72,6 +72,7 @@ Commands in both:
 | `/think LEVEL` | `off`, `low`, `medium`, `high` or `max` |
 | `/set NAME VALUE` | A setting for the next answers, such as `/set temp 0.7` or `/set max-tokens 4000`, with the names of the options |
 | `/system TEXT` | Tells the model how to answer. Without a text, that is taken away |
+| `/steer X`, `/steer NAME X` | How much the files of `--steer` count from the next answer on, or `off` |
 | `/stats` | All numbers of the last answer |
 | `/quit`, Ctrl+D | Ends |
 
@@ -118,6 +119,7 @@ More options:
 | `--mmproj FILE`, `--mmproj-device auto\|cpu\|N`, `--image-max-tokens N` (576), `--image FILE` | Pictures (below) |
 | `--chat-template FILE\|own` | Writes chats with a Jinja template instead of the built-in one (below) |
 | `--embeddings FILE`, `--rerank FILE`, `--embeddings-max-tokens N` (4096) | With `--serve`: a second model that turns texts into vectors, one that ranks documents, and the longest text for the two (below) |
+| `--steer FILE:X`, `--steer-layers A-B` | Weakens, removes or reverses directions while the model runs (below) |
 | `--allow-origin NAME` | Lets pages and apps in that send exactly this `Origin`, such as `tauri://localhost` for Jan. Can be given several times, none by default. Read `SECURITY.md` first |
 | `RATTLENODE_API_KEY` (in the environment) | A key that clients have to send, beside those of `--api-key-file` |
 
@@ -223,6 +225,7 @@ It listens on `http://127.0.0.1:8080`, only for programs on this computer. With 
 | `POST /apply-template`, `GET /props`, `/slots` | The finished prompt, facts about the server with the chat template and what it can do (`chat_template_caps`), and the running requests |
 | `GET /v1/models`, `/health`, `/metrics` | The models with the length of a text (`context_length`), and `/metrics` in Prometheus' form |
 | `GET /`, `/page` | The page for the browser: chat, status, statistics, settings, and how to connect apps |
+| `GET`, `POST /steer` | The files of `--steer` with their strengths, and changing them for all |
 | `GET /numbers`, `/experts` | What that page shows, as JSON |
 | `GET /stats`, `/stats/table`, `DELETE /stats` | The statistics as JSON, all their lines as a table (CSV), and deleting them |
 | `GET /openapi.json` | All paths and the fields of requests, in OpenAPI's form |
@@ -268,6 +271,29 @@ With llama.cpp's or vLLM's names:
 - Drawing: `repeat_last_n`, `dry_*`, `xtc_probability`, `xtc_threshold`, `typical_p`, `top_n_sigma`, `dynatemp_*`, `adaptive_*`, `mirostat*`, `samplers`, and `thinking_sampling` for the thoughts.
 - Limits: `min_tokens`, `ignore_eos`, `stop_token_ids`, `include_stop_str_in_output`, `bad_words`, `banned_tokens`, `allowed_token_ids`, `repetition_detection`, `t_max_predict_ms`, `max_time`, `token_healing`, `best_of`.
 - What comes back: `echo`, `prompt_logprobs`, `return_token_ids`, `timings_per_token`, `return_progress`, `response_fields`, and the header `X-Request-Id`. `preserve_thinking` keeps earlier thoughts in the chat.
+
+### Directions: weaken, remove or reverse a behaviour while the model runs
+A direction is a line in the model's inner state that goes with a behaviour. `--steer FILE:X` changes how much of it each layer writes. The model's file stays as it is.
+
+| X | |
+|---|---|
+| 0 | Off: nothing runs, and the answers are those of the model alone |
+| 1 | Removed |
+| 2 | Reversed: as strong as before, the other way |
+| between 0 and 1, above 2 | Weakened, or reversed and stronger |
+| below 0 | Strengthened |
+
+`--steer` can be given several times, and `--steer-layers 10-30` leaves out the other layers. It needs the cards: `--backend cpu` refuses it. The files are read at the start. How much they count can change at any time,
+and holds from the next answer on, never within one:
+- in the terminal with `/steer 2`, `/steer off`, or `/steer NAME 0.5` for one of several files (the file's name without `.gguf`). `/steer` alone shows them;
+- in a request with `"steer": 2`, or `"steer": {"NAME": 0.5}`. It counts for this answer only, and files that aren't named stay as they are for all;
+- for all clients with `POST /steer` and the same as the body. `GET /steer` and `/props` show the strengths.
+
+Remembered chats, on the disk too, belong to the exact strengths that they were read with. So after a change the chat is read once more, and after a change back the earlier one is still there if there was room.
+A chat that was saved under a name can only be loaded with the strengths of its time.
+
+Two kinds of files work. The program's own has a direction for the attention part or the feed-forward part of a layer (`docs/FORMATS.md`). llama.cpp's control vectors
+(`general.architecture` = `controlvector`) are added X times to the state after a layer. For NemoChonk, which llama.cpp loads such a file for without any effect, they do have one here.
 
 ### Answers of a fixed shape
 `response_format` (`json_object`, `json_schema`, `structural_tag`), `text.format` in the Responses form, Anthropic's `output_config.format`, vLLM's `guided_json`, `guided_regex`,

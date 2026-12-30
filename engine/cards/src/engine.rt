@@ -13,7 +13,9 @@ use reuse::Saved;
 use sampling::Coming;
 use shards::Trace;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Instant;
+use steer::Directions;
 
 /// Where a block goes, and how many experts have room there.
 #[derive(Clone)]
@@ -123,6 +125,17 @@ pub struct Wish {
     pub spare: u64,
     /// A card, and what the picture part takes of it for a moment.
     pub sight: Option<(i32, u64)>,
+    /// Bytes on each card for what changes the model from other files, such as directions. They are taken after the model is loaded.
+    pub extras: u64,
+}
+
+/// What a file that changes a model has to fit.
+#[derive(Clone, Copy, Debug)]
+pub struct Frame {
+    /// As `general.architecture` has it.
+    pub architecture: &'static str,
+    pub blocks: usize,
+    pub hidden: usize,
 }
 
 /// How the blocks are placed. By hand, the first blocks go to card 0 and the others to card 1, with so many slots each.
@@ -270,6 +283,17 @@ pub trait Engine: Sized {
         paths: &[String], drafter: Option<&str>, split: Split, batch: usize, context: usize, kept: [Kept; 2], ram: u64,
     ) -> Result<(Vec<Place>, Option<Plan>), CardError>;
     fn has_drafter(&self) -> bool { false }
+    /// Reads only the headers of a model's files.
+    #[unconfined]
+    fn frame(_paths: &[String]) -> Result<Frame, CardError> { Err(CardError::Place("directions for this model, or for one on the processor alone")) }
+    /// Takes the directions of these files, which fit `frame`, for good. They do nothing before `steer`.
+    #[unconfined]
+    fn attach(&mut self, directions: Vec<Arc<Directions>>) -> Result<(), CardError> {
+        if directions.is_empty() { Ok(()) } else { Err(CardError::Place("directions for this model, or for one on the processor alone")) }
+    }
+    /// How much each of those files counts from the next read on. 0 is off, and with all off every bit is as without the files. What is known of a
+    /// text that was read before is of the old setting, so the next read has to follow `go_back` to a mark of the new one, such as the start.
+    fn steer(&mut self, _strengths: &[f32]) {}
     /// Before a text of so many tokens is read, also if some of them are known. An engine can then share its memory out for that length at once.
     fn expect(&mut self, _tokens: usize) {}
     /// How long a pass takes with 0 to 8 drafted tokens and the drafter's own time, against one without a drafter.

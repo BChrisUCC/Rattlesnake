@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use steer::{Dial, Dials, Directions, Kind, Shape, read_directions};
 
 /// What a newcomer needs. `help all` has the rest.
 const SHORT: &str = "\
@@ -143,6 +144,10 @@ rattlenode completion bash|zsh|fish              prints a script that completes 
       --rerank FILE       answers /v1/rerank with this Qwen3-Reranker model
       --embeddings-max-tokens N  the longest text for these two, which decides their room on the card (default 4096)
       --mmproj-device D   what looks at pictures: auto, cpu or the number of a card (default auto: the first card that the model uses)
+      --steer FILE:X      weakens (X below 1), removes (1), reverses (2) or strengthens (below 0) the directions in FILE while the model runs, whose
+                          own file stays as it is. 0 is off, and without :X it is 1. A control vector of llama.cpp is added X times. Can be given
+                          several times. `/steer X` in a chat and `steer` in a request change X from the next answer on. Only on the cards
+      --steer-layers A-B  only the directions of these layers, of which the first is 0
       --image FILE        with -p, -f or --chat: a PNG or JPEG picture for the first message. Can be given several times. In a chat,
                           `/image FILE` adds one to the next message
       --image-max-tokens N  the most tokens for a picture, at least 64 (default 576). More show finer detail, but take longer
@@ -242,6 +247,11 @@ struct Options {
     first_blocks: Option<usize>,
     slots: Option<usize>,
     spare: u64,
+    /// Files with directions, and how much each counts at the start.
+    steers: Vec<(String, f32)>,
+    steer_layers: Option<(usize, usize)>,
+    /// The bytes for them on each card.
+    extras: u64,
     eyes: Option<String>,
     eyes_most: usize,
     eyes_on: String,
@@ -355,7 +365,7 @@ fn unknown(name: &str) -> String {
 
 fn options(words: &[String]) -> Options {
     let mut out = Options {
-        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, answer_room: None, starts: None, think_end: None, mends: false, notes: false, template: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, chooses: false, shortens: false, shows_plan: false, first_blocks: None, slots: None, spare: 0, eyes: None, eyes_most: 576, eyes_on: String::from("auto"), eyes_room: 0, embeds: None, ranks: None, beside_most: 4096, beside_room: 0, images: Vec::new(), batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, saves: None, saves_most: 20 << 30, order: Order::LongestUnused, prompt_cache: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), origins: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
+        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, answer_room: None, starts: None, think_end: None, mends: false, notes: false, template: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, chooses: false, shortens: false, shows_plan: false, first_blocks: None, slots: None, spare: 0, steers: Vec::new(), steer_layers: None, extras: 0, eyes: None, eyes_most: 576, eyes_on: String::from("auto"), eyes_room: 0, embeds: None, ranks: None, beside_most: 4096, beside_room: 0, images: Vec::new(), batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, saves: None, saves_most: 20 << 30, order: Order::LongestUnused, prompt_cache: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), origins: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
         serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None, models: None, unload_after: None, log_file: None, has_own_log: false, has_level: false, log_prompts: None, log_prompts_mib: None, counts: false, flags: words.to_vec(), crash_folder: None,
     };
     // A key in the environment isn't seen in the list of programs, as one on the command line would be.
@@ -412,6 +422,8 @@ fn options(words: &[String]) -> Options {
             "--first-blocks" => out.first_blocks = Some(parsed(&name, value)),
             "--slots" => out.slots = Some(parsed(&name, value)),
             "--spare-mib" => out.spare = parsed::<u64>(&name, value).saturating_mul(1 << 20),
+            "--steer" => out.steers.extend(with_strengths(&name, &value)),
+            "--steer-layers" => out.steer_layers = Some(match value.split_once('-').and_then(|(first, last)| Some((first.parse().ok()?, last.parse().ok()?))) { Some((first, last)) if first <= last => (first, last), _ => stop("--steer-layers is like 10-30, and the first layer is 0") }),
             "--mmproj" => out.eyes = Some(value),
             "--embeddings" => out.embeds = Some(value),
             "--rerank" => out.ranks = Some(value),
@@ -510,6 +522,7 @@ fn options(words: &[String]) -> Options {
         if std::io::stdin().read_to_string(&mut text).is_err() { stop("what came through the pipe isn't text"); }
         out.prompt = Some(text);
     }
+    if out.steer_layers.is_some() && out.steers.is_empty() { stop("--steer-layers needs --steer"); }
     if !["auto", "cuda", "cpu"].contains(&out.backend.as_str()) { stop("--backend is auto, cuda or cpu"); }
     if out.context == 0 || out.context % 128 != 0 || out.context > 1 << 20 { stop("--ctx-size has to be a multiple of 128, up to 1048576"); }
     if out.batch == 0 || out.batch > 2048 { stop("--batch-size goes from 1 to 2048"); }
@@ -528,6 +541,19 @@ fn keys_of(path: &str) -> Vec<String> {
     let keys: Vec<String> = text.lines().map(|line| line.trim()).filter(|line| !line.is_empty()).map(String::from).collect();
     if keys.is_empty() { stop(&format!("{path} has no key")); }
     keys
+}
+
+/// `FILE:X`, or several of them with commas between. Without a number, a file counts once.
+#[unconfined]
+fn with_strengths(name: &str, value: &str) -> Vec<(String, f32)> {
+    let one = |part: &str| -> (String, f32) {
+        let (path, strength) = match part.rsplit_once(':').and_then(|(path, own)| Some((path, own.parse::<f32>().ok()?))) { Some(own) => own, None => (part, 1.0) };
+        if path.is_empty() || !steer::is_strength(strength) { stop(&format!("{name} is FILE:X, where X is a number from -1000 to 1000")); }
+        (whole_path(&words::path_of(path)), strength)
+    };
+    // A name can have a comma itself.
+    let whole = one(value);
+    if value.contains(',') && !std::path::Path::new(&whole.0).exists() { value.split(',').map(|part| one(part.trim())).collect() } else { vec![whole] }
 }
 
 /// A path from the root, since that of the program can be another one than the user's by the time it is used.
@@ -808,6 +834,7 @@ fn main() {
     };
     if (options.saves.is_some() || options.prompt_cache.is_some()) && !on_cards { stop("--save-chats and --prompt-cache need the cards. Chats of a model on the CPU can't be saved"); }
     if options.cache_disk.is_some() && !on_cards { stop("--cache-disk needs the cards. Chats of a model on the CPU can't be saved"); }
+    if !options.steers.is_empty() && !on_cards { stop("--steer needs the cards. A model on the processor alone can't be steered"); }
     match (speaker.family, on_cards) {
         (Family::Qwen4, true) => run::<Qwen4>(&options, &paths, speaker),
         (Family::NemoChonk, true) => run::<NemoChonk>(&options, &paths, speaker),
@@ -920,7 +947,7 @@ fn beside_on(options: &Options) -> Option<i32> {
 }
 
 fn split_of(options: &Options) -> Split {
-    Split::Planned(Wish { only: options.gpu, first: options.first_blocks, slots: options.slots, spare: options.spare, sight: beside_on(options).map(|device| (device, options.eyes_room + options.beside_room)) })
+    Split::Planned(Wish { only: options.gpu, first: options.first_blocks, slots: options.slots, spare: options.spare, sight: beside_on(options).map(|device| (device, options.eyes_room + options.beside_room)), extras: options.extras })
 }
 
 /// The RAM that the model may take.
@@ -1036,6 +1063,21 @@ fn show_plan(name: &str, context: usize, (places, plan): &Planned) {
     println!("RAM: {:.0} MiB, drive: {:.0} MiB, at best {:.0} tokens/s by the plan's estimate", mib(plan.ram), mib(plan.disk), 1.0 / plan.seconds);
 }
 
+/// The files with directions, and what the user can change of them.
+#[unconfined]
+fn steers<E: Engine>(options: &Options, paths: &[String]) -> (Vec<Arc<Directions>>, Dials) {
+    if options.steers.is_empty() { return (Vec::new(), Dials::default()); }
+    let frame = match E::frame(paths) { Ok(frame) => frame, Err(error) => stop(&format!("can't use --steer: {error}")) };
+    let shape = Shape { architecture: frame.architecture, blocks: frame.blocks, hidden: frame.hidden };
+    let (mut all, mut files) = (Vec::new(), Vec::new());
+    for (path, strength) in &options.steers {
+        let own = match read_directions(path, shape, options.steer_layers) { Ok(own) => own, Err(error) => stop(&format!("--steer: {error}")) };
+        files.push((Dial { kind: Kind::Steer, name: own.name.clone(), path: path.clone(), digest: own.digest }, *strength));
+        all.push(Arc::new(own));
+    }
+    match Dials::new(files) { Ok(dials) => (all, dials), Err(error) => stop(&format!("--steer: {error}")) }
+}
+
 #[unconfined]
 fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     let start = Instant::now();
@@ -1044,6 +1086,10 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     for path in [&options.embeds, &options.ranks].into_iter().flatten() {
         match embed::needs(path, options.beside_most) { Some(bytes) => options.beside_room += bytes, None => stop(&format!("{path} isn't a Qwen3-Embedding or Qwen3-Reranker model")) }
     }
+    // Read before anything is planned, since they take room.
+    let (directions, dials) = steers::<E>(&options, paths);
+    options.extras = steer::room(&directions);
+    speaker.dials = Arc::new(dials);
     if options.chooses {
         options.context = choose_context::<E>(&options, paths);
         speaker.context = options.context;
@@ -1108,6 +1154,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
         Ok(opened) => opened,
         Err(error) => refused::<E>(options, paths, options.context, &error),
     };
+    if let Err(error) = engine.attach(directions) { stop(&format!("the directions can't be put on the cards: {error}")); }
     if options.prefer > 0.0 && !engine.prefer_loaded(options.prefer) { watch::warn("--prefer-loaded does nothing with this model"); }
     // Chats that wait to be written take RAM beside those that are kept, but only of what is free now.
     let small_bar = |title: &str, path: &str| if is_shown { Some(loading::Loading::begin(title, std::fs::metadata(path).map_or(0, |own| own.len()))) } else { None };
@@ -1201,7 +1248,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
         let (warm, _warmed) = events(4);
         if options.warms { let _ = jobs.send(Work::Answer(Job { quiet: true, ..Job::new(speaker.plain(&WARM.repeat(8)), speaker.settings, 0, 4, Vec::new(), warm) })); }
         // After the first text, which would stop it.
-        if let Some(starts) = &speaker.starts { let _ = jobs.send(Work::Starts(starts.all(options.context, speaker.tokenizer.len()))); }
+        if let Some(starts) = &speaker.starts { let _ = jobs.send(Work::Starts(starts.all(options.context, speaker.tokenizer.len()), speaker.dials.present())); }
         let prompts = options.log_prompts.as_ref().map(|path| match LogFile::open(path, options.log_prompts_mib.unwrap_or(256).saturating_mul(1 << 20)) { Ok(file) => file, Err(error) => stop(&error) });
         if let Some(path) = &options.log_prompts { watch::always(&format!("warning: {path} gets the prompt and the answer of each request, as plain text. Whoever can read it can read those")); }
         let folder = stats::folder();
@@ -1240,7 +1287,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
                 stop(&format!("--bench prompt has {} tokens, context is {}", tokens.len(), options.context));
             }
             let (events, heard) = events(options.most);
-            let _ = jobs_tx.send(Work::Answer(Job::new(tokens, settings, seed, options.most, Vec::new(), events)));
+            let _ = jobs_tx.send(Work::Answer(Job { setting: speaker.dials.present(), ..Job::new(tokens, settings, seed, options.most, Vec::new(), events) }));
             heard_all.push(heard);
             sent += 1;
         }
@@ -1325,7 +1372,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
         // A prompt with the same start as the saved text goes on from there.
         if let Some(path) = &talker.options.prompt_cache {
             if std::path::Path::new(path).exists() {
-                if let Err(reason) = talker.texts(TextsAsk::LoadFile { path: path.clone() }) { eprintln!("{path} isn't used: {reason}"); }
+                if let Err(reason) = talker.texts(TextsAsk::LoadFile { path: path.clone(), setting: talker.speaker.dials.present() }) { eprintln!("{path} isn't used: {reason}"); }
             }
         }
         match talker.answer(tokens, seen, constraint, tool_specs, seed) {
@@ -1417,7 +1464,7 @@ impl Talker {
         nudges.last_n = self.extra.penalty_last_n;
         let limits = Limits::new(&self.speaker, Wanted { endless: options.endless, ..Wanted::default() }, thinking, options.raw);
         let ends = if options.endless { Vec::new() } else { self.speaker.ends.clone() };
-        let _ = self.jobs.send(Work::Answer(Job { wishes: Wishes { reuses: options.chats || options.prompt_cache.is_some(), ..Wishes::default() }, constraint, nudges, limits, extra: self.extra.clone(), tells: true, seen, ..Job::new(tokens, self.settings, seed, most, ends, events) }));
+        let _ = self.jobs.send(Work::Answer(Job { wishes: Wishes { reuses: options.chats || options.prompt_cache.is_some(), ..Wishes::default() }, setting: self.speaker.dials.present(), constraint, nudges, limits, extra: self.extra.clone(), tells: true, seen, ..Job::new(tokens, self.settings, seed, most, ends, events) }));
         let mut output = Output::new(&self.speaker, options.stops.clone(), thinking, !options.raw, tools, true, "cli");
         let (mut thoughts, mut text) = (String::new(), String::new());
         let mut screen = Screen::new();
@@ -1611,6 +1658,17 @@ impl Partner for Local {
             }
         }
         Ok(())
+    }
+
+    #[unconfined]
+    fn dial(&mut self, kind: Kind, change: Option<(Option<&str>, f32)>) -> Result<Vec<(String, f32)>, String> {
+        let dials = &self.talker.speaker.dials;
+        let mut strengths = dials.now();
+        if let Some((name, strength)) = change {
+            dials.change(&mut strengths, kind, name, strength)?;
+            dials.set(&strengths);
+        }
+        Ok(dials.of(kind).into_iter().map(|at| (dials.all()[at].name.clone(), strengths[at])).collect())
     }
 
     fn system(&mut self, text: Option<&str>) {

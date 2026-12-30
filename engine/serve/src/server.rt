@@ -16,7 +16,8 @@ use crate::run::{End, Event, Job, Numbers, Scored, TextsAsk, Times, Work};
 use crate::responses::Story;
 use crate::speaker::{Family, Speaker};
 use crate::watching::{Doing, Noted, Watch, experts};
-use reuse::{Salt, Wishes};
+use reuse::Wishes;
+use steer::Kind;
 use sampling::Chance;
 use http::{Head, Read as Request, bytes_of, is_local, is_word, read};
 use std::collections::VecDeque;
@@ -497,6 +498,19 @@ fn connection(stream: &mut Client, shared: &Arc<Shared>, jobs: &Sender<Work>) ->
                         Err(message) => (400, failure(form, &message, false)),
                     }
                 }
+            } else if path == "/steer" {
+                match method.as_str() {
+                    "GET" => (200, dials(shared, Kind::Steer)),
+                    "POST" if !is_json => refuse(415, "the Content-Type has to be application/json"),
+                    "POST" => {
+                        if !receive_body(stream, &mut bytes, &head) { return Ok(()); }
+                        match turn(shared, &bytes[head.body..head.body + head.length]) {
+                            Ok(()) => (200, String::from("{\"success\":true}")),
+                            Err(message) => refuse(400, &message),
+                        }
+                    }
+                    _ => refuse(405, "use GET or POST here"),
+                }
             } else if method != "GET" {
                 refuse(if matches!(path.as_str(), "/health" | "/metrics" | "/v1/models" | "/props" | "/slots" | "/" | "/page" | "/numbers" | "/experts" | "/openapi.json") { 405 } else { 404 }, "nothing here for this method")
             } else {
@@ -537,6 +551,25 @@ fn connection(stream: &mut Client, shared: &Arc<Shared>, jobs: &Sender<Work>) ->
 
 fn architecture(speaker: &Speaker) -> &'static str { match speaker.family { Family::Qwen4 => "qwen4exp", Family::NemoChonk => "nemochonk", Family::MuseGlimmer => "muse-glimmer" } }
 
+/// The files of a kind that the model was started with, and how much each counts now for answers that don't say it themselves.
+fn dials(shared: &Shared, kind: Kind) -> String {
+    let own = &shared.speaker.dials;
+    let now = own.now();
+    let all: Vec<String> = own.of(kind).into_iter().enumerate().map(|(id, at)| {
+        let one = &own.all()[at];
+        format!("{{\"id\":{id},\"name\":{},\"path\":{},\"scale\":{}}}", quoted(&one.name), quoted(&one.path), now[at])
+    }).collect();
+    format!("[{}]", all.join(","))
+}
+
+/// Changes how much directions count from the next answer on: `{"NAME": 2}`, or a number for all.
+fn turn(shared: &Shared, body: &[u8]) -> Result<(), String> {
+    let body = json::parse(body).ok_or("the body isn't JSON")?;
+    let strengths = crate::wishes::steered(&body, &shared.speaker)?;
+    shared.speaker.dials.set(&strengths);
+    Ok(())
+}
+
 /// Facts about the server and the model, with llama.cpp's names.
 fn props(shared: &Shared) -> String {
     let speaker = &shared.speaker;
@@ -550,8 +583,8 @@ fn props(shared: &Shared) -> String {
         more.adaptive_target, more.adaptive_decay, more.mirostat, more.mirostat_tau, more.mirostat_eta,
     );
     format!(
-        "{{\"default_generation_settings\":{{\"n_ctx\":{},\"params\":{params}}},\"total_slots\":1,\"model_alias\":{},\"model_aliases\":[{}],\"architecture\":\"{}\",\"vocabulary\":{},\"modalities\":{{\"vision\":{},\"audio\":false}},\"thinking_can_be_off\":{},\"chat_template\":{},\"chat_template_caps\":{}}}",
-        speaker.context, quoted(&speaker.name), aliases.join(","),
+        "{{\"default_generation_settings\":{{\"n_ctx\":{},\"params\":{params}}},\"steer\":{},\"total_slots\":1,\"model_alias\":{},\"model_aliases\":[{}],\"architecture\":\"{}\",\"vocabulary\":{},\"modalities\":{{\"vision\":{},\"audio\":false}},\"thinking_can_be_off\":{},\"chat_template\":{},\"chat_template_caps\":{}}}",
+        speaker.context, dials(shared, Kind::Steer), quoted(&speaker.name), aliases.join(","),
         architecture(speaker),
         speaker.tokenizer.len(), speaker.eyes.is_some(), speaker.family == Family::Qwen4, quoted(&speaker.template), speaker.abilities(),
     )
@@ -1426,7 +1459,7 @@ fn one(
     let mut ends = shared.speaker.ends.clone();
     if ask.wanted.endless { ends.clear(); }
     let job = Job {
-        wishes: Wishes { stays: ask.follows.as_ref().map(|own| own.stays), ..ask.wishes }, constraint, nudges: ask.nudges.clone(), chances: ask.chances.or(if competes { Some(0) } else { None }), drawn_chances: ask.drawn_chances,
+        wishes: Wishes { stays: ask.follows.as_ref().map(|own| own.stays), ..ask.wishes }, setting: ask.setting.clone(), constraint, nudges: ask.nudges.clone(), chances: ask.chances.or(if competes { Some(0) } else { None }), drawn_chances: ask.drawn_chances,
         thought_settings: ask.thought_settings, extra: ask.extra.clone(), limits, seen: ask.seen.clone(), scored: if is_first { ask.scored } else { None }, tells: true,
         ..Job::new(tokens.to_vec(), ask.settings, seed, most, ends, events)
     };
@@ -1623,7 +1656,7 @@ fn one(
         }
     }
     drop(heard);
-    if let (Some(opens), Some(starts)) = (ask.opens.as_ref().filter(|_| is_first && is_timed && ask.wishes.reuses && ask.wishes.salt == Salt::none()), &shared.speaker.starts) {
+    if let (Some(opens), Some(starts)) = (ask.opens.as_ref().filter(|_| is_first && is_timed && ask.wishes.reuses && ask.wishes.salt.is_none()), &shared.speaker.starts) {
         let (opens, starts, speaker) = (opens.clone(), starts.clone(), shared.speaker.clone());
         // By itself, so that the client doesn't wait for it.
         let _ = std::thread::Builder::new().spawn(move || {
@@ -1633,10 +1666,10 @@ fn one(
     if let Some(follows) = ask.follows.as_ref().filter(|_| ahead::is_on() && ask.wishes.reuses && ask.tries == 1) {
         // After a call, the next message is its result, and the thoughts stay.
         if end == End::Finished && is_timed && !saw_tool_call && output.stopped.is_none() {
-            let (follows, speaker, jobs, wishes, ending) = (follows.clone(), shared.speaker.clone(), jobs.clone(), ask.wishes, shared.ending.clone());
+            let (follows, speaker, jobs, wishes, setting, ending) = (follows.clone(), shared.speaker.clone(), jobs.clone(), ask.wishes, ask.setting.clone(), shared.ending.clone());
             // By itself, so that the client doesn't wait for it. Skip queueing if shutdown started.
             let _ = std::thread::Builder::new().spawn(move || {
-                if let Some(ahead) = follows.after(&speaker, &said, &wishes) {
+                if let Some(ahead) = follows.after(&speaker, &said, &wishes, &setting) {
                     if !ending.load(Ordering::SeqCst) {
                         let _ = jobs.send(Work::Ahead(ahead));
                     }

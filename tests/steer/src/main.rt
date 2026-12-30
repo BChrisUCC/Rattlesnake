@@ -1,0 +1,49 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! `check read ARCHITECTURE BLOCKS HIDDEN [FIRST LAST] FILE` says what is in a file with directions, or why it is refused.
+//! `check act FILE.bin SIZE STRENGTH CENTER|add OUT.bin`: the file has a vector of SIZE floats and then rows of them, which are changed along it.
+//! `check mark STRENGTH...` gives the marks of settings.
+
+use steer::{How, Shape, act, mark, read_directions};
+
+fn floats(path: &str) -> Vec<f32> {
+    std::fs::read(path).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+}
+
+fn hex(bytes: &[u8]) -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() }
+
+#[unconfined]
+fn main() -> u8 {
+    let args: Vec<String> = std::env::args().collect();
+    let words: Vec<&str> = args[1..].iter().map(|word| word.as_str()).collect();
+    match words[..] {
+        ["read", architecture, blocks, hidden, ref layers @ .., path] => {
+            let shape = Shape { architecture, blocks: blocks.parse().unwrap(), hidden: hidden.parse().unwrap() };
+            let layers = match layers[..] { [first, last] => Some((first.parse().unwrap(), last.parse().unwrap())), _ => None };
+            match read_directions(path, shape, layers) {
+                Ok(own) => {
+                    println!("{} {}", own.name, hex(&own.digest));
+                    for one in &own.all { println!("{} {:?} {:?} {} {}", one.block, one.at, one.how, one.factor, one.vector[0]); }
+                    0
+                }
+                Err(why) => { println!("refused: {why}"); 1 }
+            }
+        }
+        ["act", path, size, strength, center, out] => {
+            let all = floats(path);
+            let (vector, rows) = all.split_at(size.parse().unwrap());
+            let mut y = rows.to_vec();
+            let how = if center == "add" { How::Add } else { How::Along { center: center.parse().unwrap() } };
+            act(how, strength.parse().unwrap(), vector, &mut y);
+            let bytes: Vec<u8> = y.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(out, &bytes).unwrap();
+            0
+        }
+        ["mark", ref strengths @ ..] => {
+            let settings: Vec<([u8; 32], f32)> = strengths.iter().enumerate().map(|(at, own)| ([at as u8; 32], own.parse().unwrap())).collect();
+            println!("{}", mark(&settings).map_or(String::from("none"), |own| hex(&own)));
+            0
+        }
+        _ => { println!("wrong arguments"); 2 }
+    }
+}

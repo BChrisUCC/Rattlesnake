@@ -619,6 +619,21 @@ __global__ void pair_up(const float *own, const float *streams, float *out, int 
     }
 }
 
+// Changes `rows` rows of `size` numbers along one direction: y -= strength * (y . v - center) * v. With `adds`, y += strength * v instead.
+__global__ void steer(float *y, const float *v, int size, float strength, float center, int adds) {
+    __shared__ float share[16];
+    y += (size_t)blockIdx.x * size;
+    float by = strength;
+    if (!adds) {
+        float sum = 0;
+        for (int i = threadIdx.x; i < size; i += blockDim.x) sum = fmaf(y[i], v[i], sum);
+        by = -strength * (block_sum(sum, share) - center);
+        // No thread may write before all have read.
+        __syncthreads();
+    }
+    for (int i = threadIdx.x; i < size; i += blockDim.x) y[i] = fmaf(by, v[i], y[i]);
+}
+
 extern "C" {
 
 uint32_t shim_norm(const Allocation *x, const Allocation *weights, const Allocation *out, uint32_t n, uint32_t groups, uint32_t size, float epsilon) {
@@ -848,6 +863,12 @@ uint32_t shim_pair_up(const Allocation *own, const Allocation *streams, const Al
 uint32_t shim_add(const Allocation *to, const Allocation *from, uint32_t count) {
     START(to)
     add<<<(count + 255) / 256 < 4096 ? (count + 255) / 256 : 4096, 256>>>(F(to), F(from), count);
+    return cudaGetLastError();
+}
+
+uint32_t shim_steer(const Allocation *y, const Allocation *v, uint64_t v_first, uint32_t rows, uint32_t size, float strength, float center, uint32_t adds) {
+    START(y)
+    if (rows) steer<<<rows, 256>>>(F(y), F(v) + v_first, size, strength, center, adds);
     return cudaGetLastError();
 }
 

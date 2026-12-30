@@ -32,6 +32,8 @@ pub enum Refusal {
     Ram { needs: usize, most: usize },
     /// The text was saved with another salt, or with none, or without one.
     Salt,
+    /// The text was read with other directions or adapters, or with other strengths of them.
+    Setting,
     /// Of another model, version or setting, or longer than the context.
     Other,
     Damaged(String),
@@ -54,6 +56,7 @@ impl Display for Refusal {
             Refusal::Full { needs, left } => write!(f, "the text needs {} MB, and saved texts may only take {} MB more", needs.div_ceil(1000000), left / 1000000),
             Refusal::Ram { needs, most } => write!(f, "the text needs {} MB of RAM, and texts may only take {} MB", needs.div_ceil(1000000), most / 1000000),
             Refusal::Salt => write!(f, "the text was saved with another salt"),
+            Refusal::Setting => write!(f, "the text was read with other directions or adapters, or with other strengths of them. Set those first"),
             Refusal::Other => write!(f, "the text is of another model or other settings, or too long"),
             Refusal::Damaged(reason) => write!(f, "the file is damaged: {reason}"),
             Refusal::Foreign => write!(f, "the file is no text of ours, and is left alone"),
@@ -114,12 +117,12 @@ impl Names {
 
     fn find(&self, name: &str) -> Option<usize> { self.all.iter().position(|text| text.name == name) }
 
-    /// The text of that name, if a request with this salt may have it. One that is damaged is of no use to anybody, so all may replace it.
+    /// The text of that name, if a client with this salt may have it. Its setting can be another one. One that is damaged is of no use to anybody, so all may replace it.
     fn of(&self, name: &str, salt: &Salt) -> Result<usize, Refusal> {
         check_name(name)?;
         let at = self.find(name).ok_or(Refusal::Missing)?;
         let Stored { salt: own, usable, tokens, .. } = &self.all[at];
-        if own == salt || !usable && *tokens == 0 { Ok(at) } else { Err(Refusal::Salt) }
+        if own.is_same_client(salt) || !usable && *tokens == 0 { Ok(at) } else { Err(Refusal::Salt) }
     }
 
     fn add(&mut self, text: Stored) {
@@ -248,7 +251,8 @@ impl<R: Reader> Memory<R> {
         if !status.is_file() { return Err(Refusal::Foreign); }
         let mut entry = entry_of(String::from(path), status);
         look(path, &mut entry, &files.form, reader, &self.start, self.room)?;
-        if entry.about.salt != wishes.salt { return Err(Refusal::Salt); }
+        if !entry.about.salt.is_same_client(&wishes.salt) { return Err(Refusal::Salt); }
+        if entry.about.salt != wishes.salt { return Err(Refusal::Setting); }
         let found: Candidate = entry.candidate().ok_or(Refusal::Other)?;
         if found.bytes > self.limit { return Err(Refusal::Ram { needs: found.bytes, most: self.limit }); }
         let tokens = found.tokens().to_vec();

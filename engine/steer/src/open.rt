@@ -1,0 +1,61 @@
+#![dialect(Rust)]
+//! Opens the small GGUF files that go with a model.
+
+use files::{OpenError, open_gguf, read_exact_at};
+use gguf::{Error, Gguf, Quant, Tensor};
+use std::fs::File;
+
+/// Why a file can't be used, for the user.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Unfit(pub String);
+
+impl std::fmt::Display for Unfit {
+    fn fmt(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result { write!(out, "{}", self.0) }
+}
+
+pub(crate) struct Opened {
+    path: String,
+    file: File,
+    pub header: Gguf,
+}
+
+impl Opened {
+    #[unconfined]
+    pub fn new(path: &str) -> Result<Opened, Unfit> {
+        match open_gguf(path) {
+            Ok((file, header)) => Ok(Opened { path: String::from(path), file, header }),
+            Err(OpenError::Invalid(Error::UnsupportedQuant(number, kind))) => {
+                Err(Unfit(format!("{path} has a tensor (number {number}) of type {kind}, which this program can't read")))
+            }
+            Err(OpenError::Invalid(_) | OpenError::HeaderTooLong) => Err(Unfit(format!("{path} isn't a sound GGUF file"))),
+            Err(_) => Err(Unfit(format!("{path} can't be opened"))),
+        }
+    }
+
+    pub fn unfit<T>(&self, why: &str) -> Result<T, Unfit> { Err(Unfit(format!("{} {why}", self.path))) }
+
+    /// A text of the metadata.
+    pub fn text(&self, key: &str) -> Option<String> {
+        let span = self.header.text(key.as_bytes())?;
+        String::from_utf8(self.header.bytes_if_in(span)?.to_vec()).ok()
+    }
+
+    pub fn name_of(&self, tensor: &Tensor) -> Result<String, Unfit> {
+        match self.header.bytes_if_in(tensor.name).map(|name| String::from_utf8(name.to_vec())) {
+            Some(Ok(name)) => Ok(name),
+            _ => self.unfit("has a tensor whose name isn't text"),
+        }
+    }
+
+    /// The numbers of a plain tensor of this shape. All have to be finite.
+    #[unconfined]
+    pub fn floats(&self, name: &str, tensor: &Tensor, shape: [u64; 4]) -> Result<Vec<f32>, Unfit> {
+        if tensor.shape != shape { return self.unfit(&format!("has {name} in the shape {:?} instead of {shape:?}", tensor.shape)); }
+        if tensor.quant != Quant::F32 { return self.unfit(&format!("has {name} in another format than F32")); }
+        let mut bytes = vec![0u8; tensor.size as usize];
+        if read_exact_at(&self.file, &mut bytes, tensor.start).is_err() { return self.unfit(&format!("can't be read at {name}")); }
+        let numbers: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        if numbers.iter().any(|x| !x.is_finite()) { return self.unfit(&format!("has a number in {name} that isn't finite")); }
+        Ok(numbers)
+    }
+}

@@ -218,6 +218,14 @@ mod shim {
                 × (count * 4 ≤ to.now.len)
                 × (count * 4 ≤ from.now.len)
             };
+        pub safe fn shim_steer(
+            y: &Allocation, v: &Allocation, v_first: u64, rows: u32, size: u32, strength: f32, center: f32, adds: u32,
+        ) -> u32
+            requires {
+                (v.now.device ≡ y.now.device)
+                × ((rows * size) * 4 ≤ y.now.len)
+                × ((v_first + size * 1) * 4 ≤ v.now.len)
+            };
         pub safe fn shim_route(
             scores: &Allocation, map: &Allocation, chosen: &Allocation, slots: &Allocation, shares: &Allocation, n: u32, experts: u32, used: u32,
         ) -> u32
@@ -573,6 +581,27 @@ pub fn add(
         return Err(Refused::Place("add"));
     }
     started(shim::shim_add(&to.it, &from.it, count))
+}
+
+/// Takes from each of `rows` rows of `y` its part along `v`, as far as it differs from `center`, `strength` times. 1 removes it, 2 turns it
+/// around, and below 0 it grows. `v` starts at the float `v_first` and has to have the length 1.
+pub fn steer_along(y: &Buffer, v: &Buffer, v_first: u64, rows: u32, size: u32, strength: f32, center: f32) -> Result<(), Refused> {
+    steer(y, v, v_first, rows, size, strength, center, 0)
+}
+
+/// Adds `strength * v` to each of `rows` rows of `y`.
+pub fn steer_by(y: &Buffer, v: &Buffer, v_first: u64, rows: u32, size: u32, strength: f32) -> Result<(), Refused> {
+    steer(y, v, v_first, rows, size, strength, 0.0, 1)
+}
+
+fn steer(y: &Buffer, v: &Buffer, v_first: u64, rows: u32, size: u32, strength: f32, center: f32, adds: u32) -> Result<(), Refused> {
+    let fits = fits2(&y.it, y.it.device, rows as u64, size as u64)
+        && v.it.device == y.it.device
+        && ends_by(v_first, size as u64, 1, 4, v.it.len);
+    if !fits {
+        return Err(Refused::Place("steer"));
+    }
+    started(shim::shim_steer(&y.it, &v.it, v_first, rows, size, strength, center, adds))
 }
 
 /// The best experts of each token, their slots and their shares.

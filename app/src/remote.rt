@@ -7,6 +7,7 @@ use json::Value;
 use std::io::IsTerminal;
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
+use steer::Kind;
 use watch::terminal::is_stopped;
 
 /// A model that is loaded first, or another client's long text, takes a while.
@@ -35,6 +36,8 @@ struct Remote {
     images: Vec<Picture>,
     system: Option<String>,
     turns: Vec<Turn>,
+    /// The files with directions and adapters of the server, once they were asked for.
+    dials: Vec<(Kind, String, f32)>,
 }
 
 impl Remote {
@@ -170,6 +173,31 @@ impl Partner for Remote {
         Ok(())
     }
 
+    /// The server's own strengths stay as they are for others: each request of this chat brings its own.
+    #[unconfined]
+    fn dial(&mut self, kind: Kind, change: Option<(Option<&str>, f32)>) -> Result<Vec<(String, f32)>, String> {
+        let address = match kind { Kind::Steer => "/steer", Kind::Adapter => "/lora-adapters" };
+        if !self.dials.iter().any(|own| own.0 == kind) {
+            let all = match self.server.ask(address, None, Duration::from_secs(5)) { Ok((200, own)) => own, Ok(_) => return Err(String::from("this server has nothing for that")), Err(error) => return Err(error) };
+            for own in all.list().unwrap_or(&[]) {
+                if let (Some(name), Some(strength)) = (text_at(own, &["name"]), float_at(own, &["scale"])) { self.dials.push((kind, name, strength as f32)); }
+            }
+        }
+        let mut own: Vec<&mut (Kind, String, f32)> = self.dials.iter_mut().filter(|own| own.0 == kind).collect();
+        if let Some((name, strength)) = change {
+            if !steer::is_strength(strength) { return Err(String::from("a strength is a number from -1000 to 1000")); }
+            let mut has_any = false;
+            for own in own.iter_mut().filter(|own| name.is_none_or(|name| own.1 == name)) { own.2 = strength; has_any = true; }
+            if !has_any && !own.is_empty() { return Err(format!("there is no file {}", name.unwrap_or(""))); }
+        }
+        let all: Vec<(String, f32)> = own.into_iter().map(|own| (own.1.clone(), own.2)).collect();
+        if change.is_some() && !all.is_empty() {
+            let pairs: Vec<String> = all.iter().map(|(name, strength)| format!("{}:{strength}", serve::quoted(name))).collect();
+            match kind { Kind::Steer => self.put("steer", format!("{{{}}}", pairs.join(","))), Kind::Adapter => {} }
+        }
+        Ok(all)
+    }
+
     fn system(&mut self, text: Option<&str>) { self.system = text.map(String::from); }
 }
 
@@ -254,6 +282,6 @@ pub fn chat(words: &[String]) -> Result<(), String> {
     let mut fields = Vec::new();
     if let Some(most) = most { fields.push((String::from("max_tokens"), most.to_string())); }
     if let Some(effort) = effort { fields.push((String::from("reasoning_effort"), format!("\"{effort}\""))); }
-    talk(&mut Remote { server, model: String::from(name.unwrap_or("default")), fields, images: Vec::new(), system, turns: Vec::new() }, None);
+    talk(&mut Remote { server, model: String::from(name.unwrap_or("default")), fields, images: Vec::new(), system, turns: Vec::new(), dials: Vec::new() }, None);
     Ok(())
 }

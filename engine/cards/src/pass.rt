@@ -6,11 +6,12 @@ use crate::block::{Attention, CardError, Short, Loader, Mixer, REDO, Recurrent, 
 use crate::cached::{Cached, Source};
 use crate::elastic::{self, Elastic, Stretch};
 use crate::grouped::{FEW_TOKENS, FROM, moves};
-use crate::engine::{Busy, Counts, Engine, LOADERS, Place, Span, Split, crossings, cut, load_order, all_long, at_once, batches, reserve_experts, stays};
+use crate::engine::{Busy, Counts, Engine, Frame, LOADERS, Place, Span, Split, crossings, cut, load_order, all_long, at_once, batches, reserve_experts, stays};
 use crate::qwen4_drafter::{self, Drafter, LEARNS, Past, Shared};
 use crate::room::{Room, Sizes, add_scores, end_choices, get_floats, get_numbers, put_floats, rest_of_choices, send, start_choices};
 use crate::saved::{self, Copy, Mark, Rows, Snap};
 use crate::scratch::Scratch;
+use crate::steers::{Steers, put_on_cards};
 use compute::{Expert, Workers};
 use gpu::layers::{AT_ONCE, Kept};
 use gpu::{Buffer, Experts, Matrix, layers};
@@ -19,6 +20,7 @@ use planner::{Plan, needs};
 use qwen4::{Config, LoadError, Model, Pool as QwenPool, Sight, Sights, TABLE, Trace, expect, look_up_into, plain};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use steer::Directions;
 
 /// The lookup table is only read into Linux's file cache if so much memory stays free for other programs.
 const SPARE_RAM: u64 = 4 << 30;
@@ -55,6 +57,7 @@ struct Block {
     shared: Experts,
     experts: Cached,
     pool: Arc<QwenPool>,
+    steers: Steers,
 }
 
 pub struct Cards {
@@ -218,6 +221,7 @@ impl Cards {
                         shared: loader.experts(&config, [name("ffn_gate_shexp.weight"), name("ffn_up_shexp.weight"), name("ffn_down_shexp.weight")], 1, &[0])?,
                         experts: cached,
                         pool,
+                        steers: Steers::default(),
                     };
                     block.gates = block.router.joined(&block.shared_gate);
                     Ok((block, ok))
@@ -664,6 +668,7 @@ fn run(
         }
         counts.tick(device, if config.is_recurrent[number] { "4 recurrent" } else { "5 attention" })?;
         if watches { trace.see(0, number, "mixer/out", &get(&s.y, n * config.hidden)?); }
+        block.steers.mixer.run(&s.y, n, config.hidden)?;
         if n <= FEW_TOKENS { block.before_experts.inject(config, s, n)?; } else { layers::inject(&s.streams, &s.y, &s.shares, n as u32, s4, h)?; }
         block.before_experts.run(config, s, n, n <= FEW_TOKENS)?;
         counts.tick(device, "3 mixers")?;
@@ -752,8 +757,10 @@ fn run(
         }
         counts.tick(device, "9 moving experts")?;
         if watches { trace.see(0, number, "ffn/out", &get(&s.y, n * config.hidden)?); }
-        // A table changes the streams again before the next mixer, so that one can't start here.
+        block.steers.ffn.run(&s.y, n, config.hidden)?;
+        // A table changes the streams again before the next mixer, so that one can't start here. Neither can it if the state itself is steered.
         let next = match later.first() {
+            _ if !block.steers.state.is_off() => None,
             Some(next) if next.table.is_none() => Some(&next.before_memory),
             None if last && number + 1 == config.blocks => Some(fixed.last),
             _ => None,
@@ -766,6 +773,7 @@ fn run(
             }
             _ => layers::inject(&s.streams, &s.y, &s.shares, n as u32, s4, h)?,
         }
+        block.steers.state.run(&s.streams, n * config.streams, config.hidden)?;
         if watches { trace.see(0, number, "hidden", &get(&s.streams, n * wide)?); }
     }
     Ok(is_normed)
@@ -941,6 +949,24 @@ impl Engine for Qwen4 {
     }
 
     fn has_drafter(&self) -> bool { self.cards.drafter.is_some() }
+
+    #[unconfined]
+    fn frame(paths: &[String]) -> Result<Frame, CardError> {
+        let model = Model::open(paths)?;
+        Ok(Frame { architecture: "qwen4exp", blocks: model.config.blocks, hidden: model.config.hidden })
+    }
+
+    #[unconfined]
+    fn attach(&mut self, directions: Vec<Arc<Directions>>) -> Result<(), CardError> {
+        let made = put_on_cards(&directions, self.cards.blocks.len(), |block| self.places.get(block).map(|place| place.device))?;
+        for (block, own) in self.cards.blocks.iter_mut().zip(made) { block.steers = own; }
+        Ok(())
+    }
+
+    fn steer(&mut self, strengths: &[f32]) {
+        for block in &mut self.cards.blocks { block.steers.set(strengths); }
+    }
+
     fn costs(&self) -> &'static [f32; 9] { &COSTS }
     fn draw_alike(&mut self, coming: Option<sampling::Coming>) {
         if let Some(drafter) = &mut self.cards.drafter { drafter.coming = coming; }

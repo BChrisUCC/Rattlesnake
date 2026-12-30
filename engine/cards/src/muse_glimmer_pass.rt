@@ -6,7 +6,8 @@
 
 use crate::arrange::SPARE;
 use crate::block::{CardError, Short, put};
-use crate::engine::{Counts, Engine, Place, Span, Split};
+use crate::engine::{Counts, Engine, Frame, Place, Span, Split};
+use crate::steers::{Steers, act_on, put_on_cards};
 /// See `Engine::costs`.
 const COSTS: [f32; 9] = [1.31, 1.56, 1.9, 2.45, 2.9, 3.4, 3.9, 4.4, 4.9];
 /// The same if the first card reads the first token while the drafter works (measured 2026-12-27, the first three).
@@ -32,6 +33,7 @@ use shards::{Files, LoadError, Trace};
 use std::io;
 use std::sync::Arc;
 use std::time::Instant;
+use steer::{At, Directions};
 
 /// `gpu::split`, with 2 threads for matrices of 16 MiB and more.
 #[unconfined]
@@ -178,6 +180,7 @@ struct GpuBlock {
     ffn_gate: GpuMatrix,
     ffn_up: GpuMatrix,
     ffn_down: GpuMatrix,
+    steers: Steers,
 }
 
 impl GpuBlock {
@@ -225,6 +228,7 @@ impl GpuBlock {
             ffn_gate: it.next().unwrap(),
             ffn_up: it.next().unwrap(),
             ffn_down: it.next().unwrap(),
+            steers: Steers::default(),
         }
     }
 
@@ -258,6 +262,7 @@ impl GpuBlock {
         )?;
         kernels::gate_sigmoid(&s.attn_out, &s.ffn_up, (n * q_width) as u64)?;
         gb.attn_output.multiply(&s.attn_out, 0, &mut s.sub, 0, n as u64)?;
+        gb.steers.mixer.run(&s.sub, n, hidden)?;
         kernels::post_norm_add(&s.hidden, &s.sub, &gb.norms, gb.off_post_attn, n as u32, hidden as u32, POST_NORM_EPS)?;
 
         kernels::rms_norm_weighted(&s.hidden, &gb.norms, gb.off_ffn_norm, &s.normed, n as u32, hidden as u32, config.epsilon)?;
@@ -265,7 +270,9 @@ impl GpuBlock {
         gb.ffn_up.multiply(&s.normed, 0, &mut s.ffn_up, 0, n as u64)?;
         kernels::silu_mul(&s.ffn_gate, &s.ffn_up, (n * config.ffn_size) as u64)?;
         gb.ffn_down.multiply(&s.ffn_gate, 0, &mut s.sub, 0, n as u64)?;
+        gb.steers.ffn.run(&s.sub, n, hidden)?;
         kernels::post_norm_add(&s.hidden, &s.sub, &gb.norms, gb.off_post_ffw, n as u32, hidden as u32, POST_NORM_EPS)?;
+        gb.steers.state.run(&s.hidden, n, hidden)?;
         Ok(())
     }
 }
@@ -717,6 +724,9 @@ pub struct MuseGlimmer {
     early: Option<Buffer>,
     /// The place in its batch of the first token that `run_blocks` reads.
     at: usize,
+    /// For the blocks on the processor. Those on the cards have their own.
+    directions: Vec<Arc<Directions>>,
+    strengths: Vec<f32>,
 }
 
 #[unconfined]
@@ -1073,6 +1083,7 @@ impl MuseGlimmer {
                     let mut y = cb.attention.run(&self.config, workers, st, is_swa, &self.rope, &x);
                     drop(span);
                     let t2 = Instant::now();
+                    act_on(&self.directions, &self.strengths, number, At::Mixer, &mut y);
                     apply_post_norm_residual(&mut self.room.found, &mut y, &cb.post_attention_norm, hidden, POST_NORM_EPS);
                     let ffn_in = apply_pre_norm(&self.room.found, &cb.ffn_norm, hidden, self.config.epsilon);
                     let t3 = Instant::now();
@@ -1080,7 +1091,9 @@ impl MuseGlimmer {
                     let mut ffn_out = cb.ffn.run(&self.config, workers, &ffn_in);
                     drop(span);
                     let t4 = Instant::now();
+                    act_on(&self.directions, &self.strengths, number, At::Ffn, &mut ffn_out);
                     apply_post_norm_residual(&mut self.room.found, &mut ffn_out, &cb.post_ffw_norm, hidden, POST_NORM_EPS);
+                    act_on(&self.directions, &self.strengths, number, At::State, &mut self.room.found);
                     let t5 = Instant::now();
                     if prof {
                         times.cpu_norm += ((t1 - t0) + (t3 - t2) + (t5 - t4)).as_secs_f64() * 1e3;
@@ -1392,7 +1405,7 @@ fn place(
     let kv_width = config.kv_heads * config.head_size;
     let scratch_bytes = GpuScratch::bytes(config, batch);
     let wish = split.wish();
-    let spare = (SPARE / 2).min(48 << 20) + wish.spare;
+    let spare = (SPARE / 2).min(48 << 20) + wish.spare + wish.extras;
 
     // As for the other models, at most two.
     let mut cards = gpu::usable()?;
@@ -1798,6 +1811,8 @@ impl Engine for MuseGlimmer {
                 guesses: Vec::new(),
                 early,
                 at: 0,
+                directions: Vec::new(),
+                strengths: Vec::new(),
             },
             None,
         ))
@@ -1991,6 +2006,39 @@ impl Engine for MuseGlimmer {
         // Also after a stop or an error: the text may go on from the tokens that were read.
         let ended = self.end_visits(sequence);
         read.and(ended)
+    }
+
+    #[unconfined]
+    fn frame(paths: &[String]) -> Result<Frame, CardError> {
+        let model = CpuModel::open(paths)?;
+        Ok(Frame { architecture: "muse-glimmer", blocks: model.config.blocks, hidden: model.config.hidden })
+    }
+
+    #[unconfined]
+    fn attach(&mut self, directions: Vec<Arc<Directions>>) -> Result<(), CardError> {
+        let blocks = self.config.blocks;
+        let made = put_on_cards(&directions, blocks, |block| self.places.get(block).map(|place| place.device).filter(|&device| device >= 0))?;
+        for (block, own) in self.blocks.iter_mut().zip(made) {
+            if let PlacedBlock::Gpu(block) = block { block.steers = own; }
+        }
+        // A guest is a second copy of a block, on another card or beside the processor's.
+        if let Some(guests) = &mut self.guests {
+            let (device, numbers): (i32, Vec<usize>) = (guests.device, guests.guests.iter().map(|guest| guest.number).collect());
+            let mut made = put_on_cards(&directions, blocks, |block| if numbers.contains(&block) { Some(device) } else { None })?;
+            for guest in &mut guests.guests { guest.block.steers = std::mem::take(&mut made[guest.number]); }
+        }
+        self.strengths = vec![0.0; directions.len()];
+        self.directions = directions;
+        Ok(())
+    }
+
+    fn steer(&mut self, strengths: &[f32]) {
+        self.strengths.clear();
+        self.strengths.extend_from_slice(strengths);
+        for block in &mut self.blocks {
+            if let PlacedBlock::Gpu(block) = block { block.steers.set(strengths); }
+        }
+        for guest in self.guests.iter_mut().flat_map(|guests| &mut guests.guests) { guest.block.steers.set(strengths); }
     }
 
     fn show(&mut self, sights: Vec<Sight>) -> bool {

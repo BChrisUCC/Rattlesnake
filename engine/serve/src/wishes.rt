@@ -7,6 +7,7 @@ use crate::speaker::Speaker;
 use json::Value;
 use sampling::{Extra, Filter, Settings};
 use std::time::Duration;
+use steer::{Kind, Setting};
 
 /// Fields that are read here, for the forms that have a conversation.
 const ASKED: &str = " messages system tools tool_choice parallel_tool_calls reasoning_effort thinking thinking_token_budget thinking_budget_tokens enable_thinking \
@@ -18,7 +19,7 @@ const READ: &str = " model n temperature top_k top_p min_p repetition_penalty re
     guided_grammar guided_json_object structural_tag structured_outputs ignore_eos min_tokens stop_token_ids include_stop_str_in_output bad_words banned_tokens \
     allowed_token_ids t_max_predict_ms max_time repetition_detection repeat_last_n dry_multiplier dry_base dry_allowed_length dry_penalty_last_n dry_sequence_breakers \
     xtc_probability xtc_threshold typical_p top_n_sigma dynatemp_range dynatemp_exponent adaptive_target adaptive_decay mirostat mirostat_tau mirostat_eta samplers \
-    return_token_ids post_sampling_probs response_fields ";
+    return_token_ids post_sampling_probs response_fields steer ";
 /// Only for the two forms of OpenAI that llama.cpp and vLLM extend.
 const OPENAI: &str = " timings_per_token return_progress prompt_logprobs ";
 const OLDER: &str = " prompt echo best_of token_healing ";
@@ -69,6 +70,23 @@ fn number(value: &Value) -> Option<f64> { value.number().and_then(|digits| std::
 fn reach(body: &Value, name: &str, other: Option<usize>) -> Result<Option<usize>, String> {
     if field(body, name).and_then(number) == Some(-1.0) { return Ok(None); }
     Ok(match whole(body, name).map_err(|_| format!("`{name}` has to be a whole number, or -1 for the whole text"))? { Some(count) => Some(count as usize), None => other })
+}
+
+/// How much each file counts for this answer. What the request doesn't name is as for all.
+#[unconfined]
+pub fn setting(body: &Value, speaker: &Speaker) -> Result<Setting, String> {
+    let strengths = match field(body, "steer") { Some(own) => steered(own, speaker).map_err(|error| format!("`steer`: {error}"))?, None => speaker.dials.now() };
+    Ok(speaker.dials.setting(strengths))
+}
+
+/// Strengths of directions, as a request has them: a number for all, or an object with names and numbers.
+pub fn steered(own: &Value, speaker: &Speaker) -> Result<Vec<f32>, String> {
+    let mut strengths = speaker.dials.now();
+    let one = |value: &Value| number(value).map(|own| own as f32).ok_or_else(|| String::from("it has to be a number, or an object with the names of directions and numbers"));
+    if let Value::Object(all) = own {
+        for (name, value) in all { speaker.dials.change(&mut strengths, Kind::Steer, Some(&String::from_utf8_lossy(name)), one(value)?)?; }
+    } else { speaker.dials.change(&mut strengths, Kind::Steer, None, one(own)?)?; }
+    Ok(strengths)
 }
 
 /// The five usual settings.

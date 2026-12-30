@@ -9,8 +9,8 @@ The rule stays: a field works and has a check, or it is refused with a clear mes
 | State | Features | Meaning |
 |---|---|---|
 | Works | 174 | Here |
-| Partly | 18 | A part is here, the note says which |
-| Missing | 107 | Could be built |
+| Partly | 20 | A part is here, the note says which |
+| Missing | 105 | Could be built |
 | Dropped | 6 | The owner decided against models that guess ahead on 2026-12-22, and asked for them on 2026-12-24. Qwen4's and Muse Glimmer's own are built (7.8, 7.9). 7.7, 7.10 and 7.11 weren't judged again. 4.7, 6.5 and 6.14 were measured and gain almost nothing |
 | Doesn't fit | 17 | Needs other hardware, several computers or another system than the specification names |
 
@@ -350,11 +350,11 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 17.1 | LoRA at start | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Frink | Missing | 10 |  |
 | 17.2 | LoRA for each request, several at once | llama.cpp, vLLM, SGLang, TensorRT-LLM | Missing | 10 |  |
 | 17.3 | Adding and removing LoRA while running | vLLM, SGLang, ExLlamaV3 | Missing | 10 |  |
-| 17.4 | Control vectors | llama.cpp | Missing | 10 |  |
+| 17.4 | Control vectors | llama.cpp | Partly | 10 | `--steer`, on the cards only. Built 2026-12-30, not yet tried on a card |
 | 17.5 | Merging a LoRA into a model | llama.cpp, MLX-LM | Missing | 10 |  |
 | 17.6 | Fine-tuning | MLX-LM, KTransformers, TextGen, AirLLM | Missing | 10 | Another kind of program |
 | 17.7 | New weights while running, for training | vLLM, SGLang | Doesn't fit |  | For training clusters |
-| 17.8 | Hooks that read or change inner states | vLLM, SGLang | Missing | 10 |  |
+| 17.8 | Hooks that read or change inner states | vLLM, SGLang | Partly | 10 | Only directions (`--steer`), no code of the user |
 | 17.9 | Switching off refusals | Infernix | Missing | 10 |  |
 
 ## 18. Several models

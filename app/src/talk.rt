@@ -5,6 +5,7 @@ use aids::{Editor, Key, Keyboard, Step};
 use figures::Figures;
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
+use steer::Kind;
 use watch::terminal::{self, Keys};
 
 /// The numbers of an answer, and why it was slow, if it was.
@@ -21,6 +22,8 @@ pub trait Partner {
     fn image(&mut self, path: &str);
     /// Changes a setting for the next answers, by the name of its field in a request. `think` is one too.
     fn set(&mut self, name: &str, value: &str) -> Result<(), String>;
+    /// Changes how much a file with directions counts, by its name, or without one all of them. Gives the names and strengths of all then.
+    fn dial(&mut self, kind: Kind, change: Option<(Option<&str>, f32)>) -> Result<Vec<(String, f32)>, String>;
     /// Changes what the model is told before the conversation, or takes it away.
     fn system(&mut self, text: Option<&str>);
 }
@@ -260,6 +263,20 @@ impl Talk<'_> {
         if !names.is_empty() { eprintln!("({} for the next message)", safe(&names.join(", "), true)); }
     }
 
+    /// `/steer [NAME] X`, where X can be `off`.
+    #[unconfined]
+    fn dial(&mut self, kind: Kind, rest: &str) -> Result<String, String> {
+        let change = if rest.is_empty() { None } else {
+            let (name, value) = match rest.rsplit_once(|letter: char| letter.is_whitespace()) { Some((name, value)) => (Some(first_word(name).0), value), None => (None, rest) };
+            let strength = if value == "off" { 0.0 } else { value.parse::<f32>().map_err(|_| String::from("the strength is a number, or off"))? };
+            Some((name, strength))
+        };
+        let all = self.partner.dial(kind, change.as_ref().map(|(name, strength)| (name.as_deref(), *strength)))?;
+        if all.is_empty() { return Err(String::from("the program was started without --steer")); }
+        let all: Vec<String> = all.iter().map(|(name, strength)| if *strength == 0.0 { format!("{name} is off") } else { format!("{name} is at {strength}") }).collect();
+        Ok(format!("{}{}", all.join(", "), if change.is_some() { ", from the next answer on. The chat is read again for it" } else { "" }))
+    }
+
     /// `/set NAME VALUE`
     #[unconfined]
     fn set(&mut self, rest: &str) -> Result<String, String> {
@@ -347,6 +364,7 @@ pub fn talk(partner: &mut dyn Partner, mut first: Option<String>) {
             }
             "/think" => if LEVELS.contains(&rest) { own.partner.set("think", rest).map(|()| format!("thinking is {rest}")) } else { Err(format!("/think is {}", LEVELS.join(", "))) },
             "/set" => own.set(rest),
+            "/steer" => own.dial(Kind::Steer, rest),
             "/system" => {
                 own.partner.system(if rest.is_empty() { None } else { Some(rest) });
                 Ok(String::from(if rest.is_empty() { "the model is told nothing before the conversation" } else { "the model is told that from now on" }))

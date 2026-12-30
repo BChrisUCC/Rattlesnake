@@ -1,0 +1,29 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! `card act FILE.bin SIZE STRENGTH CENTER|add OUT.bin DEVICE`: as `check act`, but by the kernel on a card. The vector isn't the first one in its
+//! buffer, and a row after the last one has to stay as it is.
+
+use gpu::Buffer;
+use gpu::layers::{steer_along, steer_by};
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let [_, what, path, size, strength, center, out, device] = &args[..] else { panic!("wrong arguments") };
+    assert!(what == "act");
+    let (device, size): (i32, usize) = (device.parse().unwrap(), size.parse().unwrap());
+    let all = std::fs::read(path).unwrap();
+    let (vector, rows) = all.split_at(size * 4);
+    let (v, y) = (Buffer::new(device, size as u64 * 8).unwrap(), Buffer::new(device, rows.len() as u64 + size as u64 * 4).unwrap());
+    let after: Vec<u8> = (0..size * 4).map(|at| at as u8).collect();
+    assert!(v.write(0, &after).unwrap() && v.write(size as u64 * 4, vector).unwrap() && y.write(0, rows).unwrap() && y.write(rows.len() as u64, &after).unwrap());
+    let (count, strength) = ((rows.len() / size / 4) as u32, strength.parse().unwrap());
+    let done = if center == "add" { steer_by(&y, &v, size as u64, count, size as u32, strength) } else { steer_along(&y, &v, size as u64, count, size as u32, strength, center.parse().unwrap()) };
+    assert!(done.is_ok());
+    let mut got = vec![0u8; rows.len() + size * 4];
+    assert!(y.read(0, &mut got).unwrap());
+    assert!(got[rows.len()..] == after[..]);
+    std::fs::write(out, &got[..rows.len()]).unwrap();
+    // One row more than there is room for is refused.
+    assert!(steer_by(&y, &v, size as u64, count + 2, size as u32, 1.0).is_err());
+    assert!(steer_by(&y, &v, size as u64 + 1, count, size as u32, 1.0).is_err());
+}

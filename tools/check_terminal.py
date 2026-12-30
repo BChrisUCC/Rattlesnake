@@ -49,6 +49,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_): pass
     def give(self, status, body): self.send_response(status); self.end_headers(); self.wfile.write(json.dumps(body).encode())
     def do_GET(self):
+        if self.path == '/steer': return self.give(200, [dict(id=0, name='calm', path='/calm.gguf', scale=1), dict(id=1, name='b "2"', path='/b.gguf', scale=0)])
         if self.path == '/numbers': return self.give(200, dict(model='made-up', state='loading' if loads else 'ready'))
         self.give(*((200, dict(data=[dict(id='made-up')])) if self.headers.get('Authorization') in (None, 'Bearer right') else (401, dict(error=dict(message='wrong key')))))
     def do_POST(self):
@@ -116,7 +117,9 @@ with tempfile.TemporaryDirectory() as folder:
     check('/image and /retry', len(all_) == 6 and all_[1]['messages'][-1]['content'] == shown == all_[2]['messages'][-1]['content'] and len(all_[1]['messages']) == len(all_[2]['messages']) == 3 and b"isn't a PNG or JPEG" in seen, all_[1:3])
     check('/set, /think and /system', len(all_) == 6 and all_[3]['temperature'] == .5 and all_[3]['top_k'] == 40 and all_[3]['reasoning_effort'] == 'none' and all_[3]['messages'][0] == dict(role='system', content='Be brief.') and all_[3]['messages'][-1]['content'][1]['text'] == 'again'
         and all(x in seen for x in (b'Did you mean temp?', b'(x is no value for temp)', b'(/think is off, low, medium, high, max)')), (all_[3:4], seen))
-    check('a path is no command, and a wrong command is told', code == 0 and same and len(all_) == 6 and all_[4]['messages'] == [dict(role='user', content='/etc/fstab?')] == all_[5]['messages'] and b"/retri isn't a command. Did you mean /retry?" in seen and b'/set   /system   /stats' in seen, (code, same, all_[4:], seen))
+    check('a path is no command, and a wrong command is told', code == 0 and same and len(all_) == 6 and all_[4]['messages'] == [dict(role='user', content='/etc/fstab?')] == all_[5]['messages'] and b"/retri isn't a command. Did you mean /retry?" in seen and b'/set   /steer   /system   /stats' in seen, (code, same, all_[4:], seen))
+code, seen, same = lines([(PROMPT, b'/steer\r'), (PROMPT, b'one\r'), (PROMPT, b'/steer 2\r'), (PROMPT, b'two\r'), (PROMPT, b'/steer calm off\r'), (PROMPT, b'three\r'), (PROMPT, b'/steer nobody 1\r'), (PROMPT, b'/steer 5000\r'), (PROMPT, b'/steer x\r'), (PROMPT, b'\x04')])
+check('/steer', code == 0 and same and [own.get('steer') for own in bodies()] == [None, {'calm': 2, 'b "2"': 2}, {'calm': 0, 'b "2"': 2}] and all(x in seen for x in (b'calm is at 1, b "2" is off', b'calm is off, b "2" is at 2', b'there is no file nobody', b'from -1000 to 1000', b'is a number, or off')), (code, same, seen))
 # What the screen shows after changes in lines that wrap, against the text itself.
 for name, text, columns, high in (('a long line', 'abcdefghij' * 9, 20, 24), ('one that ends at the edge', 'x' * 38, 20, 24), ('wide characters', '\u6f22a' * 25, 21, 24), ('more than the screen has', ''.join(f'{i:03} ' for i in range(150)), 20, 8)):
     keys = [x.encode() for x in text] + [LEFT] * 30 + [b'-'] + [RIGHT] * 5 + [b'\x7f', b'\x1b[F', b'\r']

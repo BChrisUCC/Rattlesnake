@@ -16,6 +16,7 @@ use std::cell::Cell;
 use shards::Trace;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
+use steer::Setting;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// After so many seconds without a job, the last text goes to the disk. In a quick back and forth, that happens once at its end.
@@ -33,6 +34,8 @@ pub struct Job {
     pub ends: Vec<u32>,
     /// Whether what is known of earlier texts may be used.
     pub wishes: Wishes,
+    /// How much the directions and adapters count.
+    pub setting: Setting,
     /// Optional forced `tool_choice` / grammar decoding constraint.
     pub constraint: Constraint,
     /// What changes the scores before a token is drawn.
@@ -58,7 +61,7 @@ impl Job {
     /// Without anything special.
     pub fn new(tokens: Vec<u32>, settings: Settings, seed: u64, most: usize, ends: Vec<u32>, events: Events) -> Job {
         Job {
-            tokens, seen: Vec::new(), settings, seed, most, ends, wishes: Wishes { reuses: false, ..Wishes::default() }, constraint: Constraint::none(), nudges: Nudges::default(), chances: None, drawn_chances: false,
+            tokens, seen: Vec::new(), settings, seed, most, ends, wishes: Wishes { reuses: false, ..Wishes::default() }, setting: Setting::default(), constraint: Constraint::none(), nudges: Nudges::default(), chances: None, drawn_chances: false,
             thought_settings: None, extra: Extra::default(), limits: Limits::none(), scored: None, tells: false, quiet: false, events,
         }
     }
@@ -70,7 +73,7 @@ pub enum Work {
     /// The start of a chat's next prompt, which is read until something else is asked for.
     Ahead(Ahead),
     /// How earlier chats began, one after the other, until something else is asked for.
-    Starts(Vec<Vec<u32>>),
+    Starts(Vec<Vec<u32>>, Setting),
     /// Something with the texts that are known. The answer is JSON, or a status and the reason.
     Texts(TextsAsk, Sender<Result<String, (u16, String)>>),
     End,
@@ -86,7 +89,7 @@ pub enum TextsAsk {
     /// All in RAM, and also what the disk has by itself.
     Empty { disk: bool },
     SaveFile { path: String },
-    LoadFile { path: String },
+    LoadFile { path: String, setting: Setting },
 }
 
 /// How texts are kept after their answer.
@@ -383,6 +386,14 @@ impl<E: Engine> Reader for Present<'_, E> {
     fn was_stopped(&self, error: &CardError) -> bool { matches!(error, CardError::Stopped) }
 }
 
+impl<'a, E: Engine> Present<'a, E> {
+    /// The model counts its directions and adapters like this from now on. Only texts that it read under the same setting go with these wishes.
+    fn take_on(&mut self, setting: &Setting, wishes: Wishes) -> Wishes {
+        self.engine.steer(&setting.strengths);
+        Wishes { salt: wishes.salt.under(setting.mark), ..wishes }
+    }
+}
+
 /// Of the tokens read since the snapshot, only `kept` were right. A model that can't forget the others goes back and reads these once more.
 #[unconfined]
 fn keep_drafted<E: Engine>(present: &mut Present<'_, E>, snap: &Option<E::Snap>, kept: &[u32]) -> Result<(), String> {
@@ -446,14 +457,15 @@ fn texts<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Presen
     let loaded = |name: &str, own: Loaded| format!("{{\"id_slot\":0,\"filename\":{},\"n_restored\":{},\"n_read\":{},\"timings\":{{\"restore_ms\":{:.3}}}}}", quoted(name), own.tokens.len(), own.bytes, ms());
     match ask {
         TextsAsk::List(salt) => {
-            let all: Vec<String> = memory.names().iter().filter(|own| own.salt == salt).map(|own| {
+            let all: Vec<String> = memory.names().iter().filter(|own| own.salt.is_same_client(&salt)).map(|own| {
                 let time = own.time.duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
                 format!("{{\"name\":{},\"tokens\":{},\"bytes\":{},\"saved_at\":{time},\"usable\":{}}}", quoted(&own.name), own.tokens, own.bytes, own.usable)
             }).collect();
             Ok(format!("{{\"object\":\"list\",\"data\":[{}]}}", all.join(",")))
         }
         TextsAsk::Save { name, salt, tokens } => {
-            let tokens = tokens.unwrap_or_else(|| memory.present().0.to_vec());
+            // The text that was read last has the setting under which that was.
+            let (tokens, salt) = tokens.map_or_else(|| (memory.present().0.to_vec(), salt.under(memory.present().1.setting())), |tokens| (tokens, salt));
             match memory.save_name(present, &tokens, &salt, &name) {
                 Err(Refusal::Salt) => Err((400, String::from("this name is taken"))),
                 other => other.map(saved).map_err(refused),
@@ -475,7 +487,7 @@ fn texts<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Presen
             let tokens = tokens.to_vec();
             memory.save_file(present, &tokens, &salt, &path).map(saved).map_err(refused)
         }
-        TextsAsk::LoadFile { path } => memory.load_file(present, &path, &Wishes::default()).map(|own| loaded(&path, own)).map_err(refused),
+        TextsAsk::LoadFile { path, setting } => memory.load_file(present, &path, &Wishes { salt: Salt::none().under(setting.mark), ..Wishes::default() }).map(|own| loaded(&path, own)).map_err(refused),
     }
 }
 
@@ -496,7 +508,8 @@ fn read_ahead<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<P
         }
     };
     present.engine.show(Vec::new());
-    match memory.read_ahead(present, &ahead.tokens, ahead.stays, &ahead.wishes, &comes) {
+    let wishes = present.take_on(&ahead.setting, ahead.wishes);
+    match memory.read_ahead(present, &ahead.tokens, ahead.stays, &wishes, &comes) {
         Ok((0, _)) => {}
         Ok((read, left)) => watch::info(&format!("read {read} tokens ahead in {:.2} s, {left} are left", start.elapsed().as_secs_f64())),
         Err(error) => watch::warn(&format!("a prompt couldn't be read ahead: {error:?}")),
@@ -562,9 +575,9 @@ pub fn work_with_draft<E: Engine>(
                 (numbers.kept_bytes, numbers.kept_texts) = (memory.used() as u64, memory.others() as u64);
                 continue;
             }
-            Work::Starts(all) => {
+            Work::Starts(all, setting) => {
                 for tokens in all {
-                    came = read_ahead(&mut present, &mut memory, &Ahead { tokens, stays: 0, wishes: Wishes::default() }, &jobs);
+                    came = read_ahead(&mut present, &mut memory, &Ahead { tokens, stays: 0, wishes: Wishes::default(), setting: setting.clone() }, &jobs);
                     if came.is_some() { break; }
                 }
                 watch::rest();
@@ -754,6 +767,7 @@ fn answer<'a, E: Engine>(
     if !job.events.has_listener() {
         return Ok(());
     }
+    job.wishes = present.take_on(&job.setting, job.wishes);
     let (uses, misses) = (present.engine.counts().uses, present.engine.counts().misses);
     let before = shards::rows_read();
     let start = Instant::now();
