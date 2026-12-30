@@ -4,8 +4,9 @@
 use crate::block::{CardError, Loader, put};
 use crate::nemochonk_scratch::{Scratch, chunks};
 use crate::saved::Rows;
+use crate::weight::Weight;
 use gpu::layers::Kept;
-use gpu::{Buffer, Matrix, layers, nemochonk as kernels};
+use gpu::{Buffer, layers, nemochonk as kernels};
 use nemochonk::Config;
 
 pub struct Reader {
@@ -108,21 +109,24 @@ impl State {
 }
 
 pub struct Recurrent {
-    queries: Matrix,
-    keys: Matrix,
-    values: Matrix,
-    gate: Matrix,
-    fades: Matrix,
-    corrects: Matrix,
+    queries: Weight,
+    keys: Weight,
+    values: Weight,
+    gate: Weight,
+    fades: Weight,
+    corrects: Weight,
     /// For the queries, the keys and the values.
     conv: [Buffer; 3],
     speed: Buffer,
     bias: Buffer,
     norm: Buffer,
-    output: Matrix,
+    output: Weight,
 }
 
 impl Recurrent {
+    /// All matrices here that an adapter can change.
+    pub fn weights<'a>(&'a mut self, out: &mut Vec<&'a mut Weight>) { out.extend([&mut self.queries, &mut self.keys, &mut self.values, &mut self.gate, &mut self.fades, &mut self.corrects, &mut self.output]) }
+
     #[unconfined]
     pub fn read(config: &Config, loader: &Loader, name: &impl Fn(&str) -> String) -> Result<Recurrent, CardError> {
         let [queries, keys, values] = channels(config);
@@ -172,19 +176,22 @@ impl Recurrent {
 }
 
 pub struct Attention {
-    queries: Matrix,
-    keys: Matrix,
-    values: Matrix,
-    output: Matrix,
-    indexer_queries: Matrix,
-    indexer_keys: Matrix,
-    indexer_weights: Matrix,
+    queries: Weight,
+    keys: Weight,
+    values: Weight,
+    output: Weight,
+    indexer_queries: Weight,
+    indexer_keys: Weight,
+    indexer_weights: Weight,
     /// The weights and the bias of a norm.
     query_norm: [Buffer; 2],
     key_norm: [Buffer; 2],
 }
 
 impl Attention {
+    /// All matrices here that an adapter can change.
+    pub fn weights<'a>(&'a mut self, out: &mut Vec<&'a mut Weight>) { out.extend([&mut self.queries, &mut self.keys, &mut self.values, &mut self.output, &mut self.indexer_queries, &mut self.indexer_keys, &mut self.indexer_weights]) }
+
     #[unconfined]
     pub fn read(config: &Config, loader: &Loader, name: &impl Fn(&str) -> String) -> Result<Attention, CardError> {
         let (hidden, size, small) = (config.hidden, config.head_size, config.indexer_size);
@@ -237,12 +244,15 @@ impl Attention {
 
 /// A network that every token uses.
 pub struct Dense {
-    up: Matrix,
-    down: Matrix,
+    up: Weight,
+    down: Weight,
     inner: usize,
 }
 
 impl Dense {
+    /// All matrices here that an adapter can change.
+    pub fn weights<'a>(&'a mut self, out: &mut Vec<&'a mut Weight>) { out.extend([&mut self.up, &mut self.down]) }
+
     /// `kind` is empty or `_shexp`.
     #[unconfined]
     pub fn read(config: &Config, loader: &Loader, inner: usize, kind: &str, name: &impl Fn(&str) -> String) -> Result<Dense, CardError> {
@@ -264,17 +274,23 @@ impl Dense {
 
 /// What the routed experts need besides their own matrices.
 pub struct Routing {
-    router: Matrix,
+    router: Weight,
     /// How much more an expert with a slot counts while a text is written. 0 is the model's own choice.
     pub near: f32,
     bias: Buffer,
-    down: Matrix,
+    down: Weight,
     norm: Buffer,
-    up: Matrix,
+    up: Weight,
     pub shared: Dense,
 }
 
 impl Routing {
+    /// All matrices here that an adapter can change.
+    pub fn weights<'a>(&'a mut self, out: &mut Vec<&'a mut Weight>) {
+        out.extend([&mut self.router, &mut self.down, &mut self.up]);
+        self.shared.weights(out);
+    }
+
     #[unconfined]
     pub fn read(config: &Config, loader: &Loader, name: &impl Fn(&str) -> String) -> Result<Routing, CardError> {
         let (hidden, latent) = (config.hidden, config.latent);

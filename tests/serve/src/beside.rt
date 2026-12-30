@@ -107,7 +107,8 @@ fn start(has_models: bool, keys: Vec<String>, origins: &[&str]) -> u16 {
         (speaker.embeds_name, speaker.ranks_name) = (String::from("letters"), String::from("digits"));
     }
     let dial = |name: &str, path: &str, strength: f32| (Dial { kind: Kind::Steer, name: String::from(name), path: String::from(path), digest: [strength as u8; 32] }, strength);
-    speaker.dials = Arc::new(Dials::new(vec![dial("a", "/a.gguf", 1.0), dial("b \"2\"", "/b.gguf", 0.0)]).unwrap());
+    let lora = |name: &str, strength: f32| (Dial { kind: Kind::Adapter, name: String::from(name), path: format!("/{name}.gguf"), digest: [9; 32] }, strength);
+    speaker.dials = Arc::new(Dials::new(vec![dial("a", "/a.gguf", 1.0), dial("b \"2\"", "/b.gguf", 0.0), lora("a", 1.0), lora("fox", 0.25)]).unwrap());
     let origins = origins.iter().map(|own| String::from(*own)).collect();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -221,6 +222,30 @@ fn steered() {
         refused(port, "/v1/completions", &format!("{{\"prompt\":\"hi\",\"steer\":{steer}}}"), 400, word);
     }
     shows("2 2");
+}
+
+/// Adapters, as llama.cpp's server has them.
+fn adapted() {
+    let port = start(false, Vec::new(), &[]);
+    let shows = |want: &str| {
+        let (status, told) = send(port, "GET", "/lora-adapters", "", "");
+        let own = json::parse(told.as_bytes()).unwrap_or_else(|| fail(&format!("/lora-adapters isn't JSON: {told}")));
+        let all: Vec<String> = own.list().unwrap().iter().map(|own| format!("{} {} {}", shown(at(own, "id")), shown(at(own, "name")), shown(at(own, "scale")))).collect();
+        if status != 200 || all.join(", ") != want { fail(&format!("/lora-adapters: {status} {told}, want {want}")); }
+    };
+    shows("0 \"a\" 1, 1 \"fox\" 0.25");
+    good(port, "/lora-adapters", "[{\"id\":1,\"scale\":0.5}]");
+    shows("0 \"a\" 0, 1 \"fox\" 0.5");
+    for (body, word) in [("[{\"id\":2,\"scale\":1}]", "only 0 to 1"), ("[{\"scale\":1}]", "`id`"), ("[{\"id\":0.5}]", "`id`"), ("[{\"id\":0,\"scale\":\"1\"}]", "a number"), ("[{\"id\":0,\"scale\":1e9}]", "from -1000"), ("{}", "a list"), ("3", "a list")] {
+        refused(port, "/lora-adapters", body, 400, word);
+        if body != "{}" { refused(port, "/v1/completions", &format!("{{\"prompt\":\"hi\",\"lora\":{body}}}"), 400, "`lora`: "); }
+    }
+    shows("0 \"a\" 0, 1 \"fox\" 0.5");
+    good(port, "/lora-adapters", "[]");
+    shows("0 \"a\" 0, 1 \"fox\" 0");
+    // The directions with the same name aren't touched.
+    let (_, told) = send(port, "GET", "/steer", "", "");
+    if !told.contains("\"scale\":1}") { fail(&format!("/steer changed with the adapters: {told}")); }
 }
 
 /// The template and the abilities in /props. This format is Qwen4's own, which has three levels of thinking.
@@ -443,6 +468,7 @@ fn main() {
     continued();
     described();
     steered();
+    adapted();
     origins();
     println!("ok: embeddings and reranking, continued answers, /props and allowed origins");
 }

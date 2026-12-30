@@ -12,6 +12,7 @@ use crate::room::{Room, Sizes, add_scores, end_choices, get_floats, get_numbers,
 use crate::saved::{self, Copy, Mark, Rows, Snap};
 use crate::scratch::Scratch;
 use crate::steers::{Steers, put_on_cards};
+use crate::weight::{Weight, attach_all};
 use compute::{Expert, Workers};
 use gpu::layers::{AT_ONCE, Kept};
 use gpu::{Buffer, Experts, Matrix, layers};
@@ -20,7 +21,7 @@ use planner::{Plan, needs};
 use qwen4::{Config, LoadError, Model, Pool as QwenPool, Sight, Sights, TABLE, Trace, expect, look_up_into, plain};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use steer::Directions;
+use steer::{Adapter, Directions};
 
 /// The lookup table is only read into Linux's file cache if so much memory stays free for other programs.
 const SPARE_RAM: u64 = 4 << 30;
@@ -50,10 +51,10 @@ struct Block {
     before_memory: Mixer,
     memory: Memory,
     before_experts: Mixer,
-    router: Matrix,
-    shared_gate: Matrix,
+    router: Weight,
+    shared_gate: Weight,
     /// The router and the shared gate as one matrix, if they lie so.
-    gates: Option<Matrix>,
+    gates: Option<Weight>,
     shared: Experts,
     experts: Cached,
     pool: Arc<QwenPool>,
@@ -66,7 +67,7 @@ pub struct Cards {
     blocks: Vec<Block>,
     scratch: Vec<Scratch>,
     last: Mixer,
-    output: Matrix,
+    output: Weight,
     scores: Buffer,
     vocabulary: usize,
     /// The most tokens at once, and in a text.
@@ -140,6 +141,23 @@ fn slots(config: &Config, device: i32, count: usize, like: &Expert, elastic: boo
 }
 
 impl Cards {
+    /// All matrices that an adapter can change, but not those of experts.
+    fn weights(&mut self) -> Vec<&mut Weight> {
+        let mut out = Vec::new();
+        for block in &mut self.blocks {
+            if let Some(table) = &mut block.table { table.weights(&mut out); }
+            block.before_memory.weights(&mut out);
+            match &mut block.memory { Memory::Recurrent(own) => own.weights(&mut out), Memory::Attention(own) => own.weights(&mut out) }
+            block.before_experts.weights(&mut out);
+            out.extend([&mut block.router, &mut block.shared_gate]);
+            out.extend(&mut block.gates);
+        }
+        self.last.weights(&mut out);
+        out.push(&mut self.output);
+        if let Some(drafter) = &mut self.drafter { drafter.weights(&mut out); }
+        out
+    }
+
     /// `places` has one for each block.
     #[unconfined]
     pub fn load(model: &mut Model, places: &[Place], batch: usize, context: usize, kept: [Kept; 2], elastic: Elastic) -> Result<Cards, CardError> {
@@ -957,14 +975,16 @@ impl Engine for Qwen4 {
     }
 
     #[unconfined]
-    fn attach(&mut self, directions: Vec<Arc<Directions>>) -> Result<(), CardError> {
+    fn attach(&mut self, directions: Vec<Arc<Directions>>, adapters: Vec<Arc<Adapter>>) -> Result<Vec<String>, CardError> {
         let made = put_on_cards(&directions, self.cards.blocks.len(), |block| self.places.get(block).map(|place| place.device))?;
         for (block, own) in self.cards.blocks.iter_mut().zip(made) { block.steers = own; }
-        Ok(())
+        let blocks = self.cards.blocks.len();
+        attach_all(&mut self.cards.weights(), &adapters, directions.len(), blocks)
     }
 
     fn steer(&mut self, strengths: &[f32]) {
         for block in &mut self.cards.blocks { block.steers.set(strengths); }
+        for own in self.cards.weights() { own.set(strengths); }
     }
 
     fn costs(&self) -> &'static [f32; 9] { &COSTS }

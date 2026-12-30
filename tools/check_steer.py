@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """check_steer.py PROGRAM [CARD_PROGRAM DEVICE]: tries engine/steer (tests/steer:check) on files made here: sound ones, broken ones, the steps against 64-bit
-math, and the marks of settings. It needs no model, and takes some seconds. With CARD_PROGRAM (tests/steer:card), the kernel is tried on that card too."""
+math, the marks of settings, and LoRA adapters. It needs no model, and takes some seconds. With CARD_PROGRAM (tests/steer:card), the kernel is tried on that card too."""
 import concurrent.futures, os, struct, subprocess, sys, tempfile
 import numpy as np
 
@@ -119,6 +119,77 @@ for size in (64, 2048, 2051):
                 worst[by] = max(worst[by], np.abs(got - want).max() / np.abs(rows).max())
 say(worst['act'] < 1e-6, f"the steps against 64-bit math: at most {worst['act']:.2e} of the largest number")
 if len(sys.argv) > 2: say(worst['card'] < 1e-6, f"the kernel on card {sys.argv[3]} against 64-bit math: at most {worst['card']:.2e} of the largest number")
+
+# LoRA adapters: small models of a kind, whose matrices have these columns, rows and experts.
+COLUMNS, KEYS, VALUES = 40, 6, 9
+MODEL = {'blk.0.attn_q.weight': (COLUMNS, 24, 1), 'blk.0.attn_qkv_gate.weight': (COLUMNS, 2 * KEYS + 2 * VALUES, 1), 'blk.0.ssm_out.weight': (VALUES, COLUMNS, 1),
+         'blk.0.ssm_beta_alpha.weight': (COLUMNS, 8, 1), 'blk.1.ffn_down_exps.weight': (24, COLUMNS, 5), 'output.weight': (COLUMNS, 100, 1)}
+LORA = {'general.type': 'adapter', 'general.architecture': 'qwen4exp', 'adapter.type': 'lora', 'adapter.lora.alpha': 6.0}
+
+
+def pair(name, columns, rows, rank=3, experts=1, kind=0):
+    """The two halves of a matrix, with the length of a row first, and the arrays."""
+    deep = [experts] if experts > 1 else []
+    a, b = rng.normal(size=(experts, rank, columns)).astype(np.float32), rng.normal(size=(experts, rows, rank)).astype(np.float32)
+    return [(name + '.lora_a', [columns, rank, *deep], a, kind), (name + '.lora_b', [rank, rows, *deep], b, kind)]
+
+
+def adapter(path, architecture='qwen4exp'): return run('adapter', architecture, path, *(f'{name}={a},{b},{c}' for name, (a, b, c) in MODEL.items()))
+
+
+whole = [*pair('blk.0.attn_q.weight', COLUMNS, 24), *pair('blk.1.ffn_down_exps.weight', 24, COLUMNS, 2, 5), *pair('output.weight', COLUMNS, 100, 1)]
+sound = gguf('lora.gguf', LORA, whole)
+code, out = adapter(sound)
+say(code == 0 and [line.split()[1:] for line in out.splitlines()[1:]] == [f'experts {e} rank {r} columns {c} rows {n} from 0 factor {f}'.split() for e, r, c, n, f in ((1, 3, COLUMNS, 24, 2), (5, 2, 24, COLUMNS, 3), (1, 1, COLUMNS, 100, 6))], f'an adapter {out}')
+say(adapter(gguf('lora.gguf', LORA, whole[::-1]))[1] == out, 'an adapter in another order is the same')
+say(adapter(gguf('lora.gguf', {**LORA, 'adapter.lora.alpha': 7.0}, whole))[1].split()[1] != out.split()[1], 'another alpha has another digest')
+none = {key: own for key, own in LORA.items() if key != 'adapter.lora.alpha'}
+for what, pairs in (('no alpha', none), ('alpha 0', {**LORA, 'adapter.lora.alpha': 0.0})): say(adapter(gguf('lora0.gguf', pairs, whole))[1].endswith('factor 1'), f'{what} means that the strength alone counts')
+parts = [('attn_qkv', 2 * KEYS + VALUES, 0), ('attn_gate', VALUES, 2 * KEYS + VALUES), ('ssm_beta', 4, 0), ('ssm_alpha', 4, 4)]
+code, out = adapter(gguf('parts.gguf', LORA, [own for name, rows, _ in parts for own in pair(f'blk.0.{name}.weight', COLUMNS, rows)]))
+seen = sorted((line.split()[0], int(line.split()[8]), int(line.split()[10])) for line in out.splitlines()[1:])
+say(code == 0 and seen == sorted((f"blk.0.{'attn_qkv_gate' if 'attn' in name else 'ssm_beta_alpha'}.weight", rows, first) for name, rows, first in parts), f'parts of joined matrices {out}')
+q = pair('blk.0.attn_q.weight', COLUMNS, 24)
+nan = q[0][2].copy(); nan[0, 1, 5] = np.inf
+bad = {
+    'a file with directions': (OWN, [one]), 'an adapter for another model': ({**LORA, 'general.architecture': 'nemochonk'}, q),
+    'an adapter of another kind': ({**LORA, 'adapter.type': 'ia3'}, q), 'half a pair': (LORA, q[:1]), 'the other half': (LORA, q[1:]), 'an adapter with nothing in it': (LORA, []),
+    'a tensor that is no part of a pair': (LORA, [*q, ('blk.0.attn_norm.weight', [COLUMNS], unit()[:COLUMNS])]), 'a matrix that the model has not': (LORA, [*q, *pair('blk.7.attn_q.weight', COLUMNS, 24)]),
+    'too few columns': (LORA, pair('blk.0.attn_q.weight', COLUMNS - 1, 24)), 'too many rows': (LORA, pair('blk.0.attn_q.weight', COLUMNS, 25)),
+    'two ranks': (LORA, [q[0], pair('blk.0.attn_q.weight', COLUMNS, 24, 4)[1]]), 'too few experts': (LORA, pair('blk.1.ffn_down_exps.weight', 24, COLUMNS, 2, 4)),
+    'a number that is not finite in an adapter': (LORA, [(*q[0][:2], nan), q[1]]), 'an alpha that is not finite': ({**LORA, 'adapter.lora.alpha': float('nan')}, q),
+    'too high a rank': (LORA, pair('blk.0.attn_q.weight', COLUMNS, 24, 1025)),
+}
+for at, (what, (pairs, tensors)) in enumerate(bad.items()):
+    code, out = adapter(gguf(f'l{at}.gguf', pairs, tensors)); say(code == 1 and out.startswith('refused: '), f'refused: {what}')
+
+worst = 0.0
+path, out = os.path.join(folder, 'x.bin'), os.path.join(folder, 'y.bin')
+for kind in (0, 1):
+    # The second half of a joined matrix, too.
+    for name, base, rows_, first in (('blk.0.attn_q.weight',) * 2 + (24, 0), ('blk.0.ssm_alpha.weight', 'blk.0.ssm_beta_alpha.weight', 4, 4), ('blk.1.ffn_down_exps.weight',) * 2 + (COLUMNS, 0)):
+        columns, rows, experts = MODEL[base]
+        halves = pair(name, columns, rows_, 3, experts, kind)
+        a, b = (own[2].astype(np.float16 if kind else np.float32).astype(np.float64) for own in halves)
+        file = gguf('add.gguf', LORA, halves)
+        x, y = rng.normal(size=columns).astype(np.float32), rng.normal(size=rows).astype(np.float32)
+        np.concatenate([x, y]).tofile(path)
+        for expert in {0, experts - 1}:
+            assert run('add', 'qwen4exp', file, f'{base}={columns},{rows},{experts}', base, expert, -0.75, path, out)[0] == 0
+            want = y.astype(np.float64); want[first:first + rows_] += -0.75 * 6 / 3 * b[expert] @ (a[expert] @ x)
+            worst = max(worst, np.abs(np.fromfile(out, np.float32) - want).max() / np.abs(want).max())
+say(worst < 1e-6, f"an adapter's part on the processor against 64-bit math, from full and half precision: at most {worst:.2e} of the largest number")
+if len(sys.argv) > 2:
+    worst = kept = 0.0
+    for columns, rank, rows, count, step, first in ((2048, 16, 512, 5, 512, 0), (700, 1, 300, 1, 900, 600), (33, 1024, 7, 300, 20, 11), (4096, 64, 151, 3, 151, 0)):
+        a, b, x, y = (rng.normal(size=shape).astype(np.float32) for shape in ((rank, columns), (rows, rank), (count, columns), (count, step)))
+        np.concatenate([own.ravel() for own in (a, b, x, y)]).tofile(path)
+        subprocess.run([os.path.abspath(sys.argv[2]), 'low', path, *map(str, (columns, rank, rows, count, step, first, 0.3)), out, sys.argv[3]], check=True, timeout=60)
+        got, want = np.fromfile(out, np.float32).reshape(y.shape), y.astype(np.float64)
+        want[:, first:first + rows] += np.float32(0.3) * (x.astype(np.float64) @ a.T.astype(np.float64)) @ b.T.astype(np.float64)
+        worst = max(worst, np.abs(got - want).max() / np.abs(want).max())
+        others = np.r_[0:first, first + rows:step]; kept = max(kept, np.abs(got[:, others] - y[:, others]).max(initial=0))
+    say(worst < 2e-6 and kept == 0, f"an adapter's part on card {sys.argv[3]} against 64-bit math: at most {worst:.2e} of the largest number")
 
 marks = {key: run('mark', *key)[1] for key in [('0', '0'), ('-0', '0'), ('1', '0'), ('0', '1'), ('1', '1'), ('1', '2'), ('1', '-1')]}
 say(marks[('0', '0')] == marks[('-0', '0')] == 'none', 'all off has no mark')

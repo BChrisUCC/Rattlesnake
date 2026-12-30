@@ -3,11 +3,43 @@
 //! `card act FILE.bin SIZE STRENGTH CENTER|add OUT.bin DEVICE`: as `check act`, but by the kernel on a card. The vector isn't the first one in its
 //! buffer, and a row after the last one has to stay as it is.
 
+//! `card low IN.bin COLUMNS RANK ROWS COUNT STEP FIRST SCALE OUT.bin DEVICE`: IN has A, B, the vectors and the results, to which B (A x) is added.
+
 use gpu::Buffer;
-use gpu::layers::{steer_along, steer_by};
+use gpu::layers::{Low, add_low, steer_along, steer_by};
+
+/// A buffer with these floats after 3 others.
+fn put(device: i32, own: &[u8]) -> Buffer {
+    let made = Buffer::new(device, own.len() as u64 + 12).unwrap();
+    assert!(made.write(0, &[255; 12]).unwrap() && made.write(12, own).unwrap());
+    made
+}
+
+fn low(words: &[String]) {
+    let [path, columns, rank, rows, count, step, first, scale, out, device] = words else { panic!("wrong arguments") };
+    let number = |own: &String| own.parse::<usize>().unwrap();
+    let (columns, rank, rows, count, step, first, device) = (number(columns), number(rank), number(rows), number(count), number(step), number(first), number(device) as i32);
+    let all = std::fs::read(path).unwrap();
+    let (thin, rest) = all.split_at((columns + rows) * rank * 4);
+    let (x, y) = rest.split_at(columns * count * 4);
+    let (thin, x, mut made) = (put(device, thin), put(device, x), put(device, y));
+    let own = Low { room: &thin, a: 3, b: 3 + (columns * rank) as u64, rank: rank as u32, columns: columns as u32 };
+    let scale: f32 = scale.parse().unwrap();
+    assert!(add_low(&own, &x, 3, &mut made, 3, step as u64, first as u32, rows as u32, count as u32, scale).is_ok());
+    let mut got = vec![0u8; y.len()];
+    assert!(made.read(12, &mut got).unwrap());
+    std::fs::write(out, &got).unwrap();
+    // One more of anything than there is room for is refused.
+    assert!(add_low(&own, &x, 3, &mut made, 3, step as u64, first as u32, rows as u32, count as u32 + 1, scale).is_err());
+    assert!(add_low(&own, &x, 4, &mut made, 3, step as u64, first as u32, rows as u32, count as u32, scale).is_err());
+    assert!(add_low(&own, &x, 3, &mut made, 4, step as u64, first as u32, rows as u32, count as u32, scale).is_err());
+    assert!(add_low(&own, &x, 3, &mut made, 3, step as u64, (step - rows) as u32 + 1, rows as u32, count as u32, scale).is_err());
+    assert!(add_low(&Low { b: own.b + 1, ..own }, &x, 3, &mut made, 3, step as u64, first as u32, rows as u32, count as u32, scale).is_err());
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args[1] == "low" { return low(&args[2..]); }
     let [_, what, path, size, strength, center, out, device] = &args[..] else { panic!("wrong arguments") };
     assert!(what == "act");
     let (device, size): (i32, usize) = (device.parse().unwrap(), size.parse().unwrap());

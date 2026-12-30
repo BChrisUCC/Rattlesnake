@@ -8,6 +8,7 @@ use crate::arrange::SPARE;
 use crate::block::{CardError, Short, put};
 use crate::engine::{Counts, Engine, Frame, Place, Span, Split};
 use crate::steers::{Steers, act_on, put_on_cards};
+use crate::weight::{Weight, all_taken, put_adapters};
 /// See `Engine::costs`.
 const COSTS: [f32; 9] = [1.31, 1.56, 1.9, 2.45, 2.9, 3.4, 3.9, 4.4, 4.9];
 /// The same if the first card reads the first token while the drafter works (measured 2026-12-27, the first three).
@@ -33,7 +34,7 @@ use shards::{Files, LoadError, Trace};
 use std::io;
 use std::sync::Arc;
 use std::time::Instant;
-use steer::{At, Directions};
+use steer::{Adapter, At, Directions};
 
 /// `gpu::split`, with 2 threads for matrices of 16 MiB and more.
 #[unconfined]
@@ -109,7 +110,7 @@ pub(crate) fn matrix_on(device: i32, staged: StagedMatrix) -> Result<GpuMatrix, 
 
 /// The matrix that makes the scores, on a card, for models whose blocks all lie on cards.
 struct Head {
-    output: GpuMatrix,
+    output: Weight,
     /// The last hidden states, after the norm.
     x: Buffer,
     scores: Buffer,
@@ -125,7 +126,7 @@ impl Head {
     #[unconfined]
     fn load(files: &Files, config: &Config, device: i32, batch: usize, vocabulary: usize) -> Result<Head, CardError> {
         Ok(Head {
-            output: matrix_on(device, stage_matrix(files, "output.weight", config.hidden, vocabulary)?)?,
+            output: Weight::new(matrix_on(device, stage_matrix(files, "output.weight", config.hidden, vocabulary)?)?, device, "output.weight", config.hidden, vocabulary),
             x: Buffer::floats(device, (batch * config.hidden) as u64)?,
             scores: Buffer::floats(device, (AT_ONCE as usize * vocabulary) as u64)?,
         })
@@ -159,6 +160,16 @@ fn stage_gpu_block(config: &Config, files: &Files, number: usize) -> Result<Stag
     Ok(StagedGpuBlock { number, norms, matrices })
 }
 
+/// What adapters add to a matrix's products on the processor. `x` and `y` have a row for each token.
+fn add_low(files: &[Arc<Adapter>], strengths: &[f32], name: &str, x: &[f32], y: &mut [f32]) {
+    for (file, &strength) in files.iter().zip(strengths).filter(|(_, strength)| **strength != 0.0) {
+        for own in file.all.iter().filter(|own| own.name == name) {
+            let rows = y.len() / (x.len() / own.columns);
+            for (x, y) in x.chunks_exact(own.columns).zip(y.chunks_exact_mut(rows)) { own.act(0, strength, x, y); }
+        }
+    }
+}
+
 struct GpuBlock {
     device: i32,
     /// Where the matrices lie.
@@ -172,18 +183,23 @@ struct GpuBlock {
     off_post_ffw: u32,
     off_q_norm: u32,
     off_k_norm: u32,
-    attn_q: GpuMatrix,
-    attn_k: GpuMatrix,
-    attn_v: GpuMatrix,
-    attn_gate: GpuMatrix,
-    attn_output: GpuMatrix,
-    ffn_gate: GpuMatrix,
-    ffn_up: GpuMatrix,
-    ffn_down: GpuMatrix,
+    attn_q: Weight,
+    attn_k: Weight,
+    attn_v: Weight,
+    attn_gate: Weight,
+    attn_output: Weight,
+    ffn_gate: Weight,
+    ffn_up: Weight,
+    ffn_down: Weight,
     steers: Steers,
 }
 
 impl GpuBlock {
+    /// All matrices, which an adapter can change.
+    fn weights<'a>(&'a mut self, out: &mut Vec<&'a mut Weight>) {
+        out.extend([&mut self.attn_q, &mut self.attn_k, &mut self.attn_v, &mut self.attn_gate, &mut self.attn_output, &mut self.ffn_gate, &mut self.ffn_up, &mut self.ffn_down]);
+    }
+
     #[unconfined]
     fn upload(config: &Config, device: i32, staged: StagedGpuBlock) -> Result<GpuBlock, CardError> {
         let mut norms = Buffer::floats(device, staged.norms.len() as u64)?;
@@ -202,12 +218,17 @@ impl GpuBlock {
             built.push(mat);
             at += (m.bytes.len() as u64).next_multiple_of(step);
         }
-        Ok(GpuBlock::made(config, device, norms, room, built))
+        Ok(GpuBlock::made(config, device, staged.number, norms, room, built))
     }
 
     #[unconfined]
-    fn made(config: &Config, device: i32, norms: Buffer, room: Arc<Buffer>, built: Vec<GpuMatrix>) -> GpuBlock {
-        let mut it = built.into_iter();
+    fn made(config: &Config, device: i32, number: usize, norms: Buffer, room: Arc<Buffer>, built: Vec<GpuMatrix>) -> GpuBlock {
+        let (hidden, q_width, kv_width, ffn) = (config.hidden, config.heads * config.head_size, config.kv_heads * config.head_size, config.ffn_size);
+        let shapes = [
+            ("attn_q", hidden, q_width), ("attn_k", hidden, kv_width), ("attn_v", hidden, kv_width), ("attn_gate", hidden, q_width), ("attn_output", q_width, hidden),
+            ("ffn_gate", hidden, ffn), ("ffn_up", hidden, ffn), ("ffn_down", ffn, hidden),
+        ];
+        let mut it = built.into_iter().zip(shapes).map(|(matrix, (name, columns, rows))| Weight::new(matrix, device, &format!("blk.{number}.{name}.weight"), columns, rows));
         let h = config.hidden as u32;
         let d = config.head_size as u32;
         GpuBlock {
@@ -395,7 +416,7 @@ impl Guests {
             }
             let mut norms = Buffer::floats(device, block.norms.len() as u64)?;
             put(&mut norms, &block.norms)?;
-            let on_card = GpuBlock::made(config, device, norms, first.clone(), built);
+            let on_card = GpuBlock::made(config, device, number, norms, first.clone(), built);
             guests.push(Guest { number, block: on_card, weights: block, places });
         }
         let mut made = Guests { device, borrowed, from: if borrowed { BORROW_FROM } else { GUESTS_FROM }, lent, rooms, own: weights, guests, away: true };
@@ -726,6 +747,7 @@ pub struct MuseGlimmer {
     at: usize,
     /// For the blocks on the processor. Those on the cards have their own.
     directions: Vec<Arc<Directions>>,
+    adapters: Vec<Arc<Adapter>>,
     strengths: Vec<f32>,
 }
 
@@ -751,6 +773,17 @@ fn block_weight_bytes(files: &Files, number: usize) -> u64 {
 }
 
 impl MuseGlimmer {
+    /// All matrices on the cards that an adapter can change, also those of guests, which are second copies.
+    fn weights(&mut self) -> Vec<&mut Weight> {
+        let mut out = Vec::new();
+        for block in &mut self.blocks {
+            if let PlacedBlock::Gpu(block) = block { block.weights(&mut out); }
+        }
+        for guest in self.guests.iter_mut().flat_map(|guests| &mut guests.guests) { guest.block.weights(&mut out); }
+        if let Some(head) = &mut self.head { out.push(&mut head.output); }
+        out
+    }
+
     /// Whether a block's keys and values share memory with the drafter.
     fn is_shared(&self, number: usize) -> bool {
         !self.config.is_swa[number] && self.drafter.as_ref().is_some_and(|drafter| self.places[number].device == drafter.device)
@@ -1079,8 +1112,9 @@ impl MuseGlimmer {
                     let t0 = Instant::now();
                     let x = apply_pre_norm(&self.room.found, &cb.attn_norm, hidden, self.config.epsilon);
                     let t1 = Instant::now();
+                    let lora = |name: &str, x: &[f32], y: &mut [f32]| add_low(&self.adapters, self.strengths.get(self.directions.len()..).unwrap_or(&[]), &format!("blk.{number}.{name}.weight"), x, y);
                     let span = Span::new("attention on the processor");
-                    let mut y = cb.attention.run(&self.config, workers, st, is_swa, &self.rope, &x);
+                    let mut y = cb.attention.run(&self.config, workers, st, is_swa, &self.rope, &x, &lora);
                     drop(span);
                     let t2 = Instant::now();
                     act_on(&self.directions, &self.strengths, number, At::Mixer, &mut y);
@@ -1088,7 +1122,7 @@ impl MuseGlimmer {
                     let ffn_in = apply_pre_norm(&self.room.found, &cb.ffn_norm, hidden, self.config.epsilon);
                     let t3 = Instant::now();
                     let span = Span::new("feed-forward on the processor");
-                    let mut ffn_out = cb.ffn.run(&self.config, workers, &ffn_in);
+                    let mut ffn_out = cb.ffn.run(&self.config, workers, &ffn_in, &lora);
                     drop(span);
                     let t4 = Instant::now();
                     act_on(&self.directions, &self.strengths, number, At::Ffn, &mut ffn_out);
@@ -1318,7 +1352,9 @@ impl MuseGlimmer {
                     add_scores(&head.output, &head.x, wanted, wanted, hidden, self.vocabulary, &mut head.scores, &mut self.room.scores, &mut self.room.bytes)?;
                 } else if let Some(output) = &self.output {
                     let _span = Span::new("scores on the processor");
-                    self.room.scores.extend_from_slice(&workers.multiply(output, &factors(last, hidden)));
+                    let mut own = workers.multiply(output, &factors(last, hidden));
+                    add_low(&self.adapters, self.strengths.get(self.directions.len()..).unwrap_or(&[]), "output.weight", last, &mut own);
+                    self.room.scores.extend_from_slice(&own);
                 }
                 finish_logits(&mut self.room.scores[made..], self.config.logit_scale, self.config.softcap);
             }
@@ -1812,6 +1848,7 @@ impl Engine for MuseGlimmer {
                 early,
                 at: 0,
                 directions: Vec::new(),
+                adapters: Vec::new(),
                 strengths: Vec::new(),
             },
             None,
@@ -2015,7 +2052,7 @@ impl Engine for MuseGlimmer {
     }
 
     #[unconfined]
-    fn attach(&mut self, directions: Vec<Arc<Directions>>) -> Result<(), CardError> {
+    fn attach(&mut self, directions: Vec<Arc<Directions>>, adapters: Vec<Arc<Adapter>>) -> Result<Vec<String>, CardError> {
         let blocks = self.config.blocks;
         let made = put_on_cards(&directions, blocks, |block| self.places.get(block).map(|place| place.device).filter(|&device| device >= 0))?;
         for (block, own) in self.blocks.iter_mut().zip(made) {
@@ -2027,9 +2064,22 @@ impl Engine for MuseGlimmer {
             let mut made = put_on_cards(&directions, blocks, |block| if numbers.contains(&block) { Some(device) } else { None })?;
             for guest in &mut guests.guests { guest.block.steers = std::mem::take(&mut made[guest.number]); }
         }
-        self.strengths = vec![0.0; directions.len()];
-        self.directions = directions;
-        Ok(())
+        let mut taken = put_adapters(&mut self.weights(), &adapters, directions.len())?;
+        // The rest runs on the processor.
+        for (file, taken) in adapters.iter().zip(&mut taken) {
+            for (own, taken) in file.all.iter().zip(taken) {
+                let block = own.name.strip_prefix("blk.").and_then(|own| own.split_once('.')).and_then(|(block, what)| Some((block.parse::<usize>().ok()?, what)));
+                *taken |= match block {
+                    Some((block, what)) => own.experts == 1 && matches!(self.blocks.get(block), Some(PlacedBlock::Cpu(_)))
+                        && ["attn_q", "attn_k", "attn_v", "attn_gate", "attn_output", "ffn_gate", "ffn_up", "ffn_down"].iter().any(|name| what.strip_suffix(".weight") == Some(*name)),
+                    None => own.name == "output.weight" && self.output.is_some(),
+                };
+            }
+        }
+        let notes = all_taken(&adapters, &taken, blocks)?;
+        self.strengths = vec![0.0; directions.len() + adapters.len()];
+        (self.directions, self.adapters) = (directions, adapters);
+        Ok(notes)
     }
 
     fn steer(&mut self, strengths: &[f32]) {
@@ -2039,6 +2089,7 @@ impl Engine for MuseGlimmer {
             if let PlacedBlock::Gpu(block) = block { block.steers.set(strengths); }
         }
         for guest in self.guests.iter_mut().flat_map(|guests| &mut guests.guests) { guest.block.steers.set(strengths); }
+        for own in self.weights() { own.set(strengths); }
     }
 
     fn show(&mut self, sights: Vec<Sight>) -> bool {
@@ -2098,7 +2149,9 @@ impl Engine for MuseGlimmer {
             drafter.states(count + 1, &mut self.room.x)?;
             let states = &self.room.x[hidden..];
             let _span = Span::new("scores on the processor");
-            self.guesses.extend_from_slice(&workers.multiply(output, &factors(states, hidden)));
+            let mut own = workers.multiply(output, &factors(states, hidden));
+            add_low(&self.adapters, self.strengths.get(self.directions.len()..).unwrap_or(&[]), "output.weight", states, &mut own);
+            self.guesses.extend_from_slice(&own);
         }
         let guessed = began.elapsed();
         let scored = began.elapsed();

@@ -31,7 +31,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 10 | Adapters | 8 | Not begun | Only useful with adapters made for these three models, which nobody has looked for yet |
 | 11 | Speed trials | 23 | Three were measured and dropped | Beside the rest. Each stays only if it measures faster |
 
-`PROMPT.md` leaves out several of these today (several answers written at once, LoRA, formats other than GGUF, access from other computers). Several requests at once are planned. The others need the owner's yes before they are built.
+`PROMPT.md` leaves out several of these today (several answers written at once, formats other than GGUF, access from other computers). Several requests at once are planned. The others need the owner's yes before they are built.
 
 
 ## 1. Models it can run
@@ -347,8 +347,8 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 ## 17. Adapters and changing a model
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
-| 17.1 | LoRA at start | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Frink | Missing | 10 |  |
-| 17.2 | LoRA for each request, several at once | llama.cpp, vLLM, SGLang, TensorRT-LLM | Missing | 10 |  |
+| 17.1 | LoRA at start | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Frink | Partly | 10 | `--lora`, on the cards only, without routed experts. Built 2026-12-30, not yet tried on a card |
+| 17.2 | LoRA for each request, several at once | llama.cpp, vLLM, SGLang, TensorRT-LLM | Partly | 10 | `lora` in a request, as in llama.cpp |
 | 17.3 | Adding and removing LoRA while running | vLLM, SGLang, ExLlamaV3 | Missing | 10 |  |
 | 17.4 | Control vectors | llama.cpp | Partly | 10 | `--steer`, on the cards only. Built 2026-12-30, not yet tried on a card |
 | 17.5 | Merging a LoRA into a model | llama.cpp, MLX-LM | Missing | 10 |  |

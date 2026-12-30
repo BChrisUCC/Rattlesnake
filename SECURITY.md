@@ -19,8 +19,8 @@
   website still can't have its own name point here. With `--api-key-file` such a page needs the key too; only the question that a browser asks first (`OPTIONS`) is answered without it, and
   that answer has nothing but headers. Cookies are never allowed. An allowed page may do all that a program on this computer may: ask, read `/numbers`, list and delete saved chats. So a name of a
   website trusts all of that site, and `tauri://localhost` isn't Jan's alone: every app that is built with Tauri sends it on Linux and macOS. Together with a key, only the one that knows it gets in.
-- **Files for `--steer` are untrusted input** too. They go through the same parser, and names, shapes and numbers that don't fit the model, or aren't finite, are refused. They are only named at the start,
-  never by a request. A client can change how much they count, for itself (`steer` in a request) or for all (`POST /steer`), with the same key as for answers.
+- **Files for `--steer` and `--lora` are untrusted input** too. They go through the same parser, and names, shapes and numbers that don't fit the model, or aren't finite, are refused. They are only named at the start,
+  never by a request. A client can change how much they count, for itself (`steer` and `lora` in a request) or for all (`POST /steer`, `POST /lora-adapters`), with the same key as for answers.
 - **Model files are untrusted input.** The parser refuses truncated, overlapping, out-of-range or oversized headers
   before it allocates, and names any unsupported quant type. Parsers get proofs and fuzzing.
 - **Chat input and tool payloads are untrusted text.** They must never turn into control tokens. Qwen4's official encoder and

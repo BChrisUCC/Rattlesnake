@@ -68,9 +68,9 @@ echo hello | /mnt/Stuff/Engine/ref/bin/bazel run --distdir=/mnt/Stuff/Engine/ref
 tools/build.sh //engine/... //tests/...          # proves the crates and builds the test programs, exit 0 is the verdict
 tools/dev.sh //engine/kernels:kernels            # a quick proof trial of one crate, with no verdict
 tools/check_planted.sh                           # 30 planted bugs have to be refused. With a crate's name, only that crate's
-python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 96 Rattle/CUDA FFI calls
-python3 tools/check_steer.py bazel-bin/tests/steer/check       # directions: files, numbers and marks, no card (build //tests/steer:check)
-python3 tools/check_steer.py bazel-bin/tests/steer/check bazel-bin/tests/steer/card 0   # the same and the kernel on card 0 (build //tests/steer:card)
+python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 97 Rattle/CUDA FFI calls
+python3 tools/check_steer.py bazel-bin/tests/steer/check       # directions and LoRA adapters: files, numbers and marks, no card (build //tests/steer:check)
+python3 tools/check_steer.py bazel-bin/tests/steer/check bazel-bin/tests/steer/card 0   # the same and the kernels on card 0 (build //tests/steer:card)
 ref/.venv/bin/python tools/check_directions.py bazel-bin/tests/directions/find   # finding directions in made-up models, no card (build //tests/directions:find)
 python3 tools/check_docs.py                      # crate-table completeness, PROGRESS.md chronology, and cross-file markdown sync
 python3 tools/features_page.py OUT.html          # a page to search and filter from the tables of docs/FEATURES.md

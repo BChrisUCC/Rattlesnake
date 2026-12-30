@@ -619,6 +619,29 @@ __global__ void pair_up(const float *own, const float *streams, float *out, int 
     }
 }
 
+// Adds scale * B (A x) to some results of a matrix's product with `count` vectors. A has `rank` rows of `columns` numbers, and B has `rank` numbers for
+// each of the `rows` results from `first` on. `y` has `step` results for each vector.
+constexpr int MOST_RANK = 1024;
+__global__ void add_low(const float *a, const float *b, const float *x, float *y, uint64_t step, int columns, int rank, int rows, float scale) {
+    __shared__ float low[MOST_RANK], share[16];
+    x += (size_t)blockIdx.x * columns;
+    y += blockIdx.x * step;
+    for (int k = 0; k < rank; k++, a += columns) {
+        float sum = 0;
+        for (int i = threadIdx.x; i < columns; i += blockDim.x) sum = fmaf(a[i], x[i], sum);
+        sum = block_sum(sum, share);
+        if (threadIdx.x == 0) low[k] = sum;
+        // The next sum writes to `share` again.
+        __syncthreads();
+    }
+    for (int row = threadIdx.x; row < rows; row += blockDim.x) {
+        const float *own = b + (size_t)row * rank;
+        float sum = 0;
+        for (int k = 0; k < rank; k++) sum = fmaf(own[k], low[k], sum);
+        y[row] = fmaf(scale, sum, y[row]);
+    }
+}
+
 // Changes `rows` rows of `size` numbers along one direction: y -= strength * (y . v - center) * v. With `adds`, y += strength * v instead.
 __global__ void steer(float *y, const float *v, int size, float strength, float center, int adds) {
     __shared__ float share[16];
@@ -863,6 +886,16 @@ uint32_t shim_pair_up(const Allocation *own, const Allocation *streams, const Al
 uint32_t shim_add(const Allocation *to, const Allocation *from, uint32_t count) {
     START(to)
     add<<<(count + 255) / 256 < 4096 ? (count + 255) / 256 : 4096, 256>>>(F(to), F(from), count);
+    return cudaGetLastError();
+}
+
+// One block for each vector.
+uint32_t shim_add_low(
+    const Allocation *low, uint64_t a, uint64_t b, uint32_t rank, uint32_t columns, const Allocation *x, uint64_t x_first, const Allocation *y, uint64_t y_first,
+    uint64_t step, uint32_t first, uint32_t rows, uint32_t count, float scale
+) {
+    START(y)
+    if (rows && count) add_low<<<count, 256>>>(F(low) + a, F(low) + b, F(x) + x_first, F(y) + y_first + first, step, columns, rank, rows, scale);
     return cudaGetLastError();
 }
 

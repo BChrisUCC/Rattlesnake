@@ -218,6 +218,20 @@ mod shim {
                 × (count * 4 ≤ to.now.len)
                 × (count * 4 ≤ from.now.len)
             };
+        /// Each of `count` vectors of `columns` floats goes through A and B, and is added to `rows` of its `step` results from `first` on.
+        pub safe fn shim_add_low(
+            low: &Allocation, a: u64, b: u64, rank: u32, columns: u32, x: &Allocation, x_first: u64, y: &Allocation, y_first: u64,
+            step: u64, first: u32, rows: u32, count: u32, scale: f32,
+        ) -> u32
+            requires {
+                (low.now.device ≡ y.now.device) × (x.now.device ≡ y.now.device)
+                × (rank ≤ 1024)
+                × ((a + rank * columns) * 4 ≤ low.now.len)
+                × ((b + rows * rank) * 4 ≤ low.now.len)
+                × ((x_first + count * columns) * 4 ≤ x.now.len)
+                × ((y_first + count * step) * 4 ≤ y.now.len)
+                × (first + rows ≤ step)
+            };
         pub safe fn shim_steer(
             y: &Allocation, v: &Allocation, v_first: u64, rows: u32, size: u32, strength: f32, center: f32, adds: u32,
         ) -> u32
@@ -581,6 +595,36 @@ pub fn add(
         return Err(Refused::Place("add"));
     }
     started(shim::shim_add(&to.it, &from.it, count))
+}
+
+/// Two thin matrices whose product a LoRA adapter adds to a matrix: `rank` rows of `columns` floats from `a` on, and from `b` on `rank` floats for each
+/// result.
+#[derive(Clone, Copy)]
+pub struct Low<'a> {
+    pub room: &'a Buffer,
+    pub a: u64,
+    pub b: u64,
+    pub rank: u32,
+    pub columns: u32,
+}
+
+/// Adds `scale * B (A x)` for each of `count` vectors, whose results lie `step` floats apart, to `rows` of them from `first` on.
+pub fn add_low(
+    low: &Low, x: &Buffer, x_first: u64, y: &mut Buffer, y_first: u64, step: u64, first: u32, rows: u32, count: u32, scale: f32,
+) -> Result<(), Refused> {
+    let own = &low.room.it;
+    let fits = own.device == y.it.device
+        && x.it.device == y.it.device
+        && low.rank <= 1024
+        && ends_by(low.a, low.rank as u64, low.columns as u64, 4, own.len)
+        && ends_by(low.b, rows as u64, low.rank as u64, 4, own.len)
+        && ends_by(x_first, count as u64, low.columns as u64, 4, x.it.len)
+        && ends_by(y_first, count as u64, step, 4, y.it.len)
+        && first as u64 + rows as u64 <= step;
+    if !fits || count > 0xffff {
+        return Err(Refused::Place("add_low"));
+    }
+    started(shim::shim_add_low(own, low.a, low.b, low.rank, low.columns, &x.it, x_first, &y.it, y_first, step, first, rows, count, scale))
 }
 
 /// Takes from each of `rows` rows of `y` its part along `v`, as far as it differs from `center`, `strength` times. 1 removes it, 2 turns it

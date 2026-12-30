@@ -14,6 +14,7 @@ use crate::room::{PLACES, Room, Sizes, add_scores, begin_scores, end_choices, en
 use crate::nemochonk_scratch::Scratch;
 use crate::saved::{self, Copy, Mark, Rows, Snap};
 use crate::steers::{Steers, put_on_cards};
+use crate::weight::{Weight, attach_all};
 use compute::{Expert, Workers};
 
 use gpu::layers::{AT_ONCE, Kept};
@@ -25,7 +26,7 @@ use qwen4::{PICTURES, Sight, Sights};
 use sampling::Coming;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use steer::Directions;
+use steer::{Adapter, Directions};
 
 /// So many experts at most move to one card while the other works on a token, and so many of them to one block. 40 take about 5.6 ms.
 const BROUGHT: usize = 40;
@@ -50,6 +51,17 @@ enum Work {
     Dense { input: Reader, output: Writer, layer: Dense },
     /// `before` reads the streams before the block's mixer writes to them.
     Experts { before: Reader, input: Reader, output: Writer, routing: Routing, experts: Cached, pool: Pool },
+}
+
+/// All matrices that an adapter can change, but not those of experts.
+fn weights<'a>(blocks: &'a mut [Block], output: &'a mut Weight) -> Vec<&'a mut Weight> {
+    let mut out = Vec::new();
+    for block in blocks {
+        match &mut block.memory { Memory::Recurrent(own) => own.weights(&mut out), Memory::Attention(own) => own.weights(&mut out) }
+        match &mut block.work { Work::Nothing => {} Work::Dense { layer, .. } => layer.weights(&mut out), Work::Experts { routing, .. } => routing.weights(&mut out) }
+    }
+    out.push(output);
+    out
 }
 
 struct Block {
@@ -94,7 +106,7 @@ pub struct NemoChonk {
     blocks: Vec<Block>,
     scratch: Vec<Scratch>,
     last: Reader,
-    output: Matrix,
+    output: Weight,
     scores: Buffer,
     vocabulary: usize,
     batch: usize,
@@ -1135,14 +1147,16 @@ impl Engine for NemoChonk {
     }
 
     #[unconfined]
-    fn attach(&mut self, directions: Vec<Arc<Directions>>) -> Result<(), CardError> {
+    fn attach(&mut self, directions: Vec<Arc<Directions>>, adapters: Vec<Arc<Adapter>>) -> Result<Vec<String>, CardError> {
         let made = put_on_cards(&directions, self.blocks.len(), |block| self.places.get(block).map(|place| place.device))?;
         for (block, own) in self.blocks.iter_mut().zip(made) { block.steers = own; }
-        Ok(())
+        let blocks = self.blocks.len();
+        attach_all(&mut weights(&mut self.blocks, &mut self.output), &adapters, directions.len(), blocks)
     }
 
     fn steer(&mut self, strengths: &[f32]) {
         for block in &mut self.blocks { block.steers.set(strengths); }
+        for own in weights(&mut self.blocks, &mut self.output) { own.set(strengths); }
     }
 
     fn places(&self) -> &[Place] { &self.places }

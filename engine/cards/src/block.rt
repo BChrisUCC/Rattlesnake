@@ -5,6 +5,7 @@ use crate::grouped::FEW_TOKENS;
 use crate::scratch::{Scratch, most_and_chunks};
 use gguf::Quant;
 use crate::saved::Rows;
+use crate::weight::Weight;
 use gpu::layers::Kept;
 use gpu::{Buffer, CudaError, Experts, Matrix, Refused, layers, split};
 use qwen4::{Config, Files, LoadError};
@@ -140,7 +141,7 @@ impl Loader<'_> {
     }
 
     #[unconfined]
-    pub fn matrix(&self, name: &str, columns: usize, rows: usize) -> Result<Matrix, CardError> {
+    pub fn matrix(&self, name: &str, columns: usize, rows: usize) -> Result<Weight, CardError> {
         let (quant, mut bytes) = self.files.packed(name, columns, rows, 1)?;
         let split = split(quant, &bytes, columns);
         let is_split = split.is_some();
@@ -150,7 +151,8 @@ impl Loader<'_> {
             return Err(CardError::Place("matrix"));
         }
         let matrix = Matrix::new(self.room.clone(), at, quant, columns as u64, rows as u64);
-        (if is_split { matrix.and_then(|matrix| matrix.is_split()) } else { matrix }).ok_or(CardError::Place("matrix"))
+        let matrix = (if is_split { matrix.and_then(|matrix| matrix.is_split()) } else { matrix }).ok_or(CardError::Place("matrix"))?;
+        Ok(Weight::new(matrix, self.device, name, columns, rows))
     }
 
     #[unconfined]
@@ -192,13 +194,16 @@ impl Loader<'_> {
 
 pub struct Mixer {
     norm: Buffer,
-    down: Matrix,
-    up: Matrix,
+    down: Weight,
+    up: Weight,
     /// The last mixer makes no shares.
     streams: usize,
 }
 
 impl Mixer {
+    /// All matrices here that an adapter can change.
+    pub fn weights<'a>(&'a mut self, out: &mut Vec<&'a mut Weight>) { out.extend([&mut self.down, &mut self.up]) }
+
     #[unconfined]
     pub fn read(config: &Config, loader: &Loader, names: [String; 3], streams: usize) -> Result<Mixer, CardError> {
         let wide = config.hidden * config.streams;
@@ -251,29 +256,29 @@ impl Mixer {
 }
 
 pub struct Recurrent {
-    input: Matrix,
-    rates: Matrix,
+    input: Weight,
+    rates: Weight,
     conv: Buffer,
     fade: Buffer,
     bias: Buffer,
     norm: Buffer,
-    output: Matrix,
+    output: Weight,
 }
 
 pub struct Attention {
-    queries: Matrix,
-    keys: Matrix,
-    values: Matrix,
-    output: Matrix,
+    queries: Weight,
+    keys: Weight,
+    values: Weight,
+    output: Weight,
     query_norm: Buffer,
     key_norm: Buffer,
-    indexer_queries: Matrix,
-    indexer_keys: Matrix,
+    indexer_queries: Weight,
+    indexer_keys: Weight,
     indexer_query_norm: Buffer,
     indexer_key_norm: Buffer,
     /// `keys` and `values` as one matrix, and `indexer_queries` and `indexer_keys`, if they lie so.
-    keys_values: Option<Matrix>,
-    indexer_both: Option<Matrix>,
+    keys_values: Option<Weight>,
+    indexer_both: Option<Weight>,
 }
 
 /// After a pass of so many tokens or fewer, a text can forget the last ones without reading the others again. A draft of 8 tokens has one before it.
@@ -340,6 +345,9 @@ impl State {
 }
 
 impl Recurrent {
+    /// All matrices here that an adapter can change.
+    pub fn weights<'a>(&'a mut self, out: &mut Vec<&'a mut Weight>) { out.extend([&mut self.input, &mut self.rates, &mut self.output]) }
+
     #[unconfined]
     pub fn read(config: &Config, loader: &Loader, name: &impl Fn(&str) -> String) -> Result<Recurrent, CardError> {
         let (keys, values) = (config.key_heads * config.state_size, config.value_heads * config.state_size);
@@ -375,6 +383,12 @@ impl Recurrent {
 }
 
 impl Attention {
+    /// All matrices here that an adapter can change. The joined ones are a second way to the same.
+    pub fn weights<'a>(&'a mut self, out: &mut Vec<&'a mut Weight>) {
+        out.extend([&mut self.queries, &mut self.keys, &mut self.values, &mut self.output, &mut self.indexer_queries, &mut self.indexer_keys]);
+        out.extend(self.keys_values.iter_mut().chain(&mut self.indexer_both));
+    }
+
     #[unconfined]
     pub fn read(config: &Config, loader: &Loader, name: &impl Fn(&str) -> String) -> Result<Attention, CardError> {
         let (hidden, size) = (config.hidden, config.head_size);
@@ -461,8 +475,8 @@ impl Attention {
 }
 
 pub struct Table {
-    key: Matrix,
-    value: Matrix,
+    key: Weight,
+    value: Weight,
     key_norm: Buffer,
     query_norm: Buffer,
     conv_norm: Buffer,
@@ -470,6 +484,9 @@ pub struct Table {
 }
 
 impl Table {
+    /// All matrices here that an adapter can change.
+    pub fn weights<'a>(&'a mut self, out: &mut Vec<&'a mut Weight>) { out.extend([&mut self.key, &mut self.value]) }
+
     #[unconfined]
     pub fn read(config: &Config, loader: &Loader, name: &impl Fn(&str) -> String) -> Result<Table, CardError> {
         let wide = config.hidden * config.streams;

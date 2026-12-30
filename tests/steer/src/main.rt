@@ -2,12 +2,21 @@
 #![dialect(Rust)]
 //! `check read ARCHITECTURE BLOCKS HIDDEN [FIRST LAST] FILE` says what is in a file with directions, or why it is refused.
 //! `check act FILE.bin SIZE STRENGTH CENTER|add OUT.bin`: the file has a vector of SIZE floats and then rows of them, which are changed along it.
+//! `check adapter ARCHITECTURE FILE NAME=COLUMNS,ROWS,EXPERTS...` says what is in an adapter for a model with these tensors, or why it is refused.
+//! `check add ARCHITECTURE FILE NAME=COLUMNS,ROWS,EXPERTS TENSOR EXPERT STRENGTH IN.bin OUT.bin`: IN has an x and then a y, to which the adapter's part is added.
 //! `check mark STRENGTH...` gives the marks of settings.
 
-use steer::{How, Shape, act, mark, read_directions};
+use steer::{How, Shape, act, mark, read_adapter, read_directions};
 
 fn floats(path: &str) -> Vec<f32> {
     std::fs::read(path).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+}
+
+fn shape_of(all: &[&str], name: &str) -> Option<[u64; 4]> {
+    all.iter().find_map(|own| own.split_once('=').filter(|own| own.0 == name)).map(|(_, own)| {
+        let own: Vec<u64> = own.split(',').map(|x| x.parse().unwrap()).collect();
+        [own[0], own[1], own[2], 1]
+    })
 }
 
 fn hex(bytes: &[u8]) -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() }
@@ -37,6 +46,26 @@ fn main() -> u8 {
             act(how, strength.parse().unwrap(), vector, &mut y);
             let bytes: Vec<u8> = y.iter().flat_map(|x| x.to_le_bytes()).collect();
             std::fs::write(out, &bytes).unwrap();
+            0
+        }
+        ["adapter", architecture, path, ref model @ ..] => match read_adapter(path, architecture, &|name| shape_of(model, name)) {
+            Ok(own) => {
+                println!("{} {}", own.name, hex(&own.digest));
+                for one in &own.all { println!("{} experts {} rank {} columns {} rows {} from {} factor {}", one.name, one.experts, one.rank, one.columns, one.rows, one.first, one.factor); }
+                0
+            }
+            Err(why) => { println!("refused: {why}"); 1 }
+        },
+        ["add", architecture, path, model, tensor, expert, strength, from, out] => {
+            let own = read_adapter(path, architecture, &|name| shape_of(&[model], name)).unwrap_or_else(|why| panic!("{why}"));
+            let all = floats(from);
+            for one in own.all.iter().filter(|one| one.name == tensor) {
+                let (x, y) = all.split_at(one.columns);
+                let mut y = y.to_vec();
+                one.act(expert.parse().unwrap(), strength.parse().unwrap(), x, &mut y);
+                let bytes: Vec<u8> = y.iter().flat_map(|x| x.to_le_bytes()).collect();
+                std::fs::write(out, &bytes).unwrap();
+            }
             0
         }
         ["mark", ref strengths @ ..] => {

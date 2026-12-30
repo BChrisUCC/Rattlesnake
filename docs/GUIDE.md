@@ -73,6 +73,7 @@ Commands in both:
 | `/set NAME VALUE` | A setting for the next answers, such as `/set temp 0.7` or `/set max-tokens 4000`, with the names of the options |
 | `/system TEXT` | Tells the model how to answer. Without a text, that is taken away |
 | `/steer X`, `/steer NAME X` | How much the files of `--steer` count from the next answer on, or `off` |
+| `/lora X`, `/lora NAME X` | The same for the adapters of `--lora` |
 | `/stats` | All numbers of the last answer |
 | `/quit`, Ctrl+D | Ends |
 
@@ -120,6 +121,7 @@ More options:
 | `--chat-template FILE\|own` | Writes chats with a Jinja template instead of the built-in one (below) |
 | `--embeddings FILE`, `--rerank FILE`, `--embeddings-max-tokens N` (4096) | With `--serve`: a second model that turns texts into vectors, one that ranks documents, and the longest text for the two (below) |
 | `--steer FILE:X`, `--steer-layers A-B` | Weakens, removes or reverses directions while the model runs (below) |
+| `--lora FILE:X` | Adds a LoRA adapter X times (below) |
 | `--allow-origin NAME` | Lets pages and apps in that send exactly this `Origin`, such as `tauri://localhost` for Jan. Can be given several times, none by default. Read `SECURITY.md` first |
 | `RATTLENODE_API_KEY` (in the environment) | A key that clients have to send, beside those of `--api-key-file` |
 
@@ -226,6 +228,7 @@ It listens on `http://127.0.0.1:8080`, only for programs on this computer. With 
 | `GET /v1/models`, `/health`, `/metrics` | The models with the length of a text (`context_length`), and `/metrics` in Prometheus' form |
 | `GET /`, `/page` | The page for the browser: chat, status, statistics, settings, and how to connect apps |
 | `GET`, `POST /steer` | The files of `--steer` with their strengths, and changing them for all |
+| `GET`, `POST /lora-adapters` | The adapters of `--lora`, as in llama.cpp |
 | `GET /numbers`, `/experts` | What that page shows, as JSON |
 | `GET /stats`, `/stats/table`, `DELETE /stats` | The statistics as JSON, all their lines as a table (CSV), and deleting them |
 | `GET /openapi.json` | All paths and the fields of requests, in OpenAPI's form |
@@ -302,6 +305,18 @@ rattlenode directions NORMAL-00001-of-00002.gguf CHANGED-00001-of-00002.gguf --o
 It only uses the processor and changes neither file. For each layer it tells how the two differ. If directions were taken out, it writes them: then `--steer calm.gguf:1` lets the normal model do what the changed one does.
 Most such files take only a part of a direction out, such as 0.4 of it, and the table shows how much. So `:2` takes twice as much out, which is no reversal. With `--whole`, `:1` takes the directions out completely and `:2` reverses them. The two files may be rounded in different ways. If the change is of another kind, it says so and writes nothing. `--lora` then writes it as a LoRA adapter.
 `--layers 10-30` looks at a part of the layers, and `--threads N` sets how many threads work.
+
+### LoRA adapters: small files that change a model
+`--lora FILE:X` adds an adapter X times to the model while it runs, once without X, and 0 is off. It takes the GGUF files that llama.cpp takes, with its rule for their strength (`alpha / rank`), and in any number format of its converter.
+It can be given several times, also together with `--steer`, and needs the cards. The model's file stays as it is. X can change at any time and holds from the next answer on, with the same rule for remembered chats as for directions:
+- in the terminal with `/lora 0.5`, `/lora off`, or `/lora NAME 0.5`;
+- in a request with `"lora": [{"id": 0, "scale": 0.5}]`. Adapters that aren't in the list are off for this answer, and an empty list changes nothing. The ids come from `GET /lora-adapters`;
+- for all clients with `POST /lora-adapters` and the same as the body. There, an empty list turns all off.
+
+Unlike llama.cpp, the program refuses an id that doesn't exist, and at the start an adapter with a part that it can't use, with the part's name. Those are the table of token embeddings, norms, and the parts of routed experts so far.
+An adapter's part for a block that only drafts is left out with a warning, since no answer depends on it.
+
+Off, an adapter only takes memory on the cards. On, each of its matrices is a small step more.
 
 ### Answers of a fixed shape
 `response_format` (`json_object`, `json_schema`, `structural_tag`), `text.format` in the Responses form, Anthropic's `output_config.format`, vLLM's `guided_json`, `guided_regex`,

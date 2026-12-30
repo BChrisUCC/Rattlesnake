@@ -498,13 +498,14 @@ fn connection(stream: &mut Client, shared: &Arc<Shared>, jobs: &Sender<Work>) ->
                         Err(message) => (400, failure(form, &message, false)),
                     }
                 }
-            } else if path == "/steer" {
+            } else if path == "/steer" || path == "/lora-adapters" {
+                let kind = if path == "/steer" { Kind::Steer } else { Kind::Adapter };
                 match method.as_str() {
-                    "GET" => (200, dials(shared, Kind::Steer)),
+                    "GET" => (200, dials(shared, kind)),
                     "POST" if !is_json => refuse(415, "the Content-Type has to be application/json"),
                     "POST" => {
                         if !receive_body(stream, &mut bytes, &head) { return Ok(()); }
-                        match turn(shared, &bytes[head.body..head.body + head.length]) {
+                        match turn(shared, kind, &bytes[head.body..head.body + head.length]) {
                             Ok(()) => (200, String::from("{\"success\":true}")),
                             Err(message) => refuse(400, &message),
                         }
@@ -557,15 +558,20 @@ fn dials(shared: &Shared, kind: Kind) -> String {
     let now = own.now();
     let all: Vec<String> = own.of(kind).into_iter().enumerate().map(|(id, at)| {
         let one = &own.all()[at];
-        format!("{{\"id\":{id},\"name\":{},\"path\":{},\"scale\":{}}}", quoted(&one.name), quoted(&one.path), now[at])
+        // The last two are llama.cpp's.
+        let more = if kind == Kind::Adapter { ",\"task_name\":\"\",\"prompt_prefix\":\"\"" } else { "" };
+        format!("{{\"id\":{id},\"name\":{},\"path\":{},\"scale\":{}{more}}}", quoted(&one.name), quoted(&one.path), now[at])
     }).collect();
     format!("[{}]", all.join(","))
 }
 
-/// Changes how much directions count from the next answer on: `{"NAME": 2}`, or a number for all.
-fn turn(shared: &Shared, body: &[u8]) -> Result<(), String> {
+/// Changes how much directions or adapters count from the next answer on: `{"NAME": 2}` or a number for all, and llama.cpp's list for adapters.
+fn turn(shared: &Shared, kind: Kind, body: &[u8]) -> Result<(), String> {
     let body = json::parse(body).ok_or("the body isn't JSON")?;
-    let strengths = crate::wishes::steered(&body, &shared.speaker)?;
+    let strengths = match kind {
+        Kind::Steer => crate::wishes::steered(&body, &shared.speaker)?,
+        Kind::Adapter => { let mut own = shared.speaker.dials.now(); crate::wishes::adapted(&body, &shared.speaker, &mut own)?; own }
+    };
     shared.speaker.dials.set(&strengths);
     Ok(())
 }
