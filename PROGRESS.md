@@ -137,7 +137,9 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
   The accepted ways around this are in `docs/MISMATCH.md`, part A.
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
-## Next step (2026-12-29)
+## Next step (2026-12-30)
+**Terminal work, branch `terminal-2026-12-30`, not merged:** progress bars, reports with charts, `top`, `bench MODEL` and saved chats are built and pass all checks without a model. Open: checks with a loaded model, the speed against the old program, then the owner's decision about merging. Details in the last entry of the log.
+
 **Merged locally into `main` at the owner's request (2026-12-29, `5d2dfed`, not pushed):** speed review groups `G1`–`G6` (`g1-nemo-prefill-2026-12-28`, `g2-muse-kernels-2026-12-28`, `g3-load-hygiene-2026-12-28`, `g4-vram-cache-2026-12-28`, `g5-sample-pool-2026-12-28`, `g6-ampere-cpasync-2026-12-28`), on top of `fix-review-2026-12-28` (`d36cf57`).
 
 **Pending owner decision:** whether to push `main` and remove the six merged worktrees under `/mnt/Stuff/Engine-worktrees/Engine-g{1..6}-*`.
@@ -1279,9 +1281,6 @@ Asked for by the owner. Branch `formats-2026-12-28`, with local `main` (`23585f2
 - **Batch 6 (planner, cache, pictures):** `engine/planner/src/needs.rt` (`for_block` returns `Option<u64>`, checked arithmetic for `own.state`); `engine/cache/src/all.rt` (assert finite growth and positive denominator in `weigh_recent`); `engine/pictures/src/png.rt` (validate `PLTE` length/non-empty/multiple of 3); `engine/pictures/src/jpeg.rt` (reject duplicate `SOF` component IDs, check TIFF magic `42`).
 - **Checks passed:** `python3 tools/check_ffi.py` (`OK: 93 FFI functions match 1:1`), `python3 tools/check_docs.py` (exit 0), `bash -n tools/{install,package,serve,site,build,capped}.sh` (exit 0), `bash tools/check_planted.sh nonexistent` (exit 1 as expected), full build & proofs `tools/capped.sh 32G tools/build.sh ...` (exit 0), `serve:tools` (exit 0), `serve:beside` (exit 0), `grammar:check` (`neg_fuzz_accepted=0, pos_gen_ok=103`), `check_grammar.py` (`2701 grammars, 16223 texts, 7991 random walks, 0 wrong`), `check_watch_parts.py` (all ok), `check_pictures.py` (all right, 12,500 damaged files), `check_plan.py` (`336 plans, 0 failed`), `check_tokenizer.py` (`60182 texts, 0 differ`), `check_chat.py` (`3000 conversations, 0 differ`), `check_chat_muse_glimmer.py` (`3000 conversations, 0 differ`), `check_experts.py` (`failed: 0`), `check_kernels.py` on devices 0 and 1 with `SPLIT=1 CLOSE=1` (exit 0), `check_server.py` on Qwen4 (all checks pass, 0 swap, 79.9 tok/s), `check_tools.py` on Qwen4 (all 27 checks pass), `check_router.py` (39 files, 42 origins, 193 checks right), and `check_muse_glimmer_server.py` (6/6, 0 swap, loaded in 4.7 s).
 - **Deferred items:** `MAX_CURSORS` overflow propagation (`engine/grammar/src/lib.rt`), `token_type == 4` for non-Qwen2 (`engine/tokenizer/src/vocabulary.rt`), XML tool-call schema gaps (`engine/grammar/src/schema.rt`), CPU NaN masking policy (`qwen4`/`nemochonk`), `AttentionState` `config.group` storage (`engine/qwen4/src/attention.rt`), detached signatures in `tools/install.sh`, per-thread `sigaltstack` (`engine/watch/shim/crash.c`), PNG `IEND`/non-consecutive `IDAT`, `%z`/`%Z` (`engine/template/src/dates.rt`), `check_planted.sh` AnTT-specific error check, `formats.h` `blocks >= 8` guard, and `engine/gpu/BUILD.bazel` `-Wall/-Wextra`.
-
-### Terminal work, not merged (2026-12-30)
-- Branch `terminal-2026-12-30`: progress bars, reports with charts, `top`, `bench MODEL` and saved chats are built and pass all checks without a model. Checks with a loaded model and the speed against the old program are open.
 
 ### Speed review groups G1–G6 merged into main (2026-12-29)
 - **Merge commit:** `5d2dfed` (conflict-free octopus merge onto `main` / `d36cf57`, **not pushed**; 18 files changed, `+533/-60`). Report and raw logs: `/mnt/Stuff/reports/speed-review-2026-12-28/`.
