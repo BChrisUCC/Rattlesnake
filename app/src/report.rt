@@ -1,7 +1,11 @@
 //! Reports on standard output for a person: with colors, bars and aligned columns. Programs and files get the plain texts from where these come from.
 
-use crate::bar::Wait;
-use look::{Line, Paint};
+use crate::bar::{Wait, gb};
+use aids::catalog::{KNOWN, version_of, versions};
+use aids::{at, count_at, float_at, text_at};
+use figures::{Figures, grouped, seconds};
+use json::Value;
+use look::{Head, Line, Paint, SIGNS, Table, fitted, stacked};
 use watch::live::write;
 use watch::terminal::{is_live, is_report, out_style, size};
 
@@ -50,8 +54,9 @@ pub fn doctor(model: Option<&str>) -> bool {
     });
     if let Some(own) = wait { own.end(); }
     let count = |own: usize, one: &str, more: &str| if own == 1 { format!("1 {one}") } else { format!("{own} {more}") };
-    print(&if !is_good { Line::of(Paint::Bad, &format!("\nNot ready: {}", count(bad, "thing has to be repaired", "things have to be repaired"))) }
-        else if notes > 0 { Line::of(Paint::Good, "\nReady").then(Paint::Plain, &format!(", with {} above", count(notes, "note", "notes"))) } else { Line::of(Paint::Good, "\nReady") });
+    write("\n", true);
+    print(&if !is_good { Line::of(Paint::Bad, &format!("Not ready: {}", count(bad, "thing has to be repaired", "things have to be repaired"))) }
+        else if notes > 0 { Line::of(Paint::Good, "Ready").then(Paint::Plain, &format!(", with {} above", count(notes, "note", "notes"))) } else { Line::of(Paint::Good, "Ready") });
     is_good
 }
 
@@ -68,4 +73,208 @@ pub fn trial(tool: &str, server: &aids::Server, model: &str, named: Option<&str>
     });
     if let Some(own) = wait { own.end(); }
     done
+}
+
+fn pale(text: &str) -> Line { Line::of(Paint::Pale, text) }
+
+/// Such as "Address for apps  http://...".
+pub fn labeled(name: &str, value: Line) -> Line { Line::of(Paint::Plain, "  ").then(Paint::Pale, &format!("{name:<17}")).and(&value) }
+
+/// A memory in one row: its name, a bar, how much is used, and facts of which those with the highest number are left out first.
+pub fn gauge(name: &str, used: u64, total: u64, facts: &[(u8, Line)], columns: usize) -> Line {
+    let start = Line::of(Paint::Plain, "  ").and(&Line::of(Paint::Plain, name).cut(16)).filled(19);
+    let wide = (columns / 6).clamp(8, 24);
+    let mut parts = vec![(0, start.and(&look::bar(used as f64 / total.max(1) as f64, wide, None)).then(Paint::Plain, &format!("  {:>5}", gb(used))).then(Paint::Pale, &format!(" of {:>5} GB", gb(total))))];
+    parts.extend(facts.iter().cloned());
+    fitted(&parts, columns)
+}
+
+/// What a card is doing, from the server's numbers. `slows` is the heat at which its driver slows it down, if that is known: ten degrees below, it is
+/// something to look at. The power is told as it is, since a card at its limit does what it should.
+pub fn card(own: &Value, slows: Option<f64>, columns: usize) -> Line {
+    let number = |name: &str| float_at(own, &[name]);
+    let mut facts = Vec::new();
+    if let Some(load) = number("load") { facts.push((2, pale("load ").then(Paint::Plain, &format!("{load:>3.0}%")))); }
+    if let Some(heat) = number("heat") {
+        let paint = match slows { Some(most) if heat >= most => Paint::Bad, Some(most) if heat >= most - 10.0 => Paint::Warn, _ => Paint::Plain };
+        facts.push((1, Line::of(paint, &format!("{heat:.0} °C{}", match paint { Paint::Bad => " too hot", Paint::Warn => " hot", _ => "" }))));
+    }
+    if let Some(power) = number("power") { facts.push((3, Line::of(Paint::Plain, &format!("{power:>3.0}")).then(Paint::Pale, &number("power_limit").map_or(String::from(" W"), |most| format!(" of {most:.0} W"))))); }
+    gauge(&crate::loading::short(&text_at(own, &["name"]).unwrap_or_default()), count_at(own, &["used"]).unwrap_or(0), count_at(own, &["total"]).unwrap_or(0), &facts, columns)
+}
+
+/// The RAM of a server on this computer.
+pub fn ram(numbers: &Value, columns: usize) -> Line {
+    let swap = count_at(numbers, &["memory", "swap"]).unwrap_or(0);
+    let what = if swap > 50_000_000 { Line::of(Paint::Warn, &format!("{} GB in swap, which is slow", gb(swap))) } else { pale("nothing in swap") };
+    gauge("RAM", count_at(numbers, &["memory", "ram"]).unwrap_or(0), crate::all_memory(), &[(1, what)], columns)
+}
+
+/// What a server is doing, in a word or two with its color.
+pub fn doing(numbers: &Value) -> Line {
+    let float = |path: &[&str]| float_at(numbers, path).unwrap_or(0.0);
+    match text_at(numbers, &["state"]).as_deref() {
+        Some("writing") => Line::of(Paint::Good, "writing"),
+        Some("reading") => Line::of(Paint::Accent, "reading"),
+        Some("loading") => Line::of(Paint::Accent, "loading a model"),
+        Some("idle") => Line::of(Paint::Good, "ready"),
+        _ if float(&["uptime"]) > 0.0 => Line::of(Paint::Good, "ready"),
+        _ => pale("no model is loaded"),
+    }
+}
+
+/// `status` for one server that told its numbers.
+pub fn status(model: &str, address: &str, log: Option<&str>, numbers: &Value, columns: usize) -> Vec<Line> {
+    let count = |path: &[&str]| count_at(numbers, path).unwrap_or(0);
+    let float = |path: &[&str]| float_at(numbers, path).unwrap_or(0.0);
+    let mut head = Line::of(Paint::Strong, model);
+    let loaded = text_at(numbers, &["model"]).filter(|name| name != model);
+    if let Some(name) = &loaded { head.push(Paint::Pale, &format!(", {name}")); }
+    let mut head = head.then(Paint::Plain, "   ").and(&doing(numbers));
+    let speed = match text_at(numbers, &["state"]).as_deref() { Some("writing") => float(&["now", "written"]), Some("reading") => float(&["now", "read"]), _ => 0.0 };
+    if speed > 0.0 { head = head.then(Paint::Plain, " ").then(Paint::Strong, &format!("{speed:.0} tokens/s")); }
+    let waiting = count(&["requests", "waiting"]);
+    if waiting > 0 { head = head.then(Paint::Warn, &format!("   {waiting} waiting")); }
+    let plain = |text: String| Line::of(Paint::Plain, &text);
+    let mut out = vec![head, labeled("Address for apps", plain(format!("http://{address}/v1"))), labeled("In the browser", plain(format!("http://{address}")))];
+    if at(numbers, &["uptime"]).is_none() { return out; }
+    let failed = count(&["requests", "failed"]);
+    let mut answers = plain(format!("{}, {} tokens written, in {}", grouped(count(&["requests", "answered"]) as usize), grouped(count(&["tokens", "written"]) as usize), seconds(float(&["uptime"]))));
+    if failed > 0 { answers = answers.then(Paint::Bad, &format!(", {failed} failed")); }
+    out.push(labeled("Answers", answers));
+    if float(&["last", "written"]) > 0.0 { out.push(labeled("Last answer", Line::of(Paint::Strong, &format!("{:.0} tokens/s", float(&["last", "written"]))).then(Paint::Plain, &format!(", first word after {}", seconds(float(&["last", "first_token"])))))); }
+    out.push(labeled("Chats", plain(format!("{} known, {} GB, each up to {} tokens", count(&["chats", "ram"]), gb(count(&["chats", "ram_bytes"])), grouped(count(&["context"]) as usize)))));
+    if let Some(log) = log { out.push(labeled("Log", pale(log))); }
+    out.push(Line::new());
+    for own in at(numbers, &["cards"]).and_then(|own| own.list()).unwrap_or(&[]) { out.push(card(own, None, columns)); }
+    out.push(ram(numbers, columns));
+    out
+}
+
+/// `cards`: each card with its memory and what it is used for.
+#[unconfined]
+pub fn cards() -> Option<Vec<Line>> {
+    let own = gpu::cards().ok().filter(|own| !own.is_empty())?;
+    let (names, columns, mut used) = (crate::loading::names(&own), columns(), 0);
+    let mut out = Vec::new();
+    for card in &own {
+        let name = names.iter().find(|one| one.0 == card.device).map_or(String::from("(name not known)"), |own| own.1.clone());
+        let what = if !gpu::runs(card.capability) { Line::of(Paint::Warn, &format!("not used: the kernels aren't built for its compute capability {}.{}", card.capability / 10, card.capability % 10)) }
+            else if used == 2 { pale("not used: the engine takes two cards. --gpu chooses one") }
+            else { used += 1; pale(if card.capability >= 80 { "blocks and experts, the faster kind" } else { "blocks and experts" }) };
+        out.push(gauge(&format!("{} {name}", card.device), card.total.saturating_sub(card.free), card.total, &[(1, what)], columns));
+    }
+    Some(out)
+}
+
+/// `list`: each model with its versions, whether it fits, and when it answered last.
+#[unconfined]
+pub fn list(places: &[String]) -> Vec<Line> {
+    // From the driver's own list, since asking CUDA would take some of the cards' memory, which a program that loads a model may need.
+    let (free, whole) = serve::cards().iter().take(2).fold((0, 0), |sum, own| { let (used, total) = (own.state.used.unwrap_or(0), own.state.total.unwrap_or(0)); (sum.0 + total.saturating_sub(used), sum.1 + total) });
+    let (ram, now) = (crate::all_memory(), cpu::available_memory().unwrap_or(0));
+    let last = crate::stats::last_used();
+    let mut table = Table::new(&[Head::left("", 0), Head::left("Name", 0), Head::left("Model", 3), Head::left("Version", 2), Head::right("Size", 1), Head::left("Memory", 0), Head::left("Last used", 4)]);
+    let mut paths = Vec::new();
+    for known in &KNOWN {
+        let all = versions(known, places);
+        let what = if crate::pull::fits(known, free, now) { Line::of(Paint::Good, "fits") } else if crate::pull::fits(known, whole, ram) { Line::of(Paint::Warn, "fits if other programs are closed") } else { Line::of(Paint::Bad, "needs more memory") };
+        let used = last.iter().find(|own| own.0 == known.name).map_or("", |own| own.1.as_str());
+        if all.is_empty() {
+            let size: u64 = known.files.iter().map(|own| own.size).sum();
+            table.rows.push(vec![pale("·"), Line::of(Paint::Strong, known.name), Line::of(Paint::Plain, known.title), pale(&format!("pull {}", known.name)), pale(&format!("{} GB", gb(size))), what, pale(used)]);
+            continue;
+        }
+        for (number, found) in all.iter().enumerate() {
+            let is_first = number == 0;
+            table.rows.push(vec![
+                Line::of(Paint::Good, if is_first { "✓" } else { "" }), Line::of(Paint::Strong, if is_first { known.name } else { "" }), Line::of(Paint::Plain, if is_first { known.title } else { "" }), Line::of(Paint::Plain, &version_of(known, found)),
+                Line::of(Paint::Plain, &format!("{} GB", gb(found.bytes))), if is_first { what.clone() } else { Line::new() }, pale(if is_first { used } else { "" }),
+            ]);
+            paths.push((format!("{} {}", known.name, version_of(known, found)), found.path.clone()));
+        }
+    }
+    let mut out = table.lines(columns());
+    if !paths.is_empty() {
+        out.push(Line::new());
+        // Not cut, so that they can be copied.
+        for (name, path) in paths { out.push(pale(&format!("{name}: ")).then(Paint::Plain, &path)); }
+    }
+    out
+}
+
+/// The numbers under an answer: pale, but for the speed of the writing, and the reason of a slow one in the color for something to look at.
+pub fn under(figures: &Figures, why: Option<&str>) -> Vec<Line> {
+    let text = figures.lines();
+    let count = text.lines().count();
+    let mut out: Vec<Line> = text.lines().enumerate().map(|(number, line)| {
+        let Some(end) = line.find(" tokens/s").filter(|_| number + 1 == count && figures.written > 0) else { return pale(line) };
+        let start = line[..end].rfind(' ').map_or(0, |own| own + 1);
+        pale(&line[..start]).then(Paint::Strong, &line[start..end + 9]).then(Paint::Pale, &line[end + 9..])
+    }).collect();
+    if let Some(why) = why { out.push(Line::of(Paint::Warn, why)); }
+    out
+}
+
+/// `/stats`: all numbers of an answer, below a bar that shows where the time went.
+pub fn numbers(figures: &Figures, why: Option<&str>, columns: usize) -> Vec<Line> {
+    let writes = (figures.writing - figures.thinking).max(0.0);
+    let parts = [("waiting", figures.waited), ("reading", figures.reading), ("thinking", figures.thinking), ("writing", writes)];
+    let whole: f64 = parts.iter().map(|own| own.1).sum();
+    let mut out = Vec::new();
+    if whole > 0.0 {
+        let values: Vec<u64> = parts.iter().map(|own| (own.1 * 1e3) as u64).collect();
+        out.push(Line::of(Paint::Plain, "  ").and(&stacked(&values, (whole * 1e3) as u64, columns.saturating_sub(4).min(60))));
+        let legend: Vec<(u8, Line)> = parts.iter().enumerate().filter(|own| own.1.1 >= 0.05).map(|(at, own)| (0, Line::of(Paint::Part(at as u8), SIGNS[at]).then(Paint::Pale, &format!(" {} {}", own.0, seconds(own.1))))).collect();
+        out.push(Line::of(Paint::Plain, "  ").and(&fitted(&legend, columns.saturating_sub(2))));
+    }
+    out.extend(figures.all().lines().map(|line| { let end = line.char_indices().nth(22).map_or(line.len(), |own| own.0); Line::of(Paint::Plain, "  ").then(Paint::Pale, &line[..end]).then(Paint::Plain, &line[end..]) }));
+    if let Some(why) = why { out.extend(wrapped(Line::of(Paint::Warn, "! "), why, columns)); }
+    out
+}
+
+/// What a chat came to, at its end.
+pub fn chat(all: &[Figures], time: f64) -> Line {
+    let written: usize = all.iter().map(|own| own.written).sum();
+    let mut speeds: Vec<f64> = all.iter().filter(|own| own.written > 1 && own.writing > 0.0).map(|own| own.written as f64 / own.writing).collect();
+    speeds.sort_by(|one, other| one.total_cmp(other));
+    let mut out = pale(&if all.len() == 1 { String::from("1 answer") } else { format!("{} answers", grouped(all.len())) });
+    if written > 0 { out.push(Paint::Pale, &format!("   {} tokens written", grouped(written))); }
+    if !speeds.is_empty() { out = out.then(Paint::Pale, "   usually ").then(Paint::Strong, &format!("{} tokens/s", figures::shown(speeds[speeds.len() / 2]))); }
+    out.then(Paint::Pale, &format!("   {} in all", seconds(time)))
+}
+
+/// `--show-plan`: which blocks go where, and what the plan gives each memory.
+#[unconfined]
+pub fn plan(name: &str, context: usize, places: &[cards::Place], plan: Option<&planner::Plan>, columns: usize) -> Vec<Line> {
+    let mut out = vec![Line::of(Paint::Strong, name).then(Paint::Pale, &format!("   a chat can have {} tokens   nothing is loaded for this", grouped(context)))];
+    let all = gpu::cards().unwrap_or_default();
+    let names = crate::loading::names(&all);
+    let mut devices: Vec<i32> = places.iter().map(|own| own.device).collect();
+    devices.dedup();
+    if devices.is_empty() { out.push(Line::of(Paint::Plain, "  Everything runs on the processor.")); }
+    let on_cards: Vec<i32> = devices.iter().copied().filter(|own| *own >= 0).collect();
+    for device in &devices {
+        // The blocks with the same number of experts stand together.
+        let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
+        for (at, own) in places.iter().enumerate().filter(|own| own.1.device == *device) {
+            match ranges.last_mut() { Some(last) if last.1 + 1 == at && last.2 == own.slots => last.1 = at, _ => ranges.push((at, at, own.slots)) }
+        }
+        let what = ranges.iter().map(|own| format!("blocks {} to {}{}", own.0, own.1, if own.2 > 0 { format!(" with {} experts each", own.2) } else { String::new() })).collect::<Vec<String>>().join(", ");
+        let Some(card) = all.iter().find(|own| own.device == *device) else { out.push(labeled("Processor", Line::of(Paint::Plain, &what))); continue };
+        let title = names.iter().find(|own| own.0 == *device).map_or(format!("card {device}"), |own| own.1.clone());
+        match on_cards.iter().position(|own| own == device).and_then(|at| plan?.on_gpu.get(at)) {
+            Some([dense, state, experts, scratch]) => {
+                let parts = [("weights", *dense), ("chats", *state), ("experts", *experts), ("computing and spare", *scratch)];
+                out.extend(crate::loading::memory(&title, parts.iter().map(|own| own.1).sum(), card.total, &parts, "", columns));
+                out.extend(wrapped(Line::of(Paint::Plain, &" ".repeat(18)), &what, columns));
+            }
+            None => out.extend(wrapped(Line::of(Paint::Plain, "  ").and(&Line::of(Paint::Plain, &title).cut(15)).filled(18), &what, columns)),
+        }
+    }
+    let Some(plan) = plan else { return out };
+    out.push(gauge("RAM", plan.ram, crate::all_memory(), &[], columns));
+    if plan.disk > 0 { out.push(labeled("Read from drive", Line::of(Paint::Plain, &format!("{} GB", gb(plan.disk))))); }
+    out.push(labeled("Writes at best", Line::of(Paint::Strong, &format!("{:.0} tokens/s", 1.0 / plan.seconds)).then(Paint::Pale, ", by the plan's estimate")));
+    out
 }

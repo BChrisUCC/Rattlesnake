@@ -7,15 +7,19 @@ mod connect;
 mod control;
 mod demo;
 mod bar;
+mod bench;
 mod loading;
+mod pick;
 mod pull;
 mod remote;
 mod report;
+mod saved;
 mod screen;
 mod servers;
 mod start;
 mod stats;
 mod talk;
+mod top;
 mod words;
 
 use cards::{CardError, Engine, Kept, MuseGlimmer, NemoChonk, Place, Qwen4, Short, Split, Wish};
@@ -28,6 +32,7 @@ use serve::{Constraint, Disk, Draft, Embeds, Ranks, End, Event, Eyes, Family, Jo
 use shards::Files;
 use figures::Figures;
 use look::{Line, Paint};
+use saved::Said;
 use screen::Screen;
 use talk::{Partner, Told, talk};
 use watch::live::tell;
@@ -52,9 +57,11 @@ Rattlesnake runs language models on this computer.
   rattlenode pull qwen4                gets a model from Hugging Face, 35 GB
 
   rattlenode status                    what runs, how fast, and the memory it takes
+  rattlenode top                       the same live, on the whole window
   rattlenode stop                      end it, and give the cards back
   rattlenode logs                      what the server told
   rattlenode stats                     speeds, saved waiting and energy of the last days
+  rattlenode bench qwen4               how fast a model is here, compared with the last time
   rattlenode config                    the settings, and where each comes from
   rattlenode config set NAME VALUE     change one for all later starts
   rattlenode connect claude-code       lets Claude Code use the server, and --undo takes it back
@@ -83,6 +90,8 @@ rattlenode serve MODEL [options]                 serves on this computer, for ap
 rattlenode list                                  shows the models that are known, and where they are
 rattlenode info MODEL                            describes a model
 rattlenode status                                shows the servers that run here: model, address, memory, speed. With --json for programs
+rattlenode top [PORT|MODEL]                      shows a running server on the whole window: its speed, memory, experts, log and statistics. ? shows the keys,
+                                                 and ending it doesn't end the server
 rattlenode stop [PORT]                           ends a server, as Ctrl+C does there
 rattlenode pull MODEL [--pictures]               gets a model that `list` shows from Hugging Face, and with --pictures the part that sees. Goes on where it was stopped, and compares the checksums
 rattlenode pull PROJECT WORD                     gets the GGUF file with this in its name from any project there, such as: pull unsloth/Qwen4-35B-A3B-GGUF Q4_K_M
@@ -91,6 +100,8 @@ rattlenode config [show MODEL]                   shows the settings, and where e
                                                  starts, config reset [MODEL] NAME takes that back, config names lists them, config check tries them
 rattlenode stats [today|week|month|all]          shows the statistics: how fast the answers of the server were, the waiting that known text saved, energy, and
                                                  what was slow (default week). --json gives the numbers, and stats clear deletes them all
+rattlenode bench MODEL [options]                 measures how fast a model reads and writes: texts of three lengths, three runs, the middle values, and what changed
+                                                 since the last time. --json or --markdown prints it to share, without paths. It takes the options of `run`
 rattlenode -m MODEL.gguf -p PROMPT [options]     answers one prompt, and chooses nothing by itself
 rattlenode -m MODEL.gguf --chat [options]        talks with you in the terminal
 rattlenode -m MODEL.gguf --serve [options]       serves on this computer
@@ -685,7 +696,7 @@ fn set_up(words: &[String]) -> Result<String, String> {
     aids::setup(tool, address, model, has_key, context)
 }
 
-const WORDS: [&str; 24] = ["stats", "connect", "help", "pull", "status", "ps", "stop", "logs", "config", "run", "serve", "list", "info", "doctor", "cards", "model", "check", "completion", "setup", "chat", "service", "version", "ls", "show"];
+const WORDS: [&str; 26] = ["stats", "top", "bench", "connect", "help", "pull", "status", "ps", "stop", "logs", "config", "run", "serve", "list", "info", "doctor", "cards", "model", "check", "completion", "setup", "chat", "service", "version", "ls", "show"];
 
 /// The parts of the long help that have to do with a word.
 fn help(word: &str) -> Result<String, String> {
@@ -740,7 +751,7 @@ fn aid(words: &[String]) {
             print!("{text}");
             std::process::exit(if is_good { 0 } else { 1 })
         }
-        "cards" if words.len() == 1 => Ok(aids::cards()),
+        "cards" if words.len() == 1 => Ok(if watch::terminal::is_report() { report::cards() } else { None }.map_or_else(aids::cards, |own| report::text(&own))),
         "model" => aids::model(&aids::shards(&one("a model file"))),
         "check" => aids::check_weights(&aids::shards(&one("a model file")), checked_so_far()),
         "completion" => aids::completion(&one("bash, zsh or fish"), HELP),
@@ -754,6 +765,7 @@ fn aid(words: &[String]) {
         }),
         "list" | "ls" | "info" | "show" | "version" => start::tell(words),
         "stats" => stats::command(&words[1..]),
+        "top" => top::command(&words[1..]),
         "demo" => demo::command(&words[1..]).map(|_| std::process::exit(0)),
         "chat" => remote::chat(&words[1..]).map(|()| std::process::exit(0)),
         "service" => match std::env::current_exe() {
@@ -785,8 +797,8 @@ fn main() {
     let words = if words.is_empty() { pull::first().map_or(words, |own| own.unwrap_or_else(|error| stop(&error))) } else { words };
     if words.first().is_some_and(|own| own == "serve") { control::begin(); }
     let words = match words.first().map(|own| own.as_str()) {
-        Some("run" | "serve") if !words[1..].iter().any(|own| own == "-h" || own == "--help") => match start::start(&words) { Ok(own) => own.flags, Err(error) => stop(&error) },
-        Some("run" | "serve") => vec![String::from("--help")],
+        Some("run" | "serve" | "bench") if !words[1..].iter().any(|own| own == "-h" || own == "--help") => match start::start(&words) { Ok(own) => own.flags, Err(error) => stop(&error) },
+        Some("run" | "serve" | "bench") => vec![String::from("--help")],
         Some("-V" | "--version") => vec![String::from("version")],
         None => vec![String::from("help")],
         _ => words,
@@ -1046,6 +1058,7 @@ fn choose_context<E: Engine>(options: &Options, paths: &[String]) -> usize {
 
 /// Shows which blocks go where, and what that takes.
 fn show_plan(name: &str, context: usize, (places, plan): &Planned) {
+    if watch::terminal::is_report() { return print!("{}", report::text(&report::plan(name, context, places, plan.as_ref(), report::columns()))); }
     println!("{name}, at most {context} tokens in a text");
     if places.is_empty() { println!("everything on the processor"); }
     let mut at = 0;
@@ -1259,6 +1272,12 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
 
     let settings = speaker.settings;
     let seed = options.seed.unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos() as u64));
+    if let Some(form) = options.bench.as_deref().and_then(|own| own.strip_prefix(bench::AUTO)) {
+        let (own, flags, form) = (speaker.clone(), options.flags.clone(), String::from(form));
+        let measuring = std::thread::spawn(move || bench::measure(&own, jobs, settings, &flags, &form));
+        if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, options.drafts(), Keeping::none()) { broken(&format!("the model's thread ended: {error:?}")); }
+        match measuring.join() { Ok(Ok(())) => return, Ok(Err(error)) => stop(&format!("`bench` failed: {error}")), Err(_) => stop("`bench` failed") }
+    }
     if let Some(path) = &options.bench {
         let lines = match std::fs::read_to_string(path) { Ok(lines) => lines, Err(error) => stop(&format!("can't read {path}: {error}")) };
         let (jobs_tx, waiting_rx) = (jobs, waiting);
@@ -1662,6 +1681,27 @@ impl Partner for Local {
         if let Some(text) = text { self.messages.insert(0, message(Role::System, text)); }
         for turn in &mut self.turns { turn.messages = turn.messages - had as usize + text.is_some() as usize; }
     }
+
+    fn name(&self) -> String { self.talker.speaker.name.clone() }
+
+    fn said(&self) -> (Option<String>, Vec<Said>) {
+        let system = self.messages.first().filter(|own| own.role == Role::System).map(|own| own.content.concat());
+        // An answer stands behind its question.
+        let turns = self.turns.iter().filter_map(|turn| self.messages.get(turn.messages + 1).map(|own| Said { question: turn.question.clone(), thoughts: own.reasoning.clone(), answer: own.content.concat(), pictures: turn.images.len() })).collect();
+        (system, turns)
+    }
+
+    fn put(&mut self, system: Option<&str>, turns: &[Said]) {
+        self.forget();
+        self.system(system);
+        for own in turns {
+            self.turns.push(Turn { question: own.question.clone(), images: Vec::new(), messages: self.messages.len(), seen: 0 });
+            self.messages.push(message(Role::User, &own.question));
+            let mut answer = message(Role::Assistant, &own.answer);
+            answer.reasoning = own.thoughts.clone();
+            self.messages.push(answer);
+        }
+    }
 }
 
 #[unconfined]
@@ -1670,6 +1710,6 @@ fn converse(talker: Talker) {
     let (images, first) = (talker.options.images.clone(), talker.options.prompt.clone());
     // The numbers under each answer say what the log would say between them.
     if watch::terminal::can_edit() && !talker.options.has_level && !talker.options.log_file.is_some() { watch::set_level(Level::Warn); }
-    if watch::terminal::can_edit() { eprintln!("/help shows the commands, and Ctrl+D ends."); }
+    if watch::terminal::can_edit() && !talk::greet(&talker.speaker.name) { eprintln!("/help shows the commands, and Ctrl+D ends."); }
     talk(&mut Local { talker, messages, images, seen: Vec::new(), turns: Vec::new(), asked: 0, length: 0 }, first);
 }

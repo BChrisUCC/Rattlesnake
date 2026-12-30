@@ -1,7 +1,8 @@
 //! `rattlenode chat`: a conversation with a server that runs already on this computer. It loads no model.
 
 use crate::screen::{Screen, safe};
-use crate::talk::{Partner, Told, talk};
+use crate::saved::Said;
+use crate::talk::{Partner, Told, greet, talk};
 use aids::{Server, at, count_at, float_at, message_of, text_at};
 use figures::Figures;
 use json::Value;
@@ -31,6 +32,8 @@ struct Remote {
     server: Server,
     /// The name of the model, and the other fields of a request with their values in JSON.
     model: String,
+    /// The name as people see it.
+    shown: String,
     fields: Vec<(String, String)>,
     /// For the next message.
     images: Vec<Picture>,
@@ -184,6 +187,18 @@ impl Partner for Remote {
     }
 
     fn system(&mut self, text: Option<&str>) { self.system = text.map(String::from); }
+
+    fn name(&self) -> String { self.shown.clone() }
+
+    fn said(&self) -> (Option<String>, Vec<Said>) {
+        (self.system.clone(), self.turns.iter().map(|own| Said { question: own.question.clone(), thoughts: own.thoughts.clone(), answer: own.text.clone(), pictures: own.images.len() }).collect())
+    }
+
+    fn put(&mut self, system: Option<&str>, turns: &[Said]) {
+        self.forget();
+        self.system(system);
+        self.turns = turns.iter().map(|own| Turn { question: own.question.clone(), images: Vec::new(), thoughts: own.thoughts.clone(), text: own.answer.clone() }).collect();
+    }
 }
 
 /// A number as JSON has it, which knows no `.5` and no `+1`.
@@ -206,7 +221,7 @@ fn picture(path: &str) -> Result<Picture, String> {
     Ok(Picture { path: String::from(path), url: format!("data:image/{kind};base64,{}", in_base64(&bytes)) })
 }
 
-fn in_base64(bytes: &[u8]) -> String {
+pub fn in_base64(bytes: &[u8]) -> String {
     const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len() / 3 * 4 + 4);
     for three in bytes.chunks(3) {
@@ -262,14 +277,12 @@ pub fn chat(words: &[String]) -> Result<(), String> {
     // A wrong address or key is told before the first message is written.
     let (status, models) = server.ask("/v1/models", None, Duration::from_secs(10))?;
     if status == 401 || status == 403 { return Err(format!("{}. The key comes from RATTLENODE_API_KEY", message_of(&models).unwrap_or_else(|| String::from("the server wants a key")))); }
-    if std::io::stdin().is_terminal() {
-        let first = at(&models, &["data"]).and_then(|own| text_at(own, &["0", "id"]));
-        let own = name.map(String::from).or(first).unwrap_or_else(|| String::from("the model"));
-        eprintln!("{} at {}. /help shows the commands, and Ctrl+D ends", safe(&own, true), server.shown());
-    }
+    let first = at(&models, &["data"]).and_then(|own| text_at(own, &["0", "id"]));
+    let shown = name.map(String::from).or(first).unwrap_or_else(|| String::from("the model"));
+    if std::io::stdin().is_terminal() && !greet(&format!("{shown} at {}", server.shown())) { eprintln!("{} at {}. /help shows the commands, and Ctrl+D ends", safe(&shown, true), server.shown()); }
     let mut fields = Vec::new();
     if let Some(most) = most { fields.push((String::from("max_tokens"), most.to_string())); }
     if let Some(effort) = effort { fields.push((String::from("reasoning_effort"), format!("\"{effort}\""))); }
-    talk(&mut Remote { server, model: String::from(name.unwrap_or("default")), fields, images: Vec::new(), system, turns: Vec::new(), is_here }, None);
+    talk(&mut Remote { server, model: String::from(name.unwrap_or("default")), shown, fields, images: Vec::new(), system, turns: Vec::new(), is_here }, None);
     Ok(())
 }

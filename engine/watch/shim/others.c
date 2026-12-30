@@ -82,6 +82,36 @@ int32_t others_start(const uint8_t *words, size_t size) {
     return error ? -error : process;
 }
 
+/* Runs a program that uses this terminal itself, such as an editor, and waits for its end. Gives its status as `others_ended` does, or an error below 0. */
+int32_t others_use(const uint8_t *words, size_t size) {
+    size_t count = 0;
+    for (size_t i = 0; i < size; i++) count += words[i] == 0;
+    if (!count || words[size - 1] != 0) return -EINVAL;
+    char **arguments = calloc(count + 1, sizeof(char *));
+    if (!arguments) return -ENOMEM;
+    const char *word = (const char *)words;
+    for (size_t i = 0; i < count; i++) {
+        arguments[i] = (char *)word;
+        word += strlen(word) + 1;
+    }
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    if (max_fd < 3 || max_fd > 65536) max_fd = 1024;
+    pid_t process = fork();
+    if (process == 0) {
+        for (int fd = 3; fd < (int)max_fd; fd++) close(fd);
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTSTP, SIG_DFL);
+        execvp(arguments[0], arguments);
+        _exit(127);
+    }
+    int error = process < 0 ? errno : 0, status = 0;
+    free(arguments);
+    if (error) return -error;
+    while (waitpid(process, &status, 0) < 0) if (errno != EINTR) return -errno;
+    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
+}
+
 /* How a program that was started here ended: its status, 128 and the signal that ended it, or -1 if it still runs. */
 int32_t others_ended(int32_t process) {
     int status = 0;

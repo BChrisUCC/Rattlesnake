@@ -100,6 +100,8 @@ pub struct Screen {
     has_read: bool,
     pub has_any: bool,
     marked: Option<Marked>,
+    /// Whether the last shaped text ended its line.
+    ends_line: bool,
     live: Arc<Mutex<Live>>,
     painter: Option<Painter>,
 }
@@ -115,7 +117,7 @@ impl Screen {
         let own = live.clone();
         let painter = if is_live { Some(Painter::begin(Box::new(move |_, columns| own.lock().unwrap().rows(columns)))) } else { None };
         let marked = if is_shown && !is_raw && style.depth != look::Depth::None && IS_SHAPED.load(Ordering::Relaxed) { Some(Marked::new(style)) } else { None };
-        Screen { is_shown, is_live, is_pale: terminal::style().depth != look::Depth::None, in_thoughts: false, has_read: false, has_any: false, marked, live, painter }
+        Screen { is_shown, is_live, is_pale: terminal::style().depth != look::Depth::None, in_thoughts: false, has_read: false, has_any: false, marked, ends_line: false, live, painter }
     }
 
     /// Tells how full the chat is: the tokens before the answer, and the most of a chat.
@@ -181,7 +183,7 @@ impl Screen {
             write(&if !self.is_live { safe(part, std::io::stderr().is_terminal()) } else if self.is_pale { format!("\x1b[2m{}\x1b[0m", clean(part)) } else { clean(part) }, false);
         } else {
             let text = match &mut self.marked { Some(own) => own.give(part, terminal::size().0), None => safe(part, self.is_shown) };
-            if !text.is_empty() { write(&text, true); }
+            if !text.is_empty() { self.ends_line = self.marked.is_some() && text.ends_with('\n'); write(&text, true); }
         }
     }
 
@@ -194,9 +196,9 @@ impl Screen {
         self.quiet();
         if let Some(own) = &mut self.marked {
             let text = own.end(terminal::size().0);
-            if !text.is_empty() { write(&text, true); }
+            if !text.is_empty() { self.ends_line = text.ends_with('\n'); write(&text, true); }
         }
-        write("\n", true);
+        if !self.ends_line { write("\n", true); }
     }
 
     /// Takes the row away for good.

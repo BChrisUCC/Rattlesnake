@@ -1,0 +1,63 @@
+//! A list in the terminal from which one row is taken with the arrow keys. A number still works too.
+
+use aids::{Key, Keyboard};
+use look::{Line, Paint};
+use watch::live;
+use watch::terminal::{self, Keys};
+
+/// Whether such a list can be shown, and not only a question.
+#[unconfined]
+pub fn is_possible() -> bool { terminal::is_live() && terminal::can_edit() }
+
+/// Shows the rows, with the one at `at` chosen, until the user takes one. Nothing if the user doesn't want any. The list is gone afterwards.
+#[unconfined]
+pub fn pick(title: &str, rows: &dyn Fn(usize) -> Vec<Line>, mut at: usize) -> Option<usize> {
+    if !terminal::begin() { return None; }
+    let (mut keyboard, mut part, mut typed) = (Keyboard::default(), [0u8; 256], 0);
+    let out = 'all: loop {
+        let count = rows(200).len();
+        if count == 0 { break None; }
+        at = at.min(count - 1);
+        let high = terminal::size().1.saturating_sub(6).max(3);
+        live::draw(&|columns| {
+            // Those around the chosen one, if not all fit.
+            let first = (at + 1).saturating_sub(high);
+            let mut out = vec![Line::of(Paint::Strong, title), Line::new()];
+            for (number, own) in rows(columns.saturating_sub(8)).into_iter().enumerate().skip(first).take(high) {
+                let sign = if number == at { Line::of(Paint::Accent, "  ▸ ") } else { Line::of(Paint::Plain, "    ") };
+                out.push(sign.then(if number == at { Paint::Accent } else { Paint::Pale }, &format!("{:>2}  ", number + 1)).and(&own));
+            }
+            out.extend([Line::new(), Line::of(Paint::Pale, "Up and Down or a number choose, Enter takes it, q ends")]);
+            out
+        });
+        match terminal::keys(&mut part, if keyboard.has_begun() { Some(100) } else { None }) {
+            Keys::Over => break None,
+            // Esc alone. Without a key, the window has another size now.
+            Keys::None => if keyboard.has_begun() { break None },
+            Keys::Some(got) => {
+                if part[..got].contains(&26) { live::clear(); terminal::pause(); }
+                for key in keyboard.add(&part[..got]) {
+                    let before = std::mem::take(&mut typed);
+                    match key {
+                        Key::Enter => break 'all Some(at),
+                        Key::Stop | Key::Close | Key::Char('q' | 'Q') => break 'all None,
+                        Key::Up | Key::Char('k') => at = if at == 0 { count - 1 } else { at - 1 },
+                        Key::Down | Key::Char('j') | Key::Char('\t') => at = (at + 1) % count,
+                        Key::Home => at = 0,
+                        Key::End => at = count - 1,
+                        Key::Char(own @ '0'..='9') => {
+                            // Two digits after each other are one number, if there are that many rows.
+                            let own = own as usize - '0' as usize;
+                            typed = if before * 10 + own <= count { before * 10 + own } else { own };
+                            if (1..=count).contains(&typed) { at = typed - 1; }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    };
+    live::clear();
+    terminal::end();
+    out
+}

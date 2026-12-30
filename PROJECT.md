@@ -105,6 +105,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | The page in the browser (2026-12-27) | At `/`: chat, status, statistics, all settings of the server in plain words, and how to connect apps |
 | Settings, downloads, apps (2026-12-27) | A settings file (`config`), `pull` with checksums, `connect claude-code`, a guided first start, and an archive that installs without root (nothing is published yet) |
 | Times and bars in the terminal (2026-12-28) | Loading, reading, downloads and checks show a bar, and each message its times and speeds |
+| Terminal (2026-12-30, branch `terminal-2026-12-30`) | `top` shows a running server live, `bench MODEL` compares with the last time, reports have bars and colors, answers have their shape, and chats can be saved. `--plain` turns the drawing off |
 | NVFP4 (2026-12-28) | These files are read too: Muse Glimmer writes 23.5 tok/s with one, 25.2 with the usual file. Q6_K experts use the 3060 Ti's Tensor Cores |
 | Muse Glimmer's drafter | Lends its memory to chats of more than about 84,000 tokens, so 163,840 are allowed with it |
 | Speed review groups `G1`–`G6` (2026-12-29, `5d2dfed`) | Local merge into `main` (not pushed): hybrid turned MXFP4 guests, `together()` `8→4`, double-buffered `cp.async` in `tensor_product`, `outer_first` `Q4_K`/`Q5_K`, zero-roundtrip Muse draft, NVFP4 reg reduction, parallel `turn_all`/unlocked `shim_pin`/single-read Muse load, conservative `min_p` sampling cutoff. NemoChonk 8k prefill **620.0 tok/s** (was 529.4, +17.1%), Qwen4 8k **851.0 tok/s** (top-1 **99.7190%**), Muse `UD-Q4_K_XL` 8k **291.5 tok/s** (+4.1%) |
@@ -157,5 +158,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Chat templates from a model's file or an own file (`--chat-template`) | `template` |
 | The commands for daily use, such as `doctor` and `check`, and the logic of a chat's line editor | `aids` |
 | The numbers of an answer in words, and why it was slow | `figures` |
+| Colors, bars, charts, tables and the shape of answers in the terminal | `look` |
+| How far the loading of a model is | `progress` |
 
 The model files are outside of this folder, in `/mnt/Models/hub` (NVMe; old `/mnt/Stuff/Models/hub` paths symlink to them), and Rattle is in `/mnt/Stuff/rattle`.

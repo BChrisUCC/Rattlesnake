@@ -1,0 +1,417 @@
+//! `top`: a running server on the whole window. All that it shows comes from what the server tells everybody who asks, its log and the statistics, once a
+//! second, so it costs the engine nothing new. A thread asks, and the one with the keys draws, so that a late answer doesn't hold up a key.
+
+use crate::bar::gb;
+use crate::report::{self, card, doing, gauge, ram};
+use crate::servers::{self, Running};
+use aids::{Key, Keyboard, Server, at, count_at, float_at, text_at};
+use figures::{grouped, percent, seconds};
+use json::Value;
+use look::{Head, Line, Paint, Table, clean, curve, fitted, thin, wide};
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use watch::live::Full;
+use watch::terminal::{self, Keys};
+
+const VIEWS: [&str; 4] = ["Overview", "Experts", "Log", "Statistics"];
+const OVERVIEW: usize = 0;
+const EXPERTS: usize = 1;
+const LOG: usize = 2;
+const STATISTICS: usize = 3;
+/// The smallest window that has room for the overview.
+const LEAST: (usize, usize) = (60, 16);
+
+/// What is known of the server.
+#[derive(Clone, Default)]
+struct State {
+    model: String,
+    address: String,
+    numbers: Option<Value>,
+    /// Why there are no new numbers.
+    trouble: Option<String>,
+    /// How far its loading is.
+    loading: Option<(String, f64, Vec<(u8, String)>)>,
+    experts: Option<Value>,
+    log: Vec<String>,
+    statistics: Vec<Line>,
+    /// The heat at which the driver slows a card down, by the card's name.
+    slows: Vec<(String, f64)>,
+    /// How hot the processor is, and the heat at which it slows itself down.
+    processor: Option<(f64, Option<f64>)>,
+}
+
+/// The heat at which each card slows down, as its driver tells it.
+#[unconfined]
+fn slows() -> Vec<(String, f64)> {
+    let Some(path) = crate::state_folder().map(|own| format!("{own}/cards-{}.txt", std::process::id())) else { return Vec::new() };
+    let Some(process) = watch::others::start(&["nvidia-smi", "-q", "-f", &path]) else { return Vec::new() };
+    let since = Instant::now();
+    while watch::others::ended(process).is_none() && since.elapsed() < Duration::from_secs(10) { std::thread::sleep(Duration::from_millis(50)); }
+    let text = std::fs::read(&path).unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    let (mut name, mut all) = (String::new(), Vec::new());
+    for line in String::from_utf8_lossy(&text).lines() {
+        let Some((what, value)) = line.split_once(" : ") else { continue };
+        match what.trim() {
+            "Product Name" => name = String::from(value.trim()),
+            "GPU Slowdown Temp" => if let Some(own) = value.trim().strip_suffix(" C").and_then(|own| own.parse::<f64>().ok()) { all.push((name.clone(), own)); },
+            _ => {}
+        }
+    }
+    all
+}
+
+/// The processor's heat from Linux, in degrees.
+#[unconfined]
+fn processor() -> Option<(f64, Option<f64>)> {
+    let read = |path: String| std::fs::read_to_string(&path).ok().map(|own| String::from(own.trim()));
+    for own in std::fs::read_dir("/sys/class/hwmon").ok()?.flatten() {
+        let folder = own.path().display().to_string();
+        if !read(format!("{folder}/name")).is_some_and(|own| own == "coretemp" || own == "k10temp" || own == "zenpower") { continue; }
+        let degrees = |name: &str| read(format!("{folder}/{name}")).and_then(|own| own.parse::<f64>().ok()).map(|own| own / 1000.0);
+        return Some((degrees("temp1_input")?, degrees("temp1_crit").filter(|own| *own > 0.0)));
+    }
+    None
+}
+
+/// The last lines of a log.
+#[unconfined]
+fn tail(path: &str) -> Vec<String> {
+    let Ok(mut file) = std::fs::File::open(path) else { return vec![format!("{path} can't be read")] };
+    let from = file.metadata().map_or(0, |own| own.len()).saturating_sub(128 << 10);
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(from)).is_err() || file.take(256 << 10).read_to_end(&mut bytes).is_err() { return vec![format!("{path} can't be read")]; }
+    let text = clean(&String::from_utf8_lossy(&bytes)).replace('\t', "    ");
+    // The first line can be the end of one.
+    text.lines().skip((from > 0) as usize).map(String::from).collect()
+}
+
+/// Asks for all that the view needs, and puts it into the state.
+#[unconfined]
+fn ask(port: u64, view: usize, state: &Mutex<State>, server: &mut Option<Running>) {
+    // After a restart it is another program with another log.
+    if let Some(own) = servers::at_port(port) { *server = Some(own); } else {
+        let mut own = state.lock().unwrap();
+        (own.trouble, own.loading) = (Some(String::from("The server has ended. This view goes on when one runs on the same port again")), None);
+        return;
+    }
+    let Some(own) = server.as_ref() else { return };
+    let far = servers::far(Some(own.process), &own.model).map(|own| (own.model.clone(), own.share(), own.facts()));
+    let is_loading = far.is_some();
+    {
+        let mut state = state.lock().unwrap();
+        (state.model, state.address, state.loading) = (own.model.clone(), own.address.clone(), far);
+    }
+    let heat = processor();
+    let key = std::env::var("RATTLENODE_API_KEY").ok().filter(|key| !key.is_empty());
+    let answer = if is_loading { None } else { Some(Server::at(&own.address, key).and_then(|server| {
+        let numbers = server.ask("/numbers", None, Duration::from_secs(3))?;
+        let experts = if view == EXPERTS && numbers.0 == 200 { server.ask("/experts", None, Duration::from_secs(3)).ok().filter(|own| own.0 == 200).map(|own| own.1) } else { None };
+        Ok((numbers, experts))
+    })) };
+    let log = if view == LOG { Some(own.log.as_deref().map_or_else(|| vec![String::from("This server writes no log. --log-file FILE names one.")], tail)) } else { None };
+    let mut state = state.lock().unwrap();
+    state.processor = heat;
+    if let Some(log) = log { state.log = log; }
+    match answer {
+        None => state.trouble = None,
+        Some(Ok(((200, numbers), experts))) => {
+            (state.numbers, state.trouble) = (Some(numbers), None);
+            if experts.is_some() { state.experts = experts; }
+        }
+        Some(Ok(((401 | 403, _), _))) => state.trouble = Some(String::from("The server wants its key, in RATTLENODE_API_KEY")),
+        Some(Ok(((status, _), _))) => state.trouble = Some(format!("The server answers with status {status}")),
+        Some(Err(_)) => state.trouble = Some(String::from("The server doesn't answer in time. Asked again every second")),
+    }
+}
+
+fn pale(text: &str) -> Line { Line::of(Paint::Pale, text) }
+
+/// A frame with a title and a curve in it, whose highest value is told in the title.
+fn panel(name: &str, now: f64, values: &[Option<f64>], columns: usize, high: usize) -> Vec<Line> {
+    let most = values.iter().flatten().copied().fold(0.0, f64::max);
+    let inner = columns.saturating_sub(4);
+    let title = Line::of(Paint::Plain, name).then(Paint::Plain, " ").then(Paint::Strong, &format!("{now:.0} tokens/s")).then(Paint::Pale, &format!(", highest {most:.0} in the last {}", if values.len() >= 290 { String::from("5 minutes") } else { seconds(values.len() as f64) })).cut(inner.saturating_sub(1));
+    let rest = columns.saturating_sub(title.wide() + 5);
+    let mut out = vec![pale("┌ ").and(&title).then(Paint::Pale, &format!(" {}┐", "─".repeat(rest + 1)))];
+    // Two values lie in a cell. With more room, each is drawn several times.
+    let times = (2 * inner / values.len().max(1)).max(1);
+    let wider: Vec<Option<f64>> = values.iter().flat_map(|own| std::iter::repeat(*own).take(times)).collect();
+    out.extend(curve(&wider, inner, high).into_iter().map(|own| pale("│ ").and(&own).then(Paint::Pale, " │")));
+    out.push(pale(&format!("└{}┘", "─".repeat(columns.saturating_sub(2)))));
+    out
+}
+
+fn overview(state: &State, numbers: &Value, columns: usize, lines: usize) -> Vec<Line> {
+    let count = |path: &[&str]| count_at(numbers, path).unwrap_or(0);
+    let float = |path: &[&str]| float_at(numbers, path);
+    let history = |name: &str| -> Vec<Option<f64>> {
+        at(numbers, &["history", name]).and_then(|own| own.list()).unwrap_or(&[]).iter().map(|own| own.number().and_then(|own| std::str::from_utf8(own).ok()?.parse().ok())).collect()
+    };
+    let mut below = Vec::new();
+    for own in at(numbers, &["cards"]).and_then(|own| own.list()).unwrap_or(&[]) {
+        let name = text_at(own, &["name"]).unwrap_or_default();
+        below.push(card(own, state.slows.iter().find(|one| one.0 == name).map(|own| own.1), columns));
+    }
+    below.push(ram(numbers, columns));
+    if let Some((heat, most)) = state.processor {
+        let (paint, word) = match most { Some(most) if heat >= most - 3.0 => (Paint::Bad, " too hot"), Some(most) if heat >= most - 10.0 => (Paint::Warn, " hot"), _ => (Paint::Plain, "") };
+        below.push(report::labeled("Processor", Line::of(paint, &format!("{heat:.0} °C{word}")).then(Paint::Pale, &most.map_or(String::new(), |own| format!(", slows down at {own:.0}")))));
+    }
+    let (prompt, done, known, written) = (count(&["progress", "prompt"]), count(&["progress", "done"]), count(&["progress", "known"]), count(&["progress", "written"]));
+    let waiting = count(&["requests", "waiting"]);
+    let answer = match text_at(numbers, &["state"]).as_deref() {
+        Some("reading") if prompt > 0 => {
+            let share = |own: u64| own as f64 / prompt as f64;
+            thin(share(done), share(known), (columns / 5).clamp(8, 32)).then(Paint::Plain, &format!("  {} of {} tokens", grouped(done as usize), grouped(prompt as usize)))
+        }
+        Some("writing") => Line::of(Paint::Strong, &grouped(written as usize)).then(Paint::Plain, " tokens written").then(Paint::Pale, &format!(", after a text of {}", grouped(prompt as usize))),
+        _ => match float(&["last", "written"]).filter(|own| *own > 0.0) {
+            Some(own) => pale("the last one had ").then(Paint::Strong, &format!("{own:.0} tokens/s")).then(Paint::Pale, &format!(", its first word came after {}", seconds(float(&["last", "first_token"]).unwrap_or(0.0)))),
+            None => pale("none yet"),
+        },
+    };
+    let answer = if waiting > 0 { answer.then(Paint::Warn, &format!("   {waiting} waiting")) } else { answer };
+    below.push(report::labeled("This answer", answer));
+    let share = |name: &str, own: Option<f64>| own.map(|own| pale(&format!("{name} ")).then(Paint::Strong, &percent(own, 1.0)));
+    let read = (count(&["tokens", "known"]), count(&["tokens", "read"]));
+    let all = [
+        (1, share("experts on the cards", float(&["experts", "hits"]))), (2, share("drafts right", float(&["drafts", "share"]))),
+        (3, share("known text", if read.0 + read.1 > 0 { Some(read.0 as f64 / (read.0 + read.1) as f64) } else { None })),
+    ];
+    let shares: Vec<(u8, Line)> = all.into_iter().filter_map(|own| Some((own.0, own.1?))).collect();
+    if !shares.is_empty() { below.push(Line::of(Paint::Plain, "  ").and(&fitted(&shares, columns.saturating_sub(2)))); }
+    let failed = count(&["requests", "failed"]);
+    let mut totals = vec![(0, pale("answers ").then(Paint::Plain, &grouped(count(&["requests", "answered"]) as usize)))];
+    if failed > 0 { totals.push((0, Line::of(Paint::Bad, &format!("{failed} failed")))); }
+    totals.extend([(2, pale("tokens written ").then(Paint::Plain, &grouped(count(&["tokens", "written"]) as usize))), (1, pale("chats known ").then(Paint::Plain, &format!("{}, {} GB", count(&["chats", "ram"]), gb(count(&["chats", "ram_bytes"])))))]);
+    below.push(Line::of(Paint::Plain, "  ").and(&fitted(&totals, columns.saturating_sub(2))));
+
+    let (writes, reads) = (history("written"), history("read"));
+    let (now_written, now_read) = (float(&["now", "written"]).unwrap_or(0.0), float(&["now", "read"]).unwrap_or(0.0));
+    let room = lines.saturating_sub(below.len() + 1);
+    let mut out = Vec::new();
+    if columns >= 100 && room >= 4 {
+        let (high, left) = ((room - 2).min(10), columns / 2);
+        let other = panel("Reading", now_read, &reads, columns - left, high);
+        out.extend(panel("Writing", now_written, &writes, left, high).into_iter().zip(&other).map(|(one, other)| one.and(other)));
+    } else if room >= 8 {
+        let high = ((room - 4) / 2).min(8);
+        out.extend(panel("Writing", now_written, &writes, columns, high));
+        out.extend(panel("Reading", now_read, &reads, columns, high));
+    } else if room >= 3 { out.extend(panel("Writing", now_written, &writes, columns, room - 2)); }
+    out.push(Line::new());
+    out.extend(below);
+    out
+}
+
+/// The blocks as a map of shades, and as a table.
+fn experts(state: &State, columns: usize) -> Vec<Line> {
+    let blocks = state.experts.as_ref().and_then(|own| at(own, &["blocks"])).and_then(|own| own.list()).unwrap_or(&[]);
+    if blocks.is_empty() { return vec![pale(if state.experts.is_some() { "This model has no experts that move between the RAM and the cards." } else { "Asking the server ..." })]; }
+    let names: Vec<(u64, String)> = state.numbers.as_ref().and_then(|own| at(own, &["cards"])).and_then(|own| own.list()).unwrap_or(&[]).iter()
+        .filter_map(|own| Some((count_at(own, &["card"])?, crate::loading::short(&text_at(own, &["name"])?)))).collect();
+    let name_of = |card: u64| names.iter().find(|own| own.0 == card).map_or(format!("card {card}"), |own| own.1.clone());
+    let mut out = vec![pale("How often the experts that a block needed were on its card already. The others came from the RAM."), Line::new()];
+    let mut cards: Vec<u64> = blocks.iter().filter_map(|own| count_at(own, &["card"])).collect();
+    cards.dedup();
+    for card in &cards {
+        let mut row = Line::of(Paint::Plain, "  ").and(&Line::of(Paint::Plain, &name_of(*card)).cut(16)).filled(19);
+        for own in blocks.iter().filter(|own| count_at(own, &["card"]) == Some(*card)) {
+            let (paint, sign) = match float_at(own, &["hits"]) { None => (Paint::Pale, "·"), Some(own) => (Paint::Done((own * 255.0) as u8, 0), if own >= 0.95 { "█" } else if own >= 0.85 { "▓" } else if own >= 0.7 { "▒" } else { "░" }) };
+            row.push(paint, sign);
+        }
+        out.push(row);
+    }
+    out.push(Line::of(Paint::Plain, &" ".repeat(19)).then(Paint::Pale, "█ 95% or more   ▓ 85%   ▒ 70%   ░ less   · unused"));
+    out.push(Line::new());
+    let mut table = Table::new(&[Head::right("Block", 0), Head::left("Card", 2), Head::right("On the card", 1), Head::left("", 4), Head::right("Were there", 0), Head::left("", 3), Head::right("Uses", 5)]);
+    for own in blocks {
+        let count = |name: &str| count_at(own, &[name]);
+        let (slots, all) = (count("slots").unwrap_or(0), count("experts").unwrap_or(0));
+        let hits = float_at(own, &["hits"]);
+        table.rows.push(vec![
+            Line::of(Paint::Plain, &format!("{}", count("block").unwrap_or(0))), Line::of(Paint::Plain, &name_of(count("card").unwrap_or(0))), Line::of(Paint::Plain, &format!("{slots} of {all}")), thin(slots as f64 / all.max(1) as f64, 0.0, 12),
+            Line::of(Paint::Strong, &hits.map_or(String::from("-"), |own| percent(own, 1.0))), hits.map_or(Line::new(), |own| look::bar(own, 12, None)), pale(&count("uses").map_or(String::from("-"), |own| grouped(own as usize))),
+        ]);
+    }
+    out.extend(table.lines(columns));
+    out
+}
+
+fn help() -> Vec<Line> {
+    let row = |keys: &str, what: &str| Line::of(Paint::Plain, "  ").then(Paint::Accent, &format!("{keys:<16}")).then(Paint::Plain, what);
+    vec![
+        row("Tab", "the next view"), row("1 2 3 4", "overview, experts, log, statistics"), row("e  l  s", "experts, log, statistics"), row("Up  Down", "scroll by a line. In the log, End goes back to the newest"),
+        row("p", "holds the picture, and goes on"), row("?", "shows this"), row("q  Esc  Ctrl+C", "ends this view. The server goes on"),
+    ]
+}
+
+/// What the keys chose.
+#[derive(Default)]
+struct Looks {
+    view: usize,
+    /// How far each view is scrolled: from the top, or from the end in the log.
+    scrolls: [usize; 4],
+    is_held: bool,
+    has_help: bool,
+}
+
+/// The whole window. `most` is how far the view can be scrolled.
+fn lines(state: &State, looks: &Looks, (columns, high): (usize, usize)) -> (Vec<Line>, usize) {
+    if columns < LEAST.0 || high < LEAST.1 {
+        return (vec![Line::of(Paint::Warn, "This window is too small."), Line::of(Paint::Plain, &format!("It has {columns} columns and {high} lines,")), Line::of(Paint::Plain, &format!("and {} and {} are needed.", LEAST.0, LEAST.1))], 0);
+    }
+    let empty = Value::Null;
+    let numbers = state.numbers.as_ref().unwrap_or(&empty);
+    // The head: what is most important, and the address at the right edge.
+    let name = text_at(numbers, &["model"]).unwrap_or_else(|| state.model.clone());
+    let mut head = vec![(0, Line::of(Paint::Strong, &name).cut(32))];
+    if looks.is_held { head.push((0, Line::of(Paint::Warn, "held, p goes on"))); }
+    else if state.trouble.is_some() { head.push((0, Line::of(Paint::Warn, "no answer"))); }
+    else if state.loading.is_some() { head.push((0, Line::of(Paint::Accent, "loading"))); }
+    else { head.push((0, doing(numbers))); }
+    if let Some(own) = float_at(numbers, &["uptime"]).filter(|_| state.trouble.is_none() && state.loading.is_none()) { head.push((1, pale(&format!("runs for {}", seconds(own))))); }
+    let address = format!("http://{}", state.address);
+    let mut head = Line::of(Paint::Plain, " ").and(&fitted(&head, columns - 2));
+    if head.wide() + wide(&address) + 3 <= columns { head = head.filled(columns - wide(&address) - 1).then(Paint::Pale, &address); }
+    let mut out = vec![head];
+    let mut names = Line::new();
+    for (at, own) in VIEWS.iter().enumerate() { names = names.then(Paint::Pale, &format!(" {} ", at + 1)).then(if at == looks.view { Paint::Accent } else { Paint::Pale }, &if at == looks.view { format!("[{own}] ") } else { format!(" {own}  ") }); }
+    out.push(names);
+    if let Some(own) = &state.trouble { out.push(Line::of(Paint::Warn, " ! ").then(Paint::Plain, own).cut(columns)); }
+    if let Some((model, share, facts)) = &state.loading { out.push(crate::bar::row(&format!(" Loading {model}"), Some((*share, 0.0)), 0.0, facts, columns)); }
+    let room = high - out.len() - 1;
+    let body = if looks.has_help { help() } else {
+        match looks.view {
+            EXPERTS => experts(state, columns),
+            LOG => state.log.iter().map(|own| Line::of(match own.split(' ').nth(1) { Some("error") => Paint::Bad, Some("warn") => Paint::Warn, _ => Paint::Plain }, own).cut(columns)).collect(),
+            STATISTICS => state.statistics.clone(),
+            _ if state.numbers.is_none() => vec![Line::new(), pale(if state.loading.is_some() { "  The numbers come when the model is there." } else { "  Waiting for the first numbers ..." })],
+            _ if at(numbers, &["uptime"]).is_none() => vec![Line::new(), pale("  No model is loaded. The first question loads one.")],
+            _ => overview(state, numbers, columns, room),
+        }
+    };
+    let most = if looks.has_help { 0 } else { body.len().saturating_sub(room) };
+    let scroll = looks.scrolls[looks.view].min(most);
+    let from = if looks.has_help { 0 } else if looks.view == LOG { most - scroll } else { scroll };
+    out.extend(body.into_iter().skip(from).take(room));
+    out.resize(high - 1, Line::new());
+    let mut foot = vec![(0, pale("q ends")), (1, pale("Tab next view")), (3, pale("p holds")), (0, pale("? help"))];
+    if most > 0 { foot.push((2, pale(&format!("Up and Down scroll, {} to {} of {}", from + 1, from + room, most + room)))); }
+    out.push(Line::of(Paint::Plain, " ").and(&fitted(&foot, columns - 2)));
+    (out, most)
+}
+
+/// Whether the view goes on after this key.
+fn press(key: &Key, looks: &mut Looks, most: usize) -> bool {
+    let scroll = &mut looks.scrolls[looks.view];
+    *scroll = (*scroll).min(most);
+    // The log is counted from its end.
+    let is_log = looks.view == LOG;
+    let (up, down) = (if is_log { (*scroll + 1).min(most) } else { scroll.saturating_sub(1) }, if is_log { scroll.saturating_sub(1) } else { (*scroll + 1).min(most) });
+    match key {
+        Key::Stop | Key::Close | Key::Char('q') => return false,
+        Key::Up | Key::Char('k') => *scroll = up,
+        Key::Down | Key::Char('j') => *scroll = down,
+        Key::Home => *scroll = if is_log { most } else { 0 },
+        Key::End => *scroll = if is_log { 0 } else { most },
+        Key::Char('\t') | Key::Right => (looks.view, looks.has_help) = ((looks.view + 1) % VIEWS.len(), false),
+        Key::Left => (looks.view, looks.has_help) = ((looks.view + VIEWS.len() - 1) % VIEWS.len(), false),
+        Key::Char(own @ '1'..='4') => (looks.view, looks.has_help) = (*own as usize - '1' as usize, false),
+        Key::Char('e') => (looks.view, looks.has_help) = (EXPERTS, false),
+        Key::Char('l') => (looks.view, looks.has_help) = (LOG, false),
+        Key::Char('s') => (looks.view, looks.has_help) = (STATISTICS, false),
+        Key::Char('p') => looks.is_held = !looks.is_held,
+        Key::Char('?') => looks.has_help = !looks.has_help,
+        _ => {}
+    }
+    true
+}
+
+/// Shows the state until the user has enough.
+#[unconfined]
+fn show(state: &Mutex<State>, view: &AtomicUsize) -> Result<(), String> {
+    let Some(mut screen) = Full::open() else { return Err(String::from("this terminal can't show a view on its whole window. `status` shows the same numbers once")) };
+    let (mut looks, mut keyboard, mut part) = (Looks::default(), Keyboard::default(), [0u8; 256]);
+    let (mut held, mut most, mut drawn): (Option<State>, usize, Option<Instant>) = (None, 0, None);
+    let mut size = (0, 0);
+    'all: loop {
+        if looks.is_held { if held.is_none() { held = Some(state.lock().unwrap().clone()); } } else { held = None; }
+        let now = screen.size();
+        if drawn.is_none_or(|own| own.elapsed() >= Duration::from_millis(500)) || now != size {
+            let own = held.clone().unwrap_or_else(|| state.lock().unwrap().clone());
+            let (rows, own) = lines(&own, &looks, now);
+            most = own;
+            screen.draw(&rows);
+            (drawn, size) = (Some(Instant::now()), now);
+        }
+        match terminal::keys(&mut part, Some(100)) {
+            Keys::Over => break,
+            // Esc alone, since nothing follows it.
+            Keys::None => if keyboard.has_begun() { break },
+            Keys::Some(count) => {
+                if part[..count].contains(&26) { terminal::pause(); }
+                for key in keyboard.add(&part[..count]) { if !press(&key, &mut looks, most) { break 'all; } }
+                view.store(looks.view, Ordering::Relaxed);
+                drawn = None;
+            }
+        }
+    }
+    screen.end();
+    Ok(())
+}
+
+#[unconfined]
+pub fn command(words: &[String]) -> Result<String, String> {
+    let words: Vec<&str> = words.iter().map(|own| own.as_str()).collect();
+    let word = match words[..] { [] => None, [own] if !own.starts_with('-') => Some(own), _ => return Err(String::from("`top` takes a port or a model")) };
+    if !terminal::is_report() || !terminal::is_live() || !terminal::can_edit() { return Err(String::from("`top` needs a terminal, and doesn't go with --plain. `status --json` gives the same numbers to a program")); }
+    let first = servers::meant(word, "top")?;
+    let (port, state, view, is_over) = (first.port, Arc::new(Mutex::new(State { model: first.model.clone(), address: first.address.clone(), ..State::default() })), Arc::new(AtomicUsize::new(OVERVIEW)), Arc::new(AtomicBool::new(false)));
+    let (shared, wanted, over) = (state.clone(), view.clone(), is_over.clone());
+    let asker = std::thread::Builder::new().spawn(move || {
+        let (mut server, mut asked, mut before, mut summed) = (Some(first), None::<Instant>, OVERVIEW, None::<Instant>);
+        let own = slows();
+        shared.lock().unwrap().slows = own;
+        while !over.load(Ordering::SeqCst) {
+            let view = wanted.load(Ordering::Relaxed);
+            if view == before && asked.is_some_and(|own| own.elapsed() < Duration::from_secs(1)) { std::thread::sleep(Duration::from_millis(50)); continue; }
+            (before, asked) = (view, Some(Instant::now()));
+            ask(port, view, &shared, &mut server);
+            // The sums need all files of the week, so not each second.
+            if view == STATISTICS && summed.is_none_or(|own| own.elapsed() > Duration::from_secs(20)) {
+                let lines = crate::stats::week(terminal::size().0.saturating_sub(1)).unwrap_or_else(|error| vec![Line::of(Paint::Warn, &error)]);
+                shared.lock().unwrap().statistics = lines;
+                summed = Some(Instant::now());
+            }
+        }
+    }).map_err(|error| format!("Linux gives no thread: {error}"))?;
+    let done = show(&state, &view);
+    // A question on its way ends within some seconds, and nobody has to wait for it.
+    is_over.store(true, Ordering::SeqCst);
+    drop(asker);
+    done.map(|()| std::process::exit(0))
+}
+
+/// The view with made-up numbers, for `demo`.
+#[unconfined]
+pub fn demo() -> Result<(), String> {
+    let wave = |most: f64, slow: f64| (0..300).map(|at| format!("{:.1}", most * (0.75 + 0.25 * (at as f64 / slow).sin()) * if at % 90 < 60 { 1.0 } else { 0.0 })).collect::<Vec<String>>().join(",");
+    let numbers = format!(
+        "{{\"model\":\"made-up\",\"context\":262144,\"uptime\":8040,\"state\":\"reading\",\"progress\":{{\"prompt\":31200,\"done\":22400,\"known\":9000,\"written\":0}},\"now\":{{\"read\":851.0,\"written\":0.0}},\
+        \"history\":{{\"seconds\":1,\"read\":[{}],\"written\":[{}]}},\"tokens\":{{\"read\":120000,\"known\":803000,\"written\":54000}},\"last\":{{\"first_token\":1.2,\"read\":900.0,\"written\":82.0}},\
+        \"requests\":{{\"answered\":214,\"failed\":1,\"waiting\":1}},\"chats\":{{\"ram\":12,\"ram_bytes\":3400000000,\"disk\":0,\"disk_bytes\":0}},\"memory\":{{\"ram\":21000000000,\"ram_highest\":22000000000,\"swap\":0}},\
+        \"cards\":[{{\"card\":0,\"name\":\"NVIDIA GeForce RTX 3060 Ti\",\"load\":91,\"heat\":64,\"power\":142.0,\"power_limit\":200.0,\"used\":7100000000,\"total\":8589934592}},{{\"card\":1,\"name\":\"Tesla P100-PCIE-12GB\",\"load\":78,\"heat\":76,\"power\":121.0,\"power_limit\":250.0,\"used\":10900000000,\"total\":12884901888}}],\
+        \"experts\":{{\"hits\":0.9012,\"copies\":1000}},\"drafts\":{{\"tried\":1000,\"accepted\":710,\"share\":0.71}}}}", wave(903.0, 17.0), wave(97.0, 11.0),
+    );
+    let blocks: Vec<String> = (0..48).map(|at| format!("{{\"block\":{at},\"card\":{},\"experts\":256,\"slots\":{},\"uses\":{},\"hits\":{:.4}}}", (at >= 18) as u8, 90 + at, 100_000 + at, 0.6 + 0.4 * ((at * 7) % 48) as f64 / 48.0)).collect();
+    let state = Mutex::new(State {
+        model: String::from("made-up"), address: String::from("127.0.0.1:8080"), numbers: json::parse(numbers.as_bytes()), experts: json::parse(format!("{{\"blocks\":[{}]}}", blocks.join(",")).as_bytes()),
+        log: (1..=200).map(|at| format!("2026-12-30T12:00:00Z {} a made-up line {at}", if at % 50 == 0 { "warn " } else { "info " })).collect(), statistics: vec![pale("No statistics in this demonstration.")],
+        slows: vec![(String::from("NVIDIA GeForce RTX 3060 Ti"), 95.0), (String::from("Tesla P100-PCIE-12GB"), 82.0)], processor: Some((71.0, Some(100.0))), ..State::default()
+    });
+    show(&state, &AtomicUsize::new(OVERVIEW))
+}

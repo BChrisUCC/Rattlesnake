@@ -10,6 +10,8 @@ pub enum Key {
     Left, Right, WordLeft, WordRight, Home, End, Up, Down,
     Backspace, Delete, KillStart, KillEnd, KillWord,
     Enter, NewLine, Redraw,
+    /// Ctrl-R: an earlier message with a text in it.
+    Search,
     /// Ctrl-C and Ctrl-D.
     Stop, Close,
 }
@@ -90,6 +92,7 @@ fn key_of(bytes: &[u8]) -> Option<(Option<Key>, usize)> {
         12 => Key::Redraw,
         14 => Key::Down,
         16 => Key::Up,
+        18 => Key::Search,
         21 => Key::KillStart,
         23 => Key::KillWord,
         0..=31 => return Some((None, 1)),
@@ -161,6 +164,8 @@ pub struct Editor {
     new: Vec<char>,
     /// The cursor's row in what was drawn last.
     row: usize,
+    /// What is searched for in the earlier messages, the place of the one that has it, and what stood here before.
+    search: Option<(String, Option<usize>, Vec<char>)>,
 }
 
 impl Editor {
@@ -169,10 +174,51 @@ impl Editor {
         self.set(text.chars().collect());
         self.shown = self.earlier.len();
         self.row = 0;
+        self.search = None;
     }
 
     /// The text before the cursor.
     pub fn before(&self) -> String { self.text[..self.at].iter().collect() }
+
+    /// The whole text.
+    pub fn text(&self) -> String { self.text.iter().collect() }
+
+    /// What is searched for, and whether a message has it.
+    pub fn searched(&self) -> Option<(&str, bool)> { self.search.as_ref().map(|own| (own.0.as_str(), own.1.is_some())) }
+
+    /// Shows the newest message before this place that has the text.
+    fn find(&mut self, word: String, before: usize, at_first: Vec<char>) {
+        let found = if word.is_empty() { None } else { let small = word.to_lowercase(); self.earlier[..before.min(self.earlier.len())].iter().rposition(|own| own.to_lowercase().contains(&small)) };
+        let text = match found { Some(at) => self.earlier[at].chars().collect(), None => at_first.clone() };
+        self.set(text);
+        self.search = Some((word, found, at_first));
+    }
+
+    /// Whether the key belongs to the search. Another one ends it, and does what it does with the text that was found.
+    fn seek(&mut self, key: &Key) -> bool {
+        let Some((mut word, found, at_first)) = self.search.take() else {
+            if !matches!(key, Key::Search) { return false; }
+            let own = self.text.clone();
+            self.find(String::new(), 0, own);
+            return true;
+        };
+        match key {
+            Key::Char(own) => word.push(*own),
+            Key::Backspace => { word.pop(); }
+            // The next older one, or this one still if there is none.
+            Key::Search => {
+                let before = found.unwrap_or(self.earlier.len());
+                self.find(word.clone(), before, at_first.clone());
+                if let (Some((_, None, _)), Some(_)) = (&self.search, found) { self.find(word, before + 1, at_first); }
+                return true;
+            }
+            // Gives up, with the text from before.
+            Key::Stop => { self.set(at_first); return true; }
+            _ => return false,
+        }
+        self.find(word, self.earlier.len(), at_first);
+        true
+    }
 
     /// Keeps a text for the key that goes up.
     pub fn remember(&mut self, text: &str) {
@@ -236,6 +282,7 @@ impl Editor {
 
     /// Does what the key means.
     pub fn press(&mut self, key: Key) -> Step {
+        if self.seek(&key) { return Step::More; }
         let (start, end) = (self.line_start(), self.line_end());
         match key {
             Key::Char(own) => self.insert(vec![own]),
@@ -269,7 +316,7 @@ impl Editor {
             Key::Close if self.text.is_empty() => return Step::Over,
             Key::Close => self.cut(self.at, self.right()),
             Key::Stop => return Step::Over,
-            Key::Redraw => {}
+            Key::Redraw | Key::Search => {}
             Key::Enter => {
                 if self.text.last() != Some(&'\\') {
                     let text: String = self.text.iter().collect();
@@ -317,13 +364,18 @@ impl Editor {
     }
 
     /// What shows the text in place of what was drawn last. If it has more rows than the screen, only those around the cursor are shown.
-    pub fn draw(&mut self, (columns, lines): (usize, usize)) -> String {
+    pub fn draw(&mut self, size: (usize, usize)) -> String { self.draw_with(size, &[]) }
+
+    /// The same with rows below the text, which fit into the window's width, as far as there is room for them.
+    pub fn draw_with(&mut self, (columns, lines): (usize, usize), below: &[String]) -> String {
         let (rows, row, column) = self.rows(columns.max(8));
         let first = row.saturating_sub(lines.max(1) - 1);
         let last = (first + lines.max(1)).min(rows.len());
         let mut out = self.cleared();
         out.push_str(&rows[first..last].join("\n"));
-        if last - 1 > row { out.push_str(&format!("\x1b[{}A", last - 1 - row)); }
+        let more = below.len().min(lines.max(1) - (last - first));
+        for own in &below[..more] { out.push('\n'); out.push_str(own); }
+        if last - 1 + more > row { out.push_str(&format!("\x1b[{}A", last - 1 + more - row)); }
         out.push('\r');
         if column > 0 { out.push_str(&format!("\x1b[{column}C")); }
         self.row = row - first;

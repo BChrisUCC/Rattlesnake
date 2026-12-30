@@ -1,0 +1,224 @@
+//! `bench MODEL`: how fast a model reads and writes on this computer, with texts of three lengths and three runs of each, and the last time beside it.
+//! While a speed is measured, nothing is drawn.
+
+use crate::report;
+use aids::{at, count_at, float_at, text_at};
+use figures::{grouped, percent, seconds};
+use json::Value;
+use look::{Head, Line, Paint, Table};
+use sampling::Settings;
+use serve::{Event, Job, Speaker, Work, events};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::io::Write;
+use std::sync::mpsc::Sender;
+use std::time::{SystemTime, UNIX_EPOCH};
+use watch::live;
+
+/// How long the texts are, in tokens, how often each is read, and how much is written after it.
+const LENGTHS: [usize; 3] = [1000, 8000, 32000];
+const RUNS: usize = 3;
+const WRITES: usize = 256;
+
+/// What `--bench` gets in place of a file, with the form of the report behind it.
+pub const AUTO: &str = "auto:";
+
+/// The middle values for one length.
+#[derive(Clone, PartialEq, Debug)]
+struct Measured {
+    length: usize,
+    first: f64,
+    read: f64,
+    written: f64,
+    /// From the slowest to the fastest writing of the runs.
+    range: (f64, f64),
+}
+
+/// What was measured, and with what.
+struct Whole {
+    at: u64,
+    version: String,
+    model: String,
+    context: usize,
+    settings: Vec<String>,
+    rows: Vec<Measured>,
+}
+
+/// A text of so many tokens that is new in each run, so that nothing of it is known. It is made of plain sentences that don't repeat soon.
+fn text(speaker: &Speaker, length: usize, run: usize) -> Vec<u32> {
+    const WHO: [&str; 11] = ["The baker", "A sailor", "My neighbour", "The old teacher", "Her brother", "A young doctor", "The gardener", "Our guide", "The clockmaker", "A tired driver", "The librarian"];
+    const WHAT: [&str; 13] = ["repaired", "forgot", "painted", "sold", "found", "described", "carried", "measured", "borrowed", "counted", "hid", "photographed", "cleaned"];
+    const WHICH: [&str; 17] = ["a wooden boat", "the green door", "seven letters", "an old map", "the broken lamp", "a basket of apples", "the long bridge", "a silver key", "two heavy books", "the garden wall", "a small engine", "the winter coats", "a strange coin", "the kitchen table", "a bag of flour", "the tall mirror", "an empty bottle"];
+    const WHEN: [&str; 19] = ["before the rain began", "while the shop was closed", "on a cold morning", "after the last train had left", "near the harbour", "without telling anybody", "for the third time that week", "because the road was blocked", "as the bells rang", "in less than an hour", "with great care", "at the edge of the forest", "during the festival", "although it was late", "just as he had promised", "behind the station", "when the lights went out", "to everyone's surprise", "next to the river"];
+    // Numbers that look random and are the same each time.
+    let mut state = (length as u64) << 8 | run as u64 + 1;
+    let mut pick = |all: &[&'static str]| { state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); all[(state >> 33) as usize % all.len()] };
+    let end = speaker.plain("\n\nIn short, this text is about");
+    let mut out = String::new();
+    // A sentence has more than eight tokens.
+    for _ in 0..length / 8 + 1 { out.push_str(&format!("{} {} {} {}. ", pick(&WHO), pick(&WHAT), pick(&WHICH), pick(&WHEN))); }
+    let mut tokens = speaker.plain(&out);
+    tokens.truncate(length.saturating_sub(end.len()));
+    tokens.extend(end);
+    tokens
+}
+
+fn middle(mut own: Vec<f64>) -> f64 {
+    own.sort_by(|one, other| one.total_cmp(other));
+    own.get(own.len() / 2).copied().unwrap_or(0.0)
+}
+
+/// Runs all texts, one after the other, and reports. The model works in the thread that gets the jobs.
+#[unconfined]
+pub fn measure(speaker: &Speaker, jobs: Sender<Work>, settings: Settings, flags: &[String], form: &str) -> Result<(), String> {
+    let lengths: Vec<usize> = LENGTHS.iter().copied().filter(|own| own + WRITES < speaker.context).collect();
+    if lengths.is_empty() { return Err(format!("a chat can have {} tokens, and the shortest text needs {}", speaker.context, LENGTHS[0] + WRITES + 1)); }
+    let mut rows = Vec::new();
+    for (number, &length) in lengths.iter().enumerate() {
+        let (mut firsts, mut reads, mut writes) = (Vec::new(), Vec::new(), Vec::new());
+        for run in 0..RUNS {
+            // Drawn once, and not again before the run is over.
+            live::draw(&|columns| vec![crate::bar::row("Measuring", Some(((number * RUNS + run) as f64 / (lengths.len() * RUNS) as f64, 0.0)), 0.0, &[(0, format!("text of {} tokens, run {} of {RUNS}", grouped(length), run + 1))], columns)]);
+            let tokens = text(speaker, length, run);
+            let count = tokens.len();
+            let (tell, heard) = events(WRITES);
+            jobs.send(Work::Answer(Job::new(tokens, settings, 1 + run as u64, WRITES, Vec::new(), tell))).map_err(|_| String::from("the model's thread has ended"))?;
+            let mut is_done = false;
+            while let Some(event) = heard.next() {
+                match event {
+                    Event::Failed(message) => { live::clear(); return Err(message); }
+                    Event::End(_, own) => {
+                        is_done = true;
+                        firsts.push(own.reading);
+                        reads.push(if own.reading > 0.0 { count as f64 / own.reading } else { 0.0 });
+                        writes.push(if own.writing > 0.0 { own.written.saturating_sub(1) as f64 / own.writing } else { 0.0 });
+                    }
+                    _ => {}
+                }
+            }
+            if !is_done { live::clear(); return Err(String::from("a run ended without its numbers")); }
+        }
+        let range = (writes.iter().copied().fold(f64::MAX, f64::min), writes.iter().copied().fold(0.0, f64::max));
+        rows.push(Measured { length, first: middle(firsts), read: middle(reads), written: middle(writes), range });
+    }
+    live::clear();
+    let whole = Whole {
+        at: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |own| own.as_secs()), version: crate::version(), model: speaker.name.clone(), context: speaker.context, settings: chosen(flags), rows,
+    };
+    let path = place(&whole.model);
+    let before = path.as_ref().and_then(|path| std::fs::read(path).ok()).and_then(|own| read(&json::parse(&own)?));
+    if let Some(path) = &path { if let Err(error) = store(path, &told(&whole)) { watch::warn(&format!("{path} can't be written, so the next `bench` has nothing to compare with: {error}")); } }
+    match form {
+        "json" => println!("{}", told(&whole)),
+        "markdown" => print!("{}", markdown(&whole)),
+        _ => print!("{}", report::text(&shown(&whole, before.as_ref(), report::columns()))),
+    }
+    Ok(())
+}
+
+/// The flags that say how the model runs, without its file and without paths, which are nobody else's business.
+fn chosen(flags: &[String]) -> Vec<String> {
+    let (mut out, mut at): (Vec<String>, usize) = (Vec::new(), 0);
+    while at < flags.len() {
+        let name = &flags[at];
+        let value = flags.get(at + 1).filter(|own| !crate::start::is_single(name) && !own.starts_with("--"));
+        at += 1 + value.is_some() as usize;
+        if matches!(name.as_str(), "-m" | "--model" | "--bench" | "--alias" | "--api-key" | "--api-key-file") { continue; }
+        out.push(match value { Some(own) if own.contains('/') => format!("{name} (a file)"), Some(own) => format!("{name} {own}"), None => name.clone() });
+    }
+    out.sort();
+    out
+}
+
+fn place(model: &str) -> Option<String> {
+    let name: String = model.chars().map(|own| if own.is_ascii_alphanumeric() || own == '-' || own == '.' { own } else { '_' }).collect();
+    crate::state_folder().map(|own| format!("{own}/bench/{name}.json"))
+}
+
+#[unconfined]
+fn store(path: &str, text: &str) -> std::io::Result<()> {
+    if let Some((folder, _)) = path.rsplit_once('/') { std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?; }
+    let new = format!("{path}.new");
+    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?.write_all(text.as_bytes())?;
+    std::fs::rename(&new, path)
+}
+
+fn quoted(text: &str) -> String {
+    let mut out = Vec::new();
+    Value::Text(text.as_bytes().to_vec()).write(&mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// As JSON, in one line.
+fn told(own: &Whole) -> String {
+    let rows: Vec<String> = own.rows.iter().map(|own| format!(
+        "{{\"length\":{},\"first_token\":{:.3},\"read\":{:.1},\"written\":{:.1},\"written_lowest\":{:.1},\"written_highest\":{:.1}}}", own.length, own.first, own.read, own.written, own.range.0, own.range.1,
+    )).collect();
+    format!(
+        "{{\"at\":{},\"version\":{},\"model\":{},\"context\":{},\"settings\":[{}],\"runs\":{RUNS},\"writes\":{WRITES},\"rows\":[{}]}}", own.at, quoted(&own.version), quoted(&own.model), own.context,
+        own.settings.iter().map(|own| quoted(own)).collect::<Vec<String>>().join(","), rows.join(","),
+    )
+}
+
+fn read(own: &Value) -> Option<Whole> {
+    let rows = at(own, &["rows"])?.list()?.iter().map(|own| Some(Measured {
+        length: count_at(own, &["length"])? as usize, first: float_at(own, &["first_token"])?, read: float_at(own, &["read"])?, written: float_at(own, &["written"])?,
+        range: (float_at(own, &["written_lowest"])?, float_at(own, &["written_highest"])?),
+    })).collect::<Option<Vec<Measured>>>()?;
+    let settings = at(own, &["settings"])?.list()?.iter().filter_map(|own| own.text().map(|own| String::from_utf8_lossy(own).into_owned())).collect();
+    Some(Whole { at: count_at(own, &["at"])?, version: text_at(own, &["version"])?, model: text_at(own, &["model"])?, context: count_at(own, &["context"])? as usize, settings, rows })
+}
+
+fn markdown(own: &Whole) -> String {
+    let mut out = format!("**{}** with {}, context {}\n\n| Text | First word | Reads | Writes |\n|---:|---:|---:|---:|\n", own.model, own.version, grouped(own.context));
+    for own in &own.rows { out.push_str(&format!("| {} tokens | {} | {:.0} tokens/s | {:.1} tokens/s |\n", grouped(own.length), seconds(own.first), own.read, own.written)); }
+    out.push_str(&format!("\nMiddle values of {RUNS} runs, {WRITES} tokens written in each. Settings: {}\n", if own.settings.is_empty() { String::from("none") } else { format!("`{}`", own.settings.join(" ")) }));
+    out
+}
+
+/// How much more or less than the last time, in words and a color. Less than 3% is no difference.
+fn change(now: f64, before: f64) -> Line {
+    let by = now / before.max(1e-9) - 1.0;
+    if by.abs() < 0.03 { Line::of(Paint::Pale, "the same") } else if by > 0.0 { Line::of(Paint::Good, &format!("{} more", percent(by, 1.0))) } else { Line::of(Paint::Warn, &format!("{} less", percent(-by, 1.0))) }
+}
+
+/// The report for a person.
+fn shown(own: &Whole, before: Option<&Whole>, columns: usize) -> Vec<Line> {
+    let pale = |text: &str| Line::of(Paint::Pale, text);
+    let mut out = vec![Line::of(Paint::Strong, &own.model).then(Paint::Pale, &format!("   {}, context {}", own.version, grouped(own.context))), Line::new()];
+    let old = |length: usize| before.and_then(|own| own.rows.iter().find(|own| own.length == length));
+    let part = |out: &mut Vec<Line>, name: &str, value: &dyn Fn(&Measured) -> f64| {
+        let most = own.rows.iter().map(|own| value(own)).chain(own.rows.iter().filter_map(|own| old(own.length)).map(|own| value(own))).fold(1e-9, f64::max);
+        let mut table = Table::new(&[Head::left("", 0), Head::left("", 2), Head::left("", 1), Head::right("", 0), Head::left("", 0)]);
+        for own in &own.rows {
+            table.rows.push(vec![Line::of(Paint::Plain, &format!("  text of {} tokens", grouped(own.length))), pale("now"), look::bar(value(own) / most, 24, None), Line::of(Paint::Strong, &format!("{:.1} tokens/s", value(own))), old(own.length).map_or(Line::new(), |old| change(value(own), value(old)))]);
+            if let Some(old) = old(own.length) { table.rows.push(vec![Line::new(), pale("before"), look::thin(value(old) / most, 0.0, 24), pale(&format!("{:.1} tokens/s", value(old))), Line::new()]); }
+        }
+        out.push(Line::of(Paint::Strong, name));
+        out.extend(table.lines(columns));
+    };
+    part(&mut out, "Writes", &|own| own.written);
+    part(&mut out, "Reads", &|own| own.read);
+    out.push(Line::of(Paint::Strong, "First word"));
+    for own in &own.rows { out.push(Line::of(Paint::Plain, &format!("  text of {} tokens: ", grouped(own.length))).then(Paint::Plain, &format!("after {}", seconds(own.first))).then(Paint::Pale, &old(own.length).map_or(String::new(), |own| format!(", before {}", seconds(own.first))))); }
+    out.push(Line::new());
+    out.push(pale(&format!("Middle values of {RUNS} runs with a made-up text, {WRITES} tokens written in each. Answers to real questions can be faster or slower.")).cut(columns));
+    let Some(before) = before else { out.push(pale("The next `bench` of this model is compared with this one.").cut(columns)); return out; };
+    let mut differs = Vec::new();
+    if own.version != before.version { differs.push(format!("version {} instead of {}", own.version, before.version)); }
+    if own.context != before.context { differs.push(format!("a context of {} instead of {}", grouped(own.context), grouped(before.context))); }
+    for one in own.settings.iter().filter(|one| !before.settings.contains(one)) { differs.push(format!("now with {one}")); }
+    for one in before.settings.iter().filter(|one| !own.settings.contains(one)) { differs.push(format!("now without {one}")); }
+    let days = own.at.saturating_sub(before.at) / 86400;
+    let when = match days { 0 => String::from("less than a day ago"), 1 => String::from("a day ago"), own => format!("{own} days ago") };
+    let text = if differs.is_empty() { format!("The last time was {when}, with the same version, context and settings.") } else { format!("The last time was {when}. What differs: {}", differs.join("; ")) };
+    out.extend(report::wrapped(Line::new(), &text, columns));
+    out
+}
+
+/// The report with made-up numbers, for `demo`.
+#[unconfined]
+pub fn demo() {
+    let row = |length: usize, by: f64| Measured { length, first: length as f64 / 850.0 / by, read: 850.0 * by, written: (90.0 - length as f64 / 1000.0) * by, range: (70.0, 92.0) };
+    let whole = |at: u64, by: f64, version: &str| Whole { at, version: String::from(version), model: String::from("made-up"), context: 262144, settings: vec![String::from("--draft model")], rows: LENGTHS.iter().map(|own| row(*own, by)).collect() };
+    print!("{}", report::text(&shown(&whole(1_000_000, 1.0, "Rattlesnake 2"), Some(&whole(500_000, 0.93, "Rattlesnake 1")), report::columns())));
+}

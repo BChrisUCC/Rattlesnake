@@ -128,7 +128,20 @@ with tempfile.TemporaryDirectory() as folder:
     check('/image and /retry', len(all_) == 6 and all_[1]['messages'][-1]['content'] == shown == all_[2]['messages'][-1]['content'] and len(all_[1]['messages']) == len(all_[2]['messages']) == 3 and b"isn't a PNG or JPEG" in seen, all_[1:3])
     check('/set, /think and /system', len(all_) == 6 and all_[3]['temperature'] == .5 and all_[3]['top_k'] == 40 and all_[3]['reasoning_effort'] == 'none' and all_[3]['messages'][0] == dict(role='system', content='Be brief.') and all_[3]['messages'][-1]['content'][1]['text'] == 'again'
         and all(x in seen for x in (b'Did you mean temp?', b'(x is no value for temp)', b'(/think is off, low, medium, high, max)')), (all_[3:4], seen))
-    check('a path is no command, and a wrong command is told', code == 0 and same and len(all_) == 6 and all_[4]['messages'] == [dict(role='user', content='/etc/fstab?')] == all_[5]['messages'] and b"/retri isn't a command. Did you mean /retry?" in seen and b'/set   /system   /stats' in seen, (code, same, all_[4:], seen))
+    check('a path is no command, and a wrong command is told', code == 0 and same and len(all_) == 6 and all_[4]['messages'] == [dict(role='user', content='/etc/fstab?')] == all_[5]['messages'] and b"/retri isn't a command. Did you mean /retry?" in seen and b'/set   /system   /save   /stats' in seen, (code, same, all_[4:], seen))
+# Help while typing, the search, and chats that are saved. All in a folder of its own.
+with tempfile.TemporaryDirectory() as folder:
+    env = dict(HOME=folder, XDG_STATE_HOME=folder, VISUAL='', EDITOR=f'sh {folder}/editor'); saved = f'{folder}/rattlenode/saved'; open(f'{folder}/editor', 'w').write('printf " and more" >> "$1"\n')
+    code, seen, same = lines([(PROMPT, b'/sa'), (b'only you can read', b'\x15first one\r'), (PROMPT, b'second\r'), (PROMPT, b'\x12one\r'), (PROMPT, b'draft\x12sec\x03!\r'), (PROMPT, b'\x04')], **env)
+    check('help while a command is typed, and Ctrl+R', code == 0 and same and questions() == ['first one', 'second', 'first one', 'draft!'] and 'only you can read' not in '\n'.join(screen(seen, 80, 24)[0]), (code, questions(), seen))
+    code, seen, same = lines([(PROMPT, b'/copy\r'), (PROMPT, b'/load\r'), (PROMPT, b'code:\\\r```\\\rx = 1\\\r```\r'), (PROMPT, b'/copy code\r'), (PROMPT, b'/save my chat\r'), (PROMPT, b'/system Be kind.\r'), (PROMPT, b'more\r'), (PROMPT, b'/save\r'), (PROMPT, b'/new\r'), (PROMPT, b'other\r'), (PROMPT, b'/copy\r'), (PROMPT, b'/save my-chat\r'),
+        (PROMPT, b'/save ../x\r'), (PROMPT, b'/save\r'), (PROMPT, b'/chats\r'), (PROMPT, b'/load my-chat\r'), (PROMPT, f'/export {folder}/out.md\r'.encode()), (PROMPT, f'/export {folder}/out.md\r'.encode()), (PROMPT, b'/edit some\r'), (PROMPT, b'\r'), (PROMPT, b'/load\r'), (b'Which chat?', UP + b'\r'), (PROMPT, b'/load nothing\r'), (PROMPT, b'\x04')], **env)
+    files = sorted(os.listdir(saved)) if os.path.isdir(saved) else []; told = bare(seen).decode(errors='replace'); all_ = bodies()
+    check('/save, /load and /chats', code == 0 and same and files == ['my-chat.json', 'other.json'] and all(os.stat(f'{saved}/{x}').st_mode & 0o777 == 0o600 for x in files) and os.stat(saved).st_mode & 0o777 == 0o700
+        and all(x in told for x in ('(there is no answer yet)', '(no chat is saved yet', '(saved as my-chat.', 'a chat named my-chat already', '(a name has letters', '(saved as other.', '(my-chat is loaded, 2 answers. The last question was: more)', 'there is no chat named nothing')), (code, same, files, told))
+    check('a loaded chat goes on, and /edit', len(all_) == 4 and [x['content'] for x in all_[3]['messages']] == ['Be kind.', 'code:\n```\nx = 1\n```', 'you said: code:\n```\nx = 1\n```', 'more', 'you said: more', 'some and more'], all_[3:])
+    check('/copy', seen.count(b'\x1b]52;c;') == 2 and b'\x1b]52;c;eCA9IDEK\x07' in seen and b'\x1b]52;c;eW91IHNhaWQ6IG90aGVy\x07' in seen, seen)
+    check('/export writes a new file only', os.path.exists(f'{folder}/out.md') and open(f'{folder}/out.md').read().count('## Answer') == 2 and 'is there already' in told, told)
 # What the screen shows after changes in lines that wrap, against the text itself.
 for name, text, columns, high in (('a long line', 'abcdefghij' * 9, 20, 24), ('one that ends at the edge', 'x' * 38, 20, 24), ('wide characters', '\u6f22a' * 25, 21, 24), ('more than the screen has', ''.join(f'{i:03} ' for i in range(150)), 20, 8)):
     keys = [x.encode() for x in text] + [LEFT] * 30 + [b'-'] + [RIGHT] * 5 + [b'\x7f', b'\x1b[F', b'\r']
@@ -151,6 +164,16 @@ code, seen, same = demo('loading', 'quick', LC_ALL='C'); check('only plain signs
 code, seen, same = demo('answer', 'quick'); rows, at = screen(seen, 80, 24); shown = '\n'.join(rows)
 check('an answer with its shape', code == 0 and same and all(x in rows for x in ('A heading', '\u2022 the first point', '\u2502 A quote of somebody.', 'def add(one, other):  # a comment', '    return one + other + 17')) and not any(x in shown for x in ('tokens/s', '**', '```')) and 'Muse Glimmer \u2502     9 \u2502 18.3 GB' in rows, shown)
 code, out, err = piped(sys.argv[1:2] + ['demo', 'answer', 'quick'], ''); check('through a pipe, an answer stays as it was written', code == 0 and out == open(os.path.join(os.path.dirname(__file__), '../app/src/demo.md')).read() + '\n' and '\x1b' not in err, (out, err))
+# The view of the whole window, with made-up numbers.
+for columns, high in ((60, 24), (80, 24), (120, 40), (200, 60)):
+    code, seen, same = demo('top', columns=columns, lines=high, steps=[(b'q ends', b'2'), (b'Were there', b'3'), (b'line 200', UP), (b'line', b'?'), (b'ends this view', b'1'), (b'q ends', b'')] + [(b'', lambda p: time.sleep(.3)), (b'', b'q')]); first = seen.split(b'\x1b[?1049l')[0]
+    views = [screen(part, columns, high, False)[0] for part in (first[:first.find(b'Were there')], first)]; shown = '\n'.join(views[1])
+    check(f'top in {columns} columns', code == 0 and same and all(len(own) <= columns for own in views[1]) and len(views[1]) <= high and all(x in shown for x in ('made-up', '851', 'RTX 3060 Ti', 'Tesla P100', 'RAM', '22,400 of 31,200 tokens', '76 \u00b0C hot', 'q ends')) and screen(seen, columns, high)[0] == [''] and seen.rfind(b'\x1b[?25h') > seen.rfind(b'\x1b[?25l'), (code, same, shown))
+for name, act, ends in (('Esc', b'\x1b', 0), ('Ctrl+C', b'\x03', 0), ('a signal', lambda p: p.send_signal(signal.SIGTERM), -signal.SIGTERM)):
+    code, seen, same = demo('top', steps=[(b'q ends', act)]); check(f'{name} ends top, and the first screen is back', code == ends and same and b'\x1b[?1049l' in seen and screen(seen, 80, 24)[0] == [''], (code, same, seen[-200:]))
+code, seen, same = demo('top', columns=50, lines=10, steps=[(b'are needed', b'q')]); check('top says that a window is too small', code == 0 and same, seen)
+code, out, err = piped(sys.argv[1:2] + ['top'], ''); check('top without a terminal', code == 1 and not out and 'status --json' in err, (code, out, err))
+for columns in (60, 80, 120): code, seen, same = demo('bench', columns=columns); rows = screen(seen, columns, 60)[0]; check(f'the report of bench in {columns} columns', code == 0 and '8% more' in '\n'.join(rows) and '90.0 tokens/s' not in rows[0] and all(len(own) < columns for own in rows), '\n'.join(rows))
 server.shutdown()
 if len(sys.argv) < 3: print('all ok' if not bad else f'{bad} FAILED'); sys.exit(bad > 0)
 with tempfile.NamedTemporaryFile('w', suffix='.txt') as f:

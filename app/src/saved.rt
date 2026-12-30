@@ -1,0 +1,153 @@
+//! Chats that the user saves with `/save`. Each is a file that only the user can read. Nothing is saved without being asked.
+
+use aids::{at, count_at, text_at};
+use json::Value;
+use look::{Line, Paint, Table, Head};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// A question and its answer.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Said {
+    pub question: String,
+    pub thoughts: String,
+    pub answer: String,
+    /// Pictures aren't saved.
+    pub pictures: usize,
+}
+
+pub struct Saved {
+    pub name: String,
+    pub at: u64,
+    pub model: String,
+    pub system: Option<String>,
+    pub turns: Vec<Said>,
+}
+
+/// The largest file that is read, which no chat reaches.
+const MOST: u64 = 64 << 20;
+
+fn folder() -> Result<String, String> { crate::state_folder().map(|own| format!("{own}/saved")).ok_or_else(|| String::from("HOME isn't set, so there is no place for chats")) }
+
+/// Whether this can be the name of a file here.
+fn checked(name: &str) -> Result<String, String> {
+    let is_good = !name.is_empty() && name.len() <= 100 && !name.starts_with('.') && name.chars().all(|own| own.is_alphanumeric() || "-_. ".contains(own));
+    if is_good { Ok(name.trim().replace(' ', "-")) } else { Err(String::from("a name has letters, digits, - and _, and at most 100 of them")) }
+}
+
+/// A name from the first words of a question.
+pub fn name_of(question: &str) -> String {
+    let words: Vec<String> = question.split(|own: char| !own.is_alphanumeric()).filter(|own| !own.is_empty()).take(5).map(|own| own.to_lowercase().chars().take(20).collect()).collect();
+    if words.is_empty() { String::from("chat") } else { words.join("-") }
+}
+
+fn quoted(text: &str) -> String {
+    let mut out = Vec::new();
+    Value::Text(text.as_bytes().to_vec()).write(&mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Saves a chat, and gives its name. One that is there is only replaced if it is the same chat. Without a name, one is made that is free.
+#[unconfined]
+pub fn save(own: &Saved, is_same: bool) -> Result<String, String> {
+    let folder = folder()?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder).map_err(|error| format!("{folder} can't be made: {error}"))?;
+    let name = checked(&own.name)?;
+    let path = format!("{folder}/{name}.json");
+    if !is_same && std::path::Path::new(&path).exists() { return Err(format!("there is a chat named {name} already. /save with another name")); }
+    let turns: Vec<String> = own.turns.iter().map(|own| format!("{{\"question\":{},\"thoughts\":{},\"answer\":{},\"pictures\":{}}}", quoted(&own.question), quoted(&own.thoughts), quoted(&own.answer), own.pictures)).collect();
+    let text = format!("{{\"at\":{},\"model\":{},\"system\":{},\"turns\":[{}]}}\n", own.at, quoted(&own.model), own.system.as_ref().map_or(String::from("null"), |own| quoted(own)), turns.join(","));
+    let new = format!("{folder}/.{name}.new");
+    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)
+        .and_then(|mut file| file.write_all(text.as_bytes()).and_then(|()| file.sync_all())).and_then(|()| std::fs::rename(&new, &path)).map_err(|error| format!("{path} can't be written: {error}"))?;
+    Ok(name)
+}
+
+pub fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |own| own.as_secs()) }
+
+#[unconfined]
+pub fn load(name: &str) -> Result<Saved, String> {
+    let name = checked(name)?;
+    let path = format!("{}/{name}.json", folder()?);
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(&path).map_err(|_| format!("there is no chat named {name}. /chats shows them"))?;
+    file.take(MOST).read_to_end(&mut bytes).map_err(|error| format!("{path} can't be read: {error}"))?;
+    let broken = || format!("{path} isn't a chat of this program");
+    let own = json::parse(&bytes).ok_or_else(broken)?;
+    let turns = at(&own, &["turns"]).and_then(|own| own.list()).ok_or_else(broken)?;
+    let turns = turns.iter().map(|own| Some(Said {
+        question: text_at(own, &["question"])?, thoughts: text_at(own, &["thoughts"]).unwrap_or_default(), answer: text_at(own, &["answer"])?, pictures: count_at(own, &["pictures"]).unwrap_or(0) as usize,
+    })).collect::<Option<Vec<Said>>>().ok_or_else(broken)?;
+    Ok(Saved { name, at: count_at(&own, &["at"]).unwrap_or(0), model: text_at(&own, &["model"]).unwrap_or_default(), system: text_at(&own, &["system"]), turns })
+}
+
+/// All saved chats, the newest first.
+#[unconfined]
+pub fn all() -> Vec<Saved> {
+    let Some(files) = folder().ok().and_then(|own| std::fs::read_dir(&own).ok()) else { return Vec::new() };
+    let mut out: Vec<Saved> = files.flatten().filter_map(|own| load(own.file_name().into_string().ok()?.strip_suffix(".json")?).ok()).collect();
+    out.sort_by(|one, other| other.at.cmp(&one.at).then(one.name.cmp(&other.name)));
+    out
+}
+
+/// How long ago, in words.
+fn ago(at: u64) -> String {
+    let own = now().saturating_sub(at);
+    let count = |own: u64, name: &str| if own == 1 { format!("1 {name} ago") } else { format!("{own} {name}s ago") };
+    match own { 0..=59 => String::from("just now"), 60..=3599 => count(own / 60, "minute"), 3600..=86399 => count(own / 3600, "hour"), _ => count(own / 86400, "day") }
+}
+
+/// A row for each chat, with a head or without.
+pub fn rows(all: &[Saved], columns: usize, has_head: bool) -> Vec<Line> {
+    let heads: [&'static str; 5] = if has_head { ["Name", "Answers", "Saved", "Model", "Began with"] } else { [""; 5] };
+    let mut table = Table::new(&[Head::left(heads[0], 0), Head::right(heads[1], 2), Head::left(heads[2], 1), Head::left(heads[3], 4), Head::left(heads[4], 3)]);
+    for own in all {
+        let first: String = own.turns.first().map_or(String::new(), |own| own.question.split_whitespace().collect::<Vec<&str>>().join(" "));
+        table.rows.push(vec![
+            Line::of(Paint::Strong, &own.name).cut(40), Line::of(Paint::Plain, &format!("{}{}", own.turns.len(), if has_head { "" } else if own.turns.len() == 1 { " answer" } else { " answers" })), Line::of(Paint::Pale, &ago(own.at)), Line::of(Paint::Pale, &own.model).cut(20),
+            Line::of(Paint::Pale, &first).cut(30),
+        ]);
+    }
+    table.lines(columns)
+}
+
+/// The chat as a text in Markdown.
+fn markdown(own: &Saved) -> String {
+    let mut out = format!("# {}\n\n", own.name);
+    if !own.model.is_empty() { out.push_str(&format!("Written with {}.\n\n", own.model)); }
+    if let Some(text) = &own.system { out.push_str(&format!("**Told before the chat:** {text}\n\n")); }
+    for own in &own.turns {
+        let pictures = match own.pictures { 0 => String::new(), 1 => String::from("*(with a picture)*\n\n"), count => format!("*(with {count} pictures)*\n\n") };
+        out.push_str(&format!("## Question\n\n{pictures}{}\n\n## Answer\n\n{}\n\n", own.question.trim_end(), own.answer.trim_end()));
+    }
+    out
+}
+
+/// Writes the chat to a new file, and never over one that is there.
+#[unconfined]
+pub fn export(own: &Saved, path: &str) -> Result<String, String> {
+    let path = if path.is_empty() { format!("{}.md", checked(&own.name)?) } else { crate::words::path_of(path) };
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).and_then(|mut file| file.write_all(markdown(own).as_bytes()))
+        .map_err(|error| if error.kind() == std::io::ErrorKind::AlreadyExists { format!("{path} is there already. /export with another path") } else { format!("{path} can't be written: {error}") })?;
+    Ok(path)
+}
+
+/// The last block of code in an answer, without its fences.
+pub fn last_code(text: &str) -> Option<String> {
+    let (mut out, mut open): (Option<String>, Option<(usize, char, String)>) = (None, None);
+    for line in text.lines() {
+        let start = line.trim_start();
+        let letter = start.chars().next().unwrap_or(' ');
+        let count = start.chars().take_while(|own| *own == letter).count();
+        let is_fence = count >= 3 && (letter == '`' || letter == '~');
+        match &mut open {
+            Some((most, own, _)) if is_fence && letter == *own && count >= *most && start[count..].trim().is_empty() => out = open.take().map(|own| own.2),
+            Some((_, _, code)) => { code.push_str(line); code.push('\n'); }
+            None if is_fence => open = Some((count, letter, String::new())),
+            None => {}
+        }
+    }
+    // One that Ctrl+C cut off counts too.
+    open.map(|own| own.2).filter(|own| !own.is_empty()).or(out)
+}

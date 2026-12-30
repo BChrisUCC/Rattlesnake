@@ -7,7 +7,7 @@ use crate::bar::{gb, row};
 use crate::config;
 use figures::seconds;
 use json::Value;
-use look::{Line, Pace, Paint};
+use look::{Head, Line, Pace, Paint, Table};
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -270,7 +270,7 @@ pub fn command(words: &[String]) -> Result<String, String> {
 }
 
 /// Whether a model fits into so much memory of the cards and so much RAM, while 4 GiB stay free.
-fn fits(known: &Known, cards: u64, ram: u64) -> bool {
+pub fn fits(known: &Known, cards: u64, ram: u64) -> bool {
     aids::catalog::needs(known, cards) + (4 << 30) <= ram
 }
 
@@ -291,7 +291,7 @@ pub fn first() -> Option<Result<Vec<String>, String>> {
 }
 
 #[unconfined]
-fn choose(own: &router::Own) -> Result<Vec<String>, String> {
+pub fn choose(own: &router::Own) -> Result<Vec<String>, String> {
     let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let (ram, free) = (cpu::kib_of(&info, "MemTotal").unwrap_or(0) * 1024, cpu::available_memory().unwrap_or(0));
     let usable: Vec<gpu::Card> = gpu::cards().unwrap_or_default().into_iter().filter(|own| gpu::runs(own.capability)).take(2).collect();
@@ -302,6 +302,8 @@ fn choose(own: &router::Own) -> Result<Vec<String>, String> {
     while !Path::new(at).exists() { at = at.rsplit_once('/').map_or("/", |own| if own.0.is_empty() { "/" } else { own.0 }); }
     let room = watch::others::room(at).unwrap_or(0);
     let cards = match usable.len() { 0 => String::from("no graphics card that can be used"), count => format!("{count} graphics card{} with {} GB free", if count == 1 { "" } else { "s" }, gb(memory)) };
+    let is_list = crate::pick::is_possible();
+    let mut rows = Vec::new();
     eprintln!("This computer: {cards}, {} GB of RAM with {} GB free, {} GB free for models.\n", gb(ram), gb(free), gb(room));
     let mut best = None;
     for (number, known) in aids::catalog::KNOWN.iter().enumerate() {
@@ -321,7 +323,22 @@ fn choose(own: &router::Own) -> Result<Vec<String>, String> {
         // The first in the list is the best one that fits. One that is here already goes before the others, and a slow one last.
         let rank = if level < 2 || (!is_here && room < size + SPARE) { 0 } else { 1 + u8::from(!is_slow) + 2 * u8::from(is_here) };
         if rank > best.map_or(0, |own: (usize, u8)| own.1) { best = Some((number, rank)); }
-        eprintln!("  {}  {:<22}{:>5} GB   {what}", number + 1, known.title, gb(size));
+        if !is_list { eprintln!("  {}  {:<22}{:>5} GB   {what}", number + 1, known.title, gb(size)); }
+        rows.push((known.title, size, aids::catalog::needs(known, if level < 2 { whole } else { memory }) + (4 << 30), what, level));
+    }
+    if is_list {
+        // The bar is what the model takes of the RAM that is free.
+        let shown = |columns: usize| {
+            let mut table = Table::new(&[Head::left("", 0), Head::right("", 3), Head::left("", 2), Head::left("", 4), Head::left("", 0)]);
+            for (title, size, needs, what, level) in &rows {
+                let paint = match level { 2 => Paint::Good, 1 => Paint::Warn, _ => Paint::Bad };
+                table.rows.push(vec![Line::of(Paint::Plain, title), Line::of(Paint::Pale, &format!("{} GB", gb(*size))), look::thin(*needs as f64 / free.max(1) as f64, 0.0, 16), Line::of(Paint::Pale, &format!("{} of {} GB RAM", gb(*needs), gb(free))), Line::of(paint, what)]);
+            }
+            table.lines(columns)
+        };
+        let Some(number) = crate::pick::pick("Which model?", &shown, best.map_or(0, |own| own.0)) else { std::process::exit(0) };
+        eprintln!("{}", aids::catalog::KNOWN[number].title);
+        return Ok(vec![String::from("run"), String::from(aids::catalog::KNOWN[number].name)]);
     }
     let hint = best.map_or(String::new(), |own| format!(", or Enter for {}", own.0 + 1));
     eprint!("\nWhich model? 1 to {}{hint}. q ends this, and `{} help` shows all commands: ", aids::catalog::KNOWN.len(), crate::own_name());
