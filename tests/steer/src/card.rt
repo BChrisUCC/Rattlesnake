@@ -1,0 +1,156 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! `card act FILE.bin SIZE STRENGTH CENTER|add OUT.bin DEVICE`: as `check act`, but by the kernel on a card. The vector isn't the first one in its
+//! buffer, and a row after the last one has to stay as it is.
+
+//! `card thins DEVICE`: the kernels for experts with thin matrices beside theirs, against 64-bit math. Not every expert has a slot.
+//! `card low IN.bin COLUMNS RANK ROWS COUNT STEP FIRST SCALE OUT.bin DEVICE`: IN has A, B, the vectors and the results, to which B (A x) is added.
+
+mod made;
+
+use gguf::Quant;
+use gpu::low::{Thin, Thins};
+use gpu::{Buffer, Experts, Matrix, Tiles, combine};
+use made::{EXPERTS, INNER, Made, RANKS, TOKENS, USED, WIDTH, error};
+use std::sync::Arc;
+use gpu::layers::{Low, add_low, steer_along, steer_by};
+
+/// A buffer with these floats after 3 others.
+fn put(device: i32, own: &[u8]) -> Buffer {
+    let made = Buffer::new(device, own.len() as u64 + 12).unwrap();
+    assert!(made.write(0, &[255; 12]).unwrap() && made.write(12, own).unwrap());
+    made
+}
+
+fn low(words: &[String]) {
+    let [path, columns, rank, rows, count, step, first, scale, out, device] = words else { panic!("wrong arguments") };
+    let number = |own: &String| own.parse::<usize>().unwrap();
+    let (columns, rank, rows, count, step, first, device) = (number(columns), number(rank), number(rows), number(count), number(step), number(first), number(device) as i32);
+    let all = std::fs::read(path).unwrap();
+    let (thin, rest) = all.split_at((columns + rows) * rank * 4);
+    let (x, y) = rest.split_at(columns * count * 4);
+    // The scratch lies before both halves, so that they end where the room does.
+    let thin = [&vec![0u8; 8 * rank * 4][..], thin].concat();
+    let (thin, x, mut made) = (put(device, &thin), put(device, x), put(device, y));
+    let a = (3 + 8 * rank) as u64;
+    let own = Low { room: &thin, a, b: a + (columns * rank) as u64, mid: 3, rank: rank as u32, columns: columns as u32 };
+    let scale: f32 = scale.parse().unwrap();
+    assert!(add_low(&own, &x, 3, &mut made, 3, step as u64, first as u32, rows as u32, count as u32, scale).is_ok());
+    let mut got = vec![0u8; y.len()];
+    assert!(made.read(12, &mut got).unwrap());
+    std::fs::write(out, &got).unwrap();
+    // One more of anything than there is room for is refused.
+    assert!(add_low(&own, &x, 3, &mut made, 3, step as u64, first as u32, rows as u32, count as u32 + 1, scale).is_err());
+    assert!(add_low(&own, &x, 4, &mut made, 3, step as u64, first as u32, rows as u32, count as u32, scale).is_err());
+    assert!(add_low(&own, &x, 3, &mut made, 4, step as u64, first as u32, rows as u32, count as u32, scale).is_err());
+    assert!(add_low(&own, &x, 3, &mut made, 3, step as u64, (step - rows) as u32 + 1, rows as u32, count as u32, scale).is_err());
+    assert!(add_low(&Low { mid: a + ((columns + rows) * rank) as u64 - 8 * rank as u64 + 1, ..own }, &x, 3, &mut made, 3, step as u64, first as u32, rows as u32, count as u32, scale).is_err());
+    assert!(add_low(&Low { b: own.b + 1, ..own }, &x, 3, &mut made, 3, step as u64, first as u32, rows as u32, count as u32, scale).is_err());
+}
+
+fn sent(device: i32, values: impl Iterator<Item = u32>) -> Buffer {
+    let bytes: Vec<u8> = values.flat_map(|own| own.to_le_bytes()).collect();
+    let made = Buffer::new(device, bytes.len() as u64).unwrap();
+    assert!(made.write(0, &bytes).unwrap());
+    made
+}
+
+fn thins(device: i32) {
+    // The slot of each expert. One has none, and one slot is empty.
+    let (slot_of, room) = ([3u32, 99, 0, 1, 4], 5usize);
+    let has = |number: usize| (slot_of[number] as usize) < room;
+    let (mut worst, mut effect) = (0.0f64, f64::MAX);
+    for (seed, ranks) in RANKS.into_iter().enumerate() {
+        for gated in [true, false] {
+            if !gated && ranks[1] + ranks[2] == 0 { continue; }
+            let made = Made::new(seed as u64 + 1, ranks);
+            let one = made.bytes[0].len() / EXPERTS;
+            let mut all = vec![0u8; 3 * room * one];
+            for (which, own) in made.bytes.iter().enumerate() {
+                for number in (0..EXPERTS).filter(|&number| has(number)) { all[(which * room + slot_of[number] as usize) * one..][..one].copy_from_slice(&own[number * one..][..one]); }
+            }
+            let buffer = Arc::new(Buffer::new(device, all.len() as u64).unwrap());
+            assert!(buffer.write(0, &all).unwrap());
+            let at = |which: usize| Matrix::new(buffer.clone(), (which * room * one) as u64, Quant::Mxfp4, WIDTH as u64, INNER as u64).unwrap();
+            let experts = Experts::new(if gated { Some(at(0)) } else { None }, at(1), at(2), room as u32);
+            let mut table: Vec<f32> = vec![f32::NAN; 3];
+            let places = [&made.thins.gate, &made.thins.up, &made.thins.down].map(|own| {
+                let a = table.len() as u64;
+                table.extend_from_slice(&own.a);
+                let b = table.len() as u64;
+                table.extend_from_slice(&own.b);
+                let scales = table.len() as u64;
+                table.extend_from_slice(&own.scales);
+                Thin { a, b, scales, rank: own.rank as u32 }
+            });
+            let table = sent(device, table.iter().map(|x| x.to_bits()));
+            let uses = TOKENS * USED;
+            let low = Buffer::floats(device, (uses * (ranks[0] + ranks[1]).max(ranks[2]).max(1)) as u64).unwrap();
+            let on_card = Thins { table: &table, low: &low, experts: EXPERTS as u32, gate: if gated { places[0] } else { Thin::default() }, up: places[1], down: places[2] };
+            let x = sent(device, made.x.iter().map(|x| x.to_bits()));
+            let shares = sent(device, made.uses.iter().map(|own| own.1.to_bits()));
+            let (inner, out) = (Buffer::floats(device, (uses * INNER) as u64).unwrap(), Buffer::floats(device, (TOKENS * WIDTH) as u64).unwrap());
+            let want = made.want(gated, has);
+            let back = || { let mut bytes = vec![0u8; TOKENS * WIDTH * 4]; assert!(out.read(0, &mut bytes).unwrap()); bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<f32>>() };
+            // As for a few tokens.
+            let (slots, numbers) = (sent(device, made.uses.iter().map(|own| slot_of[own.0])), sent(device, made.uses.iter().map(|own| own.0 as u32)));
+            experts.run_with(&on_card, &numbers, &slots, &shares, &x, &inner, &out, TOKENS as u32, USED as u32, false).unwrap();
+            worst = worst.max(error(&back(), &want));
+            experts.run(&slots, &shares, &x, &inner, &out, TOKENS as u32, USED as u32, false).unwrap();
+            effect = effect.min(error(&back(), &want));
+            // Sorted by expert, in two parts as with guests: the last expert's uses come alone.
+            let mut order: Vec<usize> = (0..uses).filter(|&at| has(made.uses[at].0)).collect();
+            order.sort_by_key(|&at| (made.uses[at].0, at));
+            let mut places = vec![u32::MAX; uses];
+            for (place, &at) in order.iter().enumerate() { places[at] = place as u32; }
+            let list = |own: &dyn Fn(usize) -> u32| sent(device, order.iter().map(|&at| own(at)));
+            let (tokens, slots, numbers) = (list(&|at| (at / USED) as u32), list(&|at| slot_of[made.uses[at].0]), list(&|at| made.uses[at].0 as u32));
+            let results = Buffer::floats(device, (uses * WIDTH) as u64).unwrap();
+            let last = order.iter().position(|&at| made.uses[at].0 == EXPERTS - 1).unwrap();
+            for (from, to) in [(0, last), (last, order.len())] {
+                let mut runs: [Vec<[u32; 3]>; 4] = Default::default();
+                let mut first = from;
+                while first < to {
+                    let own = made.uses[order[first]].0;
+                    let left = order[first..to].iter().take_while(|&&at| made.uses[at].0 == own).count();
+                    let (run, most) = if left > 32 { (0, 64) } else if left > 16 { (1, 32) } else if left > 8 { (2, 16) } else { (3, 8) };
+                    runs[run].push([slot_of[own], first as u32, left.min(most) as u32]);
+                    first += left.min(most);
+                }
+                let which = Tiles { first: 0, runs: runs.each_ref().map(|own| own.len() as u32) };
+                let tiles = sent(device, runs.iter().flatten().flatten().copied());
+                experts.run_tiles_with(&on_card, &numbers, &slots, from as u32, to as u32, &tiles, which, &tokens, &x, &inner, &results, TOKENS as u32, order.len() as u32).unwrap();
+            }
+            combine(&results, &sent(device, places.iter().copied()), &shares, &out, TOKENS as u32, USED as u32, WIDTH as u32, order.len() as u32, false).unwrap();
+            worst = worst.max(error(&back(), &want));
+            // A table that is too short is refused.
+            let short = Thins { experts: EXPERTS as u32 * 2, ..on_card };
+            assert!(experts.run_with(&short, &numbers, &slots, &shares, &x, &inner, &out, TOKENS as u32, 1, false).is_err());
+        }
+    }
+    println!("{worst:e} {effect:e}");
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args[1] == "thins" { return thins(args[2].parse().unwrap()); }
+    if args[1] == "low" { return low(&args[2..]); }
+    let [_, what, path, size, strength, center, out, device] = &args[..] else { panic!("wrong arguments") };
+    assert!(what == "act");
+    let (device, size): (i32, usize) = (device.parse().unwrap(), size.parse().unwrap());
+    let all = std::fs::read(path).unwrap();
+    let (vector, rows) = all.split_at(size * 4);
+    let (v, y) = (Buffer::new(device, size as u64 * 8).unwrap(), Buffer::new(device, rows.len() as u64 + size as u64 * 4).unwrap());
+    let after: Vec<u8> = (0..size * 4).map(|at| at as u8).collect();
+    assert!(v.write(0, &after).unwrap() && v.write(size as u64 * 4, vector).unwrap() && y.write(0, rows).unwrap() && y.write(rows.len() as u64, &after).unwrap());
+    let (count, strength) = ((rows.len() / size / 4) as u32, strength.parse().unwrap());
+    let done = if center == "add" { steer_by(&y, &v, size as u64, count, size as u32, strength) } else { steer_along(&y, &v, size as u64, count, size as u32, strength, center.parse().unwrap()) };
+    assert!(done.is_ok());
+    let mut got = vec![0u8; rows.len() + size * 4];
+    assert!(y.read(0, &mut got).unwrap());
+    assert!(got[rows.len()..] == after[..]);
+    std::fs::write(out, &got[..rows.len()]).unwrap();
+    // One row more than there is room for is refused.
+    assert!(steer_by(&y, &v, size as u64, count + 2, size as u32, 1.0).is_err());
+    assert!(steer_by(&y, &v, size as u64 + 1, count, size as u32, 1.0).is_err());
+}

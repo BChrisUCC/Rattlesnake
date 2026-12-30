@@ -9,8 +9,8 @@ The rule stays: a field works and has a check, or it is refused with a clear mes
 | State | Features | Meaning |
 |---|---|---|
 | Works | 174 | Here |
-| Partly | 18 | A part is here, the note says which |
-| Missing | 107 | Could be built |
+| Partly | 20 | A part is here, the note says which |
+| Missing | 105 | Could be built |
 | Dropped | 6 | The owner decided against models that guess ahead on 2026-12-22, and asked for them on 2026-12-24. Qwen4's and Muse Glimmer's own are built (7.8, 7.9). 7.7, 7.10 and 7.11 weren't judged again. 4.7, 6.5 and 6.14 were measured and gain almost nothing |
 | Doesn't fit | 17 | Needs other hardware, several computers or another system than the specification names |
 
@@ -28,10 +28,10 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 7 | More models and formats | 23 | 13 more weight formats are read, and chat templates from files. The rest is not begun | One at a time, each with the full accuracy checks |
 | 8 | Watching and running it | 9 | Partly: the live page, logs, crash reports and numbers | Useful once other people or computers use it |
 | 9 | Apps and tools | 12 | Partly: the page in the browser, the settings file, the guided first start, and the commands for daily use | Not part of the engine itself. Other programs already do much of it |
-| 10 | Adapters | 8 | Not begun | Only useful with adapters made for these three models, which nobody has looked for yet |
+| 10 | Adapters | 8 | Partly, on a branch | LoRA and directions work with seven published adapters for these models (`docs/BENCHMARKS.md`) |
 | 11 | Speed trials | 23 | Three were measured and dropped | Beside the rest. Each stays only if it measures faster |
 
-`PROMPT.md` leaves out several of these today (several answers written at once, LoRA, formats other than GGUF, access from other computers). Several requests at once are planned. The others need the owner's yes before they are built.
+`PROMPT.md` leaves out several of these today (several answers written at once, formats other than GGUF, access from other computers). Several requests at once are planned. The others need the owner's yes before they are built.
 
 
 ## 1. Models it can run
@@ -347,15 +347,15 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 ## 17. Adapters and changing a model
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
-| 17.1 | LoRA at start | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Frink | Missing | 10 |  |
-| 17.2 | LoRA for each request, several at once | llama.cpp, vLLM, SGLang, TensorRT-LLM | Missing | 10 |  |
+| 17.1 | LoRA at start | llama.cpp, vLLM, SGLang, TensorRT-LLM, ExLlamaV3, KoboldCpp, Frink | Partly | 10 | `--lora`, on the cards only, routed experts included. Checked on the cards on 2026-12-30 |
+| 17.2 | LoRA for each request, several at once | llama.cpp, vLLM, SGLang, TensorRT-LLM | Partly | 10 | `lora` in a request, as in llama.cpp |
 | 17.3 | Adding and removing LoRA while running | vLLM, SGLang, ExLlamaV3 | Missing | 10 |  |
-| 17.4 | Control vectors | llama.cpp | Missing | 10 |  |
+| 17.4 | Control vectors | llama.cpp | Partly | 10 | `--steer`, on the cards only, and `--contrast`, which makes them from two lists of prompts. Checked on the cards on 2026-12-30 |
 | 17.5 | Merging a LoRA into a model | llama.cpp, MLX-LM | Missing | 10 |  |
 | 17.6 | Fine-tuning | MLX-LM, KTransformers, TextGen, AirLLM | Missing | 10 | Another kind of program |
 | 17.7 | New weights while running, for training | vLLM, SGLang | Doesn't fit |  | For training clusters |
-| 17.8 | Hooks that read or change inner states | vLLM, SGLang | Missing | 10 |  |
-| 17.9 | Switching off refusals | Infernix | Missing | 10 |  |
+| 17.8 | Hooks that read or change inner states | vLLM, SGLang | Partly | 10 | Only directions (`--steer`), no code of the user |
+| 17.9 | Switching off refusals | Infernix | Partly | 10 | `--when-refused`: an answer that begins as a refusal is written again with directions or an adapter of the user, on the cards only. English refusals at the start of an answer. Checked on the cards on 2026-12-30 |
 
 ## 18. Several models
 | Nr. | Feature | Seen in | Here | Group | Note |

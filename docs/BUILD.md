@@ -68,7 +68,10 @@ echo hello | /mnt/Stuff/Engine/ref/bin/bazel run --distdir=/mnt/Stuff/Engine/ref
 tools/build.sh //engine/... //tests/...          # proves the crates and builds the test programs, exit 0 is the verdict
 tools/dev.sh //engine/kernels:kernels            # a quick proof trial of one crate, with no verdict
 tools/check_planted.sh                           # 30 planted bugs have to be refused. With a crate's name, only that crate's
-python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 95 Rattle/CUDA FFI calls
+python3 tools/check_ffi.py                       # 1:1 parameter count and type parity across all 100 Rattle/CUDA FFI calls
+python3 tools/check_steer.py bazel-bin/tests/steer/check       # directions and LoRA adapters: files, numbers and marks, no card (build //tests/steer:check)
+python3 tools/check_steer.py bazel-bin/tests/steer/check bazel-bin/tests/steer/card 0   # the same and the kernels on card 0 (build //tests/steer:card)
+ref/.venv/bin/python tools/check_directions.py bazel-bin/tests/directions/find bazel-bin/app/rattlenode   # finding directions in made-up models and adapters, no card (build //tests/directions:find)
 python3 tools/check_docs.py                      # crate-table completeness, PROGRESS.md chronology, and cross-file markdown sync
 python3 tools/features_page.py OUT.html          # a page to search and filter from the tables of docs/FEATURES.md
 bazel-bin/tests/grammar/check                    # engine/grammar unit + negative/positive fuzz suite
@@ -80,6 +83,8 @@ bazel-bin/tests/serve/tools                      # tool-call parser + json::pars
 bazel-bin/tests/serve/calls ALL_SHARDS_OF_A_MODEL   # whether a model can write its tool calls in its own tokens while they are held to a form. Reads the vocabulary only
 bazel-bin/tests/serve/lookup                     # drafts from the text (`engine/serve/src/lookup.rt`) against a plain search of the whole text, and that they follow a changed name
 RATTLE_AHEAD=log bazel-bin/tests/serve/ahead ALL_SHARDS_OF_QWEN4   # whether what is read ahead is how the next prompt begins. Reads the vocabulary only
+bazel-bin/tests/serve/refused ALL_SHARDS_OF_QWEN4   # answers that refuse are noticed and written again, with a model that only pretends. Reads the vocabulary only
+tools/capped.sh 57G python3 tools/check_refusals.py bazel-bin/app/rattlenode MODEL.gguf lora:1 --lora ADAPTER.gguf:0   # the same on a real model: what is noticed, what is taken for a refusal, and both ways. SIGNAL=FILE also makes and tries a file for --refusal-signal
 bazel-bin/tests/serve/lookup MODEL.gguf OLD NEW [OLD NEW]...   # how many drafted tokens would be right while a model writes the file NEW after reading OLD. Reads the vocabulary only
 CUDA_VISIBLE_DEVICES= bazel-bin/tests/serve/beside  # /v1/embeddings, /api/embed and /v1/rerank of a running server, with models that only pretend
 PY=ref/.venv/bin/python

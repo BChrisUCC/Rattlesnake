@@ -6,6 +6,7 @@ use crate::elastic::Stretch;
 use crate::engine::{Busy, Counts};
 use crate::grouped::Sorted;
 use crate::room::{Held, send};
+use crate::thins::Added;
 use cache::Cache;
 use compute::Expert;
 use gpu::{Buffer, Experts, Half, Pinned};
@@ -71,6 +72,8 @@ pub struct Cached {
     pub waits: bool,
     /// Where the slots' memory comes from, if their number changes with the length of the text.
     pub stretch: Option<Stretch>,
+    /// What adapters add to these experts, wherever they are computed.
+    pub added: Option<Added>,
     /// Whether every expert is in its slot now.
     full: bool,
     /// Since the start: how often its experts were chosen, and how often one had no slot.
@@ -87,7 +90,7 @@ impl Cached {
         let guests = match &experts { Some(experts) if !whole => experts.like(guests, 2 * count as u32), _ => None };
         let half_life = std::env::var("RATTLE_HALF_LIFE").ok().and_then(|t| t.parse::<f64>().ok()).filter(|&v| v > 1.0).unwrap_or(HALF_LIFE);
         let cache = Cache::new(count, slots, half_life);
-        let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count, guests, pinned: Vec::new(), least: 1, now: 1, uses: vec![0; count], fetches: false, margin: 1.0, waits: false, stretch, full: slots == count, chosen: 0, missed: 0 };
+        let mut own = Cached { experts, map: Buffer::floats(device, count as u64)?, cache: Some(cache), count, guests, pinned: Vec::new(), least: 1, now: 1, uses: vec![0; count], fetches: false, margin: 1.0, waits: false, stretch, added: None, full: slots == count, chosen: 0, missed: 0 };
         own.put_map(&mut Vec::new())?;
         if whole {
             own.cache = None;
@@ -175,6 +178,7 @@ impl Cached {
     /// Sorts the uses of the experts that have a slot.
     pub fn sort(&self, chosen: &[u16], used: usize, sorted: &mut Sorted) {
         let guests = self.guests.as_ref().map_or(0, |guests| guests.room() as usize);
+        sorted.lists = Added::active(&self.added).is_some();
         sorted.sort(chosen, used, self.count, guests, |_, uses| uses >= self.now.max(1), |expert| self.slot(expert));
     }
 
@@ -193,6 +197,7 @@ impl Cached {
         }
         let guests = self.guests.as_ref().map_or(0, |guests| guests.room() as usize);
         for held in batches {
+            held.sorted.lists = Added::active(&self.added).is_some();
             held.sorted.sort(&held.chosen, used, self.count, guests, |expert, _| self.uses[expert] > 0, |expert| self.slot(expert));
         }
     }

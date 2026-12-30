@@ -6,6 +6,7 @@ use gguf::Quant;
 use std::sync::Arc;
 
 pub mod layers;
+pub mod low;
 pub mod muse_draft;
 pub mod muse_glimmer;
 pub mod nemochonk;
@@ -927,23 +928,21 @@ impl Experts {
     pub fn run_tiles(
         &self, tiles: &Buffer, which: Tiles, tokens: &Buffer, x: &Buffer, inner: &Buffer, out: &Buffer, n: u32, uses: u32,
     ) -> Result<(), Refused> {
-        let (ups, downs) = (&self.ups.it, &self.downs.it);
+        self.start_tiles_inner(tiles, which, tokens, x, inner, n, uses)?;
+        self.start_tiles_outer(tiles, which, inner, out, uses)
+    }
+
+    fn start_tiles_inner(&self, tiles: &Buffer, which: Tiles, tokens: &Buffer, x: &Buffer, inner: &Buffer, n: u32, uses: u32) -> Result<(), Refused> {
+        let ups = &self.ups.it;
         let weights = &self.ups.buffer.it;
-        let down_weights = &self.downs.buffer.it;
         let Some(columns) = ups.blocks.checked_mul(ups.block_len) else { return Err(Refused::Place("tiles")) };
-        let Some(down_columns) = downs.blocks.checked_mul(downs.block_len) else { return Err(Refused::Place("tiles")) };
         let Tiles { first, runs: [n64, n32, n16, n8] } = which;
         let all = first as u64 + (n64 as u64 + (n32 as u64 + (n16 as u64 + n8 as u64)));
         let fits = copies_fit(weights, ups, self.room)
-            && copies_fit(down_weights, downs, self.room)
-            && down_columns == ups.rows
             && layers::fits2(&tiles.it, weights.device, all, 3)
-            && layers::fits2(&tiles.it, down_weights.device, all, 3)
             && layers::fits1(&tokens.it, weights.device, uses as u64)
             && layers::fits2(&x.it, weights.device, n as u64, columns)
-            && layers::fits2(&inner.it, weights.device, uses as u64, ups.rows)
-            && layers::fits2(&inner.it, down_weights.device, uses as u64, down_columns)
-            && layers::fits2(&out.it, down_weights.device, uses as u64, downs.rows);
+            && layers::fits2(&inner.it, weights.device, uses as u64, ups.rows);
         if !fits {
             return Err(Refused::Place("tiles"));
         }
@@ -960,16 +959,32 @@ impl Experts {
                 }
                 started(shim::shim_grouped_inner(
                     weights, gates, ups, self.room, &tiles.it, first, n64, n32, n16, n8, &tokens.it, &x.it, &inner.it, n, uses,
-                ))?;
+                ))
             }
             None => started(shim::shim_grouped_square(
                 weights, ups, self.room, &tiles.it, first, n64, n32, n16, n8, &tokens.it, &x.it, &inner.it, n, uses,
-            ))?,
+            )),
+        }
+    }
+
+    fn start_tiles_outer(&self, tiles: &Buffer, which: Tiles, inner: &Buffer, out: &Buffer, uses: u32) -> Result<(), Refused> {
+        let downs = &self.downs.it;
+        let weights = &self.downs.buffer.it;
+        let Some(columns) = downs.blocks.checked_mul(downs.block_len) else { return Err(Refused::Place("tiles")) };
+        let Tiles { first, runs: [n64, n32, n16, n8] } = which;
+        let all = first as u64 + (n64 as u64 + (n32 as u64 + (n16 as u64 + n8 as u64)));
+        let fits = copies_fit(weights, downs, self.room)
+            && columns == self.ups.it.rows
+            && layers::fits2(&tiles.it, weights.device, all, 3)
+            && layers::fits2(&inner.it, weights.device, uses as u64, columns)
+            && layers::fits2(&out.it, weights.device, uses as u64, downs.rows);
+        if !fits {
+            return Err(Refused::Place("tiles"));
         }
         if self.downs_turned {
-            started(shim::shim_grouped_outer_turned(down_weights, downs, self.room, &tiles.it, first, n64, n32, n16, n8, &inner.it, &out.it, uses))
+            started(shim::shim_grouped_outer_turned(weights, downs, self.room, &tiles.it, first, n64, n32, n16, n8, &inner.it, &out.it, uses))
         } else {
-            started(shim::shim_grouped_outer(down_weights, downs, self.room, &tiles.it, first, n64, n32, n16, n8, &inner.it, &out.it, uses))
+            started(shim::shim_grouped_outer(weights, downs, self.room, &tiles.it, first, n64, n32, n16, n8, &inner.it, &out.it, uses))
         }
     }
 
@@ -978,22 +993,19 @@ impl Experts {
     pub fn run(
         &self, slots: &Buffer, shares: &Buffer, x: &Buffer, inner: &Buffer, out: &Buffer, n: u32, used: u32, adds: bool,
     ) -> Result<(), Refused> {
-        let (ups, downs) = (&self.ups.it, &self.downs.it);
+        self.start_inner(slots, x, inner, n, used)?;
+        self.start_outer(slots, shares, inner, out, n, used, adds)
+    }
+
+    fn start_inner(&self, slots: &Buffer, x: &Buffer, inner: &Buffer, n: u32, used: u32) -> Result<(), Refused> {
+        let ups = &self.ups.it;
         let weights = &self.ups.buffer.it;
-        let down_weights = &self.downs.buffer.it;
         let Some(columns) = ups.blocks.checked_mul(ups.block_len) else { return Err(Refused::Place("experts")) };
-        let Some(down_columns) = downs.blocks.checked_mul(downs.block_len) else { return Err(Refused::Place("experts")) };
         let chosen = n as u64 * used as u64;
         let fits = copies_fit(weights, ups, self.room)
-            && copies_fit(down_weights, downs, self.room)
-            && down_columns == ups.rows
             && layers::fits1(&slots.it, weights.device, chosen)
-            && layers::fits1(&slots.it, down_weights.device, chosen)
-            && layers::fits1(&shares.it, down_weights.device, chosen)
             && layers::fits2(&x.it, weights.device, n as u64, columns)
-            && layers::fits2(&inner.it, weights.device, chosen, ups.rows)
-            && layers::fits2(&inner.it, down_weights.device, chosen, down_columns)
-            && layers::fits2(&out.it, down_weights.device, n as u64, downs.rows);
+            && layers::fits2(&inner.it, weights.device, chosen, ups.rows);
         if !fits {
             return Err(Refused::Place("experts"));
         }
@@ -1009,15 +1021,31 @@ impl Experts {
                 if !same {
                     return Err(Refused::Place("experts"));
                 }
-                started(shim::shim_inner(weights, gates, ups, self.room, &slots.it, &x.it, &inner.it, n, used))?;
+                started(shim::shim_inner(weights, gates, ups, self.room, &slots.it, &x.it, &inner.it, n, used))
             }
-            None => started(shim::shim_inner_square(weights, ups, self.room, &slots.it, &x.it, &inner.it, n, used))?,
+            None => started(shim::shim_inner_square(weights, ups, self.room, &slots.it, &x.it, &inner.it, n, used)),
+        }
+    }
+
+    fn start_outer(&self, slots: &Buffer, shares: &Buffer, inner: &Buffer, out: &Buffer, n: u32, used: u32, adds: bool) -> Result<(), Refused> {
+        let downs = &self.downs.it;
+        let weights = &self.downs.buffer.it;
+        let Some(columns) = downs.blocks.checked_mul(downs.block_len) else { return Err(Refused::Place("experts")) };
+        let chosen = n as u64 * used as u64;
+        let fits = copies_fit(weights, downs, self.room)
+            && columns == self.ups.it.rows
+            && layers::fits1(&slots.it, weights.device, chosen)
+            && layers::fits1(&shares.it, weights.device, chosen)
+            && layers::fits2(&inner.it, weights.device, chosen, columns)
+            && layers::fits2(&out.it, weights.device, n as u64, downs.rows);
+        if !fits {
+            return Err(Refused::Place("experts"));
         }
         let adds = if adds { 1 } else { 0 };
         if self.downs_turned {
-            started(shim::shim_outer_turned(down_weights, downs, self.room, &slots.it, &shares.it, &inner.it, &out.it, n, used, adds))
+            started(shim::shim_outer_turned(weights, downs, self.room, &slots.it, &shares.it, &inner.it, &out.it, n, used, adds))
         } else {
-            started(shim::shim_outer(down_weights, downs, self.room, &slots.it, &shares.it, &inner.it, &out.it, n, used, adds))
+            started(shim::shim_outer(weights, downs, self.room, &slots.it, &shares.it, &inner.it, &out.it, n, used, adds))
         }
     }
 }

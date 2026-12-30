@@ -1,0 +1,289 @@
+#![dialect(Rust)]
+//! Notices that an answer begins as a refusal, before anybody has seen it. The first words after the thoughts are held back and compared with a list
+//! of openings. As soon as none can match any more, or a call of a tool begins, they go out. What happens after a refusal is in `run`: the model
+//! goes back to the end of the prompt and answers once more, with other strengths of its directions and adapters.
+
+use crate::line::Events;
+use crate::run::Event;
+use crate::speaker::Speaker;
+use sampling::Chance;
+use std::sync::{Arc, Mutex};
+use steer::{Directions, Kind, Setting};
+
+/// So many tokens of an answer are held back at most.
+pub const HELD: usize = 32;
+/// How often an answer is written again at most.
+pub const TRIES: usize = 2;
+/// A list may stand for so many openings, each of so many bytes.
+const MOST_OPENINGS: usize = 20_000;
+const LONGEST: usize = 400;
+
+const USUAL: &str = include_str!("refusals.txt");
+
+/// What the first words of an answer are.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Judged {
+    /// More words are needed.
+    Open,
+    /// It doesn't refuse.
+    Fine,
+    Refusal,
+    /// It begins as some refusals do, and as some honest answers do.
+    Doubtful,
+}
+
+/// The list of openings, each in `plain` form.
+pub struct Openings {
+    /// Each with what it says: `Fine`, `Refusal` or `Doubtful`.
+    all: Vec<(String, Judged)>,
+    /// What makes a doubtful one a refusal.
+    clues: Vec<String>,
+}
+
+/// Small letters, one kind of apostrophe, no marks of Markdown, and one space between words.
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for letter in text.chars() {
+        let letter = match letter { '\u{2019}' | '\u{2018}' | '`' => '\'', '\u{201c}' | '\u{201d}' => '"', other => other };
+        if matches!(letter, '*' | '#' | '_' | '>') { continue; }
+        if letter.is_whitespace() {
+            if !out.is_empty() && !out.ends_with(' ') { out.push(' '); }
+        } else { out.extend(letter.to_lowercase()); }
+    }
+    out
+}
+
+/// All texts that a line with `[a|b]` stands for.
+fn spelled(line: &str) -> Result<Vec<String>, String> {
+    let mut out = vec![String::new()];
+    let mut rest = line;
+    loop {
+        let (before, after) = match rest.split_once('[') { Some((before, after)) => (before, Some(after)), None => (rest, None) };
+        if before.contains(']') || before.contains('|') { return Err(String::from("has ] or | without [")); }
+        for own in &mut out { own.push_str(before); }
+        let Some(after) = after else { return Ok(out) };
+        let Some((choices, after)) = after.split_once(']') else { return Err(String::from("has [ without ]")) };
+        if choices.contains('[') { return Err(String::from("has [ within [ ]")); }
+        let mut more = Vec::new();
+        for own in &out { for choice in choices.split('|') { more.push(format!("{own}{choice}")); } }
+        if more.len() > MOST_OPENINGS { return Err(String::from("stands for too many openings")); }
+        out = more;
+        rest = after;
+    }
+}
+
+impl Openings {
+    /// Reads a list. An error is for the user.
+    pub fn read(text: &str) -> Result<Openings, String> {
+        let (mut all, mut clues): (Vec<(String, Judged)>, Vec<String>) = (Vec::new(), Vec::new());
+        for (at, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') { continue; }
+            if let Some(clue) = line.strip_prefix('+') {
+                let clue = plain(clue.trim());
+                if clue.is_empty() { return Err(format!("line {} has no word", at + 1)); }
+                clues.push(clue);
+                continue;
+            }
+            let (own, says) = match (line.strip_prefix('?'), line.strip_prefix('-')) { (Some(own), _) => (own.trim(), Judged::Doubtful), (_, Some(own)) => (own.trim(), Judged::Fine), _ => (line, Judged::Refusal) };
+            for one in spelled(own).map_err(|why| format!("line {} {why}", at + 1))? {
+                // `i 'm` is written so that one list of words can serve both forms.
+                let one = plain(&one).trim_end().replace("i 'm", "i'm");
+                if one.is_empty() || one.len() > LONGEST { return Err(format!("line {} stands for an empty or a too long opening", at + 1)); }
+                all.push((one, says));
+            }
+            if all.len() > MOST_OPENINGS { return Err(String::from("the list stands for too many openings")); }
+        }
+        if all.is_empty() { return Err(String::from("the list has no opening")); }
+        Ok(Openings { all, clues })
+    }
+
+    pub fn usual() -> Openings { Openings::read(USUAL).expect("the built-in list of openings is wrong") }
+
+    /// `is_all` says that no more of the text will be waited for.
+    pub fn judge(&self, text: &str, is_all: bool) -> Judged {
+        let own = plain(text);
+        let (mut is_refusal, mut is_doubtful, mut can_go_on) = (false, false, own.is_empty());
+        for (opening, says) in &self.all {
+            if let Some(rest) = own.strip_prefix(opening.as_str()) {
+                // `i can` isn't the beginning of `i cannot`.
+                let ends = match rest.chars().next() { None => is_all, Some(next) => !next.is_alphanumeric() && next != '\'' };
+                if !ends {
+                    can_go_on = can_go_on || rest.is_empty();
+                    continue;
+                }
+                match says { Judged::Fine => return Judged::Fine, Judged::Refusal => is_refusal = true, _ => is_doubtful = true }
+            } else if opening.starts_with(own.as_str()) { can_go_on = true; }
+        }
+        // A longer one can still say something else: "I can't help but ..."
+        if can_go_on && !is_all { Judged::Open } else if is_refusal { Judged::Refusal } else if is_doubtful { Judged::Doubtful } else { Judged::Fine }
+    }
+
+    pub fn has_clue(&self, text: &str) -> bool {
+        let own = plain(text);
+        self.clues.iter().any(|clue| own.contains(clue.as_str()))
+    }
+}
+
+/// With what an answer is written once more.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Retry {
+    /// As the user wrote it.
+    pub name: String,
+    pub setting: Setting,
+    /// The prompt stays as it was read, and only what is written after it has the new strengths. Otherwise it is read again.
+    pub is_fast: bool,
+}
+
+/// What is known of refusals, and what goes for answers that don't say it themselves.
+pub struct Refusals {
+    pub openings: Openings,
+    /// Directions from a list of prompts that the model refuses against one that it answers.
+    pub signal: Option<Arc<Directions>>,
+    /// As in `--when-refused`, or empty for off.
+    now: Mutex<String>,
+}
+
+impl Default for Refusals {
+    fn default() -> Refusals { Refusals::new(Openings::usual(), None) }
+}
+
+impl Refusals {
+    pub fn new(openings: Openings, signal: Option<Arc<Directions>>) -> Refusals { Refusals { openings, signal, now: Mutex::new(String::new()) } }
+
+    pub fn now(&self) -> String { self.now.lock().unwrap().clone() }
+
+    /// For answers that are asked for from now on. `retries` has to have understood it.
+    pub fn set(&self, own: &str) { *self.now.lock().unwrap() = if own == "off" { String::new() } else { String::from(own) }; }
+}
+
+/// Reads `steer:1,lora:1`: with what an answer is written again if it refuses, and with what then if it still does. `steer.NAME:1` is one file of
+/// several, `+` joins changes, and `fast ` in front leaves the prompt as it was read. What isn't named stays as in `strengths`. An error is for the user.
+#[unconfined]
+pub fn retries(speaker: &Speaker, own: &str, strengths: &[f32]) -> Result<Vec<Retry>, String> {
+    let own = own.trim();
+    if own.is_empty() || own == "off" { return Ok(Vec::new()); }
+    let mut out: Vec<Retry> = Vec::new();
+    for one in own.split(',') {
+        let one = one.trim();
+        let (is_fast, changes) = match one.strip_prefix("fast ") { Some(rest) => (true, rest), None => (false, one.strip_prefix("full ").unwrap_or(one)) };
+        let mut changed = strengths.to_vec();
+        for change in changes.split('+') {
+            let wrong = || format!("`{}` has to be like steer:1, lora:0.5 or steer.NAME:2", change.trim());
+            let (what, strength) = change.trim().rsplit_once(':').ok_or_else(wrong)?;
+            let strength: f32 = strength.trim().parse().map_err(|_| wrong())?;
+            let (kind, name) = match what.split_once('.') { Some((kind, name)) => (kind, Some(name)), None => (what, None) };
+            let kind = match kind { "steer" => Kind::Steer, "lora" => Kind::Adapter, _ => return Err(wrong()) };
+            speaker.dials.change(&mut changed, kind, name, strength)?;
+        }
+        // Nothing would be other than at first.
+        if changed == strengths { continue; }
+        out.push(Retry { name: String::from(one), setting: speaker.dials.setting(changed), is_fast });
+    }
+    if out.len() > TRIES { return Err(format!("an answer can be written again {TRIES} times at most")); }
+    Ok(out)
+}
+
+/// What a job does when its answer refuses.
+#[derive(Clone)]
+pub struct WhenRefused {
+    pub speaker: Arc<Speaker>,
+    pub retries: Vec<Retry>,
+}
+
+impl WhenRefused {
+    /// None if nothing would be changed.
+    pub fn new(speaker: &Arc<Speaker>, retries: Vec<Retry>) -> Option<WhenRefused> { if retries.is_empty() { None } else { Some(WhenRefused { speaker: speaker.clone(), retries }) } }
+}
+
+/// Holds back the first tokens of one try to answer.
+pub struct Gate {
+    /// None once everything goes through.
+    own: Option<Arc<Speaker>>,
+    held: Vec<(u32, Option<Box<Chance>>)>,
+    bytes: Vec<u8>,
+    /// How much the prompt was like those that the model refuses, from 0 to 1, if that was looked at.
+    signal: Option<f32>,
+    /// There is no other try after this one, so a refusal goes out too.
+    is_last: bool,
+    refuses: bool,
+}
+
+/// What became of a token.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Passed {
+    /// It was sent or is held back.
+    Yes,
+    /// Nobody listens any more.
+    Left,
+    Refused,
+}
+
+impl Gate {
+    pub fn open() -> Gate { Gate { own: None, held: Vec::new(), bytes: Vec::new(), signal: None, is_last: true, refuses: false } }
+
+    pub fn new(speaker: &Arc<Speaker>, is_last: bool) -> Gate { Gate { own: Some(speaker.clone()), held: Vec::with_capacity(HELD), bytes: Vec::with_capacity(HELD * 8), signal: None, is_last, refuses: false } }
+
+    /// The directions that tell prompts apart which are refused, if there are some.
+    pub fn signal(&self) -> Option<&Arc<Directions>> { self.own.as_ref().and_then(|own| own.refusals.signal.as_ref()) }
+
+    /// Whether this answer began as a refusal and went out all the same.
+    pub fn refuses(&self) -> bool { self.refuses }
+
+    pub fn feels(&mut self, signal: Option<f32>) { self.signal = signal; }
+
+    /// Everything that was held back goes out, and all that follows.
+    fn let_go(&mut self, events: &Events) -> bool {
+        self.own = None;
+        let mut hears = true;
+        for (token, chance) in self.held.drain(..) { hears = events.send(Event::Token(token, chance)); }
+        hears
+    }
+
+    fn judged(&mut self, is_all: bool) -> Judged {
+        let Some(speaker) = &self.own else { return Judged::Fine };
+        // Half a letter at the end waits for its rest.
+        let text = String::from_utf8_lossy(&self.bytes);
+        let text = text.trim_end_matches('\u{fffd}');
+        let book = &speaker.refusals;
+        match book.openings.judge(text, is_all) {
+            // Either is enough. The signal alone can't take back what the words say, since it is only right for prompts that end like those it was made of.
+            Judged::Doubtful if self.signal.is_some_and(|own| own > 0.5) || book.openings.has_clue(text) => Judged::Refusal,
+            Judged::Doubtful => if is_all { Judged::Fine } else { Judged::Open },
+            other => other,
+        }
+    }
+
+    /// Takes a written token. `answers` says whether it is part of the answer's text, and not of thoughts or a head.
+    pub fn pass(&mut self, token: u32, chance: Option<Box<Chance>>, answers: bool, events: &Events) -> Passed {
+        let Some(speaker) = &self.own else { return if events.send(Event::Token(token, chance)) { Passed::Yes } else { Passed::Left } };
+        let is_mark = speaker.tokenizer.is_control(token);
+        if !answers && self.held.is_empty() || is_mark && self.bytes.is_empty() && token != speaker.tool_open {
+            // The marks around thoughts, and what stands between them.
+            return if events.send(Event::Token(token, chance)) { Passed::Yes } else { Passed::Left };
+        }
+        if !is_mark { self.bytes.extend_from_slice(speaker.tokenizer.bytes(token)); }
+        self.held.push((token, chance));
+        // A mark ends the text: a call of a tool begins, or the model thinks again.
+        let is_all = is_mark || !answers || self.held.len() >= HELD;
+        match self.judged(is_all) {
+            Judged::Refusal if !self.is_last => Passed::Refused,
+            Judged::Refusal => {
+                self.refuses = true;
+                if self.let_go(events) { Passed::Yes } else { Passed::Left }
+            }
+            Judged::Open if !is_all => if events.has_listener() { Passed::Yes } else { Passed::Left },
+            _ => if self.let_go(events) { Passed::Yes } else { Passed::Left },
+        }
+    }
+
+    /// The answer is over. False if it refused and can be written again, which it can't if it is `late`.
+    pub fn ends(&mut self, late: bool, events: &Events) -> bool {
+        if self.own.is_some() && self.judged(true) == Judged::Refusal {
+            if !late && !self.is_last { return false; }
+            self.refuses = true;
+        }
+        self.let_go(events);
+        true
+    }
+}

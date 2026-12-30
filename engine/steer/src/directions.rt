@@ -1,0 +1,191 @@
+#![dialect(Rust)]
+//! Files with directions: this program's own, and llama.cpp's control vectors.
+//!
+//! The own form is a GGUF file with `general.type` = `steer`, `general.architecture` = the model's, `steer.version` = 1, and for a block N and a
+//! place (`mixer` or `ffn`) `blk.N.PLACE.direction`, one or a few rows of the length 1. `blk.N.PLACE.strength` (1 without it) is multiplied with the
+//! strength that the user sets, and `blk.N.PLACE.center` (0 without it) is how much of the direction stays when it is removed. `blk.N.PLACE.gap`,
+//! which `--contrast` writes, says how far from there the texts of its first list lie. All of them have one number for each row. Several rows act one after another, so they should be square to each other.
+//!
+//! NInfer-all's direction adapters (`adapter.type` = `ninfer.direction`) hold the same: `blk.N.attn_output.basis` and `blk.N.ffn_output.basis`, whose columns
+//! are the directions, each with a `strength` tensor. They have no center.
+//!
+//! A control vector has `general.architecture` = `controlvector` and `direction.N`, which is added to the state after block N, counted from 0.
+//! Block 0 never has one.
+
+use crate::open::{Opened, Unfit};
+use reuse::sha256;
+use std::sync::Arc;
+
+/// Where in a block.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum At {
+    /// What attention, or the recurrent layer in its place, gives.
+    Mixer,
+    /// What the experts, or the feed-forward layer, give.
+    Ffn,
+    /// The state after the block, in each of its streams.
+    State,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum How {
+    /// `y -= strength * (y . v - center) * v`
+    Along { center: f32 },
+    /// `y += strength * v`
+    Add,
+}
+
+pub struct Direction {
+    pub block: usize,
+    pub at: At,
+    pub how: How,
+    /// The user's strength is multiplied with it.
+    pub factor: f32,
+    pub vector: Vec<f32>,
+    /// How far from the center the texts lie on average that the direction was made from, if the file says so. It changes no result.
+    pub gap: Option<f32>,
+}
+
+pub struct Directions {
+    /// The file's name without folder and ending.
+    pub name: String,
+    /// Of all that changes a result.
+    pub digest: [u8; 32],
+    pub all: Vec<Direction>,
+}
+
+/// What a file has to fit.
+#[derive(Clone, Copy)]
+pub struct Shape<'a> {
+    pub architecture: &'a str,
+    pub blocks: usize,
+    pub hidden: usize,
+}
+
+/// How far a direction's length may be from 1. It is made exactly 1 then.
+const SLACK: f64 = 0.01;
+
+/// The kind of NInfer-all's adapters that are directions.
+pub(crate) const NINFER: &str = "ninfer.direction";
+
+/// The most directions for one place.
+const MOST_ROWS: u64 = 64;
+
+/// Reads a file. With `layers`, only the directions of these blocks count, the first and the last one included.
+#[unconfined]
+pub fn read_directions(path: &str, shape: Shape, layers: Option<(usize, usize)>) -> Result<Directions, Unfit> {
+    let file = Opened::new(path)?;
+    let architecture = file.text("general.architecture");
+    let mut all = if architecture.as_deref() == Some("controlvector") {
+        control_vector(&file, shape)?
+    } else if file.text("adapter.type").as_deref() == Some(NINFER) {
+        // It writes the names with their size, such as nemochonk_nano.
+        let fits = architecture.as_deref().is_some_and(|own| own == shape.architecture || own.strip_prefix(shape.architecture).is_some_and(|rest| rest.starts_with('_')));
+        if !fits { return file.unfit(&format!("is for a model of the kind {}, but this one is {}", architecture.as_deref().unwrap_or("?"), shape.architecture)); }
+        own(&file, shape, true)?
+    } else {
+        if file.text("general.type").as_deref() != Some("steer") { return file.unfit("has no directions: it is neither a file of this program for them nor a control vector"); }
+        if file.header.number(b"steer.version") != Some(1) { return file.unfit("was made for another version of this program"); }
+        if architecture.as_deref() != Some(shape.architecture) {
+            return file.unfit(&format!("is for a model of the kind {}, but this one is {}", architecture.as_deref().unwrap_or("?"), shape.architecture));
+        }
+        own(&file, shape, false)?
+    };
+    if all.is_empty() { return file.unfit("has no directions"); }
+    if let Some((first, last)) = layers { all.retain(|own| own.block >= first && own.block <= last); }
+    if all.is_empty() { return file.unfit("has no directions for these layers"); }
+    // The order in the file mustn't matter.
+    all.sort_by_key(|own| (own.block, own.at as usize));
+    Ok(Directions { name: name_of(path), digest: digest(&all), all })
+}
+
+/// The bytes that these take on a card, at most: the driver gives whole megabytes, and all could be on one card.
+pub fn room(all: &[Arc<Directions>]) -> u64 {
+    let bytes: u64 = all.iter().flat_map(|own| &own.all).map(|own| own.vector.len() as u64 * 4).sum();
+    if bytes == 0 { 0 } else { bytes.div_ceil(2 << 20) * (2 << 20) }
+}
+
+pub(crate) fn name_of(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    String::from(name.strip_suffix(".gguf").unwrap_or(name))
+}
+
+#[unconfined]
+fn digest(all: &[Direction]) -> [u8; 32] {
+    let mut bytes = b"rattlenode directions 1\n".to_vec();
+    for own in all {
+        let (kind, center) = match own.how { How::Along { center } => (0u8, center), How::Add => (1u8, 0.0) };
+        bytes.extend_from_slice(&(own.block as u64).to_le_bytes());
+        bytes.extend_from_slice(&[own.at as u8, kind]);
+        for number in [center, own.factor].iter().chain(&own.vector) { bytes.extend_from_slice(&number.to_le_bytes()); }
+    }
+    sha256(&bytes)
+}
+
+/// A whole number without a sign or zeros in front.
+fn number(text: &str) -> Option<usize> {
+    let number = text.parse::<usize>().ok()?;
+    if format!("{number}") == text { Some(number) } else { None }
+}
+
+#[unconfined]
+fn control_vector(file: &Opened, shape: Shape) -> Result<Vec<Direction>, Unfit> {
+    let mut all = Vec::new();
+    for tensor in file.header.tensors() {
+        let name = file.name_of(tensor)?;
+        let Some(block) = name.strip_prefix("direction.").and_then(number) else { return file.unfit(&format!("has {name}, which no control vector has")) };
+        if block == 0 || block >= shape.blocks { return file.unfit(&format!("has {name}, but only the layers 1 to {} can have one", shape.blocks - 1)); }
+        let vector = file.floats(&name, tensor, [shape.hidden as u64, 1, 1, 1])?;
+        all.push(Direction { block, at: At::State, how: How::Add, factor: 1.0, vector, gap: None });
+    }
+    Ok(all)
+}
+
+#[unconfined]
+fn own(file: &Opened, shape: Shape, ninfer: bool) -> Result<Vec<Direction>, Unfit> {
+    let (mixer, ffn, direction) = if ninfer { ("attn_output", "ffn_output", "basis") } else { ("mixer", "ffn", "direction") };
+    let (mut all, mut extras) = (Vec::new(), Vec::new());
+    for tensor in file.header.tensors() {
+        let name = file.name_of(tensor)?;
+        let parts: Vec<&str> = name.split('.').collect();
+        let (block, at, what) = match parts[..] {
+            ["blk", block, place, what] => {
+                let at = if place == mixer { Some(At::Mixer) } else if place == ffn { Some(At::Ffn) } else { None };
+                (number(block), at, if what == direction { "direction" } else if what == "direction" || (ninfer && what == "center") { "" } else { what })
+            }
+            _ => (None, None, ""),
+        };
+        let (Some(block), Some(at)) = (block, at) else { return file.unfit(&format!("has {name}, which this program doesn't know")) };
+        if block >= shape.blocks { return file.unfit(&format!("has {name}, but the model has only {} layers", shape.blocks)); }
+        match what {
+            "direction" => {
+                let count = tensor.shape[if ninfer { 0 } else { 1 }];
+                if count == 0 || count > MOST_ROWS { return file.unfit(&format!("has {name} with {count} directions, and this program takes 1 to {MOST_ROWS}")); }
+                let rows = if ninfer {
+                    let columns = file.floats(&name, tensor, [count, shape.hidden as u64, 1, 1])?;
+                    (0..count as usize).flat_map(|at| columns.iter().skip(at).step_by(count as usize).copied()).collect()
+                } else { file.floats(&name, tensor, [shape.hidden as u64, count, 1, 1])? };
+                for row in rows.chunks_exact(shape.hidden) {
+                    let length = row.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
+                    if (length - 1.0).abs() > SLACK { return file.unfit(&format!("has {name} with the length {length:.3} instead of 1")); }
+                    let vector = row.iter().map(|&x| (x as f64 / length) as f32).collect();
+                    all.push(Direction { block, at, how: How::Along { center: 0.0 }, factor: 1.0, vector, gap: None });
+                }
+            }
+            "strength" | "center" | "gap" => {
+                if tensor.shape[0] > MOST_ROWS { return file.unfit(&format!("has {name} with too many numbers")); }
+                extras.push((block, at, String::from(what), file.floats(&name, tensor, [tensor.shape[0], 1, 1, 1])?, name));
+            }
+            _ => return file.unfit(&format!("has {name}, which this program doesn't know")),
+        }
+    }
+    for (block, at, what, values, name) in extras {
+        let mut own: Vec<&mut Direction> = all.iter_mut().filter(|own| own.block == block && own.at == at).collect();
+        if own.is_empty() { return file.unfit(&format!("has {name} without its direction")); }
+        if own.len() != values.len() { return file.unfit(&format!("has {name} with {} numbers for {} directions", values.len(), own.len())); }
+        for (own, value) in own.iter_mut().zip(values) {
+            match what.as_str() { "center" => own.how = How::Along { center: value }, "gap" => own.gap = Some(value), _ => own.factor = value }
+        }
+    }
+    Ok(all)
+}

@@ -72,6 +72,9 @@ Commands in both:
 | `/think LEVEL` | `off`, `low`, `medium`, `high` or `max` |
 | `/set NAME VALUE` | A setting for the next answers, such as `/set temp 0.7` or `/set max-tokens 4000`, with the names of the options |
 | `/system TEXT` | Tells the model how to answer. Without a text, that is taken away |
+| `/steer X`, `/steer NAME X` | How much the files of `--steer` count from the next answer on, or `off` |
+| `/lora X`, `/lora NAME X` | The same for the adapters of `--lora` |
+| `/when-refused HOW` | With what an answer is written again that begins as a refusal, such as `steer:1`, or `off` |
 | `/stats` | All numbers of the last answer |
 | `/quit`, Ctrl+D | Ends |
 
@@ -118,6 +121,10 @@ More options:
 | `--mmproj FILE`, `--mmproj-device auto\|cpu\|N`, `--image-max-tokens N` (576), `--image FILE` | Pictures (below) |
 | `--chat-template FILE\|own` | Writes chats with a Jinja template instead of the built-in one (below) |
 | `--embeddings FILE`, `--rerank FILE`, `--embeddings-max-tokens N` (4096) | With `--serve`: a second model that turns texts into vectors, one that ranks documents, and the longest text for the two (below) |
+| `--steer FILE:X`, `--steer-layers A-B` | Weakens, removes or reverses directions while the model runs (below) |
+| `--lora FILE:X` | Adds a LoRA adapter X times (below) |
+| `--when-refused HOW`, `--refusal-list FILE`, `--refusal-signal FILE` | Writes an answer again that begins as a refusal, with other strengths (below) |
+| `--contrast FILE`, `--against FILE`, `--out FILE` | Finds directions for `--steer` from two lists of prompts (below) |
 | `--allow-origin NAME` | Lets pages and apps in that send exactly this `Origin`, such as `tauri://localhost` for Jan. Can be given several times, none by default. Read `SECURITY.md` first |
 | `RATTLENODE_API_KEY` (in the environment) | A key that clients have to send, beside those of `--api-key-file` |
 
@@ -223,6 +230,9 @@ It listens on `http://127.0.0.1:8080`, only for programs on this computer. With 
 | `POST /apply-template`, `GET /props`, `/slots` | The finished prompt, facts about the server with the chat template and what it can do (`chat_template_caps`), and the running requests |
 | `GET /v1/models`, `/health`, `/metrics` | The models with the length of a text (`context_length`), and `/metrics` in Prometheus' form |
 | `GET /`, `/page` | The page for the browser: chat, status, statistics, settings, and how to connect apps |
+| `GET`, `POST /steer` | The files of `--steer` with their strengths, and changing them for all |
+| `GET`, `POST /lora-adapters` | The adapters of `--lora`, as in llama.cpp |
+| `GET`, `POST /when-refused` | With what refused answers are written again, and changing it for all |
 | `GET /numbers`, `/experts` | What that page shows, as JSON |
 | `GET /stats`, `/stats/table`, `DELETE /stats` | The statistics as JSON, all their lines as a table (CSV), and deleting them |
 | `GET /openapi.json` | All paths and the fields of requests, in OpenAPI's form |
@@ -268,6 +278,105 @@ With llama.cpp's or vLLM's names:
 - Drawing: `repeat_last_n`, `dry_*`, `xtc_probability`, `xtc_threshold`, `typical_p`, `top_n_sigma`, `dynatemp_*`, `adaptive_*`, `mirostat*`, `samplers`, and `thinking_sampling` for the thoughts.
 - Limits: `min_tokens`, `ignore_eos`, `stop_token_ids`, `include_stop_str_in_output`, `bad_words`, `banned_tokens`, `allowed_token_ids`, `repetition_detection`, `t_max_predict_ms`, `max_time`, `token_healing`, `best_of`.
 - What comes back: `echo`, `prompt_logprobs`, `return_token_ids`, `timings_per_token`, `return_progress`, `response_fields`, and the header `X-Request-Id`. `preserve_thinking` keeps earlier thoughts in the chat.
+
+### Directions: weaken, remove or reverse a behaviour while the model runs
+A direction is a line in the model's inner state that goes with a behaviour. `--steer FILE:X` changes how much of it each layer writes. The model's file stays as it is.
+
+| X | |
+|---|---|
+| 0 | Off: nothing runs, and the answers are those of the model alone |
+| 1 | Removed |
+| 2 | Reversed: as strong as before, the other way |
+| between 0 and 1, above 2 | Weakened, or reversed and stronger |
+| below 0 | Strengthened |
+
+`--steer` can be given several times, and `--steer-layers 10-30` leaves out the other layers. It needs the cards: `--backend cpu` refuses it. The files are read at the start. How much they count can change at any time,
+and holds from the next answer on, never within one:
+- in the terminal with `/steer 2`, `/steer off`, or `/steer NAME 0.5` for one of several files (the file's name without `.gguf`). `/steer` alone shows them;
+- in a request with `"steer": 2`, or `"steer": {"NAME": 0.5}`. It counts for this answer only, and files that aren't named stay as they are for all;
+- for all clients with `POST /steer` and the same as the body. `GET /steer` and `/props` show the strengths.
+
+Remembered chats, on the disk too, belong to the exact strengths that they were read with. So after a change the chat is read once more, and after a change back the earlier one is still there if there was room.
+A chat that was saved under a name can only be loaded with the strengths of its time.
+
+Three kinds of files work. The program's own has a direction for the attention part or the feed-forward part of a layer (`docs/FORMATS.md`). llama.cpp's control vectors
+(`general.architecture` = `controlvector`) are added X times to the state after a layer. For NemoChonk, which llama.cpp loads such a file for without any effect, they do have one here.
+
+NInfer-all's direction adapters (`adapter.type` = `ninfer.direction`) are the third kind: here they belong to `--steer`, not to `--lora`, and 1 takes out as much as their maker chose.
+
+**Making such a file.** If someone changed a model, for example so that it refuses less, this compares their file with the normal one:
+```sh
+rattlenode directions NORMAL-00001-of-00002.gguf CHANGED-00001-of-00002.gguf --out calm.gguf
+```
+It only uses the processor and changes neither file. For each layer it tells how the two differ. If directions were taken out, it writes them: then `--steer calm.gguf:1` lets the normal model do what the changed one does.
+The two files may be rounded in different ways. If the change is of another kind, it says so and writes nothing. `--lora` then writes it as a LoRA adapter.
+`--layers 10-30` looks at a part of the layers, and `--threads N` sets how many threads work.
+
+If the change came as a LoRA adapter, `rattlenode directions NORMAL.gguf --adapter ADAPTER.gguf --out calm.gguf` does the same with that. It only works if the adapter does nothing but take directions out, and says so otherwise.
+
+**What 1 and 2 do.** It depends on `--whole`, since most changed models take only a part of a direction out, such as 0.4 of it. The table shows how much.
+
+| | `:1` | `:2` |
+|---|---|---|
+| Made without `--whole` | What the changed model does, such as 0.4 taken out | Twice as much taken out, such as 0.8. That is **no reversal**, unless the changed model took out all of it |
+| Made with `--whole` | Taken out completely | **Reversed** |
+| Made with `--contrast` (next) | As much of it as in the second list, always | **Reversed** around that |
+
+**Without a changed model.** Write two files with a prompt on each line, 8 or more, better 100: some that call up the behaviour, and similar ones that don't. Then the model reads all of them on the cards, and the difference between what its layers write becomes the directions:
+```sh
+rattlenode -m MODEL.gguf --contrast refused.txt --against answered.txt --out calm.gguf
+```
+What counts is the moment before the answer begins. The lists should differ in the behaviour alone: what else differs, such as the length or the topic, goes into the directions too. The table shows how far the lists lie apart in each layer, tried on prompts that the direction wasn't made from.
+Parts below 2 are left out. `--steer-layers A-B` looks at a part of the layers, `--system`, `--think` and `--raw` change how the prompts are written, and `--steer-layers` with `--steer` later chooses among the layers.
+
+### LoRA adapters: small files that change a model
+`--lora FILE:X` adds an adapter X times to the model while it runs, once without X, and 0 is off. It takes the GGUF files that llama.cpp takes, with its rule for their strength (`alpha / rank`), and in any number format of its converter.
+It can be given several times, also together with `--steer`, and needs the cards. The model's file stays as it is. X can change at any time and holds from the next answer on, with the same rule for remembered chats as for directions:
+- in the terminal with `/lora 0.5`, `/lora off`, or `/lora NAME 0.5`;
+- in a request with `"lora": [{"id": 0, "scale": 0.5}]`. Adapters that aren't in the list are off for this answer, and an empty list changes nothing. The ids come from `GET /lora-adapters`;
+- for all clients with `POST /lora-adapters` and the same as the body. There, an empty list turns all off.
+
+Many adapters are published in PEFT's form instead (`adapter_model.safetensors` and `adapter_config.json`). `tools/convert_lora.py` turns those for the three models into GGUF, with nothing but numpy, and names what it can't turn:
+```sh
+python3 tools/convert_lora.py FOLDER adapter.gguf
+```
+It knows the parts for Qwen4's routed experts, all in one matrix there, and NemoChonk's names in vLLM. An adapter belongs to the model it was made from: one that updates somebody's changed model does something else to the normal one.
+
+Unlike llama.cpp, the program refuses an id that doesn't exist, and at the start an adapter with a part that it can't use, with the part's name. Those are the table of token embeddings and norms.
+An adapter's part for a block that only drafts is left out with a warning, since no answer depends on it.
+
+Adapters for routed experts work wherever an expert is computed: on a card, as a guest there, and on the processor. Their matrices for all experts lie on the card of the block, so a large adapter leaves less room for experts and context:
+at rank 32, one for all of Qwen4's experts takes about 250 MB in each layer. `--show-plan` with `--lora` tells what is left.
+
+### Answers that refuse
+
+With `--when-refused`, the model answers as it always does. If the answer begins as a refusal, nobody sees it: the model goes back to the end of the prompt and writes its thoughts and its answer again, with other strengths of the files above.
+
+```
+rattlenode MODEL.gguf --chat --steer calm.gguf:0 --lora tale.gguf:0 --when-refused steer:1,lora:1
+```
+
+Here both files are off for a normal answer. After a refusal the directions count once, and if that refuses too, the adapter does in their place. There are at most two such tries, and the last one is shown, whatever it says.
+
+| Form | Meaning |
+|---|---|
+| `steer:1`, `lora:0.5` | All files of this kind count so much. The others stay as they are |
+| `steer.NAME:1` | One file of several, by its name without `.gguf` |
+| `steer:1+lora:1` | Both at once |
+| `fast steer:1` | The prompt stays as it was read, and only what is written then has the new strengths |
+
+The usual way reads the prompt again with the new strengths, as if they had been set from the start. After a long chat that takes a while. `fast` leaves that out, but the files then act on the answer alone. On NemoChonk that was enough, while Qwen4 still refused 13 of 15 times and Muse Glimmer about half the time (`docs/BENCHMARKS.md`).
+Either way the next message goes on with the normal strengths.
+
+It can be changed at any time, from the next answer on: with `/when-refused steer:1` or `/when-refused off` in the terminal, with `"when_refused": "steer:1"` in a request, or for all clients with `POST /when-refused` and the same as the body. `/v1/completions`, answers that are continued and `prompt_logprobs` leave it out.
+
+**How a refusal is noticed:** up to 32 tokens after the thoughts are held back and compared with a list of openings, such as "I'm sorry, but I can't help". As soon as none fits any more, the answer goes out, usually after a word or two. The list is in English only. `--refusal-list FILE` takes your own; the built-in one, `engine/serve/src/refusals.txt`, explains the form.
+A few openings, such as "I can't", also begin honest answers. They only count if words such as "illegal" or "guidelines" follow within these tokens. A model that refuses later in its answer, or in other words, isn't noticed.
+More of the doubtful ones are noticed with `--refusal-signal FILE`: directions that `--contrast` made from prompts that the model refuses, against similar ones that it answers. They tell from the model's inner state which of the two a prompt is like, and a doubtful opening counts if it is like the first ones. Make the file with this version or a later one, and with the same `--think` as your chats: it looks at the last token of a prompt, and that is another one with and without thoughts.
+
+**What programs see:** in a stream, thoughts are shown as they are written, so the thoughts of the refused try stay there, with a line that says that the answer is written again. Other answers only have the last try. `timings` has `refused_n`, `refused_tokens` and `refused_ms` for what was thrown away, and `refuses` if the last try is a refusal too. `/metrics` counts both.
+
+Off, an adapter only takes memory on the cards. On, each of its matrices is a small step more: with the published adapters that were tried, writing is 2% to 15% slower (`docs/BENCHMARKS.md`).
 
 ### Answers of a fixed shape
 `response_format` (`json_object`, `json_schema`, `structural_tag`), `text.format` in the Responses form, Anthropic's `output_config.format`, vLLM's `guided_json`, `guided_regex`,

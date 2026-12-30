@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs Rattlesnake for this user, without root: install.sh [ARCHIVE]. Without a file, the newest release is loaded and its checksum compared.
+# Installs Rattlesnake for this user, without root: install.sh [[--skip-checksum] ARCHIVE]. Without a file, the newest release is loaded and its checksum compared.
 # The version before stays beside it. `install.sh --back` returns to it, and `install.sh --remove` takes the program away, but no models, chats or settings.
 set -eu
 WHERE=${RATTLESNAKE_FROM:-https://github.com/BChrisUCC/Rattlesnake/releases/latest/download}
@@ -30,7 +30,8 @@ case ${1:-} in
     ln -sfn "$before" "$own/current"; ln -sfn "$now" "$own/before"
     say "This is $("$own/current/rattlenode" version) now."
     exit 0 ;;
--*) fail "it takes a file, --back or --remove." ;;
+--skip-checksum) ;;
+-*) fail "it takes a file, --back or --remove, or --skip-checksum before a file." ;;
 esac
 
 [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || fail "it only runs on Linux with an x86-64 processor."

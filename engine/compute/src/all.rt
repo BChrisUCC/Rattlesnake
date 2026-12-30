@@ -145,6 +145,48 @@ pub struct Expert {
     pub down: Matrix,
 }
 
+/// Two thin matrices for each of several experts, whose product is added to one of the expert's matrices: `rank` rows for A for each expert, and `rank`
+/// numbers in B for each row of each expert. What A gives is multiplied with `scales`. A rank of 0 adds nothing.
+#[derive(Clone, Default)]
+pub struct Thin {
+    pub rank: usize,
+    pub a: Arc<Vec<f32>>,
+    pub b: Arc<Vec<f32>>,
+    pub scales: Vec<f32>,
+}
+
+/// What is added to the matrices of so many experts.
+#[derive(Clone, Default)]
+pub struct Thins {
+    pub experts: usize,
+    pub gate: Thin,
+    pub up: Thin,
+    pub down: Thin,
+}
+
+impl Thin {
+    pub fn is_off(&self) -> bool { self.scales.iter().all(|scale| *scale == 0.0) }
+
+    /// What A makes of `x`, times the scales. Empty if that adds nothing.
+    fn low(&self, expert: usize, x: &[f32]) -> Vec<f32> {
+        if self.is_off() { return Vec::new(); }
+        let own = &self.a[expert * self.rank * x.len()..][..self.rank * x.len()];
+        own.chunks_exact(x.len()).zip(&self.scales).map(|(row, scale)| scale * product(row, x)).collect()
+    }
+
+    /// What is added to a row's result.
+    fn part(&self, row: usize, low: &[f32]) -> f32 { product(&self.b[row * self.rank..][..self.rank], low) }
+}
+
+impl Thins {
+    pub fn is_off(&self) -> bool { self.gate.is_off() && self.up.is_off() && self.down.is_off() }
+}
+
+/// Adds what the thin matrices of a kind give for a row of an expert, whose number among those of all experts is `row`.
+fn with(value: f32, thin: Option<(&Thin, &[f32])>, row: usize) -> f32 {
+    match thin { Some((thin, low)) if !low.is_empty() => value + thin.part(row, low), _ => value }
+}
+
 /// Some rows of one expert.
 #[derive(Clone, Copy)]
 struct Part {
@@ -208,6 +250,11 @@ struct Kept {
     parts: Vec<Part>,
     /// Whether the parts are of the outputs, and not of the inner values.
     outer: bool,
+    /// What is added to the matrices, if anything is, with the number of each of `experts`. For each use, what A makes of its input for the gate and
+    /// for `up`, or later of its inner values for `down`.
+    thins: Option<Arc<Thins>>,
+    numbers: Vec<usize>,
+    lows: Vec<[Vec<f32>; 2]>,
 }
 
 impl Kept {
@@ -287,9 +334,33 @@ impl Kept {
         }
     }
 
+    /// The thin matrices for the gate (0), `up` (1) or `down` (2) and what goes into B for a use.
+    fn thin(&self, which: usize, use_: usize) -> Option<(&Thin, &[f32])> {
+        let own = self.thins.as_ref()?;
+        Some(([&own.gate, &own.up, &own.down][which], &self.lows[use_][which % 2]))
+    }
+
+    /// Fills `lows` before the inner values or, with `outer`, before the outputs.
+    fn lower(&mut self, x: &[f32], width: usize) {
+        let Some(thins) = self.thins.clone() else { return };
+        self.lows.clear();
+        for ((expert, from, to), &number) in self.experts.iter().zip(&self.numbers) {
+            for use_ in *from..*to {
+                self.lows.push(if self.outer {
+                    [thins.down.low(number, &self.filling[use_].lock().unwrap().values[..expert.up.rows]), Vec::new()]
+                } else {
+                    let x = &x[self.uses[use_].0 * width..][..width];
+                    [thins.gate.low(number, x), thins.up.low(number, x)]
+                });
+            }
+        }
+    }
+
     fn compute(&self, task: usize, result: &mut Vec<f32>) {
         let Part { share, first, end } = self.parts[task];
         let (expert, from, to) = &self.experts[share];
+        // Where the expert's rows begin among those of all experts.
+        let before = |matrix: &Matrix| if self.thins.is_some() { self.numbers[share] * matrix.rows } else { 0 };
         let own = &self.uses[*from..*to];
         result.clear();
         if self.outer && expert.down.turned {
@@ -299,6 +370,9 @@ impl Kept {
             for (use_, (&(_, weight), x)) in own.iter().zip(&self.inner[*from..*to]).enumerate() {
                 let (all, last) = result.split_at_mut(if count == 1 { 0 } else { rows * count });
                 assert!(multiply_turned(expert.down.bytes(), expert.down.rows, first, &x.places, &x.values, last), "a turned matrix has a wrong size");
+                if let Some(thin) = self.thin(2, *from + use_) {
+                    for (at, value) in last.iter_mut().enumerate() { *value = with(*value, Some(thin), before(&expert.down) + first + at); }
+                }
                 if count == 1 {
                     for value in last.iter_mut() { *value *= weight; }
                 } else {
@@ -310,16 +384,17 @@ impl Kept {
         }
         if self.outer {
             for row in first..end {
-                for (&(_, weight), x) in own.iter().zip(&self.inner[*from..*to]) {
-                    result.push(expert.down.times(row, &x.factor) * weight);
+                for (use_, (&(_, weight), x)) in own.iter().zip(&self.inner[*from..*to]).enumerate() {
+                    result.push(with(expert.down.times(row, &x.factor), self.thin(2, *from + use_), before(&expert.down) + row) * weight);
                 }
             }
             return;
         }
         let matrix = expert.gate.as_ref().unwrap_or(&expert.up);
+        let which = if expert.gate.is_some() { 0 } else { 1 };
         for row in first..end {
-            for &(input, _) in own {
-                result.push(matrix.times(row, &self.inputs[input]));
+            for (use_, &(input, _)) in own.iter().enumerate() {
+                result.push(with(matrix.times(row, &self.inputs[input]), self.thin(which, *from + use_), before(matrix) + row));
             }
         }
         if expert.gate.is_none() {
@@ -330,8 +405,8 @@ impl Kept {
         silu(result);
         let mut at = 0;
         for row in first..end {
-            for &(input, _) in own {
-                result[at] *= expert.up.times(row, &self.inputs[input]);
+            for (use_, &(input, _)) in own.iter().enumerate() {
+                result[at] *= with(expert.up.times(row, &self.inputs[input]), self.thin(1, *from + use_), before(&expert.up) + row);
                 at += 1;
             }
         }
@@ -636,16 +711,26 @@ impl Workers {
     /// Adds each expert's results to the outputs of the inputs that chose it, in the order of `uses`. Those have the expert,
     /// the input and the weight, and the uses of one expert follow each other. `x` has the inputs one after another.
     pub fn add_chosen<E>(
-        &mut self, uses: &[(usize, usize, f32)], mut expert: impl FnMut(usize) -> Result<Arc<Expert>, E>, x: &[f32], out: &mut [f32], width: usize,
+        &mut self, uses: &[(usize, usize, f32)], expert: impl FnMut(usize) -> Result<Arc<Expert>, E>, x: &[f32], out: &mut [f32], width: usize,
+    ) -> Result<(), E> {
+        self.add_chosen_with(uses, expert, None, x, out, width)
+    }
+
+    /// As `add_chosen`, with thin matrices that are added to those of the experts.
+    pub fn add_chosen_with<E>(
+        &mut self, uses: &[(usize, usize, f32)], mut expert: impl FnMut(usize) -> Result<Arc<Expert>, E>, thins: Option<&Arc<Thins>>, x: &[f32], out: &mut [f32], width: usize,
     ) -> Result<(), E> {
         let Job::Experts { kept: lock, results } = &*self.experts else { return Ok(()) };
         let mut kept = lock.write().unwrap();
         kept.experts.clear();
         kept.uses.clear();
+        kept.numbers.clear();
+        kept.thins = thins.cloned();
         let mut last = None;
         for (at, &(number, input, weight)) in uses.iter().enumerate() {
             if last != Some(number) {
                 kept.experts.push((expert(number)?, at, at));
+                kept.numbers.push(number);
                 last = Some(number);
             }
             let place = kept.experts.len() - 1;
@@ -657,6 +742,7 @@ impl Workers {
 
         for outer in [false, true] {
             kept.outer = outer;
+            kept.lower(x, width);
             kept.cut(self.threads * self.expert_tasks);
             let tasks = kept.parts.len();
             drop(kept);

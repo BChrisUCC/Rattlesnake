@@ -1,7 +1,9 @@
-//! The name of a client's own share of what is known. Only its hash is kept, in RAM and in files.
+//! The name of a client's own share of what is known, and the mark of a setting that changes the model. Only hashes are kept, in RAM and in files.
 
 /// Before a hash in the head of a file.
 const BEFORE: &[u8] = b"\nsalt ";
+/// The same for the mark of a setting, which comes last.
+const SETTING: &[u8] = b"\nsetting ";
 
 /// The first 32 bits of the fractions of the cube roots of the first 64 primes, as SHA-256 has them.
 const ROUNDS: [u32; 64] = [
@@ -15,45 +17,62 @@ const ROUNDS: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-/// A text that was read with a salt is only known to requests with the same one, and a text without any only to those without any.
+/// A text that was read with a salt is only known to requests with the same one, and a text without any only to those without any. The same goes
+/// for the setting under which the model read it, such as the strengths of directions: another one gives other numbers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Salt(Option<[u8; 32]>);
+pub struct Salt {
+    client: Option<[u8; 32]>,
+    setting: Option<[u8; 32]>,
+}
+
+fn put_hash(out: &mut Vec<u8>, before: &[u8], hash: &[u8; 32]) {
+    let digit = |bits: u8| if bits < 10 { b'0' + bits } else { b'a' + bits - 10 };
+    out.extend_from_slice(before);
+    for &byte in hash { out.extend_from_slice(&[digit(byte >> 4), digit(byte & 15)]); }
+}
+
+/// Cuts what `put_hash` added off the end.
+fn cut_hash<'a>(whole: &'a [u8], before: &[u8]) -> Option<(&'a [u8], [u8; 32])> {
+    let (rest, ending) = whole.split_at(whole.len().checked_sub(before.len() + 64)?);
+    let digits = ending.strip_prefix(before)?;
+    let bits = |digit: u8| match digit { b'0'..=b'9' => Some(digit - b'0'), b'a'..=b'f' => Some(digit - b'a' + 10), _ => None };
+    let mut hash = [0u8; 32];
+    for (byte, pair) in hash.iter_mut().zip(digits.chunks_exact(2)) { *byte = bits(pair[0])? << 4 | bits(pair[1])?; }
+    Some((rest, hash))
+}
 
 impl Salt {
-    /// For requests that name no salt.
-    pub fn none() -> Salt { Salt(None) }
+    /// For requests that name no salt, with the model as it is in its file.
+    pub fn none() -> Salt { Salt { client: None, setting: None } }
 
     /// An empty salt is one too. The salt itself is kept nowhere.
-    pub fn of(salt: &[u8]) -> Salt { Salt(Some(sha256(&[b"rattlenode cache_salt\n", salt].concat()))) }
+    pub fn of(salt: &[u8]) -> Salt { Salt { client: Some(sha256(&[b"rattlenode cache_salt\n", salt].concat())), setting: None } }
 
-    pub fn is_none(&self) -> bool { self.0.is_none() }
+    /// The same client under the setting with this mark. None is the model as it is in its file.
+    pub fn under(self, setting: Option<[u8; 32]>) -> Salt { Salt { setting, ..self } }
 
-    /// What follows the model's identity in the head of a file: nothing without a salt.
+    /// The mark of the setting.
+    pub fn setting(&self) -> Option<[u8; 32]> { self.setting }
+
+    /// Whether both are of the same client, under whatever setting.
+    pub fn is_same_client(&self, other: &Salt) -> bool { self.client == other.client }
+
+    /// Whether no client has it for itself.
+    pub fn is_none(&self) -> bool { self.client.is_none() }
+
+    /// What follows the model's identity in the head of a file: nothing without a salt and a setting.
     pub(crate) fn ending(&self) -> Vec<u8> {
-        let Some(hash) = &self.0 else { return Vec::new() };
-        let digit = |bits: u8| if bits < 10 { b'0' + bits } else { b'a' + bits - 10 };
-        let mut out = BEFORE.to_vec();
-        for &byte in hash { out.extend_from_slice(&[digit(byte >> 4), digit(byte & 15)]); }
+        let mut out = Vec::new();
+        if let Some(hash) = &self.client { put_hash(&mut out, BEFORE, hash); }
+        if let Some(hash) = &self.setting { put_hash(&mut out, SETTING, hash); }
         out
-    }
-
-    /// Of a whole ending.
-    fn parse(ending: &[u8]) -> Option<Salt> {
-        let digits = ending.strip_prefix(BEFORE)?;
-        if digits.len() != 64 { return None; }
-        let bits = |digit: u8| match digit { b'0'..=b'9' => Some(digit - b'0'), b'a'..=b'f' => Some(digit - b'a' + 10), _ => None };
-        let mut hash = [0u8; 32];
-        for (byte, pair) in hash.iter_mut().zip(digits.chunks_exact(2)) { *byte = bits(pair[0])? << 4 | bits(pair[1])?; }
-        Some(Salt(Some(hash)))
     }
 
     /// Cuts what `ending` added off an identity.
     pub(crate) fn split(whole: &[u8]) -> (&[u8], Salt) {
-        if let Some(at) = whole.len().checked_sub(BEFORE.len() + 64) {
-            let (identity, ending) = whole.split_at(at);
-            if let Some(salt) = Salt::parse(ending) { return (identity, salt); }
-        }
-        (whole, Salt::none())
+        let (rest, setting) = match cut_hash(whole, SETTING) { Some((rest, hash)) => (rest, Some(hash)), None => (whole, None) };
+        let (rest, client) = match cut_hash(rest, BEFORE) { Some((rest, hash)) => (rest, Some(hash)), None => (rest, None) };
+        (rest, Salt { client, setting })
     }
 }
 

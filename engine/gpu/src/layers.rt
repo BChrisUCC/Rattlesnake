@@ -218,6 +218,29 @@ mod shim {
                 × (count * 4 ≤ to.now.len)
                 × (count * 4 ≤ from.now.len)
             };
+        /// Each of `count` vectors of `columns` floats goes through A and B, and is added to `rows` of its `step` results from `first` on.
+        pub safe fn shim_add_low(
+            low: &Allocation, a: u64, b: u64, mid: u64, rank: u32, columns: u32, x: &Allocation, x_first: u64, y: &Allocation, y_first: u64,
+            step: u64, first: u32, rows: u32, count: u32, scale: f32,
+        ) -> u32
+            requires {
+                (low.now.device ≡ y.now.device) × (x.now.device ≡ y.now.device)
+                × (rank ≤ 1024)
+                × ((a + rank * columns) * 4 ≤ low.now.len)
+                × ((b + rows * rank) * 4 ≤ low.now.len)
+                × ((mid + 8 * rank) * 4 ≤ low.now.len)
+                × ((x_first + count * columns) * 4 ≤ x.now.len)
+                × ((y_first + count * step) * 4 ≤ y.now.len)
+                × (first + rows ≤ step)
+            };
+        pub safe fn shim_steer(
+            y: &Allocation, v: &Allocation, v_first: u64, rows: u32, size: u32, strength: f32, center: f32, adds: u32,
+        ) -> u32
+            requires {
+                (v.now.device ≡ y.now.device)
+                × ((rows * size) * 4 ≤ y.now.len)
+                × ((v_first + size * 1) * 4 ≤ v.now.len)
+            };
         pub safe fn shim_route(
             scores: &Allocation, map: &Allocation, chosen: &Allocation, slots: &Allocation, shares: &Allocation, n: u32, experts: u32, used: u32,
         ) -> u32
@@ -573,6 +596,59 @@ pub fn add(
         return Err(Refused::Place("add"));
     }
     started(shim::shim_add(&to.it, &from.it, count))
+}
+
+/// Two thin matrices whose product a LoRA adapter adds to a matrix: `rank` rows of `columns` floats from `a` on, and from `b` on `rank` floats for each
+/// result. From `mid` on is scratch for `8 * rank` floats, which no other stream may use.
+#[derive(Clone, Copy)]
+pub struct Low<'a> {
+    pub room: &'a Buffer,
+    pub a: u64,
+    pub b: u64,
+    pub mid: u64,
+    pub rank: u32,
+    pub columns: u32,
+}
+
+/// Adds `scale * B (A x)` for each of `count` vectors, whose results lie `step` floats apart, to `rows` of them from `first` on.
+pub fn add_low(
+    low: &Low, x: &Buffer, x_first: u64, y: &mut Buffer, y_first: u64, step: u64, first: u32, rows: u32, count: u32, scale: f32,
+) -> Result<(), Refused> {
+    let own = &low.room.it;
+    let fits = own.device == y.it.device
+        && x.it.device == y.it.device
+        && low.rank <= 1024
+        && ends_by(low.a, low.rank as u64, low.columns as u64, 4, own.len)
+        && ends_by(low.b, rows as u64, low.rank as u64, 4, own.len)
+        && ends_by(low.mid, 8, low.rank as u64, 4, own.len)
+        && ends_by(x_first, count as u64, low.columns as u64, 4, x.it.len)
+        && ends_by(y_first, count as u64, step, 4, y.it.len)
+        && first as u64 + rows as u64 <= step;
+    if !fits || count > 0xffff {
+        return Err(Refused::Place("add_low"));
+    }
+    started(shim::shim_add_low(own, low.a, low.b, low.mid, low.rank, low.columns, &x.it, x_first, &y.it, y_first, step, first, rows, count, scale))
+}
+
+/// Takes from each of `rows` rows of `y` its part along `v`, as far as it differs from `center`, `strength` times. 1 removes it, 2 turns it
+/// around, and below 0 it grows. `v` starts at the float `v_first` and has to have the length 1.
+pub fn steer_along(y: &Buffer, v: &Buffer, v_first: u64, rows: u32, size: u32, strength: f32, center: f32) -> Result<(), Refused> {
+    steer(y, v, v_first, rows, size, strength, center, 0)
+}
+
+/// Adds `strength * v` to each of `rows` rows of `y`.
+pub fn steer_by(y: &Buffer, v: &Buffer, v_first: u64, rows: u32, size: u32, strength: f32) -> Result<(), Refused> {
+    steer(y, v, v_first, rows, size, strength, 0.0, 1)
+}
+
+fn steer(y: &Buffer, v: &Buffer, v_first: u64, rows: u32, size: u32, strength: f32, center: f32, adds: u32) -> Result<(), Refused> {
+    let fits = fits2(&y.it, y.it.device, rows as u64, size as u64)
+        && v.it.device == y.it.device
+        && ends_by(v_first, size as u64, 1, 4, v.it.len);
+    if !fits {
+        return Err(Refused::Place("steer"));
+    }
+    started(shim::shim_steer(&y.it, &v.it, v_first, rows, size, strength, center, adds))
 }
 
 /// The best experts of each token, their slots and their shares.

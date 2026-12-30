@@ -10,6 +10,9 @@ use memory::Budget;
 use shards::{Files, LoadError};
 use std::sync::Arc;
 
+/// What adapters add to the results of a matrix with this name, from what went into it.
+pub type Added<'a> = dyn Fn(&str, &[f32], &mut [f32]) + 'a;
+
 pub struct Ffn {
     pub gate: Arc<Matrix>,
     pub up: Arc<Matrix>,
@@ -18,13 +21,17 @@ pub struct Ffn {
 
 impl Ffn {
     #[unconfined]
-    pub fn run(&self, config: &Config, workers: &mut Workers, x: &[f32]) -> Held<f32> {
+    pub fn run(&self, config: &Config, workers: &mut Workers, x: &[f32], added: &Added) -> Held<f32> {
         let inputs = factors(x, config.hidden);
         let mut g = workers.multiply(&self.gate, &inputs);
-        let u = workers.multiply(&self.up, &inputs);
+        let mut u = workers.multiply(&self.up, &inputs);
+        added("ffn_gate", x, &mut g);
+        added("ffn_up", x, &mut u);
         silu(&mut g);
         multiply_by(&mut g, &u);
-        workers.apply(&self.down, &g)
+        let mut y = workers.apply(&self.down, &g);
+        added("ffn_down", &g, &mut y);
+        y
     }
 }
 

@@ -406,6 +406,38 @@ fn damage(random: &mut Random, folder: &str) {
         wrong.len(), wrong.len() - plain_damage, reasons[0], reasons[1], reasons[2], reasons[3]);
 }
 
+/// The model under another setting gives other numbers, so a text of one setting is never found under another, on no way.
+fn settings(random: &mut Random, folder: &str) {
+    let (chats, names) = (new_folder(&format!("{folder}-a")), new_folder(&format!("{folder}-b")));
+    let under = |wishes: Wishes, mark: Option<u8>| Wishes { salt: wishes.salt.under(mark.map(|own| [own; 32])), ..wishes };
+    let all = [plain(), under(plain(), Some(1)), under(plain(), Some(2)), salted("one"), under(salted("one"), Some(1))];
+    let prompt = random.text(9000);
+    let mut run = Run::with_disk(PLENTY, &chats, 1 << 30, "model a");
+    assert!(run.memory.allow_files(&run.model, "model a", 0) && run.memory.open_names(&run.model, &names, 1 << 30) == Ok(()));
+    for wishes in &all { assert!(run.ask_with(&prompt, &[1], Some(wishes), true) == Some(0)); }
+    // Back to each of them, whatever came between.
+    for wishes in &all { assert!(run.ask_with(&prompt, &[1], Some(wishes), true) == Some(9000)); }
+    // A named text can be read only under its setting, but its client can replace and delete it under each.
+    assert!(run.save(&prompt, &all[1], "x") == Ok(9000) && run.load("x", &all[1]) == Ok(9000));
+    for other in [&all[0], &all[2]] {
+        assert!(run.load("x", other) == Err(Refusal::Setting));
+        assert!(run.memory.load_file(&run.model, &format!("{names}/x.chat"), other).err() == Some(Refusal::Setting));
+    }
+    for other in [&all[3], &all[4]] { assert!(run.load("x", other) == Err(Refusal::Salt)); }
+    assert!(run.save(&prompt, &all[2], "x") == Ok(9000) && run.load("x", &all[1]) == Err(Refusal::Setting));
+    assert!(run.memory.delete_name("x", &all[0].salt).is_ok());
+    run.rest();
+    run.end();
+    // After a restart too.
+    for wishes in &all {
+        let mut run = Run::with_disk(PLENTY, &chats, 1 << 30, "model a");
+        assert!(run.ask_with(&prompt, &[1], Some(wishes), true) == Some(9000));
+        assert!(run.ask_with(&prompt, &[1], Some(&under(*wishes, Some(3))), true) == Some(0));
+        run.end();
+    }
+    println!("ok     texts of five settings and clients are never taken for each other, in RAM, on the disk and under names");
+}
+
 fn salts(random: &mut Random, folder: &str) {
     let (chats, names) = (new_folder(&format!("{folder}-a")), new_folder(&format!("{folder}-b")));
     let all = [plain(), salted("client one"), salted("client two"), salted("")];
@@ -694,6 +726,7 @@ pub fn tests(folder: &str) {
     from_elsewhere(&mut Random(5), folder);
     damage(&mut Random(6), folder);
     salts(&mut Random(7), folder);
+    settings(&mut Random(8), folder);
     order_in_ram(&mut Random(8));
     order_on_disk(&mut Random(10), folder);
     at_random(&mut Random(11), folder);

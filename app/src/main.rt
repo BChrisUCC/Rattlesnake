@@ -4,7 +4,9 @@
 
 mod config;
 mod connect;
+mod contrast;
 mod control;
+mod directions;
 mod bar;
 mod loading;
 mod pull;
@@ -21,7 +23,7 @@ use compute::Workers;
 use host::{HostMuseGlimmer, HostNemoChonk, HostQwen4};
 use planner::Plan;
 use sampling::{Extra, Nudges, Settings};
-use serve::{Constraint, Disk, Draft, Embeds, Ranks, End, Event, Eyes, Family, Job, Keeping, Limits, Looker, Next, Numbers, Order, Output, Piece, Seen, Speaker, Tower, TextsAsk, ToolSpec, Wanted, Wishes, Work, events, listen, work_with_draft};
+use serve::{Constraint, Disk, Draft, Embeds, Ranks, End, Event, Eyes, Family, Job, Keeping, Limits, Looker, Next, Numbers, Openings, Order, Output, Piece, Refusals, Seen, Speaker, Tower, TextsAsk, ToolSpec, Wanted, WhenRefused, Wishes, Work, events, listen, work_with_draft};
 use shards::Files;
 use figures::Figures;
 use talk::{Partner, Screen, Told, talk};
@@ -33,6 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use steer::{Adapter, Dial, Dials, Directions, Kind, Shape, read_adapter, read_directions};
 
 /// What a newcomer needs. `help all` has the rest.
 const SHORT: &str = "\
@@ -94,6 +97,13 @@ rattlenode doctor [MODEL]                        checks whether this computer is
 rattlenode cards                                 lists the graphics cards
 rattlenode model MODEL.gguf                      describes a model file
 rattlenode check MODEL.gguf                      reads all weights and looks for broken numbers
+rattlenode -m MODEL.gguf --contrast WITH --against WITHOUT --out FILE   finds directions for --steer from two lists of prompts, one on each line: those
+                          that call up a behaviour, and similar ones that don't. The model reads all of them on the cards
+rattlenode directions NORMAL CHANGED --out FILE  compares a model with one that was made of it, such as one without refusals, and writes the directions that
+                          were taken out of it into FILE, for --steer. No card is used. It writes nothing if the change is of another kind. With --lora
+                          it writes the change as a LoRA adapter, whatever its kind. With --whole, FILE:1 takes the directions out completely, and not
+                          only as far as in CHANGED. --adapter FILE in place of CHANGED takes the directions out of a LoRA adapter
+                          that does the same. --threads N (default 8), --layers A-B for a part of the layers
 rattlenode connect claude-code [ADDRESS [NAME]]  tries the server, and writes its settings into Claude Code's own file, ~/.claude/settings.json. `connect --undo claude-code` takes them back
 rattlenode setup PROGRAM [ADDRESS [NAME]]        prints the settings with which a coding program uses the server. The longest text comes from
                                                  the server if it runs, or from --ctx-size N. With --check, it tries the server instead:
@@ -143,6 +153,19 @@ rattlenode completion bash|zsh|fish              prints a script that completes 
       --rerank FILE       answers /v1/rerank with this Qwen3-Reranker model
       --embeddings-max-tokens N  the longest text for these two, which decides their room on the card (default 4096)
       --mmproj-device D   what looks at pictures: auto, cpu or the number of a card (default auto: the first card that the model uses)
+      --steer FILE:X      weakens (X below 1), removes (1), reverses (2) or strengthens (below 0) the directions in FILE while the model runs, whose
+                          own file stays as it is. 0 is off, and without :X it is 1. A control vector of llama.cpp is added X times. Can be given
+                          several times. `/steer X` in a chat and `steer` in a request change X from the next answer on. Only on the cards
+      --steer-layers A-B  only the directions of these layers, of which the first is 0
+      --lora FILE:X       adds the LoRA adapter in FILE, a GGUF file as llama.cpp has them, X times. Without X, once. Can be given several times.
+                          `/lora X` in a chat and `lora` in a request change X from the next answer on. Only on the cards
+      --when-refused HOW  writes an answer that begins as a refusal again, with other strengths of --steer and --lora: `steer:1` or `lora:1`,
+                          `steer:1,lora:1` for a second try if it still refuses, `steer:1+lora:1` for both at once, and steer.NAME:1 for one of
+                          several files. The prompt is read again for it. `fast steer:1` leaves it as it was read, which is quicker.
+                          `/when-refused HOW` in a chat and `when_refused` in a request change it. `off` is the usual
+      --refusal-list FILE  how answers begin that refuse, in place of the built-in list. Each line is an opening
+      --refusal-signal FILE  directions that --contrast made from prompts that the model refuses, against others that it answers. They
+                          confirm openings that can also begin an honest answer. Make it with the same --think as the chats have
       --image FILE        with -p, -f or --chat: a PNG or JPEG picture for the first message. Can be given several times. In a chat,
                           `/image FILE` adds one to the next message
       --image-max-tokens N  the most tokens for a picture, at least 64 (default 576). More show finer detail, but take longer
@@ -242,6 +265,15 @@ struct Options {
     first_blocks: Option<usize>,
     slots: Option<usize>,
     spare: u64,
+    /// Files with directions, and how much each counts at the start.
+    steers: Vec<(String, f32)>,
+    loras: Vec<(String, f32)>,
+    steer_layers: Option<(usize, usize)>,
+    when_refused: Option<String>,
+    refusal_list: Option<String>,
+    refusal_signal: Option<String>,
+    /// The bytes for them on each card.
+    extras: u64,
     eyes: Option<String>,
     eyes_most: usize,
     eyes_on: String,
@@ -279,6 +311,10 @@ struct Options {
     host: String,
     port: u16,
     bench: Option<String>,
+    /// Prompts with a behaviour, those without it, and the new file with directions.
+    contrast: Option<String>,
+    against: Option<String>,
+    out: Option<String>,
     /// The settings file for several models.
     models: Option<String>,
     unload_after: Option<u64>,
@@ -355,8 +391,8 @@ fn unknown(name: &str) -> String {
 
 fn options(words: &[String]) -> Options {
     let mut out = Options {
-        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, answer_room: None, starts: None, think_end: None, mends: false, notes: false, template: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, chooses: false, shortens: false, shows_plan: false, first_blocks: None, slots: None, spare: 0, eyes: None, eyes_most: 576, eyes_on: String::from("auto"), eyes_room: 0, embeds: None, ranks: None, beside_most: 4096, beside_room: 0, images: Vec::new(), batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, saves: None, saves_most: 20 << 30, order: Order::LongestUnused, prompt_cache: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), origins: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
-        serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None, models: None, unload_after: None, log_file: None, has_own_log: false, has_level: false, log_prompts: None, log_prompts_mib: None, counts: false, flags: words.to_vec(), crash_folder: None,
+        model: String::new(), prompt: None, system: None, raw: false, chats: false, stops: Vec::new(), think_most: None, answer_room: None, starts: None, think_end: None, mends: false, notes: false, template: None, most: 1024, effort: Effort::High, drawn: Vec::new(), aliases: Vec::new(), warms: true, patience: 30, watches_input: false, answers: 64 << 20, endless: false, seed: None, backend: String::from("auto"), gpu: None, context: 8192, chooses: false, shortens: false, shows_plan: false, first_blocks: None, slots: None, spare: 0, steers: Vec::new(), loras: Vec::new(), steer_layers: None, when_refused: None, refusal_list: None, refusal_signal: None, extras: 0, eyes: None, eyes_most: 576, eyes_on: String::from("auto"), eyes_room: 0, embeds: None, ranks: None, beside_most: 4096, beside_room: 0, images: Vec::new(), batch: 1024, ram: None, cache: 2 << 30, cache_disk: None, saves: None, saves_most: 20 << 30, order: Order::LongestUnused, prompt_cache: None, cache_disk_most: None, prefer: 0.0, threads: 8, pins: None, draft: String::from("none"), draft_k: None, draft_model: None, tools_file: None, shape_file: None, keys: Vec::new(), origins: Vec::new(), tool_choice: String::from("auto"), kept: [Kept::F32; 2],
+        serves: false, host: String::from("127.0.0.1"), port: 8080, bench: None, contrast: None, against: None, out: None, models: None, unload_after: None, log_file: None, has_own_log: false, has_level: false, log_prompts: None, log_prompts_mib: None, counts: false, flags: words.to_vec(), crash_folder: None,
     };
     // A key in the environment isn't seen in the list of programs, as one on the command line would be.
     if let Ok(key) = std::env::var("RATTLENODE_API_KEY") { if !key.is_empty() { out.keys.push(key); } }
@@ -412,6 +448,12 @@ fn options(words: &[String]) -> Options {
             "--first-blocks" => out.first_blocks = Some(parsed(&name, value)),
             "--slots" => out.slots = Some(parsed(&name, value)),
             "--spare-mib" => out.spare = parsed::<u64>(&name, value).saturating_mul(1 << 20),
+            "--steer" => out.steers.extend(with_strengths(&name, &value)),
+            "--lora" => out.loras.extend(with_strengths(&name, &value)),
+            "--when-refused" => out.when_refused = Some(value).filter(|own| own.trim() != "off" && !own.trim().is_empty()),
+            "--refusal-list" => out.refusal_list = Some(whole_path(&words::path_of(&value))),
+            "--refusal-signal" => out.refusal_signal = Some(whole_path(&words::path_of(&value))),
+            "--steer-layers" => out.steer_layers = Some(match value.split_once('-').and_then(|(first, last)| Some((first.parse().ok()?, last.parse().ok()?))) { Some((first, last)) if first <= last => (first, last), _ => stop("--steer-layers is like 10-30, and the first layer is 0") }),
             "--mmproj" => out.eyes = Some(value),
             "--embeddings" => out.embeds = Some(value),
             "--rerank" => out.ranks = Some(value),
@@ -455,6 +497,9 @@ fn options(words: &[String]) -> Options {
             },
             "--port" => out.port = parsed(&name, value),
             "--bench" => out.bench = Some(value),
+            "--contrast" => out.contrast = Some(value),
+            "--against" => out.against = Some(value),
+            "--out" => out.out = Some(value),
             "--models" => out.models = Some(value),
             "--log-level" => match Level::of(&value) { Some(level) => { watch::set_level(level); out.has_level = true; } None => stop("--log-level is error, warn, info or debug") },
             "--log-file" if value == "auto" => out.has_own_log = true,
@@ -504,12 +549,16 @@ fn options(words: &[String]) -> Options {
     if out.cache_disk_most.is_some() && out.cache_disk.is_none() { stop("--cache-disk-gib needs --cache-disk"); }
     if out.cache_disk_most == Some(0) { stop("--cache-disk-gib has to be at least 1"); }
     if out.raw && out.think_most.is_some() { stop("--think-most doesn't go with --raw"); }
-    if !out.serves && !out.chats && !out.shows_plan && out.prompt.is_none() && out.bench.is_none() {
+    if out.contrast.is_some() && (out.serves || out.chats || out.prompt.is_some() || out.bench.is_some() || !out.steers.is_empty() || !out.loras.is_empty()) { stop("--contrast goes alone, without --serve, --chat, -p, -f, --bench, --steer and --lora"); }
+    if !out.serves && !out.chats && !out.shows_plan && out.prompt.is_none() && out.bench.is_none() && out.contrast.is_none() {
         if std::io::stdin().is_terminal() { stop("give a prompt with -p or -f or through a pipe, or --chat, or --serve. See --help"); }
         let mut text = String::new();
         if std::io::stdin().read_to_string(&mut text).is_err() { stop("what came through the pipe isn't text"); }
         out.prompt = Some(text);
     }
+    if out.when_refused.is_some() && out.steers.is_empty() && out.loras.is_empty() { stop("--when-refused needs --steer or --lora, such as --steer FILE:0 --when-refused steer:1"); }
+    if out.when_refused.is_some() && (out.raw || out.bench.is_some()) { stop("--when-refused doesn't go with --raw and --bench"); }
+    if out.steer_layers.is_some() && out.steers.is_empty() && out.contrast.is_none() { stop("--steer-layers needs --steer or --contrast"); }
     if !["auto", "cuda", "cpu"].contains(&out.backend.as_str()) { stop("--backend is auto, cuda or cpu"); }
     if out.context == 0 || out.context % 128 != 0 || out.context > 1 << 20 { stop("--ctx-size has to be a multiple of 128, up to 1048576"); }
     if out.batch == 0 || out.batch > 2048 { stop("--batch-size goes from 1 to 2048"); }
@@ -528,6 +577,19 @@ fn keys_of(path: &str) -> Vec<String> {
     let keys: Vec<String> = text.lines().map(|line| line.trim()).filter(|line| !line.is_empty()).map(String::from).collect();
     if keys.is_empty() { stop(&format!("{path} has no key")); }
     keys
+}
+
+/// `FILE:X`, or several of them with commas between. Without a number, a file counts once.
+#[unconfined]
+fn with_strengths(name: &str, value: &str) -> Vec<(String, f32)> {
+    let one = |part: &str| -> (String, f32) {
+        let (path, strength) = match part.rsplit_once(':').and_then(|(path, own)| Some((path, own.parse::<f32>().ok()?))) { Some(own) => own, None => (part, 1.0) };
+        if path.is_empty() || !steer::is_strength(strength) { stop(&format!("{name} is FILE:X, where X is a number from -1000 to 1000")); }
+        (whole_path(&words::path_of(path)), strength)
+    };
+    // A name can have a comma itself.
+    let whole = one(value);
+    if value.contains(',') && !std::path::Path::new(&whole.0).exists() { value.split(',').map(|part| one(part.trim())).collect() } else { vec![whole] }
 }
 
 /// A path from the root, since that of the program can be another one than the user's by the time it is used.
@@ -679,7 +741,7 @@ fn set_up(words: &[String]) -> Result<String, String> {
     aids::setup(tool, address, model, has_key, context)
 }
 
-const WORDS: [&str; 24] = ["stats", "connect", "help", "pull", "status", "ps", "stop", "logs", "config", "run", "serve", "list", "info", "doctor", "cards", "model", "check", "completion", "setup", "chat", "service", "version", "ls", "show"];
+const WORDS: [&str; 25] = ["directions", "stats", "connect", "help", "pull", "status", "ps", "stop", "logs", "config", "run", "serve", "list", "info", "doctor", "cards", "model", "check", "completion", "setup", "chat", "service", "version", "ls", "show"];
 
 /// The parts of the long help that have to do with a word.
 fn help(word: &str) -> Result<String, String> {
@@ -716,6 +778,7 @@ fn aid(words: &[String]) {
         "cards" if words.len() == 1 => Ok(aids::cards()),
         "model" => aids::model(&aids::shards(&one("a model file"))),
         "check" => aids::check_weights(&aids::shards(&one("a model file")), checked_so_far()),
+        "directions" => directions::command(&words[1..]),
         "completion" => aids::completion(&one("bash, zsh or fish"), HELP),
         "help" => match words { [_] => Ok(String::from(SHORT)), [_, own] => help(own), _ => Err(String::from("`help` takes one word")) },
         "setup" | "connect" => set_up(words),
@@ -808,6 +871,8 @@ fn main() {
     };
     if (options.saves.is_some() || options.prompt_cache.is_some()) && !on_cards { stop("--save-chats and --prompt-cache need the cards. Chats of a model on the CPU can't be saved"); }
     if options.cache_disk.is_some() && !on_cards { stop("--cache-disk needs the cards. Chats of a model on the CPU can't be saved"); }
+    if !options.loras.is_empty() && !on_cards { stop("--lora needs the cards. A model on the processor alone can't take adapters"); }
+    if !options.steers.is_empty() && !on_cards { stop("--steer needs the cards. A model on the processor alone can't be steered"); }
     match (speaker.family, on_cards) {
         (Family::Qwen4, true) => run::<Qwen4>(&options, &paths, speaker),
         (Family::NemoChonk, true) => run::<NemoChonk>(&options, &paths, speaker),
@@ -920,7 +985,7 @@ fn beside_on(options: &Options) -> Option<i32> {
 }
 
 fn split_of(options: &Options) -> Split {
-    Split::Planned(Wish { only: options.gpu, first: options.first_blocks, slots: options.slots, spare: options.spare, sight: beside_on(options).map(|device| (device, options.eyes_room + options.beside_room)) })
+    Split::Planned(Wish { only: options.gpu, first: options.first_blocks, slots: options.slots, spare: options.spare, sight: beside_on(options).map(|device| (device, options.eyes_room + options.beside_room)), extras: options.extras })
 }
 
 /// The RAM that the model may take.
@@ -1036,6 +1101,47 @@ fn show_plan(name: &str, context: usize, (places, plan): &Planned) {
     println!("RAM: {:.0} MiB, drive: {:.0} MiB, at best {:.0} tokens/s by the plan's estimate", mib(plan.ram), mib(plan.disk), 1.0 / plan.seconds);
 }
 
+/// How refusals are noticed, and what is done then.
+#[unconfined]
+fn refusals<E: Engine>(options: &Options, paths: &[String]) -> Refusals {
+    let openings = match &options.refusal_list {
+        None => Openings::usual(),
+        Some(path) => match std::fs::read_to_string(path).map_err(|error| error.to_string()).and_then(|text| Openings::read(&text)) { Ok(own) => own, Err(error) => stop(&format!("--refusal-list: {path}: {error}")) },
+    };
+    let signal = options.refusal_signal.as_ref().map(|path| {
+        let frame = match E::frame(paths) { Ok(frame) => frame, Err(error) => stop(&format!("can't use --refusal-signal: {error}")) };
+        let own = match read_directions(path, Shape { architecture: frame.architecture, blocks: frame.blocks, hidden: frame.hidden }, None) { Ok(own) => own, Err(error) => stop(&format!("--refusal-signal: {error}")) };
+        if !steer::can_feel(&own) { stop(&format!("--refusal-signal: {path} doesn't say how far apart its two lists lie. Make it again with --contrast")); }
+        Arc::new(own)
+    });
+    Refusals::new(openings, signal)
+}
+
+/// The files with directions, the adapters, and what the user can change of them. The directions come first in the list of strengths.
+#[unconfined]
+fn steers<E: Engine>(options: &Options, paths: &[String]) -> (Vec<Arc<Directions>>, Vec<Arc<Adapter>>, Dials) {
+    let (mut all, mut adapters, mut files) = (Vec::new(), Vec::new(), Vec::new());
+    if options.steers.is_empty() && options.loras.is_empty() { return (all, adapters, Dials::default()); }
+    let frame = match E::frame(paths) { Ok(frame) => frame, Err(error) => stop(&format!("can't use {}: {error}", if options.steers.is_empty() { "--lora" } else { "--steer" })) };
+    let shape = Shape { architecture: frame.architecture, blocks: frame.blocks, hidden: frame.hidden };
+    for (path, strength) in &options.steers {
+        let own = match read_directions(path, shape, options.steer_layers) { Ok(own) => own, Err(error) => stop(&format!("--steer: {error}")) };
+        files.push((Dial { kind: Kind::Steer, name: own.name.clone(), path: path.clone(), digest: own.digest }, *strength));
+        all.push(Arc::new(own));
+    }
+    if !options.loras.is_empty() {
+        let model = match shards::Files::open(paths) { Ok(model) => model, Err(error) => stop(&format!("can't use --lora: {}", CardError::Load(error))) };
+        let headers = model.headers();
+        let shape_of = |name: &str| headers.iter().find_map(|own| own.tensor(name.as_bytes())).map(|own| own.shape);
+        for (path, strength) in &options.loras {
+            let own = match read_adapter(path, frame.architecture, &shape_of) { Ok(own) => own, Err(error) => stop(&format!("--lora: {error}")) };
+            files.push((Dial { kind: Kind::Adapter, name: own.name.clone(), path: path.clone(), digest: own.digest }, *strength));
+            adapters.push(Arc::new(own));
+        }
+    }
+    match Dials::new(files) { Ok(dials) => (all, adapters, dials), Err(error) => stop(&error) }
+}
+
 #[unconfined]
 fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     let start = Instant::now();
@@ -1043,6 +1149,21 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     if options.eyes.is_some() { options.eyes_room = Tower::needs(speaker.family, options.eyes_most); }
     for path in [&options.embeds, &options.ranks].into_iter().flatten() {
         match embed::needs(path, options.beside_most) { Some(bytes) => options.beside_room += bytes, None => stop(&format!("{path} isn't a Qwen3-Embedding or Qwen3-Reranker model")) }
+    }
+    // Read before anything is planned, since they take room.
+    let (directions, adapters, dials) = steers::<E>(&options, paths);
+    // Before the model is loaded, too.
+    let lists = match contrast::lists(&options) { Ok(lists) => lists, Err(error) => stop(&error) };
+    if lists.is_some() { if let Err(error) = E::frame(paths) { stop(&format!("can't use --contrast: {error}")); } }
+    options.extras = steer::room(&directions) + steer::adapters_room(&adapters, options.batch);
+    speaker.dials = Arc::new(dials);
+    speaker.refusals = Arc::new(refusals::<E>(&options, paths));
+    if let Some(own) = &options.when_refused {
+        match serve::retries(&speaker, own, &speaker.dials.now()) {
+            Ok(all) if all.is_empty() => stop("--when-refused has to change the strengths of --steer or --lora. FILE:0 lets a file wait for it"),
+            Ok(_) => speaker.refusals.set(own),
+            Err(error) => stop(&format!("--when-refused: {error}")),
+        }
     }
     if options.chooses {
         options.context = choose_context::<E>(&options, paths);
@@ -1108,6 +1229,10 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
         Ok(opened) => opened,
         Err(error) => refused::<E>(options, paths, options.context, &error),
     };
+    match engine.attach(directions, adapters) {
+        Ok(notes) => for note in notes { watch::warn(&note); },
+        Err(error) => stop(&format!("the files of --steer and --lora can't be put on the cards: {error}")),
+    }
     if options.prefer > 0.0 && !engine.prefer_loaded(options.prefer) { watch::warn("--prefer-loaded does nothing with this model"); }
     // Chats that wait to be written take RAM beside those that are kept, but only of what is free now.
     let small_bar = |title: &str, path: &str| if is_shown { Some(loading::Loading::begin(title, std::fs::metadata(path).map_or(0, |own| own.len()))) } else { None };
@@ -1201,7 +1326,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
         let (warm, _warmed) = events(4);
         if options.warms { let _ = jobs.send(Work::Answer(Job { quiet: true, ..Job::new(speaker.plain(&WARM.repeat(8)), speaker.settings, 0, 4, Vec::new(), warm) })); }
         // After the first text, which would stop it.
-        if let Some(starts) = &speaker.starts { let _ = jobs.send(Work::Starts(starts.all(options.context, speaker.tokenizer.len()))); }
+        if let Some(starts) = &speaker.starts { let _ = jobs.send(Work::Starts(starts.all(options.context, speaker.tokenizer.len()), speaker.dials.present())); }
         let prompts = options.log_prompts.as_ref().map(|path| match LogFile::open(path, options.log_prompts_mib.unwrap_or(256).saturating_mul(1 << 20)) { Ok(file) => file, Err(error) => stop(&error) });
         if let Some(path) = &options.log_prompts { watch::always(&format!("warning: {path} gets the prompt and the answer of each request, as plain text. Whoever can read it can read those")); }
         let folder = stats::folder();
@@ -1224,6 +1349,11 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     }
     let mut workers = Workers::new(options.threads);
 
+    if let Some((lists, out)) = &lists {
+        match contrast::run(&mut engine, &mut workers, &speaker, options, paths, lists, out) { Ok(told) => println!("{told}"), Err(error) => stop(&error) }
+        return;
+    }
+
     let settings = speaker.settings;
     let seed = options.seed.unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos() as u64));
     if let Some(path) = &options.bench {
@@ -1240,7 +1370,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
                 stop(&format!("--bench prompt has {} tokens, context is {}", tokens.len(), options.context));
             }
             let (events, heard) = events(options.most);
-            let _ = jobs_tx.send(Work::Answer(Job::new(tokens, settings, seed, options.most, Vec::new(), events)));
+            let _ = jobs_tx.send(Work::Answer(Job { setting: speaker.dials.present(), ..Job::new(tokens, settings, seed, options.most, Vec::new(), events) }));
             heard_all.push(heard);
             sent += 1;
         }
@@ -1325,7 +1455,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
         // A prompt with the same start as the saved text goes on from there.
         if let Some(path) = &talker.options.prompt_cache {
             if std::path::Path::new(path).exists() {
-                if let Err(reason) = talker.texts(TextsAsk::LoadFile { path: path.clone() }) { eprintln!("{path} isn't used: {reason}"); }
+                if let Err(reason) = talker.texts(TextsAsk::LoadFile { path: path.clone(), setting: talker.speaker.dials.present() }) { eprintln!("{path} isn't used: {reason}"); }
             }
         }
         match talker.answer(tokens, seen, constraint, tool_specs, seed) {
@@ -1417,8 +1547,12 @@ impl Talker {
         nudges.last_n = self.extra.penalty_last_n;
         let limits = Limits::new(&self.speaker, Wanted { endless: options.endless, ..Wanted::default() }, thinking, options.raw);
         let ends = if options.endless { Vec::new() } else { self.speaker.ends.clone() };
-        let _ = self.jobs.send(Work::Answer(Job { wishes: Wishes { reuses: options.chats || options.prompt_cache.is_some(), ..Wishes::default() }, constraint, nudges, limits, extra: self.extra.clone(), tells: true, seen, ..Job::new(tokens, self.settings, seed, most, ends, events) }));
-        let mut output = Output::new(&self.speaker, options.stops.clone(), thinking, !options.raw, tools, true, "cli");
+        let retries = if options.raw { Vec::new() } else { serve::retries(&self.speaker, &self.speaker.refusals.now(), &self.speaker.dials.now())? };
+        let _ = self.jobs.send(Work::Answer(Job { when_refused: WhenRefused::new(&self.speaker, retries), wishes: Wishes { reuses: options.chats || options.prompt_cache.is_some(), ..Wishes::default() }, setting: self.speaker.dials.present(), constraint, nudges, limits, extra: self.extra.clone(), tells: true, seen, ..Job::new(tokens, self.settings, seed, most, ends, events) }));
+        let new_output = || Output::new(&self.speaker, options.stops.clone(), thinking, !options.raw, tools.clone(), true, "cli");
+        let mut output = new_output();
+        let blank = figures;
+        let mut refuses = false;
         let (mut thoughts, mut text) = (String::new(), String::new());
         let mut screen = Screen::new();
         loop {
@@ -1444,12 +1578,21 @@ impl Talker {
                     continue;
                 }
                 Some(Event::Scored(_)) => continue,
+                Some(Event::Again(name)) => {
+                    (output, figures) = (new_output(), blank);
+                    thoughts.clear();
+                    text.clear();
+                    screen.show(true, &format!("\n(this answer began as a refusal, so it is written again with {name})\n"));
+                    begun = Instant::now();
+                    continue;
+                }
                 Some(Event::Token(token, _)) => {
                     (figures.written, figures.writing) = (figures.written + 1, begun.elapsed().as_secs_f64());
                     if output.is_thinking() && token != self.speaker.closes { (figures.thoughts, figures.thinking) = (figures.thoughts + 1, figures.writing); }
                     (output.push(token), None)
                 }
                 Some(Event::End(end, own)) => {
+                    refuses = own.refuses;
                     figures = Figures {
                         known: own.known, read: own.read, written: own.written, reading: own.reading, writing: own.writing, drafted: own.drafted, accepted: own.accepted,
                         hits: own.hits, usual_hits: own.usual_hits, swapped: own.swapped, ..figures
@@ -1477,6 +1620,7 @@ impl Talker {
             }
             if end.is_some() || output.stopped.is_some() {
                 screen.end();
+                if refuses { eprintln!("{}", talk::STILL); }
                 if end == Some(End::Full) { eprintln!("(stopped after the most tokens, see -n)"); }
                 return Ok((thoughts, text, figures));
             }
@@ -1611,6 +1755,27 @@ impl Partner for Local {
             }
         }
         Ok(())
+    }
+
+    #[unconfined]
+    fn dial(&mut self, kind: Kind, change: Option<(Option<&str>, f32)>) -> Result<Vec<(String, f32)>, String> {
+        let dials = &self.talker.speaker.dials;
+        let mut strengths = dials.now();
+        if let Some((name, strength)) = change {
+            dials.change(&mut strengths, kind, name, strength)?;
+            dials.set(&strengths);
+        }
+        Ok(dials.of(kind).into_iter().map(|at| (dials.all()[at].name.clone(), strengths[at])).collect())
+    }
+
+    #[unconfined]
+    fn when_refused(&mut self, change: Option<&str>) -> Result<String, String> {
+        let speaker = &self.talker.speaker;
+        if let Some(own) = change {
+            if serve::retries(speaker, own, &speaker.dials.now())?.is_empty() && own != "off" { return Err(String::from("the files count like this already")); }
+            speaker.refusals.set(own);
+        }
+        Ok(speaker.refusals.now())
     }
 
     fn system(&mut self, text: Option<&str>) {

@@ -6,8 +6,9 @@ use crate::block::{Attention, CardError, Loader, Mixer, REDO, State};
 use crate::muse_drafter::likeliest;
 use crate::room::{Room, add_scores, first_scores, put_floats, send};
 use crate::scratch::Scratch;
+use crate::weight::Weight;
 use gpu::layers::Kept;
-use gpu::{Buffer, Experts, Matrix, layers};
+use gpu::{Buffer, Experts, layers};
 use math::Rope;
 use sampling::Coming;
 use qwen4::{Config, Files, Sights, plain};
@@ -108,12 +109,12 @@ pub struct Shared<'a> {
 pub struct Drafter {
     token_norm: Buffer,
     hidden_norm: Buffer,
-    join: Matrix,
+    join: Weight,
     before_attention: Mixer,
     attention: Attention,
     before_experts: Mixer,
-    router: Matrix,
-    shared_gate: Matrix,
+    router: Weight,
+    shared_gate: Weight,
     shared: Experts,
     experts: Experts,
     /// Each expert's slot is its number.
@@ -132,6 +133,13 @@ pub struct Drafter {
 }
 
 impl Drafter {
+    /// All matrices here that an adapter can change.
+    pub fn weights<'a>(&'a mut self, out: &mut Vec<&'a mut Weight>) {
+        out.extend([&mut self.join, &mut self.router, &mut self.shared_gate]);
+        for mixer in [&mut self.before_attention, &mut self.before_experts, &mut self.last] { mixer.weights(out); }
+        self.attention.weights(out);
+    }
+
     #[unconfined]
     pub fn load(files: &Files, config: &Config, device: i32, batch: usize, context: usize, kept: [Kept; 2]) -> Result<Drafter, CardError> {
         let number = config.blocks;
@@ -292,7 +300,7 @@ impl Drafter {
     /// are right. Nothing if it hasn't seen the text.
     #[unconfined]
     pub fn guess(
-        &mut self, past: &mut Past, with: &mut Shared, output: &Matrix, scores: &mut Buffer, vocabulary: usize, last: u32, tokens: usize, most: usize,
+        &mut self, past: &mut Past, with: &mut Shared, output: &Weight, scores: &mut Buffer, vocabulary: usize, last: u32, tokens: usize, most: usize,
         out: &mut Vec<u32>, chances: &mut Vec<f32>,
     ) -> Result<(), CardError> {
         if past.broken || past.rows == 0 || past.next - 1 + past.rows != tokens { return Ok(()); }

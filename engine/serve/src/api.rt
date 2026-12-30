@@ -10,11 +10,13 @@ use grammar::{CompileError, Grammar, Target as GrammarTarget};
 use json::Value;
 use std::sync::Arc;
 use reuse::{Salt, Wishes};
+use steer::Setting;
 use sampling::{Extra, Nudges, Settings};
 use crate::run::TextsAsk;
 use crate::limits::Wanted;
 use crate::responses::{as_chat, keeps, repeated};
 use crate::stored::{Keeps, Store};
+use crate::refusals::Retry;
 use crate::wishes::{check_continue, extra, keeps_thoughts, settings, unknown, wanted};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,9 +113,12 @@ pub fn texts_ask(action: &str, body: &[u8], speaker: &Speaker) -> Result<TextsAs
         "save" => {
             let form = if field(body, "messages").is_some() { Some(Form::Chat) } else if field(body, "prompt").is_some() { Some(Form::Completion) } else { None };
             let tokens = match form { Some(form) => Some(prompt(form, body, speaker)?.texts.swap_remove(0)), None => None };
-            Ok(TextsAsk::Save { name: name()?, salt: salt(body)?, tokens })
+            Ok(TextsAsk::Save { name: name()?, salt: salt(body)?.under(speaker.dials.present().mark), tokens })
         }
-        "restore" => Ok(TextsAsk::Load { name: name()?, wishes: keeping(body)? }),
+        "restore" => {
+            let wishes = keeping(body)?;
+            Ok(TextsAsk::Load { name: name()?, wishes: Wishes { salt: wishes.salt.under(speaker.dials.present().mark), ..wishes } })
+        }
         "erase" => Ok(TextsAsk::Empty { disk: truth(body, "disk")? }),
         _ => Err(String::from("`action` has to be save, restore or erase")),
     }
@@ -177,6 +182,10 @@ pub struct Ask {
     pub counts: bool,
     /// What is asked about texts that are known: whether earlier ones may be used, whose this one is, and how long it stays.
     pub wishes: Wishes,
+    /// How much the directions and adapters count.
+    pub setting: Setting,
+    /// With what an answer is written again that begins as a refusal.
+    pub when_refused: Vec<Retry>,
     /// Tool schema summaries for declared tools (non-empty enables tool-call output parsing).
     pub tool_specs: Vec<ToolSpec>,
     /// Whether the model may emit multiple tool calls in a single turn.
@@ -1117,6 +1126,13 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker, store: &Store) -> 
     if wanted.endless && shape.is_some() { return Err(String::from("`ignore_eos` doesn't go with a fixed shape, which has an end")); }
     let parts = strings(body, "response_fields")?;
     if !parts.is_empty() && streams { return Err(String::from("`response_fields` can't choose the parts of a stream")); }
+    let setting = crate::wishes::setting(body, speaker)?;
+    let when_refused = crate::wishes::when_refused(body, speaker, &setting)?;
+    if field(body, "when_refused").is_some() && !when_refused.is_empty() && (continues || scored.is_some()) {
+        return Err(String::from("`when_refused` doesn't go with an answer that is continued, and not with `prompt_logprobs`"));
+    }
+    // Such an answer has begun already, and a text of the older form is none.
+    let when_refused = if continues || scored.is_some() || form == Form::Completion { Vec::new() } else { when_refused };
     Ok(Ask {
         form,
         repeats,
@@ -1152,6 +1168,8 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker, store: &Store) -> 
         parts,
         keeps_stop: truth(body, "include_stop_str_in_output")?,
         wishes: keeping(body)?,
+        setting,
+        when_refused,
         tool_specs,
         allow_parallel,
         tool_choice,

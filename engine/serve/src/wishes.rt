@@ -7,10 +7,12 @@ use crate::speaker::Speaker;
 use json::Value;
 use sampling::{Extra, Filter, Settings};
 use std::time::Duration;
+use crate::refusals::{Retry, retries};
+use steer::{Kind, Setting};
 
 /// Fields that are read here, for the forms that have a conversation.
 const ASKED: &str = " messages system tools tool_choice parallel_tool_calls reasoning_effort thinking thinking_token_budget thinking_budget_tokens enable_thinking \
-    preserve_thinking close_thoughts note_repeats chat_template_kwargs thinking_sampling thinking_logprobs \
+    when_refused preserve_thinking close_thoughts note_repeats chat_template_kwargs thinking_sampling thinking_logprobs \
     continue_final_message add_generation_prompt ";
 /// And for all forms.
 const READ: &str = " model n temperature top_k top_p min_p repetition_penalty repeat_penalty presence_penalty frequency_penalty logit_bias logprobs top_logprobs seed stream \
@@ -18,7 +20,7 @@ const READ: &str = " model n temperature top_k top_p min_p repetition_penalty re
     guided_grammar guided_json_object structural_tag structured_outputs ignore_eos min_tokens stop_token_ids include_stop_str_in_output bad_words banned_tokens \
     allowed_token_ids t_max_predict_ms max_time repetition_detection repeat_last_n dry_multiplier dry_base dry_allowed_length dry_penalty_last_n dry_sequence_breakers \
     xtc_probability xtc_threshold typical_p top_n_sigma dynatemp_range dynatemp_exponent adaptive_target adaptive_decay mirostat mirostat_tau mirostat_eta samplers \
-    return_token_ids post_sampling_probs response_fields ";
+    return_token_ids post_sampling_probs response_fields steer lora ";
 /// Only for the two forms of OpenAI that llama.cpp and vLLM extend.
 const OPENAI: &str = " timings_per_token return_progress prompt_logprobs ";
 const OLDER: &str = " prompt echo best_of token_healing ";
@@ -30,8 +32,8 @@ const HARMLESS: &str = " user metadata store service_tier safety_identifier prom
 fn has(list: &str, name: &str) -> bool { list.split_ascii_whitespace().any(|own| own == name) }
 
 /// Known fields that would change an answer and aren't supported, with the number, if there is one, that changes nothing.
-const REFUSED: [(&str, Option<f64>); 19] = [
-    ("functions", None), ("function_call", None), ("suffix", None), ("lora", None), ("n_probs", Some(0.0)), ("top_a", Some(0.0)), ("tfs_z", Some(1.0)), ("length_penalty", Some(1.0)),
+const REFUSED: [(&str, Option<f64>); 18] = [
+    ("functions", None), ("function_call", None), ("suffix", None), ("n_probs", Some(0.0)), ("top_a", Some(0.0)), ("tfs_z", Some(1.0)), ("length_penalty", Some(1.0)),
     ("priority", Some(0.0)), ("n_keep", Some(0.0)), ("n_discard", Some(0.0)), ("min_keep", Some(0.0)), ("n_indent", Some(0.0)), ("guidance_scale", Some(1.0)),
     ("modalities", None), ("audio", None), ("verbosity", None), ("truncate_prompt_tokens", None), ("mcp_servers", None),
 ];
@@ -69,6 +71,52 @@ fn number(value: &Value) -> Option<f64> { value.number().and_then(|digits| std::
 fn reach(body: &Value, name: &str, other: Option<usize>) -> Result<Option<usize>, String> {
     if field(body, name).and_then(number) == Some(-1.0) { return Ok(None); }
     Ok(match whole(body, name).map_err(|_| format!("`{name}` has to be a whole number, or -1 for the whole text"))? { Some(count) => Some(count as usize), None => other })
+}
+
+/// How much each file counts for this answer. What the request doesn't name is as for all.
+#[unconfined]
+pub fn setting(body: &Value, speaker: &Speaker) -> Result<Setting, String> {
+    let mut strengths = match field(body, "steer") { Some(own) => steered(own, speaker).map_err(|error| format!("`steer`: {error}"))?, None => speaker.dials.now() };
+    // As in llama.cpp, an empty list is as none.
+    if let Some(own) = field(body, "lora").filter(|own| own.list().is_none_or(|all| !all.is_empty())) { adapted(own, speaker, &mut strengths).map_err(|error| format!("`lora`: {error}"))?; }
+    Ok(speaker.dials.setting(strengths))
+}
+
+/// With what the answer is written again if it refuses. `setting` is how the files count for it at first, and what the request doesn't say is as for all.
+pub fn when_refused(body: &Value, speaker: &Speaker, setting: &Setting) -> Result<Vec<Retry>, String> {
+    match field(body, "when_refused") {
+        None => retries(speaker, &speaker.refusals.now(), &setting.strengths),
+        Some(own) => {
+            let own = string(own).ok_or("`when_refused` has to be a text such as steer:1, or off")?;
+            retries(speaker, &own, &setting.strengths).map_err(|error| format!("`when_refused`: {error}"))
+        }
+    }
+}
+
+/// How much adapters count, in llama.cpp's form: `[{"id": 0, "scale": 0.5}]`. Those that aren't in the list are off, and so is one without a scale.
+pub fn adapted(own: &Value, speaker: &Speaker, strengths: &mut [f32]) -> Result<(), String> {
+    let ids = speaker.dials.of(Kind::Adapter);
+    let all = own.list().ok_or("it has to be a list such as [{\"id\": 0, \"scale\": 0.5}]")?;
+    for &at in &ids { strengths[at] = 0.0; }
+    for one in all {
+        let id = field(one, "id").and_then(number).filter(|id| *id >= 0.0 && id.fract() == 0.0).ok_or("each adapter needs its `id`, a whole number")?;
+        // llama.cpp leaves an unknown one out without a word.
+        let &at = ids.get(id as usize).ok_or_else(|| if ids.is_empty() { String::from("the program was started without an adapter") } else { format!("there is no adapter {id}, only 0 to {}", ids.len() - 1) })?;
+        let scale = match field(one, "scale") { None => 0.0, Some(own) => number(own).ok_or("`scale` has to be a number")? as f32 };
+        if !steer::is_strength(scale) { return Err(String::from("a scale is a number from -1000 to 1000")); }
+        strengths[at] = scale;
+    }
+    Ok(())
+}
+
+/// Strengths of directions, as a request has them: a number for all, or an object with names and numbers.
+pub fn steered(own: &Value, speaker: &Speaker) -> Result<Vec<f32>, String> {
+    let mut strengths = speaker.dials.now();
+    let one = |value: &Value| number(value).map(|own| own as f32).ok_or_else(|| String::from("it has to be a number, or an object with the names of directions and numbers"));
+    if let Value::Object(all) = own {
+        for (name, value) in all { speaker.dials.change(&mut strengths, Kind::Steer, Some(&String::from_utf8_lossy(name)), one(value)?)?; }
+    } else { speaker.dials.change(&mut strengths, Kind::Steer, None, one(own)?)?; }
+    Ok(strengths)
 }
 
 /// The five usual settings.
