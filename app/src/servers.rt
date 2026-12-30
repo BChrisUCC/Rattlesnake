@@ -1,5 +1,6 @@
 //! The servers of this program that run on this computer: `status`, `stop` and `logs`. Each server leaves a small file with its number and address.
 
+use crate::bar::gb;
 use aids::{Server, at, count_at, float_at, text_at};
 use figures::{grouped, seconds};
 use json::Value;
@@ -47,6 +48,84 @@ pub fn note(host: &str, port: u16, model: &str, log: Option<&str>) {
         .and_then(|()| std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new))
         .and_then(|mut file| file.write_all(text.as_bytes())).and_then(|()| std::fs::rename(&new, &path));
     if let Err(error) = done { watch::warn(&format!("`status` and `stop` won't find this server, since {folder} can't be written: {error}")); }
+}
+
+/// How far the loading of a model is, as another start of this program reads it.
+pub struct Far {
+    pub model: String,
+    pub done: u64,
+    pub all: u64,
+    pub speed: Option<f64>,
+    pub left: Option<f64>,
+    pub blocks: (u64, u64),
+}
+
+impl Far {
+    pub fn share(&self) -> f64 { if self.all > 0 { self.done as f64 / self.all as f64 } else { 1.0 } }
+
+    /// What stands behind a bar, the least important last.
+    pub fn facts(&self) -> Vec<(u8, String)> {
+        let mut out = vec![(1, format!("{} of {} GB", gb(self.done), gb(self.all)))];
+        if self.blocks.1 > 0 { out.push((3, format!("{} of {} blocks", self.blocks.0, self.blocks.1))); }
+        if let Some(own) = self.left.filter(|_| self.done < self.all) { out.push((2, look::left(own))); }
+        out
+    }
+}
+
+/// Leaves a file with how far this program's model is. The server's port answers nobody until it is there, and whoever asks earlier has to wait
+/// in its line, so this is the way that disturbs nothing.
+#[unconfined]
+pub fn note_loading(own: &crate::loading::State) {
+    let Some(folder) = folder() else { return };
+    let process = std::process::id();
+    let Some(begun) = watch::others::begun(process as i32) else { return };
+    let number = |own: Option<f64>| own.map_or(String::from("null"), |own| format!("{own:.1}"));
+    let blocks = own.seen.blocks.iter().fold((0, 0), |sum, own| (sum.0 + own.1, sum.1 + own.2));
+    let text = format!(
+        "{{\"process\":{process},\"begun\":{begun},\"computer\":{},\"model\":{},\"done\":{},\"all\":{},\"speed\":{},\"left\":{},\"placed\":{},\"blocks\":{}}}\n",
+        quoted(&this_start()), quoted(&own.title), own.done, own.all, number(own.speed), number(own.left), blocks.0, blocks.1,
+    );
+    let (path, new) = (format!("{folder}/{process}.loading"), format!("{folder}/{process}.loading-new"));
+    // Nothing depends on it, so an error isn't told.
+    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder)
+        .and_then(|()| std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new))
+        .and_then(|mut file| file.write_all(text.as_bytes())).and_then(|()| std::fs::rename(&new, &path));
+}
+
+#[unconfined]
+pub fn forget_loading() { if let Some(folder) = folder() { let _ = std::fs::remove_file(format!("{folder}/{}.loading", std::process::id())); } }
+
+/// How far a model is that is loaded now: that of a program by its number, or the one with this name, or the only one. Files of programs that ended
+/// in the middle of it are taken away.
+#[unconfined]
+pub fn far(process: Option<i32>, name: &str) -> Option<Far> {
+    let mut found = Vec::new();
+    for file in folder().and_then(|own| std::fs::read_dir(&own).ok())?.flatten() {
+        let path = file.path().display().to_string();
+        if !path.ends_with(".loading") { continue; }
+        let own = std::fs::read(&path).ok().and_then(|own| json::parse(&own));
+        let number = own.as_ref().and_then(|own| i32::try_from(count_at(own, &["process"])?).ok());
+        let is_there = own.as_ref().is_some_and(|own| text_at(own, &["computer"]).is_some_and(|own| own == this_start()) && number.is_some_and(|number| watch::others::begun(number) == count_at(own, &["begun"])));
+        let Some(own) = own.filter(|_| is_there) else { let _ = std::fs::remove_file(&path); continue };
+        let count = |name: &str| count_at(&own, &[name]).unwrap_or(0);
+        if process.is_some() && process != number { continue; }
+        found.push(Far { model: text_at(&own, &["model"]).unwrap_or_default(), done: count("done"), all: count("all"), speed: float_at(&own, &["speed"]), left: float_at(&own, &["left"]), blocks: (count("placed"), count("blocks")) });
+    }
+    let at = if found.len() == 1 { 0 } else { found.iter().position(|own| own.model == name)? };
+    Some(found.swap_remove(at))
+}
+
+/// Waits until the server at this address of this computer has loaded its model, and shows how far that is.
+#[unconfined]
+pub fn await_loaded(address: &str) {
+    let port = address.rsplit(':').next().and_then(|own| own.parse::<u64>().ok());
+    let Some(own) = all().into_iter().find(|own| Some(own.port) == port) else { return };
+    let since = Instant::now();
+    while let Some(far) = far(Some(own.process), &own.model) {
+        crate::bar::show(&format!("Loading {}", far.model), Some((far.share(), 0.0)), since.elapsed().as_secs_f64(), &far.facts());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    watch::live::clear();
 }
 
 /// Takes the file of this server away again, unless another server has it by now.
@@ -98,8 +177,6 @@ fn meant(word: Option<&str>, what: &str) -> Result<Running, String> {
     }
 }
 
-fn gb(bytes: u64) -> String { format!("{:.1}", bytes as f64 / 1e9) }
-
 /// What a server tells about itself, in lines for people.
 fn told(own: &Running, numbers: &Value) -> String {
     let count = |path: &[&str]| count_at(numbers, path).unwrap_or(0);
@@ -143,8 +220,9 @@ fn status(words: &[&str]) -> Result<String, String> {
     let mut out = Vec::new();
     for own in &wanted {
         let key = std::env::var("RATTLENODE_API_KEY").ok().filter(|key| !key.is_empty());
-        let answer = Server::at(&own.address, key).and_then(|server| server.ask("/numbers", None, Duration::from_secs(5)));
         // The port is taken before the model is loaded, and nobody answers there until then.
+        let loading = far(Some(own.process), &own.model);
+        let answer = if loading.is_some() { Err(String::new()) } else { Server::at(&own.address, key).and_then(|server| server.ask("/numbers", None, Duration::from_secs(5))) };
         let (state, numbers) = match answer {
             Ok((200, numbers)) => ("ready", Some(numbers)),
             Ok((401, _)) => ("needs its key, in RATTLENODE_API_KEY", None),
@@ -159,7 +237,10 @@ fn status(words: &[&str]) -> Result<String, String> {
                 own.log.as_ref().map_or(String::from("null"), |own| quoted(own)), numbers.is_some(), if text.is_empty() { String::from("null") } else { String::from_utf8_lossy(&text).into_owned() },
             ));
         } else {
-            out.push(match &numbers { Some(numbers) => told(own, numbers), None => format!("{}   {state}\n  {:<17}http://{}/v1\n", own.model, "Address for apps", own.address) });
+            out.push(match &numbers { Some(numbers) => told(own, numbers), None => {
+                let state = loading.map_or(String::from(state), |far| format!("is loading, {:.0}%: {}", (far.share() * 100.0).floor(), far.facts().into_iter().map(|own| own.1).collect::<Vec<String>>().join(", ")));
+                format!("{}   {state}\n  {:<17}http://{}/v1\n", own.model, "Address for apps", own.address)
+            } });
         }
     }
     Ok(if is_json { format!("[{}]", out.join(",")) } else { String::from(out.join("\n").trim_end()) })
@@ -170,15 +251,21 @@ fn stop(words: &[&str]) -> Result<String, String> {
     let own = match words { [] => meant(None, "stop")?, [own] if !own.starts_with('-') => meant(Some(own), "stop")?, _ => return Err(String::from("`stop` takes a port or a model")) };
     if !watch::others::end(own.process, own.begun) { return Err(format!("{} on port {} couldn't be asked to end. It may just have ended", own.model, own.port)); }
     let since = Instant::now();
-    let mut is_told = false;
+    let mut is_told = watch::terminal::is_live();
+    let mut wait = if is_told { Some(crate::bar::Wait::begin(&format!("Ending {}", own.model))) } else { None };
     while watch::others::begun(own.process) == Some(own.begun) {
+        if let Some(wait) = wait.as_mut().filter(|_| since.elapsed() > Duration::from_secs(2)) { wait.say("It finishes an answer or stores its chats"); }
         if since.elapsed() > Duration::from_secs(2) && !is_told {
             is_told = true;
             eprintln!("It still finishes an answer or stores its chats. This can take half a minute.");
         }
-        if since.elapsed() > Duration::from_secs(90) { return Err(format!("{} on port {} still runs after 90 s, as program {}", own.model, own.port, own.process)); }
+        if since.elapsed() > Duration::from_secs(90) {
+            if let Some(wait) = wait.take() { wait.end(); }
+            return Err(format!("{} on port {} still runs after 90 s, as program {}", own.model, own.port, own.process));
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
+    if let Some(wait) = wait.take() { wait.end(); }
     let _ = std::fs::remove_file(&own.path);
     Ok(format!("{} on port {} is stopped, and the cards are free of it", own.model, own.port))
 }

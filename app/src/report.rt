@@ -1,0 +1,71 @@
+//! Reports on standard output for a person: with colors, bars and aligned columns. Programs and files get the plain texts from where these come from.
+
+use crate::bar::Wait;
+use look::{Line, Paint};
+use watch::live::write;
+use watch::terminal::{is_live, is_report, out_style, size};
+
+/// The columns that a line may have.
+pub fn columns() -> usize { size().0.saturating_sub(1).max(20) }
+
+/// Lines as they go to standard output.
+#[unconfined]
+pub fn text(lines: &[Line]) -> String {
+    let style = out_style();
+    lines.iter().map(|own| own.shown(style) + "\n").collect()
+}
+
+#[unconfined]
+pub fn print(line: &Line) { write(&(line.shown(out_style()) + "\n"), true); }
+
+/// A mark that says how something went, with its color.
+pub fn mark(own: &str) -> Line { match own { "ok" => Line::of(Paint::Good, "✓ "), "note" => Line::of(Paint::Warn, "! "), _ => Line::of(Paint::Bad, "✗ ") } }
+
+/// A text behind a sign, in as many rows as it needs, which all begin below each other.
+pub fn wrapped(sign: Line, text: &str, columns: usize) -> Vec<Line> {
+    let (indent, mut out, mut row) = (sign.wide(), Vec::new(), sign);
+    let mut has_word = false;
+    for word in text.split(' ') {
+        if has_word && row.wide() + 1 + look::wide(word) > columns {
+            out.push(std::mem::replace(&mut row, Line::of(Paint::Plain, &" ".repeat(indent))));
+            has_word = false;
+        }
+        if has_word { row.push(Paint::Plain, " "); }
+        row.push(Paint::Plain, word);
+        has_word = true;
+    }
+    out.push(row);
+    out
+}
+
+/// `doctor`: each check as it is done, and what is looked at now.
+#[unconfined]
+pub fn doctor(model: Option<&str>) -> bool {
+    let wait = if is_live() { Some(Wait::begin("Looking at the graphics cards")) } else { None };
+    let (mut notes, mut bad) = (0, 0);
+    let is_good = aids::examine(model, &mut |what| if let Some(own) = &wait { own.say(&format!("Looking at {what}")); }, &mut |kind, text| {
+        notes += (kind == "note") as usize;
+        bad += (kind == "bad") as usize;
+        for line in wrapped(mark(kind), text, columns()) { print(&line); }
+    });
+    if let Some(own) = wait { own.end(); }
+    let count = |own: usize, one: &str, more: &str| if own == 1 { format!("1 {one}") } else { format!("{own} {more}") };
+    print(&if !is_good { Line::of(Paint::Bad, &format!("\nNot ready: {}", count(bad, "thing has to be repaired", "things have to be repaired"))) }
+        else if notes > 0 { Line::of(Paint::Good, "\nReady").then(Paint::Plain, &format!(", with {} above", count(notes, "note", "notes"))) } else { Line::of(Paint::Good, "\nReady") });
+    is_good
+}
+
+/// The steps of `setup --check`, with what is waited for.
+#[unconfined]
+pub fn trial(tool: &str, server: &aids::Server, model: &str, named: Option<&str>) -> Result<(), String> {
+    const STEPS: [&str; 5] = ["1. finding the model", "2. a question", "3. a tool call", "4. a stream", ""];
+    let wait = if is_live() { Some(Wait::begin(STEPS[0])) } else { None };
+    let mut step = 0;
+    let done = aids::trial(tool, server, model, named, &mut |line| {
+        if is_report() { print(&mark("ok").then(Paint::Plain, line)); } else { write(&format!("{line}\n"), true); }
+        step = (step + 1).min(STEPS.len() - 1);
+        if let Some(own) = &wait { own.say(STEPS[step]); }
+    });
+    if let Some(own) = wait { own.end(); }
+    done
+}

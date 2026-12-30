@@ -1,0 +1,74 @@
+#![dialect(Rust)]
+//! Bars. A share of what is counted, and never more than that.
+
+use crate::{Line, Paint};
+
+const EIGHTHS: [char; 7] = ['▏', '▎', '▍', '▌', '▋', '▊', '▉'];
+
+/// How bright a soft light is at a cell, which wanders over the done part every two seconds and a half.
+fn shine(cell: usize, done: usize, time: Option<f64>) -> u8 {
+    let Some(time) = time.filter(|own| own.is_finite() && *own >= 0.0) else { return 0 };
+    let middle = (time / 2.5).fract() * (done as f64 + 12.0) - 6.0;
+    let far = (cell as f64 - middle).abs() / 5.0;
+    if far >= 1.0 { 0 } else { ((1.0 - far) * 255.0) as u8 }
+}
+
+fn place(cell: usize, wide: usize) -> u8 { (cell * 255 / wide.max(1)).min(255) as u8 }
+
+fn part(share: f64, wide: usize, by: usize) -> usize { if share.is_nan() { 0 } else { ((share.clamp(0.0, 1.0) * (wide * by) as f64) as usize).min(wide * by) } }
+
+/// A large bar of so many cells, in steps of an eighth of a cell. With a `time`, a light wanders over it, as a sign that work goes on.
+pub fn bar(share: f64, wide: usize, time: Option<f64>) -> Line {
+    let done = part(share, wide, 8);
+    let mut out = Line::new();
+    for cell in 0..wide {
+        let own = done.saturating_sub(8 * cell).min(8);
+        let letter = match own { 0 => '░', 8 => '█', _ => EIGHTHS[own - 1] };
+        let paint = if own == 0 { Paint::Pale } else { Paint::Done(place(cell, wide), shine(cell, done / 8, time)) };
+        out.push(paint, letter.encode_utf8(&mut [0; 4]));
+    }
+    out
+}
+
+/// A bar as thin as a line, for a line that also has text. `known` of the `share` was there already.
+pub fn thin(share: f64, known: f64, wide: usize) -> Line {
+    let (done, known) = (part(share, wide, 2), part(known, wide, 1));
+    let mut out = Line::new();
+    for cell in 0..wide {
+        let letter = if 2 * cell + 1 < done { "━" } else if 2 * cell < done { "╸" } else { "─" };
+        out.push(if letter == "─" { Paint::Pale } else if cell < known { Paint::Known } else { Paint::Done(place(cell, wide), 0) }, letter);
+    }
+    out
+}
+
+/// A bar for what has no known end: a piece that goes to and fro.
+pub fn moving(time: f64, wide: usize) -> Line {
+    let long = (wide / 4).max(1).min(wide);
+    let way = wide - long;
+    let step = (time.max(0.0) * 10.0) as usize % (2 * way).max(1);
+    let from = if step > way { 2 * way - step } else { step };
+    let mut out = Line::new();
+    for cell in 0..wide {
+        let is_piece = cell >= from && cell < from + long;
+        out.push(if is_piece { Paint::Done(place(cell, wide), 0) } else { Paint::Pale }, if is_piece { "━" } else { "─" });
+    }
+    out
+}
+
+/// The signs of the parts, so that they can be told apart without colors.
+pub const SIGNS: [&str; 6] = ["█", "▓", "▒", "▆", "▄", "▂"];
+
+/// Several parts of one whole beside each other, each with its own color and sign, and the rest as an empty track.
+pub fn stacked(parts: &[u64], whole: u64, wide: usize) -> Line {
+    let mut out = Line::new();
+    let (mut sum, mut at) = (0u64, 0);
+    for (number, own) in parts.iter().enumerate() {
+        sum = sum.saturating_add(*own);
+        // Rounded from the sum, so that the parts together are as long as they should be.
+        let end = if whole == 0 { 0 } else { ((sum.min(whole) as u128 * wide as u128 + whole as u128 / 2) / whole as u128) as usize };
+        out.push(Paint::Part(number.min(5) as u8), &SIGNS[number.min(5)].repeat(end.saturating_sub(at)));
+        at = end.max(at);
+    }
+    out.push(Paint::Pale, &"░".repeat(wide.saturating_sub(at)));
+    out
+}

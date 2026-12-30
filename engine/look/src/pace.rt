@@ -1,0 +1,82 @@
+#![dialect(Rust)]
+//! How fast something goes, and how long it still takes. Both are estimates from what was counted.
+
+/// The seconds after which an older speed has little weight, and those before any time is told.
+const MEMORY: f64 = 3.0;
+const FIRST: f64 = 2.0;
+
+/// The speed, as a mean in which the last seconds count most.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Pace {
+    begun: Option<f64>,
+    last: (f64, f64),
+    sum: f64,
+    weight: f64,
+    /// When the time left was told last, and what it was then.
+    told: Option<(f64, f64)>,
+}
+
+impl Pace {
+    /// So much was done at this time.
+    pub fn note(&mut self, time: f64, done: f64) {
+        if self.begun.is_none() {
+            (self.begun, self.last) = (Some(time), (time, done));
+            return;
+        }
+        let since = time - self.last.0;
+        if since < 0.25 || done < self.last.1 { return; }
+        let part = 1.0 - (-since / MEMORY).exp();
+        self.sum = self.sum * (1.0 - part) + (done - self.last.1) / since * part;
+        self.weight = self.weight * (1.0 - part) + part;
+        self.last = (time, done);
+    }
+
+    pub fn speed(&self) -> Option<f64> { if self.weight > 0.0 && self.sum > 0.0 { Some(self.sum / self.weight) } else { None } }
+
+    /// The seconds that so much more takes. Not in the first moments, and changed only once a second.
+    pub fn left(&mut self, time: f64, rest: f64) -> Option<f64> {
+        if time - self.begun? < FIRST { return None; }
+        if let Some((at, own)) = self.told.filter(|own| time - own.0 < 1.0 && time >= own.0) { return Some((own - (time - at)).max(0.0)); }
+        let own = rest.max(0.0) / self.speed()?;
+        self.told = Some((time, own));
+        Some(own)
+    }
+}
+
+/// The time left in words, in whole seconds, and in steps of five once it is more than a minute.
+pub fn left(own: f64) -> String {
+    let own = if own >= 60.0 { ((own / 5.0).round() * 5.0) as u64 } else { own.max(0.0).ceil() as u64 };
+    if own < 90 { format!("{own} s left") } else if own < 5400 { format!("{} min {} s left", own / 60, own % 60) } else { format!("{} h {} min left", own / 3600, own % 3600 / 60) }
+}
+
+/// How far something is that is only counted in large steps: between two of them it goes on at the measured speed, but never past the end of the
+/// running step, and never back.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Reach {
+    done: f64,
+    at: f64,
+    step: f64,
+    speed: f64,
+    shown: f64,
+}
+
+impl Reach {
+    /// `done` was reached at `time`. `known` of it took no time.
+    pub fn note(&mut self, time: f64, done: f64, known: f64) {
+        let before = self.done.max(known);
+        if done > before && time > self.at {
+            self.speed = (done - before) / (time - self.at);
+            self.step = done - before;
+        }
+        (self.done, self.at) = (done.max(self.done), time);
+    }
+
+    /// The estimate for a time after the last step.
+    pub fn at(&mut self, time: f64, all: f64) -> f64 {
+        let ahead = (self.speed * (time - self.at).max(0.0)).min(self.step * 0.98);
+        self.shown = self.shown.max((self.done + ahead).min(all));
+        self.shown
+    }
+
+    pub fn speed(&self) -> f64 { self.speed }
+}

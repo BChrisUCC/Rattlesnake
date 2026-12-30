@@ -1,7 +1,9 @@
 #![dialect(Rust)]
-//! The terminal for the line editor of a chat. However the program ends, the part in C gives the terminal back as it was.
+//! The terminal: its keys, its size, and what it can show. However the program ends, the part in C gives the terminal back as it was.
 
+use look::{Depth, Style};
 use std::io::IsTerminal;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 mod shim {
     unsafe extern "C" {
@@ -12,6 +14,9 @@ mod shim {
         pub safe fn terminal_size() -> u32;
         pub safe fn terminal_answers(is_on: u32) -> u32;
         pub safe fn terminal_stops() -> u32;
+        pub safe fn terminal_drawn(what: u32) -> u32;
+        pub safe fn terminal_pauses() -> u32;
+        pub safe fn terminal_pause() -> u32;
     }
 }
 
@@ -21,11 +26,59 @@ pub fn can_edit() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal() && std::env::var("TERM").map_or(true, |own| own != "dumb") && shim::terminal_ready() == 0
 }
 
-/// Whether what is written to standard error may be pale and be written over: it goes to a terminal that can do that, and the user wants it.
+/// Whether the user wants neither colors nor anything that is drawn over, see `--plain`.
+static IS_PLAIN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_plain() { IS_PLAIN.store(true, Ordering::Relaxed); }
+
+pub fn is_plain() -> bool { IS_PLAIN.load(Ordering::Relaxed) }
+
 #[unconfined]
-pub fn has_styles() -> bool {
-    std::io::stderr().is_terminal() && std::env::var("TERM").map_or(true, |own| own != "dumb") && std::env::var_os("NO_COLOR").map_or(true, |own| own.is_empty())
+fn can_draw(is_terminal: bool) -> bool { is_terminal && !is_plain() && std::env::var("TERM").map_or(true, |own| own != "dumb") }
+
+/// Whether bars and live rows may be drawn: standard error goes to a terminal that can write over its lines, and the user wants it.
+#[unconfined]
+pub fn is_live() -> bool { can_draw(std::io::stderr().is_terminal()) }
+
+/// How many colors there are, as the terminal says it. `NO_COLOR` takes them away.
+#[unconfined]
+fn depth() -> Depth {
+    if std::env::var_os("NO_COLOR").is_some_and(|own| !own.is_empty()) { return Depth::None; }
+    let has = |name: &str, words: &[&str]| std::env::var(name).is_ok_and(|own| words.iter().any(|word| own.contains(word)));
+    if has("COLORTERM", &["truecolor", "24bit"]) { return Depth::Full; }
+    if has("TERM", &["256", "kitty", "ghostty", "alacritty"]) || std::env::var_os("COLORTERM").is_some() { Depth::Many } else { Depth::Few }
 }
+
+/// Whether the terminal's letters are those of UTF-8, by the first of the three variables that is set.
+#[unconfined]
+fn has_utf8() -> bool {
+    let own = ["LC_ALL", "LC_CTYPE", "LANG"].iter().find_map(|name| std::env::var(name).ok().filter(|own| !own.is_empty())).unwrap_or_default().to_ascii_lowercase();
+    own.contains("utf-8") || own.contains("utf8")
+}
+
+/// How a text on standard error looks.
+#[unconfined]
+pub fn style() -> Style { Style { depth: if is_live() { depth() } else { Depth::None }, is_ascii: !has_utf8() } }
+
+/// The same for standard output, which can go somewhere else.
+#[unconfined]
+pub fn out_style() -> Style { Style { depth: if can_draw(std::io::stdout().is_terminal()) { depth() } else { Depth::None }, is_ascii: !has_utf8() } }
+
+/// Whether a report on standard output is for a person: then it has colors and bars, and else it stays as programs know it.
+#[unconfined]
+pub fn is_report() -> bool { can_draw(std::io::stdout().is_terminal()) }
+
+/// Prepares for the ends that a program can have while something is drawn.
+pub fn ready() -> bool { shim::terminal_ready() == 0 }
+
+/// Notes what is on the screen, so that it can be taken away at any end: rows below the cursor, the second screen, colors.
+pub fn note_drawn(rows: bool, screen: bool, colors: bool) { shim::terminal_drawn(rows as u32 | (screen as u32) << 1 | (colors as u32) << 2); }
+
+/// How often the program was stopped with Ctrl+Z and went on.
+pub fn pauses() -> u32 { shim::terminal_pauses() }
+
+/// Stops the program, as Ctrl+Z does where keys have their usual meaning.
+pub fn pause() { shim::terminal_pause(); }
 
 /// From now on, each key comes as it is pressed. False if Linux refuses.
 pub fn begin() -> bool { shim::terminal_raw() == 0 }

@@ -1,11 +1,16 @@
 //! What the terminal shows while a model is loaded, and where it went. Another reader than a person gets the lines of the log instead.
 
 use cards::Place;
+use crate::bar::gb;
 use figures::seconds;
+use look::{Line, Paint, Pace, SIGNS, fitted, left, stacked};
+use planner::Plan;
+use progress::Seen;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use watch::live::{Painter, tell};
 
 /// The bytes that a program, by its number or as `self`, has read so far, from the drive or from what Linux keeps of it.
 #[unconfined]
@@ -13,38 +18,118 @@ pub fn read_bytes(process: &str) -> u64 {
     std::fs::read_to_string(format!("/proc/{process}/io")).ok().and_then(|own| own.lines().find_map(|line| line.strip_prefix("rchar: ").and_then(|own| own.parse().ok()))).unwrap_or(0)
 }
 
-pub struct Loading {
-    is_over: Arc<AtomicBool>,
-    shows: Option<JoinHandle<()>>,
+/// How far a model is: its bytes, the speed of the last seconds, and the parts that are there.
+#[derive(Clone)]
+pub struct State {
+    pub title: String,
+    pub done: u64,
+    pub all: u64,
+    pub speed: Option<f64>,
+    pub left: Option<f64>,
+    pub time: f64,
+    pub seen: Seen,
 }
 
-fn gb(bytes: u64) -> String { format!("{:.1}", bytes as f64 / 1e9) }
+impl State {
+    /// The rows for a window with so many columns. `names` are those of the cards, by their numbers.
+    pub fn rows(&self, names: &[(i32, String)], columns: usize) -> Vec<Line> {
+        let share = if self.all > 0 { self.done as f64 / self.all as f64 } else { 1.0 };
+        let is_read = self.done >= self.all;
+        let facts = [
+            (0, Line::of(Paint::Strong, &format!("{:>3.0}%", (share.min(1.0) * 100.0).floor()))),
+            (1, Line::of(Paint::Pale, &format!("{} of {} GB", gb(self.done), gb(self.all)))),
+            (3, self.speed.filter(|_| !is_read).map_or(Line::new(), |own| Line::of(Paint::Pale, &format!("{:.1} GB/s", own / 1e9)))),
+            (2, match self.left { _ if is_read => Line::of(Paint::Pale, &format!("all is read, {}", seconds(self.time))), Some(own) => Line::of(Paint::Pale, &left(own)), None => Line::new() }),
+        ];
+        let behind = fitted(&facts, columns.saturating_sub(2 + 12 + 3));
+        let wide = columns.saturating_sub(2 + behind.wide() + 3).clamp(8, 40);
+        let mut out = vec![Line::of(Paint::Strong, &self.title), Line::of(Paint::Plain, "  ").and(&look::bar(share, wide, Some(self.time))).then(Paint::Plain, "   ").and(&behind)];
+        // The parts, as many in a row as there is room for.
+        let mut steps = vec![step(if self.seen.is_planned { Some(true) } else { Some(false) }, "plan")];
+        for (device, done, all) in &self.seen.blocks {
+            let name = if *device < 0 { String::from("processor") } else { names.iter().find(|own| own.0 == *device).map_or(format!("card {device}"), |own| own.1.clone()) };
+            steps.push(step(if done == all { Some(true) } else if *done > 0 { Some(false) } else { None }, &format!("{name}, {done} of {all} blocks")));
+        }
+        if let Some(is_there) = self.seen.drafter { steps.push(step(Some(is_there), "drafter")); }
+        let is_placed = self.seen.is_planned && self.seen.blocks.iter().all(|own| own.1 == own.2) && self.seen.drafter != Some(false);
+        steps.push(step(if is_placed { Some(false) } else { None }, "ready to answer"));
+        let mut row = Line::of(Paint::Plain, "  ");
+        for own in steps {
+            if row.wide() > 2 && row.wide() + own.wide() > columns { out.push(std::mem::replace(&mut row, Line::of(Paint::Plain, "  "))); }
+            row.add(&own);
+            row.push(Paint::Plain, "   ");
+        }
+        out.push(row);
+        out
+    }
+}
+
+/// A part with a sign: done, being done, or still to come.
+fn step(is_done: Option<bool>, name: &str) -> Line {
+    match is_done { Some(true) => Line::of(Paint::Good, "✓ ").then(Paint::Plain, name), Some(false) => Line::of(Paint::Accent, "▸ ").then(Paint::Plain, name), None => Line::of(Paint::Pale, "· ").then(Paint::Pale, name) }
+}
+
+pub struct Loading {
+    state: Arc<Mutex<State>>,
+    painter: Option<Painter>,
+    is_over: Arc<AtomicBool>,
+    notes: Option<JoinHandle<()>>,
+}
+
+/// The names of the cards by CUDA's numbers. The names come from the driver, which can count in another order than CUDA. Then the memory tells
+/// which one is meant.
+#[unconfined]
+pub fn names(cards: &[gpu::Card]) -> Vec<(i32, String)> {
+    let names = serve::cards();
+    cards.iter().filter_map(|card| {
+        let own: Vec<&str> = names.iter().filter(|own| own.state.total.is_some_and(|total| total.abs_diff(card.total) < 1 << 30)).map(|own| own.name.as_str()).collect();
+        if own.len() == 1 { Some((card.device, short(own[0]))) } else { None }
+    }).collect()
+}
+
+/// A card's name without its maker.
+pub fn short(name: &str) -> String { String::from(name.trim_start_matches("NVIDIA ").trim_start_matches("GeForce ")) }
 
 impl Loading {
-    /// Shows how much of so many bytes is read, until `end`.
+    /// Follows how much of so many bytes is read, until `end`. A person sees it if `is_shown`, and with `is_noted` other programs of this one can ask.
     #[unconfined]
-    pub fn begin(title: &str, all: u64) -> Loading {
+    pub fn begin(title: &str, all: u64, names: Vec<(i32, String)>, is_shown: bool, is_noted: bool) -> Loading {
+        let state = Arc::new(Mutex::new(State { title: String::from(title), done: 0, all, speed: None, left: None, time: 0.0, seen: Seen::default() }));
         let is_over = Arc::new(AtomicBool::new(false));
-        let (over, title, before, begun) = (is_over.clone(), String::from(title), read_bytes("self"), Instant::now());
-        let shows = std::thread::Builder::new().spawn(move || {
-            while !over.load(Ordering::SeqCst) {
-                // The rest, such as making room on the cards, isn't counted in bytes.
-                let (done, time) = (read_bytes("self").saturating_sub(before).min(all), begun.elapsed().as_secs_f64());
-                let speed = if done > 0 && time > 0.0 { done as f64 / time } else { 0.0 };
-                let left = if done >= all { format!("   nearly ready   {}", seconds(time)) } else if time > 1.0 && speed > 0.0 { format!("   {:.1} GB/s   {} left", speed / 1e9, seconds((all - done) as f64 / speed)) } else { String::new() };
-                crate::bar::draw(&title, Some(if all > 0 { done as f64 / all as f64 } else { 1.0 }), time, &format!("{} of {} GB{left}", gb(done), gb(all)));
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            crate::bar::clear();
-        }).ok();
-        Loading { is_over, shows }
+        let (before, begun) = (read_bytes("self"), Instant::now());
+        let (over, own) = (is_over.clone(), state.clone());
+        let notes = if !is_shown && !is_noted { None } else {
+            std::thread::Builder::new().spawn(move || {
+                let (mut pace, mut last) = (Pace::default(), -1.0);
+                while !over.load(Ordering::SeqCst) {
+                    let (time, done) = (begun.elapsed().as_secs_f64(), read_bytes("self").saturating_sub(before).min(all));
+                    pace.note(time, done as f64);
+                    let new = {
+                        let mut state = own.lock().unwrap();
+                        (state.done, state.time, state.seen) = (done, time, progress::seen());
+                        (state.speed, state.left) = (pace.speed(), pace.left(time, (all - done) as f64));
+                        state.clone()
+                    };
+                    if is_noted && time - last >= 0.5 { last = time; crate::servers::note_loading(&new); }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if is_noted { crate::servers::forget_loading(); }
+            }).ok()
+        };
+        let own = state.clone();
+        let painter = if is_shown { Some(Painter::begin(Box::new(move |_, columns| { let state = own.lock().unwrap().clone(); state.rows(&names, columns) }))) } else { None };
+        Loading { state, painter, is_over, notes }
     }
 
     #[unconfined]
     pub fn end(&mut self) {
         self.is_over.store(true, Ordering::SeqCst);
-        if let Some(own) = self.shows.take() { let _ = own.join(); }
+        if let Some(own) = self.notes.take() { let _ = own.join(); }
+        if let Some(mut own) = self.painter.take() { own.end(); }
     }
+
+    /// The bytes that were read.
+    pub fn read(&self) -> u64 { self.state.lock().unwrap().done }
 }
 
 /// `blocks 0 to 17`, or several such ranges.
@@ -57,25 +142,40 @@ fn blocks(places: &[Place], device: i32) -> String {
     if all.is_empty() { String::from("nothing of it") } else { format!("blocks {}", all.join(", ")) }
 }
 
-fn row(name: &str, used: u64, total: u64, what: &str) -> String {
-    let full = if total > 0 { (used * 20 / total).min(20) as usize } else { 0 };
-    format!("  {name:<16}{}{}  {:>5} of {:>5} GB   {what}", "█".repeat(full), "░".repeat(20 - full), gb(used), gb(total))
+/// A memory with what is in it: the name, a stacked bar, how much is used, and below it what each part is.
+pub fn memory(name: &str, used: u64, total: u64, parts: &[(&str, u64)], what: &str, columns: usize) -> Vec<Line> {
+    let values: Vec<u64> = parts.iter().map(|own| own.1).collect();
+    let wide = columns.saturating_sub(18 + 3 + 19).clamp(8, 30);
+    let start = Line::of(Paint::Plain, "  ").then(Paint::Plain, &Line::of(Paint::Plain, name).cut(15).text()).filled(18);
+    let first = fitted(&[(0, start.and(&stacked(&values, total, wide))), (0, Line::of(Paint::Strong, &format!("{:>5}", gb(used))).then(Paint::Pale, &format!(" of {:>5} GB", gb(total)))), (1, Line::of(Paint::Pale, what))], columns);
+    let legend: Vec<(u8, Line)> = parts.iter().enumerate().filter(|own| own.1.1 >= 50_000_000)
+        .map(|(at, own)| (at as u8, Line::of(Paint::Part(at.min(5) as u8), SIGNS[at.min(5)]).then(Paint::Pale, &format!(" {} {}", own.0, gb(own.1))))).collect();
+    if legend.is_empty() { return vec![first]; }
+    vec![first, Line::of(Paint::Plain, &" ".repeat(18)).and(&fitted(&legend, columns.saturating_sub(18)))]
 }
 
-/// Where the model went.
+/// Where the model went. `before` is what the cards had free before it. What is used and free comes from the driver, and what the model's parts take
+/// from the plan.
 #[unconfined]
-pub fn show(places: &[Place], experts: bool) {
-    if let Ok(cards) = gpu::cards() {
-        let names = serve::cards();
-        for card in &cards {
-            // The names come from the driver, which can count in another order than CUDA. Then the memory tells which one is meant.
-            let name = names.iter().filter(|own| own.state.total.is_some_and(|total| total.abs_diff(card.total) < 1 << 30)).map(|own| own.name.trim_start_matches("NVIDIA ").trim_start_matches("GeForce ")).collect::<Vec<&str>>();
-            let name = if name.len() == 1 { String::from(name[0]) } else { format!("card {}", card.device) };
-            eprintln!("{}", row(&name.chars().take(15).collect::<String>(), card.total.saturating_sub(card.free), card.total, &blocks(places, card.device)));
-        }
+pub fn show(places: &[Place], plan: Option<&Plan>, before: &[gpu::Card], names: &[(i32, String)]) {
+    let columns = watch::terminal::size().0.saturating_sub(1);
+    let mut devices: Vec<i32> = places.iter().map(|own| own.device).filter(|own| *own >= 0).collect();
+    devices.dedup();
+    for card in gpu::cards().unwrap_or_default() {
+        let used = card.total.saturating_sub(card.free);
+        let others = before.iter().find(|own| own.device == card.device).map_or(0, |own| own.total.saturating_sub(own.free)).min(used);
+        let planned = devices.iter().position(|own| *own == card.device).and_then(|at| plan.and_then(|own| own.on_gpu.get(at)));
+        let parts = match planned {
+            Some([dense, state, experts, scratch]) => vec![("weights", *dense), ("chats", *state), ("experts", *experts), ("computing", *scratch), ("other programs", others)],
+            None => vec![("this model", used - others), ("other programs", others)],
+        };
+        let name = names.iter().find(|own| own.0 == card.device).map_or(format!("card {}", card.device), |own| own.1.clone());
+        for line in memory(&name, used, card.total, &parts, &blocks(places, card.device), columns) { tell(&line); }
     }
     let all = crate::all_memory();
     let own = std::fs::read_to_string("/proc/self/status").ok().and_then(|own| cpu::kib_of(&own, "VmRSS")).unwrap_or(0) << 10;
+    let used = all.saturating_sub(cpu::available_memory().unwrap_or(0)).max(own);
     let on_host = places.is_empty() || places.iter().any(|own| own.device < 0);
-    eprintln!("{}", row("RAM", own, all, if places.is_empty() { "the whole model" } else if on_host { "the other blocks" } else if experts { "the other experts" } else { "what the cards don't need" }));
+    let what = if places.is_empty() { "the whole model" } else if on_host { "the other blocks" } else if plan.is_some() { "the other experts" } else { "what the cards don't need" };
+    for line in memory("RAM", used, all, &[("this program", own), ("other programs", used - own)], what, columns) { tell(&line); }
 }

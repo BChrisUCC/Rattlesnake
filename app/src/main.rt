@@ -5,10 +5,13 @@
 mod config;
 mod connect;
 mod control;
+mod demo;
 mod bar;
 mod loading;
 mod pull;
 mod remote;
+mod report;
+mod screen;
 mod servers;
 mod start;
 mod stats;
@@ -24,7 +27,10 @@ use sampling::{Extra, Nudges, Settings};
 use serve::{Constraint, Disk, Draft, Embeds, Ranks, End, Event, Eyes, Family, Job, Keeping, Limits, Looker, Next, Numbers, Order, Output, Piece, Seen, Speaker, Tower, TextsAsk, ToolSpec, Wanted, Wishes, Work, events, listen, work_with_draft};
 use shards::Files;
 use figures::Figures;
-use talk::{Partner, Screen, Told, talk};
+use look::{Line, Paint};
+use screen::Screen;
+use talk::{Partner, Told, talk};
+use watch::live::tell;
 use watch::terminal::is_stopped;
 use watch::{Level, LogFile};
 use std::io::{IsTerminal, Read, Write};
@@ -663,11 +669,11 @@ fn set_up(words: &[String]) -> Result<String, String> {
         if tool != "claude-code" { return Err(format!("`connect` only writes Claude Code's file. `setup {tool}` shows what to put into the others'")); }
         let server = server?;
         let own = match context { Some(own) => own, None => aids::length(&server, name).map_err(|error| format!("{error}. Start the server first, with `serve qwen4`"))? };
-        aids::trial(tool, &server, model, name, &mut |line| println!("{line}"))?;
+        report::trial(tool, &server, model, name)?;
         return connect::connect(&aids::setup(tool, address, model, has_key, Some(own))?, key.as_deref());
     }
     if checks {
-        aids::trial(tool, &server?, model, name, &mut |line| println!("{line}"))?;
+        report::trial(tool, &server?, model, name)?;
         return Ok(format!("all four steps work, so {tool} can use this server"));
     }
     if context.is_none() {
@@ -699,6 +705,21 @@ fn help(word: &str) -> Result<String, String> {
     Ok(found.into_iter().map(|own| own.as_str()).collect::<Vec<&str>>().join("\n") + "\n")
 }
 
+/// Takes `--plain` out of the words, which every command knows: no colors, no bars, and nothing that is written over. The same can be a setting, or
+/// RATTLESNAKE_PLAIN=1 for programs that start this one. It isn't taken from a question or another text of the user.
+#[unconfined]
+fn plainly(words: Vec<String>) -> Vec<String> {
+    let has = |own: &str| ["1", "yes", "on", "true"].contains(&own);
+    let mut is_plain = std::env::var("RATTLESNAKE_PLAIN").is_ok_and(|own| has(&own)) || config::read().is_ok_and(|own| config::common(&own, "plain").is_some_and(|own| has(&own)));
+    let mut out: Vec<String> = Vec::new();
+    for word in words {
+        let is_text = out.last().is_some_and(|own| ["-p", "--prompt", "--system", "--stop", "-r", "--reverse-prompt"].contains(&own.as_str()));
+        if word == "--plain" && !is_text { is_plain = true; } else { out.push(word); }
+    }
+    if is_plain { watch::terminal::set_plain(); }
+    out
+}
+
 /// The words that can stand first. They need no model in memory, and all but `chat` only print something.
 #[unconfined]
 fn aid(words: &[String]) {
@@ -708,6 +729,12 @@ fn aid(words: &[String]) {
         "doctor" if words.len() <= 2 => {
             // A name as with `serve`, or a file.
             let found = words.get(1).map(|own| config::read().and_then(|settings| start::located(own, &settings, false)));
+            let path = match &found { Some(Ok((path, _))) => Some(path.as_str()), _ => None };
+            if watch::terminal::is_report() {
+                let is_good = report::doctor(path);
+                if let Some(Err(error)) = found { stop(&error) }
+                std::process::exit(if is_good { 0 } else { 1 })
+            }
             let (text, is_good) = aids::doctor(match &found { Some(Ok((path, _))) => Some(path.as_str()), _ => None });
             if let Some(Err(error)) = found { print!("{text}"); stop(&error) }
             print!("{text}");
@@ -727,6 +754,7 @@ fn aid(words: &[String]) {
         }),
         "list" | "ls" | "info" | "show" | "version" => start::tell(words),
         "stats" => stats::command(&words[1..]),
+        "demo" => demo::command(&words[1..]).map(|_| std::process::exit(0)),
         "chat" => remote::chat(&words[1..]).map(|()| std::process::exit(0)),
         "service" => match std::env::current_exe() {
             Ok(program) => aids::service(&program.to_string_lossy(), &words[1..]),
@@ -749,7 +777,8 @@ fn aid(words: &[String]) {
 }
 
 fn main() {
-    let words: Vec<String> = std::env::args().skip(1).collect();
+    let words = plainly(std::env::args().skip(1).collect());
+    progress::set_teller(watch::live::say);
     // Only a model, in a terminal: a talk with it, with the best settings.
     let words = match &words[..] { [flag, model] if (flag == "-m" || flag == "--model") && std::io::IsTerminal::is_terminal(&std::io::stdin()) => vec![String::from("run"), model.clone()], _ => words };
     // Nothing at all, in a terminal: a guided start.
@@ -1093,13 +1122,16 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
         watch::warn("warning: only f32 KV cache is certified for full FP32-reference parity; f16/q8_0 pass the 1% perplexity gate but drift on MoE routing");
     }
     let drafter = if options.draft == "model" { Some(options.draft_model.as_deref().unwrap_or("")) } else { None };
+    let free_before = if options.backend == "cpu" { Vec::new() } else { gpu::cards().unwrap_or_default() };
     // A person sees a bar and a short table, and everybody else the lines of the log.
-    let is_shown = watch::terminal::has_styles() && !options.has_level && (options.log_file.is_none() || options.has_own_log);
-    let mut bar = if is_shown {
+    let is_shown = watch::terminal::is_live() && !options.has_level && (options.log_file.is_none() || options.has_own_log);
+    let names = loading::names(&free_before);
+    let mut bar = if is_shown || options.serves {
         let size: u64 = paths.iter().map(|path| std::fs::metadata(path).map_or(0, |own| own.len())).sum();
         // What stays on the drive isn't read now.
         let left = planned::<E>(options, paths, options.context).ok().and_then(|own| own.1).map_or(0, |plan| plan.disk);
-        Some(loading::Loading::begin(&format!("Loading {}", speaker.name), size.saturating_sub(left)))
+        progress::begin();
+        Some(loading::Loading::begin(&speaker.name, size.saturating_sub(left), names.clone(), is_shown, options.serves))
     } else { None };
     let room = if options.serves { Some(control::Room::now()) } else { None };
     let opened = E::open_drafting(paths, drafter, split_of(options), options.batch, options.context, options.kept, ram);
@@ -1110,9 +1142,9 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     };
     if options.prefer > 0.0 && !engine.prefer_loaded(options.prefer) { watch::warn("--prefer-loaded does nothing with this model"); }
     // Chats that wait to be written take RAM beside those that are kept, but only of what is free now.
-    let small_bar = |title: &str, path: &str| if is_shown { Some(loading::Loading::begin(title, std::fs::metadata(path).map_or(0, |own| own.len()))) } else { None };
+    let small_bar = |title: &str, path: &str| if is_shown { progress::begin(); Some(loading::Loading::begin(title, std::fs::metadata(path).map_or(0, |own| own.len()), Vec::new(), true, false)) } else { None };
     let looker = options.eyes.as_ref().map(|path| {
-        let bar = small_bar("Loading the picture part", path);
+        let bar = small_bar("The part for pictures", path);
         let tower = Tower::open(speaker.family, path);
         if let Some(mut bar) = bar { bar.end(); }
         match tower {
@@ -1121,7 +1153,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
         }
     });
     let beside = |path: &String, ranks: bool| {
-        let bar = small_bar(if ranks { "Loading the reranker" } else { "Loading the model for vectors" }, path);
+        let bar = small_bar(if ranks { "The reranker" } else { "The model for vectors" }, path);
         let opened = embed::Model::open(path, beside_on(options), options.threads);
         if let Some(mut bar) = bar { bar.end(); }
         match opened {
@@ -1148,8 +1180,9 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     let is_loaded = format!("{} loaded in {loading:.1} s, at most {} tokens in a text", speaker.name, options.context);
     if is_shown {
         watch::note(&is_loaded);
-        loading::show(engine.places(), plan.is_some());
-        eprintln!("\n{} is ready after {}. A chat can have {} tokens.", speaker.name, figures::seconds(loading), figures::grouped(options.context));
+        let read = bar.as_ref().map_or(0, |own| own.read());
+        tell(&Line::of(Paint::Good, "✓ ").then(Paint::Strong, &speaker.name).then(Paint::Plain, &format!(" is ready after {}", figures::seconds(loading))).then(Paint::Pale, &format!("   {} GB read, a chat can have {} tokens", bar::gb(read), figures::grouped(options.context))));
+        loading::show(engine.places(), plan.as_ref(), &free_before, &names);
     } else { watch::info(&is_loaded); }
     if let Some(plan) = plan.as_ref().filter(|_| !is_shown) {
         // The plan in bytes. What it calls states is the KV cache and what the recurrent blocks remember.
@@ -1183,7 +1216,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
                 devices.dedup();
                 let beside = |device: i32| if beside_on(options) == Some(device) { options.eyes_room + options.beside_room } else { 0 };
                 let taken: Vec<(i32, u64)> = plan.iter().flat_map(|own| devices.iter().zip(&own.on_gpu)).map(|(&device, own)| (device, own[3].saturating_sub(cards::SPARE + options.spare + beside(device)))).collect();
-                let words: Vec<String> = std::env::args().skip(1).collect();
+                let words: Vec<String> = plainly(std::env::args().skip(1).collect());
                 control::open(control::Way::of(&words), &speaker.name, &control::address(&options.host, port), port, !options.keys.is_empty(), room.without(&taken), ending.clone())
             }
             _ => None,
@@ -1351,11 +1384,16 @@ const ALWAYS_THINKS: &str = "this model always thinks. Use --think low, medium, 
 /// Shows how far the check of a model's weights is: a bar in a terminal, and a line for each tenth elsewhere.
 #[unconfined]
 fn checked_so_far() -> impl FnMut(u64, u64) {
-    let (begun, mut tenth, is_shown) = (Instant::now(), 1, watch::terminal::has_styles());
+    let (begun, mut tenth, is_shown, mut pace) = (Instant::now(), 1, watch::terminal::is_live(), look::Pace::default());
+    let mut drawn = 0.0;
     move |done, all| {
         let (time, gb) = (begun.elapsed().as_secs_f64(), |bytes: u64| bytes as f64 / 1e9);
         if is_shown {
-            if done >= all { bar::clear(); } else { bar::draw("Checking", Some(done as f64 / all.max(1) as f64), time, &format!("{:.1} of {:.1} GB   {} left", gb(done), gb(all), figures::seconds(time * (all - done) as f64 / done.max(1) as f64))); }
+            pace.note(time, done as f64);
+            let mut facts = vec![(1, format!("{:.1} of {:.1} GB", gb(done), gb(all)))];
+            if let Some(own) = pace.speed() { facts.push((3, format!("{:.1} GB/s", own / 1e9))); }
+            if let Some(own) = pace.left(time, (all - done) as f64) { facts.push((2, look::left(own))); }
+            if done >= all { watch::live::clear(); } else if time > drawn + 0.1 { drawn = time; bar::show("Checking", Some((done as f64 / all.max(1) as f64, 0.0)), time, &facts); }
         } else if all >= 1 << 30 && tenth < 10 && done >= all / 10 * tenth {
             eprintln!("checked {:.1} of {:.1} GB", gb(done), gb(all));
             tenth = done / (all / 10).max(1) + 1;
@@ -1420,7 +1458,9 @@ impl Talker {
         let _ = self.jobs.send(Work::Answer(Job { wishes: Wishes { reuses: options.chats || options.prompt_cache.is_some(), ..Wishes::default() }, constraint, nudges, limits, extra: self.extra.clone(), tells: true, seen, ..Job::new(tokens, self.settings, seed, most, ends, events) }));
         let mut output = Output::new(&self.speaker, options.stops.clone(), thinking, !options.raw, tools, true, "cli");
         let (mut thoughts, mut text) = (String::new(), String::new());
-        let mut screen = Screen::new();
+        let mut screen = Screen::new(options.raw);
+        screen.fills(all, options.context);
+        screen.waits(waiting);
         loop {
             // Dropping `heard` ends the writing.
             if is_stopped() {
@@ -1428,12 +1468,12 @@ impl Talker {
                 eprintln!("(stopped)");
                 return Ok((thoughts, text, figures));
             }
-            let event = match heard.next_within(Duration::from_millis(200)) { Next::Event(event) => Some(event), Next::Over => None, Next::Nothing => {
-                screen.waits(waiting, begun.elapsed().as_secs_f64());
-                continue;
-            } };
+            let event = match heard.next_within(Duration::from_millis(200)) { Next::Event(event) => Some(event), Next::Over => None, Next::Nothing => continue };
             let (pieces, end) = match event {
-                None => return Err(String::from("the engine has stopped")),
+                None => {
+                    screen.quiet();
+                    return Err(String::from("the engine has stopped"));
+                }
                 Some(Event::Reading { done, known, seconds }) => {
                     screen.reads(done, known, all, seconds);
                     continue;
@@ -1447,6 +1487,7 @@ impl Talker {
                 Some(Event::Token(token, _)) => {
                     (figures.written, figures.writing) = (figures.written + 1, begun.elapsed().as_secs_f64());
                     if output.is_thinking() && token != self.speaker.closes { (figures.thoughts, figures.thinking) = (figures.thoughts + 1, figures.writing); }
+                    screen.wrote(figures.written, None);
                     (output.push(token), None)
                 }
                 Some(Event::End(end, own)) => {
@@ -1456,7 +1497,10 @@ impl Talker {
                     };
                     (output.finish(), Some(end))
                 }
-                Some(Event::Failed(message)) => return Err(message),
+                Some(Event::Failed(message)) => {
+                    screen.quiet();
+                    return Err(message);
+                }
             };
             for piece in pieces {
                 screen.turn(matches!(piece, Piece::Thought(_)));
@@ -1469,11 +1513,10 @@ impl Talker {
                         screen.show(false, &part);
                         text.push_str(&part);
                     }
-                    Piece::ToolStart { name, .. } => print!("{{\"name\":{},\"arguments\":", serve::quoted(&name)),
-                    Piece::ToolArgsDelta { delta, .. } => print!("{delta}"),
-                    Piece::ToolEnd { .. } => println!("}}"),
+                    Piece::ToolStart { name, .. } => screen.call(&format!("{{\"name\":{},\"arguments\":", serve::quoted(&name))),
+                    Piece::ToolArgsDelta { delta, .. } => screen.call(&delta),
+                    Piece::ToolEnd { .. } => screen.call("}\n"),
                 }
-                let _ = std::io::stdout().flush();
             }
             if end.is_some() || output.stopped.is_some() {
                 screen.end();
