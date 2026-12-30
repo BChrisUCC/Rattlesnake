@@ -124,7 +124,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-27 | First release, stage 1 and first features: license, repairs, models by name, settings file, numbers under each answer, loading screen, web page | **Done**, merged into `main` 2026-12-27, checked with all three models | Qwen4 writes 80.4 to 81.4 tok/s, `main` 77.9 to 81.1 in the same runs |
 | 2026-12-28 | NVFP4, and Tensor Cores for Q6_K experts | **Done**, merged into `main` 2026-12-28 | Muse Glimmer in NVFP4 writes 23.5 tok/s (`UD-Q4_K_XL` 25.2) and passes the accuracy check. A Qwen4 file with Q6_K experts reads about 4% faster |
 | 2026-12-29 | Speed review groups `G1`–`G6` | **Done**, merged locally into `main` (`5d2dfed`, not pushed) | NemoChonk 8k prefill `529.4 → 620.0 tok/s` (+17.1%, TTFT `15.11 → 12.90 s`), Qwen4 8k `851.0 tok/s` (top-1 `99.7190%`), Muse `UD-Q4_K_XL` 8k `279.9 → 291.5 tok/s` (+4.1%), decode `52.4 → 53.7 tok/s`; 9 `RATTLE_*` switches, 95/95 FFI |
-| 2026-12-30 | Directions (`--steer`): weakened, removed or reversed while the model runs | **Built, not tried on a card**, branch `steer-lora-2026-12-30` | All checks without a card pass |
+| 2026-12-30 | Directions (`--steer`), three ways to find them, and LoRA adapters (`--lora`), routed experts included, all changed while the model runs | **Built, not tried on a card**, branch `steer-lora-2026-12-30` | All checks without a card pass |
 
 ## Open issues / blockers (2026-12-29)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -147,6 +147,14 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 On 2026-12-28 followed the first release with its page, settings and downloads (`release-2026-12-27`), other versions of the models, times and bars in the terminal, NVFP4 with Q6_K experts, and Qwen4 reading ahead by default. No finished feature is left on another branch.
 
 **Not merged:** `graphs-2026-12-25` and `fill-2026-12-25`, which gained almost nothing (`docs/SPEEDUPS.md`, 62 and 63). `ahead-2026-12-26`, `runlist-2026-12-25` and `release-plan-2026-12-27` only hold older versions of files that are in `main`.
+
+**Not merged, and to be tried on the cards first:** `steer-lora-2026-12-30` (directions and LoRA adapters). When both cards are free:
+1. `python3 tools/check_steer.py bazel-bin/tests/steer/check bazel-bin/tests/steer/card 0`, and the same with 1: the kernels against 64-bit numbers.
+2. The 24 test prompts with nothing on, for all three models: every token as before.
+3. NemoChonk with a file of `rattlenode directions` at 1, against the changed model itself. Then changing the strength within a chat and back, against fresh chats.
+4. The same adapter here and in llama.cpp, for an ordinary matrix and for routed experts.
+5. `--contrast` on Qwen4 and Muse Glimmer, and what 1 and 2 do to the answers.
+6. The speed with nothing on (it must not change), with a direction, and with an adapter.
 
 **No result in this log yet:**
 - `BOTH=0 tools/check_lending.py PROGRAM MUSE DFLASH`: a text past the real limit of Muse Glimmer's drafter (about 20 minutes).
@@ -1320,7 +1328,7 @@ Asked for by the owner. Branch `steer-lora-2026-12-30` from `fixes-2026-12-29` (
 - **Remembered texts** carry a mark (SHA-256 of all files and strengths that count) beside the client's `cache_salt`, in RAM, in the files on the disk and in saved chats. Everything off has no mark, so older files still count. Texts with different marks never share a token (`tests/reuse:chats`).
 - **Learned:** with a control vector Qwen4's joined `inject_norm` can't be used, since the state between the two steps is changed. Editing a crate's `BUILD.bazel` while it is built gives a false "nothing named ... is in scope".
 - **Checks passed, all without a card:** `tools/check_steer.py` (files, 64-bit numbers, marks), `tests/reuse:chats` (23,755 random prompts, and the settings), `tests/serve:beside` (requests and `/steer`), `tools/check_terminal.py` without a model, `tools/check_ffi.py` (96), `tools/check_openapi.py`, and the proofs of the program.
-- **Not finished:** `tools/check_web_settings.py` stopped after its first 5 checks, since too little RAM was free for its tiny model (4.7 GB with the server running, and the program leaves 4 GiB for others). It covers the two new rows of the settings page.
+- **Finished later that day:** `tools/check_web_settings.py`, which covers the two new rows of the settings page, first stopped after 5 checks. In the end all 88 passed, with 6.9 GB of RAM free, once its list knew the words `--whole`, `--adapter` and `--layers` of `rattlenode directions`.
 - **Not checked, since the owner's server used both cards:** the kernel against 64-bit numbers (`//tests/steer:card`), the 24 test prompts with everything off, strength 1 against a model file that was changed in the same way, a change in the middle of a chat and back, and all speeds.
 
 ### Finding directions by comparing two model files (2026-12-30)
