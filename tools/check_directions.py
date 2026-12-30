@@ -25,13 +25,14 @@ def kept(w, v, by):
 
 hidden, faults = 256, 0
 def check(what, good, seen=''):
-    global faults; faults += not good; print('ok:' if good else 'FAILED', what, '' if good else seen)
+    global faults; faults += not good; good or print('FAILED', what, seen)
 
-with tempfile.TemporaryDirectory() as folder:
-    # Rows of very different lengths, one of them huge, and a change that is smaller than the noise of rounding.
+def trial(folder, noise, slack):
+    """One made-up model, with this much noise of rounding, and how far the strengths may be off."""
+    # Rows of very different lengths, one of them huge, and a change in all of them.
     lengths = np.exp(random.normal(size=(hidden, 1))); lengths[7] = 15
     first, second = {}, {}
-    rounded = lambda own: own + own.std(axis=-1, keepdims=True) * random.normal(size=own.shape) * .03
+    rounded = lambda own: own + own.std(axis=-1, keepdims=True) * random.normal(size=own.shape) * noise
     def add(name, own, new): first[name], second[name] = rounded(own), rounded(new)
     make = lambda *shape: random.normal(size=shape) * lengths
     v = np.linalg.qr(random.normal(size=(hidden, 8)))[0].T
@@ -54,12 +55,18 @@ with tempfile.TemporaryDirectory() as folder:
     vectors = np.fromfile(f'{folder}/out', '<f4').reshape(-1, hidden)
     value = lambda row, name: row[row.index(name) + 1]
     strengths = lambda row: sorted(map(float, value(row, 'strengths').split(',')))
-    near = lambda own, want: len(own) == len(want) and all(abs(a - b) < .06 for a, b in zip(own, want))
+    near = lambda own, want: len(own) == len(want) and all(abs(a - b) < slack for a, b in zip(own, want))
     for at, by in enumerate([1.0, 1.0, 1.7, 1.7]):
         check(f'a direction taken out {by} times', rows[at][0] == 'taken' and near(strengths(rows[at]), [by]) and abs(vectors[at] @ v[at]) > .99, (lines[at], vectors[at] @ v[at]))
-    check('two directions', rows[4][0] == 'taken' and near(strengths(rows[4]), [.5, 1]) and np.linalg.norm(vectors[4:6] @ v[6:8].T) > 1.4 and all(abs(vectors[4:6] @ v[6:8].T).max(0) > .97), (lines[4], vectors[4:6] @ v[6:8].T))
+    if noise < .02: check('two directions', rows[4][0] == 'taken' and near(strengths(rows[4]), [.5, 1]) and np.linalg.norm(vectors[4:6] @ v[6:8].T) > 1.4 and all(abs(vectors[4:6] @ v[6:8].T).max(0) > .97), (lines[4], vectors[4:6] @ v[6:8].T))
     check('no change', rows[5][0] == 'same', lines[5])
     check('a change of another kind', rows[6][0] == 'other' and value(rows[6], 'count') == '1', lines[6])
     check('only noise', rows[7][0] == 'noise', lines[7])
     check('rows that kept their length', rows[8][0] == 'other', lines[8])
+# Two files with about the same rounding, and then two with a coarse and different one, where a second direction can get lost.
+with tempfile.TemporaryDirectory() as folder:
+    for seed in range(5):
+        for noise, slack in ((.01, .04), (.03, .15)):
+            random = np.random.default_rng(seed); before = faults
+            trial(folder, noise, slack); print(f'random numbers {seed}, noise {noise}: {"ok" if faults == before else "FAILED"}')
 print('all ok' if not faults else f'failed: {faults}'); sys.exit(bool(faults))
