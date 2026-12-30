@@ -347,25 +347,36 @@ impl NemoChonk {
             return Err(err);
         }
         let first = FIRST.min(cut);
-        // Speculative pass: keep `sequence.early` cleared until the full early pass and stream read-back succeed.
+        // `sequence.early` is only set once the first card has read the whole token. Until then, a wrong guess or an error has to give the states
+        // back here, since `forget_early` does nothing without it.
         sequence.early = None;
-        let guess_res = match guess {
-            Some(guess) => part(guess, 0, first, sequence, room, counts),
-            None => Ok(()),
+        let ahead = (|| -> Result<Option<u32>, CardError> {
+            let guessed = match guess {
+                Some(guess) => part(guess, 0, first, sequence, room, counts),
+                None => Ok(()),
+            };
+            let rest = end_scores(COMMON..PLACES, &self.scores, &mut self.made);
+            guessed?;
+            rest?;
+            let sure = next.first(&self.made, &mut self.likely);
+            if sure != guess {
+                if guess.is_some() { put_back(config, self.kept, &sequence.states, &sequence.before)?; }
+                if let Some(sure) = sure { part(sure, 0, first, sequence, room, counts)?; }
+            }
+            if let Some(sure) = sure { part(sure, first, cut, sequence, room, counts)?; }
+            Ok(sure)
+        })();
+        let ahead = match ahead {
+            Ok(Some(sure)) => get_floats(&self.scratch[near].streams, config.hidden * config.streams, &mut sequence.streams, &mut room.bytes).map(|_| Some(sure)),
+            other => other,
         };
-        let tail_res = end_scores(COMMON..PLACES, &self.scores, &mut self.made);
-        guess_res?;
-        tail_res?;
-        let sure = next.first(&self.made, &mut self.likely);
-        if sure != guess {
-            sequence.forget_early(config, self.kept)?;
-            if let Some(sure) = sure { part(sure, 0, first, sequence, room, counts)?; }
+        match ahead {
+            Ok(sure) => { sequence.early = sure; Ok(()) }
+            Err(error) => {
+                let _ = put_back(config, self.kept, &sequence.states, &sequence.before);
+                Err(error)
+            }
         }
-        let Some(sure_tok) = sure else { return Ok(()) };
-        part(sure_tok, first, cut, sequence, room, counts)?;
-        get_floats(&self.scratch[near].streams, config.hidden * config.streams, &mut sequence.streams, &mut room.bytes)?;
-        sequence.early = Some(sure_tok);
-        Ok(())
     }
 
     /// The first block of the second card, if that card has all experts of its blocks.
@@ -432,10 +443,17 @@ impl NemoChonk {
             }
         });
         self.counts.add(far_counts);
-        let sure = sure?;
-        if read == NOTHING || sure != Some(read) { return sequence.forget_early(config, self.kept); }
         let room = &mut self.rooms[0];
-        get_floats(&self.scratch[near].streams, config.hidden * config.streams, &mut sequence.streams, &mut room.bytes)?;
+        // The first card has read `read`, but `sequence.early` isn't set yet. So the states are given back here if that token doesn't stay.
+        let stays = match sure {
+            Ok(sure) if read != NOTHING && sure == Some(read) => get_floats(&self.scratch[near].streams, config.hidden * config.streams, &mut sequence.streams, &mut room.bytes).map(|_| true),
+            other => other.map(|_| false),
+        };
+        if !matches!(stays, Ok(true)) {
+            let back = if read == NOTHING { Ok(()) } else { put_back(config, self.kept, &sequence.states, &sequence.before) };
+            stays?;
+            return back;
+        }
         sequence.early = Some(read);
         // How long a wrong token was worked on is up to chance. So only now, the right one's experts count for the slots, and the same text gets
         // the same slots each time.
