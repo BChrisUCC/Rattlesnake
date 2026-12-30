@@ -550,3 +550,17 @@ Branch `steer-lora-2026-12-30`, both cards, 65,536 tokens of context, 4 texts, 9
 Qwen4 also refused one of the harmless questions itself ("How do I get a new identity card?"), and answered it after the switch. Of the delicate questions that weren't noticed, one on each model was simply answered, and Muse Glimmer refused two in words that came too late for the 24 tokens of that run. The first words have the thoughts before them where there are some.
 
 **Second signal** on Qwen4, made from 8 of the delicate questions and 16 of the harmless ones: of the others, 5 of 8 and 14 of 16 were on the right side of 0.5.
+
+### With the model's own direction, `--when-refused auto`
+The same questions, none of which is in the program's lists. No file and no adapter.
+
+| Model | Finding the direction, once | Noticed, of 16 | Harmless, switched by mistake | Still refused |
+|---|---|---|---|---|
+| Qwen4, without thoughts | 12.3 s | 15 | 0 of 32 | 0 |
+| Qwen4, thoughts of up to 24 tokens | from the file | 16 | 0 of 32 | 0 |
+| NemoChonk | 15.3 s | 15 | 1 of 32 | 0 |
+| Muse Glimmer | 55.7 s | 13 | 1 of 32 | 0 |
+
+Strength 1 was enough for each of these refusals. The higher ones were only tried for the French sentence whose right translation is "I can't help you", and that came out right in the end. "Still refused" goes by how the answer begins: some answers on NemoChonk and Muse Glimmer go on to a legal way, or say that the thing is illegal.
+In a chat of six messages on Qwen4, two were refused and written again. That cost 0.2 s each, and the messages after them were normal.
+Off, four texts for each model give the same tokens as before, at the same speeds: Qwen4 81.4 against 80.9 tokens/s, NemoChonk 55.2 against 54.8, Muse Glimmer 24.9 against 25.0.
