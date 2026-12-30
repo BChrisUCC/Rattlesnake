@@ -144,6 +144,20 @@ fn panel(name: &str, now: f64, values: &[Option<f64>], columns: usize, high: usi
     out
 }
 
+/// A prompt is read in chunks, and each counts in the second in which it ends. Here it is spread over the seconds without one before it, at most 8.
+fn spread(values: &[Option<f64>]) -> Vec<Option<f64>> {
+    let mut out = values.to_vec();
+    let mut empty = 0;
+    for (index, own) in values.iter().enumerate() {
+        match own {
+            Some(own) if *own > 0.0 => { for one in &mut out[index - empty..=index] { *one = Some(*own / (empty + 1) as f64); } empty = 0; }
+            Some(_) => empty = (empty + 1).min(7),
+            None => empty = 0,
+        }
+    }
+    out
+}
+
 fn overview(state: &State, numbers: &Value, columns: usize, lines: usize) -> Vec<Line> {
     let count = |path: &[&str]| count_at(numbers, path).unwrap_or(0);
     let float = |path: &[&str]| float_at(numbers, path);
@@ -189,8 +203,8 @@ fn overview(state: &State, numbers: &Value, columns: usize, lines: usize) -> Vec
     totals.extend([(2, pale("tokens written ").then(Paint::Plain, &grouped(count(&["tokens", "written"]) as usize))), (1, pale("chats known ").then(Paint::Plain, &format!("{}, {} GB", count(&["chats", "ram"]), gb(count(&["chats", "ram_bytes"])))))]);
     below.push(Line::of(Paint::Plain, "  ").and(&fitted(&totals, columns.saturating_sub(2))));
 
-    let (writes, reads) = (history("written"), history("read"));
-    let (now_written, now_read) = (float(&["now", "written"]).unwrap_or(0.0), float(&["now", "read"]).unwrap_or(0.0));
+    let (writes, reads) = (history("written"), spread(&history("read")));
+    let (now_written, now_read) = (float(&["now", "written"]).unwrap_or(0.0), if text_at(numbers, &["state"]).as_deref() == Some("reading") { reads.iter().rev().take(8).flatten().copied().find(|own| *own > 0.0).unwrap_or(0.0) } else { 0.0 });
     let room = lines.saturating_sub(below.len() + 1);
     let mut out = Vec::new();
     if columns >= 100 && room >= 4 {

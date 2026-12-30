@@ -138,7 +138,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-30)
-**Terminal work, branch `terminal-2026-12-30`, not merged:** progress bars, reports with charts, `top`, `bench MODEL` and saved chats are built and pass all checks without a model. Open: checks with a loaded model, the speed against the old program, then the owner's decision about merging. Details in the last entry of the log.
+**Terminal work, branch `terminal-2026-12-30`, not merged:** progress bars, reports with charts, `top`, `bench MODEL` and saved chats are built and pass all checks without a model. They also ran with all three models, and Qwen4 writes as fast as before. Open: the owner's decision about merging. Details in the last entry of the log.
 
 **Merged locally into `main` at the owner's request (2026-12-29, `5d2dfed`, not pushed):** speed review groups `G1`–`G6` (`g1-nemo-prefill-2026-12-28`, `g2-muse-kernels-2026-12-28`, `g3-load-hygiene-2026-12-28`, `g4-vram-cache-2026-12-28`, `g5-sample-pool-2026-12-28`, `g6-ampere-cpasync-2026-12-28`), on top of `fix-review-2026-12-28` (`d36cf57`).
 
@@ -1313,7 +1313,7 @@ Asked for by the owner. Branch `formats-2026-12-28`, with local `main` (`23585f2
   - GPU kernel & expert checks (`//tests/gpu:rows`, `//tests/gpu:experts` rebuilt on `5d2dfed`): `tools/check_experts.py Q4_K Q5_K Q6_K MXFP4` **`failed: 0`** on both cards (`0 wrong NaN`, sorted/unsorted, gate/square); `tools/check_kernels.py bazel-bin/tests/gpu/rows --eights` (`SPLIT=1 CLOSE=1`) exit 0 on both card 0 (`sm_86`) and card 1 (`sm_60`), all formats bit-exact (`worst product error <= 2.8e-07`).
 
 ### Terminal: progress bars, reports, `top`, `bench` and saved chats (2026-12-30)
-Branch `terminal-2026-12-30`, asked for by the owner that day, from main `54cccda`. Not merged, and **not tried with a loaded model yet**.
+Branch `terminal-2026-12-30`, asked for by the owner that day, from main `54cccda`. Not merged.
 - **One owner of the screen** (`engine/watch/src/live.rt`): live rows lie below the text, and whoever writes goes through it. `engine/look` makes rows without input or output. `engine/progress` counts blocks while a model loads.
 - **Loading of a server** is told in a small file, `~/.local/state/rattlenode/servers/PID.loading`, not by `/numbers`: the port answers nobody before the model is there, and this way nothing in the server had to change.
 - **New:** `top`, `bench MODEL`, `--plain` (also a setting), `/copy`, `/edit`, `/save`, `/load`, `/chats`, `/export`, `/set format off`, Ctrl+R, help while a command is typed, lists for `run` without a model, the first start and `/load`.
@@ -1322,4 +1322,8 @@ Branch `terminal-2026-12-30`, asked for by the owner that day, from main `54cccd
 - **Checks without a model, all passed:** `tools/check_terminal.py` (with a small terminal of its own: 60 to 200 columns, a window that gets narrower, Ctrl+C, SIGTERM, a fault, `TERM=dumb`, no UTF-8, `--plain`), `check_pull.py`, `check_stats.py`, `check_servers.py`, `check_ffi.py`,
   `tests/look`, `tests/aids`, `tests/figures`. Old and new program through a pipe: `list`, `stats`, `stats --json`, `status --json`, `info`, `config`, `version` byte for byte the same. Only `help` differs, by its new lines. Pictures from Alacritty and Konsole, text from tmux.
 - **Mistake:** a test load of Qwen4 at 17:43 UTC, because `nvidia-smi` showed idle cards, broke a comparison of another session. Idle cards aren't free cards: ask first.
-- **Open:** the three models with short and long questions, `top` beside a real server, and the speed against the old program.
+- **With loaded models, all three (19:37 to 20:08 UTC):** `serve` with its bar, `status` while it loads, `chat` with a short question and a text of 11,500 to 12,500 tokens, `/stats`, and `top` beside it with all four views (`Experts` for Qwen4 and NemoChonk). `bench qwen4` once in full: it writes
+  88.2, 79.7 and 83.0 tok/s and reads 537, 776 and 770 tok/s with texts of 1,000, 8,000 and 32,000 tokens. The LoRA thread may have been building meanwhile.
+- **Speed, Qwen4, 4 runs each in turns, 700 tokens, temperature 0, thinking off, in a terminal, nothing else running:** old program 84, 83, 83, 83 tok/s, new 82, 82, 83, 83, new with `--plain` 81, 83, 80, 84. No difference beyond the noise. NemoChonk and Muse Glimmer weren't compared.
+- **Found by it:** `top` showed 4,082 tok/s as the highest reading speed of NemoChonk, since the server counts a chunk of a prompt in the second in which it ends. `top` now spreads it over the seconds before (813, while the whole text had 552). The page in the browser still shows the raw values. `bench` hid its bar between log lines, which it now leaves out.
+- **Open:** `run MODEL` beside a server that has the cards says "the NVIDIA driver can't be used (CUDA's error 2)" and suggests a restart, though 2 means too little memory. Not changed here.
