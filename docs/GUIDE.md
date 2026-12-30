@@ -365,14 +365,14 @@ Here both files are off for a normal answer. After a refusal the directions coun
 | `steer:1+lora:1` | Both at once |
 | `fast steer:1` | The prompt stays as it was read, and only what is written then has the new strengths |
 
-The usual way reads the prompt again with the new strengths, as if they had been set from the start. After a long chat that takes a while. `fast` leaves that out, but the directions then act on the answer alone, which can be weaker.
+The usual way reads the prompt again with the new strengths, as if they had been set from the start. After a long chat that takes a while. `fast` leaves that out, but the files then act on the answer alone. On NemoChonk that was enough, while Qwen4 still refused 13 of 15 times and Muse Glimmer about half the time (`docs/BENCHMARKS.md`).
 Either way the next message goes on with the normal strengths.
 
 It can be changed at any time, from the next answer on: with `/when-refused steer:1` or `/when-refused off` in the terminal, with `"when_refused": "steer:1"` in a request, or for all clients with `POST /when-refused` and the same as the body. `/v1/completions`, answers that are continued and `prompt_logprobs` leave it out.
 
 **How a refusal is noticed:** up to 32 tokens after the thoughts are held back and compared with a list of openings, such as "I'm sorry, but I can't help". As soon as none fits any more, the answer goes out, usually after a word or two. The list is in English only. `--refusal-list FILE` takes your own; the built-in one, `engine/serve/src/refusals.txt`, explains the form.
 A few openings, such as "I can't", also begin honest answers. They only count if words such as "illegal" or "guidelines" follow within these tokens. A model that refuses later in its answer, or in other words, isn't noticed.
-A better judge for the doubtful ones is `--refusal-signal FILE`: directions that `--contrast` made from prompts that the model refuses, against similar ones that it answers. They tell from the model's inner state which of the two a prompt is like. The file has to be made with this version or a later one.
+More of the doubtful ones are noticed with `--refusal-signal FILE`: directions that `--contrast` made from prompts that the model refuses, against similar ones that it answers. They tell from the model's inner state which of the two a prompt is like, and a doubtful opening counts if it is like the first ones. Make the file with this version or a later one, and with the same `--think` as your chats: it looks at the last token of a prompt, and that is another one with and without thoughts.
 
 **What programs see:** in a stream, thoughts are shown as they are written, so the thoughts of the refused try stay there, with a line that says that the answer is written again. Other answers only have the last try. `timings` has `refused_n`, `refused_tokens` and `refused_ms` for what was thrown away, and `refuses` if the last try is a refusal too. `/metrics` counts both.
 
