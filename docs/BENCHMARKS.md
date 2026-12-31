@@ -570,6 +570,8 @@ Qwen4 also refused one of the harmless questions itself ("How do I get a new ide
 
 So the gain is in noticing: other languages, and no more mistakes with quoted refusals. Comparing several beginnings costs most of the time and made the English answers better by at most one per model. NemoChonk often writes about something near the question instead, and its judgement of the beginnings is close to 0 for most of them.
 "Refusals" are answers that refuse without the switch, by a list of words that is wider than the program's own. On Qwen4 it missed three that the new switch noticed.
+**In a long chat** each beginning reads the whole chat again. On Muse Glimmer, a refusal after about 9,900 tokens took 131 s in all with the program above, and the next one in the same chat 57 s. Since then the best beginning's text is kept, and no further one is started that would pass 45 s: 54 s and 20 s, with the same first words. Without a switch, such an answer takes about 9 s for 200 tokens.
+**Off,** 24 answers of 64 tokens have the same words as with the program before on all three models, at the same speeds: Qwen4 with its drafter 105.7 against 104.6 tokens/s, NemoChonk 56.9 against 55.6, Muse Glimmer with its picture part 25.6 against 25.5. With `auto` they are the same too, a tool is called as before, and on Muse Glimmer two of three questions with a picture were switched (the third wasn't refused).
 A long run was cut off by the end of a session. The last 18 questions for Muse Glimmer with the old program, both chats, were asked on the next day.
 
 ### With the model's own direction, as it was on 2026-12-30

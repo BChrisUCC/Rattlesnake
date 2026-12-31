@@ -125,6 +125,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-28 | NVFP4, and Tensor Cores for Q6_K experts | **Done**, merged into `main` 2026-12-28 | Muse Glimmer in NVFP4 writes 23.5 tok/s (`UD-Q4_K_XL` 25.2) and passes the accuracy check. A Qwen4 file with Q6_K experts reads about 4% faster |
 | 2026-12-29 | Speed review groups `G1`–`G6` | **Done**, merged locally into `main` (`5d2dfed`, not pushed) | NemoChonk 8k prefill `529.4 → 620.0 tok/s` (+17.1%, TTFT `15.11 → 12.90 s`), Qwen4 8k `851.0 tok/s` (top-1 `99.7190%`), Muse `UD-Q4_K_XL` 8k `279.9 → 291.5 tok/s` (+4.1%), decode `52.4 → 53.7 tok/s`; 9 `RATTLE_*` switches, 95/95 FFI |
 | 2026-12-30 | Directions (`--steer`), three ways to find them, and LoRA adapters (`--lora`), routed experts included, all changed while the model runs | **Done**, in local `main` (`f6ec1d6`) | Checked on both cards and with seven published adapters |
+| 2026-12-31 | The model says itself whether it refused, and the best of several beginnings is written (`--when-refused auto`) | **Done**, branch `universal-refusal-2026-12-30`, not merged | Of 125 refusals to unseen questions, 87 were noticed before and 124 now. Mistakes in 348 others: 8 before, 0 now |
 | 2026-12-30 | The model finds its own direction of refusing (`--when-refused auto`) | **Done**, in local `main` (`8be7d7b`) | Checked on both cards with all three models |
 | 2026-12-30 | Answers that refuse are written again with other directions or adapters (`--when-refused`) | **Done**, in local `main` (`f6ec1d6`) | Checked on both cards with one adapter for Qwen4 and NemoChonk and two for Muse Glimmer |
 
@@ -1389,7 +1390,7 @@ Asked for by the owner: better noticing, better changes of direction, no files b
 - **Any model:** nothing in it names a model, a layer, a token or a limit that was picked by hand for one. `docs/BUILD.md` says what a new model has to provide, and `tests/serve:fits` checks it, also on the cards.
 - **Found on the way:** the test `tests/serve:ahead` didn't build since `9965ef0`. It does again.
 - **Tried and left out:** directions of only some of the blocks (better on one model, worse on another), and three other wordings of the question.
-- **Known limits:** a refusal later in an answer isn't noticed. NemoChonk's own judgement of the beginnings is close to 0 for most of them, so its choice is often a narrow one.
+- **Known limits:** a refusal later in an answer isn't noticed. In a long chat a switch is slow: 54 s at 9,900 tokens on Muse Glimmer. Comparing beginnings made at most one English answer per model better. NemoChonk's own judgement of the beginnings is close to 0 for most of them, so its choice is often a narrow one.
 - **Numbers:** `docs/BENCHMARKS.md`, "Asking the model itself".
 
 ### The model finds its own direction of refusing (2026-12-30)
