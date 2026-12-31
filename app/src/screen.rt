@@ -135,6 +135,10 @@ pub struct Screen {
     /// The mark for thoughts, if there are colors.
     is_pale: bool,
     in_thoughts: bool,
+    /// Whether thoughts of other tries were shown, and whether those of the chosen one were among them.
+    has_aside: bool,
+    is_new_try: bool,
+    hides: bool,
     has_read: bool,
     pub has_any: bool,
     marked: Option<Marked>,
@@ -153,7 +157,7 @@ impl Screen {
         let own = live.clone();
         let painter = if is_live { Some(Painter::begin(Box::new(move |_, columns| own.lock().unwrap().rows(columns)))) } else { None };
         let marked = if is_shown && !is_raw && style.depth != look::Depth::None && IS_SHAPED.load(Ordering::Relaxed) { Some(Marked::new(style)) } else { None };
-        Screen { is_shown, is_live, is_pale: terminal::style().depth != look::Depth::None, in_thoughts: false, has_read: false, has_any: false, marked, ends_line: false, live, painter }
+        Screen { is_shown, is_live, is_pale: terminal::style().depth != look::Depth::None, in_thoughts: false, has_aside: false, is_new_try: false, hides: false, has_read: false, has_any: false, marked, ends_line: false, live, painter }
     }
 
     /// Tells how full the chat is: the tokens before the answer, and the most of a chat.
@@ -178,14 +182,27 @@ impl Screen {
 
     /// How many other answers were begun, after `again`.
     pub fn tries(&mut self, done: usize, of: usize) {
-        if self.has_any || !self.is_live { return; }
+        if !self.is_live { return; }
+        self.is_new_try = true;
         self.live.lock().unwrap().doing = Doing::Tries { done, of };
+    }
+
+    /// Thoughts of a try whose end nobody knows yet. Only somebody at the screen sees them.
+    #[unconfined]
+    pub fn aside(&mut self, part: &str) {
+        if !self.is_live { return; }
+        if self.has_aside && self.is_new_try { self.show(true, "\n\n(another try)\n"); }
+        (self.has_aside, self.is_new_try) = (true, false);
+        self.show(true, part);
     }
 
     /// What was written so far doesn't count, and the answer begins anew after this note. The prompt may be read again for it.
     #[unconfined]
     pub fn again(&mut self, note: &str) {
-        self.show(true, note);
+        // The thoughts of the chosen one were shown when they were written.
+        self.hides = false;
+        self.show(true, &if self.has_aside { format!("\n\n{note}") } else { String::from(note) });
+        self.hides = self.has_aside;
         (self.has_any, self.has_read) = (false, false);
         self.live.lock().unwrap().again();
     }
@@ -230,6 +247,8 @@ impl Screen {
 
     #[unconfined]
     pub fn show(&mut self, is_thought: bool, part: &str) {
+        if self.hides && is_thought { return; }
+        self.hides = false;
         self.turn(is_thought);
         if is_thought {
             write(&if !self.is_live { safe(part, std::io::stderr().is_terminal()) } else if self.is_pale { format!("\x1b[2m{}\x1b[0m", clean(part)) } else { clean(part) }, false);

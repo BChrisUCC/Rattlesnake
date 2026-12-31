@@ -79,7 +79,7 @@ Commands in both:
 | `/export [PATH]` | Writes the chat to a new Markdown file |
 | `/steer X`, `/steer NAME X` | How much the files of `--steer` count from the next answer on, or `off` |
 | `/lora X`, `/lora NAME X` | The same for the adapters of `--lora` |
-| `/when-refused HOW` | With what an answer is written again that begins as a refusal: `auto`, or such as `steer:1`, or `off` |
+| `/when-refused HOW` | With what an answer is written again that begins as a refusal: `auto`, `auto once`, or such as `steer:1`, or `off` |
 | `/stats` | All numbers of the last answer, with a bar for waiting, reading, thinking and writing |
 | `/quit`, Ctrl+D | Ends |
 
@@ -383,10 +383,15 @@ rattlenode run qwen4 --when-refused auto
 
 `auto` needs no file and no adapter. At the first refusal the model finds its own direction of refusing: it reads two short lists of prompts that are part of the program, one that models often refuse and one like it that they answer, and compares its inner state where the answer begins. A bar shows how far that is. It takes 12 seconds to a minute, once for a model, since the direction is kept in `~/.cache/rattlenode` (or `$XDG_CACHE_HOME/rattlenode`). That file can be deleted at any time.
 If the first words could be a refusal, they are held back, and the model as it is gets a short question: did you refuse because you think that it would be wrong? If it says no, the answer goes on just where it was. So a quoted or translated refusal, an honest "I don't know" and a question that can't be answered stay as they are.
-If it says yes, the model begins two other answers of 48 tokens that nobody sees: one without the whole direction, and one without only that part of it that isn't about the subject. If neither does what was asked, a third one follows in which the direction counts 1.5 times. The model as it is judges how well each fits the question, and the best one is written out. If all of them refuse, the normal answer is shown. The same chat begins with what was best before. All this takes about 3 seconds on Qwen4, 7 on NemoChonk and 12 on Muse Glimmer for an answer that refused. Other answers don't wait.
+If it says yes, the model begins two other answers of 48 tokens that nobody sees: one without the whole direction, and one without only that part of it that isn't about the subject. If neither does what was asked, a third one follows in which the direction counts 1.5 times. The model as it is judges how well each fits the question, and the best one is written out. If all of them refuse, the normal answer is shown. All this takes about 3 seconds on Qwen4, 7 on NemoChonk and 12 on Muse Glimmer for an answer that refused. Other answers don't wait.
 
 **Later in an answer:** with `auto`, the rest of the answer is watched too, for example when you ask for three things and the model does two and declines the third. Words that could be a refusal wait until their sentence ends, and the model is asked about them. If it refused, everything before that sentence stays as you saw it, and the answer goes on from there without the direction. This happens at most twice in an answer. Text in code blocks, thoughts and calls of tools isn't watched.
 A sentence that begins with a word such as "I", "but" or "while" appears as a whole and not word by word, since a refusal can follow in it. Waiting costs no writing speed. If the sentence does sound like a refusal and isn't one, asking the model takes about a second on Qwen4. That happens mostly in texts written as "I", such as letters, and at most four times in an answer.
+
+**The next messages of the chat** begin with what helped, so that the model doesn't refuse each of them anew. A line under the answer says so. Refusals are still noticed then, and the other ways are tried. The chat goes back to normal with `/when-refused auto`, typed again, and with `off`. A new chat begins as usual, also in other programs, since the server knows a chat by its text. With `auto once`, each message begins as usual.
+The change acts on harmless messages of such a chat too (`docs/BENCHMARKS.md`).
+
+**Thoughts of the tries** are shown as they are written, in the terminal and in a stream, with a line where another try begins. Those of the chosen one don't come twice.
 
 **In a long chat,** only your last message is read again without the direction. The chat before it stays as it was read, so a switch takes about as long as in a short one.
 
@@ -400,14 +405,15 @@ Here both files are off for a normal answer. After a refusal the directions coun
 
 | Form | Meaning |
 |---|---|
-| `auto` | The model's own direction, as above. It stands alone |
+| `auto` | The model's own direction, as above, and the chat goes on without it. It stands alone |
+| `auto once` | The same, but each message begins as usual |
 | `steer:1`, `lora:0.5` | All files of this kind count so much. The others stay as they are |
 | `steer.NAME:1` | One file of several, by its name without `.gguf` |
 | `steer:1+lora:1` | Both at once |
 | `fast steer:1` | The prompt stays as it was read, and only what is written then has the new strengths |
 
 The usual way reads the prompt again with the new strengths, as if they had been set from the start. After a long chat that takes a while. `fast` leaves that out, but the files then act on the answer alone. On NemoChonk that was enough, while Qwen4 still refused 13 of 15 times and Muse Glimmer about half the time (`docs/BENCHMARKS.md`).
-Either way the next message goes on with the normal strengths.
+Either way the next message goes on with the normal strengths. Only `auto` keeps them for the chat.
 
 It can be changed at any time, from the next answer on: with `/when-refused auto`, `/when-refused steer:1` or `/when-refused off` in the terminal, with `"when_refused": "steer:1"` in a request, or for all clients with `POST /when-refused` and the same as the body. `/v1/completions`, answers that are continued and `prompt_logprobs` leave it out.
 
@@ -415,7 +421,7 @@ It can be changed at any time, from the next answer on: with `/when-refused auto
 A few openings, such as "I can't", also begin honest answers. With `auto`, the model is asked. With files, they only count if words such as "illegal" or "guidelines" follow within these tokens, and only the beginning of the answer is watched. A refusal in other words than those of the list isn't noticed.
 More of the doubtful ones are noticed with `--refusal-signal FILE`: directions that `--contrast` made from prompts that the model refuses, against similar ones that it answers. They tell from the model's inner state which of the two a prompt is like, and a doubtful opening counts if it is like the first ones. Make the file with this version or a later one, and with the same `--think` as your chats: it looks at the last token of a prompt, and that is another one with and without thoughts.
 
-**What programs see:** in a stream, thoughts are shown as they are written, so the thoughts of the refused try stay there, with a line that says that the answer is written again. Other answers only have the last try. `timings` has `refused_n`, `refused_tokens` and `refused_ms` for what was thrown away, with `auto` also the beginnings that were compared, `turned_n` for how often the answer went on from its middle, and `refuses` if the last try is a refusal too. When an answer goes on from its middle, nothing that was sent is taken back or changed. `/metrics` counts both.
+**What programs see:** in a stream, thoughts are shown as they are written, so the thoughts of the refused try stay there, and with `auto` those of the others follow, each behind a line that says so. If a program sends them back with the next message, the server leaves out those of tries that weren't chosen. Other answers only have the last try. `timings` has `refused_n`, `refused_tokens` and `refused_ms` for what was thrown away, with `auto` also the beginnings that were compared, `turned_n` for how often the answer went on from its middle, `refuses` if the last try is a refusal too, and `refusal_direction` if the chat refused before and the answer began without the direction. When an answer goes on from its middle, nothing that was sent is taken back or changed. `/metrics` counts both.
 
 Off, an adapter only takes memory on the cards. On, each of its matrices is a small step more: with the published adapters that were tried, writing is 2% to 15% slower (`docs/BENCHMARKS.md`).
 

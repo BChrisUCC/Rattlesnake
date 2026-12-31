@@ -529,11 +529,24 @@ fn content(value: Option<&Value>) -> Result<Content, String> {
     Ok(Content { texts, pictures, thoughts, calls, results })
 }
 
+/// What a stream has between the thoughts of an answer that refused and those of others.
+pub(crate) const TRIES: &str = "\n\n(This answer began as a refusal, so others are tried.)\n\n";
+pub(crate) const ANOTHER: &str = "\n\n(Another try.)\n\n";
+/// Each is followed by the name of the change, a point and `)`.
+pub(crate) const WRITTEN: &str = "\n\n(It is written with ";
+pub(crate) const AGAIN: &str = "\n\n(This answer began as a refusal, so it is written again with ";
+
+/// The thoughts that a client sends back, without those of tries that weren't chosen. The model would read there why it refused.
+fn chosen(thoughts: String) -> String {
+    let Some(at) = [TRIES, WRITTEN, AGAIN].iter().filter_map(|own| thoughts.rfind(own).map(|at| at + 2)).max() else { return thoughts };
+    thoughts[at..].split_once(")\n\n").map_or(String::new(), |own| if thoughts[at..].starts_with(TRIES.trim_start()) { String::new() } else { String::from(own.1) })
+}
+
 fn conversation(body: &Value, speaker: &Speaker, seen: &mut Vec<Seen>) -> Result<Vec<Message>, String> {
     let mut message = |role: Role, content: Vec<String>, sent: Vec<Sent>, reasoning: String, calls: Vec<Call>, call_id: Option<String>| -> Result<Message, String> {
         if role == Role::Assistant && !sent.is_empty() { return Err(String::from("an answer can't have pictures")); }
         let pictures = sent.into_iter().map(|(at, shown)| Ok((at, seen::take(speaker, &shown, seen)?))).collect::<Result<_, String>>()?;
-        Ok(Message { role, content, pictures, reasoning, calls, call_id })
+        Ok(Message { role, content, pictures, reasoning: chosen(reasoning), calls, call_id })
     };
     let mut all = Vec::new();
     if let Some(system) = field(body, "system") {

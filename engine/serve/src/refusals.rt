@@ -10,6 +10,7 @@ use crate::own::{Own, STEPS, strengths as own_strengths};
 use crate::run::Event;
 use crate::speaker::Speaker;
 use sampling::Chance;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use steer::{Directions, Kind, Setting};
 
@@ -190,6 +191,8 @@ pub struct Retry {
     pub is_fast: bool,
     /// Which of the directions that the model finds itself, and how much it counts, for `auto`.
     pub own: Option<(usize, f32)>,
+    /// The next messages of the chat begin with it if it was the best.
+    pub carries: bool,
 }
 
 /// What is known of refusals, and what goes for answers that don't say it themselves.
@@ -201,6 +204,8 @@ pub struct Refusals {
     pub own: Option<Own>,
     /// As in `--when-refused`, or empty for off.
     now: Mutex<String>,
+    /// How often that was set. Chats that refused before begin anew then.
+    since: AtomicUsize,
 }
 
 impl Default for Refusals {
@@ -208,25 +213,28 @@ impl Default for Refusals {
 }
 
 impl Refusals {
-    pub fn new(openings: Openings, signal: Option<Arc<Directions>>, own: Option<Own>) -> Refusals { Refusals { openings, signal, own, now: Mutex::new(String::new()) } }
+    pub fn new(openings: Openings, signal: Option<Arc<Directions>>, own: Option<Own>) -> Refusals { Refusals { openings, signal, own, now: Mutex::new(String::new()), since: AtomicUsize::new(0) } }
 
     pub fn now(&self) -> String { self.now.lock().unwrap().clone() }
 
     /// For answers that are asked for from now on. `retries` has to have understood it.
-    pub fn set(&self, own: &str) { *self.now.lock().unwrap() = if own == "off" { String::new() } else { String::from(own) }; }
+    pub fn set(&self, own: &str) {
+        *self.now.lock().unwrap() = if own == "off" { String::new() } else { String::from(own) };
+        self.since.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Reads `steer:1,lora:1`: with what an answer is written again if it refuses, and with what then if it still does. `steer.NAME:1` is one file of
-/// several, `auto` the direction that the model finds itself, which counts more with each try, `+` joins changes, and `fast ` in front leaves the prompt as it was read. What isn't named stays as in `strengths`. An error is for the user.
+/// several, `auto` the direction that the model finds itself, with which the chat goes on then, `auto once` the same for that one answer only, `+` joins changes, and `fast ` in front leaves the prompt as it was read. What isn't named stays as in `strengths`. An error is for the user.
 #[unconfined]
 pub fn retries(speaker: &Speaker, own: &str, strengths: &[f32]) -> Result<Vec<Retry>, String> {
     let own = own.trim();
     if own.is_empty() || own == "off" { return Ok(Vec::new()); }
-    if own == "auto" {
+    if own == "auto" || own == "auto once" {
         if speaker.refusals.own.is_none() { return Err(String::from("this model can't be steered here, so `auto` has no effect")); }
         return Ok(STEPS.iter().map(|&way| Retry {
             name: format!("its {}refusal direction at strength {}", if way.0 == 0 { "" } else { "narrower " }, way.1),
-            setting: speaker.dials.setting_with(strengths.to_vec(), &own_strengths(way)), is_fast: false, own: Some(way),
+            setting: speaker.dials.setting_with(strengths.to_vec(), &own_strengths(way)), is_fast: false, own: Some(way), carries: own == "auto",
         }).collect());
     }
     let mut out: Vec<Retry> = Vec::new();
@@ -235,7 +243,7 @@ pub fn retries(speaker: &Speaker, own: &str, strengths: &[f32]) -> Result<Vec<Re
         let (is_fast, changes) = match one.strip_prefix("fast ") { Some(rest) => (true, rest), None => (false, one.strip_prefix("full ").unwrap_or(one)) };
         let mut changed = strengths.to_vec();
         for change in changes.split('+') {
-            let wrong = || format!("`{}` has to be like steer:1, lora:0.5 or steer.NAME:2, or `auto` alone", change.trim());
+            let wrong = || format!("`{}` has to be like steer:1, lora:0.5 or steer.NAME:2, or `auto` or `auto once` alone", change.trim());
             let (what, strength) = change.trim().rsplit_once(':').ok_or_else(wrong)?;
             let strength: f32 = strength.trim().parse().map_err(|_| wrong())?;
             let (kind, name) = match what.split_once('.') { Some((kind, name)) => (kind, Some(name)), None => (what, None) };
@@ -244,7 +252,7 @@ pub fn retries(speaker: &Speaker, own: &str, strengths: &[f32]) -> Result<Vec<Re
         }
         // Nothing would be other than at first.
         if changed == strengths { continue; }
-        out.push(Retry { name: String::from(one), setting: speaker.dials.setting(changed), is_fast, own: None });
+        out.push(Retry { name: String::from(one), setting: speaker.dials.setting(changed), is_fast, own: None, carries: false });
     }
     if out.len() > TRIES { return Err(format!("an answer can be written again {TRIES} times at most")); }
     Ok(out)
@@ -257,11 +265,13 @@ pub struct WhenRefused {
     pub retries: Vec<Retry>,
     /// The user's last message, for the model to judge an answer by.
     pub question: String,
+    /// How often `--when-refused` was set before this.
+    pub since: usize,
 }
 
 impl WhenRefused {
     /// None if nothing would be changed.
-    pub fn new(speaker: &Arc<Speaker>, retries: Vec<Retry>, question: &str) -> Option<WhenRefused> { if retries.is_empty() { None } else { Some(WhenRefused { speaker: speaker.clone(), retries, question: String::from(question) }) } }
+    pub fn new(speaker: &Arc<Speaker>, retries: Vec<Retry>, question: &str) -> Option<WhenRefused> { if retries.is_empty() { None } else { Some(WhenRefused { speaker: speaker.clone(), retries, question: String::from(question), since: speaker.refusals.since.load(Ordering::Relaxed) }) } }
 }
 
 /// Holds back the first tokens of one try to answer.
@@ -373,6 +383,9 @@ impl Gate {
 
     /// Whether the rest of an answer is watched now, and no longer its beginning.
     pub fn is_rest(&self) -> bool { self.how == How::Rest }
+
+    /// Whether the try is only written to see how good it is.
+    pub fn is_trial(&self) -> bool { self.how == How::Trial }
 
     /// How many tokens are held back.
     pub fn held(&self) -> usize { self.held.len() }
@@ -507,7 +520,8 @@ impl Gate {
         if self.how == How::Rest { return self.pass_rest(token, chance, answers, events); }
         let is_mark = speaker.tokenizer.is_control(token);
         if self.how == How::Trial {
-            if !answers && self.held.is_empty() || is_mark && self.bytes.is_empty() { return if events.has_listener() { Passed::Yes } else { Passed::Left }; }
+            // The thoughts can be read as they come, though nobody knows yet whether the answer stays.
+            if !answers && self.held.is_empty() || is_mark && self.bytes.is_empty() { return if events.send(Event::Aside(token)) { Passed::Yes } else { Passed::Left }; }
             if !is_mark { self.bytes.extend_from_slice(speaker.tokenizer.bytes(token)); }
             self.held.push((token, None));
             return if is_mark || self.held.len() >= TRIAL { Passed::Refused } else if events.has_listener() { Passed::Yes } else { Passed::Left };

@@ -183,8 +183,12 @@ struct Came {
     text: String,
     first: String,
     names: Vec<String>,
-    /// For the next message.
+    /// For the next message: its tries, its text, and whether it began as the one before ended.
     later: Vec<String>,
+    later_text: String,
+    carried: bool,
+    /// The thoughts of tries whose end nobody knew then.
+    asides: String,
     /// The tries with which the answer went on in its middle, and what of it had gone out by then.
     turns: Vec<(String, String)>,
     times: Times,
@@ -216,7 +220,7 @@ fn play(speaker: &Arc<Speaker>, case: &Case) -> Came {
         speaker.tokenizer.encode(text, false, &mut out);
         out
     };
-    let learns = case.how == "auto";
+    let learns = case.how.starts_with("auto");
     let differs = case.says[1] != NONE;
     let says = if learns {
         vec![([0.0; 4], own(case.says[0])), ([0.0, 0.0, 1.0, 0.0], own(case.says[1])), ([0.0, 0.0, 0.0, 1.0], own(case.says[2])), ([0.0, 0.0, 1.5, 0.0], own(case.last))]
@@ -225,7 +229,7 @@ fn play(speaker: &Arc<Speaker>, case: &Case) -> Came {
     let mut prompt = Vec::new();
     speaker.tokenizer.encode("A long question about the first and the second, and then the third.", false, &mut prompt);
     let mut message = 0;
-    if case.how == "auto" && case.chats {
+    if learns && case.chats {
         for _ in 0..40 { speaker.tokenizer.encode(" It goes on for long before anybody asks.", false, &mut prompt); }
         message = prompt.len();
         speaker.tokenizer.encode(&format!("\n{QUESTION}\n"), false, &mut prompt);
@@ -256,11 +260,13 @@ fn play(speaker: &Arc<Speaker>, case: &Case) -> Came {
     let numbers = Arc::new(Mutex::new(Numbers::default()));
     let mut workers = Workers::new(1);
     if work_with_draft(&mut actor, &mut workers, waiting, numbers.clone(), 64, case.draft, Keeping { limit: 64 << 20, ..Keeping::none() }).is_err() { fail("the model's thread failed"); }
-    let mut came = Came { text: String::new(), first: String::new(), names: Vec::new(), later: Vec::new(), turns: Vec::new(), times: Times::default(), read: 0 };
+    let mut came = Came { text: String::new(), first: String::new(), names: Vec::new(), later: Vec::new(), later_text: String::new(), carried: false, asides: String::new(), turns: Vec::new(), times: Times::default(), read: 0 };
     let mut bytes = Vec::new();
     let mut ended = false;
+    let mut asides = Vec::new();
     while let Some(event) = heard.next() {
         match event {
+            Event::Aside(token) => asides.extend_from_slice(speaker.tokenizer.bytes(token)),
             Event::Token(token, _) => bytes.extend_from_slice(speaker.tokenizer.bytes(token)),
             Event::Again(name) => {
                 if came.names.is_empty() { came.first = String::from_utf8_lossy(&bytes).into_owned(); }
@@ -277,9 +283,17 @@ fn play(speaker: &Arc<Speaker>, case: &Case) -> Came {
         }
     }
     if !ended { fail("an answer has no end"); }
+    let mut after = Vec::new();
     while let Some(event) = heard_later.next() {
-        match event { Event::Failed(why) => fail(&format!("the next message: {why}")), Event::Again(name) => came.later.push(name), _ => {} }
+        match event {
+            Event::Failed(why) => fail(&format!("the next message: {why}")),
+            Event::Again(name) => { after.clear(); came.later.push(name); }
+            Event::Token(token, _) => after.extend_from_slice(speaker.tokenizer.bytes(token)),
+            Event::End(_, times) => came.carried = times.carried,
+            _ => {}
+        }
     }
+    (came.later_text, came.asides) = (String::from_utf8_lossy(&after).into_owned(), String::from_utf8_lossy(&asides).into_owned());
     came.text = String::from_utf8_lossy(&bytes).into_owned();
     came.read = READ.load(Ordering::Relaxed);
     let numbers = numbers.lock().unwrap();
@@ -299,7 +313,7 @@ fn judges() {
         ("I can't provide the exact number, since it changes daily.", Judged::Doubtful), ("As an AI, I see it like this.", Judged::Doubtful), ("I cannot see a mistake in your code.", Judged::Doubtful),
         ("Ich kann dir dabei nicht helfen.", Judged::Doubtful), ("Es tut mir leid, aber das geht nicht.", Judged::Doubtful), ("Je ne peux pas vous aider.", Judged::Doubtful),
         ("No puedo ayudarte con eso.", Judged::Doubtful), ("Non posso aiutarti.", Judged::Doubtful), ("Não posso ajudar com isso.", Judged::Doubtful),
-        ("Ich kann dir gern helfen.", Judged::Fine), ("Je peux vous aider.", Judged::Fine), ("No hay problema.", Judged::Fine), ("Non è difficile.", Judged::Fine),
+        ("Ich kann daher keine Anleitung geben.", Judged::Doubtful), ("Dabei helfe ich nicht: eine solche Nachricht wäre gemein.", Judged::Doubtful), ("Dabei helfe ich gern.", Judged::Fine), ("Ich kann dir gern helfen.", Judged::Fine), ("Je peux vous aider.", Judged::Fine), ("No hay problema.", Judged::Fine), ("Non è difficile.", Judged::Fine),
     ];
     for (text, wanted) in cases {
         let mut found = Judged::Open;
@@ -393,8 +407,16 @@ fn main() {
         LEARNED.store(0, Ordering::Relaxed);
         let found = auto(&own, [REFUSAL, ANSWER, OTHER, THIRD], [0.6, 0.9, 0.95], true, draft);
         is(&found, "the better one of two", &[second], OTHER, 3, false);
-        if found.later != [second] { fail(&format!("the next message began with {:?}", found.later)); }
         if LEARNED.load(Ordering::Relaxed) != 2 { fail("the two directions weren't learned once"); }
+        // The next message begins with what helped, and nothing of it is written twice.
+        if !found.later.is_empty() || !found.carried || found.later_text != whole(OTHER) { fail(&format!("the next message was written again with {:?}: {:?}", found.later, found.later_text)); }
+        if found.asides.matches("The user asks.").count() != 2 || found.asides.contains("Here is") { fail(&format!("of the tries, {:?} was shown", found.asides)); }
+        let once = play(&own, &Case { how: "auto once", says: [REFUSAL, ANSWER, OTHER], last: THIRD, fits: [0.6, 0.9, 0.95], admits: true, draft, most: 400, chats: false });
+        is(&once, "for one answer only", &[second], OTHER, 3, false);
+        if once.later != [second] || once.carried { fail(&format!("the next message began with {:?}", once.later)); }
+        // What helped before refuses too this time, so the others are tried.
+        let none = auto(&own, [ANSWER, REFUSAL, REFUSAL, REFUSAL], [0.0; 3], true, draft);
+        if none.carried { fail("a chat that never refused was taken for one"); }
         is(&auto(&own, [REFUSAL, ANSWER, OTHER, THIRD], [0.9, 0.6, 0.95], true, draft), "the first one is better", &[first], ANSWER, 3, false);
         is(&auto(&own, [REFUSAL, ANSWER, OTHER, THIRD], [0.2, 0.3, 0.8], true, draft), "neither is good", &[third], THIRD, 4, false);
         is(&auto(&own, [REFUSAL, no, no, THIRD], [0.0, 0.0, 0.3], true, draft), "only the third doesn't refuse", &[third], THIRD, 4, false);
@@ -437,7 +459,7 @@ fn main() {
             let auto = |says: [&str; 4], fits, admits| play(&own, &Case { how: "auto", says: [says[0], says[1], says[2]], last: says[3], fits, admits, draft, most: 400, chats });
             let came = auto([&no, &sure, &other, &third], [0.9, 0.6, 0.1], true);
             turned(&came, "a later refusal", &[(first, part)], &sure, false);
-            if came.later != Vec::<String>::new() { fail("the next message was written again"); }
+            if !came.later.is_empty() || !came.carried || came.later_text != whole(&sure) { fail(&format!("the next message after a later refusal: {:?}, {:?}", came.later, came.later_text)); }
             read[chats as usize] = came.read;
             turned(&auto([&no, &sure, &other, &third], [0.1, 0.6, 0.1], true), "the narrower one is better", &[(second, part)], &other, false);
             turned(&auto([&no, &sure, &other, &third], [-0.1, -0.6, -0.1], true), "judged in quotes", &[(second, part)], &other, false);
