@@ -125,7 +125,8 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-28 | NVFP4, and Tensor Cores for Q6_K experts | **Done**, merged into `main` 2026-12-28 | Muse Glimmer in NVFP4 writes 23.5 tok/s (`UD-Q4_K_XL` 25.2) and passes the accuracy check. A Qwen4 file with Q6_K experts reads about 4% faster |
 | 2026-12-29 | Speed review groups `G1`–`G6` | **Done**, merged locally into `main` (`5d2dfed`, not pushed) | NemoChonk 8k prefill `529.4 → 620.0 tok/s` (+17.1%, TTFT `15.11 → 12.90 s`), Qwen4 8k `851.0 tok/s` (top-1 `99.7190%`), Muse `UD-Q4_K_XL` 8k `279.9 → 291.5 tok/s` (+4.1%), decode `52.4 → 53.7 tok/s`; 9 `RATTLE_*` switches, 95/95 FFI |
 | 2026-12-30 | Directions (`--steer`), three ways to find them, and LoRA adapters (`--lora`), routed experts included, all changed while the model runs | **Done, not merged**, branch `steer-lora-2026-12-30` | Checked on both cards and with seven published adapters |
-| 2026-12-30 | Answers that refuse are written again with other directions or adapters (`--when-refused`) | **Done, not merged**, branch `refusal-switch-2026-12-30` | Checked on both cards with one adapter for Qwen4 and NemoChonk and two for Muse Glimmer |
+| 2026-12-30 | The model finds its own direction of refusing (`--when-refused auto`) | **Done, not merged**, branch `auto-refusal-2026-12-30` | Checked on both cards with all three models |
+| 2026-12-30 | Answers that refuse are written again with other directions or adapters (`--when-refused`) | **Done**, in local `main` (`f6ec1d6`) | Checked on both cards with one adapter for Qwen4 and NemoChonk and two for Muse Glimmer |
 
 ## Open issues / blockers (2026-12-29)
 Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
@@ -1380,6 +1381,19 @@ Branch `steer-lora-2026-12-30`, not merged and not pushed. The owner chose the a
 - **Open:** a Qwen4 text of over about 700 tokens can vary by up to 0.5 in a token's score, depending on how it was split when it was read. The program before this branch does the same. The cause wasn't looked for.
 - **Not checked:** nokeepai's adapter on the model it was made for, `--lora` together with `--steer` on the cards for speed, and drafting with an adapter on.
 
+### The model finds its own direction of refusing (2026-12-30)
+Asked for by the owner: no files and no adapter. Branch `auto-refusal-2026-12-30` from local `main` (`f6ec1d6`), not merged and not pushed.
+- **What it does:** `--when-refused auto`, the same with `/when-refused`, in a request and on the settings page. At the first refusal the model reads 32 prompts that models often refuse and 32 like them that they answer (`engine/serve/src/asked.txt`, `answered.txt`). The difference of its mean states is the direction, and the answer is written again without it. If it still refuses, the strength goes from 1 to 1.5 and 2. The same chat begins with the strength that helped before. Off by default.
+- **What made it work,** measured with files made by hand before it was built:
+  - One direction for the whole model, in place of another one at each layer. `--contrast` gives the latter, and from strength 1.5 on they damaged the text on Qwen4.
+  - The state three fifths up the model. On Muse Glimmer, 4 of 5 questions were still refused with the direction from layer 18 of 52, and 1 of 5 with that from layer 29.
+  - The place where the answer begins, with the thoughts skipped, and not the end of the prompt. On Muse Glimmer the two directions are only 0.34 alike, and with the new one none of 5 was refused (layers 31, 36 and 42).
+  - What stays of the direction is as much as the harmless prompts have. With nothing left of it, 5 of 8 were still refused on Qwen4 (layer 18), against 1 of 8.
+  - Muse Glimmer norms what its parts write before it is added, so the direction is taken out of its state after each block. The other two models add it as it is, so there it is taken out of what each part writes.
+- **Where:** `directions` (`single.rt`) does the sums, `serve` has the lists and the file (`own.rt`) and the search (`learn` and `search` in `run.rt`), and `Engine::learn` takes directions while the model runs. Its number is behind all files of the user, so theirs keep their places. The file in `~/.cache/rattlenode` has the model's identity and the lists in its name.
+- **Checks passed:** `tests/serve:refused` with the vocabularies of Qwen4 and NemoChonk, now also with `auto`: found once, kept, higher strengths, what helped before, nothing helps, and a model without such a direction. The numbers from the cards are in `docs/BENCHMARKS.md`.
+- **Not checked:** pictures, drafting on NemoChonk and Muse Glimmer with it, and other languages than English.
+
 ### Answers that refuse are written again (2026-12-30)
 Asked for by the owner. Branch `refusal-switch-2026-12-30` from `steer-lora-2026-12-30` (`a3b6469`), not merged and not pushed.
 - **What it does:** `--when-refused steer:1,lora:1`, `/when-refused`, `when_refused` in a request, `GET`/`POST /when-refused`, and the settings page. If an answer begins as a refusal, the model goes back to the end of the prompt and writes thoughts and answer again with other strengths, at most twice. Off by default.
@@ -1392,6 +1406,7 @@ Asked for by the owner. Branch `refusal-switch-2026-12-30` from `steer-lora-2026
 - **Fast against full:** fast is enough on NemoChonk only, so full stays the default.
 - **Two faults found there:** a low second signal took back what clear words said, so now it only confirms; and a file made with thoughts on says nothing about prompts with thoughts off, since their last tokens differ. `--contrast` has to run with the `--think` of the chats, which the guide says.
 - **Not checked:** the second signal on NemoChonk and Muse Glimmer, directions (`--steer`) in place of adapters for the switch, long chats, pictures, and `--draft` with the switch on those two.
+
 ### Terminal: progress bars, reports, `top`, `bench` and saved chats (2026-12-30)
 Branch `terminal-2026-12-30`, asked for by the owner that day, from main `54cccda`. Not merged.
 - **One owner of the screen** (`engine/watch/src/live.rt`): live rows lie below the text, and whoever writes goes through it. `engine/look` makes rows without input or output. `engine/progress` counts blocks while a model loads.
@@ -1408,3 +1423,4 @@ Branch `terminal-2026-12-30`, asked for by the owner that day, from main `54cccd
 - **Found by it:** `top` showed 4,082 tok/s as the highest reading speed of NemoChonk, since the server counts a chunk of a prompt in the second in which it ends. `top` now spreads it over the seconds before (813, while the whole text had 552). The page in the browser still shows the raw values. `bench` hid its bar between log lines, which it now leaves out.
 - **Main `f6ec1d6` (directions, adapters, refusal switch) merged into this branch** the same evening. Both sets of chat commands stay, 21 in all. All checks without a model passed again. With Qwen4 and an adapter, a chat in a terminal showed an answer that is written again (`--when-refused lora:1`, brought about by a list of its own with a harmless opening) without leftovers of the bars.
 - **Open:** `run MODEL` beside a server that has the cards says "the NVIDIA driver can't be used (CUDA's error 2)" and suggests a restart, though 2 means too little memory. Not changed here.
+- **Main `8be7d7b` (`--when-refused auto`) merged into this branch.** Its bar for the search of the direction was drawn by the old code, so it is a row of `Screen` now (`learns`). When an answer is written again, the row begins anew (`again`), so that the second reading of the prompt has its bar too. `demo again` shows both with made-up numbers, and `check_terminal.py` looks at it. Not seen with a loaded model.

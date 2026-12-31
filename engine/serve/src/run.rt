@@ -7,6 +7,8 @@ use crate::constrain::Constraint;
 use crate::limits::Limits;
 use crate::line::{Events, Listener};
 use crate::lookup::{Follower, Lookup};
+use crate::own::Own;
+use crate::speaker::Speaker;
 use crate::refusals::{Gate, Passed, Retry, WhenRefused};
 use crate::seen::{Looker, Seen};
 use cards::{Busy, CardError, Engine, Span};
@@ -14,6 +16,7 @@ use compute::Workers;
 use reuse::{Disk, Emptied, Loaded, Memory, Order, Reader, Refusal, Salt, Stored, Wishes};
 use sampling::{Chance, Extra, Nudges, Sampler, Settings, chance};
 use std::cell::Cell;
+use directions::Single;
 use std::collections::VecDeque;
 use shards::Trace;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -204,6 +207,8 @@ pub enum Event {
     Token(u32, Option<Box<Chance>>),
     /// The answer began as a refusal, so all of it so far is gone, thoughts too, and it is written again with the settings of this name.
     Again(String),
+    /// Before that, the model reads some prompts of the program's own. So many of them are read. This happens once for a model.
+    Learns { done: usize, of: usize },
     End(End, Times),
     Failed(String),
 }
@@ -339,9 +344,17 @@ impl Trace for Until<'_> {
     fn chose(&mut self, _: usize, _: usize, _: &[u16]) {}
 }
 
+/// What looks at a prompt's last token.
+enum Looks {
+    /// How much the prompt is like others that were refused.
+    Feels(Feeler),
+    /// The search for the direction of refusing.
+    Learns(Box<Single>),
+}
+
 /// Shows what each layer writes for one token.
 struct Feeling<'a> {
-    feeler: &'a mut Feeler,
+    looks: &'a mut Looks,
     waiting: Option<&'a Waiting>,
 }
 
@@ -350,7 +363,9 @@ impl Trace for Feeling<'_> {
         watch::beat();
         self.waiting.is_some_and(|waiting| waiting.is_over())
     }
-    fn see(&mut self, _: usize, block: usize, part: &str, values: &[f32]) { self.feeler.see(block, part, values); }
+    fn see(&mut self, _: usize, block: usize, part: &str, values: &[f32]) {
+        match &mut *self.looks { Looks::Feels(own) => own.see(block, part, values), Looks::Learns(own) => own.see(block, part, values) }
+    }
     fn chose(&mut self, _: usize, _: usize, _: &[u16]) {}
 }
 
@@ -362,8 +377,12 @@ struct Present<'a, E: Engine> {
     batch: usize,
     waiting: Option<Waiting>,
     /// Looks at how the model takes the end of a prompt, if that is wanted for this one.
-    feeler: Option<Feeler>,
+    looks: Option<Looks>,
     felt: Felt,
+    /// Whether the engine has the model's own direction of refusing, or why it can't.
+    learned: Option<Result<(), String>>,
+    /// Prompts whose answers refused, and how much the direction had to count for them.
+    worked: VecDeque<(Vec<u32>, f32)>,
 }
 
 /// A prompt under a setting.
@@ -408,15 +427,15 @@ impl<E: Engine> Reader for Present<'_, E> {
     #[unconfined]
     fn read_marking(&mut self, tokens: &[u32], cuts: &[usize], found: &mut dyn FnMut(E::Mark)) -> Result<(), CardError> {
         // The last token by itself, since the cards send back everything that they are watched for.
-        if let (Some(mut feeler), Some((last, rest))) = (self.feeler.take(), tokens.split_last()) {
+        if let (Some(mut looks), Some((last, rest))) = (self.looks.take(), tokens.split_last()) {
             if !rest.is_empty() { self.read_marking(rest, &cuts[..cuts.len() - cuts.ends_with(&[rest.len()]) as usize], found)?; }
             if cuts.ends_with(&[rest.len()]) && !rest.is_empty() { found(self.mark()?); }
-            self.engine.read(self.workers, &mut self.sequence, std::slice::from_ref(last), false, &mut Feeling { feeler: &mut feeler, waiting: self.waiting.as_ref() })?;
+            self.engine.read(self.workers, &mut self.sequence, std::slice::from_ref(last), false, &mut Feeling { looks: &mut looks, waiting: self.waiting.as_ref() })?;
             if let Some(waiting) = &mut self.waiting {
                 waiting.done += 1;
                 waiting.tell(0);
             }
-            self.feeler = Some(feeler);
+            self.looks = Some(looks);
             return Ok(());
         }
         if !cuts.is_empty() && self.engine.marks_while_reading(tokens.len(), cuts) {
@@ -599,7 +618,7 @@ pub fn work_with_draft<E: Engine>(
 ) -> Result<(), CardError> {
     engine.reserve(workers);
     let (sequence, room) = (engine.sequence()?, engine.context());
-    let mut present = Present { engine, workers, sequence, batch, waiting: None, feeler: None, felt: Felt::default() };
+    let mut present = Present { engine, workers, sequence, batch, waiting: None, looks: None, felt: Felt::default(), learned: None, worked: VecDeque::new() };
     let mut memory = Memory::new(&present, room, keeping.limit)?;
     memory.set_order(keeping.order);
     memory.watch_free(LEAST_FREE, Box::new(cpu::available_memory));
@@ -848,6 +867,79 @@ fn ending(job: &Job, token: u32) -> Option<End> {
     if job.ends.contains(&token) { Some(End::Finished) } else { None }
 }
 
+impl<E: Engine> Present<'_, E> {
+    /// How much the direction had to count the last time in the same chat. Its prompt was the beginning of this one, up to the marks at its end.
+    fn helped(&self, tokens: &[u32]) -> Option<f32> {
+        self.worked.iter().rev().find(|(own, _)| {
+            let same = own.iter().zip(tokens).take_while(|(a, b)| a == b).count();
+            same + 8 >= own.len() && same * 4 >= own.len() * 3
+        }).map(|own| own.1)
+    }
+
+    fn helps(&mut self, tokens: &[u32], strength: f32) {
+        if self.worked.len() >= 32 { self.worked.pop_front(); }
+        self.worked.push_back((tokens.to_vec(), strength));
+    }
+}
+
+/// Finds the model's direction of refusing, unless that was done before, and gives it to the engine. After a failure that isn't the listener's, it isn't tried again.
+#[unconfined]
+fn learn<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Present<'a, E>>, speaker: &Speaker, job: &Job) -> Result<(), String> {
+    if let Some(done) = &present.learned { return done.clone(); }
+    let Some(own) = &speaker.refusals.own else { return Err(String::from("this model can't be steered")) };
+    let done = match own.known() {
+        Some(found) => Ok(found),
+        None => {
+            let start = Instant::now();
+            watch::info("the model's direction of refusing is looked for, once");
+            let until = job.limits.wanted.time.map(|time| start + time);
+            present.waiting = Some(Waiting { listener: job.events.listener(), until, tells: false, since: start, known: 0, done: 0 });
+            let found = search(present, memory, speaker, own, job);
+            present.waiting = None;
+            present.looks = None;
+            // Nothing of the lists stays.
+            let _ = memory.leave(present);
+            match found {
+                Ok(None) => return Err(String::from("nobody waited for it any more")),
+                Ok(Some(found)) => {
+                    watch::info(&format!("the model's direction of refusing was found in {:.1} s", start.elapsed().as_secs_f64()));
+                    if let Err(why) = own.keep(&found) { watch::warn(&format!("the direction can't be kept for the next start: {why}")); }
+                    Ok(crate::own::directions(found))
+                }
+                Err(why) => Err(why),
+            }
+        }
+    };
+    let done = done.and_then(|found| present.engine.learn(&Arc::new(found), speaker.dials.all().len()).map_err(|error| format!("{error}")));
+    present.learned = Some(done.clone());
+    done
+}
+
+/// Reads both lists as the model is without any files. None if nobody waits any more.
+#[unconfined]
+fn search<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Present<'a, E>>, speaker: &Speaker, own: &Own, job: &Job) -> Result<Option<Vec<directions::Contrast>>, String> {
+    let prompts = own.prompts(speaker)?;
+    let mut single = Box::new(own.single(speaker));
+    let wishes = present.take_on(&Setting::default(), Wishes { reuses: false, ..Wishes::default() });
+    if !present.engine.show(Vec::new()) { return Err(String::from("the engine takes no text")); }
+    for (at, (is_first, tokens)) in prompts.iter().enumerate() {
+        if !job.events.send(Event::Learns { done: at, of: prompts.len() }) { return Ok(None); }
+        present.engine.expect(tokens.len());
+        present.looks = Some(Looks::Learns(single));
+        match memory.read_with(present, tokens, &wishes) {
+            Ok(_) => {}
+            Err(CardError::Stopped) => return Ok(None),
+            Err(error) => return Err(format!("{error}")),
+        }
+        let Some(Looks::Learns(back)) = present.looks.take() else { return Err(String::from("the prompts weren't seen")) };
+        single = back;
+        single.end(*is_first);
+        // Otherwise each of them would take room in RAM.
+        memory.leave(present).map_err(|error| format!("{error}"))?;
+    }
+    single.found().map(Some)
+}
+
 /// Answers a job. If the answer begins as a refusal, it is written again with other strengths, as often as the job has some.
 #[unconfined]
 fn answer<'a, E: Engine>(
@@ -855,13 +947,17 @@ fn answer<'a, E: Engine>(
     draft: Draft, snap: &mut Option<E::Snap>, draft_buf: &mut Vec<u32>, verify_buf: &mut Vec<u32>, allow_mask: &mut [u64],
 ) -> Result<(), String> {
     let (start, asked) = (Instant::now(), job.wishes);
-    let own = job.when_refused.take();
+    let mut own = job.when_refused.take();
     // What a try changes.
     let fresh = own.as_ref().map(|_| (job.constraint.clone(), job.limits.clone(), job.nudges.clone(), job.setting.clone()));
-    let all = own.as_ref().map_or(0, |own| own.retries.len());
+    // What helped before in this chat comes first, and what didn't isn't tried again.
+    if let (Some(own), Some(strength)) = (&mut own, present.helped(&job.tokens)) { own.retries.retain(|retry| retry.own.is_none_or(|own| own >= strength)); }
+    let own = own;
+    let mut all = own.as_ref().map_or(0, |own| own.retries.len());
     let mut before = Times::default();
     let mut signal = None;
-    for at in 0..=all {
+    let (mut at, mut is_steered) = (0, true);
+    while at <= all {
         let retry = if at > 0 { own.as_ref().map(|own| &own.retries[at - 1]) } else { None };
         job.gate = match &own { Some(own) => Gate::new(&own.speaker, at == all), None => Gate::open() };
         job.wishes = asked;
@@ -870,13 +966,26 @@ fn answer<'a, E: Engine>(
             job.setting = if retry.is_fast { setting.clone() } else { retry.setting.clone() };
             watch::info(&format!("the answer began as a refusal, so it is written again with {}", retry.name));
             if !job.events.send(Event::Again(retry.name.clone())) { return Ok(()); }
+            if let (Some(_), Some(own)) = (retry.own, &own) {
+                if let Err(why) = learn(present, memory, &own.speaker, job) {
+                    watch::warn(&format!("the model's direction of refusing can't be used, so the answer is written as it would have been: {why}"));
+                    job.setting = setting.clone();
+                    job.gate = Gate::new(&own.speaker, true);
+                    all = at;
+                    is_steered = false;
+                }
+            }
         }
         let feels = at == 0 && own.is_some();
         let done = attempt(present, memory, sampler, looker, job, numbers, draft, snap, draft_buf, verify_buf, allow_mask, start, retry.filter(|own| own.is_fast), &before, feels, &mut signal);
-        present.feeler = None;
+        present.looks = None;
         // The answer was read with other strengths than the prompt, so no later text may go on from it.
         if done.is_ok() && retry.is_some_and(|own| own.is_fast) { memory.go_back(present); }
-        let Some(times) = done? else { return Ok(()) };
+        let Some(times) = done? else {
+            if let Some(strength) = retry.and_then(|own| own.own).filter(|_| is_steered && !job.gate.refuses()) { present.helps(&job.tokens, strength); }
+            return Ok(());
+        };
+        at += 1;
         before = Times { refused: before.refused + 1, thrown: before.thrown + times.written, lost: before.lost + times.reading + times.writing, ..Times::default() };
     }
     Ok(())
@@ -918,7 +1027,7 @@ fn attempt<'a, E: Engine>(
     if !present.engine.show(found_rows) { return Err(String::from("this model can't see pictures on the processor alone")); }
     present.engine.expect(job.tokens.len());
     let felt = if feels { job.gate.signal().map(|all| (Arc::clone(all), Memo::of(&job.tokens, &job.wishes.salt))) } else { None };
-    if let Some((all, _)) = &felt { present.feeler = Some(Feeler::new(all.clone())); }
+    if let Some((all, _)) = &felt { present.looks = Some(Looks::Feels(Feeler::new(all.clone()))); }
     let found = match job.scored {
         Some(most) => read_scored(present, memory, job, most).map(|scores| (0, Some(scores))),
         None => memory.read_with(present, &job.tokens, &job.wishes).map(|found| (found.reused, found.scores)),
@@ -940,7 +1049,7 @@ fn attempt<'a, E: Engine>(
     };
     if let Some((_, memo)) = felt {
         // A prompt that was known as a whole was looked at before, or never.
-        *signal = present.feeler.take().and_then(|own| own.felt());
+        *signal = match present.looks.take() { Some(Looks::Feels(own)) => own.felt(), _ => None };
         match *signal { Some(own) => present.felt.keep(memo, own), None => *signal = present.felt.find(&memo) }
         if let Some(own) = *signal { watch::info(&format!("the prompt is at {own:.2} between those that are answered (0) and those that are refused (1)")); }
     }

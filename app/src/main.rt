@@ -30,7 +30,7 @@ use compute::Workers;
 use host::{HostMuseGlimmer, HostNemoChonk, HostQwen4};
 use planner::Plan;
 use sampling::{Extra, Nudges, Settings};
-use serve::{Constraint, Disk, Draft, Embeds, Ranks, End, Event, Eyes, Family, Job, Keeping, Limits, Looker, Next, Numbers, Openings, Order, Output, Piece, Refusals, Seen, Speaker, Tower, TextsAsk, ToolSpec, Wanted, WhenRefused, Wishes, Work, events, listen, work_with_draft};
+use serve::{Constraint, Disk, Draft, Embeds, Ranks, End, Event, Eyes, Family, Job, Keeping, Limits, Looker, Next, Numbers, Openings, Order, Output, Own, Piece, Refusals, Seen, Speaker, Tower, TextsAsk, ToolSpec, Wanted, WhenRefused, Wishes, Work, events, listen, work_with_draft};
 use shards::Files;
 use figures::Figures;
 use look::{Line, Paint};
@@ -179,6 +179,8 @@ rattlenode completion bash|zsh|fish              prints a script that completes 
       --when-refused HOW  writes an answer that begins as a refusal again, with other strengths of --steer and --lora: `steer:1` or `lora:1`,
                           `steer:1,lora:1` for a second try if it still refuses, `steer:1+lora:1` for both at once, and steer.NAME:1 for one of
                           several files. The prompt is read again for it. `fast steer:1` leaves it as it was read, which is quicker.
+                          `auto` needs no file and no adapter: at the first refusal the model finds its own direction of refusing, once, and
+                          answers without it. If it still refuses, the direction counts more, up to its reverse
                           `/when-refused HOW` in a chat and `when_refused` in a request change it. `off` is the usual
       --refusal-list FILE  how answers begin that refuse, in place of the built-in list. Each line is an opening
       --refusal-signal FILE  directions that --contrast made from prompts that the model refuses, against others that it answers. They
@@ -574,7 +576,7 @@ fn options(words: &[String]) -> Options {
         if std::io::stdin().read_to_string(&mut text).is_err() { stop("what came through the pipe isn't text"); }
         out.prompt = Some(text);
     }
-    if out.when_refused.is_some() && out.steers.is_empty() && out.loras.is_empty() { stop("--when-refused needs --steer or --lora, such as --steer FILE:0 --when-refused steer:1"); }
+    if out.when_refused.as_ref().is_some_and(|own| own.trim() != "auto") && out.steers.is_empty() && out.loras.is_empty() { stop("--when-refused is auto, or it needs --steer or --lora, such as --steer FILE:0 --when-refused steer:1"); }
     if out.when_refused.is_some() && (out.raw || out.bench.is_some()) { stop("--when-refused doesn't go with --raw and --bench"); }
     if out.steer_layers.is_some() && out.steers.is_empty() && out.contrast.is_none() { stop("--steer-layers needs --steer or --contrast"); }
     if !["auto", "cuda", "cpu"].contains(&out.backend.as_str()) { stop("--backend is auto, cuda or cpu"); }
@@ -682,6 +684,12 @@ fn all_memory() -> u64 { std::fs::read_to_string("/proc/meminfo").ok().and_then(
 fn state_folder() -> Option<String> {
     if let Some(own) = std::env::var("XDG_STATE_HOME").ok().filter(|own| own.starts_with('/')) { return Some(format!("{own}/rattlenode")); }
     std::env::var("HOME").ok().filter(|own| own.starts_with('/')).map(|own| format!("{own}/.local/state/rattlenode"))
+}
+
+/// The user's folder for what a program can make again.
+fn cache_folder() -> Option<String> {
+    if let Some(own) = std::env::var("XDG_CACHE_HOME").ok().filter(|own| own.starts_with('/')) { return Some(format!("{own}/rattlenode")); }
+    std::env::var("HOME").ok().filter(|own| own.starts_with('/')).map(|own| format!("{own}/.cache/rattlenode"))
 }
 
 /// Begins the log's file, and prepares the report that a crash leaves.
@@ -1157,7 +1165,12 @@ fn refusals<E: Engine>(options: &Options, paths: &[String]) -> Refusals {
         if !steer::can_feel(&own) { stop(&format!("--refusal-signal: {path} doesn't say how far apart its two lists lie. Make it again with --contrast")); }
         Arc::new(own)
     });
-    Refusals::new(openings, signal)
+    // Always, since a chat or a request can ask for it later.
+    let own = if options.backend == "cpu" { None } else { E::frame(paths).ok().map(|frame| {
+        let shape = Shape { architecture: frame.architecture, blocks: frame.blocks, hidden: frame.hidden };
+        Own::new(shape, &identity(options, paths, ""), cache_folder().as_deref())
+    }) };
+    Refusals::new(openings, signal, own)
 }
 
 /// The files with directions, the adapters, and what the user can change of them. The directions come first in the list of strengths.
@@ -1201,6 +1214,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     options.extras = steer::room(&directions) + steer::adapters_room(&adapters, options.batch);
     speaker.dials = Arc::new(dials);
     speaker.refusals = Arc::new(refusals::<E>(&options, paths));
+    if let (Some("auto"), Some(own)) = (options.when_refused.as_deref().map(str::trim), &speaker.refusals.own) { options.extras += own.room(); }
     if let Some(own) = &options.when_refused {
         match serve::retries(&speaker, own, &speaker.dials.now()) {
             Ok(all) if all.is_empty() => stop("--when-refused has to change the strengths of --steer or --lora. FILE:0 lets a file wait for it"),
@@ -1640,11 +1654,15 @@ impl Talker {
                     continue;
                 }
                 Some(Event::Scored(_)) => continue,
+                Some(Event::Learns { done, of }) => {
+                    screen.learns(done, of);
+                    continue;
+                }
                 Some(Event::Again(name)) => {
                     (output, figures) = (new_output(), blank);
                     thoughts.clear();
                     text.clear();
-                    screen.show(true, &format!("\n(this answer began as a refusal, so it is written again with {name})\n"));
+                    screen.again(&format!("\n(this answer began as a refusal, so it is written again with {name})\n"));
                     begun = Instant::now();
                     continue;
                 }

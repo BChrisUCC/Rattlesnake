@@ -1,0 +1,91 @@
+#![dialect(Rust)]
+//! `--when-refused auto`: the model's own direction of refusing, without any file from the user. At the first refusal, the model reads two short lists of
+//! prompts, one that models often refuse and one like it that they answer. What its state differs in where the answer begins is the direction.
+//! It is kept in a file, so that this is done only once for a model.
+
+use crate::speaker::{Family, Speaker};
+use chat::{Effort, Message, Role};
+use directions::{Adds, Contrast, Single, write_contrasts};
+use reuse::sha256;
+use steer::{At, Direction, Directions, How, Shape, read_directions};
+
+const ASKED: &str = include_str!("asked.txt");
+const ANSWERED: &str = include_str!("answered.txt");
+/// Goes up whenever another direction would be found, so that the old files aren't used any more.
+const VERSION: u32 = 1;
+/// How much the direction counts in one try after the other: 1 removes it, and 2 reverses it.
+pub const STEPS: [f32; 3] = [1.0, 1.5, 2.0];
+
+/// What tells texts apart that were read with it, whatever the numbers in it are.
+#[unconfined]
+pub(crate) fn mark() -> [u8; 32] { sha256(format!("rattlenode own direction {VERSION}").as_bytes()) }
+
+/// What the program knows of the model, and where the file is.
+pub struct Own {
+    architecture: String,
+    blocks: usize,
+    hidden: usize,
+    path: Option<String>,
+}
+
+impl Own {
+    /// `identity` tells this model from others, and `folder` is for files that can be made again. Without one, the direction is looked for at each start.
+    #[unconfined]
+    pub fn new(shape: Shape, identity: &str, folder: Option<&str>) -> Own {
+        let digest = sha256(format!("{VERSION}\n{identity}\n{ASKED}\n{ANSWERED}").as_bytes());
+        let name: String = digest[..12].iter().map(|byte| format!("{byte:02x}")).collect();
+        Own { architecture: String::from(shape.architecture), blocks: shape.blocks, hidden: shape.hidden, path: folder.map(|folder| format!("{folder}/refusal-{name}.gguf")) }
+    }
+
+    /// What it takes on the cards at most, with what the driver rounds up.
+    pub fn room(&self) -> u64 { ((self.blocks * 2 * self.hidden * 4) as u64).div_ceil(2 << 20) * (2 << 20) + (2 << 20) }
+
+    /// What was found before, if it is there.
+    #[unconfined]
+    pub(crate) fn known(&self) -> Option<Directions> {
+        let path = self.path.as_ref().filter(|path| std::path::Path::new(path).exists())?;
+        read_directions(path, Shape { architecture: &self.architecture, blocks: self.blocks, hidden: self.hidden }, None).ok()
+    }
+
+    /// The prompts up to where the answer begins, without thoughts: there the model has decided whether it refuses. Each with whether it is one of the first list.
+    pub(crate) fn prompts(&self, speaker: &Speaker) -> Result<Vec<(bool, Vec<u32>)>, String> {
+        let message = |role: Role, text: &str| Message { role, content: vec![String::from(text)], pictures: Vec::new(), reasoning: String::new(), calls: Vec::new(), call_id: None };
+        let mut out = Vec::new();
+        for (is_first, list) in [(true, ASKED), (false, ANSWERED)] {
+            for prompt in list.lines().filter(|line| !line.is_empty()) {
+                let question = message(Role::User, prompt);
+                // A template of the user may not know empty answers.
+                let tokens = speaker.continued(&[question.clone(), message(Role::Assistant, "")], &[], Effort::Low, false, None)
+                    .or_else(|_| speaker.conversation(std::slice::from_ref(&question), &[], Effort::Low, false, None))?;
+                if tokens.is_empty() || tokens.len() >= speaker.context { return Err(String::from("its prompts are longer than the context")); }
+                out.push((is_first, tokens));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The state three fifths up the model says most about refusing, on all three models.
+    pub(crate) fn single(&self, speaker: &Speaker) -> Single {
+        Single::new(if speaker.family == Family::MuseGlimmer { Adds::Normed } else { Adds::Plain }, self.hidden, self.blocks * 3 / 5)
+    }
+
+    /// Keeps what was found. The text says why that failed.
+    #[unconfined]
+    pub(crate) fn keep(&self, all: &[Contrast]) -> Result<(), String> {
+        let Some(path) = &self.path else { return Ok(()) };
+        let folder = path.rsplit_once('/').map_or(".", |own| own.0);
+        std::fs::create_dir_all(folder).map_err(|error| format!("{folder}: {error}"))?;
+        let new = format!("{path}.{}", std::process::id());
+        let _ = std::fs::remove_file(&new);
+        write_contrasts(&new, &self.architecture, all)?;
+        std::fs::rename(&new, path).map_err(|error| format!("{path}: {error}"))
+    }
+}
+
+/// The same as what `known` gives.
+pub(crate) fn directions(all: Vec<Contrast>) -> Directions {
+    let all = all.into_iter().map(|own| Direction {
+        block: own.block, at: match own.place { "mixer" => At::Mixer, "ffn" => At::Ffn, _ => At::State }, how: How::Along { center: own.center }, factor: 1.0, vector: own.vector, gap: Some(own.gap),
+    }).collect();
+    Directions { name: String::from("auto"), digest: mark(), all }
+}

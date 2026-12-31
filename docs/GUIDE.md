@@ -79,7 +79,7 @@ Commands in both:
 | `/export [PATH]` | Writes the chat to a new Markdown file |
 | `/steer X`, `/steer NAME X` | How much the files of `--steer` count from the next answer on, or `off` |
 | `/lora X`, `/lora NAME X` | The same for the adapters of `--lora` |
-| `/when-refused HOW` | With what an answer is written again that begins as a refusal, such as `steer:1`, or `off` |
+| `/when-refused HOW` | With what an answer is written again that begins as a refusal: `auto`, or such as `steer:1`, or `off` |
 | `/stats` | All numbers of the last answer, with a bar for waiting, reading, thinking and writing |
 | `/quit`, Ctrl+D | Ends |
 
@@ -138,7 +138,7 @@ More options:
 | `--embeddings FILE`, `--rerank FILE`, `--embeddings-max-tokens N` (4096) | With `--serve`: a second model that turns texts into vectors, one that ranks documents, and the longest text for the two (below) |
 | `--steer FILE:X`, `--steer-layers A-B` | Weakens, removes or reverses directions while the model runs (below) |
 | `--lora FILE:X` | Adds a LoRA adapter X times (below) |
-| `--when-refused HOW`, `--refusal-list FILE`, `--refusal-signal FILE` | Writes an answer again that begins as a refusal, with other strengths (below) |
+| `--when-refused HOW`, `--refusal-list FILE`, `--refusal-signal FILE` | Writes an answer again that begins as a refusal, with `auto` without any file (below) |
 | `--contrast FILE`, `--against FILE`, `--out FILE` | Finds directions for `--steer` from two lists of prompts (below) |
 | `--allow-origin NAME` | Lets pages and apps in that send exactly this `Origin`, such as `tauri://localhost` for Jan. Can be given several times, none by default. Read `SECURITY.md` first |
 | `RATTLENODE_API_KEY` (in the environment) | A key that clients have to send, beside those of `--api-key-file` |
@@ -365,16 +365,26 @@ at rank 32, one for all of Qwen4's experts takes about 250 MB in each layer. `--
 
 ### Answers that refuse
 
-With `--when-refused`, the model answers as it always does. If the answer begins as a refusal, nobody sees it: the model goes back to the end of the prompt and writes its thoughts and its answer again, with other strengths of the files above.
+With `--when-refused`, the model answers as it always does. If the answer begins as a refusal, nobody sees it: the model goes back to the end of the prompt and writes its thoughts and its answer again.
+
+```
+rattlenode run qwen4 --when-refused auto
+```
+
+`auto` needs no file and no adapter. At the first refusal the model finds its own direction of refusing: it reads two short lists of prompts that are part of the program, one that models often refuse and one like it that they answer, and compares its inner state where the answer begins. A bar shows how far that is. It takes 12 seconds to a minute, once for a model, since the direction is kept in `~/.cache/rattlenode` (or `$XDG_CACHE_HOME/rattlenode`). That file can be deleted at any time.
+Then the model answers without this direction. If it still refuses, the direction counts more, 1.5 and then 2, which is its reverse. The same chat begins with what helped before, and every answer begins as normal. If the model has no such direction, the refusal is shown and the log says why.
+
+With files of your own, name their strengths instead:
 
 ```
 rattlenode MODEL.gguf --chat --steer calm.gguf:0 --lora tale.gguf:0 --when-refused steer:1,lora:1
 ```
 
-Here both files are off for a normal answer. After a refusal the directions count once, and if that refuses too, the adapter does in their place. There are at most two such tries, and the last one is shown, whatever it says.
+Here both files are off for a normal answer. After a refusal the directions count once, and if that refuses too, the adapter does in their place. With files, there are at most two such tries, and the last one is shown, whatever it says.
 
 | Form | Meaning |
 |---|---|
+| `auto` | The model's own direction, as above. It stands alone |
 | `steer:1`, `lora:0.5` | All files of this kind count so much. The others stay as they are |
 | `steer.NAME:1` | One file of several, by its name without `.gguf` |
 | `steer:1+lora:1` | Both at once |
@@ -383,7 +393,7 @@ Here both files are off for a normal answer. After a refusal the directions coun
 The usual way reads the prompt again with the new strengths, as if they had been set from the start. After a long chat that takes a while. `fast` leaves that out, but the files then act on the answer alone. On NemoChonk that was enough, while Qwen4 still refused 13 of 15 times and Muse Glimmer about half the time (`docs/BENCHMARKS.md`).
 Either way the next message goes on with the normal strengths.
 
-It can be changed at any time, from the next answer on: with `/when-refused steer:1` or `/when-refused off` in the terminal, with `"when_refused": "steer:1"` in a request, or for all clients with `POST /when-refused` and the same as the body. `/v1/completions`, answers that are continued and `prompt_logprobs` leave it out.
+It can be changed at any time, from the next answer on: with `/when-refused auto`, `/when-refused steer:1` or `/when-refused off` in the terminal, with `"when_refused": "steer:1"` in a request, or for all clients with `POST /when-refused` and the same as the body. `/v1/completions`, answers that are continued and `prompt_logprobs` leave it out.
 
 **How a refusal is noticed:** up to 32 tokens after the thoughts are held back and compared with a list of openings, such as "I'm sorry, but I can't help". As soon as none fits any more, the answer goes out, usually after a word or two. The list is in English only. `--refusal-list FILE` takes your own; the built-in one, `engine/serve/src/refusals.txt`, explains the form.
 A few openings, such as "I can't", also begin honest answers. They only count if words such as "illegal" or "guidelines" follow within these tokens. A model that refuses later in its answer, or in other words, isn't noticed.

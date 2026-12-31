@@ -172,6 +172,9 @@ code, seen, same = demo('loading', 'quick', TERM='dumb'); check('nothing is draw
 code, seen, same = demo('loading', 'quick', LC_ALL='C'); check('only plain signs without UTF-8', code == 0 and all(own < 128 for own in seen) and b'####' in seen, seen)
 code, seen, same = demo('answer', 'quick'); rows, at = screen(seen, 80, 24); shown = '\n'.join(rows)
 check('an answer with its shape', code == 0 and same and all(x in rows for x in ('A heading', '\u2022 the first point', '\u2502 A quote of somebody.', 'def add(one, other):  # a comment', '    return one + other + 17')) and not any(x in shown for x in ('tokens/s', '**', '```')) and 'Muse Glimmer \u2502     9 \u2502 18.3 GB' in rows, shown)
+code, seen, same = demo('again'); rows, at = screen(seen, 80, 24); shown = '\n'.join(rows).rstrip()
+check('an answer that is written again: the search and the reading have a bar, and none stays', code == 0 and same and re.search(rb'Finding out how it refuses, once.*\d+ of 64.*Reading.*of 4,000', bare(seen), re.S)
+    and 'Finding' not in shown and 'Reading' not in shown and shown == 'Made-up thoughts.\n(this answer began as a refusal, so it is written again with auto)\nOther thoughts.\n\nThe answer.', (code, rows))
 code, out, err = piped(sys.argv[1:2] + ['demo', 'answer', 'quick'], ''); check('through a pipe, an answer stays as it was written', code == 0 and out == open(os.path.join(os.path.dirname(__file__), '../app/src/demo.md')).read() + '\n' and '\x1b' not in err, (out, err))
 # The view of the whole window, with made-up numbers.
 for columns, high in ((60, 24), (80, 24), (120, 40), (200, 60)):
