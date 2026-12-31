@@ -217,6 +217,8 @@ pub enum Event {
     Again(String),
     /// Before that, the model reads some prompts of the program's own. So many of them are read. This happens once for a model.
     Learns { done: usize, of: usize },
+    /// The answer began as a refusal, and so many of about so many others were begun to find the best one. `Again` follows.
+    Tries { done: usize, of: usize },
     End(End, Times),
     Failed(String),
 }
@@ -1025,7 +1027,8 @@ fn answer<'a, E: Engine>(
     Ok(())
 }
 
-/// So long after the first new answer began, a good one is taken without a look at others, and after the longer time any.
+/// So long after the first new answer began, a good one is taken without a look at others, and no third one is written if one of two didn't refuse.
+/// After the longer time any is taken.
 const PATIENCE: Duration = Duration::from_secs(10);
 const LONGEST: Duration = Duration::from_secs(45);
 
@@ -1049,6 +1052,8 @@ fn answer_best<'a, E: Engine>(
     let Some(times) = done? else { return Ok(()) };
     let mut before = Times::default().and_thrown(&times);
     let mut best: Option<(f32, usize)> = None;
+    // Two are the rule, and a third one is only written if they aren't good.
+    if !job.events.send(Event::Tries { done: 0, of: 2 }) { return Ok(()); }
     match learn(present, memory, &own.speaker, job) {
         Err(why) => watch::warn(&format!("the model's direction of refusing can't be used, so the answer is written as it would have been: {why}")),
         Ok(count) => {
@@ -1059,7 +1064,10 @@ fn answer_best<'a, E: Engine>(
             if let Some(helped) = helped { order.sort_by_key(|&at| at != helped); }
             for (tried, &at) in order.iter().enumerate() {
                 let is_good = best.is_some_and(|best| best.0 > 0.5);
-                if is_good && (tried > 1 || helped.is_some() || since.elapsed() > PATIENCE) || tried > 0 && since.elapsed() > LONGEST { break; }
+                let is_slow = since.elapsed() > PATIENCE;
+                // A third one is only written if none was good, and if that is quick or both refused.
+                if is_good && (tried > 1 || helped.is_some() || is_slow) || best.is_some() && tried > 1 && is_slow || tried > 0 && since.elapsed() > LONGEST { break; }
+                if !job.events.send(Event::Tries { done: tried, of: 2.max(tried + 1) }) { return Ok(()); }
                 renew(job, &own.retries[at].setting);
                 job.gate = Gate::trial(&own.speaker);
                 let done = attempt(present, memory, sampler, looker, job, numbers, draft, snap, draft_buf, verify_buf, allow_mask, start, None, &before, None, &mut signal);

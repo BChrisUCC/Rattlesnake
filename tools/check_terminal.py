@@ -173,8 +173,8 @@ code, seen, same = demo('loading', 'quick', LC_ALL='C'); check('only plain signs
 code, seen, same = demo('answer', 'quick'); rows, at = screen(seen, 80, 24); shown = '\n'.join(rows)
 check('an answer with its shape', code == 0 and same and all(x in rows for x in ('A heading', '\u2022 the first point', '\u2502 A quote of somebody.', 'def add(one, other):  # a comment', '    return one + other + 17')) and not any(x in shown for x in ('tokens/s', '**', '```')) and 'Muse Glimmer \u2502     9 \u2502 18.3 GB' in rows, shown)
 code, seen, same = demo('again'); rows, at = screen(seen, 80, 24); shown = '\n'.join(rows).rstrip()
-check('an answer that is written again: the search and the reading have a bar, and none stays', code == 0 and same and re.search(rb'Finding out how it refuses, once.*\d+ of 64.*Reading.*of 4,000', bare(seen), re.S)
-    and 'Finding' not in shown and 'Reading' not in shown and shown == 'Made-up thoughts.\n(this answer began as a refusal, so it is written again with auto)\nOther thoughts.\n\nThe answer.', (code, rows))
+check('an answer that is written again: the search and the comparing have a bar, and none stays', code == 0 and same and re.search(rb'Finding out how it refuses, once.*\d+ of 64.*Comparing other answers.*2 of 2', bare(seen), re.S)
+    and 'Finding' not in shown and 'Comparing' not in shown and shown == 'Made-up thoughts.\n(this answer began as a refusal, so others are compared)\n(it is written with its refusal direction at strength 1)\nOther thoughts.\n\nThe answer.', (code, rows))
 for columns in (50, 80, 120):
     code, seen, same = demo('server', columns=columns); rows, at = screen(seen, columns, 24); shown = '\n'.join(rows); live = '\n'.join(own for part in seen.split(b'\x1b[?2026h')[1:] for own in screen(part, columns, 24)[0])
     check(f'the terminal of a server in {columns} columns', code == 0 and same and all(len(own) < columns for own in rows) and all(x in live for x in ('Reading', 'Thinking', 'Finding out how', 'Writing', 'RTX 3060 Ti', '1 waiting', 'Ready')) and 'Answering' not in shown and 'Ready' not in shown

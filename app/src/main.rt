@@ -173,15 +173,15 @@ rattlenode completion bash|zsh|fish              prints a script that completes 
       --mmproj-device D   what looks at pictures: auto, cpu or the number of a card (default auto: the first card that the model uses)
       --steer FILE:X      weakens (X below 1), removes (1), reverses (2) or strengthens (below 0) the directions in FILE while the model runs, whose
                           own file stays as it is. 0 is off, and without :X it is 1. A control vector of llama.cpp is added X times. Can be given
-                          several times. `/steer X` in a chat and `steer` in a request change X from the next answer on. Only on the cards
+                          several times. `/steer X` in a chat and `steer` in a request change X from the next answer on
       --steer-layers A-B  only the directions of these layers, of which the first is 0
       --lora FILE:X       adds the LoRA adapter in FILE, a GGUF file as llama.cpp has them, X times. Without X, once. Can be given several times.
                           `/lora X` in a chat and `lora` in a request change X from the next answer on. Only on the cards
       --when-refused HOW  writes an answer that begins as a refusal again, with other strengths of --steer and --lora: `steer:1` or `lora:1`,
                           `steer:1,lora:1` for a second try if it still refuses, `steer:1+lora:1` for both at once, and steer.NAME:1 for one of
                           several files. The prompt is read again for it. `fast steer:1` leaves it as it was read, which is quicker.
-                          `auto` needs no file and no adapter: at the first refusal the model finds its own direction of refusing, once, and
-                          answers without it. If it still refuses, the direction counts more, up to its reverse
+                          `auto` needs no file and no adapter: the model says itself whether it refused, begins two or three other answers
+                          without its own direction of refusing, and writes out the one that fits best. It finds that direction once
                           `/when-refused HOW` in a chat and `when_refused` in a request change it. `off` is the usual
       --refusal-list FILE  how answers begin that refuse, in place of the built-in list. Each line is an opening
       --refusal-signal FILE  directions that --contrast made from prompts that the model refuses, against others that it answers. They
@@ -1631,7 +1631,7 @@ impl Talker {
         let new_output = || Output::new(&self.speaker, options.stops.clone(), thinking, !options.raw, tools.clone(), true, "cli");
         let mut output = new_output();
         let blank = figures;
-        let mut refuses = false;
+        let (mut refuses, mut has_refused) = (false, false);
         let (mut thoughts, mut text) = (String::new(), String::new());
         let mut screen = Screen::new(options.raw);
         screen.fills(all, options.context);
@@ -1663,11 +1663,17 @@ impl Talker {
                     screen.learns(done, of);
                     continue;
                 }
+                Some(Event::Tries { done, of }) => {
+                    if !has_refused { screen.again("\n(this answer began as a refusal, so others are compared)\n"); }
+                    has_refused = true;
+                    screen.tries(done, of);
+                    continue;
+                }
                 Some(Event::Again(name)) => {
                     (output, figures) = (new_output(), blank);
                     thoughts.clear();
                     text.clear();
-                    screen.again(&format!("\n(this answer began as a refusal, so it is written again with {name})\n"));
+                    screen.again(&if has_refused { format!("(it is written with {name})\n") } else { format!("\n(this answer began as a refusal, so it is written again with {name})\n") });
                     begun = Instant::now();
                     continue;
                 }

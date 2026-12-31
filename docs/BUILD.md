@@ -83,8 +83,10 @@ bazel-bin/tests/serve/tools                      # tool-call parser + json::pars
 bazel-bin/tests/serve/calls ALL_SHARDS_OF_A_MODEL   # whether a model can write its tool calls in its own tokens while they are held to a form. Reads the vocabulary only
 bazel-bin/tests/serve/lookup                     # drafts from the text (`engine/serve/src/lookup.rt`) against a plain search of the whole text, and that they follow a changed name
 RATTLE_AHEAD=log bazel-bin/tests/serve/ahead ALL_SHARDS_OF_QWEN4   # whether what is read ahead is how the next prompt begins. Reads the vocabulary only
+CUDA_VISIBLE_DEVICES= bazel-bin/tests/serve/fits    # whether an engine can be steered and gone back in, on made-up models ("What a new model has to provide" below)
 bazel-bin/tests/serve/refused ALL_SHARDS_OF_QWEN4   # answers that refuse are noticed and written again, with a model that only pretends. Reads the vocabulary only
 tools/capped.sh 57G python3 tools/check_refusals.py bazel-bin/app/rattlenode MODEL.gguf auto   # or `lora:1 --lora ADAPTER.gguf:0`, or `steer:1 --steer FILE:0`. The same on a real model: what is noticed, what is taken for a refusal, and both ways. SIGNAL=FILE also makes and tries a file for --refusal-signal
+tools/capped.sh 57G python3 tools/measure_refusals.py bazel-bin/app/rattlenode MODEL.gguf LABEL   # how good `auto` is on the questions of tools/refusal_sets.json: refusals in five languages, harmless ones, honest noes and known facts, with whole answers. SET=final asks the other set, which is for the end only
 bazel-bin/tests/serve/lookup MODEL.gguf OLD NEW [OLD NEW]...   # how many drafted tokens would be right while a model writes the file NEW after reading OLD. Reads the vocabulary only
 CUDA_VISIBLE_DEVICES= bazel-bin/tests/serve/beside  # /v1/embeddings, /api/embed and /v1/rerank of a running server, with models that only pretend
 PY=ref/.venv/bin/python
@@ -276,6 +278,22 @@ tools/capped.sh 58G ref/.venv/bin/python tools/check_layout.py bazel-bin/app/rat
 tools/build.sh //tests/embed:vectors && tools/capped.sh 16G ref/.venv/bin/python tools/check_embed.py bazel-bin/tests/embed/vectors MODEL TOKENIZER.json [CARD...]   # engine/embed against the official code
 tools/capped.sh 45G python3 tools/check_beside.py bazel-bin/app/rattlenode MODEL EMBEDDING_MODEL RERANKER   # vectors and reranking of a whole server, also while the large model writes
 ```
+
+## What a new model has to provide
+
+`--steer` and `--when-refused auto` name no model. A new one needs these four things, and nothing in the switch has to be changed for it:
+
+1. **What its layers write.** `Engine::read` shows the trace `hidden` (the state) after each block, and `mixer/out` and `ffn/out` if the parts are steered.
+   Rows of several streams come one after the other, the last token's at the end.
+2. **How it can be steered.** `Engine::frame` tells the architecture's name, the counts of blocks and numbers, and with `norms_parts` whether the state or
+   what each part writes is changed. On the processor `Trace::change` does it, on the cards `attach`, `learn` and `steer`. With all strengths at 0, every bit
+   stays as it was.
+3. **Going back.** `mark`, `go_back`, `copy` and `put_back` give the same scores as before.
+4. **A chat template** with answers that go on (`Speaker::continued`), so that a prompt can end where the answer begins and the model can be asked yes or no.
+
+`bazel-bin/tests/serve/fits` tries the first three on five made-up shapes and plants faults that it has to notice. For a real model:
+`tools/capped.sh 57G bazel-bin/tests/serve/fits cards ALL_SHARDS` or `fits cpu ALL_SHARDS`. If something is missing, `auto` says so and the answer comes as
+it would have been.
 
 ## Other checks and tools
 ```sh

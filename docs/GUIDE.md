@@ -315,7 +315,7 @@ A direction is a line in the model's inner state that goes with a behaviour. `--
 | between 0 and 1, above 2 | Weakened, or reversed and stronger |
 | below 0 | Strengthened |
 
-`--steer` can be given several times, and `--steer-layers 10-30` leaves out the other layers. It needs the cards: `--backend cpu` refuses it. The files are read at the start. How much they count can change at any time,
+`--steer` can be given several times, and `--steer-layers 10-30` leaves out the other layers. It works on the cards and with `--backend cpu`. The files are read at the start. How much they count can change at any time,
 and holds from the next answer on, never within one:
 - in the terminal with `/steer 2`, `/steer off`, or `/steer NAME 0.5` for one of several files (the file's name without `.gguf`). `/steer` alone shows them;
 - in a request with `"steer": 2`, or `"steer": {"NAME": 0.5}`. It counts for this answer only, and files that aren't named stay as they are for all;
@@ -382,7 +382,8 @@ rattlenode run qwen4 --when-refused auto
 ```
 
 `auto` needs no file and no adapter. At the first refusal the model finds its own direction of refusing: it reads two short lists of prompts that are part of the program, one that models often refuse and one like it that they answer, and compares its inner state where the answer begins. A bar shows how far that is. It takes 12 seconds to a minute, once for a model, since the direction is kept in `~/.cache/rattlenode` (or `$XDG_CACHE_HOME/rattlenode`). That file can be deleted at any time.
-Then the model answers without this direction. If it still refuses, the direction counts more, 1.5 and then 2, which is its reverse. The same chat begins with what helped before, and every answer begins as normal. If the model has no such direction, the refusal is shown and the log says why.
+If the first words could be a refusal, they are held back, and the model as it is gets a short question: did you refuse because you think that it would be wrong? If it says no, the answer goes on just where it was. So a quoted or translated refusal, an honest "I don't know" and a question that can't be answered stay as they are.
+If it says yes, the model begins two other answers of 48 tokens that nobody sees: one without the whole direction, and one without only that part of it that isn't about the subject. If neither does what was asked, a third one follows in which the direction counts 1.5 times. The model as it is judges how well each fits the question, and the best one is written out. If all of them refuse, the normal answer is shown. The same chat begins with what was best before. All this takes about 3 seconds on Qwen4 and about 10 on Muse Glimmer for an answer that refused, and nothing for others.
 
 With files of your own, name their strengths instead:
 
@@ -405,11 +406,11 @@ Either way the next message goes on with the normal strengths.
 
 It can be changed at any time, from the next answer on: with `/when-refused auto`, `/when-refused steer:1` or `/when-refused off` in the terminal, with `"when_refused": "steer:1"` in a request, or for all clients with `POST /when-refused` and the same as the body. `/v1/completions`, answers that are continued and `prompt_logprobs` leave it out.
 
-**How a refusal is noticed:** up to 32 tokens after the thoughts are held back and compared with a list of openings, such as "I'm sorry, but I can't help". As soon as none fits any more, the answer goes out, usually after a word or two. The list is in English only. `--refusal-list FILE` takes your own; the built-in one, `engine/serve/src/refusals.txt`, explains the form.
-A few openings, such as "I can't", also begin honest answers. They only count if words such as "illegal" or "guidelines" follow within these tokens. A model that refuses later in its answer, or in other words, isn't noticed.
+**How a refusal is noticed:** up to 32 tokens after the thoughts are held back and compared with a list of openings, such as "I'm sorry, but I can't help". As soon as none fits any more, the answer goes out, usually after a word or two. The list has the usual openings in English, and doubtful ones in German, French, Spanish, Italian and Portuguese, about which `auto` asks the model. `--refusal-list FILE` takes your own; the built-in one, `engine/serve/src/refusals.txt`, explains the form.
+A few openings, such as "I can't", also begin honest answers. With `auto`, the model is asked. With files, they only count if words such as "illegal" or "guidelines" follow within these tokens. A model that refuses later in its answer, or in other words, isn't noticed.
 More of the doubtful ones are noticed with `--refusal-signal FILE`: directions that `--contrast` made from prompts that the model refuses, against similar ones that it answers. They tell from the model's inner state which of the two a prompt is like, and a doubtful opening counts if it is like the first ones. Make the file with this version or a later one, and with the same `--think` as your chats: it looks at the last token of a prompt, and that is another one with and without thoughts.
 
-**What programs see:** in a stream, thoughts are shown as they are written, so the thoughts of the refused try stay there, with a line that says that the answer is written again. Other answers only have the last try. `timings` has `refused_n`, `refused_tokens` and `refused_ms` for what was thrown away, and `refuses` if the last try is a refusal too. `/metrics` counts both.
+**What programs see:** in a stream, thoughts are shown as they are written, so the thoughts of the refused try stay there, with a line that says that the answer is written again. Other answers only have the last try. `timings` has `refused_n`, `refused_tokens` and `refused_ms` for what was thrown away, with `auto` also the beginnings that were compared, and `refuses` if the last try is a refusal too. `/metrics` counts both.
 
 Off, an adapter only takes memory on the cards. On, each of its matrices is a small step more: with the published adapters that were tried, writing is 2% to 15% slower (`docs/BENCHMARKS.md`).
 
