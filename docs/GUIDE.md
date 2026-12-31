@@ -99,6 +99,16 @@ A bar shows how far something is, with the speed and the time that is left: load
 to and fro beside the seconds. Nothing of this goes into a pipe or a file. `NO_COLOR=1` turns off the colors. `--plain`, before or after a command, turns off colors, bars and everything else that is drawn over, and so do `RATTLESNAKE_PLAIN=1`
 and `config set plain yes`. The reports of `status`, `stats`, `list`, `cards`, `doctor` and `--show-plan` have colors and bars in a terminal, and stay plain texts elsewhere.
 
+**The terminal of a server** shows at its bottom what it does now: who asks, how far the prompt is read, the thoughts or the writing with its speed, what each card does, how many requests wait, and the usual speed. Once an answer is over, its numbers stay above:
+```text
+✓ Web page   answered in 7.5 s   20:09:03
+  ↻ began as a refusal, so it was written again with its refusal direction at strength 1 (90 tokens and 4.5 s for that)
+  read 100 tokens in 0.4 s, 250 tokens/s   98% known   first word 0.5 s
+  wrote 200 tokens in 2.5 s, 80 tokens/s   drafts 71% right   total 3.0 s   chat 13% full
+  ▓▓▒▒▒▒▒▆▆▆▆▆▆▆▆▆   █ waiting 0.1 s   ▓ reading 0.4 s   ▒ thinking 1.0 s   ▆ writing 1.5 s   97% of experts on cards
+```
+It never has a text of a chat. With `--log-level info`, with a `--log-file` of your own, with `--plain` and in a pipe, the server tells its plain lines as before, with more technical numbers. A log file has those lines in any case. A server for several models (`--models`) only has the plain lines.
+
 In a terminal, both have a line editor: Tab completes commands and file names, the arrow keys, Home, End and Delete, Ctrl-A, E, U, K and W, up and down for the earlier messages, and Ctrl-R to look for one. While a command is typed, its explanation stands below the line. A pasted text of several lines is one message, and
 `/back` puts the question into the line again. Ctrl+C ends an answer that is being written, and what came of it stays in the conversation. At the prompt, Ctrl+C ends the program.
 

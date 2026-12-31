@@ -175,6 +175,12 @@ check('an answer with its shape', code == 0 and same and all(x in rows for x in 
 code, seen, same = demo('again'); rows, at = screen(seen, 80, 24); shown = '\n'.join(rows).rstrip()
 check('an answer that is written again: the search and the reading have a bar, and none stays', code == 0 and same and re.search(rb'Finding out how it refuses, once.*\d+ of 64.*Reading.*of 4,000', bare(seen), re.S)
     and 'Finding' not in shown and 'Reading' not in shown and shown == 'Made-up thoughts.\n(this answer began as a refusal, so it is written again with auto)\nOther thoughts.\n\nThe answer.', (code, rows))
+for columns in (50, 80, 120):
+    code, seen, same = demo('server', columns=columns); rows, at = screen(seen, columns, 24); shown = '\n'.join(rows); live = '\n'.join(own for part in seen.split(b'\x1b[?2026h')[1:] for own in screen(part, columns, 24)[0])
+    check(f'the terminal of a server in {columns} columns', code == 0 and same and all(len(own) < columns for own in rows) and all(x in live for x in ('Reading', 'Thinking', 'Finding out how', 'Writing', 'RTX 3060 Ti', '1 waiting', 'Ready')) and 'Answering' not in shown and 'Ready' not in shown
+        and re.search(r'✓ Web page   answered in 7\.5 s.*\n  ↻ began as a refusal, so it was written again', shown) and 'wrote 200 tokens in 2.5 s, 80 tokens/s' in shown and '! curl   left before the first word' in shown and '\n1 answer   ' in shown, shown)
+code, seen, same = demo('server', steps=[(b'Thinking', b'typed\r'), (b'Writing', b'\x03')]); rows = screen(seen, 80, 24)[0]; check('keys don\'t show in it, and Ctrl+C takes its rows away', code == -signal.SIGINT and same and b'typed' not in seen and not any('Answering' in own for own in rows), (code, same, rows))
+code, seen, same = typed(['bash', '-mc', '"$0" demo server & wait', *sys.argv[1:2]], [], patience=30); check('behind a shell, a server draws no rows', code == 0 and same and b'Answering' not in seen and b'answered in' in seen, seen)
 code, out, err = piped(sys.argv[1:2] + ['demo', 'answer', 'quick'], ''); check('through a pipe, an answer stays as it was written', code == 0 and out == open(os.path.join(os.path.dirname(__file__), '../app/src/demo.md')).read() + '\n' and '\x1b' not in err, (out, err))
 # The view of the whole window, with made-up numbers.
 for columns, high in ((60, 24), (80, 24), (120, 40), (200, 60)):

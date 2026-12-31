@@ -179,7 +179,7 @@ tools/capped.sh 57G python3 tools/check_features.py bazel-bin/app/rattlenode MOD
 # The program without the server: conversations, files, pipes (under a minute on Qwen4):
 tools/capped.sh 4G python3 tools/check_terminal.py bazel-bin/app/rattlenode    # `chat`, the line editor, the bars, `top` and the reports, without a model
 tools/build.sh //tests/look:check && bazel-bin/tests/look/check                   # bars, charts, tables and shaped answers as text
-bazel-bin/app/rattlenode demo top                                                 # to look at, with made-up numbers. Also: loading, answer, wait, fails, bench
+bazel-bin/app/rattlenode demo top                                                 # to look at, with made-up numbers. Also: loading, answer, again, server, wait, fails, bench
 tools/capped.sh 57G python3 tools/check_terminal.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf
 # Damaged requests, here 400 of them:
 tools/capped.sh 57G python3 tools/fuzz_server.py bazel-bin/app/rattlenode MODEL-00001-of-00002.gguf 400

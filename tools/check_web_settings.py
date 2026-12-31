@@ -169,7 +169,8 @@ with tempfile.TemporaryDirectory() as home:
                 while part := os.read(near, 4096): screen.append(part.decode(errors='replace'))
             except OSError: pass
         threading.Thread(target=listen, daemon=True).start(); check('a start in a terminal', up()); code = link()[-32:]; again()
-        check('the terminal shows the link that lets in, also after the restart', until(lambda: ''.join(screen).count(f'Its settings      http://127.0.0.1:{port}/#settings={code}') == 2, 5), ''.join(screen)); server.terminate(); server.wait(20)
+        check('the terminal shows the link that lets in, also after the restart', until(lambda: ''.join(screen).count(f'Its settings      http://127.0.0.1:{port}/#settings={code}') == 2, 5), ''.join(screen))
+        a = ask('POST', '/v1/chat/completions', '{"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20}'); check('and the numbers of an answer, while the line for programs is only in the log', a[0] == 200 and until(lambda: 'tokens/s   total' in re.sub(r'\x1b\[[\d;]*m', '', ''.join(screen)), 5) and 'more were known' not in ''.join(screen), ''.join(screen)[-900:]); server.terminate(); server.wait(20)
 
         # Apps with an origin of their own, and a start with flags.
         at = free(); server = start('-m', f'{home}/models/tiny.gguf', '--serve', '--backend', 'cpu', '--no-warmup', '--ctx-size', '1024', '--port', str(at), '--threads', '2', '--allow-origin', 'https://app.example.com')

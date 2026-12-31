@@ -406,7 +406,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 |---|---|---|---|---|---|
 | 21.1 | Numbers for Prometheus | llama.cpp, vLLM, SGLang, TensorRT-LLM, Basalt | Works |  |  |
 | 21.2 | Health check | llama.cpp, vLLM, SGLang | Works |  | Status 503 if a step of the model takes more than 5 minutes. `rattlenode service` prints a unit with a watchdog, which then starts the server again |
-| 21.3 | Speeds in the terminal after an answer | llama.cpp, Strata, Basalt | Works |  |  |
+| 21.3 | Speeds in the terminal after an answer | llama.cpp, Strata, Basalt | Works |  | In a chat and in the terminal of a server, which also shows live what it does |
 | 21.4 | Card load, heat and power | Basalt, Strata | Works |  | On the page, in `/numbers` and `/metrics`, and in the report of a crash |
 | 21.5 | Log levels and log files | llama.cpp, vLLM, SGLang | Works |  | `--log-level`, `--log-file` |
 | 21.6 | Log of prompts and answers | llama.cpp, vLLM, TextGen | Works |  | `--log-prompts`, off by default, with times and a limit on its size. `tools/replay.py` sends its requests again |

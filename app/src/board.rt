@@ -1,0 +1,266 @@
+//! The terminal in front of a server: what it does now in rows at the bottom, and above them each answer with its numbers once it is over.
+
+use crate::report::{self, card_row};
+use crate::screen::{Doing, Live};
+use figures::{grouped, percent, seconds, shown};
+use look::{Line, Paint, SIGNS, fitted, stacked};
+use serve::{Known, Over, Shows, Step};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use watch::live::{Painter, tell};
+use watch::terminal;
+
+/// The usual speed is the middle one of so many answers.
+const SPEEDS: usize = 100;
+/// From so many tokens on, an answer says something about the speed.
+const SOME: usize = 16;
+
+/// A request that is waiting or being answered.
+struct Asked {
+    id: String,
+    app: String,
+    /// Whether its turn has come.
+    has_begun: bool,
+    live: Live,
+    /// With what it was written again.
+    again: Option<String>,
+}
+
+struct State {
+    address: String,
+    context: usize,
+    devices: Vec<i32>,
+    asked: Vec<Asked>,
+    cards: Vec<Known>,
+    answers: usize,
+    failed: usize,
+    written: usize,
+    speeds: VecDeque<f64>,
+}
+
+impl State {
+    /// The middle one of the last speeds.
+    fn usual(&self) -> Option<f64> {
+        let mut all: Vec<f64> = self.speeds.iter().copied().collect();
+        all.sort_by(|one, other| one.total_cmp(other));
+        all.get(all.len() / 2).copied()
+    }
+
+    fn sums(&self) -> Vec<(u8, Line)> {
+        let count = if self.answers == 1 { String::from("1 answer") } else { format!("{} answers", grouped(self.answers)) };
+        let mut out = if self.answers > 0 { vec![(1, Line::of(Paint::Pale, &count))] } else { Vec::new() };
+        if self.failed > 0 { out.push((2, Line::of(Paint::Bad, &format!("{} failed", grouped(self.failed))))); }
+        if self.written > 0 { out.push((4, Line::of(Paint::Pale, &format!("{} tokens written", grouped(self.written))))); }
+        if let Some(own) = self.usual() { out.push((3, Line::of(Paint::Pale, "usually ").then(Paint::Plain, &format!("{} tokens/s", shown(own))))); }
+        out
+    }
+
+    fn rows(&mut self, columns: usize) -> Vec<Line> {
+        let mut out = Vec::new();
+        let waiting = self.asked.iter().filter(|own| !own.has_begun).count();
+        let front = self.asked.iter().position(|own| own.has_begun).or(if self.asked.is_empty() { None } else { Some(0) });
+        if let Some(own) = front.map(|at| &mut self.asked[at]) {
+            let start = Line::of(Paint::Strong, &own.app).cut((columns / 4).max(8)).then(Paint::Plain, "   ");
+            for row in own.live.rows(columns.saturating_sub(start.wide())) { out.push(start.clone().and(&row)); }
+        }
+        // Not for what is over at once.
+        if !out.is_empty() {
+            for own in self.cards.iter().filter(|own| self.devices.contains(&own.device)) {
+                let state = &own.state;
+                let number = |name: &str| match name { "load" => state.load.map(|own| own as f64), "heat" => state.heat.map(|own| own as f64), "power" => state.power.map(|own| own as f64 / 1e3), _ => state.limit.map(|own| own as f64 / 1e3) };
+                out.push(card_row(&own.name, [state.used.unwrap_or(0), state.total.unwrap_or(0)], number, None, columns));
+            }
+        }
+        let mut facts = vec![(0, if front.is_some() { Line::of(Paint::Accent, "▸ ").then(Paint::Strong, "Answering") } else { Line::of(Paint::Good, "✓ ").then(Paint::Strong, "Ready") })];
+        // One that waits alone is about to begin.
+        let more = if front.is_some() && waiting == self.asked.len() { waiting - 1 } else { waiting };
+        if more > 0 { facts.push((0, Line::of(Paint::Warn, &format!("{more} waiting")))); }
+        facts.extend(self.sums());
+        facts.push((5, Line::of(Paint::Pale, &self.address)));
+        facts.push((6, Line::of(Paint::Pale, "Ctrl+C stops it")));
+        out.push(fitted(&facts, columns));
+        out
+    }
+}
+
+/// The time of day here.
+#[unconfined]
+fn clock() -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |own| own.as_secs() as i64);
+    watch::stamp(std::time::Duration::from_secs((now + watch::zone(now)).max(0) as u64)).chars().skip(11).take(8).collect()
+}
+
+/// A line of facts with three spaces between them, without the last ones that don't fit.
+fn whole_facts(line: Line, columns: usize) -> Line {
+    let text = line.text();
+    if look::wide(&text) <= columns { return line; }
+    let ends = text.match_indices("   ").map(|own| look::wide(&text[..own.0])).filter(|own| *own <= columns).last();
+    line.cut(ends.unwrap_or(columns))
+}
+
+/// An answer that is over: who asked and how it ended, its numbers, and where the time went.
+fn told(time: &str, app: &str, own: &Over, again: Option<&str>, columns: usize) -> Vec<Line> {
+    let numbers = &own.figures;
+    let whole = numbers.waited + numbers.reading + numbers.writing + own.lost;
+    let (sign, how) = match own.end {
+        "failed" => (Line::of(Paint::Bad, "✗ "), String::from("failed")),
+        "left" if numbers.written == 0 => (Line::of(Paint::Warn, "! "), String::from("left before the first word")),
+        "left" => (Line::of(Paint::Warn, "! "), format!("left after {}", seconds(whole))),
+        "length" => (Line::of(Paint::Good, "✓ "), format!("answered in {}, up to the most tokens", seconds(whole))),
+        "tool" => (Line::of(Paint::Good, "✓ "), format!("answered in {}, with a call of a tool", seconds(whole))),
+        _ => (Line::of(Paint::Good, "✓ "), format!("answered in {}", seconds(whole))),
+    };
+    let mut out = vec![sign.then(Paint::Strong, app).then(Paint::Plain, &format!("   {how}")).then(Paint::Pale, &format!("   {time}")).cut(columns)];
+    let indent = |own: &Line| Line::of(Paint::Plain, "  ").and(own);
+    if own.refused > 0 {
+        let times = if own.refused == 1 { String::from("began as a refusal") } else { format!("began as a refusal {} times", own.refused) };
+        let text = format!("{times}, so it was written again{} ({} tokens and {} for that)", again.map_or(String::new(), |own| format!(" with {own}")), grouped(own.thrown), seconds(own.lost));
+        out.extend(report::wrapped(Line::of(Paint::Accent, "  ↻ "), &text, columns));
+    }
+    if own.refuses { out.extend(report::wrapped(Line::of(Paint::Warn, "  ! "), if own.refused > 0 { "it still refuses" } else { "it refuses" }, columns)); }
+    if numbers.written > 0 {
+        for line in report::under(numbers, None) { out.push(indent(&whole_facts(line, columns.saturating_sub(2)))); }
+        let parts = [("waiting", numbers.waited), ("reading", numbers.reading), ("thinking", numbers.thinking), ("writing", (numbers.writing - numbers.thinking).max(0.0))];
+        let values: Vec<u64> = parts.iter().map(|own| (own.1 * 1e3) as u64).collect();
+        // A bar of what took no time says nothing.
+        let mut facts = if whole < 0.5 { Vec::new() } else { vec![(0, stacked(&values, values.iter().sum::<u64>().max(1), (columns / 6).clamp(8, 16)))] };
+        facts.extend(parts.iter().enumerate().filter(|own| own.1.1 >= 0.05).map(|(at, own)| (1 + at as u8, Line::of(Paint::Part(at as u8), SIGNS[at]).then(Paint::Pale, &format!(" {} {}", own.0, seconds(own.1))))));
+        if let Some(hits) = numbers.hits { facts.push((6, Line::of(Paint::Pale, &format!("{} of experts on cards", percent(hits, 1.0))))); }
+        if !facts.is_empty() { out.push(indent(&fitted(&facts, columns.saturating_sub(2)))); }
+        if let Some(why) = numbers.why_slow() { out.extend(report::wrapped(Line::of(Paint::Warn, "  ! "), &why, columns)); }
+    }
+    out.push(Line::new());
+    out
+}
+
+/// Takes what the server tells.
+pub struct Board(Mutex<State>);
+
+impl Shows for Board {
+    #[unconfined]
+    fn step(&self, id: &str, step: Step) {
+        let mut state = self.0.lock().unwrap();
+        let State { asked, context, .. } = &mut *state;
+        if let Step::Comes { app } = step {
+            asked.push(Asked { id: String::from(id), app: look::clean(app), has_begun: false, live: Live::new(Doing::Waits(String::from("Waiting")), *context), again: None });
+            return;
+        }
+        let Some(at) = asked.iter().position(|own| own.id == id) else { return };
+        let own = &mut asked[at];
+        match step {
+            Step::Comes { .. } => {}
+            Step::Reads { done, known, all, seconds } => {
+                own.has_begun = true;
+                own.live.fills(all);
+                own.live.reads(done, known, all, seconds);
+            }
+            Step::Learns { done, of } => own.live.doing = Doing::Learns { done, of },
+            Step::Writes { written, thinks } => {
+                own.has_begun = true;
+                if !matches!(own.live.doing, Doing::Writes) { own.live.begins(); }
+                own.live.wrote(written, thinks);
+            }
+            Step::Again { name } => {
+                own.again = Some(String::from(name));
+                own.live.again();
+            }
+            Step::Ends(over) => {
+                let own = asked.remove(at);
+                state.written += over.figures.written;
+                if over.end == "failed" { state.failed += 1; } else if over.figures.written > 0 { state.answers += 1; }
+                if over.figures.written >= SOME && over.figures.writing > 0.0 {
+                    if state.speeds.len() >= SPEEDS { state.speeds.pop_front(); }
+                    state.speeds.push_back(over.figures.written as f64 / over.figures.writing);
+                }
+                // A slow terminal shall not hold up the others.
+                drop(state);
+                if !terminal::is_live() { return; }
+                let columns = terminal::size().0.saturating_sub(1).max(20);
+                for line in told(&clock(), &own.app, &over, own.again.as_deref(), columns) { tell(&line); }
+            }
+        }
+    }
+
+    fn cards(&self, all: &[Known]) { self.0.lock().unwrap().cards = all.to_vec(); }
+
+    fn is_busy(&self) -> bool { !self.0.lock().unwrap().asked.is_empty() }
+}
+
+/// Shows the board until `end`.
+pub struct Shown {
+    pub board: Arc<Board>,
+    painter: Painter,
+    begun: Instant,
+}
+
+impl Shown {
+    /// `address` is where the server is, `context` the most tokens of a chat, and `devices` are the cards that the model is on.
+    #[unconfined]
+    pub fn begin(address: &str, context: usize, mut devices: Vec<i32>) -> Shown {
+        devices.dedup();
+        let board = Arc::new(Board(Mutex::new(State { address: String::from(address), context, devices, asked: Vec::new(), cards: Vec::new(), answers: 0, failed: 0, written: 0, speeds: VecDeque::new() })));
+        let own = board.clone();
+        watch::set_board(true);
+        let painter = Painter::begin(Box::new(move |_, columns| {
+            // Behind a shell, the rows would tear what the user types there.
+            if !terminal::is_front() { return Vec::new(); }
+            terminal::quiet();
+            own.0.lock().unwrap().rows(columns)
+        }));
+        Shown { board, painter, begun: Instant::now() }
+    }
+
+    /// Takes the rows away, and says what it came to.
+    #[unconfined]
+    pub fn end(mut self) {
+        self.painter.end();
+        terminal::end();
+        watch::set_board(false);
+        let state = self.board.0.lock().unwrap();
+        if state.answers + state.failed == 0 { return; }
+        let mut facts = state.sums();
+        facts.push((5, Line::of(Paint::Pale, &format!("{} in all", seconds(self.begun.elapsed().as_secs_f64())))));
+        tell(&fitted(&facts, terminal::size().0.saturating_sub(1)));
+    }
+}
+
+/// Made-up requests, see `demo`.
+#[unconfined]
+pub fn demo() {
+    let pause = |own: u64| std::thread::sleep(std::time::Duration::from_millis(own));
+    let shown = Shown::begin("http://127.0.0.1:8080", 32768, vec![0, 1]);
+    let card = |device: i32, name: &str, used: u64, total: u64, heat: u64| {
+        Known { device, name: String::from(name), state: gpu::CardState { load: Some(92), heat: Some(heat), power: Some(141_000), limit: Some(200_000), used: Some(used), total: Some(total) } }
+    };
+    shown.board.cards(&[card(0, "NVIDIA GeForce RTX 3060 Ti", 7_900_000_000, 8_589_934_592, 61), card(1, "Tesla P100-PCIE-16GB", 12_500_000_000, 17_179_869_184, 55)]);
+    pause(500);
+    let step = |id: &str, own: Step| shown.board.step(id, own);
+    step("a", Step::Comes { app: "Web page" });
+    step("b", Step::Comes { app: "curl" });
+    for at in 1..=4 {
+        step("a", Step::Reads { done: at * 1000, known: 300, all: 4000, seconds: at as f64 * 0.4 });
+        pause(400);
+    }
+    for at in 0..=30 {
+        step("a", Step::Writes { written: at * 3, thinks: true });
+        pause(50);
+    }
+    step("a", Step::Again { name: "its refusal direction at strength 1" });
+    for at in 0..64 {
+        step("a", Step::Learns { done: at, of: 64 });
+        pause(30);
+    }
+    step("a", Step::Reads { done: 4000, known: 3900, all: 4000, seconds: 0.1 });
+    for at in 0..=50 {
+        step("a", Step::Writes { written: at * 4, thinks: at < 20 });
+        pause(50);
+    }
+    let figures = figures::Figures { known: 3900, read: 100, written: 200, thoughts: 80, waited: 0.1, reading: 0.4, writing: 2.5, thinking: 1.0, drafted: 100, accepted: 71, context: 32768, hits: Some(0.97), usual_hits: Some(0.96), ..Default::default() };
+    step("a", Step::Ends(Over { figures, end: "stop", refused: 1, thrown: 90, lost: 4.5, refuses: false }));
+    step("b", Step::Writes { written: 0, thinks: false });
+    pause(200);
+    step("b", Step::Ends(Over { figures: figures::Figures { read: 26, ..Default::default() }, end: "left", ..Default::default() }));
+    pause(500);
+    shown.end();
+}

@@ -2,6 +2,8 @@
 //! What the statistics get of a request: its numbers, once it is over, and never a text of it.
 
 use crate::meter::Meter;
+use crate::run::Times;
+use crate::shows::{Over, Shows};
 use figures::Figures;
 use http::Head;
 use std::sync::Arc;
@@ -16,6 +18,8 @@ pub struct Counting {
     pub keeper: Option<Arc<Keeper>>,
     /// The cards that the model is on.
     pub devices: Vec<i32>,
+    /// The terminal that shows what is done, if it does.
+    pub shows: Option<Arc<dyn Shows>>,
 }
 
 /// Who asked, and what the router says of the time before.
@@ -49,6 +53,8 @@ pub fn who(bytes: &[u8], head: &Head, is_local: bool) -> Who {
 #[derive(Default)]
 pub struct Counted {
     pub figures: Figures,
+    /// The same with the tries that refused.
+    pub times: Times,
     /// Tokens of the answer that is being written, and since when. Both are only right until its end has come, which tells the true times.
     pub tokens: usize,
     pub since: Option<Instant>,
@@ -62,23 +68,39 @@ pub struct Counted {
 }
 
 impl Counted {
-    /// The line for the statistics. None if nothing was written.
+    /// The numbers as they are now, also if it was left or failed in the middle.
     #[unconfined]
-    pub fn told(self, model: &str, who: &Who, came: Duration, chat: usize, meter: &Meter) -> Option<Told> {
-        let joules = self.meter.and_then(|number| meter.end(number, Instant::now()));
+    fn settled(&self) -> Figures {
         let mut own = self.figures;
         if let Some(since) = self.since {
-            // It was left or failed in the middle.
             own.written = self.earlier.0 + self.tokens;
             own.writing = self.earlier.1 + since.elapsed().as_secs_f64();
             own.reading = own.reading.max(self.reading);
         }
+        own
+    }
+
+    /// How it ended, in one word for all forms of requests.
+    fn ended(&self) -> &'static str { match self.end { "stop" | "end_turn" | "stop_sequence" => "stop", "length" | "max_tokens" => "length", "tool_calls" | "tool_use" => "tool", "failed" => "failed", _ => "left" } }
+
+    /// For the terminal.
+    #[unconfined]
+    pub fn over(&self, who: &Who) -> Over {
+        let (own, times) = (self.settled(), &self.times);
+        Over { figures: Figures { waited: own.waited + who.waited, ..own }, end: self.ended(), refused: times.refused, thrown: times.thrown, lost: times.lost, refuses: times.refuses }
+    }
+
+    /// The line for the statistics. None if nothing was written.
+    #[unconfined]
+    pub fn told(self, model: &str, who: &Who, came: Duration, chat: usize, meter: &Meter) -> Option<Told> {
+        let joules = self.meter.and_then(|number| meter.end(number, Instant::now()));
+        let (own, end) = (self.settled(), self.ended());
         if own.written == 0 { return None; }
         let slow = if who.loads && who.waited >= figures::WAITED && who.waited >= own.reading { Some("load") } else { Figures { waited: own.waited + who.waited, ..own }.late() };
         Some(Told {
             at: came.as_secs_f64(), model: String::from(model), app: who.app.clone(), chat, known: own.known, read: own.read, written: own.written, thoughts: own.thoughts,
             waited: own.waited + who.waited, reading: own.reading, thinking: own.thinking, writing: own.writing, slow, drafted: own.drafted, right: own.accepted, hits: own.hits, joules,
-            end: match self.end { "stop" | "end_turn" | "stop_sequence" => "stop", "length" | "max_tokens" => "length", "tool_calls" | "tool_use" => "tool", "failed" => "failed", _ => "left" },
+            end,
         })
     }
 }

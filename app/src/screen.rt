@@ -21,7 +21,7 @@ const SOON: f64 = 1.0;
 /// The seconds that the small chart of the speed has.
 const CHART: usize = 12;
 
-enum Doing {
+pub enum Doing {
     Waits(String),
     Loads(Far),
     Reads { reach: Reach, known: usize, all: usize, told: f64, heard: Instant },
@@ -31,9 +31,9 @@ enum Doing {
     Over,
 }
 
-/// What the row under the text shows. The thread that hears the answer changes it, and the painter reads it.
-struct Live {
-    doing: Doing,
+/// What the row of an answer shows, under the text or in the terminal of a server. The thread that hears the answer changes it, and the painter reads it.
+pub struct Live {
+    pub doing: Doing,
     begun: Instant,
     /// Since when it writes, and since when it thinks.
     writes: Option<Instant>,
@@ -50,7 +50,39 @@ struct Live {
 }
 
 impl Live {
-    fn rows(&mut self, columns: usize) -> Vec<Line> {
+    /// `context` is the most of a chat.
+    #[unconfined]
+    pub fn new(doing: Doing, context: usize) -> Live {
+        Live { doing, begun: Instant::now(), writes: None, is_thinking: false, written: 0, drafts: None, before: 0, context, pace: Pace::default(), speeds: Vec::new(), counted: 0 }
+    }
+
+    /// How far the prompt is read, after so many seconds. Between two batches, the bar goes on as fast as before, but not past the end of a batch.
+    #[unconfined]
+    pub fn reads(&mut self, done: usize, known: usize, all: usize, seconds: f64) {
+        if !matches!(self.doing, Doing::Reads { .. }) { self.doing = Doing::Reads { reach: Reach::default(), known, all, told: 0.0, heard: Instant::now() }; }
+        if let Doing::Reads { reach, told, heard, .. } = &mut self.doing {
+            reach.note(seconds, done as f64, known as f64);
+            (*told, *heard) = (seconds, Instant::now());
+        }
+    }
+
+    /// The first word comes now, behind so many tokens of the prompt.
+    #[unconfined]
+    pub fn begins(&mut self) { (self.doing, self.writes) = (Doing::Writes, Some(Instant::now())); }
+
+    pub fn wrote(&mut self, written: usize, is_thinking: bool) { (self.written, self.is_thinking) = (written.max(self.written), is_thinking); }
+
+    pub fn fills(&mut self, before: usize) { self.before = before; }
+
+    /// What was written so far doesn't count, and the answer begins anew.
+    #[unconfined]
+    pub fn again(&mut self) {
+        (self.doing, self.begun, self.writes) = (Doing::Waits(String::from("Reading")), Instant::now(), None);
+        (self.written, self.counted, self.pace, self.is_thinking) = (0, 0, Pace::default(), false);
+        self.speeds.clear();
+    }
+
+    pub fn rows(&mut self, columns: usize) -> Vec<Line> {
         let time = self.begun.elapsed().as_secs_f64();
         if time < SOON { return Vec::new(); }
         let own = match &mut self.doing {
@@ -114,9 +146,7 @@ impl Screen {
     #[unconfined]
     pub fn new(is_raw: bool) -> Screen {
         let (is_shown, is_live, style) = (std::io::stdout().is_terminal(), terminal::is_live(), terminal::out_style());
-        let live = Arc::new(Mutex::new(Live {
-            doing: Doing::Over, begun: Instant::now(), writes: None, is_thinking: false, written: 0, drafts: None, before: 0, context: 0, pace: Pace::default(), speeds: Vec::new(), counted: 0,
-        }));
+        let live = Arc::new(Mutex::new(Live::new(Doing::Over, 0)));
         let own = live.clone();
         let painter = if is_live { Some(Painter::begin(Box::new(move |_, columns| own.lock().unwrap().rows(columns)))) } else { None };
         let marked = if is_shown && !is_raw && style.depth != look::Depth::None && IS_SHAPED.load(Ordering::Relaxed) { Some(Marked::new(style)) } else { None };
@@ -129,16 +159,12 @@ impl Screen {
         (live.before, live.context) = (before, context);
     }
 
-    /// How far the prompt is read, after so many seconds. Between two batches, the bar goes on as fast as before, but not past the end of a batch.
+    /// See `Live::reads`.
+    #[unconfined]
     pub fn reads(&mut self, done: usize, known: usize, all: usize, seconds: f64) {
         if self.has_any || !self.is_live { return; }
         self.has_read = true;
-        let mut live = self.live.lock().unwrap();
-        if !matches!(live.doing, Doing::Reads { .. }) { live.doing = Doing::Reads { reach: Reach::default(), known, all, told: 0.0, heard: Instant::now() }; }
-        if let Doing::Reads { reach, told, heard, .. } = &mut live.doing {
-            reach.note(seconds, done as f64, known as f64);
-            (*told, *heard) = (seconds, Instant::now());
-        }
+        self.live.lock().unwrap().reads(done, known, all, seconds);
     }
 
     /// How many of its own prompts the model has read to find its direction of refusing.
@@ -152,10 +178,7 @@ impl Screen {
     pub fn again(&mut self, note: &str) {
         self.show(true, note);
         (self.has_any, self.has_read) = (false, false);
-        let mut live = self.live.lock().unwrap();
-        (live.doing, live.begun, live.writes) = (Doing::Waits(String::from("Reading")), Instant::now(), None);
-        (live.written, live.counted, live.pace) = (0, 0, Pace::default());
-        live.speeds.clear();
+        self.live.lock().unwrap().again();
     }
 
     /// Whether nothing was shown yet but that it takes a while.
@@ -187,7 +210,7 @@ impl Screen {
         if !self.has_any || is_thought != self.in_thoughts {
             let mut live = self.live.lock().unwrap();
             live.is_thinking = is_thought;
-            if !self.has_any { (live.doing, live.writes) = (Doing::Writes, Some(Instant::now())); }
+            if !self.has_any { live.begins(); }
         }
         // Not only at the next tick, since the text comes now.
         if !self.has_any && self.is_live { clear(); }

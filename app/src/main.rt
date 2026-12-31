@@ -10,6 +10,7 @@ mod demo;
 mod directions;
 mod bar;
 mod bench;
+mod board;
 mod loading;
 mod pick;
 mod pull;
@@ -1380,7 +1381,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
             eprintln!("Name of the model {}\nIn the browser    http://{host}:{port}", speaker.name);
             // With the code that lets the page change them, so this address isn't for others.
             if let Some(link) = &link { eprintln!("Its settings      {link}"); }
-            eprintln!("Ctrl+C stops it.\n");
+            eprintln!();
         }
         watch::ready();
         // Nobody waits for this text, but the program needs what is heard of it, or else it isn't written.
@@ -1392,17 +1393,21 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
         if let Some(path) = &options.log_prompts { watch::always(&format!("warning: {path} gets the prompt and the answer of each request, as plain text. Whoever can read it can read those")); }
         let folder = stats::folder();
         let keeper = folder.as_ref().filter(|_| options.counts).map(|folder| tally::Keeper::begin(folder, tally::MOST, &speaker.name, tally::chosen(&options.flags, &|name| std::env::var(name).ok())));
-        let counting = serve::Counting { place: tally::Place { folder, counts: keeper.is_some() }, keeper, devices: engine.places().iter().map(|place| place.device).collect() };
+        let devices: Vec<i32> = engine.places().iter().map(|place| place.device).collect();
+        // Before the threads are kept to their cores, so that drawing stays off those that compute.
+        let shown = if is_shown && !options.watches_input { Some(board::Shown::begin(&control::address(&options.host, port), options.context, devices.clone())) } else { None };
+        let counting = serve::Counting { shows: shown.as_ref().map(|own| own.board.clone() as Arc<dyn serve::Shows>), place: tally::Place { folder, counts: keeper.is_some() }, keeper, devices };
         let patience = Duration::from_secs(options.patience);
         watch(ending.clone(), options.watches_input);
-        let (speaker, shown, keys, origins, answers) = (speaker.clone(), numbers.clone(), options.keys.clone(), options.origins.clone(), options.answers);
+        let (speaker, told, keys, origins, answers) = (speaker.clone(), numbers.clone(), options.keys.clone(), options.origins.clone(), options.answers);
         // Spawn HTTP listener BEFORE core-pinning so network/JSON/tokenizer threads don't preempt compute workers on P-cores.
-        std::thread::spawn(move || listen(listener, port, speaker, jobs, shown, keys, origins, answers, ending, patience, prompts, counting));
+        std::thread::spawn(move || listen(listener, port, speaker, jobs, told, keys, origins, answers, ending, patience, prompts, counting));
         keep_to_cores(options);
         let mut workers = Workers::new(options.threads);
         let draft = options.drafts();
         if let Err(error) = work_with_draft(&mut engine, &mut workers, waiting, numbers, options.batch, draft, keeping) { broken(&format!("the model's thread ended: {error:?}")); }
         servers::forget(port);
+        if let Some(own) = shown { own.end(); }
         // First what the model took is given back, and what is kept of the chats is written.
         drop((engine, workers));
         if link.is_some() { control::after(port); }

@@ -141,7 +141,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-30)
-**Terminal work, branch `terminal-2026-12-30`, not merged:** progress bars, reports with charts, `top`, `bench MODEL` and saved chats are built and pass all checks without a model. They also ran with all three models, and Qwen4 writes as fast as before. Open: the owner's decision about merging. Details in the last entry of the log.
+**Terminal work, branch `terminal-2026-12-30`, not merged:** progress bars, reports with charts, `top`, `bench MODEL`, saved chats and a live terminal of the server are built and pass all checks without a model. All but the last also ran with all three models, and Qwen4 writes as fast as before. Open: the owner's decision about merging. Details in the last entry of the log.
 
 **Merged locally into `main` at the owner's request (2026-12-29, `5d2dfed`, not pushed):** speed review groups `G1`–`G6` (`g1-nemo-prefill-2026-12-28`, `g2-muse-kernels-2026-12-28`, `g3-load-hygiene-2026-12-28`, `g4-vram-cache-2026-12-28`, `g5-sample-pool-2026-12-28`, `g6-ampere-cpasync-2026-12-28`), on top of `fix-review-2026-12-28` (`d36cf57`).
 
@@ -1424,3 +1424,12 @@ Branch `terminal-2026-12-30`, asked for by the owner that day, from main `54cccd
 - **Main `f6ec1d6` (directions, adapters, refusal switch) merged into this branch** the same evening. Both sets of chat commands stay, 21 in all. All checks without a model passed again. With Qwen4 and an adapter, a chat in a terminal showed an answer that is written again (`--when-refused lora:1`, brought about by a list of its own with a harmless opening) without leftovers of the bars.
 - **Open:** `run MODEL` beside a server that has the cards says "the NVIDIA driver can't be used (CUDA's error 2)" and suggests a restart, though 2 means too little memory. Not changed here.
 - **Main `8be7d7b` (`--when-refused auto`) merged into this branch.** Its bar for the search of the direction was drawn by the old code, so it is a row of `Screen` now (`learns`). When an answer is written again, the row begins anew (`again`), so that the second reading of the prompt has its bar too. `demo again` shows both with made-up numbers, and `check_terminal.py` looks at it. Not seen with a loaded model.
+
+### The terminal of a server shows its requests (2026-12-30)
+Asked for by the owner, with a picture of the log lines that `--serve` wrote for each answer. Same branch, `terminal-2026-12-30`.
+- **What it does:** rows at the bottom with who asks, reading, the search for the direction of refusing, thinking and writing with the speed, the cards, and how many wait. Above them, each answer leaves its numbers, where the time went, why it was slow, and whether it was written again after a refusal. At the end, a line says what it came to.
+- **Where:** `serve` tells whoever implements `Shows` what happens to a request (`engine/serve/src/shows.rt`), only as numbers. `app/src/board.rt` draws it, with the row that chats have (`Live` in `screen.rt`) and the reports' lines.
+- **The old lines** for an answer go through `watch::detail`: only to the log's file while the board is shown, else as before. `--log-level info`, a `--log-file`, `--plain` and pipes keep them. A server that runs behind its shell draws no rows, and keys that are typed aren't shown and don't reach the shell afterwards (`terminal_front`, `terminal_quiet`).
+- **Checks passed:** `check_terminal.py` (now also `demo server` in 50, 80 and 120 columns, keys, Ctrl+C, behind a shell), `check_web_settings.py` (a real answer of the tiny model in a terminal), `check_stats.py`, `check_servers.py`, `tests/serve:beside`, `tests/serve:refused` with Qwen4's vocabulary.
+- **Not checked:** with a real model on the cards, since the owner's server had them, and so neither the speed with it.
+- **Left out:** the same for a server of several models (`--models`), whose programs write into a pipe.

@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 static struct termios usual;
+/* `is_raw` is 1 if keys come one by one, and 2 if they only aren't shown. */
 static atomic_int is_raw, is_answering, stops, is_ready;
 /* What is on the screen that has to go: 1 for rows below the cursor, 2 for the second screen, 4 for colors. */
 static atomic_uint drawn, pauses;
@@ -24,9 +25,12 @@ static void say(const char *text) {
 }
 
 static void keys_usual(void) {
-    if (!atomic_exchange(&is_raw, 0)) return;
+    int was = atomic_exchange(&is_raw, 0);
+    if (!was) return;
     int error = errno;
-    say("\x1b[?2004l");
+    if (was == 1) say("\x1b[?2004l");
+    /* What was typed unseen shall not reach the shell. */
+    else tcflush(0, TCIFLUSH);
     tcsetattr(0, TCSANOW, &usual);
     errno = error;
 }
@@ -67,7 +71,7 @@ static void on_pause(int signal) {
     /* Here it stops, and here it goes on. */
     pthread_sigmask(SIG_UNBLOCK, &only, 0);
     sigaction(signal, &mine, 0);
-    if (was_raw) terminal_raw();
+    if (was_raw == 1) terminal_raw();
     if (own & 2) {
         say("\x1b[?1049h\x1b[?25l");
         atomic_store(&drawn, 2);
@@ -123,6 +127,23 @@ uint32_t terminal_raw(void) {
         return 1;
     }
     say("\x1b[?2004h");
+    return 0;
+}
+
+/* Whether the terminal is this program's and not that of a shell which runs it behind itself. */
+uint32_t terminal_front(void) { return tcgetpgrp(2) == getpgrp(); }
+
+/* Keys aren't shown, but keep their meaning, Ctrl+C too. Only in front, since Linux would stop the program otherwise. 1 if Linux refuses. */
+uint32_t terminal_quiet(void) {
+    if (atomic_load(&is_raw)) return 0;
+    if (tcgetpgrp(0) != getpgrp() || tcgetattr(0, &usual)) return 1;
+    struct termios own = usual;
+    own.c_lflag &= ~(tcflag_t)ECHO;
+    atomic_store(&is_raw, 2);
+    if (tcsetattr(0, TCSANOW, &own)) {
+        atomic_store(&is_raw, 0);
+        return 1;
+    }
     return 0;
 }
 

@@ -5,6 +5,7 @@
 use crate::api::quoted;
 use crate::meter::Meter;
 use crate::run::Numbers;
+use crate::shows::Shows;
 use gpu::CardState;
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
@@ -126,13 +127,14 @@ impl Watch {
 
     /// Collects until the program ends.
     #[unconfined]
-    pub fn run(&self) {
+    pub fn run(&self, shows: Option<&dyn Shows>) {
         let (mut before, mut since, mut second) = ([0u64; 2], Instant::now(), 0u64);
         loop {
-            if second % SELDOM == 0 || self.begun.elapsed().as_secs() < self.asked.load(Ordering::Relaxed) + LOOKED || self.meter.is_open() {
+            if second % SELDOM == 0 || self.begun.elapsed().as_secs() < self.asked.load(Ordering::Relaxed) + LOOKED || self.meter.is_open() || shows.is_some_and(|own| own.is_busy()) {
                 let now = cards();
                 self.meter.note(Instant::now(), self.meter.power(|device| now.iter().find(|own| own.device == device)?.state.power.map(|own| own as f64 / 1e3)));
                 watch::set_cards(&told(&now));
+                if let Some(own) = shows { own.cards(&now); }
                 *self.cards.lock().unwrap() = now;
             }
             std::thread::sleep(Duration::from_secs(1));
