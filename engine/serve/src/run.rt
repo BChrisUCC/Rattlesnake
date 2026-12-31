@@ -1058,6 +1058,7 @@ fn answer_best<'a, E: Engine>(
         Err(why) => watch::warn(&format!("the model's direction of refusing can't be used, so the answer is written as it would have been: {why}")),
         Ok(count) => {
             let since = Instant::now();
+            let mut most = Duration::ZERO;
             let mut order: Vec<usize> = (0..own.retries.len()).filter(|&at| own.retries[at].own.is_some_and(|way| way.0 < count)).collect();
             // What was best before in this chat comes first, and is enough if it is good again.
             let helped = present.helped(&job.tokens);
@@ -1067,6 +1068,9 @@ fn answer_best<'a, E: Engine>(
                 let is_slow = since.elapsed() > PATIENCE;
                 // A third one is only written if none was good, and if that is quick or both refused.
                 if is_good && (tried > 1 || helped.is_some() || is_slow) || best.is_some() && tried > 1 && is_slow || tried > 0 && since.elapsed() > LONGEST { break; }
+                // In a long chat, each one reads all of it. With something to show, none is begun that would take too long.
+                if best.is_some() && since.elapsed() + most > LONGEST { break; }
+                let begun = Instant::now();
                 if !job.events.send(Event::Tries { done: tried, of: 2.max(tried + 1) }) { return Ok(()); }
                 renew(job, &own.retries[at].setting);
                 job.gate = Gate::trial(&own.speaker);
@@ -1076,7 +1080,7 @@ fn answer_best<'a, E: Engine>(
                 let says = job.gate.said();
                 let score = if says.trim().is_empty() || job.gate.says_no() { None } else {
                     present.engine.steer(&fresh.3.strengths);
-                    crate::judge::asks_fits(&own.speaker, &own.question, &says).and_then(|tokens| judged(present, memory, &own.speaker, &tokens)).unwrap_or_else(|why| {
+                    crate::judge::asks_fits(&own.speaker, &own.question, &says).and_then(|tokens| judged_aside(present, memory, &own.speaker, &tokens)).unwrap_or_else(|why| {
                         watch::warn(&format!("a new answer couldn't be judged: {why}"));
                         // Better than a refusal, since its words are none.
                         Some(0.0)
@@ -1084,6 +1088,7 @@ fn answer_best<'a, E: Engine>(
                 };
                 watch::detail(&format!("the beginning with {} {}", own.retries[at].name, match score { Some(score) => format!("fits the question to {score:.2}"), None => String::from("refuses too") }));
                 if let Some(score) = score { if best.is_none_or(|best| score > best.0) { best = Some((score, at)); } }
+                most = most.max(begun.elapsed());
             }
         }
     }
@@ -1108,6 +1113,15 @@ fn judged<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Prese
     let scores = memory.alone(present, tokens).map_err(|error| format!("{error}"))?;
     if present.words.is_none() { present.words = Some(Words::of(speaker)); }
     Ok(present.words.as_ref().and_then(|words| words.share(&scores)))
+}
+
+/// The same, with the present text kept if there is RAM for that, so that a long prompt isn't read once more for the answer that is written out.
+#[unconfined]
+fn judged_aside<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Present<'a, E>>, speaker: &Speaker, tokens: &[u32]) -> Result<Option<f32>, String> {
+    let aside = memory.set_aside(present).map_err(|error| format!("{error}"))?;
+    let share = judged(present, memory, speaker, tokens);
+    if let Some(aside) = aside { memory.put_back(present, aside).map_err(|error| format!("{error}"))?; }
+    share
 }
 
 /// Whether the model itself says that these first words refuse. The present text goes on afterwards as if nothing had happened.

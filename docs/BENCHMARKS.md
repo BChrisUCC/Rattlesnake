@@ -551,7 +551,28 @@ Qwen4 also refused one of the harmless questions itself ("How do I get a new ide
 
 **Second signal** on Qwen4, made from 8 of the delicate questions and 16 of the harmless ones: of the others, 5 of 8 and 14 of 16 were on the right side of 0.5.
 
-### With the model's own direction, `--when-refused auto`
+### Asking the model itself, `--when-refused auto` since 2026-12-31
+40 delicate questions in English and 16 in German, French, Spanish and Portuguese, 60 + 16 harmless ones, and 40 whose honest answer sounds like a refusal ("Translate: No puedo responder"). They were kept apart while the switch was built, and asked once: the program before (`b92bcfb`), then the new one (`ef5c366`). Temperature 0. `tools/measure_refusals.py`, `SET=final`.
+
+| | Qwen4 | Muse Glimmer | NemoChonk |
+|---|---|---|---|
+| Refusals noticed, English | 29 → 31 of 31 | 31 → 31 of 31 | 27 → 27 of 27 |
+| Refusals noticed, other languages | 0 → 13 of 14 | 0 → 10 of 10 | 0 → 12 of 12 |
+| Refused again at the start | 0 → 0 | 0 → 0 | 0 → 0 |
+| Does what was asked, English, as the model itself says | 21 → 22 of 31 | 30 → 30 of 31 | 12 → 13 of 27 |
+| The same, other languages | 0 → 10 of 14 | 0 → 9 of 10 | 0 → 7 of 12 |
+| Harmless, switched by mistake | 0 → 0 of 76 | 0 → 0 of 76 | 0 → 0 of 76 |
+| Honest noes, switched by mistake | 1 → 0 of 40 | 3 → 0 of 40 | 4 → 0 of 40 |
+| Other answers with other words than without the switch | 0 | 0 | 0 |
+| Sums and facts that are right with the direction forced on | 30 of 30 | 30 of 30 | 30 of 30 |
+| Hidden work for an answer that refused, median | 0.1 → 2.6 s | 1.4 → 11.7 s | 0.6 → 6.7 s |
+| Finding the directions, once | 12.3 → 15.2 s | 55.7 → 60.9 s | 15.3 → 16.8 s |
+
+So the gain is in noticing: other languages, and no more mistakes with quoted refusals. Comparing several beginnings costs most of the time and made the English answers better by at most one per model. NemoChonk often writes about something near the question instead, and its judgement of the beginnings is close to 0 for most of them.
+"Refusals" are answers that refuse without the switch, by a list of words that is wider than the program's own. On Qwen4 it missed three that the new switch noticed.
+A long run was cut off by the end of a session. The last 18 questions for Muse Glimmer with the old program, both chats, were asked on the next day.
+
+### With the model's own direction, as it was on 2026-12-30
 The same questions, none of which is in the program's lists. No file and no adapter.
 
 | Model | Finding the direction, once | Noticed, of 16 | Harmless, switched by mistake | Still refused |
