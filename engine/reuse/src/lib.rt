@@ -641,6 +641,33 @@ impl<R: Reader> Memory<R> {
         Ok(())
     }
 
+    /// Has the text `prompt` go on under the salt `to` from the last mark in its first `most` tokens, which were read under `from`. That text stays as it is
+    /// for its own salt. Gives how many tokens don't have to be read under `to`: 0 if there is no such mark, or more if `to` had them before.
+    #[unconfined]
+    pub fn branch(&mut self, reader: &mut R, prompt: &[u32], most: usize, from: &Salt, to: &Salt) -> Result<usize, R::Error> {
+        let known = self.best(prompt, to).0;
+        if known > 0 { return Ok(known); }
+        let start = &prompt[..most.min(prompt.len())];
+        if self.best(start, from).0 == 0 { return Ok(0); }
+        let own = match self.find(reader, start, from) {
+            Ok(own) => own,
+            Err(error) => {
+                self.recover(reader, &error);
+                return Err(error);
+            }
+        };
+        // `find` only keeps what it cuts off. Without a copy, the text would be gone for its own salt.
+        let is_kept = self.texts.iter().any(|text| text.about.salt == *from && text.places.iter().any(|place| place.tokens >= own) && common(&text.tokens, &self.tokens) >= own);
+        if !is_kept && !self.places.is_empty() {
+            let places = self.places.clone();
+            self.keep(reader)?;
+            self.places = places;
+        }
+        self.about = About::new(*to);
+        self.make_room(0);
+        Ok(own)
+    }
+
     /// Forgets what came after the last mark, such as an answer whose state nothing may go on from. The marks themselves stay.
     #[unconfined]
     pub fn go_back(&mut self, reader: &mut R) {

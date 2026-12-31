@@ -7,7 +7,7 @@
 mod managed;
 mod short;
 
-use reuse::{Disk, Memory, Out, Reader, Saved, Wishes};
+use reuse::{Disk, Memory, Out, Reader, Salt, Saved, Wishes};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -234,6 +234,41 @@ fn ahead(random: &mut Random) {
     println!("ok     the next prompt is read ahead");
 }
 
+/// A chat's last message is read under other settings, and the chat before it stays as it was read.
+fn branches(random: &mut Random) {
+    let plenty = 1 << 30;
+    let (first, answer) = (random.text(1000), random.text(200));
+    let second = [&first[..], &[9], &random.text(500)].concat();
+    let changed = |number: u8| Wishes { salt: Salt::none().under(Some([number; 32])), ..Wishes::default() };
+    for long_ago in [false, true] {
+        let mut run = Run::new(plenty);
+        assert!(run.ask(&first, &answer, true) == Some(0) && run.ask(&second, &answer, true) == Some(1000));
+        if long_ago { assert!(run.ask(&[8; 600], &answer, true) == Some(0)); }
+        // From the end of the first prompt, the last mark before the message. The second time all of it is known, and other settings know nothing of it.
+        for (number, known, found) in [(1, 1000, 1000), (1, second.len(), second.len()), (2, 1000, 1000)] {
+            assert!(run.memory.branch(&mut run.model, &second, 1100, &Salt::none(), &changed(number).salt) == Ok(known));
+            assert!(run.ask_with(&second, &answer, Some(&changed(number)), true) == Some(found));
+        }
+        // Nothing of it is taken for the usual text, which is still there.
+        assert!(run.ask(&second, &answer, true) == Some(second.len()));
+        assert!(run.ask(&first, &answer, true) == Some(1000));
+        // There is no mark so early.
+        assert!(run.memory.branch(&mut run.model, &second, 900, &Salt::none(), &changed(3).salt) == Ok(0));
+        assert!(run.ask_with(&second, &answer, Some(&changed(3)), true) == Some(0));
+    }
+    // The present text ends at its only mark, so nothing is cut off.
+    let mut run = Run::new(plenty);
+    assert!(run.ask(&first, &[], true) == Some(0));
+    assert!(run.memory.branch(&mut run.model, &second, 1000, &Salt::none(), &changed(1).salt) == Ok(1000));
+    assert!(run.ask_with(&second, &[], Some(&changed(1)), true) == Some(1000) && run.ask(&second, &[], true) == Some(1000));
+    // Without room, all of it is read again.
+    let mut run = Run::new(0);
+    assert!(run.ask(&first, &[], true) == Some(0) && run.ask(&second, &[], true) == Some(1000));
+    assert!(run.memory.branch(&mut run.model, &second, 1100, &Salt::none(), &changed(1).salt) == Ok(0));
+    assert!(run.ask_with(&second, &[], Some(&changed(1)), true) == Some(0));
+    println!("ok     a chat whose last message is read under other settings");
+}
+
 /// The chats in the folder, by age.
 fn files(folder: &str) -> Vec<String> {
     let mut out: Vec<String> = std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path().to_string_lossy().to_string()).filter(|path| path.ends_with(".chat")).collect();
@@ -436,6 +471,7 @@ fn main() {
     }
     println!("ok     the usual ways to go on with a chat");
     ahead(&mut random);
+    branches(&mut random);
 
     // Without any room, only a text that simply goes on is found.
     let mut run = Run::new(0);
