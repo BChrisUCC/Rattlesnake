@@ -470,6 +470,15 @@ impl Gate {
         Passed::Yes
     }
 
+    /// Whether an answer's first words are no opening, but could end in a refusal.
+    fn waits(&self) -> bool {
+        let says = self.said();
+        self.own.as_ref().is_some_and(|speaker| {
+            let book = &speaker.refusals.openings;
+            book.judge(&says, true) == Judged::Fine && book.first_in(&says, &self.rest, false).is_some_and(|(at, _)| !says[..at].contains(char::is_alphanumeric))
+        })
+    }
+
     fn judged(&self, is_all: bool) -> Judged {
         let Some(speaker) = &self.own else { return Judged::Fine };
         // Half a letter at the end waits for its rest.
@@ -518,6 +527,11 @@ impl Gate {
                 if self.let_go(events) { Passed::Yes } else { Passed::Left }
             }
             Judged::Open if !is_all => if events.has_listener() { Passed::Yes } else { Passed::Left },
+            // "I can do the first one, but I won't ...": the first sentence waits for its end like later ones, or nothing but the refusal could follow.
+            Judged::Fine if !is_all && self.stays && self.how == How::Asks && self.waits() => {
+                self.how = How::Rest;
+                if events.has_listener() { Passed::Yes } else { Passed::Left }
+            }
             _ => if self.let_go(events) { Passed::Yes } else { Passed::Left },
         }
     }
