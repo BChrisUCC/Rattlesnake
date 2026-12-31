@@ -2,7 +2,7 @@
 #![dialect(Rust)]
 //! The models on the CPU alone, with the same interface as on the cards.
 
-use cards::{CardError, Kept, Counts, Engine, Place, Short, Split};
+use cards::{CardError, Kept, Counts, Engine, Frame, Place, Short, Split};
 use compute::{Matrix, Workers, factors};
 use math::{copy, room};
 use memory::Budget;
@@ -10,6 +10,7 @@ use planner::Plan;
 use reuse::{Out, Saved};
 use shards::Trace;
 use std::sync::Arc;
+use steer::{Adapter, At, Directions, act};
 
 /// What a model remembers after so many tokens. It can't go to the disk, since `copy_lengths` gives nothing.
 macro_rules! held {
@@ -25,8 +26,31 @@ macro_rules! held {
     };
 }
 
+/// Changes what the blocks write by the directions that count now, and passes everything on to who watches.
+struct Steered<'a, T: Trace> {
+    trace: &'a mut T,
+    files: &'a [(usize, Arc<Directions>)],
+    strengths: &'a [f32],
+}
+
+impl<T: Trace> Trace for Steered<'_, T> {
+    fn watches(&self) -> bool { self.trace.watches() }
+    fn stops(&self) -> bool { self.trace.stops() }
+    fn see(&mut self, sequence: usize, block: usize, part: &str, values: &[f32]) { self.trace.see(sequence, block, part, values); }
+    fn change(&mut self, sequence: usize, block: usize, part: &str, values: &mut [f32]) {
+        let place = match part { "mixer/out" => At::Mixer, "ffn/out" => At::Ffn, "hidden" => At::State, _ => return };
+        for (number, file) in self.files {
+            let strength = self.strengths.get(*number).copied().unwrap_or(0.0);
+            if strength == 0.0 { continue; }
+            for own in file.all.iter().filter(|own| own.block == block && own.at == place) { act(own.how, strength * own.factor, &own.vector, values); }
+        }
+        self.trace.change(sequence, block, part, values);
+    }
+    fn chose(&mut self, sequence: usize, block: usize, experts: &[u16]) { self.trace.chose(sequence, block, experts); }
+}
+
 macro_rules! on_host {
-    ($name:ident, $model:ident, $mark:ident, $copy:ident) => {
+    ($name:ident, $model:ident, $mark:ident, $copy:ident, $architecture:literal, $norms_parts:literal) => {
         held!($mark, $model::Mark);
         held!($copy, $model::Copy);
 
@@ -39,6 +63,9 @@ macro_rules! on_host {
             scores: Vec<f32>,
             /// The tokens of the pass.
             part: [Vec<u32>; 1],
+            /// The files with directions, each with its number, and how much each number counts.
+            directions: Vec<(usize, Arc<Directions>)>,
+            strengths: Vec<f32>,
         }
 
         impl Engine for $name {
@@ -97,8 +124,27 @@ macro_rules! on_host {
                     return Err(CardError::Room(Short::Ram((output.bytes().len() - budget.left()) as u64)));
                 }
                 let batch = batch.max(1);
-                Ok(($name { model, output, counts: Counts::default(), batch, context, scores: Vec::new(), part: [Vec::with_capacity(batch)] }, None))
+                Ok(($name { model, output, counts: Counts::default(), batch, context, scores: Vec::new(), part: [Vec::with_capacity(batch)], directions: Vec::new(), strengths: Vec::new() }, None))
             }
+
+            #[unconfined]
+            fn frame(paths: &[String]) -> Result<Frame, CardError> {
+                let model = $model::Model::open(paths)?;
+                Ok(Frame { architecture: $architecture, blocks: model.config.blocks, hidden: model.config.hidden, norms_parts: $norms_parts })
+            }
+            #[unconfined]
+            fn attach(&mut self, directions: Vec<Arc<Directions>>, adapters: Vec<Arc<Adapter>>) -> Result<Vec<String>, CardError> {
+                if !adapters.is_empty() { return Err(CardError::Place("adapters for a model on the processor alone")); }
+                self.directions = directions.into_iter().enumerate().collect();
+                Ok(Vec::new())
+            }
+            #[unconfined]
+            fn learn(&mut self, directions: &Arc<Directions>, number: usize) -> Result<(), CardError> {
+                self.directions.retain(|own| own.0 != number);
+                self.directions.push((number, directions.clone()));
+                Ok(())
+            }
+            fn steer(&mut self, strengths: &[f32]) { self.strengths = strengths.to_vec(); }
 
             fn places(&self) -> &[Place] { &[] }
             fn context(&self) -> usize { self.context }
@@ -126,7 +172,7 @@ macro_rules! on_host {
                     if trace.stops() { return Err(CardError::Stopped); }
                     self.part[0].clear();
                     self.part[0].extend_from_slice(part);
-                    let out = self.model.read(workers, std::slice::from_mut(&mut sequence.1), &self.part, false, trace)?;
+                    let out = self.model.read(workers, std::slice::from_mut(&mut sequence.1), &self.part, false, &mut Steered { trace: &mut *trace, files: &self.directions, strengths: &self.strengths })?;
                     last = copy(&out[0]);
                     sequence.0 += part.len();
                     if all {
@@ -146,6 +192,6 @@ macro_rules! on_host {
     };
 }
 
-on_host!(HostQwen4, qwen4, HostQwen4Mark, HostQwen4Copy);
-on_host!(HostNemoChonk, nemochonk, HostNemoChonkMark, HostNemoChonkCopy);
-on_host!(HostMuseGlimmer, muse_glimmer, HostMuseGlimmerMark, HostMuseGlimmerCopy);
+on_host!(HostQwen4, qwen4, HostQwen4Mark, HostQwen4Copy, "qwen4exp", false);
+on_host!(HostNemoChonk, nemochonk, HostNemoChonkMark, HostNemoChonkCopy, "nemochonk", false);
+on_host!(HostMuseGlimmer, muse_glimmer, HostMuseGlimmerMark, HostMuseGlimmerCopy, "muse-glimmer", true);

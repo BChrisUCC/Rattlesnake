@@ -126,7 +126,7 @@ impl Model {
                     early = before.mix(&config, streams);
                     trace.see(which, number, "routed", &early);
                 }
-                let y = match &block.memory {
+                let mut y = match &block.memory {
                     Memory::Recurrent(layer) => {
                         let state = sequence.states[number].get_or_insert_with(|| State::Recurrent(RecurrentState::new(&config)));
                         let State::Recurrent(state) = state else { panic!("a block has another kind of state") };
@@ -139,25 +139,29 @@ impl Model {
                     }
                 };
                 trace.see(which, number, "mixer/out", &y);
+                trace.change(which, number, "mixer/out", &mut y);
                 block.output.add(&config, streams, &y);
                 match &block.work {
                     Work::Nothing => {}
                     Work::Dense { input, output, layer } => {
                         let x = input.mix(&config, streams);
                         trace.see(which, number, "ffn/in", &x);
-                        let y = layer.run(&config, workers, &x);
+                        let mut y = layer.run(&config, workers, &x);
                         trace.see(which, number, "ffn/out", &y);
+                        trace.change(which, number, "ffn/out", &mut y);
                         output.add(&config, streams, &y);
                     }
                     Work::Experts { input, output, layer, .. } => {
                         let x = input.mix(&config, streams);
                         trace.see(which, number, "ffn/in", &x);
-                        let (y, chosen) = layer.run(&config, workers, &early, &x)?;
+                        let (mut y, chosen) = layer.run(&config, workers, &early, &x)?;
                         trace.chose(which, number, &chosen);
                         trace.see(which, number, "ffn/out", &y);
+                        trace.change(which, number, "ffn/out", &mut y);
                         output.add(&config, streams, &y);
                     }
                 }
+                trace.change(which, number, "hidden", streams);
                 trace.see(which, number, "hidden", streams);
                 if forget {
                     sequence.states[number] = None;
