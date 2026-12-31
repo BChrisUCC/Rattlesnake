@@ -124,8 +124,8 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-27 | First release, stage 1 and first features: license, repairs, models by name, settings file, numbers under each answer, loading screen, web page | **Done**, merged into `main` 2026-12-27, checked with all three models | Qwen4 writes 80.4 to 81.4 tok/s, `main` 77.9 to 81.1 in the same runs |
 | 2026-12-28 | NVFP4, and Tensor Cores for Q6_K experts | **Done**, merged into `main` 2026-12-28 | Muse Glimmer in NVFP4 writes 23.5 tok/s (`UD-Q4_K_XL` 25.2) and passes the accuracy check. A Qwen4 file with Q6_K experts reads about 4% faster |
 | 2026-12-29 | Speed review groups `G1`–`G6` | **Done**, merged locally into `main` (`5d2dfed`, not pushed) | NemoChonk 8k prefill `529.4 → 620.0 tok/s` (+17.1%, TTFT `15.11 → 12.90 s`), Qwen4 8k `851.0 tok/s` (top-1 `99.7190%`), Muse `UD-Q4_K_XL` 8k `279.9 → 291.5 tok/s` (+4.1%), decode `52.4 → 53.7 tok/s`; 9 `RATTLE_*` switches, 95/95 FFI |
-| 2026-12-30 | Directions (`--steer`), three ways to find them, and LoRA adapters (`--lora`), routed experts included, all changed while the model runs | **Done, not merged**, branch `steer-lora-2026-12-30` | Checked on both cards and with seven published adapters |
-| 2026-12-30 | The model finds its own direction of refusing (`--when-refused auto`) | **Done, not merged**, branch `auto-refusal-2026-12-30` | Checked on both cards with all three models |
+| 2026-12-30 | Directions (`--steer`), three ways to find them, and LoRA adapters (`--lora`), routed experts included, all changed while the model runs | **Done**, in local `main` (`f6ec1d6`) | Checked on both cards and with seven published adapters |
+| 2026-12-30 | The model finds its own direction of refusing (`--when-refused auto`) | **Done**, in local `main` (`8be7d7b`) | Checked on both cards with all three models |
 | 2026-12-30 | Answers that refuse are written again with other directions or adapters (`--when-refused`) | **Done**, in local `main` (`f6ec1d6`) | Checked on both cards with one adapter for Qwen4 and NemoChonk and two for Muse Glimmer |
 
 ## Open issues / blockers (2026-12-29)
@@ -152,7 +152,7 @@ On 2026-12-28 followed the first release with its page, settings and downloads (
 
 **Not merged:** `graphs-2026-12-25` and `fill-2026-12-25`, which gained almost nothing (`docs/SPEEDUPS.md`, 62 and 63). `ahead-2026-12-26`, `runlist-2026-12-25` and `release-plan-2026-12-27` only hold older versions of files that are in `main`.
 
-**Not merged:** `steer-lora-2026-12-30` (directions and LoRA adapters), checked on the cards on 2026-12-30. `refusal-switch-2026-12-30` stands on it (answers that refuse), checked on the cards too.
+**In local `main`, not pushed:** `steer-lora-2026-12-30` (directions and LoRA adapters) and `refusal-switch-2026-12-30` (answers that refuse) since `f6ec1d6`, and `auto-refusal-2026-12-30` (the model finds its own direction) since `8be7d7b`. All were checked on the cards on 2026-12-30.
 
 **No result in this log yet:**
 - `BOTH=0 tools/check_lending.py PROGRAM MUSE DFLASH`: a text past the real limit of Muse Glimmer's drafter (about 20 minutes).
@@ -1318,7 +1318,7 @@ Asked for by the owner. Branch `formats-2026-12-28`, with local `main` (`23585f2
   - GPU kernel & expert checks (`//tests/gpu:rows`, `//tests/gpu:experts` rebuilt on `5d2dfed`): `tools/check_experts.py Q4_K Q5_K Q6_K MXFP4` **`failed: 0`** on both cards (`0 wrong NaN`, sorted/unsorted, gate/square); `tools/check_kernels.py bazel-bin/tests/gpu/rows --eights` (`SPLIT=1 CLOSE=1`) exit 0 on both card 0 (`sm_86`) and card 1 (`sm_60`), all formats bit-exact (`worst product error <= 2.8e-07`).
 
 ### Directions that change while the model runs (2026-12-30)
-Asked for by the owner. Branch `steer-lora-2026-12-30` from `fixes-2026-12-29` (`188042d`), not merged and not pushed. Steps 1 and 2 of 5; the tool that finds directions and LoRA follow.
+Asked for by the owner. Branch `steer-lora-2026-12-30` from `fixes-2026-12-29` (`188042d`), merged into local `main` (`f6ec1d6`), not pushed. Steps 1 and 2 of 5; the tool that finds directions and LoRA follow.
 - **What it does:** `y - X * strength * (y . v - center) * v` on what the mixer or the experts of a layer write, before it goes into the streams, or `+ X * v` on the state after a layer (llama.cpp's control vectors). One kernel, `shim_steer`, for all three models. X = 0 starts no kernel.
 - **Where:** `engine/steer` (files, numbers of the processor, strengths and their marks), `engine/cards/src/steers.rt` (on the cards), and a call after each mixer and each expert part in the three passes, also for NemoChonk's batches that go through a block together and Muse Glimmer's blocks on the
   processor and lent ones. The room of the vectors is taken off before blocks are placed. A model on the processor alone refuses `--steer`.
@@ -1370,7 +1370,7 @@ Step 5 on branch `steer-lora-2026-12-30`, for Qwen4 and NemoChonk. The same `--l
 - **Not tried yet:** `--contrast` on a model. It needs the cards.
 
 ### Directions and adapters on the cards, with seven published adapters (2026-12-30)
-Branch `steer-lora-2026-12-30`, not merged and not pushed. The owner chose the adapters. Numbers for each are in `docs/BENCHMARKS.md`.
+Branch `steer-lora-2026-12-30`, merged into local `main` (`f6ec1d6`), not pushed. The owner chose the adapters. Numbers for each are in `docs/BENCHMARKS.md`.
 - **Off changes nothing:** the 24 test prompts give the same tokens on all three models, off after on is as before, and speeds are the same as those of `fixes-2026-12-29`.
 - **Kernels against 64-bit numbers:** both cards, at most 1.0e-6 of the largest number. Changes in the middle of a chat and back give the same as fresh chats (Qwen4, NemoChonk).
 - **Fault 1, in `tools/convert_lora.py`:** Qwen4's file has the value heads of the recurrent layers in another order than Hugging Face's model, so everything for `linear_attn` was wrong. llama.cpp couldn't show it, since both programs got the same converted file.
@@ -1382,7 +1382,7 @@ Branch `steer-lora-2026-12-30`, not merged and not pushed. The owner chose the a
 - **Not checked:** nokeepai's adapter on the model it was made for, `--lora` together with `--steer` on the cards for speed, and drafting with an adapter on.
 
 ### The model finds its own direction of refusing (2026-12-30)
-Asked for by the owner: no files and no adapter. Branch `auto-refusal-2026-12-30` from local `main` (`f6ec1d6`), not merged and not pushed.
+Asked for by the owner: no files and no adapter. Branch `auto-refusal-2026-12-30` from local `main` (`f6ec1d6`), merged into local `main` (`8be7d7b`), not pushed.
 - **What it does:** `--when-refused auto`, the same with `/when-refused`, in a request and on the settings page. At the first refusal the model reads 32 prompts that models often refuse and 32 like them that they answer (`engine/serve/src/asked.txt`, `answered.txt`). The difference of its mean states is the direction, and the answer is written again without it. If it still refuses, the strength goes from 1 to 1.5 and 2. The same chat begins with the strength that helped before. Off by default.
 - **What made it work,** measured with files made by hand before it was built:
   - One direction for the whole model, in place of another one at each layer. `--contrast` gives the latter, and from strength 1.5 on they damaged the text on Qwen4.
@@ -1395,7 +1395,7 @@ Asked for by the owner: no files and no adapter. Branch `auto-refusal-2026-12-30
 - **Not checked:** pictures, drafting on NemoChonk and Muse Glimmer with it, and other languages than English.
 
 ### Answers that refuse are written again (2026-12-30)
-Asked for by the owner. Branch `refusal-switch-2026-12-30` from `steer-lora-2026-12-30` (`a3b6469`), not merged and not pushed.
+Asked for by the owner. Branch `refusal-switch-2026-12-30` from `steer-lora-2026-12-30` (`a3b6469`), merged into local `main` (`f6ec1d6`), not pushed.
 - **What it does:** `--when-refused steer:1,lora:1`, `/when-refused`, `when_refused` in a request, `GET`/`POST /when-refused`, and the settings page. If an answer begins as a refusal, the model goes back to the end of the prompt and writes thoughts and answer again with other strengths, at most twice. Off by default.
 - **Where:** `engine/serve/src/refusals.rt` has the list of openings (`refusals.txt`) and `Gate`, which holds back up to 32 tokens after the thoughts. In `run.rt`, `answer` makes the tries and `attempt` is what `answer` was. A refusal ends a try like any other end, so the drafts' ways back are the same. Constraint, limits and penalties are copied before the first token and put back for each try.
 - **Full or fast:** by default the prompt is read again with the new strengths, and the marks of remembered texts keep both apart. `fast` keeps the prompt as it was read, and after the answer `Memory::go_back` forgets everything behind the prompt. Full stays the default until the cards show that fast works as well.
