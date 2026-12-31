@@ -17,22 +17,15 @@ const LEFT: u64 = 4;
 /// The default of --cache-disk-gib and --save-chats-gib.
 const CHATS: u64 = 20;
 
-/// The lines, and whether one of them is bad.
-struct Report(String, bool);
+/// Where the lines go, and whether one of them is bad.
+struct Report<'a>(&'a mut dyn FnMut(&str, &str), bool);
 
-impl Report {
-    fn line(&mut self, mark: &str, text: String) {
-        self.0.push_str(&format!("{mark:<4}  {text}\n"));
-    }
-    fn ok(&mut self, text: String) {
-        self.line("ok", text);
-    }
-    fn note(&mut self, text: String) {
-        self.line("note", text);
-    }
+impl Report<'_> {
+    fn ok(&mut self, text: String) { (self.0)("ok", &text); }
+    fn note(&mut self, text: String) { (self.0)("note", &text); }
     fn bad(&mut self, text: String) {
         self.1 = true;
-        self.line("bad", text);
+        (self.0)("bad", &text);
     }
 }
 
@@ -199,14 +192,25 @@ fn check_model(out: &mut Report, first: &str) -> Option<String> {
 
 /// Checks the computer, and the model's files if its first one is given. Also says whether nothing is bad.
 pub fn doctor(model: Option<&str>) -> (String, bool) {
-    let mut out = Report(String::new(), false);
+    let mut out = String::new();
+    let is_good = examine(model, &mut |_| {}, &mut |mark, text| out.push_str(&format!("{mark:<4}  {text}\n")));
+    (out, is_good)
+}
+
+/// The same, where `asks` hears what is looked at next, and `tell` gets each line as it comes: `ok`, `note` or `bad`, and what was found.
+pub fn examine(model: Option<&str>, asks: &mut dyn FnMut(&str), tell: &mut dyn FnMut(&str, &str)) -> bool {
+    let mut out = Report(tell, false);
+    asks("the graphics cards");
     let cards = check_cards(&mut out);
+    asks("the model's files");
     let architecture = model.and_then(|first| check_model(&mut out, first));
+    asks("the memory");
     check_memory(&mut out, architecture.as_deref(), cards);
     check_locking(&mut out);
     check_swap(&mut out);
+    asks("the processor and the drive");
     check_processor(&mut out);
     check_disk(&mut out);
     check_port(&mut out);
-    (out.0, !out.1)
+    !out.1
 }

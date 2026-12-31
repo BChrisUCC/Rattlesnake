@@ -1,0 +1,74 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! How things look in the terminal, with fixed numbers.
+
+use look::{Depth, Head, Line, Marked, Pace, Paint, Reach, Style, Table, bar, clean, curve, fitted, left, moving, spark, stacked, thin, wide};
+
+const FULL: Style = Style { depth: Depth::Full, is_ascii: false };
+const NONE: Style = Style { depth: Depth::None, is_ascii: false };
+
+/// The text of an answer that comes in pieces of so many characters, without marks for colors.
+fn marked(text: &str, pieces: usize, columns: usize) -> String {
+    let (mut own, mut out) = (Marked::new(FULL), String::new());
+    let letters: Vec<char> = text.chars().collect();
+    for part in letters.chunks(pieces) { out.push_str(&own.give(&part.iter().collect::<String>(), columns)); }
+    out.push_str(&own.end(columns));
+    let mut plain = String::new();
+    let mut is_code = false;
+    for letter in out.chars() { if letter == '\x1b' { is_code = true; } else if is_code { is_code = letter != 'm'; } else { plain.push(letter); } }
+    plain
+}
+
+fn main() {
+    // Bars.
+    assert!(bar(0.0, 4, None).text() == "░░░░" && bar(1.0, 4, None).text() == "████" && bar(0.5, 4, None).text() == "██░░" && bar(0.29, 4, Some(1.0)).text() == "█▏░░");
+    assert!(bar(f64::NAN, 2, None).text() == "░░" && bar(7.0, 2, Some(f64::NAN)).text() == "██" && bar(0.5, 0, None).is_empty());
+    assert!(thin(0.0, 0.0, 4).text() == "────" && thin(0.4, 0.0, 4).text() == "━╸──" && thin(1.0, 0.5, 4).text() == "━━━━" && thin(0.5, 0.0, 0).is_empty());
+    assert!(moving(0.0, 8).text() == "━━──────" && moving(0.6, 8).text() == "──────━━" && moving(0.7, 8).text() == "─────━━─" && moving(9.0, 1).text() == "━" && moving(1.0, 0).is_empty());
+    assert!(stacked(&[25, 25], 100, 8).text() == "██▓▓░░░░" && stacked(&[300, 5], 100, 4).text() == "████" && stacked(&[5], 0, 3).text() == "░░░" && stacked(&[33, 33, 34], 100, 10).text().chars().count() == 10);
+    // Charts: a missing value is a gap, and a list that is too long is put together.
+    assert!(spark(&[Some(0.0), None, Some(7.0), Some(3.5)], 9).text() == "▁ █▅", "{}", spark(&[Some(0.0), None, Some(7.0), Some(3.5)], 9).text());
+    assert!(spark(&vec![Some(1.0); 100], 10).text() == "██████████" && spark(&[], 5).is_empty() && spark(&[None, Some(f64::NAN)], 5).text() == "  ");
+    let own = curve(&[Some(1.0), Some(2.0), Some(4.0), Some(4.0)], 3, 1);
+    assert!(own.len() == 1 && own[0].text() == "\u{2800}\u{28e0}\u{28ff}", "{:?}", own[0].text());
+    assert!(curve(&[], 4, 3).len() == 3);
+    // Speeds.
+    let mut pace = Pace::default();
+    for at in 0..=100 { pace.note(at as f64 / 10.0, at as f64 * 10.0); }
+    assert!((pace.speed().unwrap() - 100.0).abs() < 0.01 && pace.left(10.0, 500.0).is_some_and(|own| (own - 5.0).abs() < 0.01));
+    assert!(pace.left(10.5, 9000.0).is_some_and(|own| (own - 4.5).abs() < 0.01), "changes once a second");
+    for at in 101..=160 { pace.note(at as f64 / 10.0, 1000.0 + (at - 100) as f64 * 20.0); }
+    assert!(pace.speed().unwrap() > 180.0, "the last seconds count most");
+    assert!(Pace::default().speed().is_none() && Pace::default().left(5.0, 1.0).is_none());
+    assert!(left(4.2) == "5 s left" && left(63.0) == "65 s left" && left(301.0) == "5 min 0 s left" && left(7300.0) == "2 h 1 min left" && left(-1.0) == "0 s left");
+    let mut reach = Reach::default();
+    reach.note(4.0, 1300.0, 300.0);
+    let (first, middle, end) = (reach.at(4.0, 9000.0), reach.at(6.0, 9000.0), reach.at(60.0, 9000.0));
+    assert!(first == 1300.0 && middle == 1800.0 && end < 2300.0 && end > 2200.0, "{first} {middle} {end}");
+    reach.note(20.0, 2300.0, 300.0);
+    assert!(reach.at(20.0, 9000.0) == 2300.0 && reach.at(99.0, 2500.0) == 2500.0, "never back, and never past the end");
+    // Lines: nothing in them steers the terminal, and widths are those of the screen.
+    assert!(clean("a\x1b[31m\r\x08\u{9b}\u{202e}\tb\n") == "a\u{241b}[31m\u{2408}\u{fffd}\u{fffd}\tb\n" && Line::of(Paint::Plain, "a\nb\tc").text() == "a b c");
+    let own = Line::of(Paint::Strong, "漢字").then(Paint::Pale, "ab");
+    assert!(own.wide() == 6 && own.clone().cut(3).text() == "漢" && own.clone().cut(5).text() == "漢字a" && own.clone().filled(8).text() == "漢字ab  " && wide("e\u{301}") == 1);
+    assert!(own.shown(NONE) == "漢字ab" && own.shown(FULL) == "\x1b[0;1m漢字\x1b[0;2mab\x1b[0m", "{:?}", own.shown(FULL));
+    let ascii = Style { depth: Depth::None, is_ascii: true };
+    assert!(bar(0.5, 4, None).shown(ascii) == "##--" && thin(0.5, 0.0, 4).shown(ascii) == "##--" && Line::of(Paint::Good, "✓ 漢").shown(ascii) == "+ ?" && spark(&[Some(1.0)], 1).shown(ascii).is_ascii());
+    assert!(bar(1.0, 1, None).shown(Style { depth: Depth::Many, is_ascii: false }) == "\x1b[0;38;5;33m█\x1b[0m" && bar(1.0, 1, None).shown(Style { depth: Depth::Few, is_ascii: false }) == "\x1b[0;36m█\x1b[0m");
+    // What is least important goes first.
+    let parts = [(0, Line::of(Paint::Plain, "aaaa")), (2, Line::of(Paint::Plain, "bbbb")), (1, Line::of(Paint::Plain, "cccc"))];
+    assert!(fitted(&parts, 18).text() == "aaaa   bbbb   cccc" && fitted(&parts, 17).text() == "aaaa   cccc" && fitted(&parts, 5).text() == "aaaa" && fitted(&parts, 2).text() == "aa");
+    let mut table = Table::new(&[Head::left("Model", 0), Head::right("Answers", 1), Head::right("Speed", 2)]);
+    for (name, answers, speed) in [("Qwen4", "1,204", "82"), ("漢字", "3", "7.1")] { table.rows.push([name, answers, speed].iter().map(|own| Line::of(Paint::Plain, own)).collect()); }
+    let shown = |columns: usize| table.lines(columns).iter().map(|own| own.text()).collect::<Vec<String>>().join("\n");
+    assert!(shown(80) == "Model  Answers  Speed\nQwen4    1,204     82\n漢字         3    7.1" && shown(18) == "Model  Answers\nQwen4    1,204\n漢字         3" && shown(3) == "Mod\nQwe\n漢", "{}", shown(80));
+    // Shaped text, in any pieces.
+    let text = "# A *title*\nSome **bold** and `co*de`, 2 * 3 * 4, a_b, **open\n- one\n  * two\n> said\n---\n1. x\\*y\n```py\n\tx = \"**a**\"  # why\n```\n| a | b |\n|---|--:|\n| **x** | 1 |\n| yy | 22 |\nend *it*";
+    let want = format!("A title\nSome bold and co*de, 2 * 3 * 4, a_b, **open\n• one\n  • two\n│ said\n{}\n1. x*y\npy\n\tx = \"**a**\"  # why\na  │  b\n───┼───\nx  │  1\nyy │ 22\nend it", "─".repeat(40));
+    for pieces in [1, 2, 3, 7, 1000] { assert_eq!(marked(text, pieces, 80), want, "pieces of {pieces}"); }
+    assert_eq!(marked("|a|b|\n|-|-|\n|1|2|", 1, 4), "|a|b|\n|-|-|\n|1|2|\n");
+    assert_eq!(marked("| no table\nx", 1, 80), "| no table\nx");
+    assert_eq!(marked("```\nopen \x1b[2J", 1, 80), "open \u{241b}[2J");
+    assert_eq!(marked("a\n\n\nb **", 1, 80), "a\n\n\nb **");
+    println!("all ok");
+}

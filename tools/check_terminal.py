@@ -24,17 +24,27 @@ def typed(command, steps, columns=80, lines=24, patience=600, **env):
                 for part in keys if isinstance(keys, list) else [keys]: os.write(one, part); time.sleep(.005)
     else: p.kill()
     same = termios.tcgetattr(other) == usual; os.close(one); os.close(other); return p.wait(), seen, same and not steps
-def screen(data, columns, lines):
-    """What a terminal of this size shows, with the lines that went out at its top, and the cursor's place."""
-    rows, row, col, top = [[]], 0, 0, 0
-    for own in re.findall(r'\x1b\[[?\d;]*[A-Za-z]|[^\x1b]', data.decode(errors='replace')):
-        count = int(own[2:-1]) if own[0] == '\x1b' and own[2:-1].isdigit() else 1
+def screen(data, columns, lines, all_=True):
+    """What a terminal of this size shows, with the lines that went out at its top, and the cursor's place. Without `all_`, only the window."""
+    rows, row, col, top, kept, first = [[]], 0, 0, 0, (0, 0), None
+    for own in re.findall(r'\x1b\[[?\d;]*[A-Za-z]|\x1b[78D]|[^\x1b]', data.decode(errors='replace')):
+        end = own[-1]; numbers = [int(x) for x in own[2:-1].split(';') if x.isdigit()] if own[:2] == '\x1b[' else []; count = numbers[0] if numbers else 1
         if own == '\r': col = 0
-        elif own == '\n': row += 1
+        elif own in ('\n', '\x1bD'): row += 1
+        elif own == '\x1b7': kept = (row - top, col)
+        elif own == '\x1b8': row, col = kept[0] + top, kept[1]
+        elif own in ('\x1b[?1049h', '\x1b[?1049l'):
+            if end == 'h': first = (rows, row, col, top); rows, row, col, top = [[]], 0, 0, 0
+            elif first: (rows, row, col, top), first = first, None
         elif own[0] == '\x1b':
-            if own[-1] == 'A': row = max(row - count, top)
-            elif own[-1] == 'C': col = min(col + count, columns - 1)
-            elif own[-1] == 'J': rows[row] = rows[row][:col]; del rows[row + 1:]
+            if '?' in own: continue
+            if end == 'A': row = max(row - count, top)
+            elif end == 'B': row = min(row + count, top + lines - 1)
+            elif end == 'C': col = min(col + count, columns - 1)
+            elif end == 'H': row, col = top + count - 1, (numbers[1] if len(numbers) > 1 else 1) - 1
+            elif end == 'K' and row < len(rows): rows[row] = rows[row][:col]
+            elif end == 'J' and numbers == [2]: del rows[top:]
+            elif end == 'J' and row < len(rows): rows[row] = rows[row][:col]; del rows[row + 1:]
         elif unicodedata.combining(own): rows[row][col - 1] += own
         else:
             wide = 1 + (unicodedata.east_asian_width(own) in 'WF')
@@ -43,7 +53,7 @@ def screen(data, columns, lines):
             rows[row] += [' '] * (col + wide - len(rows[row])); rows[row][col:col + wide] = [own] + [''] * (wide - 1); col += wide
         while len(rows) <= row: rows.append([])
         top = max(top, row - lines + 1)
-    return [''.join(own).rstrip() for own in rows], (row, col)
+    return [''.join(own).rstrip() for own in (rows if all_ else rows[top:])], (row, col)
 # A server that answers with the question, thinks before, writes for ever, fails, or breaks off.
 class Fake(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_): pass
@@ -63,7 +73,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
             if text == 'load': loads.append(1); time.sleep(3); loads.clear(); time.sleep(1.5)
             say(role='assistant', content='')
             if text == 'numbers':
-                for own in (dict(total=31200, cache=300, processed=10600, time_ms=4000), dict(total=31200, cache=300, processed=31200, time_ms=14000)): self.wfile.write(b'data: ' + json.dumps(dict(choices=[dict(delta={}, finish_reason=None)], prompt_progress=own)).encode() + b'\n\n'); self.wfile.flush(); time.sleep(.1)
+                for own in (dict(total=31200, cache=300, processed=10600, time_ms=4000), dict(total=31200, cache=300, processed=31200, time_ms=14000)): self.wfile.write(b'data: ' + json.dumps(dict(choices=[dict(delta={}, finish_reason=None)], prompt_progress=own)).encode() + b'\n\n'); self.wfile.flush(); time.sleep(1.5)
             say(reasoning_content='hm \x1b[5m')
             if text == 'break': return
             if text == 'later': self.wfile.write(b'data: {"error": {"message": "too much"}}\n\n'); return
@@ -77,6 +87,7 @@ server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Fake); threading.Thre
 here = f'127.0.0.1:{server.server_port}'; chat = sys.argv[1:2] + ['chat', here]; os.environ.pop('RATTLENODE_API_KEY', None)
 def piped(command, given, **env): asked.clear(); r = subprocess.run(command, input=given, capture_output=True, text=True, timeout=60, env={**os.environ, **env}); return r.returncode, r.stdout, r.stderr
 def lines(steps, **more): asked.clear(); return typed(chat, steps, patience=30, **more)
+def bare(own): return re.sub(rb'\x1b\[[\d;]*m', b'', own)
 def bodies(): return [body for body in asked if body != 'closed']
 def questions(): return [body['messages'][-1]['content'] for body in bodies()]
 for args in (['chat', '127.0.0.1:1'], ['chat', 'example.com:80'], ['chat', here, '--what'], ['chat', here, '-n', '0'], ['chat', here, '--think', 'x'], ['chat', here, '--system'], ['chat', here, 'a', 'b']):
@@ -103,12 +114,13 @@ code, seen, same = lines([(PROMPT, b'plain\r'), (PROMPT, b'\x04')], TERM='dumb')
 # The commands.
 code, seen, same = lines([(PROMPT, b'numbers\r'), (PROMPT, b'/set numbers off\r'), (PROMPT, b'numbers\r'), (PROMPT, b'/stats\r'), (PROMPT, b'\x04')])
 line, second = b'read 30,900 tokens in 14 s, 2,191 tokens/s   under 1% known   first word 14 s', b'wrote 412 tokens in 5.0 s, 82 tokens/s   drafts 71% right   total 19 s   chat 12% full'
-check('how far the prompt is read, the numbers of an answer, and why it was slow', code == 0 and same and seen.count(line) == seen.count(second) == 1 and b'10,600 of 31,200 tokens   8.0 s left   2,575 tokens/s' in seen and b'   34%   ' not in seen and b'  33%   ' in seen and b'31,200 of 31,200' not in seen
-    and seen.count(b'Slow \xe2\x90\x9b[31m start.') == 2 and b'230 tokens in 2.8 s' in seen and bodies()[0]['return_progress'] and re.search(rb'tokens/s\x1b\[0m\x1b\[K\r\x1b\[K\x1b\[2mhm', seen), (code, same, seen))
-code, seen, same = lines([(PROMPT, b'numbers\r'), (PROMPT, b'\x04')], NO_COLOR='1'); check('no colors if they are not wanted', code == 0 and line in seen and b'\x1b[2m' not in seen and b'left' not in seen, (code, seen))
+check('how far the prompt is read, the numbers of an answer, and why it was slow', code == 0 and same and bare(seen).count(line) == bare(seen).count(second) == 1 and re.search(rb'Reading  .*1\d,\d\d\d of 31,200 tokens.*2,575 tokens/s.* s left', seen)
+    and seen.count(b'Slow \xe2\x90\x9b[31m start.') == 2 and b'230 tokens in 2.8 s' in seen and bodies()[0]['return_progress'] and bodies()[0]['timings_per_token'] and not any('Reading' in own for own in screen(seen, 80, 24)[0]), (code, same, seen))
+code, seen, same = lines([(PROMPT, b'numbers\r'), (PROMPT, b'\x04')], NO_COLOR='1'); check('no colors if they are not wanted', code == 0 and line in seen and not re.search(rb'\x1b\[[\d;]*m', seen) and b's left' in seen, (code, seen))
+code, seen, same = typed(sys.argv[1:2] + ['--plain'] + chat[1:], [(PROMPT, b'numbers\r'), (PROMPT, b'\x04')], patience=30); check('--plain: no colors, and nothing that is written over', code == 0 and same and line in seen and not re.search(rb'\x1b\[[\d;]*m|\x1b7|\?2026', seen) and b'left' not in seen, (code, seen))
 code, seen, same = lines([(PROMPT, b'load\r'), (PROMPT, b'slow\r'), (b'tick9', b'\x03'), (PROMPT, b'\x04')])
 check('a server that loads the model first, and times without its numbers', code == 0 and same and re.search(rb'Loading the model  .*Waiting  .*model loaded in [2-4]\.\d s   first word [0-3]\.\d s', seen, re.S) and len(re.findall(rb'total \d\.\d s', seen)) == 2 and b'Loading' not in seen.split(b'> slow')[-1], (code, same, seen))
-code, seen, same = lines([(PROMPT, b'numbers\r'), (PROMPT, b'\x04')], columns=40); check('a narrow window: the bar stays in its line', code == 0 and all(len(re.sub(r'\x1b\[[\d;?]*[A-Za-z]', '', own)) < 40 for own in seen.decode().split('\r') if 'Reading' in own), seen)
+code, seen, same = lines([(PROMPT, b'numbers\r'), (PROMPT, b'\x04')], columns=40); check('a narrow window: the bar stays in its line', code == 0 and all(len(re.sub(r'\x1b\[[\d;?]*[A-Za-z]', '', own)) < 40 for own in re.split(r'[\r\n]|\x1b8', seen.decode()) if 'Reading' in own), seen)
 with tempfile.TemporaryDirectory() as folder:
     note, picture = f'{folder}/my note.txt', f'{folder}/p.png'; open(note, 'w').write('17 marbles'); open(picture, 'wb').write(b'\x89PNG\r\n\x1a\nab'); open(f'{folder}/raw', 'wb').write(b'\xff\x00\xfe')
     code, seen, same = lines([(PROMPT, b'/fi\t' + folder.encode() + b'/my\thow many?\r'), (PROMPT, b'/file ' + folder.encode() + b'/raw\r'), (PROMPT, b'/image ' + folder.encode() + b'/p\t\r'), (PROMPT, b'/image ' + note.encode() + b'\r'), (PROMPT, b'see\r'),
@@ -119,7 +131,20 @@ with tempfile.TemporaryDirectory() as folder:
     check('/image and /retry', len(all_) == 6 and all_[1]['messages'][-1]['content'] == shown == all_[2]['messages'][-1]['content'] and len(all_[1]['messages']) == len(all_[2]['messages']) == 3 and b"isn't a PNG or JPEG" in seen, all_[1:3])
     check('/set, /think and /system', len(all_) == 6 and all_[3]['temperature'] == .5 and all_[3]['top_k'] == 40 and all_[3]['reasoning_effort'] == 'none' and all_[3]['messages'][0] == dict(role='system', content='Be brief.') and all_[3]['messages'][-1]['content'][1]['text'] == 'again'
         and all(x in seen for x in (b'Did you mean temp?', b'(x is no value for temp)', b'(/think is off, low, medium, high, max)')), (all_[3:4], seen))
-    check('a path is no command, and a wrong command is told', code == 0 and same and len(all_) == 6 and all_[4]['messages'] == [dict(role='user', content='/etc/fstab?')] == all_[5]['messages'] and b"/retri isn't a command. Did you mean /retry?" in seen and b'/set   /steer   /system   /stats' in seen, (code, same, all_[4:], seen))
+    check('a path is no command, and a wrong command is told', code == 0 and same and len(all_) == 6 and all_[4]['messages'] == [dict(role='user', content='/etc/fstab?')] == all_[5]['messages'] and b"/retri isn't a command. Did you mean /retry?" in seen and b'/set   /steer   /system   /save   /stats' in seen, (code, same, all_[4:], seen))
+# Help while typing, the search, and chats that are saved. All in a folder of its own.
+with tempfile.TemporaryDirectory() as folder:
+    env = dict(HOME=folder, XDG_STATE_HOME=folder, VISUAL='', EDITOR=f'sh {folder}/editor'); saved = f'{folder}/rattlenode/saved'; open(f'{folder}/editor', 'w').write('printf " and more" >> "$1"\n')
+    code, seen, same = lines([(PROMPT, b'/sa'), (b'only you can read', b'\x15first one\r'), (PROMPT, b'second\r'), (PROMPT, b'\x12one\r'), (PROMPT, b'draft\x12sec\x03!\r'), (PROMPT, b'\x04')], **env)
+    check('help while a command is typed, and Ctrl+R', code == 0 and same and questions() == ['first one', 'second', 'first one', 'draft!'] and 'only you can read' not in '\n'.join(screen(seen, 80, 24)[0]), (code, questions(), seen))
+    code, seen, same = lines([(PROMPT, b'/copy\r'), (PROMPT, b'/load\r'), (PROMPT, b'code:\\\r```\\\rx = 1\\\r```\r'), (PROMPT, b'/copy code\r'), (PROMPT, b'/save my chat\r'), (PROMPT, b'/system Be kind.\r'), (PROMPT, b'more\r'), (PROMPT, b'/save\r'), (PROMPT, b'/new\r'), (PROMPT, b'other\r'), (PROMPT, b'/copy\r'), (PROMPT, b'/save my-chat\r'),
+        (PROMPT, b'/save ../x\r'), (PROMPT, b'/save\r'), (PROMPT, b'/chats\r'), (PROMPT, b'/load my-chat\r'), (PROMPT, f'/export {folder}/out.md\r'.encode()), (PROMPT, f'/export {folder}/out.md\r'.encode()), (PROMPT, b'/edit some\r'), (PROMPT, b'\r'), (PROMPT, b'/load\r'), (b'Which chat?', UP + b'\r'), (PROMPT, b'/load nothing\r'), (PROMPT, b'\x04')], **env)
+    files = sorted(os.listdir(saved)) if os.path.isdir(saved) else []; told = bare(seen).decode(errors='replace'); all_ = bodies()
+    check('/save, /load and /chats', code == 0 and same and files == ['my-chat.json', 'other.json'] and all(os.stat(f'{saved}/{x}').st_mode & 0o777 == 0o600 for x in files) and os.stat(saved).st_mode & 0o777 == 0o700
+        and all(x in told for x in ('(there is no answer yet)', '(no chat is saved yet', '(saved as my-chat.', 'a chat named my-chat already', '(a name has letters', '(saved as other.', '(my-chat is loaded, 2 answers. The last question was: more)', 'there is no chat named nothing')), (code, same, files, told))
+    check('a loaded chat goes on, and /edit', len(all_) == 4 and [x['content'] for x in all_[3]['messages']] == ['Be kind.', 'code:\n```\nx = 1\n```', 'you said: code:\n```\nx = 1\n```', 'more', 'you said: more', 'some and more'], all_[3:])
+    check('/copy', seen.count(b'\x1b]52;c;') == 2 and b'\x1b]52;c;eCA9IDEK\x07' in seen and b'\x1b]52;c;eW91IHNhaWQ6IG90aGVy\x07' in seen, seen)
+    check('/export writes a new file only', os.path.exists(f'{folder}/out.md') and open(f'{folder}/out.md').read().count('## Answer') == 2 and 'is there already' in told, told)
 code, seen, same = lines([(PROMPT, b'/steer\r'), (PROMPT, b'one\r'), (PROMPT, b'/steer 2\r'), (PROMPT, b'two\r'), (PROMPT, b'/steer calm off\r'), (PROMPT, b'three\r'), (PROMPT, b'/steer nobody 1\r'), (PROMPT, b'/steer 5000\r'), (PROMPT, b'/steer x\r'), (PROMPT, b'\x04')])
 check('/steer', code == 0 and same and [own.get('steer') for own in bodies()] == [None, {'calm': 2, 'b "2"': 2}, {'calm': 0, 'b "2"': 2}] and all(x in seen for x in (b'calm is at 1, b "2" is off', b'calm is off, b "2" is at 2', b'there is no file nobody', b'from -1000 to 1000', b'is a number, or off')), (code, same, seen))
 code, seen, same = lines([(PROMPT, b'/lora rhyme 0.5\r'), (PROMPT, b'one\r'), (PROMPT, b'/lora off\r'), (PROMPT, b'two\r'), (PROMPT, b'\x04')])
@@ -133,6 +158,40 @@ for name, text, columns, high in (('a long line', 'abcdefghij' * 9, 20, 24), ('o
     code, seen, same = lines([(PROMPT, keys), (PROMPT, b'\x04')], columns=columns, lines=high)
     rows, _ = screen(seen, columns, high); shown = '\n'.join(rows); own = ''.join(rows[next(i for i, row in enumerate(rows) if row.startswith('> ')):]).split('hm ')[0]
     squeezed = lambda t: t.replace(' ', ''); check(f'the screen with {name}', code == 0 and same and questions() == [want] and (high < 24 or squeezed(own) == '>' + squeezed(want)) and squeezed(want)[-60:] in squeezed(own), (questions(), shown))
+# The bars with made-up numbers: a line of the log in the middle, all ways to end, other terminals, and a window that gets narrower.
+def demo(*words, steps=(), **more): return typed(sys.argv[1:2] + ['demo', *words], steps, patience=30, **more)
+def narrower(p): fcntl.ioctl(os.open(f'/proc/{p.pid}/fd/2', os.O_RDWR | os.O_NOCTTY), termios.TIOCSWINSZ, struct.pack('HHHH', 24, 60, 0, 0)); time.sleep(.3)
+for columns in (60, 80, 120, 200):
+    code, seen, same = demo('loading', 'quick', columns=columns); rows, at = screen(seen, columns, 24); shown = '\n'.join(rows)
+    check(f'the loading of a model in {columns} columns', code == 0 and same and len(rows[0]) <= columns and 'a made-up warning' in rows[0] and rows[1 + (len(rows[1]) < 30 and 'middle' in rows[1])].startswith('\u2713 Made-up 35B is ready') and '%' not in shown and at[1] == 0 and all(x in shown for x in ('weights 2.1', '7.4 of   8.6 GB', 'RAM')) and seen.endswith(b'\n'), shown)
+code, seen, same = demo('loading', 'quick', steps=[(b'warning', narrower)]); check('a window that gets narrower', code == 0 and same and '%' not in '\n'.join(screen(seen, 80, 24)[0][-8:]), seen)
+for name, act, ends in (('Ctrl+C', b'\x03', -signal.SIGINT), ('a signal', lambda p: p.send_signal(signal.SIGTERM), -signal.SIGTERM)):
+    code, seen, same = demo('wait', steps=[(b'1.0 s', act)]); rows, at = screen(seen, 80, 24); check(f'{name} takes the bar away', code == ends and same and rows[at[0]] in ('', '^C') and not any('Doing' in own for own in rows) and seen.rfind(b'\x1b[?25h') > seen.rfind(b'\x1b[?25l'), (code, seen[-300:]))
+code, seen, same = demo('fails'); rows, at = screen(seen, 80, 24); check('a fault takes the bar away', code == 1 and same and 'a made-up fault' in rows[0] and rows[1:] == [''] and seen.rfind(b'\x1b[?25h') > seen.rfind(b'\x1b[?25l'), (code, seen))
+code, seen, same = demo('loading', 'quick', TERM='dumb'); check('nothing is drawn over in a terminal that knows no marks', code == 0 and b'\x1b' not in seen and b'is ready after' in seen, seen)
+code, seen, same = demo('loading', 'quick', LC_ALL='C'); check('only plain signs without UTF-8', code == 0 and all(own < 128 for own in seen) and b'####' in seen, seen)
+code, seen, same = demo('answer', 'quick'); rows, at = screen(seen, 80, 24); shown = '\n'.join(rows)
+check('an answer with its shape', code == 0 and same and all(x in rows for x in ('A heading', '\u2022 the first point', '\u2502 A quote of somebody.', 'def add(one, other):  # a comment', '    return one + other + 17')) and not any(x in shown for x in ('tokens/s', '**', '```')) and 'Muse Glimmer \u2502     9 \u2502 18.3 GB' in rows, shown)
+code, seen, same = demo('again'); rows, at = screen(seen, 80, 24); shown = '\n'.join(rows).rstrip()
+check('an answer that is written again: the search and the reading have a bar, and none stays', code == 0 and same and re.search(rb'Finding out how it refuses, once.*\d+ of 64.*Reading.*of 4,000', bare(seen), re.S)
+    and 'Finding' not in shown and 'Reading' not in shown and shown == 'Made-up thoughts.\n(this answer began as a refusal, so it is written again with auto)\nOther thoughts.\n\nThe answer.', (code, rows))
+for columns in (50, 80, 120):
+    code, seen, same = demo('server', columns=columns); rows, at = screen(seen, columns, 24); shown = '\n'.join(rows); live = '\n'.join(own for part in seen.split(b'\x1b[?2026h')[1:] for own in screen(part, columns, 24)[0])
+    check(f'the terminal of a server in {columns} columns', code == 0 and same and all(len(own) < columns for own in rows) and all(x in live for x in ('Reading', 'Thinking', 'Finding out how', 'Writing', 'RTX 3060 Ti', '1 waiting', 'Ready')) and 'Answering' not in shown and 'Ready' not in shown
+        and re.search(r'✓ Web page   answered in 7\.5 s.*\n  ↻ began as a refusal, so it was written again', shown) and 'wrote 200 tokens in 2.5 s, 80 tokens/s' in shown and '! curl   left before the first word' in shown and '\n1 answer   ' in shown, shown)
+code, seen, same = demo('server', steps=[(b'Thinking', b'typed\r'), (b'Writing', b'\x03')]); rows = screen(seen, 80, 24)[0]; check('keys don\'t show in it, and Ctrl+C takes its rows away', code == -signal.SIGINT and same and b'typed' not in seen and not any('Answering' in own for own in rows), (code, same, rows))
+code, seen, same = typed(['bash', '-mc', '"$0" demo server & wait', *sys.argv[1:2]], [], patience=30); check('behind a shell, a server draws no rows', code == 0 and same and b'Answering' not in seen and b'answered in' in seen, seen)
+code, out, err = piped(sys.argv[1:2] + ['demo', 'answer', 'quick'], ''); check('through a pipe, an answer stays as it was written', code == 0 and out == open(os.path.join(os.path.dirname(__file__), '../app/src/demo.md')).read() + '\n' and '\x1b' not in err, (out, err))
+# The view of the whole window, with made-up numbers.
+for columns, high in ((60, 24), (80, 24), (120, 40), (200, 60)):
+    code, seen, same = demo('top', columns=columns, lines=high, steps=[(b'q ends', b'2'), (b'Were there', b'3'), (b'line 200', UP), (b'line', b'?'), (b'ends this view', b'1'), (b'q ends', b'')] + [(b'', lambda p: time.sleep(.3)), (b'', b'q')]); first = seen.split(b'\x1b[?1049l')[0]
+    views = [screen(part, columns, high, False)[0] for part in (first[:first.find(b'Were there')], first)]; shown = '\n'.join(views[1])
+    check(f'top in {columns} columns', code == 0 and same and all(len(own) <= columns for own in views[1]) and len(views[1]) <= high and all(x in shown for x in ('made-up', '462', 'RTX 3060 Ti', 'Tesla P100', 'RAM', '22,400 of 31,200 tokens', '76 \u00b0C hot', 'q ends')) and screen(seen, columns, high)[0] == [''] and seen.rfind(b'\x1b[?25h') > seen.rfind(b'\x1b[?25l'), (code, same, shown))
+for name, act, ends in (('Esc', b'\x1b', 0), ('Ctrl+C', b'\x03', 0), ('a signal', lambda p: p.send_signal(signal.SIGTERM), -signal.SIGTERM)):
+    code, seen, same = demo('top', steps=[(b'q ends', act)]); check(f'{name} ends top, and the first screen is back', code == ends and same and b'\x1b[?1049l' in seen and screen(seen, 80, 24)[0] == [''], (code, same, seen[-200:]))
+code, seen, same = demo('top', columns=50, lines=10, steps=[(b'are needed', b'q')]); check('top says that a window is too small', code == 0 and same, seen)
+code, out, err = piped(sys.argv[1:2] + ['top'], ''); check('top without a terminal', code == 1 and not out and 'status --json' in err, (code, out, err))
+for columns in (60, 80, 120): code, seen, same = demo('bench', columns=columns); rows = screen(seen, columns, 60)[0]; check(f'the report of bench in {columns} columns', code == 0 and '8% more' in '\n'.join(rows) and '90.0 tokens/s' not in rows[0] and all(len(own) < columns for own in rows), '\n'.join(rows))
 server.shutdown()
 if len(sys.argv) < 3: print('all ok' if not bad else f'{bad} FAILED'); sys.exit(bad > 0)
 with tempfile.NamedTemporaryFile('w', suffix='.txt') as f:

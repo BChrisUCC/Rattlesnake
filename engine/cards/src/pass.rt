@@ -248,6 +248,7 @@ impl Cards {
                     Ok((block, ok))
                 };
                 let res = load_one();
+                if res.is_ok() { progress::block(places_arc[number].device); }
                 results.lock().unwrap()[number] = Some(res);
             }));
         }
@@ -946,9 +947,15 @@ impl Engine for Qwen4 {
         }
         let (places, plan, elastic) = place(&model, drafter.is_some(), split, batch, context, kept, ram, needs.skipped, true)?;
         reserve_experts(&needs, &places, elastic, &mut budget)?;
+        progress::planned(places.iter().map(|own| own.device));
+        if drafter.is_some() { progress::drafter(false); }
         let own = drafter.map(|_| {
             let (files, config, device) = (model.files.clone(), model.config.clone(), places[places.len() - 1].device);
-            std::thread::spawn(move || Drafter::load(&files, &config, device, batch, context, kept))
+            std::thread::spawn(move || {
+                let own = Drafter::load(&files, &config, device, batch, context, kept);
+                if own.is_ok() { progress::drafter(true); }
+                own
+            })
         });
         let mut cards = Cards::load(&mut model, &places, batch, context, kept, elastic)?;
         if let Some(own) = own { cards.drafter = Some(own.join().map_err(|_| CardError::Place("the drafter's thread"))??); }

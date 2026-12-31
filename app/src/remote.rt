@@ -1,6 +1,8 @@
 //! `rattlenode chat`: a conversation with a server that runs already on this computer. It loads no model.
 
-use crate::talk::{Partner, STILL, Screen, Told, safe, talk};
+use crate::screen::{Screen, safe};
+use crate::saved::Said;
+use crate::talk::{Partner, STILL, Told, greet, talk};
 use aids::{Server, at, count_at, float_at, message_of, text_at};
 use figures::Figures;
 use json::Value;
@@ -31,11 +33,15 @@ struct Remote {
     server: Server,
     /// The name of the model, and the other fields of a request with their values in JSON.
     model: String,
+    /// The name as people see it.
+    shown: String,
     fields: Vec<(String, String)>,
     /// For the next message.
     images: Vec<Picture>,
     system: Option<String>,
     turns: Vec<Turn>,
+    /// Whether the server is on this computer.
+    is_here: bool,
     /// The files with directions and adapters of the server, once they were asked for.
     dials: Vec<(Kind, String, f32)>,
 }
@@ -59,8 +65,8 @@ impl Remote {
             all.push(format!("{{\"role\":\"assistant\",\"content\":{}{thoughts}}}", serve::quoted(&turn.text)));
         }
         all.push(asked(question, images));
-        // How far the prompt is read is only asked for where it is shown.
-        let tells = if watch::terminal::has_styles() { ",\"return_progress\":true" } else { "" };
+        // How far the prompt is read, and how fast the answer comes, are only asked for where they are shown.
+        let tells = if watch::terminal::is_live() { ",\"return_progress\":true,\"timings_per_token\":true" } else { "" };
         let fields: String = self.fields.iter().map(|(name, value)| format!(",\"{name}\":{value}")).collect();
         format!("{{\"model\":{}{fields},\"stream\":true{tells},\"messages\":[{}]}}", serve::quoted(&self.model), all.join(","))
     }
@@ -70,7 +76,7 @@ impl Partner for Remote {
     #[unconfined]
     fn ask(&mut self, question: &str) -> Option<Told> {
         let images = std::mem::take(&mut self.images);
-        let (screen, mut thoughts, mut text) = (RefCell::new(Screen::new()), String::new(), String::new());
+        let (screen, mut thoughts, mut text) = (RefCell::new(Screen::new(false)), String::new(), String::new());
         let (begun, mut first) = (Instant::now(), None);
         // A server for several models may have to load this one first. That is asked once a second, as long as nothing else is heard.
         let (loading, asks) = (Cell::new(0.0), Cell::new(true));
@@ -78,7 +84,7 @@ impl Partner for Remote {
         let mut waits = || {
             let time = begun.elapsed().as_secs_f64();
             if is_stopped() { return false; }
-            if screen.borrow().is_waiting() && time >= 1.0 {
+            if screen.borrow().is_waiting() && time >= 0.5 {
                 if asks.get() && time - asked >= 1.0 {
                     let answer = self.server.ask("/numbers", None, Duration::from_secs(1));
                     match &answer {
@@ -89,7 +95,11 @@ impl Partner for Remote {
                     }
                     asked = begun.elapsed().as_secs_f64();
                 }
-                screen.borrow_mut().waits(if loading.get() > 0.0 && loading.get() + 1.5 > time { "Loading the model" } else { "Waiting" }, time);
+                let is_loading = loading.get() > 0.0 && loading.get() + 1.5 > time;
+                match if is_loading && self.is_here { crate::servers::far(None, &self.model) } else { None } {
+                    Some(far) => screen.borrow_mut().loads(far),
+                    None => screen.borrow_mut().waits(if is_loading { "Loading the model" } else { "Waiting" }),
+                }
             }
             true
         };
@@ -107,7 +117,14 @@ impl Partner for Remote {
                 let count = |name: &str| count_at(own, &[name]).unwrap_or(0) as usize;
                 screen.borrow_mut().reads(count("processed"), count("cache"), count("total"), count("time_ms") as f64 / 1e3);
             }
-            if let Some(own) = at(&event, &["timings"]) { refuses = matches!(at(own, &["refuses"]), Some(json::Value::Bool(true))); told = Some((figures_of(own, is_later), text_at(own, &["why_slow"]))); }
+            if let Some(own) = at(&event, &["timings"]) {
+                refuses = matches!(at(own, &["refuses"]), Some(json::Value::Bool(true)));
+                let figures = figures_of(own, is_later);
+                let mut screen = screen.borrow_mut();
+                screen.fills(figures.known + figures.read, figures.context);
+                screen.wrote(figures.written, Some((figures.accepted, figures.drafted)));
+                told = Some((figures, text_at(own, &["why_slow"])));
+            }
             for (name, is_thought) in [("reasoning_content", true), ("content", false)] {
                 let Some(part) = text_at(&event, &["choices", "0", "delta", name]).filter(|part| !part.is_empty()) else { continue };
                 first.get_or_insert_with(|| begun.elapsed().as_secs_f64());
@@ -129,7 +146,7 @@ impl Partner for Remote {
             _ if !is_whole => Some(String::from("the answer broke off")),
             _ => None,
         };
-        if screen.has_any || (fault.is_none() && !ends) { screen.end(); }
+        if screen.has_any || (fault.is_none() && !ends) { screen.end(); } else { screen.quiet(); }
         if let Some(fault) = fault {
             eprintln!("(that failed: {})", safe(&fault, std::io::stderr().is_terminal()));
             self.images = images;
@@ -218,6 +235,18 @@ impl Partner for Remote {
     }
 
     fn system(&mut self, text: Option<&str>) { self.system = text.map(String::from); }
+
+    fn name(&self) -> String { self.shown.clone() }
+
+    fn said(&self) -> (Option<String>, Vec<Said>) {
+        (self.system.clone(), self.turns.iter().map(|own| Said { question: own.question.clone(), thoughts: own.thoughts.clone(), answer: own.text.clone(), pictures: own.images.len() }).collect())
+    }
+
+    fn put(&mut self, system: Option<&str>, turns: &[Said]) {
+        self.forget();
+        self.system(system);
+        self.turns = turns.iter().map(|own| Turn { question: own.question.clone(), images: Vec::new(), thoughts: own.thoughts.clone(), text: own.answer.clone() }).collect();
+    }
 }
 
 /// A number as JSON has it, which knows no `.5` and no `+1`.
@@ -240,7 +269,7 @@ fn picture(path: &str) -> Result<Picture, String> {
     Ok(Picture { path: String::from(path), url: format!("data:image/{kind};base64,{}", in_base64(&bytes)) })
 }
 
-fn in_base64(bytes: &[u8]) -> String {
+pub fn in_base64(bytes: &[u8]) -> String {
     const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len() / 3 * 4 + 4);
     for three in bytes.chunks(3) {
@@ -290,17 +319,18 @@ pub fn chat(words: &[String]) -> Result<(), String> {
         _ => return Err(String::from("`chat` takes an address and the name of a model")),
     };
     let server = Server::at(address, std::env::var("RATTLENODE_API_KEY").ok().filter(|key| !key.is_empty()))?;
+    let is_here = ["127.0.0.1", "localhost", "[::1]"].iter().any(|own| address.trim_start_matches("http://").starts_with(own)) || address.bytes().all(|own| own.is_ascii_digit());
+    // A server that still loads takes the question and answers it later.
+    if is_here { crate::servers::await_loaded(&server.shown()); }
     // A wrong address or key is told before the first message is written.
     let (status, models) = server.ask("/v1/models", None, Duration::from_secs(10))?;
     if status == 401 || status == 403 { return Err(format!("{}. The key comes from RATTLENODE_API_KEY", message_of(&models).unwrap_or_else(|| String::from("the server wants a key")))); }
-    if std::io::stdin().is_terminal() {
-        let first = at(&models, &["data"]).and_then(|own| text_at(own, &["0", "id"]));
-        let own = name.map(String::from).or(first).unwrap_or_else(|| String::from("the model"));
-        eprintln!("{} at {}. /help shows the commands, and Ctrl+D ends", safe(&own, true), server.shown());
-    }
+    let first = at(&models, &["data"]).and_then(|own| text_at(own, &["0", "id"]));
+    let shown = name.map(String::from).or(first).unwrap_or_else(|| String::from("the model"));
+    if std::io::stdin().is_terminal() && !greet(&format!("{shown} at {}", server.shown())) { eprintln!("{} at {}. /help shows the commands, and Ctrl+D ends", safe(&shown, true), server.shown()); }
     let mut fields = Vec::new();
     if let Some(most) = most { fields.push((String::from("max_tokens"), most.to_string())); }
     if let Some(effort) = effort { fields.push((String::from("reasoning_effort"), format!("\"{effort}\""))); }
-    talk(&mut Remote { server, model: String::from(name.unwrap_or("default")), fields, images: Vec::new(), system, turns: Vec::new(), dials: Vec::new() }, None);
+    talk(&mut Remote { server, model: String::from(name.unwrap_or("default")), shown, fields, images: Vec::new(), system, turns: Vec::new(), dials: Vec::new(), is_here }, None);
     Ok(())
 }

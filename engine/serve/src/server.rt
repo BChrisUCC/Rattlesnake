@@ -15,6 +15,7 @@ use crate::stored::{Entry, MOST_BACKGROUND, Store, page};
 use crate::run::{End, Event, Job, Numbers, Scored, TextsAsk, Times, Work};
 use crate::refusals::WhenRefused;
 use crate::responses::Story;
+use crate::shows::Step;
 use crate::speaker::{Family, Speaker};
 use crate::watching::{Doing, Noted, Watch, experts};
 use reuse::Wishes;
@@ -146,6 +147,9 @@ impl Shared {
     /// The address and the body are only kept for the log of prompts.
     fn sent(&self, who: Who, path: &str, body: &[u8]) -> Sent { if self.prompts.is_some() { Sent { who, path: String::from(path), body: body.to_vec() } } else { Sent { who, path: String::new(), body: Vec::new() } } }
 
+    /// Tells the terminal, if one shows what is done.
+    fn step(&self, id: &str, step: Step) { if let Some(shows) = &self.counting.shows { shows.step(id, step); } }
+
     fn waiting(&self) -> usize { self.running.lock().unwrap().iter().filter(|own| !own.begun.load(Ordering::Relaxed)).count() }
 
     /// The header for a client that is refused since too many wait.
@@ -194,7 +198,7 @@ pub fn listen(listener: TcpListener, port: u16, speaker: Arc<Speaker>, jobs: Sen
     let watch = Watch::new(counting.devices.clone());
     let shared = Arc::new(Shared { running: Mutex::new(Vec::new()), speaker, numbers, port, open: AtomicUsize::new(0), answers: AtomicUsize::new(0), ending, cuts: AtomicBool::new(false), stored: Store::new(kept), keys, origins, watch, prompts: prompts.map(Mutex::new), embeds_most, embeds_width, ranks_most, beside: Beside::default(), counting });
     let own_shared = shared.clone();
-    let _ = std::thread::Builder::new().spawn(move || own_shared.watch.run());
+    let _ = std::thread::Builder::new().spawn(move || own_shared.watch.run(own_shared.counting.shows.as_deref()));
     let (own_shared, own_jobs) = (shared.clone(), jobs.clone());
     let _ = std::thread::Builder::new().spawn(move || end(&own_shared, &own_jobs, patience));
     loop {
@@ -1038,7 +1042,7 @@ struct Teller<'a> {
 }
 
 impl Drop for Teller<'_> {
-    fn drop(&mut self) { self.counted.figures = self.figures(); }
+    fn drop(&mut self) { (self.counted.figures, self.counted.times) = (self.figures(), self.times); }
 }
 
 impl Teller<'_> {
@@ -1376,7 +1380,9 @@ fn write(stream: Goes, shared: &Shared, jobs: &Sender<Work>, ask: Ask, id: Strin
     watch::debug(&format!("request {id}: {}, {} tokens to read, at most {} to write", form_name(ask.form), ask.prompts.iter().map(|own| own.0.len()).sum::<usize>(), ask.prompts.iter().map(|own| own.1).sum::<usize>()));
     let coming = shared.counting.keeper.as_ref().map(|keeper| (keeper, keeper.expect()));
     let (mut counted, chat, who) = (Counted::default(), ask.prompts.iter().map(|own| own.0.len()).sum(), sent.who.clone());
-    let result = write_down(stream, shared, jobs, ask, id, now, sent, &mut counted);
+    shared.step(&id, Step::Comes { app: &who.app });
+    let result = write_down(stream, shared, jobs, ask, id.clone(), now, sent, &mut counted);
+    shared.step(&id, Step::Ends(counted.over(&who)));
     // The answer is over, and another thread writes the line.
     if let Some((keeper, _coming)) = coming {
         if let Some(told) = counted.told(&shared.speaker.name, &who, now, chat, &shared.watch.meter) { keeper.add(told.line()); }
@@ -1569,13 +1575,17 @@ fn one(
                 counted = counted.max(done.saturating_sub(known));
                 running.done.store(done, Ordering::Relaxed);
                 running.known.store(known, Ordering::Relaxed);
+                shared.step(&running.id, Step::Reads { done, known, all: tokens.len(), seconds });
                 if ask.streams && ask.shows_progress && is_first {
                     teller.progress(done, known, seconds)?;
                     spoke = Instant::now();
                 }
                 continue;
             }
-            Event::Learns { .. } => continue,
+            Event::Learns { done, of } => {
+                shared.step(&running.id, Step::Learns { done, of });
+                continue;
+            }
             Event::Scored(all) => {
                 told = all;
                 continue;
@@ -1585,12 +1595,13 @@ fn one(
                 teller.figures.waited = running.waited.load(Ordering::Relaxed) as f64 / 1e3;
                 if is_first { teller.figures.again = ask.follows.as_ref().and_then(|own| own.begins).map(|begins| begins.saturating_sub(known)); }
                 if let Some(begins) = ask.follows.as_ref().and_then(|own| own.begins).filter(|_| is_first) {
-                    watch::info(&format!("{} tokens from before the new message were read again", begins.saturating_sub(known)));
+                    watch::detail(&format!("{} tokens from before the new message were read again", begins.saturating_sub(known)));
                 }
                 if let Some(noted) = &mut teller.noted { noted.wrote(running.since.elapsed().as_secs_f64(), running.waited.load(Ordering::Relaxed) as f64 / 1e3); }
                 // The last batch isn't told as read by itself.
                 shared.watch.read.fetch_add(tokens.len().saturating_sub(known).saturating_sub(counted) as u64, Ordering::Relaxed);
                 running.writes.store(true, Ordering::Relaxed);
+                shared.step(&running.id, Step::Writes { written: 0, thinks: ask.thinking });
                 begun = Instant::now();
                 (teller.counted.since, teller.counted.tokens, teller.counted.earlier) = (Some(begun), 0, (earlier.written, earlier.writing));
                 if is_first && teller.counted.reading == 0.0 { teller.counted.reading = (running.since.elapsed().as_secs_f64() - teller.figures.waited).max(0.0); }
@@ -1625,6 +1636,7 @@ fn one(
                     teller.figures.thoughts += 1;
                     teller.figures.thinking = before_thoughts + begun.elapsed().as_secs_f64();
                 }
+                shared.step(&running.id, Step::Writes { written: earlier.written + written, thinks: is_thought });
                 match (&mut chances, &mut thought_chances, chance) {
                     (Some(chances), _, Some(chance)) if output.says(token) => chances.add(token, chance),
                     (_, Some(chances), Some(chance)) if is_thought => chances.add(token, chance),
@@ -1633,6 +1645,7 @@ fn one(
                 output.push(token)
             }
             Event::Again(name) => {
+                shared.step(&running.id, Step::Again { name: &name });
                 // Only thoughts can have gone out before. The numbers begin anew too, and `Times` has those of the tries before.
                 (output, chances, thought_chances) = (new_output(), new_chances(), new_thought_chances());
                 (written, thoughts, worth, counted) = (0, 0, 0.0, 0);

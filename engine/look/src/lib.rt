@@ -1,0 +1,202 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! How everything in the terminal looks: colors, bars, charts, tables and shaped text. It turns numbers into rows of text and has no input or output
+//! of its own, so that it can be tried without a terminal.
+
+mod bars;
+mod charts;
+mod marked;
+mod pace;
+mod table;
+mod width;
+
+pub use bars::{SIGNS, bar, moving, stacked, thin};
+pub use charts::{curve, spark};
+pub use marked::Marked;
+pub use pace::{Pace, Reach, left};
+pub use table::{Head, Table, fitted};
+pub use width::{clean, wide, width};
+
+/// How many colors the terminal has.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Depth { None, Few, Many, Full }
+
+/// What the terminal can show, and what the user wants.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Style {
+    pub depth: Depth,
+    /// For a locale without UTF-8.
+    pub is_ascii: bool,
+}
+
+/// What a part of a line means. A color never says something that no word or sign says too.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Paint {
+    Plain,
+    /// The number that matters most.
+    Strong,
+    /// Labels and what is less important.
+    Pale,
+    Good,
+    Warn,
+    Bad,
+    /// Names, what is chosen in a list, and code within a text.
+    Accent,
+    Slanted,
+    /// The done part of a bar: its place from 0 to 255, and how bright the shine is there.
+    Done(u8, u8),
+    /// What was known already and took no time.
+    Known,
+    /// The parts of a stacked bar, by their number.
+    Part(u8),
+}
+
+/// The gradient from blue to green, in the numbers of the 256 colors.
+const GRADIENT: [u8; 8] = [33, 39, 45, 44, 43, 49, 48, 84];
+/// Its ends and middle in red, green and blue.
+const ENDS: [[u32; 3]; 3] = [[30, 136, 255], [0, 200, 210], [70, 220, 120]];
+const PARTS: [u8; 6] = [33, 44, 141, 72, 245, 240];
+const FEW_PARTS: [u8; 6] = [34, 36, 35, 32, 37, 90];
+
+fn blend(at: u8, shine: u8) -> [u32; 3] {
+    let (from, step) = if at < 128 { (0, at as u32 * 2) } else { (1, (at as u32 - 128) * 2) };
+    let mut out = [0; 3];
+    for one in 0..3 {
+        let own = (ENDS[from][one] * (255 - step) + ENDS[from + 1][one] * step) / 255;
+        out[one] = own + (255 - own) * shine as u32 / 510;
+    }
+    out
+}
+
+impl Paint {
+    /// The numbers of the terminal's mark for this, or nothing.
+    fn code(self, depth: Depth) -> String {
+        let pick = |few: &str, many: &str| String::from(if depth == Depth::Few { few } else { many });
+        if depth == Depth::None { return String::new(); }
+        match self {
+            Paint::Plain => String::new(),
+            Paint::Strong => String::from("1"),
+            Paint::Pale => String::from("2"),
+            Paint::Slanted => String::from("3"),
+            Paint::Good => pick("32", "38;5;35"),
+            Paint::Warn => pick("33", "38;5;172"),
+            Paint::Bad => pick("31", "38;5;167"),
+            Paint::Accent => pick("36", "38;5;38"),
+            Paint::Known => pick("35", "38;5;104"),
+            Paint::Done(at, shine) => match depth {
+                Depth::Full => { let [red, green, blue] = blend(at, shine); format!("38;2;{red};{green};{blue}") }
+                Depth::Many => format!("38;5;{}", GRADIENT[at as usize / 32]),
+                _ => String::from("36"),
+            },
+            Paint::Part(own) => if depth == Depth::Few { FEW_PARTS[own as usize % 6].to_string() } else { format!("38;5;{}", PARTS[own as usize % 6]) },
+        }
+    }
+}
+
+/// The nearest sign that every terminal has.
+fn plain(own: char) -> char {
+    match own {
+        ' '..='~' => own,
+        '█' | '▉' | '▊' | '▋' | '▌' | '▇' | '▆' | '▓' | '▒' | '━' | '╸' => '#',
+        '▍' | '▎' | '▏' | '░' | '─' | '╌' => '-',
+        '▅' | '▄' => '=',
+        '▃' | '▂' => '-',
+        '▁' => '_',
+        '│' => '|',
+        '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' | '✓' => '+',
+        '✗' => 'x',
+        '▸' | '↻' => '>',
+        '·' | '•' => '.',
+        '°' => ' ',
+        '\u{2800}' => ' ',
+        '\u{2801}'..='\u{28ff}' => '*',
+        _ => '?',
+    }
+}
+
+/// A line made of parts with a meaning each. Whatever is put into it can't steer the terminal.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Line {
+    parts: Vec<(Paint, String)>,
+}
+
+impl Line {
+    pub fn new() -> Line { Line { parts: Vec::new() } }
+
+    pub fn of(paint: Paint, text: &str) -> Line { Line::new().then(paint, text) }
+
+    pub fn push(&mut self, paint: Paint, text: &str) {
+        let text: String = clean(text).chars().map(|own| if own == '\n' || own == '\t' { ' ' } else { own }).collect();
+        if text.is_empty() { return; }
+        match self.parts.last_mut() { Some(own) if own.0 == paint => own.1.push_str(&text), _ => self.parts.push((paint, text)) }
+    }
+
+    pub fn then(mut self, paint: Paint, text: &str) -> Line {
+        self.push(paint, text);
+        self
+    }
+
+    pub fn add(&mut self, other: &Line) { for (paint, text) in &other.parts { self.push(*paint, text); } }
+
+    pub fn and(mut self, other: &Line) -> Line {
+        self.add(other);
+        self
+    }
+
+    pub fn is_empty(&self) -> bool { self.parts.is_empty() }
+
+    pub fn wide(&self) -> usize { self.parts.iter().map(|own| wide(&own.1)).sum() }
+
+    /// Fills up with spaces.
+    pub fn filled(self, columns: usize) -> Line {
+        let missing = columns.saturating_sub(self.wide());
+        self.then(Paint::Plain, &" ".repeat(missing))
+    }
+
+    /// At most so many columns of it. What is cut off is shown by an end that isn't the line's own.
+    pub fn cut(self, columns: usize) -> Line {
+        if self.wide() <= columns { return self; }
+        let (mut out, mut room) = (Line::new(), columns);
+        for (paint, text) in self.parts {
+            let mut own = String::new();
+            for letter in text.chars() {
+                if width(letter) > room {
+                    out.push(paint, &own);
+                    return out;
+                }
+                room -= width(letter);
+                own.push(letter);
+            }
+            out.push(paint, &own);
+        }
+        out
+    }
+
+    /// The text without colors.
+    pub fn text(&self) -> String { self.parts.iter().map(|own| own.1.as_str()).collect() }
+
+    /// As it goes to the terminal.
+    pub fn shown(&self, style: Style) -> String {
+        let (mut out, mut before) = (String::new(), String::new());
+        for (paint, text) in &self.parts {
+            // Spaces need no color.
+            let code = if text.chars().all(|own| own == ' ') { String::new() } else { paint.code(style.depth) };
+            if code != before { out.push_str(&if code.is_empty() { String::from("\x1b[0m") } else { format!("\x1b[0;{code}m") }); }
+            before = code;
+            if style.is_ascii { out.extend(text.chars().map(plain)); } else { out.push_str(text); }
+        }
+        if !before.is_empty() { out.push_str("\x1b[0m"); }
+        out
+    }
+}
+
+/// A line of labels and values: each label pale, and two spaces between the pairs.
+pub fn facts(all: &[(&str, &str)]) -> Line {
+    let mut out = Line::new();
+    for (name, value) in all {
+        if !out.is_empty() { out.push(Paint::Plain, "   "); }
+        if !name.is_empty() { out.push(Paint::Pale, &format!("{name} ")); }
+        out.push(Paint::Plain, value);
+    }
+    out
+}

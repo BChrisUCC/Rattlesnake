@@ -1,0 +1,275 @@
+#![dialect(Rust)]
+//! The one owner of the screen. It knows which live rows are drawn below the text, and whoever writes to the terminal goes through it, so that no
+//! line lands in the middle of a bar. The cursor always stands at the end of the text and before the rows: to take them away, all after the cursor
+//! is cleared, which the part in C does too if the program ends.
+//!
+//! Where nothing may be drawn, texts go out as they are and rows not at all.
+
+use crate::terminal::{self, is_live, note_drawn, pauses, size};
+use look::{Line, width};
+use std::io::{IsTerminal, Write};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+struct Screen {
+    /// The live rows as they were written.
+    rows: Vec<String>,
+    /// The column behind the last text. Rows begin in the same line if it is 0, and else in the next.
+    column: usize,
+    size: (usize, usize),
+    pauses: u32,
+    /// Whether the second screen is open, which `Full` writes to alone.
+    is_full: bool,
+}
+
+static SCREEN: Mutex<Screen> = Mutex::new(Screen { rows: Vec::new(), column: 0, size: (0, 0), pauses: 0, is_full: false });
+
+/// Marks around what the terminal shall show at once. Those that don't know them leave them out.
+const BEGIN: &str = "\x1b[?2026h";
+const END: &str = "\x1b[?2026l";
+
+#[unconfined]
+fn send(text: &str) { if !text.is_empty() { let _ = std::io::stderr().write_all(text.as_bytes()); } }
+
+impl Screen {
+    /// Forgets rows that aren't there any more, since the program was stopped meanwhile.
+    fn look(&mut self) {
+        let own = pauses();
+        if own != self.pauses { (self.pauses, self.column) = (own, 0); self.rows.clear(); }
+    }
+
+    /// What takes the rows away.
+    fn cleared(&mut self) -> String {
+        if self.rows.is_empty() { return String::new(); }
+        self.rows.clear();
+        note_drawn(false, false, false);
+        String::from("\x1b[J\x1b[?25h")
+    }
+
+    /// What puts these rows in place of those that are there.
+    fn drawn(&mut self, rows: Vec<String>, size: (usize, usize)) -> String {
+        // At the edge of the window, the place of the cursor can't be kept.
+        if rows.is_empty() || self.column + 2 > size.0 { return self.cleared(); }
+        let first = (self.column > 0) as usize;
+        let mut out = String::new();
+        if self.rows.len() == rows.len() && self.size == size {
+            for (at, row) in rows.iter().enumerate() {
+                if *row == self.rows[at] { continue; }
+                if at + first > 0 { out.push_str(&format!("\x1b[{}B", at + first)); }
+                out.push_str(&format!("\r{row}\x1b[K\x1b8"));
+            }
+            if out.is_empty() { return out; }
+        } else {
+            // Room first, since the cursor's place moves if the window scrolls.
+            let below = rows.len() - 1 + first;
+            out.push_str("\x1b[?25l\x1b[J");
+            if below > 0 { out.push_str(&format!("{}\x1b[{below}A", "\x1bD".repeat(below))); }
+            out.push_str("\x1b7");
+            for (at, row) in rows.iter().enumerate() { out.push_str(&format!("{}{row}", if at + first > 0 { "\r\n" } else { "\r" })); }
+            out.push_str("\x1b8");
+            note_drawn(true, false, false);
+        }
+        (self.rows, self.size) = (rows, size);
+        format!("{BEGIN}{out}{END}")
+    }
+
+    /// Follows a text that is written at the cursor. Says whether it leaves the line.
+    fn follow(&mut self, text: &str, columns: usize) -> bool {
+        let (mut leaves, mut letters) = (false, text.chars());
+        while let Some(own) = letters.next() {
+            match own {
+                '\n' => (self.column, leaves) = (0, true),
+                '\r' => self.column = 0,
+                '\t' => self.column = (self.column / 8 * 8 + 8).min(columns.saturating_sub(1)),
+                // A mark for colors, the only one that is written here.
+                '\x1b' => while letters.next().is_some_and(|own| own != 'm') {},
+                _ => {
+                    let own = width(own);
+                    if self.column + own > columns { (self.column, leaves) = (own, true); } else { self.column += own; }
+                }
+            }
+        }
+        leaves
+    }
+
+    /// Writes a text at the cursor, with the rows below it as before.
+    #[unconfined]
+    fn write(&mut self, text: &str, is_out: bool) {
+        self.look();
+        let size = size();
+        let (rows, from_start) = (self.rows.clone(), self.column == 0);
+        let mut trial = Screen { rows: Vec::new(), column: self.column, size, pauses: 0, is_full: false };
+        // The rows stay where they are as long as the text stays in its line above them.
+        let stays = !rows.is_empty() && !from_start && !trial.follow(text, size.0) && trial.column + 2 <= size.0;
+        let mut out = if rows.is_empty() || stays { String::new() } else { format!("{BEGIN}{}", self.cleared()) };
+        out.push_str(text);
+        self.follow(text, size.0);
+        if stays { out.push_str("\x1b7"); } else if !rows.is_empty() {
+            out.push_str(&self.drawn(rows, size));
+            out.push_str(END);
+        }
+        // To a terminal, all in one piece. Both streams go to the same one.
+        if is_out {
+            let mut stream = std::io::stdout();
+            let _ = stream.write_all(out.as_bytes());
+            let _ = stream.flush();
+        } else { send(&out); }
+    }
+}
+
+/// Shows these rows below the text, in place of those from before. They are made for the window's columns, and what doesn't fit is cut off.
+#[unconfined]
+pub fn draw(make: &dyn Fn(usize) -> Vec<Line>) {
+    if !is_live() { return; }
+    terminal::ready();
+    let (size, style) = (size(), terminal::style());
+    let columns = size.0.saturating_sub(1).max(1);
+    let mut rows: Vec<String> = make(columns).into_iter().map(|own| own.cut(columns).shown(style)).collect();
+    rows.truncate(size.1.saturating_sub(2).max(1));
+    let mut screen = SCREEN.lock().unwrap();
+    if screen.is_full { return; }
+    screen.look();
+    let out = screen.drawn(rows, size);
+    send(&out);
+}
+
+/// Takes the live rows away.
+#[unconfined]
+pub fn clear() {
+    let mut screen = SCREEN.lock().unwrap();
+    screen.look();
+    let out = screen.cleared();
+    send(&out);
+}
+
+/// Bytes for standard error, which are whole lines, above the live rows.
+#[unconfined]
+pub fn pass(bytes: &[u8]) {
+    let mut screen = SCREEN.lock().unwrap();
+    // The second screen is somebody's view, and a line would tear it.
+    if screen.is_full { return; }
+    if screen.rows.is_empty() {
+        let _ = std::io::stderr().write_all(bytes);
+        screen.column = 0;
+        return;
+    }
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    screen.write(&text, false);
+}
+
+/// A line on standard error, above the live rows.
+#[unconfined]
+pub fn say(text: &str) { pass(format!("{text}\n").as_bytes()); }
+
+/// A line with colors on standard error.
+#[unconfined]
+pub fn tell(line: &Line) { say(&line.shown(terminal::style())); }
+
+/// A part of an answer, on standard output or on standard error. It may have marks for colors and nothing else that steers a terminal.
+#[unconfined]
+pub fn write(text: &str, is_out: bool) {
+    let mut screen = SCREEN.lock().unwrap();
+    let is_shown = if is_out { std::io::stdout().is_terminal() } else { std::io::stderr().is_terminal() };
+    if is_shown { return screen.write(text, is_out); }
+    if is_out {
+        let mut stream = std::io::stdout();
+        let _ = stream.write_all(text.as_bytes());
+        let _ = stream.flush();
+    } else { send(text); }
+}
+
+/// Asks the terminal to put a text into its clipboard. Whether it does so can't be known: some don't allow it. False if nothing was sent.
+#[unconfined]
+pub fn copy(in_base64: &str) -> bool {
+    if !is_live() || !in_base64.bytes().all(|own| own.is_ascii_alphanumeric() || b"+/=".contains(&own)) { return false; }
+    let _screen = SCREEN.lock().unwrap();
+    send(&format!("\x1b]52;c;{in_base64}\x07"));
+    true
+}
+
+/// Draws rows ten times a second in a thread of its own, until `end`.
+pub struct Painter {
+    is_over: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Painter {
+    /// `make` gets the seconds since the beginning and the columns.
+    #[unconfined]
+    pub fn begin(make: Box<dyn Fn(f64, usize) -> Vec<Line> + Send>) -> Painter {
+        let is_over = Arc::new(AtomicBool::new(false));
+        if !is_live() { return Painter { is_over, thread: None }; }
+        let (over, begun) = (is_over.clone(), Instant::now());
+        let thread = std::thread::Builder::new().spawn(move || {
+            while !over.load(Ordering::SeqCst) {
+                let time = begun.elapsed().as_secs_f64();
+                draw(&|columns| make(time, columns));
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            clear();
+        }).ok();
+        Painter { is_over, thread }
+    }
+
+    #[unconfined]
+    pub fn end(&mut self) {
+        self.is_over.store(true, Ordering::SeqCst);
+        if let Some(own) = self.thread.take() { let _ = own.join(); }
+    }
+}
+
+/// The second screen, for a view that takes the whole window. The first one comes back unchanged, however the program ends.
+pub struct Full {
+    rows: Vec<String>,
+    size: (usize, usize),
+    pauses: u32,
+}
+
+impl Full {
+    /// Nothing if the terminal can't do it.
+    #[unconfined]
+    pub fn open() -> Option<Full> {
+        if !is_live() || !terminal::can_edit() { return None; }
+        clear();
+        SCREEN.lock().unwrap().is_full = true;
+        note_drawn(false, true, false);
+        send("\x1b[?1049h\x1b[?25l\x1b[2J");
+        if !terminal::begin() { close(); return None; }
+        Some(Full { rows: Vec::new(), size: (0, 0), pauses: pauses() })
+    }
+
+    /// The columns and lines of the window now.
+    pub fn size(&self) -> (usize, usize) { size() }
+
+    /// Shows these lines from the top on. Only those that changed are written.
+    #[unconfined]
+    pub fn draw(&mut self, lines: &[Line]) {
+        let (size, style) = (size(), terminal::style());
+        let mut out = String::new();
+        if size != self.size || self.pauses != pauses() {
+            out.push_str("\x1b[2J");
+            (self.size, self.pauses) = (size, pauses());
+            self.rows.clear();
+        }
+        let rows: Vec<String> = (0..size.1).map(|at| lines.get(at).map_or(String::new(), |own| own.clone().cut(size.0).shown(style))).collect();
+        for (at, row) in rows.iter().enumerate() {
+            // The mark for the end of the line comes first, since behind its last column it would take that one away.
+            if self.rows.get(at).map_or("", |own| own.as_str()) != row { out.push_str(&format!("\x1b[{};1H\x1b[K{row}", at + 1)); }
+        }
+        if !out.is_empty() { send(&format!("{BEGIN}{out}{END}")); }
+        self.rows = rows;
+    }
+
+    #[unconfined]
+    pub fn end(self) { close(); }
+}
+
+#[unconfined]
+fn close() {
+    terminal::end();
+    send("\x1b[?1049l\x1b[?25h");
+    note_drawn(false, false, false);
+    SCREEN.lock().unwrap().is_full = false;
+}

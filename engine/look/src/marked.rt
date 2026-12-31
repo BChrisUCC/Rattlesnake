@@ -1,0 +1,292 @@
+#![dialect(Rust)]
+//! Gives an answer its shape: headings, lists, quotes, tables and code. The text comes in pieces, and what is shown is never changed again. So only
+//! what isn't clear yet is held back: the first signs of a row, words between marks until the closing one came, a row of code, and a table until its
+//! end. What isn't understood is shown as it was written.
+
+use crate::{Depth, Line, Paint, Style, clean};
+
+/// So many bytes are held back at most while the end of a mark is waited for, and so many rows of a table.
+const MOST_HELD: usize = 400;
+const MOST_ROWS: usize = 200;
+
+pub struct Marked {
+    style: Style,
+    /// What came and isn't shown yet.
+    rest: String,
+    /// Whether the beginning of the row was shown, so that only words follow.
+    is_in_row: bool,
+    /// The meaning of the whole row, such as that of a heading.
+    base: Paint,
+    before: char,
+    /// The language of the code that is written now, and the marks that end it.
+    code: Option<(String, String)>,
+    table: Vec<String>,
+}
+
+fn sign(style: Style, paint: Paint, text: &str) -> String { Line::of(paint, text).shown(style) }
+
+fn put(out: &mut String, style: Style, paint: Paint, text: &str) {
+    if text.is_empty() { return; }
+    let code = if style.depth == Depth::None { String::new() } else { paint.code(style.depth) };
+    if code.is_empty() { out.push_str(&clean(text)); } else { out.push_str(&format!("\x1b[0;{code}m{}\x1b[0m", clean(text))); }
+}
+
+/// The words of a row with their marks, and how many bytes are clear. With `is_whole`, nothing more comes, and all of it is.
+fn words(text: &str, base: Paint, mut before: char, is_whole: bool) -> (Vec<(Paint, String)>, usize) {
+    let (mut out, mut at, mut from): (Vec<(Paint, String)>, usize, usize) = (Vec::new(), 0, 0);
+    while let Some(letter) = text[at..].chars().next() {
+        let rest = &text[at..];
+        let mark = if rest.starts_with("**") { "**" } else if letter == '*' { "*" } else if rest.starts_with("``") { "``" } else if letter == '`' { "`" } else {
+            // A sign after a \ stands for itself.
+            if letter == '\\' {
+                match rest[1..].chars().next() {
+                    None if !is_whole => break,
+                    Some(next) if "\\`*_{}[]()#+-.!|~<>".contains(next) => {
+                        out.push((base, String::from(&text[from..at])));
+                        from = at + 1;
+                        at += 2;
+                        before = next;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            before = letter;
+            at += letter.len_utf8();
+            continue;
+        };
+        let inner = &rest[mark.len()..];
+        // One star, or nothing after a mark: more can follow.
+        if inner.is_empty() && !is_whole { break; }
+        let is_code = mark.starts_with('`');
+        let opens = inner.chars().next().is_some_and(|own| !own.is_whitespace() && (is_code || own != '*')) && (is_code || !before.is_alphanumeric());
+        let end = if !opens { None } else if is_code { inner.find(mark) } else {
+            inner.match_indices(mark).map(|own| own.0).find(|&end| end > 0 && !inner[..end].ends_with(char::is_whitespace) && (mark == "**" || (!inner[..end].ends_with('*') && !inner[end + 1..].starts_with('*'))))
+        };
+        // A closing star at the very end could be the first of two.
+        let is_open = match end { Some(end) => mark == "*" && inner.len() == end + 1, None => opens && inner.len() < MOST_HELD };
+        if is_open && !is_whole { break; }
+        match end {
+            Some(end) => {
+                out.push((base, String::from(&text[from..at])));
+                out.push((match mark { "**" => Paint::Strong, "*" => Paint::Slanted, _ => Paint::Accent }, String::from(&inner[..end])));
+                at += end + 2 * mark.len();
+                from = at;
+                before = ' ';
+            }
+            None => {
+                at += mark.len();
+                before = letter;
+            }
+        }
+    }
+    out.push((base, String::from(&text[from..at])));
+    out.retain(|own| !own.1.is_empty());
+    (out, at)
+}
+
+fn cells(row: &str) -> Vec<String> {
+    let row = row.trim();
+    let row = row.strip_prefix('|').unwrap_or(row);
+    let (mut out, mut own, mut is_marked) = (Vec::new(), String::new(), false);
+    for letter in row.chars() {
+        if letter == '|' && !is_marked { out.push(String::from(std::mem::take(&mut own).trim())); continue; }
+        is_marked = letter == '\\' && !is_marked;
+        own.push(letter);
+    }
+    if !own.trim().is_empty() { out.push(String::from(own.trim())); }
+    out
+}
+
+fn is_rule(row: &str) -> bool {
+    let all = cells(row);
+    !all.is_empty() && all.iter().all(|own| own.contains('-') && own.chars().all(|own| own == '-' || own == ':'))
+}
+
+const KEYWORDS: &str = " abstract and as assert async await break case catch class const continue def default defer del do done elif else end enum except export extends false False fi final finally fn for from func function go goto if impl implements import in include interface is lambda let local loop match mod module mut namespace new nil None not null or package pass private protected pub public raise return self Self static struct super switch then this throw trait true True try type typedef undefined unless unsafe until use using var virtual void where while with yield SELECT FROM WHERE INSERT INTO UPDATE DELETE CREATE TABLE JOIN LEFT ON GROUP ORDER BY AND OR NOT NULL AS LIMIT VALUES SET ";
+
+/// How a comment begins in a language, or nothing if this program doesn't know it.
+fn comment(language: &str) -> Option<&'static str> {
+    Some(match language {
+        "python" | "py" | "sh" | "bash" | "shell" | "zsh" | "fish" | "ruby" | "rb" | "yaml" | "yml" | "toml" | "perl" | "r" | "make" | "makefile" | "dockerfile" | "cmake" | "nix" | "ini" | "console" => "#",
+        "c" | "h" | "cpp" | "c++" | "cc" | "cuda" | "rust" | "rs" | "rattle" | "go" | "java" | "js" | "javascript" | "ts" | "typescript" | "jsx" | "tsx" | "kotlin" | "swift" | "cs" | "csharp" | "php" | "scala" | "zig" | "dart" | "json" | "jsonc" | "css" => "//",
+        "sql" | "lua" | "haskell" | "hs" | "antt" | "agda" | "ada" => "--",
+        _ => return None,
+    })
+}
+
+/// A row of code with simple colors. No letter is added or left out.
+fn colored(out: &mut String, style: Style, language: &str, row: &str) {
+    let Some(comment) = comment(language) else { return put(out, style, Paint::Plain, row) };
+    let mut at = 0;
+    let mut before = ' ';
+    while let Some(letter) = row[at..].chars().next() {
+        let rest = &row[at..];
+        let (end, paint) = if rest.starts_with(comment) && (comment != "#" || before.is_whitespace()) { (rest.len(), Paint::Pale) }
+            else if letter == '"' || letter == '\'' || letter == '`' {
+                let mut is_marked = false;
+                let end = rest.char_indices().skip(1).find(|own| { let ends = own.1 == letter && !is_marked; is_marked = own.1 == '\\' && !is_marked; ends }).map(|own| own.0 + 1);
+                match end { Some(end) => (end, Paint::Good), None => (1, Paint::Plain) }
+            } else if letter.is_alphanumeric() || letter == '_' {
+                let end = rest.find(|own: char| !own.is_alphanumeric() && own != '_').unwrap_or(rest.len());
+                let word = &rest[..end];
+                (end, if letter.is_ascii_digit() { Paint::Known } else if KEYWORDS.contains(&format!(" {word} ")) { Paint::Accent } else { Paint::Plain })
+            } else { (letter.len_utf8(), Paint::Plain) };
+        put(out, style, paint, &rest[..end]);
+        before = rest[..end].chars().last().unwrap_or(' ');
+        at += end;
+    }
+}
+
+impl Marked {
+    pub fn new(style: Style) -> Marked { Marked { style, rest: String::new(), is_in_row: false, base: Paint::Plain, before: ' ', code: None, table: Vec::new() } }
+
+    /// Takes a piece of the answer, and gives what can be shown now, in a window with so many columns.
+    pub fn give(&mut self, text: &str, columns: usize) -> String {
+        self.rest.push_str(text);
+        let mut out = String::new();
+        self.go_on(&mut out, columns, false);
+        out
+    }
+
+    /// The answer is over: whatever was held back.
+    pub fn end(&mut self, columns: usize) -> String {
+        let mut out = String::new();
+        self.go_on(&mut out, columns, true);
+        self.give_table(&mut out, columns);
+        (self.is_in_row, self.code) = (false, None);
+        out
+    }
+
+    fn say(&mut self, out: &mut String, is_whole: bool, end: usize) {
+        let (parts, clear) = words(&self.rest[..end], self.base, self.before, is_whole);
+        for (paint, text) in &parts { put(out, self.style, *paint, text); }
+        if let Some(last) = self.rest[..clear].chars().last() { self.before = last; }
+        self.rest.drain(..clear);
+    }
+
+    fn go_on(&mut self, out: &mut String, columns: usize, is_over: bool) {
+        loop {
+            let end = self.rest.find('\n');
+            if self.rest.is_empty() || (is_over && end.is_none() && self.rest.is_empty()) { return; }
+            let row = String::from(&self.rest[..end.unwrap_or(self.rest.len())]);
+            let is_whole = end.is_some() || is_over;
+            if let Some((language, marks)) = &self.code {
+                if !is_whole { return; }
+                let is_end = row.trim().starts_with(marks.as_str()) && row.trim().chars().all(|own| marks.starts_with(own));
+                if !is_end { colored(out, self.style, language, &row); }
+                self.rest.drain(..end.map_or(row.len(), |own| own + 1));
+                if is_end { self.code = None; } else if end.is_some() { out.push('\n'); }
+                continue;
+            }
+            if !self.is_in_row {
+                match self.begins(out, &row, is_whole, columns) {
+                    None => return,
+                    // The whole row is dealt with.
+                    Some(false) => { self.rest.drain(..end.map_or(row.len(), |own| own + 1)); continue; }
+                    Some(true) => self.is_in_row = true,
+                }
+                continue;
+            }
+            self.say(out, is_whole, end.unwrap_or(self.rest.len()));
+            if end.is_none() { return; }
+            self.rest.drain(..1);
+            out.push('\n');
+            (self.is_in_row, self.base, self.before) = (false, Paint::Plain, ' ');
+        }
+    }
+
+    /// Looks at the beginning of a row. Nothing if more is needed, true if words follow, which are left in `rest`, and false if the row is done.
+    fn begins(&mut self, out: &mut String, row: &str, is_whole: bool, columns: usize) -> Option<bool> {
+        let own = row.trim_start();
+        let indent = row.len() - own.len();
+        if own.is_empty() && !is_whole { return None; }
+        if own.starts_with('|') {
+            if !is_whole { return None; }
+            self.table.push(String::from(row));
+            if self.table.len() > MOST_ROWS { self.give_table(out, columns); }
+            return Some(false);
+        }
+        self.give_table(out, columns);
+        let first = own.chars().next().unwrap_or(' ');
+        let same = own.chars().take_while(|own| *own == first).count();
+        let is_only = own.chars().all(|own| own == first || own == ' ');
+        match first {
+            '`' | '~' if same >= 3 || (is_only && !is_whole) => {
+                if !is_whole { return None; }
+                let language = own[same..].trim();
+                // A row such as ```this``` is words.
+                if language.contains('`') { return Some(true); }
+                if !language.is_empty() { out.push_str(&sign(self.style, Paint::Pale, language)); out.push('\n'); }
+                self.code = Some((language.split(|own: char| own.is_whitespace() || own == ',' || own == '{').next().unwrap_or("").to_ascii_lowercase(), String::from(&own[..same])));
+                return Some(false);
+            }
+            '#' if same <= 6 => {
+                if own.len() == same && !is_whole { return None; }
+                if own[same..].starts_with(' ') {
+                    self.base = Paint::Strong;
+                    self.rest.drain(..indent + same + 1);
+                }
+            }
+            '-' | '*' | '+' | '_' => {
+                if is_only && !is_whole { return None; }
+                if is_only && same >= 3 && own.trim_end().len() == same && first != '+' {
+                    out.push_str(&sign(self.style, Paint::Pale, &"─".repeat(columns.saturating_sub(1).min(40))));
+                    out.push('\n');
+                    return Some(false);
+                }
+                if first != '_' && own[1..].starts_with(' ') && !is_only {
+                    out.push_str(&row[..indent]);
+                    out.push_str(&sign(self.style, Paint::Accent, "•"));
+                    self.rest.drain(..indent + 1);
+                }
+            }
+            '>' => {
+                if own.len() == 1 && !is_whole { return None; }
+                out.push_str(&sign(self.style, Paint::Pale, "│ "));
+                self.base = Paint::Slanted;
+                self.rest.drain(..indent + 1 + own[1..].starts_with(' ') as usize);
+            }
+            _ => {}
+        }
+        Some(true)
+    }
+
+    fn give_table(&mut self, out: &mut String, columns: usize) {
+        let rows = std::mem::take(&mut self.table);
+        if rows.is_empty() { return; }
+        let shaped: Vec<Vec<Line>> = rows.iter().enumerate().filter(|own| own.0 != 1).map(|(number, row)| cells(row).iter().map(|cell| {
+            let mut line = Line::new();
+            for (paint, text) in words(cell, if number == 0 { Paint::Strong } else { Paint::Plain }, ' ', true).0 { line.push(paint, &text); }
+            line
+        }).collect()).collect();
+        let count = shaped.iter().map(|own| own.len()).max().unwrap_or(0);
+        let wides: Vec<usize> = (0..count).map(|at| shaped.iter().filter_map(|row| row.get(at)).map(|own| own.wide()).max().unwrap_or(0)).collect();
+        let fits = wides.iter().map(|own| own + 3).sum::<usize>() < columns + 3;
+        if rows.len() < 2 || !is_rule(&rows[1]) || !fits {
+            for row in &rows { put(out, self.style, Paint::Plain, row); out.push('\n'); }
+            return;
+        }
+        let aligned: Vec<bool> = cells(&rows[1]).iter().map(|own| own.ends_with(':') && !own.starts_with(':')).collect();
+        for (number, row) in shaped.iter().enumerate() {
+            let mut line = Line::new();
+            for at in 0..count {
+                let own = row.get(at).cloned().unwrap_or_default();
+                let missing = " ".repeat(wides[at].saturating_sub(own.wide()));
+                if at > 0 { line.push(Paint::Pale, " │ "); }
+                let is_right = aligned.get(at).copied().unwrap_or(false);
+                if is_right { line.push(Paint::Plain, &missing); }
+                line.add(&own);
+                if !is_right && at + 1 < count { line.push(Paint::Plain, &missing); }
+            }
+            // The words of a model aren't put into other signs, also where the lines are.
+            out.push_str(&line.shown(Style { is_ascii: false, ..self.style }).replace('│', if self.style.is_ascii { "|" } else { "│" }));
+            out.push('\n');
+            if number == 0 {
+                let rule: Vec<String> = wides.iter().map(|own| "─".repeat(*own)).collect();
+                out.push_str(&sign(self.style, Paint::Pale, &rule.join("─┼─")));
+                out.push('\n');
+            }
+        }
+    }
+}

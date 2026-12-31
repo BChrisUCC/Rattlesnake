@@ -1,45 +1,47 @@
-//! A line in the terminal that is written over and shows how far something is. Only for a terminal that `has_styles`.
+//! Rows that show how far something is. They are drawn by `watch::live`, and only where a person sees them.
 
-use watch::terminal;
+use figures::seconds;
+use look::{Line, Paint, fitted, moving, thin};
+use std::sync::{Arc, Mutex};
+use watch::live::{Painter, draw};
 
-/// From blue to green, in the numbers of the 256 colors.
-const COLORS: [u8; 8] = [33, 39, 45, 44, 43, 49, 48, 84];
-/// For a terminal with fewer colors: cyan.
-const FEW: u8 = 6;
+pub fn gb(bytes: u64) -> String { format!("{:.1}", bytes as f64 / 1e9) }
 
-#[unconfined]
-fn has_many() -> bool { std::env::var("TERM").is_ok_and(|own| own.contains("256") || own.contains("kitty") || own.contains("ghostty") || own.contains("alacritty")) || std::env::var_os("COLORTERM").is_some() }
-
-/// The bar with its colors. The part that is done has the color of its place.
-fn colored(cells: &str, has_many: bool) -> String {
-    let wide = cells.chars().count().max(1);
-    let (mut out, mut last) = (String::new(), None);
-    for (at, cell) in cells.chars().enumerate() {
-        let color = if cell == figures::EMPTY { None } else { Some(if has_many { COLORS[at * COLORS.len() / wide] } else { FEW }) };
-        if at == 0 || color != last { out.push_str(&match color { Some(color) => format!("\x1b[0;38;5;{color}m"), None => String::from("\x1b[0;2m") }); }
-        last = color;
-        out.push(cell);
-    }
-    out.push_str("\x1b[0m");
-    out
+/// A thin bar in one row, with a title before it and facts behind it. Those with the highest number are left out first if the window is narrow.
+/// `share` is what is done of 1, with what was known already. Without it nobody knows how much is left, and a piece moves to and fro.
+pub fn row(title: &str, share: Option<(f64, f64)>, time: f64, facts: &[(u8, String)], columns: usize) -> Line {
+    let mut parts: Vec<(u8, Line)> = share.iter().map(|own| (0, Line::of(Paint::Strong, &format!("{:>3.0}%", (own.0.clamp(0.0, 1.0) * 100.0).floor())))).collect();
+    parts.extend(facts.iter().map(|own| (own.0, Line::of(Paint::Pale, &own.1))));
+    let before = look::wide(title) + 4;
+    // The bar has eight cells at least, and what is left beside the facts at most 32.
+    let behind = fitted(&parts, columns.saturating_sub(before + 8 + 1));
+    let wide = columns.saturating_sub(before + behind.wide() + 1).clamp(8, 32);
+    let bar = match share { Some((own, known)) => thin(own, known, wide), None => moving(time, wide) };
+    Line::of(Paint::Plain, title).then(Paint::Plain, "  ").and(&bar).then(Paint::Plain, "  ").and(&behind).cut(columns)
 }
 
-/// Writes the line again. `share` is what is done of 1. Without it nobody knows how much is left, and a piece moves to and fro by the `time` in seconds.
-#[unconfined]
-pub fn draw(title: &str, share: Option<f64>, time: f64, rest: &str) {
-    let share_text = share.map_or(String::new(), |own| format!("  {:>3.0}%", (own.clamp(0.0, 1.0) * 100.0).floor()));
-    let columns = terminal::size().0.saturating_sub(1);
-    let around = title.chars().count() + 2 + share_text.len() + 3;
-    let wide = columns.saturating_sub(around + rest.chars().count()).clamp(8, 32);
-    let cells = match share { Some(own) => figures::bar(own, wide), None => figures::moving(time, wide) };
-    let rest: String = rest.chars().take(columns.saturating_sub(around + wide)).collect();
-    if around + wide > columns {
-        let line: String = format!("{title}{share_text}").chars().take(columns).collect();
-        eprint!("\r{line}\x1b[K");
-        return;
-    }
-    eprint!("\r{title}  {}{share_text}   \x1b[2m{rest}\x1b[0m\x1b[K", colored(&cells, has_many()));
+/// For something that takes as long as it takes: a moving piece with the seconds, until `end`. The words can change meanwhile.
+pub struct Wait {
+    what: Arc<Mutex<String>>,
+    painter: Painter,
 }
 
+impl Wait {
+    #[unconfined]
+    pub fn begin(what: &str) -> Wait {
+        let what = Arc::new(Mutex::new(String::from(what)));
+        let shown = what.clone();
+        // What is done at once needs no bar.
+        let painter = Painter::begin(Box::new(move |time, columns| if time < 0.4 { Vec::new() } else { vec![row(&shown.lock().unwrap().clone(), None, time, &[(1, seconds(time))], columns)] }));
+        Wait { what, painter }
+    }
+
+    pub fn say(&self, what: &str) { *self.what.lock().unwrap() = String::from(what); }
+
+    #[unconfined]
+    pub fn end(mut self) { self.painter.end(); }
+}
+
+/// Draws one row now.
 #[unconfined]
-pub fn clear() { eprint!("\r\x1b[K"); }
+pub fn show(title: &str, share: Option<(f64, f64)>, time: f64, facts: &[(u8, String)]) { draw(&|columns| vec![row(title, share, time, facts, columns)]); }

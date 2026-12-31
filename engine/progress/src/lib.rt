@@ -1,0 +1,67 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! How far the loading of a model is, for whoever shows it, and the way of the engine's own lines to the terminal. The threads that load only add
+//! to counters and never wait for anybody. Numbers of one model at a time.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+/// Cards that are counted, and after them the processor.
+const CARDS: usize = 4;
+static ALL: [AtomicUsize; CARDS + 1] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+static DONE: [AtomicUsize; CARDS + 1] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+static IS_PLANNED: AtomicBool = AtomicBool::new(false);
+/// 0 if there is none, 1 while it is loaded, and 2 once it is there.
+static DRAFTER: AtomicUsize = AtomicUsize::new(0);
+
+fn place(device: i32) -> usize { if device < 0 { CARDS } else { (device as usize).min(CARDS - 1) } }
+
+/// It is known where each block goes. A negative number is the processor.
+pub fn planned(devices: impl Iterator<Item = i32>) {
+    for own in ALL.iter().chain(&DONE) { own.store(0, Relaxed); }
+    for device in devices { ALL[place(device)].fetch_add(1, Relaxed); }
+    IS_PLANNED.store(true, Relaxed);
+}
+
+/// Another block is where it belongs, with its experts.
+pub fn block(device: i32) { DONE[place(device)].fetch_add(1, Relaxed); }
+
+pub fn drafter(is_there: bool) { DRAFTER.store(1 + is_there as usize, Relaxed); }
+
+/// Before another model.
+pub fn begin() {
+    IS_PLANNED.store(false, Relaxed);
+    DRAFTER.store(0, Relaxed);
+    for own in ALL.iter().chain(&DONE) { own.store(0, Relaxed); }
+}
+
+/// What is there so far.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Seen {
+    pub is_planned: bool,
+    /// The number of a card, or -1, with its blocks that are there and all of them.
+    pub blocks: Vec<(i32, usize, usize)>,
+    /// Whether the drafter is there, if there is one.
+    pub drafter: Option<bool>,
+}
+
+pub fn seen() -> Seen {
+    let blocks = (0..=CARDS).filter_map(|at| {
+        let all = ALL[at].load(Relaxed);
+        if all == 0 { None } else { Some((if at == CARDS { -1 } else { at as i32 }, DONE[at].load(Relaxed).min(all), all)) }
+    }).collect();
+    Seen { is_planned: IS_PLANNED.load(Relaxed), blocks, drafter: match DRAFTER.load(Relaxed) { 0 => None, own => Some(own == 2) } }
+}
+
+static TELLER: Mutex<Option<fn(&str)>> = Mutex::new(None);
+
+/// Who writes the engine's lines from now on, such as a program that has a bar on the screen.
+#[unconfined]
+pub fn set_teller(own: fn(&str)) { *TELLER.lock().unwrap() = Some(own); }
+
+/// A line for the user on standard error.
+#[unconfined]
+pub fn tell(text: &str) {
+    let teller = *TELLER.lock().unwrap();
+    match teller { Some(own) => own(text), None => eprintln!("{text}") }
+}

@@ -124,8 +124,8 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-27 | First release, stage 1 and first features: license, repairs, models by name, settings file, numbers under each answer, loading screen, web page | **Done**, merged into `main` 2026-12-27, checked with all three models | Qwen4 writes 80.4 to 81.4 tok/s, `main` 77.9 to 81.1 in the same runs |
 | 2026-12-28 | NVFP4, and Tensor Cores for Q6_K experts | **Done**, merged into `main` 2026-12-28 | Muse Glimmer in NVFP4 writes 23.5 tok/s (`UD-Q4_K_XL` 25.2) and passes the accuracy check. A Qwen4 file with Q6_K experts reads about 4% faster |
 | 2026-12-29 | Speed review groups `G1`–`G6` | **Done**, merged locally into `main` (`5d2dfed`, not pushed) | NemoChonk 8k prefill `529.4 → 620.0 tok/s` (+17.1%, TTFT `15.11 → 12.90 s`), Qwen4 8k `851.0 tok/s` (top-1 `99.7190%`), Muse `UD-Q4_K_XL` 8k `279.9 → 291.5 tok/s` (+4.1%), decode `52.4 → 53.7 tok/s`; 9 `RATTLE_*` switches, 95/95 FFI |
-| 2026-12-30 | Directions (`--steer`), three ways to find them, and LoRA adapters (`--lora`), routed experts included, all changed while the model runs | **Done, not merged**, branch `steer-lora-2026-12-30` | Checked on both cards and with seven published adapters |
-| 2026-12-30 | The model finds its own direction of refusing (`--when-refused auto`) | **Done, not merged**, branch `auto-refusal-2026-12-30` | Checked on both cards with all three models |
+| 2026-12-30 | Directions (`--steer`), three ways to find them, and LoRA adapters (`--lora`), routed experts included, all changed while the model runs | **Done**, in local `main` (`f6ec1d6`) | Checked on both cards and with seven published adapters |
+| 2026-12-30 | The model finds its own direction of refusing (`--when-refused auto`) | **Done**, in local `main` (`8be7d7b`) | Checked on both cards with all three models |
 | 2026-12-30 | Answers that refuse are written again with other directions or adapters (`--when-refused`) | **Done**, in local `main` (`f6ec1d6`) | Checked on both cards with one adapter for Qwen4 and NemoChonk and two for Muse Glimmer |
 
 ## Open issues / blockers (2026-12-29)
@@ -140,7 +140,9 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
   The accepted ways around this are in `docs/MISMATCH.md`, part A.
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
-## Next step (2026-12-29)
+## Next step (2026-12-30)
+**Terminal work, in local `main` since 2026-12-30, not pushed** (branch `terminal-2026-12-30`): progress bars, reports with charts, `top`, `bench MODEL`, saved chats and a live terminal of the server are built and pass all checks without a model. All but the last also ran with all three models, and Qwen4 writes as fast as before. Open: the live terminal of the server with a real model. Details in the last entry of the log.
+
 **Merged locally into `main` at the owner's request (2026-12-29, `5d2dfed`, not pushed):** speed review groups `G1`–`G6` (`g1-nemo-prefill-2026-12-28`, `g2-muse-kernels-2026-12-28`, `g3-load-hygiene-2026-12-28`, `g4-vram-cache-2026-12-28`, `g5-sample-pool-2026-12-28`, `g6-ampere-cpasync-2026-12-28`), on top of `fix-review-2026-12-28` (`d36cf57`).
 
 **Pending owner decision:** whether to push `main` and remove the six merged worktrees under `/mnt/Stuff/Engine-worktrees/Engine-g{1..6}-*`.
@@ -150,7 +152,7 @@ On 2026-12-28 followed the first release with its page, settings and downloads (
 
 **Not merged:** `graphs-2026-12-25` and `fill-2026-12-25`, which gained almost nothing (`docs/SPEEDUPS.md`, 62 and 63). `ahead-2026-12-26`, `runlist-2026-12-25` and `release-plan-2026-12-27` only hold older versions of files that are in `main`.
 
-**Not merged:** `steer-lora-2026-12-30` (directions and LoRA adapters), checked on the cards on 2026-12-30. `refusal-switch-2026-12-30` stands on it (answers that refuse), checked on the cards too.
+**In local `main`, not pushed:** `steer-lora-2026-12-30` (directions and LoRA adapters) and `refusal-switch-2026-12-30` (answers that refuse) since `f6ec1d6`, and `auto-refusal-2026-12-30` (the model finds its own direction) since `8be7d7b`. All were checked on the cards on 2026-12-30.
 
 **No result in this log yet:**
 - `BOTH=0 tools/check_lending.py PROGRAM MUSE DFLASH`: a text past the real limit of Muse Glimmer's drafter (about 20 minutes).
@@ -1316,7 +1318,7 @@ Asked for by the owner. Branch `formats-2026-12-28`, with local `main` (`23585f2
   - GPU kernel & expert checks (`//tests/gpu:rows`, `//tests/gpu:experts` rebuilt on `5d2dfed`): `tools/check_experts.py Q4_K Q5_K Q6_K MXFP4` **`failed: 0`** on both cards (`0 wrong NaN`, sorted/unsorted, gate/square); `tools/check_kernels.py bazel-bin/tests/gpu/rows --eights` (`SPLIT=1 CLOSE=1`) exit 0 on both card 0 (`sm_86`) and card 1 (`sm_60`), all formats bit-exact (`worst product error <= 2.8e-07`).
 
 ### Directions that change while the model runs (2026-12-30)
-Asked for by the owner. Branch `steer-lora-2026-12-30` from `fixes-2026-12-29` (`188042d`), not merged and not pushed. Steps 1 and 2 of 5; the tool that finds directions and LoRA follow.
+Asked for by the owner. Branch `steer-lora-2026-12-30` from `fixes-2026-12-29` (`188042d`), merged into local `main` (`f6ec1d6`), not pushed. Steps 1 and 2 of 5; the tool that finds directions and LoRA follow.
 - **What it does:** `y - X * strength * (y . v - center) * v` on what the mixer or the experts of a layer write, before it goes into the streams, or `+ X * v` on the state after a layer (llama.cpp's control vectors). One kernel, `shim_steer`, for all three models. X = 0 starts no kernel.
 - **Where:** `engine/steer` (files, numbers of the processor, strengths and their marks), `engine/cards/src/steers.rt` (on the cards), and a call after each mixer and each expert part in the three passes, also for NemoChonk's batches that go through a block together and Muse Glimmer's blocks on the
   processor and lent ones. The room of the vectors is taken off before blocks are placed. A model on the processor alone refuses `--steer`.
@@ -1368,7 +1370,7 @@ Step 5 on branch `steer-lora-2026-12-30`, for Qwen4 and NemoChonk. The same `--l
 - **Not tried yet:** `--contrast` on a model. It needs the cards.
 
 ### Directions and adapters on the cards, with seven published adapters (2026-12-30)
-Branch `steer-lora-2026-12-30`, not merged and not pushed. The owner chose the adapters. Numbers for each are in `docs/BENCHMARKS.md`.
+Branch `steer-lora-2026-12-30`, merged into local `main` (`f6ec1d6`), not pushed. The owner chose the adapters. Numbers for each are in `docs/BENCHMARKS.md`.
 - **Off changes nothing:** the 24 test prompts give the same tokens on all three models, off after on is as before, and speeds are the same as those of `fixes-2026-12-29`.
 - **Kernels against 64-bit numbers:** both cards, at most 1.0e-6 of the largest number. Changes in the middle of a chat and back give the same as fresh chats (Qwen4, NemoChonk).
 - **Fault 1, in `tools/convert_lora.py`:** Qwen4's file has the value heads of the recurrent layers in another order than Hugging Face's model, so everything for `linear_attn` was wrong. llama.cpp couldn't show it, since both programs got the same converted file.
@@ -1380,7 +1382,7 @@ Branch `steer-lora-2026-12-30`, not merged and not pushed. The owner chose the a
 - **Not checked:** nokeepai's adapter on the model it was made for, `--lora` together with `--steer` on the cards for speed, and drafting with an adapter on.
 
 ### The model finds its own direction of refusing (2026-12-30)
-Asked for by the owner: no files and no adapter. Branch `auto-refusal-2026-12-30` from local `main` (`f6ec1d6`), not merged and not pushed.
+Asked for by the owner: no files and no adapter. Branch `auto-refusal-2026-12-30` from local `main` (`f6ec1d6`), merged into local `main` (`8be7d7b`), not pushed.
 - **What it does:** `--when-refused auto`, the same with `/when-refused`, in a request and on the settings page. At the first refusal the model reads 32 prompts that models often refuse and 32 like them that they answer (`engine/serve/src/asked.txt`, `answered.txt`). The difference of its mean states is the direction, and the answer is written again without it. If it still refuses, the strength goes from 1 to 1.5 and 2. The same chat begins with the strength that helped before. Off by default.
 - **What made it work,** measured with files made by hand before it was built:
   - One direction for the whole model, in place of another one at each layer. `--contrast` gives the latter, and from strength 1.5 on they damaged the text on Qwen4.
@@ -1393,7 +1395,7 @@ Asked for by the owner: no files and no adapter. Branch `auto-refusal-2026-12-30
 - **Not checked:** pictures, drafting on NemoChonk and Muse Glimmer with it, and other languages than English.
 
 ### Answers that refuse are written again (2026-12-30)
-Asked for by the owner. Branch `refusal-switch-2026-12-30` from `steer-lora-2026-12-30` (`a3b6469`), not merged and not pushed.
+Asked for by the owner. Branch `refusal-switch-2026-12-30` from `steer-lora-2026-12-30` (`a3b6469`), merged into local `main` (`f6ec1d6`), not pushed.
 - **What it does:** `--when-refused steer:1,lora:1`, `/when-refused`, `when_refused` in a request, `GET`/`POST /when-refused`, and the settings page. If an answer begins as a refusal, the model goes back to the end of the prompt and writes thoughts and answer again with other strengths, at most twice. Off by default.
 - **Where:** `engine/serve/src/refusals.rt` has the list of openings (`refusals.txt`) and `Gate`, which holds back up to 32 tokens after the thoughts. In `run.rt`, `answer` makes the tries and `attempt` is what `answer` was. A refusal ends a try like any other end, so the drafts' ways back are the same. Constraint, limits and penalties are copied before the first token and put back for each try.
 - **Full or fast:** by default the prompt is read again with the new strengths, and the marks of remembered texts keep both apart. `fast` keeps the prompt as it was read, and after the answer `Memory::go_back` forgets everything behind the prompt. Full stays the default until the cards show that fast works as well.
@@ -1404,3 +1406,30 @@ Asked for by the owner. Branch `refusal-switch-2026-12-30` from `steer-lora-2026
 - **Fast against full:** fast is enough on NemoChonk only, so full stays the default.
 - **Two faults found there:** a low second signal took back what clear words said, so now it only confirms; and a file made with thoughts on says nothing about prompts with thoughts off, since their last tokens differ. `--contrast` has to run with the `--think` of the chats, which the guide says.
 - **Not checked:** the second signal on NemoChonk and Muse Glimmer, directions (`--steer`) in place of adapters for the switch, long chats, pictures, and `--draft` with the switch on those two.
+
+### Terminal: progress bars, reports, `top`, `bench` and saved chats (2026-12-30)
+Branch `terminal-2026-12-30`, asked for by the owner that day, from main `54cccda`. Merged into local `main` the same day, not pushed.
+- **One owner of the screen** (`engine/watch/src/live.rt`): live rows lie below the text, and whoever writes goes through it. `engine/look` makes rows without input or output. `engine/progress` counts blocks while a model loads.
+- **Loading of a server** is told in a small file, `~/.local/state/rattlenode/servers/PID.loading`, not by `/numbers`: the port answers nobody before the model is there, and this way nothing in the server had to change.
+- **New:** `top`, `bench MODEL`, `--plain` (also a setting), `/copy`, `/edit`, `/save`, `/load`, `/chats`, `/export`, `/set format off`, Ctrl+R, help while a command is typed, lists for `run` without a model, the first start and `/load`.
+- **`list` asks the driver (NVML) for free memory, not CUDA**, which would take memory of the cards for itself while another program may be loading.
+- **Left out:** `serve --top`, since `top` in a second terminal shows the same, and a new look for `info`.
+- **Checks without a model, all passed:** `tools/check_terminal.py` (with a small terminal of its own: 60 to 200 columns, a window that gets narrower, Ctrl+C, SIGTERM, a fault, `TERM=dumb`, no UTF-8, `--plain`), `check_pull.py`, `check_stats.py`, `check_servers.py`, `check_ffi.py`,
+  `tests/look`, `tests/aids`, `tests/figures`. Old and new program through a pipe: `list`, `stats`, `stats --json`, `status --json`, `info`, `config`, `version` byte for byte the same. Only `help` differs, by its new lines. Pictures from Alacritty and Konsole, text from tmux.
+- **Mistake:** a test load of Qwen4 at 17:43 UTC, because `nvidia-smi` showed idle cards, broke a comparison of another session. Idle cards aren't free cards: ask first.
+- **With loaded models, all three (19:37 to 20:08 UTC):** `serve` with its bar, `status` while it loads, `chat` with a short question and a text of 11,500 to 12,500 tokens, `/stats`, and `top` beside it with all four views (`Experts` for Qwen4 and NemoChonk). `bench qwen4` once in full: it writes
+  88.2, 79.7 and 83.0 tok/s and reads 537, 776 and 770 tok/s with texts of 1,000, 8,000 and 32,000 tokens. The LoRA thread may have been building meanwhile.
+- **Speed, Qwen4, 4 runs each in turns, 700 tokens, temperature 0, thinking off, in a terminal, nothing else running:** old program 84, 83, 83, 83 tok/s, new 82, 82, 83, 83, new with `--plain` 81, 83, 80, 84. No difference beyond the noise. NemoChonk and Muse Glimmer weren't compared.
+- **Found by it:** `top` showed 4,082 tok/s as the highest reading speed of NemoChonk, since the server counts a chunk of a prompt in the second in which it ends. `top` now spreads it over the seconds before (813, while the whole text had 552). The page in the browser still shows the raw values. `bench` hid its bar between log lines, which it now leaves out.
+- **Main `f6ec1d6` (directions, adapters, refusal switch) merged into this branch** the same evening. Both sets of chat commands stay, 21 in all. All checks without a model passed again. With Qwen4 and an adapter, a chat in a terminal showed an answer that is written again (`--when-refused lora:1`, brought about by a list of its own with a harmless opening) without leftovers of the bars.
+- **Open:** `run MODEL` beside a server that has the cards says "the NVIDIA driver can't be used (CUDA's error 2)" and suggests a restart, though 2 means too little memory. Not changed here.
+- **Main `8be7d7b` (`--when-refused auto`) merged into this branch.** Its bar for the search of the direction was drawn by the old code, so it is a row of `Screen` now (`learns`). When an answer is written again, the row begins anew (`again`), so that the second reading of the prompt has its bar too. `demo again` shows both with made-up numbers, and `check_terminal.py` looks at it. Not seen with a loaded model.
+
+### The terminal of a server shows its requests (2026-12-30)
+Asked for by the owner, with a picture of the log lines that `--serve` wrote for each answer. Same branch, `terminal-2026-12-30`.
+- **What it does:** rows at the bottom with who asks, reading, the search for the direction of refusing, thinking and writing with the speed, the cards, and how many wait. Above them, each answer leaves its numbers, where the time went, why it was slow, and whether it was written again after a refusal. At the end, a line says what it came to.
+- **Where:** `serve` tells whoever implements `Shows` what happens to a request (`engine/serve/src/shows.rt`), only as numbers. `app/src/board.rt` draws it, with the row that chats have (`Live` in `screen.rt`) and the reports' lines.
+- **The old lines** for an answer go through `watch::detail`: only to the log's file while the board is shown, else as before. `--log-level info`, a `--log-file`, `--plain` and pipes keep them. A server that runs behind its shell draws no rows, and keys that are typed aren't shown and don't reach the shell afterwards (`terminal_front`, `terminal_quiet`).
+- **Checks passed:** `check_terminal.py` (now also `demo server` in 50, 80 and 120 columns, keys, Ctrl+C, behind a shell), `check_web_settings.py` (a real answer of the tiny model in a terminal), `check_stats.py`, `check_servers.py`, `tests/serve:beside`, `tests/serve:refused` with Qwen4's vocabulary.
+- **Not checked:** with a real model on the cards, since the owner's server had them, and so neither the speed with it.
+- **Left out:** the same for a server of several models (`--models`), whose programs write into a pipe.

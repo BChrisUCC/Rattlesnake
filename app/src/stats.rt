@@ -1,7 +1,9 @@
 //! `stats`: what the lines of the statistics add up to, in the terminal.
 
 use figures::{grouped, seconds};
+use crate::report;
 use json::Value;
+use look::{Head, Line, Paint, Table, curve, spark};
 use std::io::{IsTerminal, Write};
 use tally::{Place, Wish, clear, days_ago, months, summed};
 
@@ -70,6 +72,7 @@ pub fn command(words: &[String]) -> Result<String, String> {
         return Ok(sums.replacen("\"counting\":true,", "", 1).replacen("\"counting\":false,", "", 1));
     }
     let Some(all) = json::parse(sums.as_bytes()) else { return Err(String::from("the sums can't be understood")) };
+    if watch::terminal::is_report() && number(all.get(b"now").unwrap_or(&Value::Null), "answers") > 0.0 { return Ok(report::text(&shown(&all, days, report::columns()))); }
     Ok(told(&all, days))
 }
 
@@ -88,6 +91,126 @@ fn delete(folder: &str, is_sure: bool) -> Result<String, String> {
     }
     clear(folder)?;
     Ok(String::from("All statistics are deleted."))
+}
+
+/// The last 7 days, as `stats` shows them.
+#[unconfined]
+pub fn week(columns: usize) -> Result<Vec<Line>, String> {
+    let Some(folder) = folder() else { return Err(String::from("HOME isn't set, so there is no place for the statistics")) };
+    let sums = summed(&Place { counts: !months(&folder).is_empty(), folder: Some(folder) }, &Wish { from: Some(days_ago(6)), ..Wish::default() });
+    let all = json::parse(sums.as_bytes()).ok_or_else(|| String::from("the sums can't be understood"))?;
+    if number(all.get(b"now").unwrap_or(&Value::Null), "answers") == 0.0 { return Ok(vec![Line::of(Paint::Pale, "Nothing was answered in the last 7 days, or the statistics are off.")]); }
+    Ok(shown(&all, "The last 7 days", columns))
+}
+
+/// When each model answered last, for those of the last 30 days, in words.
+#[unconfined]
+pub fn last_used() -> Vec<(String, String)> {
+    let Some(folder) = folder() else { return Vec::new() };
+    let sums = summed(&Place { folder: Some(folder), counts: true }, &Wish { from: Some(days_ago(29)), ..Wish::default() });
+    let Some(all) = json::parse(sums.as_bytes()) else { return Vec::new() };
+    let models = all.get(b"now").map_or(Vec::new(), |own| list(own, "models").iter().map(|own| text(own, "name")).collect::<Vec<String>>());
+    let buckets = list(&all, "buckets");
+    let today = days_ago(0) as f64;
+    models.into_iter().enumerate().filter_map(|(at, name)| {
+        let own = buckets.iter().rev().find(|own| cell(own, at, 1).is_some_and(|own| own > 0.0))?;
+        // Days of 23 and 25 hours are days too.
+        let days = ((today - number(own, "at")) / 86400.0).round() as i64;
+        Some((name, match days { own if own <= 0 => String::from("today"), 1 => String::from("yesterday"), own => format!("{own} days ago") }))
+    }).collect()
+}
+
+/// A number of a model in a bucket: 0 the tokens written, 1 the answers, 4 the usual speed.
+fn cell(bucket: &Value, model: usize, which: usize) -> Option<f64> {
+    let own = list(bucket, "models").get(model)?.list()?.get(which)?;
+    own.number().and_then(|own| std::str::from_utf8(own).ok()).and_then(|own| own.parse().ok())
+}
+
+/// The same for a person who looks at it: with charts.
+fn shown(all: &Value, days: &str, columns: usize) -> Vec<Line> {
+    let nothing = Value::Null;
+    let now = all.get(b"now").unwrap_or(&nothing);
+    let (models, buckets) = (list(now, "models"), list(all, "buckets"));
+    let pale = |text: &str| Line::of(Paint::Pale, text);
+    let plain = |text: String| Line::of(Paint::Plain, &text);
+    let whole = |own: f64| grouped(own as usize);
+    let mut out = vec![Line::of(Paint::Strong, days).then(Paint::Plain, &format!("   {}, {} tokens written", answers(number(now, "answers")), whole(number(now, "written")))), Line::new()];
+    let fastest = models.iter().filter_map(|own| maybe(own, "speed")).fold(0.0, f64::max);
+    let mut table = Table::new(&[Head::left("Model", 0), Head::right("Answers", 3), Head::right("Written", 2), Head::right("Read", 6), Head::right("Tokens/s", 0), Head::left("", 1), Head::left("Over the time", 5), Head::right("First word", 4)]);
+    for (at, own) in models.iter().enumerate() {
+        let speeds: Vec<Option<f64>> = buckets.iter().map(|own| cell(own, at, 4)).collect();
+        let speed = maybe(own, "speed");
+        table.rows.push(vec![
+            Line::of(Paint::Strong, &text(own, "name")).cut(32), plain(whole(number(own, "answers"))), plain(whole(number(own, "written"))), plain(whole(number(own, "read"))), Line::of(Paint::Strong, &speed.map_or(String::from("-"), |own| format!("{own:.1}"))),
+            speed.map_or(Line::new(), |own| look::bar(own / fastest.max(1e-9), 12, None)), spark(&speeds, 14), pale(&seconds(number(own, "first"))),
+        ]);
+    }
+    out.extend(table.lines(columns));
+    out.push(pale("Usual speeds and waits: half of the answers were faster, half slower."));
+    // The tokens over the time.
+    let sums: Vec<f64> = buckets.iter().map(|own| (0..models.len()).filter_map(|at| cell(own, at, 0)).sum()).collect();
+    let (most, step) = (sums.iter().copied().fold(0.0, f64::max), number(all, "step"));
+    if sums.len() > 1 && most > 0.0 {
+        let name = if step <= 3600.0 { "hour" } else if step <= 86400.0 { "day" } else { "week" };
+        out.extend([Line::new(), Line::of(Paint::Strong, "Tokens written").then(Paint::Pale, &format!("   the most in one {name}: {}", whole(most)))]);
+        if sums.len() <= 8 {
+            for (own, sum) in buckets.iter().zip(&sums) {
+                out.push(Line::of(Paint::Plain, "  ").then(Paint::Pale, &day(number(own, "at"))).then(Paint::Plain, "  ").and(&look::bar(sum / most, columns.saturating_sub(28).min(40), None)).then(Paint::Plain, &format!("  {:>9}", whole(*sum))));
+            }
+        } else {
+            let values: Vec<Option<f64>> = sums.iter().map(|own| Some(*own)).collect();
+            // Each value as wide as there is room for.
+            let times = ((2 * columns.saturating_sub(4).min(72)) / values.len()).max(1);
+            let wider: Vec<Option<f64>> = values.iter().flat_map(|own| std::iter::repeat(*own).take(times)).collect();
+            let wide = wider.len().div_ceil(2).min(columns.saturating_sub(4));
+            for line in curve(&wider, wide, 5) { out.push(Line::of(Paint::Plain, "  ").and(&line)); }
+            let (first, last) = (buckets.first().map_or(String::new(), |own| day(number(own, "at"))), buckets.last().map_or(String::new(), |own| day(number(own, "at"))));
+            out.push(Line::of(Paint::Plain, "  ").and(&pale(&first).filled(wide.saturating_sub(last.len()))).then(Paint::Pale, &last));
+        }
+    }
+    let (known, read) = (number(now, "known"), number(now, "read"));
+    out.push(Line::new());
+    if known + read > 0.0 {
+        let share = known / (known + read);
+        out.push(report::labeled("Known text", look::thin(share, 0.0, 20).then(Paint::Strong, &format!("  {}", figures::percent(share, 1.0))).then(Paint::Plain, &format!(" of what the chats sent, {} tokens", whole(known)))));
+    }
+    let saved = number(now, "saved");
+    if saved >= 1.0 { out.push(report::labeled("Waiting saved", Line::of(Paint::Strong, &format!("about {}", long(saved))).then(Paint::Pale, ", estimated from how fast each model usually reads"))); }
+    if let Some(joules) = maybe(now, "joules") {
+        let (measured, count) = (number(now, "measured"), number(now, "answers"));
+        let of = if measured < count { format!(", known for {} of {}", whole(measured), answers(count)) } else { String::new() };
+        out.push(report::labeled("Energy", Line::of(Paint::Strong, &energy(joules)).then(Paint::Pale, &format!(" of the cards alone{of}"))));
+    }
+    let slow: Vec<&Value> = list(all, "slow").iter().filter(|own| number(own, "answers") > 0.0).collect();
+    let longest = slow.iter().map(|own| number(own, "seconds")).fold(0.0, f64::max);
+    if longest > 0.0 {
+        out.extend([Line::new(), Line::of(Paint::Strong, "Why some answers began late")]);
+        let mut table = Table::new(&[Head::left("", 0), Head::left("", 1), Head::right("", 0), Head::right("", 2)]);
+        for own in slow { table.rows.push(vec![Line::of(Paint::Plain, "  ").then(Paint::Plain, cause(&text(own, "cause"))), look::bar(number(own, "seconds") / longest, 12, None), plain(long(number(own, "seconds"))), pale(&answers(number(own, "answers")))]); }
+        out.extend(table.lines(columns));
+    }
+    let mut table = Table::new(&[Head::left("", 0), Head::right("", 0), Head::left("", 1), Head::left("", 2)]);
+    for own in list(all, "records") {
+        let value = number(own, "value");
+        let (what, much) = match text(own, "name").as_str() {
+            "fastest" => ("Fastest answer", format!("{} tokens/s", speed(Some(value)))),
+            "longest" => ("Longest answer", format!("{} tokens", whole(value))),
+            "thinking" => ("Longest thoughts", format!("{} tokens", whole(value))),
+            "chat" => ("Longest chat", format!("{} tokens", whole(value))),
+            "saved" => ("Most waiting saved", format!("about {}", long(value))),
+            "day" => ("Busiest day", answers(value)),
+            _ => continue,
+        };
+        table.rows.push(vec![Line::of(Paint::Plain, "  ").then(Paint::Pale, what), Line::of(Paint::Strong, &much), plain(text(own, "model")), pale(&day(number(own, "at")))]);
+    }
+    if !table.rows.is_empty() {
+        out.extend([Line::new(), Line::of(Paint::Strong, "Records")]);
+        out.extend(table.lines(columns));
+    }
+    let skipped = number(all, "skipped");
+    if skipped > 0.0 { out.push(Line::of(Paint::Warn, &format!("{} of the statistics couldn't be read and are left out", if skipped == 1.0 { String::from("1 line") } else { format!("{} lines", whole(skipped)) }))); }
+    if matches!(all.get(b"cut"), Some(Value::Bool(true))) { out.push(Line::of(Paint::Warn, "There are more answers than can be counted at once, so the oldest ones are left out.")); }
+    out
 }
 
 /// The table and the sentences.

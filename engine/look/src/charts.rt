@@ -1,0 +1,61 @@
+#![dialect(Rust)]
+//! Small charts. A value that is missing leaves a gap, and isn't taken for a zero.
+
+use crate::{Line, Paint};
+
+const STEPS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+
+fn highest(values: &[Option<f64>]) -> f64 { values.iter().flatten().copied().filter(|own| own.is_finite()).fold(0.0, f64::max) }
+
+/// So many values from a list, the last ones if they fit, or else the means of neighbours.
+fn sampled(values: &[Option<f64>], count: usize) -> Vec<Option<f64>> {
+    if values.len() <= count { return values.to_vec(); }
+    (0..count).map(|at| {
+        let part = &values[at * values.len() / count..(at + 1) * values.len() / count];
+        let known: Vec<f64> = part.iter().flatten().copied().collect();
+        if known.is_empty() { None } else { Some(known.iter().sum::<f64>() / known.len() as f64) }
+    }).collect()
+}
+
+/// A line of columns, one for each value, or for several if there are more than fit.
+pub fn spark(values: &[Option<f64>], wide: usize) -> Line {
+    let values = sampled(values, wide);
+    let most = highest(&values);
+    let mut out = Line::new();
+    for (at, own) in values.iter().enumerate() {
+        match own {
+            Some(own) if own.is_finite() => {
+                let step = if most > 0.0 { ((own.max(0.0) / most * 7.0).round() as usize).min(7) } else { 0 };
+                out.push(Paint::Done((at * 255 / values.len()) as u8, 0), STEPS[step]);
+            }
+            _ => out.push(Paint::Plain, " "),
+        }
+    }
+    out
+}
+
+/// A filled curve of dots, with two values in each cell's width and four steps in its height. The newest value is at the right edge.
+pub fn curve(values: &[Option<f64>], wide: usize, high: usize) -> Vec<Line> {
+    let values = sampled(values, 2 * wide);
+    let most = highest(&values);
+    let missing = 2 * wide - values.len();
+    let level = |at: usize| -> Option<usize> {
+        let own = values.get(at.checked_sub(missing)?).copied().flatten().filter(|own| own.is_finite())?;
+        // Something that isn't nothing has at least one dot.
+        Some(if most > 0.0 && own > 0.0 { ((own / most * (4 * high) as f64).round() as usize).clamp(1, 4 * high) } else { 0 })
+    };
+    const DOTS: [[u32; 4]; 2] = [[0x40, 0x04, 0x02, 0x01], [0x80, 0x20, 0x10, 0x08]];
+    (0..high).map(|row| {
+        let below = 4 * (high - 1 - row);
+        let mut out = Line::new();
+        for cell in 0..wide {
+            let mut dots = 0;
+            for side in 0..2 {
+                let filled = level(2 * cell + side).unwrap_or(0).saturating_sub(below).min(4);
+                for dot in 0..filled { dots |= DOTS[side][dot]; }
+            }
+            out.push(Paint::Done((255 - 255 * row / high.max(1)).min(255) as u8, 0), char::from_u32(0x2800 + dots).unwrap_or(' ').encode_utf8(&mut [0; 4]));
+        }
+        out
+    }).collect()
+}

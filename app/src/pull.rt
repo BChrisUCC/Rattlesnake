@@ -3,12 +3,16 @@
 
 use aids::catalog::{Known, by_name, folders};
 use aids::{at, count_at, text_at};
+use crate::bar::{gb, row};
 use crate::config;
 use figures::seconds;
 use json::Value;
+use look::{Head, Line, Pace, Paint, Table};
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
+use watch::live::{clear, draw, tell};
+use watch::terminal::is_live;
 
 /// A file to get.
 struct Wanted {
@@ -25,8 +29,6 @@ struct Project {
 
 /// What must stay free on the drive.
 const SPARE: u64 = 1 << 30;
-
-fn gb(bytes: u64) -> String { format!("{:.1}", bytes as f64 / 1e9) }
 
 /// The address of Hugging Face, or of a mirror that the user's other programs use too.
 fn hub() -> String { std::env::var("HF_ENDPOINT").ok().filter(|own| own.starts_with("https://") || own.starts_with("http://127.0.0.1:")).map_or(String::from("https://huggingface.co"), |own| String::from(own.trim_end_matches('/'))) }
@@ -124,30 +126,47 @@ fn pinned(known: &Known, with_eyes: bool) -> Project {
     Project { name: String::from(known.project), version: String::from(known.version), files }
 }
 
+/// How far the files are: one row for each that is loaded now, and one for all if there are several.
 struct Bar {
     all: u64,
+    count: usize,
     begun: Instant,
-    /// What was there before this start doesn't count for the speed.
-    before: u64,
-    is_shown: bool,
+    pace: Pace,
+    drawn: f64,
     told: Instant,
 }
 
 impl Bar {
+    /// `done` bytes of all are there, and `own` of `size` bytes of this file. While it is compared, `own` is what was compared.
     #[unconfined]
-    fn show(&mut self, done: u64, what: &str) {
+    fn show(&mut self, what: &str, (own, size): (u64, u64), done: u64) {
         let time = self.begun.elapsed().as_secs_f64();
-        let speed = if time > 1.0 { done.saturating_sub(self.before) as f64 / time } else { 0.0 };
-        let left = if speed > 1e4 { format!("   {:.0} MB/s   {} left", speed / 1e6, seconds(self.all.saturating_sub(done) as f64 / speed)) } else { String::new() };
-        if self.is_shown {
-            crate::bar::draw(what, Some(done as f64 / self.all.max(1) as f64), time, &format!("{} of {} GB{left}", gb(done), gb(self.all)));
+        if time < self.drawn { return; }
+        self.drawn = time + 0.1;
+        let is_getting = what == "Getting";
+        if is_getting { self.pace.note(time, done as f64); }
+        let speed = self.pace.speed().filter(|own| is_getting && *own > 1e4);
+        let left = speed.and_then(|_| self.pace.left(time, self.all.saturating_sub(done) as f64));
+        if is_live() {
+            let share = |done: u64, all: u64| Some((done as f64 / all.max(1) as f64, 0.0));
+            draw(&|columns| {
+                let mut facts = vec![(1, format!("{} of {} GB", gb(own), gb(size)))];
+                if let Some(own) = speed { facts.push((3, format!("{:.0} MB/s", own / 1e6))); }
+                if let Some(own) = left.filter(|_| self.count == 1) { facts.push((2, look::left(own))); }
+                let mut out = vec![row(&format!("{what:<9}"), share(own, size), time, &facts, columns)];
+                if self.count > 1 {
+                    let mut facts = vec![(1, format!("{} of {} GB", gb(done), gb(self.all)))];
+                    if let Some(own) = left { facts.push((2, look::left(own))); }
+                    out.push(row("All files", share(done, self.all), time, &facts, columns));
+                }
+                out
+            });
         } else if self.told.elapsed() > Duration::from_secs(30) {
             self.told = Instant::now();
-            eprintln!("{what}: {} of {} GB{left}", gb(done), gb(self.all));
+            let left = speed.map_or(String::new(), |own| format!("   {:.0} MB/s   {} left", own / 1e6, seconds(self.all.saturating_sub(done) as f64 / own)));
+            if is_getting { eprintln!("{what}: {} of {} GB{left}", gb(done), gb(self.all)); } else { eprintln!("{what}: {} of {} GB", gb(own), gb(size)); }
         }
     }
-
-    fn clear(&self) { if self.is_shown { crate::bar::clear(); } }
 }
 
 fn length(path: &str) -> u64 { std::fs::metadata(path).map_or(0, |own| own.len()) }
@@ -169,38 +188,39 @@ fn get(project: &Project, folder: &str) -> Result<String, String> {
         let needed = all - before;
         if needed > 0 && room < needed + SPARE { return Err(format!("{folder} has {} GB free, and {} more GB would be needed. `config set models-folder FOLDER` chooses another place", gb(room), gb(needed + SPARE - room))); }
     }
-    let mut bar = Bar { all, begun: Instant::now(), before, is_shown: watch::terminal::has_styles(), told: Instant::now() };
+    let mut bar = Bar { all, count: missing.len(), begun: Instant::now(), pace: Pace::default(), drawn: 0.0, told: Instant::now() };
     if !missing.is_empty() { eprintln!("Getting {} of {} GB from {}/{} into {folder}\nCtrl+C stops, and the same command goes on later.", if before > 0 { format!("the other {}", gb(all - before)) } else { gb(all) }, gb(all), hub(), project.name); }
     for file in &missing {
         let (blob, part) = (format!("{blobs}/{}", file.sha256), part(file));
         let address = format!("{}/{}/resolve/{}/{}", hub(), project.name, project.version, file.path);
         let mut is_again = false;
+        let since = Instant::now();
         while length(&blob) != file.size {
             let mut tries = 0;
             while length(&part) < file.size {
                 let had = length(&part);
-                let status = fetch(&address, &part, Some(file.size), &mut || bar.show(done + length(&part), "Getting"))?;
+                let status = fetch(&address, &part, Some(file.size), &mut || { let own = length(&part); bar.show("Getting", (own, file.size), done + own) }).map_err(|error| { clear(); error })?;
                 if status == 0 { break; }
-                if let Some(fault) = fault(status, &address) { bar.clear(); return Err(fault); }
+                if let Some(fault) = fault(status, &address) { clear(); return Err(fault); }
                 // A break in the connection. As long as something came, it is tried again and again.
                 tries = if length(&part) > had { 0 } else { tries + 1 };
-                if tries >= 6 { bar.clear(); return Err(String::from("the connection broke, and six more tries didn't help. The same command goes on from here")); }
+                if tries >= 6 { clear(); return Err(String::from("the connection broke, and six more tries didn't help. The same command goes on from here")); }
                 std::thread::sleep(Duration::from_secs(1 << tries));
             }
-            let mut checking = Bar { all: file.size, begun: Instant::now(), before: 0, is_shown: bar.is_shown, told: Instant::now() };
-            if length(&part) == file.size && is_right(&part, &file.sha256, &mut |own| checking.show(own.min(file.size), "Checking")).map_err(|error| { bar.clear(); error })? {
+            if length(&part) == file.size && is_right(&part, &file.sha256, &mut |own| bar.show("Checking", (own.min(file.size), file.size), done + file.size)).map_err(|error| { clear(); error })? {
                 std::fs::rename(&part, &blob).map_err(|error| format!("{blob} can't be written: {error}"))?;
                 break;
             }
-            bar.clear();
+            clear();
             let _ = std::fs::remove_file(&part);
             if is_again { return Err(format!("{} came with a wrong checksum twice, so it was thrown away. The connection or the drive may be broken", file.path)); }
             is_again = true;
             eprintln!("The checksum of {} is wrong, so it is loaded once more.", file.path);
         }
         done += file.size;
+        if is_live() { tell(&Line::of(Paint::Good, "✓ ").then(Paint::Plain, &file.path).then(Paint::Pale, &format!("   {} GB, its checksum is right, {}", gb(file.size), seconds(since.elapsed().as_secs_f64())))); }
     }
-    bar.clear();
+    clear();
     // Only now, so that no model is found that lacks a part. The links show from their own folders to the files, so that the whole folder can be moved.
     for file in &missing {
         let link = place(file);
@@ -250,7 +270,7 @@ pub fn command(words: &[String]) -> Result<String, String> {
 }
 
 /// Whether a model fits into so much memory of the cards and so much RAM, while 4 GiB stay free.
-fn fits(known: &Known, cards: u64, ram: u64) -> bool {
+pub fn fits(known: &Known, cards: u64, ram: u64) -> bool {
     aids::catalog::needs(known, cards) + (4 << 30) <= ram
 }
 
@@ -271,7 +291,7 @@ pub fn first() -> Option<Result<Vec<String>, String>> {
 }
 
 #[unconfined]
-fn choose(own: &router::Own) -> Result<Vec<String>, String> {
+pub fn choose(own: &router::Own) -> Result<Vec<String>, String> {
     let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let (ram, free) = (cpu::kib_of(&info, "MemTotal").unwrap_or(0) * 1024, cpu::available_memory().unwrap_or(0));
     let usable: Vec<gpu::Card> = gpu::cards().unwrap_or_default().into_iter().filter(|own| gpu::runs(own.capability)).take(2).collect();
@@ -282,6 +302,8 @@ fn choose(own: &router::Own) -> Result<Vec<String>, String> {
     while !Path::new(at).exists() { at = at.rsplit_once('/').map_or("/", |own| if own.0.is_empty() { "/" } else { own.0 }); }
     let room = watch::others::room(at).unwrap_or(0);
     let cards = match usable.len() { 0 => String::from("no graphics card that can be used"), count => format!("{count} graphics card{} with {} GB free", if count == 1 { "" } else { "s" }, gb(memory)) };
+    let is_list = crate::pick::is_possible();
+    let mut rows = Vec::new();
     eprintln!("This computer: {cards}, {} GB of RAM with {} GB free, {} GB free for models.\n", gb(ram), gb(free), gb(room));
     let mut best = None;
     for (number, known) in aids::catalog::KNOWN.iter().enumerate() {
@@ -301,7 +323,22 @@ fn choose(own: &router::Own) -> Result<Vec<String>, String> {
         // The first in the list is the best one that fits. One that is here already goes before the others, and a slow one last.
         let rank = if level < 2 || (!is_here && room < size + SPARE) { 0 } else { 1 + u8::from(!is_slow) + 2 * u8::from(is_here) };
         if rank > best.map_or(0, |own: (usize, u8)| own.1) { best = Some((number, rank)); }
-        eprintln!("  {}  {:<22}{:>5} GB   {what}", number + 1, known.title, gb(size));
+        if !is_list { eprintln!("  {}  {:<22}{:>5} GB   {what}", number + 1, known.title, gb(size)); }
+        rows.push((known.title, size, aids::catalog::needs(known, if level < 2 { whole } else { memory }) + (4 << 30), what, level));
+    }
+    if is_list {
+        // The bar is what the model takes of the RAM that is free.
+        let shown = |columns: usize| {
+            let mut table = Table::new(&[Head::left("", 0), Head::right("", 3), Head::left("", 2), Head::left("", 4), Head::left("", 0)]);
+            for (title, size, needs, what, level) in &rows {
+                let paint = match level { 2 => Paint::Good, 1 => Paint::Warn, _ => Paint::Bad };
+                table.rows.push(vec![Line::of(Paint::Plain, title), Line::of(Paint::Pale, &format!("{} GB", gb(*size))), look::thin(*needs as f64 / free.max(1) as f64, 0.0, 16), Line::of(Paint::Pale, &format!("{} of {} GB RAM", gb(*needs), gb(free))), Line::of(paint, what)]);
+            }
+            table.lines(columns)
+        };
+        let Some(number) = crate::pick::pick("Which model?", &shown, best.map_or(0, |own| own.0)) else { std::process::exit(0) };
+        eprintln!("{}", aids::catalog::KNOWN[number].title);
+        return Ok(vec![String::from("run"), String::from(aids::catalog::KNOWN[number].name)]);
     }
     let hint = best.map_or(String::new(), |own| format!(", or Enter for {}", own.0 + 1));
     eprint!("\nWhich model? 1 to {}{hint}. q ends this, and `{} help` shows all commands: ", aids::catalog::KNOWN.len(), crate::own_name());

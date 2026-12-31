@@ -385,9 +385,9 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | Nr. | Feature | Seen in | Here | Group | Note |
 |---|---|---|---|---|---|
 | 20.1 | One prompt from the terminal, a file or a pipe | llama.cpp, Ollama, Strata | Works |  |  |
-| 20.2 | Chat in the terminal | llama.cpp, Ollama, Strata, Basalt | Works |  | `--chat`, or `rattlenode chat` with a server that runs. With a line editor, commands, and numbers under each answer |
+| 20.2 | Chat in the terminal | llama.cpp, Ollama, Strata, Basalt | Works |  | `--chat`, or `rattlenode chat` with a server that runs. With a line editor, commands, answers with their shape, saved chats (`/save`, `/load`), and numbers under each answer |
 | 20.3 | Chat page in the browser | llama.cpp, KoboldCpp, Ollama, LM Studio, TextGen, Basalt | Works |  | At `/`: chat, status, statistics, settings, and connecting apps |
-| 20.4 | Page with live numbers | llama.cpp, Basalt, oMLX, Infernix | Works |  | At `/` |
+| 20.4 | Page with live numbers | llama.cpp, Basalt, oMLX, Infernix | Works |  | At `/`, and `rattlenode top` in the terminal |
 | 20.5 | Desktop app | LM Studio, Ollama, KoboldCpp, oMLX | Missing | 9 |  |
 | 20.6 | Guided first start | Strata, Ollama, FastLLM | Works |  | `rattlenode` alone shows which models fit this computer. `run` and `serve` offer to load a missing one |
 | 20.7 | Check of the computer with advice (`doctor`) | Strata, LocalAI | Works |  | `rattlenode doctor` |
@@ -396,7 +396,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 20.10 | Completion of commands in the shell | llama.cpp | Works |  | `rattlenode completion bash\|zsh\|fish` |
 | 20.11 | Run as a background service | Ollama, Strata, oMLX | Works |  | `rattlenode service` prints a systemd unit, and installs nothing |
 | 20.12 | List of cards | llama.cpp | Works |  | `rattlenode cards` |
-| 20.13 | Going back, changing and branching a chat | llama.cpp, LM Studio, TextGen, KoboldCpp | Works |  | The page can try an answer again, branch a chat and delete from it. `/back` and `/retry` in the terminal |
+| 20.13 | Going back, changing and branching a chat | llama.cpp, LM Studio, TextGen, KoboldCpp | Works |  | The page can try an answer again, branch a chat and delete from it. `/back`, `/retry`, `/save` and `/load` in the terminal |
 | 20.14 | Characters and story tools | KoboldCpp, TextGen | Missing | 9 |  |
 | 20.15 | Questions about own documents (RAG) | LM Studio, LocalAI, TextGen | Missing | 9 |  |
 | 20.16 | Libraries for Python, TypeScript or C | llama.cpp, vLLM, LM Studio, Ollama, mistral.rs | Missing | 9 | OpenAI's and Anthropic's own libraries can talk to it |
@@ -406,7 +406,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 |---|---|---|---|---|---|
 | 21.1 | Numbers for Prometheus | llama.cpp, vLLM, SGLang, TensorRT-LLM, Basalt | Works |  |  |
 | 21.2 | Health check | llama.cpp, vLLM, SGLang | Works |  | Status 503 if a step of the model takes more than 5 minutes. `rattlenode service` prints a unit with a watchdog, which then starts the server again |
-| 21.3 | Speeds in the terminal after an answer | llama.cpp, Strata, Basalt | Works |  |  |
+| 21.3 | Speeds in the terminal after an answer | llama.cpp, Strata, Basalt | Works |  | In a chat and in the terminal of a server, which also shows live what it does |
 | 21.4 | Card load, heat and power | Basalt, Strata | Works |  | On the page, in `/numbers` and `/metrics`, and in the report of a crash |
 | 21.5 | Log levels and log files | llama.cpp, vLLM, SGLang | Works |  | `--log-level`, `--log-file` |
 | 21.6 | Log of prompts and answers | llama.cpp, vLLM, TextGen | Works |  | `--log-prompts`, off by default, with times and a limit on its size. `tools/replay.py` sends its requests again |

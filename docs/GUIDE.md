@@ -13,6 +13,7 @@ rattlenode serve qwen4                                # for the browser, http://
 rattlenode serve                                      # the same for all models, each loaded when it is asked for
 rattlenode connect claude-code                        # lets Claude Code use the server. --undo takes it back
 rattlenode status                                     # what runs, how fast, and the memory it takes
+rattlenode top                                        # the same live, on the whole window
 rattlenode stop                                       # ends it, and gives the cards back
 ```
 `rattlenode help` shows the most important, `rattlenode help draft` what has to do with a word, and `rattlenode help all` everything.
@@ -72,10 +73,14 @@ Commands in both:
 | `/think LEVEL` | `off`, `low`, `medium`, `high` or `max` |
 | `/set NAME VALUE` | A setting for the next answers, such as `/set temp 0.7` or `/set max-tokens 4000`, with the names of the options |
 | `/system TEXT` | Tells the model how to answer. Without a text, that is taken away |
+| `/copy [code]` | Puts the last answer, or its last block of code, into the terminal's clipboard. Not every terminal allows that |
+| `/edit [TEXT]` | Writes the next message in the editor that `VISUAL` or `EDITOR` names, else `nano` |
+| `/save [NAME]`, `/load [NAME]`, `/chats` | Saves this chat, goes on with a saved one, or lists them. `/load` alone shows a list to choose from |
+| `/export [PATH]` | Writes the chat to a new Markdown file |
 | `/steer X`, `/steer NAME X` | How much the files of `--steer` count from the next answer on, or `off` |
 | `/lora X`, `/lora NAME X` | The same for the adapters of `--lora` |
 | `/when-refused HOW` | With what an answer is written again that begins as a refusal: `auto`, or such as `steer:1`, or `off` |
-| `/stats` | All numbers of the last answer |
+| `/stats` | All numbers of the last answer, with a bar for waiting, reading, thinking and writing |
 | `/quit`, Ctrl+D | Ends |
 
 In a terminal, two pale lines under each answer have its times and numbers, also after a single question with `-p`:
@@ -84,16 +89,36 @@ read 30,900 tokens in 14 s, 2,191 tokens/s   under 1% known   first word 14 s
 wrote 412 tokens in 5.0 s, 82 tokens/s   drafts 71% right   total 19 s   chat 12% full
 ```
 *Known* is the part of the prompt that was remembered. The first answer also says how long the model took to load, and so does one that had to wait until a server had loaded it. If the answer was slow, a line more says why.
-`/set numbers off` turns them off, and `/set numbers all` shows everything.
+`/set numbers off` turns them off, and `/set numbers all` shows everything. At the end of a chat, one line sums it up.
+
+Chats are only stored after `/save`, unencrypted in `~/.local/state/rattlenode/saved`, in files that only you can read. Pictures aren't saved.
+
+In a terminal, headings, bold text, lists, tables and code of an answer have their shape. `/set format off` shows them as the model wrote them, and so does every pipe and file.
 
 A bar shows how far something is, with the speed and the time that is left: loading a model, reading a long prompt, `pull` with the comparing of its checksums, and `check`. Where nobody knows how long it takes, as with a picture or a model that a server is loading, a piece moves
-to and fro beside the seconds. Nothing of this goes into a pipe or a file. `NO_COLOR=1` turns off the pale text and the bars.
+to and fro beside the seconds. Nothing of this goes into a pipe or a file. `NO_COLOR=1` turns off the colors. `--plain`, before or after a command, turns off colors, bars and everything else that is drawn over, and so do `RATTLESNAKE_PLAIN=1`
+and `config set plain yes`. The reports of `status`, `stats`, `list`, `cards`, `doctor` and `--show-plan` have colors and bars in a terminal, and stay plain texts elsewhere.
 
-In a terminal, both have a line editor: Tab completes commands and file names, the arrow keys, Home, End and Delete, Ctrl-A, E, U, K and W, and up and down for the earlier messages. A pasted text of several lines is one message, and
+**The terminal of a server** shows at its bottom what it does now: who asks, how far the prompt is read, the thoughts or the writing with its speed, what each card does, how many requests wait, and the usual speed. Once an answer is over, its numbers stay above:
+```text
+✓ Web page   answered in 7.5 s   20:09:03
+  ↻ began as a refusal, so it was written again with its refusal direction at strength 1 (90 tokens and 4.5 s for that)
+  read 100 tokens in 0.4 s, 250 tokens/s   98% known   first word 0.5 s
+  wrote 200 tokens in 2.5 s, 80 tokens/s   drafts 71% right   total 3.0 s   chat 13% full
+  ▓▓▒▒▒▒▒▆▆▆▆▆▆▆▆▆   █ waiting 0.1 s   ▓ reading 0.4 s   ▒ thinking 1.0 s   ▆ writing 1.5 s   97% of experts on cards
+```
+It never has a text of a chat. With `--log-level info`, with a `--log-file` of your own, with `--plain` and in a pipe, the server tells its plain lines as before, with more technical numbers. A log file has those lines in any case. A server for several models (`--models`) only has the plain lines.
+
+In a terminal, both have a line editor: Tab completes commands and file names, the arrow keys, Home, End and Delete, Ctrl-A, E, U, K and W, up and down for the earlier messages, and Ctrl-R to look for one. While a command is typed, its explanation stands below the line. A pasted text of several lines is one message, and
 `/back` puts the question into the line again. Ctrl+C ends an answer that is being written, and what came of it stays in the conversation. At the prompt, Ctrl+C ends the program.
 
 The answer goes to standard output, the model's thoughts and the speeds to standard error. `rattlenode help all` lists all options, and `--help` the most important ones. The
 important ones are `--backend auto|cuda|cpu`, `--gpu N` for one card only, `--ctx-size`, `--ram-gib` and `--think`.
+
+`rattlenode run` without a model shows a list of the models, with the memory that each needs. The arrow keys or a number choose.
+
+`rattlenode bench MODEL` measures how fast a model is on this computer: made-up texts of 1,000, 8,000 and 32,000 tokens, three runs of each, the middle values, and what changed since the last time. It loads the model itself, so stop a server
+first. `--json` and `--markdown` print the result to share, without paths.
 
 Commands that need no server: `rattlenode doctor [MODEL]` checks whether this computer is ready, `cards` lists the graphics cards, `model MODEL.gguf` describes a file,
 `check MODEL.gguf` looks for broken numbers in all weights, `setup PROGRAM [ADDRESS [NAME]]` prints the settings of a coding program for this server, `service [options]` prints a systemd unit, and
@@ -474,7 +499,7 @@ Open `http://127.0.0.1:8080/` in a browser.
   and if that fails, the settings from before come back. Programs use `GET` and `POST /settings` and `POST /restart` with the header `X-Settings-Code`.
 - **Connect:** the address, the model's name and ready texts for apps.
 
-If the server has a key, the page asks for it and forgets it when you close or reload it. `rattlenode status` shows the same numbers in the terminal, with `--json` for programs, and `rattlenode logs --follow` the log
+If the server has a key, the page asks for it and forgets it when you close or reload it. `rattlenode top` shows the same live in the terminal: speeds, memory, heat, the experts of each block, the log and the statistics (`?` shows the keys, `q` ends the view and not the server). `rattlenode status` shows the numbers once, with `--json` for programs, and `rattlenode logs --follow` the log
 of a server that was started with `serve`.
 - **Statistics:** `rattlenode stats [today|week|month|all] [--json]` and the page's tab show the usual speed of each model, how much waiting known text saved, the energy of the cards and why some answers began late. `serve`
   counts, without any text. `rattlenode config set count-answers no` stops it, and `rattlenode stats clear` deletes all.

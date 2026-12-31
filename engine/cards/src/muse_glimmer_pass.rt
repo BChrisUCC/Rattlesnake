@@ -835,7 +835,7 @@ impl MuseGlimmer {
                 drafter.leave()?;
                 self.share(sequence, first, true)?;
                 self.stays_long = true;
-                if !self.is_told { eprintln!("warning: the drafter can't come back, so nothing is drafted: {error}"); }
+                if !self.is_told { progress::tell(&format!("warning: the drafter can't come back, so nothing is drafted: {error}")); }
                 self.is_told = true;
                 return Ok(());
             }
@@ -1609,6 +1609,8 @@ impl Engine for MuseGlimmer {
         if !budget.reserve(cpu_ram_needed as usize) {
             return Err(CardError::Room(Short::Ram(cpu_ram_needed - budget.left() as u64)));
         }
+        progress::planned(places.iter().map(|own| own.device));
+        if drafter.is_some() { progress::drafter(false); }
 
         // The first card's last blocks lend their memory to the computer's blocks. All of them are then in RAM a second time.
         let (mut lent, mut visiting): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
@@ -1731,6 +1733,7 @@ impl Engine for MuseGlimmer {
                     }
                     let tu = Instant::now();
                     out.push((num, PlacedBlock::Gpu(GpuBlock::upload(cfg_ref, dev, staged)?)));
+                    progress::block(dev);
                     up_tot += tu.elapsed().as_secs_f64();
                 }
                 let mut st_max = 0.0f64;
@@ -1752,7 +1755,11 @@ impl Engine for MuseGlimmer {
             let cfg_ref = &config;
             let files_ref = &files;
             let hh = s.spawn(move || head_on.map(|dev| Head::load(files_ref, cfg_ref, dev, batch, vocabulary)).transpose());
-            let hd = s.spawn(move || drafter.map(|files| Drafter::load(files, drafts_on, away, batch, shared.is_some())).transpose());
+            let hd = s.spawn(move || {
+                let own = drafter.map(|files| Drafter::load(files, drafts_on, away, batch, shared.is_some())).transpose();
+                if matches!(own, Ok(Some(_))) { progress::drafter(true); }
+                own
+            });
             let h0 = s.spawn(|| load_gpu_pipelined(0, gpu0_ids, pin_from_gpu0));
             let h1 = s.spawn(|| load_gpu_pipelined(1, gpu1_ids, pin_from_gpu1));
             let ho = s.spawn(move || -> Result<Vec<(usize, PlacedBlock)>, CardError> {
@@ -1760,6 +1767,7 @@ impl Engine for MuseGlimmer {
                 for (num, dev) in other_gpu_ids {
                     let staged = stage_gpu_block(cfg_ref, files_ref, num)?;
                     out.push((num, PlacedBlock::Gpu(GpuBlock::upload(cfg_ref, dev, staged)?)));
+                    progress::block(dev);
                 }
                 Ok(out)
             });
@@ -1768,6 +1776,7 @@ impl Engine for MuseGlimmer {
                 let mut out = Vec::with_capacity(cpu_ids.len());
                 for num in cpu_ids {
                     out.push((num, PlacedBlock::Cpu(CpuModel::load_block(cfg_ref, files_ref, num)?)));
+                    progress::block(-1);
                 }
                 Ok((out, t.elapsed().as_secs_f64()))
             });

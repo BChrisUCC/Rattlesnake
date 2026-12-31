@@ -36,7 +36,7 @@ def tiny(path):
 # The table that the page shows, against the flags that the program takes.
 table = json.load(open(f'{root}/app/src/settings.json')); rows = [row for group in table['groups'] for row in group['settings']]; keys = [row['key'] for row in rows]
 usual = {k: v for k, v in os.environ.items() if not k.startswith(('RATTLE', 'HF_', 'XDG_'))}
-flags = {word[2:] for word in re.split(r'[^A-Za-z0-9-]', subprocess.run([program, 'help', 'all'], capture_output=True, text=True, timeout=30).stdout) if word.startswith('--') and len(word) > 2} - {'undo', 'follow', 'json', 'whole', 'adapter', 'layers'}   # these belong to `connect`, `logs`, `stats` and `directions`
+flags = {word[2:] for word in re.split(r'[^A-Za-z0-9-]', subprocess.run([program, 'help', 'all'], capture_output=True, text=True, timeout=30).stdout) if word.startswith('--') and len(word) > 2} - {'undo', 'follow', 'json', 'markdown', 'whole', 'adapter', 'layers'}   # these belong to `connect`, `logs`, `stats`, `bench` and `directions`
 names = {line.split()[0] for line in subprocess.run([program, 'config', 'names'], capture_output=True, text=True, timeout=30).stdout.split('\n\n')[0].splitlines()}
 check('each flag is in the table, or among those that are no setting of a server', not flags - set(keys) - set(table['elsewhere']), flags - set(keys) - set(table['elsewhere']))
 check('the table has no unknown name', not set(keys) - flags - names and not set(table['elsewhere']) - flags, (set(keys) - flags - names, set(table['elsewhere']) - flags))
@@ -169,7 +169,8 @@ with tempfile.TemporaryDirectory() as home:
                 while part := os.read(near, 4096): screen.append(part.decode(errors='replace'))
             except OSError: pass
         threading.Thread(target=listen, daemon=True).start(); check('a start in a terminal', up()); code = link()[-32:]; again()
-        check('the terminal shows the link that lets in, also after the restart', until(lambda: ''.join(screen).count(f'Its settings      http://127.0.0.1:{port}/#settings={code}') == 2, 5), ''.join(screen)); server.terminate(); server.wait(20)
+        check('the terminal shows the link that lets in, also after the restart', until(lambda: ''.join(screen).count(f'Its settings      http://127.0.0.1:{port}/#settings={code}') == 2, 5), ''.join(screen))
+        a = ask('POST', '/v1/chat/completions', '{"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20}'); check('and the numbers of an answer, while the line for programs is only in the log', a[0] == 200 and until(lambda: 'tokens/s   total' in re.sub(r'\x1b\[[\d;]*m', '', ''.join(screen)), 5) and 'more were known' not in ''.join(screen), ''.join(screen)[-900:]); server.terminate(); server.wait(20)
 
         # Apps with an origin of their own, and a start with flags.
         at = free(); server = start('-m', f'{home}/models/tiny.gguf', '--serve', '--backend', 'cpu', '--no-warmup', '--ctx-size', '1024', '--port', str(at), '--threads', '2', '--allow-origin', 'https://app.example.com')

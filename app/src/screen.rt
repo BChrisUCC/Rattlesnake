@@ -1,0 +1,259 @@
+//! How an answer is shown while it comes: a row that says how far it is, the thoughts in a pale color, and the text with its shape.
+
+use crate::bar::{gb, row};
+use crate::servers::Far;
+use figures::{grouped, percent, seconds, shown};
+use look::{Line, Marked, Pace, Paint, Reach, clean, fitted, spark};
+use std::io::IsTerminal;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use watch::live::{Painter, clear, write};
+use watch::terminal;
+
+/// Whether answers get their shape in a terminal. `/set format off` shows them as the model wrote them.
+static IS_SHAPED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_shaped(own: bool) { IS_SHAPED.store(own, Ordering::Relaxed); }
+
+/// Nothing is drawn for what takes less, in seconds.
+const SOON: f64 = 1.0;
+/// The seconds that the small chart of the speed has.
+const CHART: usize = 12;
+
+pub enum Doing {
+    Waits(String),
+    Loads(Far),
+    Reads { reach: Reach, known: usize, all: usize, told: f64, heard: Instant },
+    /// The model reads prompts of the program's own, to find its direction of refusing.
+    Learns { done: usize, of: usize },
+    Writes,
+    Over,
+}
+
+/// What the row of an answer shows, under the text or in the terminal of a server. The thread that hears the answer changes it, and the painter reads it.
+pub struct Live {
+    pub doing: Doing,
+    begun: Instant,
+    /// Since when it writes, and since when it thinks.
+    writes: Option<Instant>,
+    is_thinking: bool,
+    written: usize,
+    drafts: Option<(u64, u64)>,
+    /// The tokens before the answer, and the most of a chat.
+    before: usize,
+    context: usize,
+    pace: Pace,
+    speeds: Vec<Option<f64>>,
+    /// The tokens at the last whole second.
+    counted: usize,
+}
+
+impl Live {
+    /// `context` is the most of a chat.
+    #[unconfined]
+    pub fn new(doing: Doing, context: usize) -> Live {
+        Live { doing, begun: Instant::now(), writes: None, is_thinking: false, written: 0, drafts: None, before: 0, context, pace: Pace::default(), speeds: Vec::new(), counted: 0 }
+    }
+
+    /// How far the prompt is read, after so many seconds. Between two batches, the bar goes on as fast as before, but not past the end of a batch.
+    #[unconfined]
+    pub fn reads(&mut self, done: usize, known: usize, all: usize, seconds: f64) {
+        if !matches!(self.doing, Doing::Reads { .. }) { self.doing = Doing::Reads { reach: Reach::default(), known, all, told: 0.0, heard: Instant::now() }; }
+        if let Doing::Reads { reach, told, heard, .. } = &mut self.doing {
+            reach.note(seconds, done as f64, known as f64);
+            (*told, *heard) = (seconds, Instant::now());
+        }
+    }
+
+    /// The first word comes now, behind so many tokens of the prompt.
+    #[unconfined]
+    pub fn begins(&mut self) { (self.doing, self.writes) = (Doing::Writes, Some(Instant::now())); }
+
+    pub fn wrote(&mut self, written: usize, is_thinking: bool) { (self.written, self.is_thinking) = (written.max(self.written), is_thinking); }
+
+    pub fn fills(&mut self, before: usize) { self.before = before; }
+
+    /// What was written so far doesn't count, and the answer begins anew.
+    #[unconfined]
+    pub fn again(&mut self) {
+        (self.doing, self.begun, self.writes) = (Doing::Waits(String::from("Reading")), Instant::now(), None);
+        (self.written, self.counted, self.pace, self.is_thinking) = (0, 0, Pace::default(), false);
+        self.speeds.clear();
+    }
+
+    pub fn rows(&mut self, columns: usize) -> Vec<Line> {
+        let time = self.begun.elapsed().as_secs_f64();
+        if time < SOON { return Vec::new(); }
+        let own = match &mut self.doing {
+            Doing::Over => return Vec::new(),
+            Doing::Waits(what) => row(what, None, time, &[(1, seconds(time))], columns),
+            Doing::Loads(far) => row("Loading the model", Some((far.share(), 0.0)), time, &far.facts(), columns),
+            Doing::Reads { reach, known, all, told, heard } => {
+                let time = *told + heard.elapsed().as_secs_f64();
+                let (now, whole) = (reach.at(time, *all as f64), (*all).max(1) as f64);
+                let speed = reach.speed();
+                let mut facts = vec![(1, format!("{} of {} tokens", grouped(now as usize), grouped(*all)))];
+                if speed > 0.0 {
+                    facts.push((3, format!("{} tokens/s", shown(speed))));
+                    if time > 2.0 && (now as usize) < *all { facts.push((2, look::left((whole - now) / speed))); }
+                }
+                row("Reading", Some((now / whole, *known as f64 / whole)), time, &facts, columns)
+            }
+            Doing::Learns { done, of } => row("Finding out how it refuses, once", Some((*done as f64 / (*of).max(1) as f64, 0.0)), time, &[(1, format!("{done} of {of}"))], columns),
+            Doing::Writes => {
+                let Some(since) = self.writes else { return Vec::new() };
+                let time = since.elapsed().as_secs_f64();
+                if time < SOON { return Vec::new(); }
+                self.pace.note(time, self.written as f64);
+                while self.speeds.len() < time as usize && self.speeds.len() < 1 << 20 {
+                    self.speeds.push(Some((self.written - self.counted) as f64));
+                    self.counted = self.written;
+                }
+                let mut facts = vec![(0, Line::of(Paint::Accent, if self.is_thinking { "Thinking" } else { "Writing" }).then(Paint::Pale, &format!(" {time:.0} s")))];
+                if self.written > 0 {
+                    facts.push((3, Line::of(Paint::Pale, &format!("{} tokens", grouped(self.written)))));
+                    if let Some(speed) = self.pace.speed() { facts.push((1, Line::of(Paint::Strong, &shown(speed)).then(Paint::Pale, " tokens/s"))); }
+                    if self.speeds.len() > 2 { facts.push((4, spark(&self.speeds[self.speeds.len().saturating_sub(CHART)..], CHART))); }
+                }
+                if let Some((right, all)) = self.drafts.filter(|own| own.1 > 0) { facts.push((5, Line::of(Paint::Pale, &format!("drafts {} right", percent(right as f64, all as f64))))); }
+                if self.context > 0 { facts.push((6, Line::of(Paint::Pale, &format!("chat {} full", percent((self.before + self.written) as f64, self.context as f64))))); }
+                fitted(&facts, columns)
+            }
+        };
+        vec![own]
+    }
+}
+
+/// Shows an answer. The thoughts go to standard error, so that standard output has only the answer.
+pub struct Screen {
+    is_shown: bool,
+    is_live: bool,
+    /// The mark for thoughts, if there are colors.
+    is_pale: bool,
+    in_thoughts: bool,
+    has_read: bool,
+    pub has_any: bool,
+    marked: Option<Marked>,
+    /// Whether the last shaped text ended its line.
+    ends_line: bool,
+    live: Arc<Mutex<Live>>,
+    painter: Option<Painter>,
+}
+
+impl Screen {
+    /// `is_raw` shows the text as it is, also in a terminal.
+    #[unconfined]
+    pub fn new(is_raw: bool) -> Screen {
+        let (is_shown, is_live, style) = (std::io::stdout().is_terminal(), terminal::is_live(), terminal::out_style());
+        let live = Arc::new(Mutex::new(Live::new(Doing::Over, 0)));
+        let own = live.clone();
+        let painter = if is_live { Some(Painter::begin(Box::new(move |_, columns| own.lock().unwrap().rows(columns)))) } else { None };
+        let marked = if is_shown && !is_raw && style.depth != look::Depth::None && IS_SHAPED.load(Ordering::Relaxed) { Some(Marked::new(style)) } else { None };
+        Screen { is_shown, is_live, is_pale: terminal::style().depth != look::Depth::None, in_thoughts: false, has_read: false, has_any: false, marked, ends_line: false, live, painter }
+    }
+
+    /// Tells how full the chat is: the tokens before the answer, and the most of a chat.
+    pub fn fills(&mut self, before: usize, context: usize) {
+        let mut live = self.live.lock().unwrap();
+        (live.before, live.context) = (before, context);
+    }
+
+    /// See `Live::reads`.
+    #[unconfined]
+    pub fn reads(&mut self, done: usize, known: usize, all: usize, seconds: f64) {
+        if self.has_any || !self.is_live { return; }
+        self.has_read = true;
+        self.live.lock().unwrap().reads(done, known, all, seconds);
+    }
+
+    /// How many of its own prompts the model has read to find its direction of refusing.
+    pub fn learns(&mut self, done: usize, of: usize) {
+        if self.has_any || !self.is_live { return; }
+        self.live.lock().unwrap().doing = Doing::Learns { done, of };
+    }
+
+    /// What was written so far doesn't count, and the answer begins anew after this note. The prompt may be read again for it.
+    #[unconfined]
+    pub fn again(&mut self, note: &str) {
+        self.show(true, note);
+        (self.has_any, self.has_read) = (false, false);
+        self.live.lock().unwrap().again();
+    }
+
+    /// Whether nothing was shown yet but that it takes a while.
+    pub fn is_waiting(&self) -> bool { !self.has_any && !self.has_read }
+
+    /// Something is done of which nobody knows how long it takes, until the first word or until the prompt is read.
+    pub fn waits(&mut self, what: &str) {
+        if !self.is_waiting() || !self.is_live { return; }
+        let mut live = self.live.lock().unwrap();
+        if !matches!(&live.doing, Doing::Waits(own) if own == what) { live.doing = Doing::Waits(String::from(what)); }
+    }
+
+    /// The model is loaded first.
+    pub fn loads(&mut self, far: Far) { if self.is_waiting() { self.live.lock().unwrap().doing = Doing::Loads(far); } }
+
+    /// So many tokens were written so far, and so many of the drafted ones were right.
+    pub fn wrote(&mut self, written: usize, drafts: Option<(u64, u64)>) {
+        if !self.is_live { return; }
+        let mut live = self.live.lock().unwrap();
+        live.written = written.max(live.written);
+        if drafts.is_some() { live.drafts = drafts; }
+    }
+
+    /// Says whether thoughts or text come next.
+    #[unconfined]
+    pub fn turn(&mut self, is_thought: bool) {
+        // Where the text goes somewhere else, or through another program to this terminal, a row could end up in the middle of it.
+        if !self.has_any && !self.is_shown { if let Some(mut own) = self.painter.take() { own.end(); } }
+        if !self.has_any || is_thought != self.in_thoughts {
+            let mut live = self.live.lock().unwrap();
+            live.is_thinking = is_thought;
+            if !self.has_any { live.begins(); }
+        }
+        // Not only at the next tick, since the text comes now.
+        if !self.has_any && self.is_live { clear(); }
+        let was_thought = std::mem::replace(&mut self.in_thoughts, is_thought);
+        self.has_any = true;
+        if was_thought && !is_thought && self.is_live { write("\n\n", false); }
+    }
+
+    #[unconfined]
+    pub fn show(&mut self, is_thought: bool, part: &str) {
+        self.turn(is_thought);
+        if is_thought {
+            write(&if !self.is_live { safe(part, std::io::stderr().is_terminal()) } else if self.is_pale { format!("\x1b[2m{}\x1b[0m", clean(part)) } else { clean(part) }, false);
+        } else {
+            let text = match &mut self.marked { Some(own) => own.give(part, terminal::size().0), None => safe(part, self.is_shown) };
+            if !text.is_empty() { self.ends_line = self.marked.is_some() && text.ends_with('\n'); write(&text, true); }
+        }
+    }
+
+    /// A part of a call of a tool, as it is.
+    #[unconfined]
+    pub fn call(&mut self, part: &str) { write(&safe(part, self.is_shown), true); }
+
+    #[unconfined]
+    pub fn end(&mut self) {
+        self.quiet();
+        if let Some(own) = &mut self.marked {
+            let text = own.end(terminal::size().0);
+            if !text.is_empty() { self.ends_line = text.ends_with('\n'); write(&text, true); }
+        }
+        if !self.ends_line { write("\n", true); }
+    }
+
+    /// Takes the row away for good.
+    #[unconfined]
+    pub fn quiet(&mut self) {
+        self.live.lock().unwrap().doing = Doing::Over;
+        if let Some(mut own) = self.painter.take() { own.end(); }
+    }
+}
+
+/// A model shall not steer the terminal.
+pub fn safe(text: &str, is_terminal: bool) -> String { if is_terminal { clean(text) } else { String::from(text) } }
+
+/// A size for facts.
+pub fn gigabytes(bytes: u64) -> String { format!("{} GB", gb(bytes)) }

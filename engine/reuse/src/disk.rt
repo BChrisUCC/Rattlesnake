@@ -307,7 +307,7 @@ impl Shelf {
     #[unconfined]
     fn remove(&mut self, at: usize) {
         let entry = self.entries.remove(at);
-        if let Err(error) = std::fs::remove_file(self.path(&entry.name)) { eprintln!("can't delete {}: {error}", self.path(&entry.name)); }
+        if let Err(error) = std::fs::remove_file(self.path(&entry.name)) { progress::tell(&format!("can't delete {}: {error}", self.path(&entry.name))); }
     }
 
     /// Deletes files in their order until `bytes` more fit. Those that the text `tokens` replaces don't count, and those that are marked
@@ -447,8 +447,8 @@ impl<M: Saved, C: Saved> Task for Writing<M, C> {
     fn run(&self, shelf: &Mutex<Shelf>) {
         let start = Instant::now();
         match self.write(shelf) {
-            Ok(bytes) => eprintln!("wrote a text of {} tokens to the disk: {} MB in {:.2} s", self.tokens.len(), bytes / 1000000, start.elapsed().as_secs_f64()),
-            Err(error) => eprintln!("a text of {} tokens isn't on the disk: {error}", self.tokens.len()),
+            Ok(bytes) => progress::tell(&format!("wrote a text of {} tokens to the disk: {} MB in {:.2} s", self.tokens.len(), bytes / 1000000, start.elapsed().as_secs_f64())),
+            Err(error) => progress::tell(&format!("a text of {} tokens isn't on the disk: {error}", self.tokens.len())),
         }
     }
 }
@@ -546,9 +546,9 @@ impl Disk {
             match look(&path, &mut own, &shelf.form, reader, start, room) {
                 Ok(()) => {}
                 Err(Refusal::Other) => others += 1,
-                Err(Refusal::Damaged(_)) => eprintln!("{path} is damaged, and isn't used"),
+                Err(Refusal::Damaged(_)) => progress::tell(&format!("{path} is damaged, and isn't used")),
                 Err(_) => {
-                    eprintln!("{path} is no text of ours, and is left alone");
+                    progress::tell(&format!("{path} is no text of ours, and is left alone"));
                     continue;
                 }
             }
@@ -556,10 +556,10 @@ impl Disk {
         }
         shelf.make_room(0, &[], &About::new(Salt::none()));
         let bytes: u64 = shelf.entries.iter().map(|entry| entry.bytes).sum();
-        eprintln!(
+        progress::tell(&format!(
             "{} texts on the disk in {}, {} MB of at most {}. {others} of them are of other models or settings, or too long. Up to {} MB of RAM for writing",
             shelf.entries.len(), shelf.folder, bytes / 1000000, shelf.most / 1000000, self.holds / 1000000,
-        );
+        ));
         true
     }
 
@@ -593,12 +593,12 @@ impl Disk {
                     entry.about.uses = entry.about.uses.saturating_add(1);
                 }
                 shelf.loaded += 1;
-                eprintln!("read a text of {} tokens from the disk: {} MB in {:.2} s", found.head.tokens.len(), found.file_bytes / 1000000, start.elapsed().as_secs_f64());
+                progress::tell(&format!("read a text of {} tokens from the disk: {} MB in {:.2} s", found.head.tokens.len(), found.file_bytes / 1000000, start.elapsed().as_secs_f64()));
                 Some((found.head.tokens.clone(), places, copy))
             }
             Err(error) => {
                 if let Some(entry) = entry { entry.head = None; }
-                eprintln!("{path} isn't used: {error}");
+                progress::tell(&format!("{path} isn't used: {error}"));
                 None
             }
         }
@@ -611,7 +611,7 @@ impl Disk {
         let shelf = self.shelf.lock().unwrap();
         if shelf.knows(tokens, salt) { return Wanted::No; }
         if bytes > self.holds {
-            eprintln!("a text of {} tokens isn't written to the disk: too little RAM is free to hold {} MB meanwhile", tokens.len(), bytes / 1000000);
+            progress::tell(&format!("a text of {} tokens isn't written to the disk: too little RAM is free to hold {} MB meanwhile", tokens.len(), bytes / 1000000));
             return Wanted::No;
         }
         let held = shelf.held();

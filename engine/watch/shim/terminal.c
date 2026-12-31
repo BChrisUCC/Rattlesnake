@@ -1,4 +1,5 @@
-/* The terminal for the line editor of a chat: single keys while a line is written, the usual way at all other times, also after a signal or a crash. */
+/* The terminal: single keys while a line is written or a live view is open, rows that are drawn over, and the usual way at all other times, also after a
+ * signal or a crash. */
 #define _GNU_SOURCE
 #include "terminal.h"
 #include <errno.h>
@@ -13,18 +14,35 @@
 #include <unistd.h>
 
 static struct termios usual;
+/* `is_raw` is 1 if keys come one by one, and 2 if they only aren't shown. */
 static atomic_int is_raw, is_answering, stops, is_ready;
+/* What is on the screen that has to go: 1 for rows below the cursor, 2 for the second screen, 4 for colors. */
+static atomic_uint drawn, pauses;
 
 static void say(const char *text) {
     ssize_t done = write(2, text, strlen(text));
     (void)done;
 }
 
-void terminal_restore(void) {
-    if (!atomic_exchange(&is_raw, 0)) return;
+static void keys_usual(void) {
+    int was = atomic_exchange(&is_raw, 0);
+    if (!was) return;
     int error = errno;
-    say("\x1b[?2004l");
+    if (was == 1) say("\x1b[?2004l");
+    /* What was typed unseen shall not reach the shell. */
+    else tcflush(0, TCIFLUSH);
     tcsetattr(0, TCSANOW, &usual);
+    errno = error;
+}
+
+void terminal_restore(void) {
+    int error = errno;
+    unsigned own = atomic_exchange(&drawn, 0);
+    if (own & 4) say("\x1b[0m");
+    /* The cursor always stands before the live rows, so all after it can go. */
+    if (own & 1) say("\x1b[J\x1b[?2026l\x1b[?25h");
+    if (own & 2) say("\x1b[?2026l\x1b[?1049l\x1b[?25h");
+    keys_usual();
     errno = error;
 }
 
@@ -36,6 +54,30 @@ static void on_signal(int signal) {
     action.sa_handler = SIG_DFL;
     sigaction(signal, &action, 0);
     raise(signal);
+}
+
+/* Ctrl+Z: the terminal is the shell's until the program goes on, and then what was drawn has to be drawn again. */
+static void on_pause(int signal) {
+    int error = errno, was_raw = atomic_load(&is_raw);
+    unsigned own = atomic_load(&drawn);
+    terminal_restore();
+    struct sigaction action = {0}, mine;
+    action.sa_handler = SIG_DFL;
+    sigaction(signal, &action, &mine);
+    raise(signal);
+    sigset_t only;
+    sigemptyset(&only);
+    sigaddset(&only, signal);
+    /* Here it stops, and here it goes on. */
+    pthread_sigmask(SIG_UNBLOCK, &only, 0);
+    sigaction(signal, &mine, 0);
+    if (was_raw == 1) terminal_raw();
+    if (own & 2) {
+        say("\x1b[?1049h\x1b[?25l");
+        atomic_store(&drawn, 2);
+    }
+    atomic_fetch_add(&pauses, 1);
+    errno = error;
 }
 
 /* Once, before the first line. A signal that is ignored or that has a handler already keeps what it has. 1 if Linux refuses. */
@@ -51,8 +93,24 @@ uint32_t terminal_ready(void) {
         if (sigaction(all[i], 0, &old)) failed = 1;
         else if (!(old.sa_flags & SA_SIGINFO) && old.sa_handler == SIG_DFL) failed |= sigaction(all[i], &action, 0) != 0;
     }
+    action.sa_handler = on_pause;
+    action.sa_flags = SA_RESTART;
+    if (sigaction(SIGTSTP, 0, &old)) failed = 1;
+    else if (!(old.sa_flags & SA_SIGINFO) && old.sa_handler == SIG_DFL) failed |= sigaction(SIGTSTP, &action, 0) != 0;
     return failed;
 }
+
+/* Notes what is on the screen, see `drawn`. */
+uint32_t terminal_drawn(uint32_t what) {
+    atomic_store(&drawn, what);
+    return 0;
+}
+
+/* How often the program was stopped and went on. */
+uint32_t terminal_pauses(void) { return atomic_load(&pauses); }
+
+/* Stops the program as Ctrl+Z does, where keys come one by one. */
+uint32_t terminal_pause(void) { return raise(SIGTSTP) != 0; }
 
 /* Keys come one by one and aren't shown, Ctrl+C is a key, and a pasted text has marks around it. 1 if Linux refuses. */
 uint32_t terminal_raw(void) {
@@ -72,8 +130,25 @@ uint32_t terminal_raw(void) {
     return 0;
 }
 
+/* Whether the terminal is this program's and not that of a shell which runs it behind itself. */
+uint32_t terminal_front(void) { return tcgetpgrp(2) == getpgrp(); }
+
+/* Keys aren't shown, but keep their meaning, Ctrl+C too. Only in front, since Linux would stop the program otherwise. 1 if Linux refuses. */
+uint32_t terminal_quiet(void) {
+    if (atomic_load(&is_raw)) return 0;
+    if (tcgetpgrp(0) != getpgrp() || tcgetattr(0, &usual)) return 1;
+    struct termios own = usual;
+    own.c_lflag &= ~(tcflag_t)ECHO;
+    atomic_store(&is_raw, 2);
+    if (tcsetattr(0, TCSANOW, &own)) {
+        atomic_store(&is_raw, 0);
+        return 1;
+    }
+    return 0;
+}
+
 uint32_t terminal_usual(void) {
-    terminal_restore();
+    keys_usual();
     return 0;
 }
 

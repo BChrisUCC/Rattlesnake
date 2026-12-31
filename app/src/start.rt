@@ -34,7 +34,7 @@ pub fn located(word: &str, own: &Own, offers: bool) -> Result<(String, Option<&'
 
 /// Whether a flag stands alone, without a value after it.
 pub fn is_single(name: &str) -> bool {
-    matches!(name, "--raw" | "--chat" | "--serve" | "--show-plan" | "--no-warmup" | "--end-with-stdin" | "--close-thoughts" | "--note-repeats" | "--ignore-eos" | "-h" | "--help")
+    matches!(name, "--raw" | "--chat" | "--serve" | "--show-plan" | "--no-warmup" | "--end-with-stdin" | "--close-thoughts" | "--note-repeats" | "--ignore-eos" | "-h" | "--help" | "--json" | "--markdown")
 }
 
 /// What was typed after `run` or `serve`: the texts, and the flags with their values. The model comes first, also if it was given with `--model`.
@@ -60,13 +60,21 @@ pub fn parted(words: &[String]) -> (Vec<String>, Vec<String>) {
 /// `run MODEL ["question"] [flags]` and `serve MODEL [flags]`. The model's best settings come first, so that a flag of the user wins.
 #[unconfined]
 pub fn start(words: &[String]) -> Result<Start, String> {
-    let serves = words[0] == "serve";
-    let (plain, mut own) = parted(words);
+    let (serves, is_bench) = (words[0] == "serve", words[0] == "bench");
+    let (mut plain, mut own) = parted(words);
+    // How `bench` reports. These flags aren't the engine's.
+    let mut form = "table";
+    if is_bench {
+        for name in ["json", "markdown"] { if let Some(at) = own.iter().position(|own| own.strip_prefix("--") == Some(name)) { own.remove(at); form = name; } }
+        if plain.len() != 1 { return Err(String::from("`bench` takes one model, and flags as `run` does: bench qwen4. Also --json or --markdown")); }
+    }
     let has = |name: &str| own.iter().any(|own| own == name);
     if has("-m") || has("--model") { return Err(String::from("--model needs one model: its name, or the path of a file")); }
     if has("--models") { return Err(format!("`{}` doesn't take --models. `{0} --model FILE` is for one model, and `{1} --models FILE` for several", words[0], crate::own_name())); }
     let settings = config::read()?;
     if plain.is_empty() && serves { return all(own, &settings); }
+    // In a terminal, the model is taken from a list.
+    if plain.is_empty() && words.len() == 1 && watch::terminal::is_report() && crate::pick::is_possible() { plain.push(crate::pull::choose(&settings)?.swap_remove(1)); }
     if plain.is_empty() { return Err(format!("`{}` needs a model: {} qwen4, or the path of a file. `list` shows the models", words[0], words[0])); }
     let (path, known) = located(&plain[0], &settings, true)?;
     let mut flags = vec![String::from("-m"), path.clone()];
@@ -80,7 +88,9 @@ pub fn start(words: &[String]) -> Result<Start, String> {
         if serves { flags.extend([String::from("--alias"), if config::own_model(&settings, &plain[0]).is_some() { plain[0].clone() } else { String::from(known.name) }]); }
     }
     let question = plain[1..].join(" ");
-    if serves {
+    if is_bench {
+        flags.extend([String::from("--bench"), format!("{}{form}", crate::bench::AUTO)]);
+    } else if serves {
         if !question.is_empty() { return Err(format!("`serve` takes one model and flags, not also \"{question}\"")); }
         flags.push(String::from("--serve"));
         if !own.iter().chain(&flags).any(|own| own == "--log-file") { flags.extend([String::from("--log-file"), String::from("auto")]); }
@@ -137,7 +147,7 @@ fn all(own: Vec<String>, settings: &Own) -> Result<Start, String> {
 #[unconfined]
 pub fn tell(words: &[String]) -> Result<String, String> {
     match words {
-        [first] if first == "list" || first == "ls" => Ok(list(&places(&config::read()?))),
+        [first] if first == "list" || first == "ls" => { let places = places(&config::read()?); Ok(if watch::terminal::is_report() { crate::report::text(&crate::report::list(&places)) } else { list(&places) }) }
         [first] if first == "version" => Ok(crate::version()),
         [first, model] if first == "info" || first == "show" => {
             let (path, known) = located(model, &config::read()?, false)?;

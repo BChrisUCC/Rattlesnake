@@ -1,0 +1,68 @@
+#![dialect(Rust)]
+//! Tables, and lines of which the least important parts go first if the window is narrow.
+
+use crate::{Line, Paint};
+
+/// A column: its name, whether it is aligned to the right, and how early it is left out. A column with 0 always stays.
+#[derive(Clone, Copy, Debug)]
+pub struct Head {
+    pub name: &'static str,
+    pub is_right: bool,
+    pub leaves: u8,
+}
+
+impl Head {
+    pub fn left(name: &'static str, leaves: u8) -> Head { Head { name, is_right: false, leaves } }
+    pub fn right(name: &'static str, leaves: u8) -> Head { Head { name, is_right: true, leaves } }
+}
+
+/// Rows of cells below their heads.
+pub struct Table {
+    pub heads: Vec<Head>,
+    pub rows: Vec<Vec<Line>>,
+}
+
+impl Table {
+    pub fn new(heads: &[Head]) -> Table { Table { heads: heads.to_vec(), rows: Vec::new() } }
+
+    /// The lines, each at most so many columns wide.
+    pub fn lines(&self, columns: usize) -> Vec<Line> {
+        let wides: Vec<usize> = self.heads.iter().enumerate().map(|(at, head)| self.rows.iter().filter_map(|row| row.get(at)).map(|own| own.wide()).max().unwrap_or(0).max(crate::wide(head.name))).collect();
+        let mut stays: Vec<usize> = (0..self.heads.len()).collect();
+        while stays.iter().map(|&at| wides[at] + 2).sum::<usize>() > columns + 2 {
+            let Some(place) = (0..stays.len()).max_by_key(|&own| self.heads[stays[own]].leaves).filter(|&own| self.heads[stays[own]].leaves > 0) else { break };
+            stays.remove(place);
+        }
+        let row = |cell: &dyn Fn(usize) -> Line| {
+            let mut out = Line::new();
+            for (number, &at) in stays.iter().enumerate() {
+                let (own, is_last) = (cell(at), number + 1 == stays.len());
+                let missing = wides[at].saturating_sub(own.wide());
+                if number > 0 { out.push(Paint::Plain, "  "); }
+                if self.heads[at].is_right { out.push(Paint::Plain, &" ".repeat(missing)); }
+                out.add(&own);
+                if !self.heads[at].is_right && !is_last { out.push(Paint::Plain, &" ".repeat(missing)); }
+            }
+            out.cut(columns)
+        };
+        let mut out = Vec::new();
+        if self.heads.iter().any(|own| !own.name.is_empty()) { out.push(row(&|at| Line::of(Paint::Pale, self.heads[at].name))); }
+        out.extend(self.rows.iter().map(|cells| row(&|at| cells.get(at).cloned().unwrap_or_default())));
+        out
+    }
+}
+
+/// The parts beside each other with three spaces between them. While they don't fit, the one with the highest number is left out, and one with 0 stays.
+pub fn fitted(parts: &[(u8, Line)], columns: usize) -> Line {
+    let mut stays: Vec<&(u8, Line)> = parts.iter().filter(|own| !own.1.is_empty()).collect();
+    while stays.iter().map(|own| own.1.wide() + 3).sum::<usize>() > columns + 3 {
+        let Some(at) = (0..stays.len()).max_by_key(|&at| stays[at].0).filter(|&at| stays[at].0 > 0) else { break };
+        stays.remove(at);
+    }
+    let mut out = Line::new();
+    for (number, own) in stays.iter().enumerate() {
+        if number > 0 { out.push(Paint::Plain, "   "); }
+        out.add(&own.1);
+    }
+    out.cut(columns)
+}

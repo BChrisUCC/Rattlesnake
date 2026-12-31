@@ -34,9 +34,9 @@ All settled as recommended (owner, 2026-12-27).
 | 1.3 **done** | `/help`, `/retry`, `/think LEVEL`, `/set temp 0.7`, `/system TEXT`, `/stats`, Tab for commands and file names | `/new`, `/back`, `/image`, `/quit`. An unknown command goes to the model as text | 5 | small | R |
 | 1.4 **done** | `/file PATH` puts a text file into the message | Only `-f` at the start | 4 | small | R |
 | 1.5 **done** | Pictures also in `chat` with a running server | "pictures only go with --chat" | 3 | small | R |
-| 1.6 | `/save NAME`, `/load NAME`, `/chats`, `/export FILE.md` | Only the server keeps chats, for clients | 4 | medium | U |
-| 1.7 | Bold text, lists, tables and coloured code | Plain text. Ollama and llama.cpp print it plain too | 4 | medium: text comes in pieces | U |
-| 1.8 | `/copy` for the last answer or its code, `/edit` for an own editor | None | 2 | small | U |
+| 1.6 **done** | `/save NAME`, `/load NAME`, `/chats`, `/export FILE.md` | Only the server keeps chats, for clients | 4 | medium | U |
+| 1.7 **done** | Bold text, lists, tables and coloured code | Plain text. Ollama and llama.cpp print it plain too | 4 | medium: text comes in pieces | U |
+| 1.8 **done** | `/copy` for the last answer or its code, `/edit` for an own editor | None | 2 | small | U |
 
 ### 2. Loading, numbers and reports
 | # | What you get | Today | Use | Size | When |
@@ -44,9 +44,9 @@ All settled as recommended (owner, 2026-12-27).
 | 2.1 **done** | **Loading screen**: what is read, how far, where the model goes | Silent until it is loaded, then a table in bytes with up to 11 digits | 5 | medium: each of the three models has to tell how far it is | R |
 | 2.2 **done** | **"Why was that slow?"** in one line of words | The facts exist: waited, read again, room for experts, swap | 5 | small to medium | R |
 | 2.3 **done** | `status`: model, address, memory on cards and in RAM, chats, speed now | `/numbers` has it all, no command shows it | 4 | small | R (is 2.4 in the release plan) |
-| 2.4 | `top`: the same live, with curves, in the terminal | Only the page in the browser | 3 | small to medium | U |
+| 2.4 **done** | `top`: the same live, with curves, in the terminal | Only the page in the browser | 3 | small to medium | U |
 | 2.5 **done** | `stats`: today, week, all time, by model, records, time saved by known text | 5 minutes of history, lost at the end | 5 | medium | R |
-| 2.6 | `bench MODEL`: three text lengths, three runs, and a comparison with the last time | `--bench` needs files with token numbers. `tools/report.sh` does it for the owner | 4 | medium | U |
+| 2.6 **done** | `bench MODEL`: three text lengths, three runs, and a comparison with the last time | `--bench` needs files with token numbers. `tools/report.sh` does it for the owner | 4 | medium | U |
 | 2.7 **done** | **Energy**: watt-hours for each answer, tokens for each watt-hour, costs if a price is set | The cards' power is asked each second while the page is open, else every 10 | 3 | small. Only the cards: Linux usually lets only root read the processor's | R |
 | 2.8 | A sound or message when an answer took over 30 s | None | 2 | small | U |
 

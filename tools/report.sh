@@ -96,6 +96,19 @@ def texts_of(name):
     return lines
 
 
+def follow(name, path, count, over):
+    """A line for each answer that is finished, with the time left by those so far. Nothing is written while one is measured."""
+    done, begun, order = 0, None, ['first, not counted'] + [f'{size} tokens, run {run} of {RUNS}' for size in SIZES for run in range(1, RUNS + 1)]
+    while not over.wait(1):
+        try: told = open(path).read()
+        except OSError: continue
+        if begun is None and 'loaded in' in told: begun = time.time(); print(f'  {name} is loaded', flush=True)
+        now = len(re.findall(r'^read \d+ tokens at', told, re.M))
+        if begun is None or now <= done: continue
+        done = now; left = (time.time() - begun) / done * (count - done)
+        print(f'  answer {done} of {count} ({order[min(done, count) - 1]}) is done' + (f', about {left:.0f} s left' if done < count else ''), flush=True)
+
+
 def measure(name, stamp):
     free_cards()
     lines = texts_of(name)
@@ -106,7 +119,10 @@ def measure(name, stamp):
     options = script_of(name)[0]
     print(f'{name}: {len(runs)} answers of {tokens} tokens, {" ".join(options)}', flush=True)
     log = f'logs/speed/{name}-{label}-{stamp}'
+    over = threading.Event()
+    if sys.stdout.isatty(): threading.Thread(target=follow, args=(name, log + '.err', len(runs), over), daemon=True).start()
     result = subprocess.run(['tools/speed.sh', name, f'{label}-{stamp}', *options], env=dict(os.environ, IDS=ids, TOKENS=tokens, BIN=program), capture_output=True, text=True)
+    over.set()
     told = open(log + '.err').read() if os.path.exists(log + '.err') else result.stdout + result.stderr
     loaded = re.search(r'loaded in ([\d.]+) s', told)
     pattern = r'^read (\d+) tokens at ([\d.]+)/s, \d+ more were known, first token after ([\d.]+) s, wrote \d+ at ([\d.]+)/s'
