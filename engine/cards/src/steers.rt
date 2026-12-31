@@ -38,6 +38,12 @@ impl Pushes {
         Ok(())
     }
 
+    /// Takes those of the file `number` in place of what it had.
+    fn renew(&mut self, number: usize, own: Pushes) {
+        self.0.retain(|push| push.file != number);
+        self.0.extend(own.0);
+    }
+
     fn set(&mut self, strengths: &[f32]) {
         for push in &mut self.0 { push.strength = strengths.get(push.file).copied().unwrap_or(0.0); }
     }
@@ -56,10 +62,18 @@ impl Steers {
     pub fn set(&mut self, strengths: &[f32]) {
         for own in [&mut self.mixer, &mut self.ffn, &mut self.state] { own.set(strengths); }
     }
+
+    /// The file `number` has these directions now.
+    pub fn renew(&mut self, number: usize, own: Steers) {
+        self.mixer.renew(number, own.mixer);
+        self.ffn.renew(number, own.ffn);
+        self.state.renew(number, own.state);
+    }
 }
 
 /// Puts the directions of the blocks for which `device_of` names a card on it. All are off at first.
-pub fn put_on_cards(files: &[Arc<Directions>], blocks: usize, device_of: impl Fn(usize) -> Option<i32>) -> Result<Vec<Steers>, CardError> {
+/// The first file has the number `from`.
+pub fn put_on_cards(files: &[Arc<Directions>], from: usize, blocks: usize, device_of: impl Fn(usize) -> Option<i32>) -> Result<Vec<Steers>, CardError> {
     let mut made: Vec<Steers> = (0..blocks).map(|_| Steers::default()).collect();
     let mut devices: Vec<i32> = (0..blocks).filter_map(|block| device_of(block)).collect();
     devices.sort();
@@ -75,7 +89,7 @@ pub fn put_on_cards(files: &[Arc<Directions>], blocks: usize, device_of: impl Fn
             if !room.write(first * 4, &bytes_of(&own.vector))? { return Err(CardError::Place("directions")); }
             let block = &mut made[own.block];
             let place = match own.at { At::Mixer => &mut block.mixer, At::Ffn => &mut block.ffn, At::State => &mut block.state };
-            place.0.push(Push { room: room.clone(), first, how: own.how, factor: own.factor, file, strength: 0.0 });
+            place.0.push(Push { room: room.clone(), first, how: own.how, factor: own.factor, file: from + file, strength: 0.0 });
             first += own.vector.len() as u64;
         }
     }
@@ -87,4 +101,9 @@ pub fn act_on(files: &[Arc<Directions>], strengths: &[f32], block: usize, at: At
     for (file, strength) in files.iter().zip(strengths) {
         for own in file.all.iter().filter(|own| own.block == block && own.at == at) { steer::act(own.how, strength * own.factor, &own.vector, y); }
     }
+}
+
+/// The same for directions that came while the model ran, each with its number.
+pub fn act_learned(files: &[(usize, Arc<Directions>)], strengths: &[f32], block: usize, at: At, y: &mut [f32]) {
+    for (number, file) in files { act_on(std::slice::from_ref(file), &[strengths.get(*number).copied().unwrap_or(0.0)], block, at, y); }
 }

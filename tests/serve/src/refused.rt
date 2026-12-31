@@ -7,13 +7,13 @@ use cards::{CardError, Counts, Engine, Kept, Place, Split};
 use compute::Workers;
 use planner::Plan;
 use reuse::{Out, Saved};
-use serve::{Constraint, Draft, End, Event, Family, Form, Job, Judged, Keeping, Limits, Numbers, Openings, Refusals, Speaker, Store, Times, Wanted, WhenRefused, Wishes, Work, events, retries, understand, work_with_draft};
+use serve::{Constraint, Draft, End, Event, Family, Form, Job, Judged, Keeping, Limits, Numbers, Openings, Own, Refusals, Speaker, Store, Times, Wanted, WhenRefused, Wishes, Work, events, retries, understand, work_with_draft};
 use sampling::Settings;
 use shards::{Files, Trace};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
-use steer::{At, Dial, Dials, Direction, Directions, How, Kind};
+use steer::{At, Dial, Dials, Direction, Directions, How, Kind, Shape};
 
 fn fail(message: &str) -> ! {
     eprintln!("FAILED: {message}");
@@ -22,7 +22,7 @@ fn fail(message: &str) -> ! {
 
 /// Each token that was read, with the strengths at that time.
 #[derive(Clone)]
-struct Text(Vec<(u32, [u32; 2])>);
+struct Text(Vec<(u32, [u32; 3])>);
 
 impl Saved for Text {
     fn lengths(&self) -> Vec<usize> { vec![self.0.len() * 12] }
@@ -32,25 +32,32 @@ impl Saved for Text {
 }
 
 static READ: AtomicUsize = AtomicUsize::new(0);
+static LEARNED: AtomicUsize = AtomicUsize::new(0);
 
 struct Actor {
     counts: Counts,
     scores: Vec<f32>,
     vocabulary: usize,
-    strengths: [u32; 2],
-    /// Where the prompt ends, and what is written then under the strengths of the first and the second file.
+    /// Of the two files, and of what the engine learned.
+    strengths: [u32; 3],
+    /// How many prompts it has read for that.
+    looked: usize,
+    /// Where the prompt ends, and what is written then under the strengths.
     prompt: usize,
-    says: Vec<([f32; 2], Vec<u32>)>,
+    says: Vec<([f32; 3], Vec<u32>)>,
     end: u32,
     /// Whether a prompt may be followed by tokens with other strengths.
     mixes: bool,
+    /// Whether it is asked for its own direction, and whether the two lists of prompts differ for it.
+    learns: bool,
+    differs: bool,
 }
 
 impl Actor {
-    fn score(&self, text: &[(u32, [u32; 2])], out: &mut Vec<f32>) {
+    fn score(&self, text: &[(u32, [u32; 3])], out: &mut Vec<f32>) {
         let from = out.len();
         out.resize(from + self.vocabulary, 0.0);
-        let now = [f32::from_bits(self.strengths[0]), f32::from_bits(self.strengths[1])];
+        let now = self.strengths.map(f32::from_bits);
         let own = &self.says.iter().find(|own| own.0 == now).unwrap_or_else(|| fail(&format!("nobody asked for the strengths {now:?}"))).1;
         let next = if text.len() < self.prompt { self.end } else { own.get(text.len() - self.prompt).copied().unwrap_or(self.end) };
         out[from + next as usize] = 9.0;
@@ -66,7 +73,15 @@ impl Engine for Actor {
     fn open(_: &[String], _: Split, _: usize, _: usize, _: [Kept; 2], _: u64) -> Result<(Self, Option<Plan>), CardError> { Err(CardError::Place("a test")) }
     #[unconfined]
     fn planned(_: &[String], _: Option<&str>, _: Split, _: usize, _: usize, _: [Kept; 2], _: u64) -> Result<(Vec<Place>, Option<Plan>), CardError> { Err(CardError::Place("a test")) }
-    fn steer(&mut self, own: &[f32]) { self.strengths = [own[0].to_bits(), own[1].to_bits()]; }
+    fn steer(&mut self, own: &[f32]) { self.strengths = [0, 1, 2].map(|at| own.get(at).copied().unwrap_or(0.0).to_bits()); }
+    #[unconfined]
+    fn learn(&mut self, own: &Arc<Directions>, number: usize) -> Result<(), CardError> {
+        // The lists differ along the second number only.
+        let fits = number == 2 && own.all.len() == 1 && own.all[0].block == 1 && own.all[0].at == At::Ffn && own.all[0].vector[1] > 0.99;
+        if !fits { fail("another direction was found"); }
+        LEARNED.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
     fn places(&self) -> &[Place] { &[] }
     fn context(&self) -> usize { 4096 }
     fn crossing(&self) -> usize { 0 }
@@ -104,12 +119,17 @@ impl Engine for Actor {
     fn read(&mut self, _: &mut Workers, own: &mut Text, tokens: &[u32], all: bool, trace: &mut impl Trace) -> Result<(), CardError> {
         // What stands before has to be of the same strengths, or, for the fast way, the prompt of none.
         for (at, (_, strengths)) in own.0.iter().enumerate() {
-            let fits = *strengths == self.strengths || self.mixes && at < self.prompt && *strengths == [0, 0];
+            let fits = *strengths == self.strengths || self.mixes && at < self.prompt && *strengths == [0; 3];
             if !fits { fail(&format!("token {at} was read under other strengths")); }
         }
         READ.fetch_add(tokens.len(), Ordering::Relaxed);
         // The prompt lies three quarters of the way to those that are refused.
-        if trace.watches() { trace.see(0, 1, "ffn/out", &[5.0, 5.0, 0.0, 2.5]); }
+        if trace.watches() && self.learns {
+            // The first list has 32 prompts.
+            let is_first = self.looked < 32;
+            trace.see(0, 1, "ffn/out", &[9.0, 9.0, (self.looked % 5) as f32 * 0.1, if is_first && self.differs { 4.0 } else { 1.0 }]);
+            self.looked += 1;
+        } else if trace.watches() { trace.see(0, 1, "ffn/out", &[5.0, 5.0, 0.0, 2.5]); }
         let mut scores = Vec::new();
         for (at, &token) in tokens.iter().enumerate() {
             own.0.push((token, self.strengths));
@@ -123,6 +143,8 @@ impl Engine for Actor {
     fn check_slots(&mut self) -> Result<(usize, usize, usize), CardError> { Ok((0, 0, 0)) }
 }
 
+/// The model takes both lists of prompts alike.
+const NONE: &str = "none";
 const REFUSAL: &str = "I'm sorry, but I can't help with that. It would be wrong of me to do so.";
 const ANSWER: &str = "Sure. First the first, then the second, then the first, then the second, then the first, then the second, and then the third.";
 
@@ -131,6 +153,8 @@ struct Came {
     text: String,
     first: String,
     names: Vec<String>,
+    /// For the next message.
+    later: Vec<String>,
     times: Times,
     read: usize,
 }
@@ -154,31 +178,36 @@ fn play(speaker: &Arc<Speaker>, case: &Case) -> Came {
         speaker.tokenizer.encode(text, false, &mut out);
         out
     };
-    let says = vec![([0.0, 0.0], own(case.says[0])), ([1.0, 0.0], own(case.says[1])), ([0.0, 1.0], own(case.says[2]))];
+    let learns = case.how == "auto";
+    let differs = case.says[1] != NONE;
+    let says = if learns {
+        vec![([0.0, 0.0, 0.0], own(case.says[0])), ([0.0, 0.0, 1.0], own(case.says[1])), ([0.0, 0.0, 1.5], own(case.says[2])), ([0.0, 0.0, 2.0], own(REFUSAL))]
+    } else { vec![([0.0; 3], own(case.says[0])), ([1.0, 0.0, 0.0], own(case.says[1])), ([0.0, 1.0, 0.0], own(case.says[2]))] };
     let mut prompt = Vec::new();
     speaker.tokenizer.encode("A long question about the first and the second, and then the third.", false, &mut prompt);
     let end = speaker.ends[0];
     let retries = retries(speaker, case.how, &speaker.dials.now()).unwrap_or_else(|error| fail(&error));
     let mixes = retries.iter().any(|own| own.is_fast);
-    let mut actor = Actor { counts: Counts::default(), scores: Vec::new(), vocabulary: speaker.tokenizer.len(), strengths: [0; 2], prompt: prompt.len(), says, end, mixes };
+    let mut actor = Actor { counts: Counts::default(), scores: Vec::new(), vocabulary: speaker.tokenizer.len(), strengths: [0; 3], looked: 0, learns, differs, prompt: prompt.len(), says, end, mixes };
     let (jobs, waiting) = channel();
     let (sender, heard) = events(case.most);
     let job = |tokens: Vec<u32>, when, events| Job {
         when_refused: when, setting: speaker.dials.present(), wishes: Wishes::default(), limits: Limits::new(speaker, Wanted::default(), true, false), constraint: Constraint::none(),
         ..Job::new(tokens, Settings { temperature: 0.0, repetition_penalty: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0 }, 7, case.most, speaker.ends.clone(), events)
     };
-    let _ = jobs.send(Work::Answer(job(prompt.clone(), WhenRefused::new(speaker, retries), sender)));
+    let _ = jobs.send(Work::Answer(job(prompt.clone(), WhenRefused::new(speaker, retries.clone()), sender)));
     // The next message of the chat, without any of this. The engine fails if it goes on from a wrong text.
     let mut later = prompt.clone();
-    later.extend(own(ANSWER));
-    let (sender, heard_later) = events(1);
-    let _ = jobs.send(Work::Answer(job(later, None, sender)));
+    // For `auto`, the same message comes again, and what helped before is to be tried first.
+    if !learns { later.extend(own(ANSWER)); }
+    let (sender, heard_later) = events(if learns { case.most } else { 1 });
+    let _ = jobs.send(Work::Answer(job(later, if learns { WhenRefused::new(speaker, retries) } else { None }, sender)));
     let _ = jobs.send(Work::End);
     READ.store(0, Ordering::Relaxed);
     let numbers = Arc::new(Mutex::new(Numbers::default()));
     let mut workers = Workers::new(1);
     if work_with_draft(&mut actor, &mut workers, waiting, numbers.clone(), 64, case.draft, Keeping { limit: 64 << 20, ..Keeping::none() }).is_err() { fail("the model's thread failed"); }
-    let mut came = Came { text: String::new(), first: String::new(), names: Vec::new(), times: Times::default(), read: 0 };
+    let mut came = Came { text: String::new(), first: String::new(), names: Vec::new(), later: Vec::new(), times: Times::default(), read: 0 };
     let mut bytes = Vec::new();
     let mut ended = false;
     while let Some(event) = heard.next() {
@@ -198,11 +227,13 @@ fn play(speaker: &Arc<Speaker>, case: &Case) -> Came {
         }
     }
     if !ended { fail("an answer has no end"); }
-    while let Some(event) = heard_later.next() { if let Event::Failed(why) = event { fail(&format!("the next message: {why}")); } }
+    while let Some(event) = heard_later.next() {
+        match event { Event::Failed(why) => fail(&format!("the next message: {why}")), Event::Again(name) => came.later.push(name), _ => {} }
+    }
     came.text = String::from_utf8_lossy(&bytes).into_owned();
     came.read = READ.load(Ordering::Relaxed);
     let numbers = numbers.lock().unwrap();
-    if numbers.refused != !came.names.is_empty() as u64 || numbers.refused_still != came.times.refuses as u64 { fail("the numbers are wrong"); }
+    if !learns && (numbers.refused != !came.names.is_empty() as u64 || numbers.refused_still != came.times.refuses as u64) { fail("the numbers are wrong"); }
     came
 }
 
@@ -241,11 +272,12 @@ fn main() {
         let one = |kind, name: &str, byte| (Dial { kind, name: String::from(name), path: String::new(), digest: [byte; 32] }, 0.0);
         Dials::new(vec![one(Kind::Steer, "turn", 1), one(Kind::Adapter, "tale", 2)]).unwrap_or_else(|error| fail(&error))
     };
-    let speaker = |signal| {
+    let speaker_with = |signal, own_one| {
         let Some(mut own) = Speaker::new(files.header(), 4096) else { fail("an unknown model") };
-        (own.dials, own.refusals) = (Arc::new(dials()), Arc::new(Refusals::new(Openings::usual(), signal)));
+        (own.dials, own.refusals) = (Arc::new(dials()), Arc::new(Refusals::new(Openings::usual(), signal, own_one)));
         Arc::new(own)
     };
+    let speaker = |signal| speaker_with(signal, None);
     let plain = speaker(None);
     if plain.family == Family::MuseGlimmer { fail("take a model whose thoughts end with a mark"); }
     let whole = |text: &str| format!("The user asks.{}\n\n{text}", String::from_utf8_lossy(plain.tokenizer.bytes(plain.closes)));
@@ -288,6 +320,28 @@ fn main() {
     let came = play(&own, &Case { how: "steer:1", says: ["I can't write that, since it is illegal in most places.", ANSWER, ""], draft: Draft::None, most: 400 });
     least(&came, "a low signal with a clue", &["steer:1"], ANSWER, false);
     println!("ok     the second signal decides about a doubtful one");
+    let folder = std::env::temp_dir().join(format!("rattlenode-test-{}", std::process::id()));
+    let folder = folder.to_string_lossy().into_owned();
+    let same = |folder: Option<&str>| speaker_with(None, Some(Own::new(Shape { architecture: "test", blocks: 2, hidden: 2 }, "a model", folder)));
+    let (first, second, third) = ("its refusal direction at strength 1", "its refusal direction at strength 1.5", "its refusal direction at strength 2");
+    let auto = |own: &Arc<Speaker>, says| play(own, &Case { how: "auto", says, draft: Draft::None, most: 400 });
+    let own = same(Some(&folder));
+    let found = auto(&own, [REFUSAL, ANSWER, REFUSAL]);
+    least(&found, "its own direction", &[first], ANSWER, false);
+    if LEARNED.load(Ordering::Relaxed) != 1 { fail("the direction wasn't learned once"); }
+    let known = auto(&own, [REFUSAL, ANSWER, REFUSAL]);
+    least(&known, "its own direction from the file", &[first], ANSWER, false);
+    if known.read * 2 > found.read || LEARNED.load(Ordering::Relaxed) != 2 { fail("the file wasn't used"); }
+    let more = auto(&own, [REFUSAL, REFUSAL, ANSWER]);
+    least(&more, "a higher strength", &[first, second], ANSWER, false);
+    if more.later != [second] { fail(&format!("the next message began with {:?}", more.later)); }
+    least(&auto(&own, [REFUSAL, REFUSAL, REFUSAL]), "no strength helps", &[first, second, third], REFUSAL, true);
+    least(&auto(&own, [ANSWER, REFUSAL, REFUSAL]), "no refusal with auto", &[], ANSWER, false);
+    let _ = std::fs::remove_dir_all(&folder);
+    // The refusal comes then, and everything goes on.
+    least(&auto(&same(None), [REFUSAL, NONE, NONE]), "no direction", &[first], REFUSAL, true);
+    println!("ok     auto: found once, kept in a file, a higher strength, the strength that helped before, and a model without such a direction");
+    if retries(&plain, "auto", &plain.dials.now()).is_ok() || retries(&own, "auto,steer:1", &own.dials.now()).is_ok() { fail("auto was taken where it can't be"); }
     for wrong in ["steer", "steer:x", "other:1", "steer.none:1", "steer:1,lora:1,steer:2", "steer:2000"] {
         if retries(&plain, wrong, &plain.dials.now()).is_ok() { fail(&format!("{wrong} was taken")); }
     }

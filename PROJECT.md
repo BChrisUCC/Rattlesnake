@@ -155,6 +155,7 @@ Muse Glimmer (`UD-Q4_K_XL`, measured with `--ctx-size 32768`, `batch=512`) lies 
 | Pictures: reading PNG and JPEG and resizing, and the model's picture part | `pictures`, `sight` |
 | Directions that are weakened, removed or reversed while a model runs, LoRA adapters, and how much each counts | `steer` |
 | Noticing that an answer refuses, and writing it again with other strengths | `serve` (`refusals.rt`, and the tries in `run.rt`) |
+| The model's own direction of refusing, found while it runs | `serve` (`own.rt` and its two lists, `learn` in `run.rt`), `directions` (`single.rt`), and `Engine::learn` in `cards` |
 | Finding such directions by comparing a changed model with the normal one | `directions` |
 | Texts as vectors and ranking of documents, with models of their own | `embed` |
 | Chat templates from a model's file or an own file (`--chat-template`) | `template` |

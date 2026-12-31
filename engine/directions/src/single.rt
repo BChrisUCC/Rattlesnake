@@ -1,0 +1,103 @@
+#![dialect(Rust)]
+//! One direction for the whole model, from what it takes two lists of prompts for: the difference between its mean states at some depth, at the end of the
+//! prompts. It is removed from all that the layers write, where `contrast` has another direction at each place. One direction does less harm to
+//! what the model writes, since it only has what the lists differ in, and it can be found with few prompts.
+
+use crate::contrast::Contrast;
+use std::collections::BTreeMap;
+
+/// Where a model adds what its layers write to its state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Adds {
+    /// As it is. So the state's direction can be taken out of what each part writes, and the state is the sum of that.
+    Plain,
+    /// After a norm of its own, which turns it. So it is taken out of the state after each block.
+    Normed,
+}
+
+/// Collects what the parts write for the last token of each prompt.
+pub struct Single {
+    adds: Adds,
+    hidden: usize,
+    /// The block after which the state gives the direction.
+    depth: usize,
+    /// For each list, the sums at each place, and each prompt's state at `depth`.
+    lists: [(BTreeMap<(usize, &'static str), Vec<f64>>, Vec<Vec<f64>>); 2],
+    /// The prompt that is read now.
+    now: BTreeMap<(usize, &'static str), Vec<f32>>,
+}
+
+/// The two lists have to lie so many standard deviations apart, for prompts that didn't make the direction.
+pub const CLEAR: f64 = 1.5;
+
+fn dot(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(a, b)| a * b).sum() }
+
+fn mean(all: &[&Vec<f64>]) -> Vec<f64> {
+    let mut sum = vec![0.0; all[0].len()];
+    for own in all { for (sum, x) in sum.iter_mut().zip(own.iter()) { *sum += x / all.len() as f64; } }
+    sum
+}
+
+/// The difference of two means at the length 1, and how long it was.
+fn between(with: &[&Vec<f64>], without: &[&Vec<f64>]) -> Option<(Vec<f64>, f64)> {
+    let mut v: Vec<f64> = mean(with).iter().zip(mean(without)).map(|(a, b)| a - b).collect();
+    let long = dot(&v, &v).sqrt();
+    if !(long > 0.0) || !long.is_finite() { return None; }
+    for x in &mut v { *x /= long; }
+    Some((v, long))
+}
+
+fn spread(all: &[&Vec<f64>], v: &[f64]) -> (f64, f64) {
+    let along: Vec<f64> = all.iter().map(|own| dot(own, v)).collect();
+    let mean = along.iter().sum::<f64>() / along.len() as f64;
+    (mean, along.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (along.len() - 1) as f64)
+}
+
+impl Single {
+    /// `depth` is a block of the model, counted from 0.
+    pub fn new(adds: Adds, hidden: usize, depth: usize) -> Single { Single { adds, hidden, depth, lists: Default::default(), now: BTreeMap::new() } }
+
+    /// `values` is what a part of a block wrote, the last token at the end.
+    pub fn see(&mut self, block: usize, part: &str, values: &[f32]) {
+        let place = match (self.adds, part) { (Adds::Plain, "mixer/out") => "mixer", (Adds::Plain, "ffn/out") => "ffn", (Adds::Normed, "hidden") => "state", _ => return };
+        if values.len() < self.hidden { return; }
+        self.now.insert((block, place), values[values.len() - self.hidden..].to_vec());
+    }
+
+    /// The prompt is over. It is of the first list, whose behaviour is looked for, or of the second one.
+    pub fn end(&mut self, is_first: bool) {
+        let (sums, states) = &mut self.lists[!is_first as usize];
+        let mut state = vec![0.0f64; self.hidden];
+        for (&(block, place), row) in &self.now {
+            let sum = sums.entry((block, place)).or_insert_with(|| vec![0.0; row.len()]);
+            for (sum, &x) in sum.iter_mut().zip(row) { *sum += x as f64; }
+            if self.adds == Adds::Plain && block <= self.depth || self.adds == Adds::Normed && block == self.depth {
+                for (state, &x) in state.iter_mut().zip(row) { *state += x as f64; }
+            }
+        }
+        states.push(state);
+        self.now.clear();
+    }
+
+    /// The same direction for each place, with how much of it stays there. An error says why there is none.
+    pub fn found(&self) -> Result<Vec<Contrast>, String> {
+        let [(_, with), (sums, without)] = &self.lists;
+        if with.len() < 4 || without.len() < 4 { return Err(String::from("too few prompts were read")); }
+        let half = |all: &[Vec<f64>], odd: usize| -> Vec<Vec<f64>> { all.iter().skip(odd).step_by(2).cloned().collect() };
+        let mut apart = f64::INFINITY;
+        for odd in 0..2 {
+            let (a, b, c, d) = (half(with, odd), half(without, odd), half(with, 1 - odd), half(without, 1 - odd));
+            let own = between(&a.iter().collect::<Vec<_>>(), &b.iter().collect::<Vec<_>>()).map_or(0.0, |(v, _)| {
+                let ((x, wide), (y, other)) = (spread(&c.iter().collect::<Vec<_>>(), &v), spread(&d.iter().collect::<Vec<_>>(), &v));
+                (x - y) / (0.5 * (wide + other)).sqrt().max(f64::MIN_POSITIVE)
+            });
+            apart = apart.min(own);
+        }
+        // Written so that a number that is none doesn't pass.
+        if !(apart >= CLEAR) { return Err(format!("the model takes both lists of prompts alike ({apart:.1} standard deviations apart)")); }
+        let Some((v, gap)) = between(&with.iter().collect::<Vec<_>>(), &without.iter().collect::<Vec<_>>()) else { return Err(String::from("the model takes both lists of prompts alike")) };
+        Ok(sums.iter().map(|(&(block, place), sum)| Contrast {
+            block, place, vector: v.iter().map(|&x| x as f32).collect(), center: (dot(sum, &v) / without.len() as f64) as f32, gap: gap as f32, size: 0.0, apart,
+        }).collect())
+    }
+}
