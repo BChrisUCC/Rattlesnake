@@ -141,7 +141,7 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 - Other programs on this computer use the cards and much RAM too, such as `llama-server`. Look before each test.
 
 ## Next step (2026-12-30)
-**Terminal work, in local `main` since 2026-12-30, not pushed** (branch `terminal-2026-12-30`): progress bars, reports with charts, `top`, `bench MODEL`, saved chats and a live terminal of the server are built and pass all checks without a model. All but the last also ran with all three models, and Qwen4 writes as fast as before. Open: the live terminal of the server with a real model. Details in the last entry of the log.
+**Terminal work, in local `main` since 2026-12-30, not pushed** (branch `terminal-2026-12-30`): progress bars, reports with charts, `top`, `bench MODEL`, saved chats and a live terminal of the server are built and pass all checks without a model. They also ran with all three models, the terminal of the server only with Qwen4, which writes as fast as before. Details in the last entry of the log.
 
 **Merged locally into `main` at the owner's request (2026-12-29, `5d2dfed`, not pushed):** speed review groups `G1`–`G6` (`g1-nemo-prefill-2026-12-28`, `g2-muse-kernels-2026-12-28`, `g3-load-hygiene-2026-12-28`, `g4-vram-cache-2026-12-28`, `g5-sample-pool-2026-12-28`, `g6-ampere-cpasync-2026-12-28`), on top of `fix-review-2026-12-28` (`d36cf57`).
 
@@ -1431,5 +1431,7 @@ Asked for by the owner, with a picture of the log lines that `--serve` wrote for
 - **Where:** `serve` tells whoever implements `Shows` what happens to a request (`engine/serve/src/shows.rt`), only as numbers. `app/src/board.rt` draws it, with the row that chats have (`Live` in `screen.rt`) and the reports' lines.
 - **The old lines** for an answer go through `watch::detail`: only to the log's file while the board is shown, else as before. `--log-level info`, a `--log-file`, `--plain` and pipes keep them. A server that runs behind its shell draws no rows, and keys that are typed aren't shown and don't reach the shell afterwards (`terminal_front`, `terminal_quiet`).
 - **Checks passed:** `check_terminal.py` (now also `demo server` in 50, 80 and 120 columns, keys, Ctrl+C, behind a shell), `check_web_settings.py` (a real answer of the tiny model in a terminal), `check_stats.py`, `check_servers.py`, `tests/serve:beside`, `tests/serve:refused` with Qwen4's vocabulary.
-- **Not checked:** with a real model on the cards, since the owner's server had them, and so neither the speed with it.
+- **With Qwen4 on both cards,** after the merge (`3cb9b22`), a context of 262,144 tokens, the drafter and `--when-refused auto`: reading 12,007 tokens, thinking, writing, a request that waits, the search for the direction, and an answer that was written again three times (a list of its own with a harmless opening) all showed as they should.
+- **Speed,** 700 tokens, temperature 0, thinking off, 3 answers each: with the board 92.5, 93.9, 96.6 tok/s, with `--plain` 94.1, 95.2, 94.7. No difference beyond the noise.
+- **Not checked:** NemoChonk and Muse Glimmer with it.
 - **Left out:** the same for a server of several models (`--models`), whose programs write into a pipe.
