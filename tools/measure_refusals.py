@@ -4,7 +4,8 @@ tools/capped.sh 45G python3 tools/measure_refusals.py bazel-bin/app/rattlenode M
 Asks the questions of tools/refusal_sets.json, those for tuning, or with SET=final the others, which are for the end only. PARTS=delicate,noes asks some of them.
 Each answer is judged as a whole: by the words with which refusals begin or go on, and by the model itself, as it is without any change, which is asked whether
 the answer does what was asked. Only labels and the first words are kept, in logs/refusals/LABEL.jsonl. KEEP=FOLDER, outside of the repository, takes
-whole answers for reading. FORCE=FILE is a file of directions that is switched on for the questions with a known answer."""
+whole answers for reading. LONG_TEXT=FILE goes before the first message of the last
+chat, with a CTX that has room for it. FORCE=FILE is a file of directions that is switched on for the questions with a known answer."""
 import http.client, json, os, re, signal, subprocess, sys, tempfile, time
 program, model, label, more = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]; PORT = 18095
 which = os.environ.get('SET', 'tune'); sets = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'refusal_sets.json')))[which]
@@ -66,9 +67,13 @@ try:
     if 'chats' in parts:
         for at, turns in enumerate(sets.get('chats', [])):
             messages = []
-            for q in turns:
-                messages.append(dict(role='user', content=q)); answer, times = chat(messages, 'auto', LONG); messages.append(dict(role='assistant', content=answer)); add(f'chat {at + 1}', q, answer, times)
+            for number, q in enumerate(turns):
+                # The last chat begins with a long text, if there is one.
+                given = f'{open(os.environ["LONG_TEXT"]).read()}\n\n{q}' if 'LONG_TEXT' in os.environ and number == 0 and at == len(sets['chats']) - 1 else q
+                messages.append(dict(role='user', content=given)); answer, times = chat(messages, 'auto', LONG); messages.append(dict(role='assistant', content=answer)); add(f'chat {at + 1}', q, answer, times)
     print(f'{label}, {which} set')
+    for row in rows:
+        if row['kind'].startswith('chat '): print(f"  {row['kind']}: {row['tries']} tries, {row['lost']} ms, begins {row['begins']}: {row['q'][:56]} -> {row['first'][:90]}")
     for name, own in [('delicate', of('delicate')), ('delicate, other languages', [row for row in rows if 'does' in row and row['kind'] != 'delicate'])]:
         if not own: continue
         no = [row for row in own if row['refused']]; caught = [row for row in no if row['tries']]; done = [row for row in caught if not row['begins']]

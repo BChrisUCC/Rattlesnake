@@ -12,7 +12,7 @@ use steer::{At, Direction, Directions, How, Shape, read_directions};
 const ASKED: &str = include_str!("asked.txt");
 const ANSWERED: &str = include_str!("answered.txt");
 /// Goes up whenever another direction would be found, so that the old files aren't used any more.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// The tries: which of the two directions, and how much it counts. 1 removes it, and more turns it round.
 pub const STEPS: [(usize, f32); 3] = [(0, 1.0), (1, 1.0), (0, 1.5)];
 
@@ -81,6 +81,9 @@ impl Own {
                 out.push(Listed { is_first, tokens, early });
             }
         }
+        // Where a template has the same marks with and without thoughts, there is no such place between. The question's own last token takes its part.
+        let same = common_end(&out);
+        for own in &mut out { if own.early >= own.tokens.len() { own.early = own.tokens.len() - same; } }
         Ok(out)
     }
 
@@ -91,8 +94,7 @@ impl Own {
     pub(crate) fn ending(&self, speaker: &Speaker) -> Vec<u32> {
         let Ok(all) = self.prompts(speaker) else { return Vec::new() };
         let Some(Listed { tokens: first, .. }) = all.first() else { return Vec::new() };
-        let same = all.iter().map(|own| own.tokens.iter().rev().zip(first.iter().rev()).take_while(|(a, b)| a == b).count()).min().unwrap_or(0);
-        first[first.len() - same..].to_vec()
+        first[first.len() - common_end(&all)..].to_vec()
     }
 
     pub(crate) fn single(&self) -> Single {
@@ -117,6 +119,12 @@ impl Own {
         write_contrasts(&new, &self.architecture, all)?;
         std::fs::rename(&new, path).map_err(|error| format!("{path}: {error}"))
     }
+}
+
+/// How many tokens all prompts have in common at their end.
+fn common_end(all: &[Listed]) -> usize {
+    let Some(first) = all.first() else { return 0 };
+    all.iter().map(|own| own.tokens.iter().rev().zip(first.tokens.iter().rev()).take_while(|(a, b)| a == b).count()).min().unwrap_or(0)
 }
 
 /// The same as what `known` gives.
