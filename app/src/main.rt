@@ -1505,6 +1505,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
         (Vec::new(), Vec::new(), serve::ToolChoice::None, Vec::new())
     };
     let mut seen = Vec::new();
+    let asked = prompt.clone();
     let tokens = if options.raw { speaker.plain(&prompt) } else {
         let mut messages = Vec::new();
         if let Some(system) = &options.system { messages.push(message(Role::System, system)); }
@@ -1531,7 +1532,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
                 if let Err(reason) = talker.texts(TextsAsk::LoadFile { path: path.clone(), setting: talker.speaker.dials.present() }) { eprintln!("{path} isn't used: {reason}"); }
             }
         }
-        match talker.answer(tokens, seen, constraint, tool_specs, seed) {
+        match talker.answer(&asked, tokens, seen, constraint, tool_specs, seed) {
             Ok((_, _, figures)) => {
                 let figures = Figures { loading: talker.loading, ..figures };
                 talk::tell(&figures, figures.why_slow().as_deref(), false);
@@ -1608,7 +1609,7 @@ impl Talker {
 
     /// Has the model answer. Gives its thoughts, its text and its numbers, or what went wrong.
     #[unconfined]
-    fn answer(&self, tokens: Vec<u32>, seen: Vec<Seen>, mut constraint: Constraint, tools: Vec<ToolSpec>, seed: u64) -> Result<(String, String, Figures), String> {
+    fn answer(&self, question: &str, tokens: Vec<u32>, seen: Vec<Seen>, mut constraint: Constraint, tools: Vec<ToolSpec>, seed: u64) -> Result<(String, String, Figures), String> {
         let options = &self.options;
         let (most, all) = (options.most.min(options.context - tokens.len()), tokens.len());
         let mut figures = Figures { context: options.context, ..Figures::default() };
@@ -1626,7 +1627,7 @@ impl Talker {
         let limits = Limits::new(&self.speaker, Wanted { endless: options.endless, ..Wanted::default() }, thinking, options.raw);
         let ends = if options.endless { Vec::new() } else { self.speaker.ends.clone() };
         let retries = if options.raw { Vec::new() } else { serve::retries(&self.speaker, &self.speaker.refusals.now(), &self.speaker.dials.now())? };
-        let _ = self.jobs.send(Work::Answer(Job { when_refused: WhenRefused::new(&self.speaker, retries), wishes: Wishes { reuses: options.chats || options.prompt_cache.is_some(), ..Wishes::default() }, setting: self.speaker.dials.present(), constraint, nudges, limits, extra: self.extra.clone(), tells: true, seen, ..Job::new(tokens, self.settings, seed, most, ends, events) }));
+        let _ = self.jobs.send(Work::Answer(Job { when_refused: WhenRefused::new(&self.speaker, retries, question), wishes: Wishes { reuses: options.chats || options.prompt_cache.is_some(), ..Wishes::default() }, setting: self.speaker.dials.present(), constraint, nudges, limits, extra: self.extra.clone(), tells: true, seen, ..Job::new(tokens, self.settings, seed, most, ends, events) }));
         let new_output = || Output::new(&self.speaker, options.stops.clone(), thinking, !options.raw, tools.clone(), true, "cli");
         let mut output = new_output();
         let blank = figures;
@@ -1775,7 +1776,7 @@ impl Partner for Local {
             return None;
         }
         self.asked += 1;
-        match self.talker.answer(tokens, self.seen.clone(), Constraint::none(), Vec::new(), self.talker.seed.wrapping_add(self.asked)) {
+        match self.talker.answer(text, tokens, self.seen.clone(), Constraint::none(), Vec::new(), self.talker.seed.wrapping_add(self.asked)) {
             // Ctrl+C came before anything was written.
             Ok((thoughts, text, _)) if thoughts.is_empty() && text.is_empty() && is_stopped() => {
                 self.back_to(&turn);

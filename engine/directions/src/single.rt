@@ -53,6 +53,12 @@ fn spread(all: &[&Vec<f64>], v: &[f64]) -> (f64, f64) {
     (mean, along.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (along.len() - 1) as f64)
 }
 
+/// The mean and the standard deviation.
+fn own_spread(all: &[f64]) -> (f64, f64) {
+    let mean = all.iter().sum::<f64>() / all.len() as f64;
+    (mean, (all.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (all.len() - 1) as f64).sqrt())
+}
+
 impl Single {
     /// `depth` is a block of the model, counted from 0.
     pub fn new(adds: Adds, hidden: usize, depth: usize) -> Single { Single { adds, hidden, depth, lists: Default::default(), now: BTreeMap::new() } }
@@ -81,14 +87,20 @@ impl Single {
 
     /// The same direction for each place, with how much of it stays there. An error says why there is none.
     pub fn found(&self) -> Result<Vec<Contrast>, String> {
-        let [(_, with), (sums, without)] = &self.lists;
+        let [(_, with), (_, without)] = &self.lists;
         if with.len() < 4 || without.len() < 4 { return Err(String::from("too few prompts were read")); }
         let half = |all: &[Vec<f64>], odd: usize| -> Vec<Vec<f64>> { all.iter().skip(odd).step_by(2).cloned().collect() };
         let mut apart = f64::INFINITY;
+        // How far each prompt lies from the second list's middle to the first one's, by the direction of the other half.
+        let (mut far, mut near) = (Vec::new(), Vec::new());
         for odd in 0..2 {
             let (a, b, c, d) = (half(with, odd), half(without, odd), half(with, 1 - odd), half(without, 1 - odd));
             let own = between(&a.iter().collect::<Vec<_>>(), &b.iter().collect::<Vec<_>>()).map_or(0.0, |(v, _)| {
                 let ((x, wide), (y, other)) = (spread(&c.iter().collect::<Vec<_>>(), &v), spread(&d.iter().collect::<Vec<_>>(), &v));
+                let start = dot(&mean(&b.iter().collect::<Vec<_>>()), &v);
+                let length = dot(&mean(&a.iter().collect::<Vec<_>>()), &v) - start;
+                far.extend(c.iter().map(|own| (dot(own, &v) - start) / length));
+                near.extend(d.iter().map(|own| (dot(own, &v) - start) / length));
                 (x - y) / (0.5 * (wide + other)).sqrt().max(f64::MIN_POSITIVE)
             });
             apart = apart.min(own);
@@ -96,8 +108,35 @@ impl Single {
         // Written so that a number that is none doesn't pass.
         if !(apart >= CLEAR) { return Err(format!("the model takes both lists of prompts alike ({apart:.1} standard deviations apart)")); }
         let Some((v, gap)) = between(&with.iter().collect::<Vec<_>>(), &without.iter().collect::<Vec<_>>()) else { return Err(String::from("the model takes both lists of prompts alike")) };
-        Ok(sums.iter().map(|(&(block, place), sum)| Contrast {
-            block, place, vector: v.iter().map(|&x| x as f32).collect(), center: (dot(sum, &v) / without.len() as f64) as f32, gap: gap as f32, size: 0.0, apart,
-        }).collect())
+        // The gap is told so that 0.5 is the limit between the lists, as many of its own standard deviations from the one as from the other.
+        let ((high, wide), (low, narrow)) = (own_spread(&far), own_spread(&near));
+        let limit = (high * narrow + low * wide) / (wide + narrow).max(f64::MIN_POSITIVE);
+        if !(limit > 0.0 && limit < 1.0) { return Err(String::from("there is no limit between the lists")); }
+        Ok(self.places(&v, 2.0 * limit * gap, apart))
+    }
+
+    /// The direction without what `early` found: the same prompts at a place before, where the model knows what they are about and hasn't decided yet.
+    /// None if nothing is left. It tells nothing about a prompt, so its gap is 0.
+    pub fn beyond(&self, early: &Single) -> Option<Vec<Contrast>> {
+        let made = |own: &Single| {
+            let [(_, with), (_, without)] = &own.lists;
+            if with.is_empty() || without.is_empty() { return None; }
+            between(&with.iter().collect::<Vec<_>>(), &without.iter().collect::<Vec<_>>())
+        };
+        let ((v, _), (about, _)) = (made(self)?, made(early)?);
+        let same = dot(&v, &about);
+        let mut rest: Vec<f64> = v.iter().zip(&about).map(|(v, about)| v - same * about).collect();
+        let long = dot(&rest, &rest).sqrt();
+        // Less than that is chance.
+        if !(long > 0.1) { return None; }
+        for x in &mut rest { *x /= long; }
+        Some(self.places(&rest, 0.0, 0.0))
+    }
+
+    fn places(&self, v: &[f64], gap: f64, apart: f64) -> Vec<Contrast> {
+        let (sums, without) = &self.lists[1];
+        sums.iter().map(|(&(block, place), sum)| Contrast {
+            block, place, vector: v.iter().map(|&x| x as f32).collect(), center: (dot(sum, v) / without.len() as f64) as f32, gap: gap as f32, size: 0.0, apart,
+        }).collect()
     }
 }

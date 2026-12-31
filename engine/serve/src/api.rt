@@ -186,6 +186,8 @@ pub struct Ask {
     pub setting: Setting,
     /// With what an answer is written again that begins as a refusal.
     pub when_refused: Vec<Retry>,
+    /// The user's last message, or empty for a completion.
+    pub question: String,
     /// Tool schema summaries for declared tools (non-empty enables tool-call output parsing).
     pub tool_specs: Vec<ToolSpec>,
     /// Whether the model may emit multiple tool calls in a single turn.
@@ -903,6 +905,8 @@ pub fn numbers(items: &[Value], tokens: usize) -> Result<Vec<u32>, String> {
 const MOST_ANSWERS: usize = 32;
 
 struct Prompt {
+    /// The user's last message.
+    question: String,
     texts: Vec<Vec<u32>>,
     follows: Option<Follows>,
     is_later: bool,
@@ -930,7 +934,7 @@ fn prompt(form: Form, body: &Value, speaker: &Speaker) -> Result<Prompt, String>
             None => None,
         };
         let Some(texts) = texts else { return Err(String::from("`prompt` has to be a string, a list of this model's token numbers, or a list of those")) };
-        Ok(Prompt { texts, follows: None, is_later: false, opens: None, seen: Vec::new(), thinking: false, continues: false, tool_specs: Vec::new(), allow_parallel: true, tool_choice: ToolChoice::None, strict_grammars: Vec::new() })
+        Ok(Prompt { question: String::new(), texts, follows: None, is_later: false, opens: None, seen: Vec::new(), thinking: false, continues: false, tool_specs: Vec::new(), allow_parallel: true, tool_choice: ToolChoice::None, strict_grammars: Vec::new() })
     } else {
         let (tool_choice, disable_parallel_choice) = parse_tool_choice(body)?;
         let parallel_field = match field(body, "parallel_tool_calls") {
@@ -966,6 +970,7 @@ fn prompt(form: Form, body: &Value, speaker: &Speaker) -> Result<Prompt, String>
         if continues && matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_)) {
             return Err(String::from("`tool_choice` can't force a call in an answer that is continued"));
         }
+        let question = messages.iter().rev().find(|message| message.role == Role::User).map(|message| message.content.concat()).unwrap_or_default();
         let is_later = messages.iter().any(|message| message.role == Role::Assistant);
         let more = field(body, "chat_template_kwargs");
         let tokens = if continues { speaker.continued(&messages, &tools, effort, keeps, more) } else { speaker.conversation(&messages, &tools, effort, keeps, more) }?;
@@ -975,7 +980,7 @@ fn prompt(form: Form, body: &Value, speaker: &Speaker) -> Result<Prompt, String>
         let follows = if speaker.family == Family::Qwen4 && !keeps && !continues && seen.is_empty() && ahead::is_told() {
             Follows::new(speaker, messages, tools, effort, more.cloned(), &tokens)
         } else { None };
-        Ok(Prompt { texts: vec![tokens], follows, is_later, opens, seen, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars })
+        Ok(Prompt { question, texts: vec![tokens], follows, is_later, opens, seen, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars })
     }
 }
 
@@ -1063,7 +1068,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker, store: &Store) -> 
     if matches!(form, Form::Messages | Form::Responses) && copies != 1 {
         return Err(String::from("`n` isn't supported here"));
     }
-    let Prompt { mut texts, follows, is_later, opens, seen, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars } = prompt(form, body, speaker)?;
+    let Prompt { question, mut texts, follows, is_later, opens, seen, thinking, continues, tool_specs, allow_parallel, tool_choice, strict_grammars } = prompt(form, body, speaker)?;
     let mut begins = Vec::new();
     if truth(body, "token_healing")? {
         // The prompt's last token may be a part of a longer one, so the model writes it once more, now with what follows.
@@ -1170,6 +1175,7 @@ pub fn understand(form: Form, body: &[u8], speaker: &Speaker, store: &Store) -> 
         wishes: keeping(body)?,
         setting,
         when_refused,
+        question,
         tool_specs,
         allow_parallel,
         tool_choice,

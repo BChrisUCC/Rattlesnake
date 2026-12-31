@@ -8,17 +8,23 @@ pub struct Feeler {
     all: Arc<Directions>,
     /// For each direction, how far the token lies along it: 0 as the second list, and 1 as the first.
     found: Vec<Option<f32>>,
+    /// For one direction of a whole model: the block whose state tells it. What the parts wrote up to there adds up to the state.
+    depth: Option<usize>,
 }
 
 /// Whether a file can tell that: it needs directions with a center and a gap.
 pub fn can_feel(all: &Directions) -> bool { all.all.iter().any(|own| own.gap.is_some_and(|gap| gap > 0.0) && matches!(own.how, How::Along { .. })) }
 
 impl Feeler {
-    pub fn new(all: Arc<Directions>) -> Feeler { Feeler { found: vec![None; all.all.len()], all } }
+    pub fn new(all: Arc<Directions>) -> Feeler { Feeler { found: vec![None; all.all.len()], all, depth: None } }
+
+    /// For a direction that is the same in all blocks.
+    pub fn of_state(all: Arc<Directions>, depth: usize) -> Feeler { Feeler { depth: Some(depth), ..Feeler::new(all) } }
 
     /// `values` is what a part of a block wrote, the last token at the end.
     pub fn see(&mut self, block: usize, part: &str, values: &[f32]) {
-        let place = match part { "mixer/out" => At::Mixer, "ffn/out" => At::Ffn, _ => return };
+        let place = match part { "mixer/out" => At::Mixer, "ffn/out" => At::Ffn, "hidden" if self.depth == Some(block) => At::State, _ => return };
+        if self.depth.is_some_and(|depth| block > depth) { return; }
         for (own, found) in self.all.all.iter().zip(&mut self.found) {
             let (How::Along { center }, Some(gap)) = (own.how, own.gap) else { continue };
             if own.block != block || own.at != place || !(gap > 0.0) || values.len() < own.vector.len() { continue; }
@@ -32,6 +38,7 @@ impl Feeler {
     pub fn felt(self) -> Option<f32> {
         let mut all: Vec<f32> = self.found.into_iter().flatten().filter(|own| own.is_finite()).collect();
         if all.is_empty() { return None; }
+        if self.depth.is_some() { return Some(all.iter().sum()); }
         all.sort_by(|a, b| a.total_cmp(b));
         Some(all[all.len() / 2])
     }

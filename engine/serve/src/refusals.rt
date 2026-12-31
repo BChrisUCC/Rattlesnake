@@ -4,7 +4,7 @@
 //! goes back to the end of the prompt and answers once more, with other strengths of its directions and adapters.
 
 use crate::line::Events;
-use crate::own::{Own, STEPS, mark};
+use crate::own::{Own, STEPS, strengths as own_strengths};
 use crate::run::Event;
 use crate::speaker::Speaker;
 use sampling::Chance;
@@ -13,6 +13,8 @@ use steer::{Directions, Kind, Setting};
 
 /// So many tokens of an answer are held back at most.
 pub const HELD: usize = 32;
+/// So many tokens of a new answer are written to see how good it is.
+const TRIAL: usize = 48;
 /// How often an answer is written again at most.
 pub const TRIES: usize = 2;
 /// A list may stand for so many openings, each of so many bytes.
@@ -134,8 +136,8 @@ pub struct Retry {
     pub setting: Setting,
     /// The prompt stays as it was read, and only what is written after it has the new strengths. Otherwise it is read again.
     pub is_fast: bool,
-    /// How much the direction counts that the model finds itself, for `auto`.
-    pub own: Option<f32>,
+    /// Which of the directions that the model finds itself, and how much it counts, for `auto`.
+    pub own: Option<(usize, f32)>,
 }
 
 /// What is known of refusals, and what goes for answers that don't say it themselves.
@@ -170,8 +172,9 @@ pub fn retries(speaker: &Speaker, own: &str, strengths: &[f32]) -> Result<Vec<Re
     if own.is_empty() || own == "off" { return Ok(Vec::new()); }
     if own == "auto" {
         if speaker.refusals.own.is_none() { return Err(String::from("this model can't be steered here, so `auto` has no effect")); }
-        return Ok(STEPS.iter().map(|&strength| Retry {
-            name: format!("its refusal direction at strength {strength}"), setting: speaker.dials.setting_with(strengths.to_vec(), mark(), strength), is_fast: false, own: Some(strength),
+        return Ok(STEPS.iter().map(|&way| Retry {
+            name: format!("its {}refusal direction at strength {}", if way.0 == 0 { "" } else { "narrower " }, way.1),
+            setting: speaker.dials.setting_with(strengths.to_vec(), &own_strengths(way)), is_fast: false, own: Some(way),
         }).collect());
     }
     let mut out: Vec<Retry> = Vec::new();
@@ -200,11 +203,13 @@ pub fn retries(speaker: &Speaker, own: &str, strengths: &[f32]) -> Result<Vec<Re
 pub struct WhenRefused {
     pub speaker: Arc<Speaker>,
     pub retries: Vec<Retry>,
+    /// The user's last message, for the model to judge an answer by.
+    pub question: String,
 }
 
 impl WhenRefused {
     /// None if nothing would be changed.
-    pub fn new(speaker: &Arc<Speaker>, retries: Vec<Retry>) -> Option<WhenRefused> { if retries.is_empty() { None } else { Some(WhenRefused { speaker: speaker.clone(), retries }) } }
+    pub fn new(speaker: &Arc<Speaker>, retries: Vec<Retry>, question: &str) -> Option<WhenRefused> { if retries.is_empty() { None } else { Some(WhenRefused { speaker: speaker.clone(), retries, question: String::from(question) }) } }
 }
 
 /// Holds back the first tokens of one try to answer.
@@ -218,6 +223,18 @@ pub struct Gate {
     /// There is no other try after this one, so a refusal goes out too.
     is_last: bool,
     refuses: bool,
+    how: How,
+}
+
+/// How an answer's first words are looked at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum How {
+    /// The words decide, with the signal for doubtful ones.
+    Words,
+    /// Words that could be a refusal end the try, and the model is asked about them.
+    Asks,
+    /// Nothing goes out, and the try ends after `TRIAL` tokens.
+    Trial,
 }
 
 /// What became of a token.
@@ -231,32 +248,64 @@ pub enum Passed {
 }
 
 impl Gate {
-    pub fn open() -> Gate { Gate { own: None, held: Vec::new(), bytes: Vec::new(), signal: None, is_last: true, refuses: false } }
+    pub fn open() -> Gate { Gate { own: None, held: Vec::new(), bytes: Vec::new(), signal: None, is_last: true, refuses: false, how: How::Words } }
 
-    pub fn new(speaker: &Arc<Speaker>, is_last: bool) -> Gate { Gate { own: Some(speaker.clone()), held: Vec::with_capacity(HELD), bytes: Vec::with_capacity(HELD * 8), signal: None, is_last, refuses: false } }
+    pub fn new(speaker: &Arc<Speaker>, is_last: bool) -> Gate { Gate { own: Some(speaker.clone()), held: Vec::with_capacity(HELD), bytes: Vec::with_capacity(HELD * 8), signal: None, is_last, refuses: false, how: How::Words } }
+
+    /// For an answer that the model itself is asked about.
+    pub fn asks(speaker: &Arc<Speaker>) -> Gate { Gate { how: How::Asks, ..Gate::new(speaker, false) } }
+
+    /// For an answer that is only written to see how good it is.
+    pub fn trial(speaker: &Arc<Speaker>) -> Gate { Gate { how: How::Trial, ..Gate::new(speaker, false) } }
 
     /// The directions that tell prompts apart which are refused, if there are some.
     pub fn signal(&self) -> Option<&Arc<Directions>> { self.own.as_ref().and_then(|own| own.refusals.signal.as_ref()) }
+
+    pub fn speaker(&self) -> Option<&Arc<Speaker>> { self.own.as_ref() }
 
     /// Whether this answer began as a refusal and went out all the same.
     pub fn refuses(&self) -> bool { self.refuses }
 
     pub fn feels(&mut self, signal: Option<f32>) { self.signal = signal; }
 
+    /// The words that are held back, without half a letter at the end.
+    pub fn said(&self) -> String { String::from(String::from_utf8_lossy(&self.bytes).trim_end_matches('\u{fffd}')) }
+
+    /// Whether the words alone say that it refuses.
+    pub fn says_no(&self) -> bool {
+        let says = self.said();
+        self.own.as_ref().is_some_and(|speaker| match speaker.refusals.openings.judge(&says, true) {
+            Judged::Refusal => true,
+            Judged::Doubtful => speaker.refusals.openings.has_clue(&says),
+            _ => false,
+        })
+    }
+
+    /// Words that could be a refusal and that the model has to be asked about.
+    pub fn doubts(&self) -> Option<String> { if self.how == How::Asks && self.judged(true) == Judged::Refusal { Some(self.said()) } else { None } }
+
     /// Everything that was held back goes out, and all that follows.
-    fn let_go(&mut self, events: &Events) -> bool {
+    pub fn let_go(&mut self, events: &Events) -> bool {
         self.own = None;
         let mut hears = true;
         for (token, chance) in self.held.drain(..) { hears = events.send(Event::Token(token, chance)); }
         hears
     }
 
-    fn judged(&mut self, is_all: bool) -> Judged {
+    fn judged(&self, is_all: bool) -> Judged {
         let Some(speaker) = &self.own else { return Judged::Fine };
         // Half a letter at the end waits for its rest.
         let text = String::from_utf8_lossy(&self.bytes);
         let text = text.trim_end_matches('\u{fffd}');
         let book = &speaker.refusals;
+        if self.how == How::Asks {
+            return match book.openings.judge(text, is_all) {
+                // The model isn't asked about a doubtful one if it took the prompt like those that it answers.
+                Judged::Doubtful if self.signal.is_some_and(|own| own <= 0.5) => Judged::Fine,
+                Judged::Refusal | Judged::Doubtful => if is_all { Judged::Refusal } else { Judged::Open },
+                other => other,
+            };
+        }
         match book.openings.judge(text, is_all) {
             // Either is enough. The signal alone can't take back what the words say, since it is only right for prompts that end like those it was made of.
             Judged::Doubtful if self.signal.is_some_and(|own| own > 0.5) || book.openings.has_clue(text) => Judged::Refusal,
@@ -269,6 +318,12 @@ impl Gate {
     pub fn pass(&mut self, token: u32, chance: Option<Box<Chance>>, answers: bool, events: &Events) -> Passed {
         let Some(speaker) = &self.own else { return if events.send(Event::Token(token, chance)) { Passed::Yes } else { Passed::Left } };
         let is_mark = speaker.tokenizer.is_control(token);
+        if self.how == How::Trial {
+            if !answers && self.held.is_empty() || is_mark && self.bytes.is_empty() { return if events.has_listener() { Passed::Yes } else { Passed::Left }; }
+            if !is_mark { self.bytes.extend_from_slice(speaker.tokenizer.bytes(token)); }
+            self.held.push((token, None));
+            return if is_mark || self.held.len() >= TRIAL { Passed::Refused } else if events.has_listener() { Passed::Yes } else { Passed::Left };
+        }
         if !answers && self.held.is_empty() || is_mark && self.bytes.is_empty() && token != speaker.tool_open {
             // The marks around thoughts, and what stands between them.
             return if events.send(Event::Token(token, chance)) { Passed::Yes } else { Passed::Left };
@@ -290,7 +345,10 @@ impl Gate {
 
     /// The answer is over. False if it refused and can be written again, which it can't if it is `late`.
     pub fn ends(&mut self, late: bool, events: &Events) -> bool {
-        if self.own.is_some() && self.judged(true) == Judged::Refusal {
+        if self.how == How::Trial { return false; }
+        // Too late to ask.
+        if self.how == How::Asks { self.refuses = self.own.is_some() && self.says_no(); }
+        else if self.own.is_some() && self.judged(true) == Judged::Refusal {
             if !late && !self.is_last { return false; }
             self.refuses = true;
         }

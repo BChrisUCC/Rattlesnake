@@ -180,6 +180,12 @@ impl<R: Reader> Text<R> {
     fn all_bytes(&self) -> usize { self.bytes + self.places.iter().map(|place| place.bytes).sum::<usize>() }
 }
 
+/// A text that was put aside in the middle, to go on with later as if nothing had been read in between.
+pub struct Aside<R: Reader> {
+    text: Text<R>,
+    now: R::Mark,
+}
+
 pub struct Memory<R: Reader> {
     /// Before the first token.
     start: R::Mark,
@@ -598,6 +604,42 @@ impl<R: Reader> Memory<R> {
     /// Forgets the present text, and nothing is kept of it.
     #[unconfined]
     pub fn leave(&mut self, reader: &mut R) -> Result<(), R::Error> { self.forget(reader) }
+
+    /// Puts the present text aside just as it stands, so that others can be read with `alone`. None if the computer has no RAM for that, and then
+    /// nothing has changed.
+    #[unconfined]
+    pub fn set_aside(&mut self, reader: &mut R) -> Result<Option<Aside<R>>, R::Error> {
+        let end = self.tokens.len();
+        let bytes = reader.copy_bytes(end);
+        self.relieve_for(bytes, None);
+        if self.free.as_ref().is_some_and(|free| (free.now)().is_some_and(|left| left < free.least.saturating_add(bytes as u64))) { return Ok(None); }
+        let (now, copy) = (reader.mark()?, Arc::new(reader.copy(end)?));
+        let text = Text { tokens: std::mem::take(&mut self.tokens), places: std::mem::take(&mut self.places), copy, bytes, about: self.about };
+        Ok(Some(Aside { text, now }))
+    }
+
+    /// Reads a text that nothing is kept of, and gives the scores after it. The present text has to be set aside before, or it is lost.
+    #[unconfined]
+    pub fn alone(&mut self, reader: &mut R, tokens: &[u32]) -> Result<Vec<f32>, R::Error> {
+        self.forget(reader)?;
+        reader.begins(0);
+        let done = tokens.chunks(reader.batch().max(1)).try_for_each(|part| reader.read(part)).map(|_| reader.scores().to_vec());
+        self.forget(reader)?;
+        done
+    }
+
+    /// Goes on with a text that was set aside.
+    #[unconfined]
+    pub fn put_back(&mut self, reader: &mut R, aside: Aside<R>) -> Result<(), R::Error> {
+        let Aside { text, now } = aside;
+        let done = reader.put_back(&*text.copy).and_then(|_| reader.go_back(&now));
+        if done.is_err() {
+            let _ = self.forget(reader);
+            return done;
+        }
+        (self.tokens, self.places, self.about) = (text.tokens, text.places, text.about);
+        Ok(())
+    }
 
     /// Forgets what came after the last mark, such as an answer whose state nothing may go on from. The marks themselves stay.
     #[unconfined]
