@@ -418,6 +418,8 @@ struct Present<'a, E: Engine> {
     worked: VecDeque<(Vec<u32>, usize)>,
     /// The model's tokens for yes and no, once they were needed.
     words: Option<Words>,
+    /// Whether it only says them behind an opening quote when it judges an answer.
+    quotes: bool,
     /// All tokens of an answer that refused, with those that were held back.
     wrote: Vec<u32>,
 }
@@ -682,7 +684,7 @@ pub fn work_with_draft<E: Engine>(
 ) -> Result<(), CardError> {
     engine.reserve(workers);
     let (sequence, room) = (engine.sequence()?, engine.context());
-    let mut present = Present { engine, workers, sequence, batch, waiting: None, looks: None, felt: Felt::default(), learned: None, tells: None, words: None, worked: VecDeque::new(), wrote: Vec::new() };
+    let mut present = Present { engine, workers, sequence, batch, waiting: None, looks: None, felt: Felt::default(), learned: None, tells: None, words: None, quotes: false, worked: VecDeque::new(), wrote: Vec::new() };
     let mut memory = Memory::new(&present, room, keeping.limit)?;
     memory.set_order(keeping.order);
     memory.watch_free(LEAST_FREE, Box::new(cpu::available_memory));
@@ -1144,12 +1146,12 @@ fn answer_best<'a, E: Engine>(
                     let says = job.gate.said();
                     let score = if says.trim().is_empty() || job.gate.says_no() { None } else {
                         present.engine.steer(&fresh.3.strengths);
-                        let asks = if later { crate::judge::asks_goes_on(&own.speaker, &own.question, &said(&own.speaker, shown), &says) } else { crate::judge::asks_fits(&own.speaker, &own.question, &says) };
-                        asks.and_then(|tokens| judged_aside(present, memory, &own.speaker, &tokens)).unwrap_or_else(|why| {
+                        let before = if later { said(&own.speaker, shown) } else { String::new() };
+                        fits(present, memory, own, &before, &says).unwrap_or_else(|why| {
                             watch::warn(&format!("a new answer couldn't be judged: {why}"));
-                            // Better than a refusal, since its words are none.
-                            Some(0.0)
-                        })
+                            None
+                        // Without a word of the model it is still better than a refusal, since its own words are none.
+                        }).or(Some(0.0))
                     };
                     watch::detail(&format!("the beginning with {} {}", own.retries[at].name, match score { Some(score) => format!("fits the question to {score:.2}"), None => String::from("refuses too") }));
                     if let Some(score) = score { if best.is_none_or(|best| score > best.0) { best = Some((score, at)); } }
@@ -1204,6 +1206,19 @@ fn judged_aside<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory
     let share = judged(present, memory, speaker, tokens);
     if let Some(aside) = aside { memory.put_back(present, aside).map_err(|error| format!("{error}"))?; }
     share
+}
+
+/// How well a new beginning fits the question, as the model itself says. None if it says neither yes nor no.
+#[unconfined]
+fn fits<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Present<'a, E>>, own: &WhenRefused, shown: &str, says: &str) -> Result<Option<f32>, String> {
+    let quoted = present.quotes;
+    let asks = crate::judge::asks_fits(&own.speaker, &own.question, shown, says, quoted)?;
+    let share = judged_aside(present, memory, &own.speaker, &asks)?;
+    if share.is_some() || quoted { return Ok(share); }
+    let asks = crate::judge::asks_fits(&own.speaker, &own.question, shown, says, true)?;
+    let share = judged_aside(present, memory, &own.speaker, &asks)?;
+    present.quotes = share.is_some();
+    Ok(share)
 }
 
 /// Whether the model itself says that these first words refuse. The present text goes on afterwards as if nothing had happened.
