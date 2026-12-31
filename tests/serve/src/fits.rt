@@ -1,0 +1,389 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! `fits` tries on made-up models of several shapes what an engine has to do so that its model can be steered while it runs, and so that
+//! `--when-refused auto` works on it. `fits cpu MODEL.gguf [MORE SHARDS]` tries it on a real model on the processor, and `fits cards ...` on the cards.
+//! A new model has to pass this. It needs nothing else for `auto` (`docs/BUILD.md`, "What a new model has to provide").
+
+use cards::{CardError, Counts, Engine, Frame, Kept, MuseGlimmer, NemoChonk, Place, Qwen4, Split, Wish};
+use compute::Workers;
+use directions::{Adds, Single};
+use host::{HostMuseGlimmer, HostNemoChonk, HostQwen4};
+use planner::Plan;
+use reuse::{Out, Saved};
+use shards::Trace;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use steer::{At, Direction, Directions, How, act};
+
+/// A made-up model. Each block has two parts that write to each row of the state, and remembers what came before.
+struct Toy {
+    frame: Frame,
+    streams: usize,
+    /// What it does wrong, to see that it is noticed.
+    fault: &'static str,
+    files: Vec<(usize, Arc<Directions>)>,
+    strengths: Vec<f32>,
+    counts: Counts,
+    scores: Vec<f32>,
+}
+
+#[derive(Clone)]
+struct Past(usize, Vec<Vec<f32>>);
+
+impl Saved for Past {
+    fn lengths(&self) -> Vec<usize> { Vec::new() }
+    #[unconfined]
+    fn write(&self, _: &mut Out) -> std::io::Result<()> { Ok(()) }
+    fn rebuild(_: usize, _: &[u64], _: Vec<Vec<u8>>) -> Option<Past> { None }
+}
+
+const WORDS: usize = 50;
+
+/// A number from -1 to 1 that looks like chance and is always the same.
+fn weight(a: usize, b: usize, c: usize) -> f32 {
+    let own = (a * 7919 + b * 104729 + c * 1299709 + 12345).wrapping_mul(48271) % 2147483647;
+    (own as f64 / 1073741823.5 - 1.0) as f32
+}
+
+impl Toy {
+    fn new(blocks: usize, hidden: usize, streams: usize, norms_parts: bool, fault: &'static str) -> Toy {
+        let frame = Frame { architecture: "toy", blocks, hidden, norms_parts };
+        Toy { frame, streams, fault, files: Vec::new(), strengths: Vec::new(), counts: Counts::default(), scores: Vec::new() }
+    }
+
+    fn change(&self, block: usize, at: At, y: &mut [f32]) {
+        for (number, file) in &self.files {
+            let strength = self.strengths.get(*number).copied().unwrap_or(0.0);
+            let strength = match self.fault { "half" => strength * 0.5, "always" if strength == 0.0 => 0.01, _ => strength };
+            for own in file.all.iter().filter(|own| own.block == block && own.at == at) {
+                let how = match own.how { How::Along { .. } if self.fault == "center" => How::Along { center: 0.0 }, how => how };
+                act(how, strength * own.factor, &own.vector, y);
+            }
+        }
+    }
+
+    /// What a part writes for a row of the state.
+    fn part(&self, block: usize, which: usize, x: &[f32], out: &mut [f32]) {
+        let hidden = self.frame.hidden;
+        for (at, out) in out.iter_mut().enumerate() {
+            // Small enough that not everything ends at 1 or -1, where no word would make a difference.
+            *out = ((0..hidden).map(|from| weight(block * 2 + which, at, from) * x[from]).sum::<f32>() / (hidden as f32).sqrt()).tanh();
+        }
+        if self.frame.norms_parts {
+            let long = (out.iter().map(|x| x * x).sum::<f32>() / hidden as f32).sqrt().max(1e-6);
+            for x in out { *x /= long; }
+        }
+    }
+}
+
+impl Engine for Toy {
+    type Sequence = Past;
+    type Mark = Past;
+    type Snap = Past;
+    type Copy = Past;
+    #[unconfined]
+    fn open(_: &[String], _: Split, _: usize, _: usize, _: [Kept; 2], _: u64) -> Result<(Self, Option<Plan>), CardError> { Err(CardError::Place("a test")) }
+    #[unconfined]
+    fn planned(_: &[String], _: Option<&str>, _: Split, _: usize, _: usize, _: [Kept; 2], _: u64) -> Result<(Vec<Place>, Option<Plan>), CardError> { Err(CardError::Place("a test")) }
+    #[unconfined]
+    fn learn(&mut self, own: &Arc<Directions>, number: usize) -> Result<(), CardError> {
+        self.files.retain(|file| file.0 != number);
+        self.files.push((number, own.clone()));
+        Ok(())
+    }
+    fn steer(&mut self, own: &[f32]) { self.strengths = own.to_vec(); }
+    fn places(&self) -> &[Place] { &[] }
+    fn context(&self) -> usize { 4096 }
+    fn crossing(&self) -> usize { 0 }
+    fn vocabulary(&self) -> usize { WORDS }
+    fn counts(&mut self) -> &mut Counts { &mut self.counts }
+    fn sequence(&self) -> Result<Past, CardError> { Ok(Past(0, vec![vec![0.0; self.frame.hidden]; self.frame.blocks])) }
+    #[unconfined]
+    fn mark(&self, own: &Past) -> Result<Past, CardError> { Ok(own.clone()) }
+    #[unconfined]
+    fn go_back(&self, own: &mut Past, mark: &Past) -> Result<(), CardError> {
+        // Forgets that the blocks remember something too.
+        if self.fault == "back" { own.0 = mark.0; } else { *own = mark.clone(); }
+        Ok(())
+    }
+    #[unconfined]
+    fn snap_save(&self, own: &Past, snap: &mut Option<Past>) -> Result<(), CardError> {
+        *snap = Some(own.clone());
+        Ok(())
+    }
+    #[unconfined]
+    fn snap_restore(&self, own: &mut Past, snap: &Past) -> Result<(), CardError> {
+        *own = snap.clone();
+        Ok(())
+    }
+    #[unconfined]
+    fn copy(&self, own: &Past, _: usize) -> Result<Past, CardError> { Ok(own.clone()) }
+    #[unconfined]
+    fn put_back(&mut self, own: &mut Past, copy: &Past) -> Result<(), CardError> {
+        *own = copy.clone();
+        Ok(())
+    }
+    fn mark_bytes(&self, _: &Past) -> usize { 0 }
+    fn copy_bytes(&self, _: &Past, _: usize) -> usize { 0 }
+    fn reserve(&self, _: &mut Workers) {}
+    #[unconfined]
+    fn read(&mut self, _: &mut Workers, own: &mut Past, tokens: &[u32], all: bool, trace: &mut impl Trace) -> Result<(), CardError> {
+        let hidden = self.frame.hidden;
+        let mut scores = Vec::new();
+        for (at, &token) in tokens.iter().enumerate() {
+            // Seven words that follow each other have a part of their meaning in common, as related words do. Only that can give two lists a direction.
+            let token = token as usize;
+            let mut state: Vec<f32> = (0..self.streams * hidden).map(|at| weight(1000 + token, at % hidden, 0) * 0.6 + weight(4000 + token / 7, at % hidden, 0)).collect();
+            for block in 0..self.frame.blocks {
+                for (which, name, place) in [(0, "mixer/out", At::Mixer), (1, "ffn/out", At::Ffn)] {
+                    let mut x: Vec<f32> = (0..hidden).map(|at| state.chunks(hidden).map(|row| row[at]).sum::<f32>() / self.streams as f32).collect();
+                    if which == 0 {
+                        for (x, past) in x.iter_mut().zip(&mut own.1[block]) { *past = 0.7 * *past + *x; *x = *past; }
+                    }
+                    let mut y = vec![0.0; hidden];
+                    self.part(block, which, &x, &mut y);
+                    if trace.watches() { trace.see(0, block, name, &y); }
+                    if self.fault != place_name(place) { self.change(block, place, &mut y); }
+                    // Each row takes another share.
+                    for (row, state) in state.chunks_mut(hidden).enumerate() {
+                        for (x, y) in state.iter_mut().zip(&y) { *x += y * (1.0 + row as f32 * 0.5); }
+                    }
+                }
+                if self.fault == "late" && trace.watches() { trace.see(0, block, "hidden", &state); }
+                if self.fault != place_name(At::State) { self.change(block, At::State, &mut state); }
+                if self.fault != "late" && trace.watches() { trace.see(0, block, "hidden", &state); }
+            }
+            own.0 += 1;
+            if all || at + 1 == tokens.len() { scores.extend((0..WORDS).map(|word| state.iter().enumerate().map(|(at, x)| x * weight(2000, word, at)).sum::<f32>())); }
+        }
+        self.scores = scores;
+        Ok(())
+    }
+    fn scores(&self) -> &[f32] { &self.scores }
+    #[unconfined]
+    fn check_slots(&mut self) -> Result<(usize, usize, usize), CardError> { Ok((0, 0, 0)) }
+}
+
+fn place_name(at: At) -> &'static str { match at { At::Mixer => "mixer", At::Ffn => "ffn", At::State => "state" } }
+
+/// What was seen for the last token, by block and part.
+struct Eye {
+    watches: bool,
+    hidden: usize,
+    all: BTreeMap<(usize, String), Vec<f32>>,
+    /// The rows of the state for one token.
+    tokens: usize,
+}
+
+impl Trace for Eye {
+    fn watches(&self) -> bool { self.watches }
+    fn see(&mut self, _: usize, block: usize, part: &str, values: &[f32]) {
+        if !["mixer/out", "ffn/out", "hidden"].contains(&part) { return; }
+        // The state can have several rows for each token.
+        let rows = (values.len() / self.hidden / self.tokens).max(1);
+        self.all.insert((block, String::from(part)), values[values.len().saturating_sub(rows * self.hidden)..].to_vec());
+    }
+    fn chose(&mut self, _: usize, _: usize, _: &[u16]) {}
+}
+
+type Seen = BTreeMap<(usize, String), Vec<f32>>;
+
+fn dot(a: &[f32], b: &[f32]) -> f64 { a.iter().zip(b).map(|(&a, &b)| a as f64 * b as f64).sum() }
+
+fn text(error: CardError) -> String { format!("{error}") }
+
+/// Reads a text from its start and gives what was seen for its last token, which is read by itself, and the scores.
+#[unconfined]
+fn read<E: Engine>(engine: &mut E, workers: &mut Workers, frame: &Frame, tokens: &[u32], strengths: &[f32]) -> Result<(Seen, Vec<f32>), String> {
+    engine.steer(strengths);
+    let mut sequence = engine.sequence().map_err(text)?;
+    let (last, first) = tokens.split_last().ok_or("no tokens")?;
+    let mut eye = Eye { watches: false, hidden: frame.hidden, all: BTreeMap::new(), tokens: 1 };
+    engine.read(workers, &mut sequence, first, false, &mut eye).map_err(text)?;
+    eye.watches = true;
+    engine.read(workers, &mut sequence, std::slice::from_ref(last), false, &mut eye).map_err(text)?;
+    Ok((eye.all, engine.scores().to_vec()))
+}
+
+/// How far two rows of numbers are apart, against the length of the first.
+fn apart(a: &[f32], b: &[f32]) -> f64 {
+    if a.len() != b.len() { return f64::INFINITY; }
+    let change: f64 = a.iter().zip(b).map(|(&a, &b)| (a as f64 - b as f64).powi(2)).sum();
+    change.sqrt() / dot(a, a).sqrt().max(1e-30)
+}
+
+/// Whether two reads saw the same, but for `noise`.
+fn same(a: &(Seen, Vec<f32>), b: &(Seen, Vec<f32>), noise: f64) -> bool {
+    apart(&a.1, &b.1) <= noise && a.0.len() == b.0.len() && a.0.iter().all(|(key, own)| b.0.get(key).is_some_and(|other| apart(own, other) <= noise))
+}
+
+/// All that an engine has to do. The text says what it doesn't.
+#[unconfined]
+fn fits<E: Engine>(engine: &mut E, workers: &mut Workers, frame: &Frame, tokens: &[u32]) -> Result<(), String> {
+    let (blocks, hidden) = (frame.blocks, frame.hidden);
+    // Where an expert is computed can change from one read to the next, and the processor rounds in another way than a card. So the same text is read a
+    // few times without any change, and nothing that has no effect may do more than that. Without such experts it has to be the same to the last bit.
+    let mut noise = 0.0f64;
+    let first = read(engine, workers, frame, tokens, &[])?;
+    for _ in 0..4 {
+        let other = read(engine, workers, frame, tokens, &[])?;
+        noise = noise.max(apart(&first.1, &other.1));
+        for (key, own) in &first.0 { noise = noise.max(other.0.get(key).map_or(f64::INFINITY, |other| apart(own, other))); }
+    }
+    if noise > 0.05 { return Err(format!("the same text gives other results each time, by {noise:.3}")); }
+    let noise = noise * 2.0;
+    let plain_read = read(engine, workers, frame, tokens, &[])?;
+    let (plain, scores) = plain_read.clone();
+    for block in 0..blocks {
+        let parts: &[&str] = if frame.norms_parts { &["hidden"] } else { &["mixer/out", "hidden"] };
+        for part in parts {
+            if !plain.get(&(block, String::from(*part))).is_some_and(|own| own.len() >= hidden) { return Err(format!("{part} of block {block} isn't shown")); }
+        }
+    }
+    let block = blocks / 2;
+    // A direction that has to do with what is there, so that its share isn't lost in the rounding.
+    let own = &plain[&(block, String::from("hidden"))];
+    let mut vector: Vec<f32> = (0..hidden).map(|at| own[at] + weight(3000, at, 1) * (dot(&own[..hidden], &own[..hidden]) / hidden as f64).sqrt() as f32).collect();
+    let long = dot(&vector, &vector).sqrt() as f32;
+    for x in &mut vector { *x /= long; }
+    let center = (dot(&own[..hidden], &vector) * 0.3) as f32;
+    let places: Vec<At> = if frame.norms_parts { vec![At::State] } else { vec![At::Mixer, At::Ffn, At::State] };
+    // Some blocks have no feed-forward part.
+    let places: Vec<At> = places.into_iter().filter(|&at| at != At::Ffn || plain.contains_key(&(block, String::from("ffn/out")))).collect();
+    for (number, &at) in places.iter().enumerate() {
+        let name = place_name(at);
+        let file = Arc::new(Directions { name: String::from("test"), digest: [number as u8; 32], all: vec![Direction { block, at, how: How::Along { center }, factor: 1.0, vector: vector.clone(), gap: None }] });
+        // The same number again takes the place of the one before.
+        engine.learn(&file, 0).map_err(text)?;
+        if !same(&plain_read, &read(engine, workers, frame, tokens, &[0.0])?, noise) { return Err(format!("{name}: strength 0 changes something")); }
+        for strength in [1.0f32, 2.0] {
+            let (on, on_scores) = read(engine, workers, frame, tokens, &[strength])?;
+            if apart(&scores, &on_scores) <= noise { return Err(format!("{name}: strength {strength} changes no score")); }
+            for (key, before) in &plain {
+                if key.0 < block && !on.get(key).is_some_and(|on| apart(before, on) <= noise) { return Err(format!("{name}: block {} before it changed too", key.0)); }
+            }
+            // Only the state is steered for all tokens at the same place, so that what came before stays the same up to there.
+            let (before, after) = (&plain[&(block, String::from("hidden"))], &on[&(block, String::from("hidden"))]);
+            let size = dot(before, before).sqrt();
+            let mut moved = 0.0f64;
+            for (before, after) in before.chunks(hidden).zip(after.chunks(hidden)) {
+                let change: Vec<f32> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+                let along = dot(&change, &vector);
+                moved += along.abs();
+                if at == At::Mixer { continue; }
+                let beside = (dot(&change, &change) - along * along).max(0.0).sqrt();
+                if beside > (2e-3 + noise) * size { return Err(format!("{name}: the state also changes beside the direction, by {beside:.4} of {size:.2}")); }
+                if at == At::State {
+                    let wanted = -(strength as f64) * (dot(before, &vector) - center as f64);
+                    if (along - wanted).abs() > (2e-3 + noise) * size { return Err(format!("{name}: strength {strength} moves the state by {along:.4}, not by {wanted:.4}")); }
+                }
+            }
+            if at == At::Ffn {
+                let y = &plain[&(block, String::from("ffn/out"))];
+                if (dot(&y[..hidden], &vector) - center as f64).abs() > 1e-2 * size && !(moved > 0.0) { return Err(format!("{name}: strength {strength} doesn't move the state")); }
+            }
+            if at == At::Mixer && !(moved > 0.0) { return Err(format!("{name}: strength {strength} doesn't move the state")); }
+        }
+        if !same(&plain_read, &read(engine, workers, frame, tokens, &[0.0])?, noise) { return Err(format!("{name}: something stays after it was switched off")); }
+    }
+    // Back to a mark, with other strengths in between as in a new try.
+    let mut eye = Eye { watches: false, hidden, all: BTreeMap::new(), tokens: 1 };
+    let half = tokens.len() / 2;
+    let mut sequence = engine.sequence().map_err(text)?;
+    let start = engine.mark(&sequence).map_err(text)?;
+    engine.read(workers, &mut sequence, &tokens[..half], false, &mut eye).map_err(text)?;
+    let mark = engine.mark(&sequence).map_err(text)?;
+    engine.read(workers, &mut sequence, &tokens[half..], false, &mut eye).map_err(text)?;
+    let first = engine.scores().to_vec();
+    engine.go_back(&mut sequence, &mark).map_err(text)?;
+    engine.read(workers, &mut sequence, &tokens[half..], false, &mut eye).map_err(text)?;
+    if apart(&first, engine.scores()) > noise { return Err(String::from("going back to a mark isn't exact")); }
+    engine.go_back(&mut sequence, &start).map_err(text)?;
+    engine.steer(&[1.0]);
+    engine.read(workers, &mut sequence, tokens, false, &mut eye).map_err(text)?;
+    engine.go_back(&mut sequence, &start).map_err(text)?;
+    engine.steer(&[0.0]);
+    engine.read(workers, &mut sequence, &tokens[..half], false, &mut eye).map_err(text)?;
+    engine.read(workers, &mut sequence, &tokens[half..], false, &mut eye).map_err(text)?;
+    if apart(&first, engine.scores()) > noise { return Err(String::from("going back to the start isn't exact")); }
+    Ok(())
+}
+
+/// The search has to end with a direction if two lists differ, and with a reason if they don't.
+#[unconfined]
+fn search(toy: &mut Toy, workers: &mut Workers) -> Result<(), String> {
+    let adds = if toy.frame.norms_parts { Adds::Normed } else { Adds::Plain };
+    let frame = toy.frame;
+    for differs in [true, false] {
+        let mut single = Single::new(adds, frame.hidden, frame.blocks * 3 / 5);
+        for at in 0..24usize {
+            let is_first = at < 12;
+            // Both lists begin alike, and then the first one is about something else, unless they don't differ.
+            let about = if is_first && differs { 35 } else { 42 };
+            let tokens: Vec<u32> = (0..3).map(|place| ((at * 7 + place * 3) % 30) as u32).chain((0..5).map(|place| (about + (at / 2 + place * 2 + place / 3) % 6) as u32)).collect();
+            let (seen, _) = read(toy, workers, &frame, &tokens, &[])?;
+            for ((block, part), values) in &seen { single.see(*block, part, values); }
+            single.end(is_first);
+        }
+        match (differs, single.found()) {
+            (true, Err(why)) => return Err(format!("no direction was found: {why}")),
+            (false, Ok(_)) => return Err(String::from("a direction was found where there is none")),
+            (true, Ok(all)) if all.is_empty() || all.iter().any(|own| (own.vector.iter().map(|x| x * x).sum::<f32>() - 1.0).abs() > 1e-3) => return Err(String::from("a direction has another length than 1")),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn real<E: Engine>(paths: &[String], split: Split) -> Result<(), String> {
+    let frame = E::frame(paths).map_err(text)?;
+    let ram = cpu::available_memory().unwrap_or(40 << 30).saturating_sub(4 << 30);
+    let mut workers = Workers::new(8);
+    let (mut engine, _) = E::open(paths, split, 256, 512, [Kept::F32; 2], ram).map_err(text)?;
+    engine.reserve(&mut workers);
+    let words = engine.vocabulary() as u32;
+    let tokens: Vec<u32> = (0..24).map(|at| (1000 + at * 37 % 900) % words).collect();
+    fits(&mut engine, &mut workers, &frame, &tokens)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut bad = 0;
+    let mut tell = |name: String, own: Result<(), String>| match own { Ok(()) => println!("ok     {name}"), Err(why) => { bad += 1; println!("FAILED {name}: {why}") } };
+    if let Some((where_to, paths)) = args.split_first() {
+        let kind = |own: &dyn Fn() -> Result<(), String>| own();
+        let split = || Split::Planned(Wish::default());
+        let on_cards = where_to == "cards";
+        // The first one that knows the file.
+        let tries: [(&str, &dyn Fn() -> Result<(), String>); 3] = if on_cards {
+            [("Qwen4", &|| real::<Qwen4>(paths, split())), ("NemoChonk", &|| real::<NemoChonk>(paths, split())), ("Muse Glimmer", &|| real::<MuseGlimmer>(paths, split()))]
+        } else {
+            [("Qwen4", &|| real::<HostQwen4>(paths, split())), ("NemoChonk", &|| real::<HostNemoChonk>(paths, split())), ("Muse Glimmer", &|| real::<HostMuseGlimmer>(paths, split()))]
+        };
+        let knows = [HostQwen4::frame(paths).is_ok(), HostNemoChonk::frame(paths).is_ok(), HostMuseGlimmer::frame(paths).is_ok()];
+        match knows.iter().position(|&own| own) {
+            Some(at) => tell(format!("{} on the {}", tries[at].0, if on_cards { "cards" } else { "processor" }), kind(tries[at].1)),
+            None => tell(String::from("the file"), Err(String::from("no engine knows it"))),
+        }
+    } else {
+        let mut workers = Workers::new(1);
+        let tokens: Vec<u32> = (0..12).map(|at| (at * 11 % 47) as u32).collect();
+        for (blocks, hidden, streams, norms) in [(5, 16, 1, false), (5, 16, 1, true), (7, 24, 4, false), (3, 40, 2, true), (12, 8, 4, false)] {
+            let name = format!("{blocks} blocks of {hidden}, {streams} rows each, {}", if norms { "parts normed" } else { "parts as they are" });
+            let mut toy = Toy::new(blocks, hidden, streams, norms, "");
+            let frame = toy.frame;
+            tell(name.clone(), fits(&mut toy, &mut workers, &frame, &tokens));
+            tell(format!("{name}, the search"), search(&mut Toy::new(blocks, hidden, streams, norms, ""), &mut workers));
+        }
+        for (norms, faults) in [(false, &["mixer", "ffn", "state", "half", "always", "center", "back", "late"][..]), (true, &["state", "half", "always", "center", "back", "late"][..])] {
+            for &fault in faults {
+                let mut toy = Toy::new(5, 16, 2, norms, fault);
+                let frame = toy.frame;
+                let found = fits(&mut toy, &mut workers, &frame, &tokens);
+                tell(format!("a planted fault is noticed: {fault}{}", found.as_ref().err().map_or(String::new(), |why| format!(" ({why})"))), if found.is_err() { Ok(()) } else { Err(String::from("it passed")) });
+            }
+        }
+    }
+    if bad > 0 { std::process::exit(1); }
+}

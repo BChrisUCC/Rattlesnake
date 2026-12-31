@@ -136,7 +136,7 @@ impl Model {
                 let (x, shares) = block.before_memory.mix(&config, workers, streams);
                 trace.see(which, number, "hc_attn/out", &x);
                 trace.see(which, number, "hc_attn/inject", &shares);
-                let y = match &block.memory {
+                let mut y = match &block.memory {
                     Memory::Recurrent(layer) => {
                         let state = sequence.states[number].get_or_insert_with(|| State::Recurrent(RecurrentState::new(&config)));
                         let State::Recurrent(state) = state else { panic!("a block has another kind of state") };
@@ -149,14 +149,17 @@ impl Model {
                     }
                 };
                 trace.see(which, number, "mixer/out", &y);
+                trace.change(which, number, "mixer/out", &mut y);
                 inject(&config, streams, &y, &shares);
                 let (x, shares) = block.before_experts.mix(&config, workers, streams);
                 trace.see(which, number, "hc_ffn/out", &x);
                 trace.see(which, number, "hc_ffn/inject", &shares);
-                let (y, chosen) = block.experts.run(&config, workers, &x, &mut |scores| trace.see(which, number, "router", scores))?;
+                let (mut y, chosen) = block.experts.run(&config, workers, &x, &mut |scores| trace.see(which, number, "router", scores))?;
                 trace.chose(which, number, &chosen);
                 trace.see(which, number, "ffn/out", &y);
+                trace.change(which, number, "ffn/out", &mut y);
                 inject(&config, streams, &y, &shares);
+                trace.change(which, number, "hidden", streams);
                 trace.see(which, number, "hidden", streams);
                 if forget {
                     sequence.states[number] = None;

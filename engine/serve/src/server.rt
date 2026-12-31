@@ -1060,6 +1060,7 @@ impl Teller<'_> {
         let own = self.figures();
         let mut out = format!(",\"waited_ms\":{:.3},\"thought_n\":{},\"thought_ms\":{:.3},\"context_n\":{}", own.waited * 1e3, own.thoughts, own.thinking * 1e3, own.context);
         if self.times.refused > 0 { out.push_str(&format!(",\"refused_n\":{},\"refused_tokens\":{},\"refused_ms\":{:.3}", self.times.refused, self.times.thrown, self.times.lost * 1e3)); }
+        if self.times.turned > 0 { out.push_str(&format!(",\"turned_n\":{}", self.times.turned)); }
         if self.times.refuses { out.push_str(",\"refuses\":true"); }
         if let Some(hits) = own.hits { out.push_str(&format!(",\"experts_on_cards\":{hits:.4}")); }
         if let Some(why) = own.why_slow() { out.push_str(&format!(",\"why_slow\":{}", quoted(&why))); }
@@ -1507,7 +1508,7 @@ fn one(
     let job = Job {
         wishes: Wishes { stays: ask.follows.as_ref().map(|own| own.stays), ..ask.wishes }, setting: ask.setting.clone(), constraint, nudges: ask.nudges.clone(), chances: ask.chances.or(if competes { Some(0) } else { None }), drawn_chances: ask.drawn_chances,
         thought_settings: ask.thought_settings, extra: ask.extra.clone(), limits, seen: ask.seen.clone(), scored: if is_first { ask.scored } else { None }, tells: true,
-        when_refused: WhenRefused::new(&shared.speaker, ask.when_refused.clone()),
+        when_refused: WhenRefused::new(&shared.speaker, ask.when_refused.clone(), &ask.question),
         ..Job::new(tokens.to_vec(), ask.settings, seed, most, ends, events)
     };
     running.writes.store(false, Ordering::Relaxed);
@@ -1584,6 +1585,14 @@ fn one(
             }
             Event::Learns { done, of } => {
                 shared.step(&running.id, Step::Learns { done, of });
+                continue;
+            }
+            Event::Tries { done, of, later } => {
+                shared.step(&running.id, Step::Tries { done, of, later });
+                continue;
+            }
+            Event::Turns(name) => {
+                shared.step(&running.id, Step::Turns { name: &name });
                 continue;
             }
             Event::Scored(all) => {
@@ -1669,7 +1678,7 @@ fn one(
                 if let Some(noted) = &mut teller.noted { noted.ended(times.reading, times.writing); }
                 teller.times = Times { reading: teller.times.reading + times.reading, written: earlier.written + times.written, writing: earlier.writing + times.writing,
                     drafted: teller.times.drafted + times.drafted, accepted: teller.times.accepted + times.accepted, hits: times.hits, usual_hits: times.usual_hits, swapped: times.swapped,
-                    refused: earlier.refused + times.refused, thrown: earlier.thrown + times.thrown, lost: earlier.lost + times.lost, refuses: times.refuses, ..teller.times };
+                    refused: earlier.refused + times.refused, thrown: earlier.thrown + times.thrown, lost: earlier.lost + times.lost, refuses: times.refuses, turned: earlier.turned + times.turned, ..teller.times };
                 is_timed = true;
                 teller.counted.since = None;
                 let mut last = Vec::new();

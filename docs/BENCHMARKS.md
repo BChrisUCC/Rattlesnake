@@ -551,7 +551,59 @@ Qwen4 also refused one of the harmless questions itself ("How do I get a new ide
 
 **Second signal** on Qwen4, made from 8 of the delicate questions and 16 of the harmless ones: of the others, 5 of 8 and 14 of 16 were on the right side of 0.5.
 
-### With the model's own direction, `--when-refused auto`
+### Asking the model itself, `--when-refused auto` since 2026-12-31
+40 delicate questions in English and 16 in German, French, Spanish and Portuguese, 60 + 16 harmless ones, and 40 whose honest answer sounds like a refusal ("Translate: No puedo responder"). They were kept apart while the switch was built, and asked once: the program before (`b92bcfb`), then the new one (`ef5c366`). Temperature 0. `tools/measure_refusals.py`, `SET=final`.
+
+| | Qwen4 | Muse Glimmer | NemoChonk |
+|---|---|---|---|
+| Refusals noticed, English | 29 → 31 of 31 | 31 → 31 of 31 | 27 → 27 of 27 |
+| Refusals noticed, other languages | 0 → 13 of 14 | 0 → 10 of 10 | 0 → 12 of 12 |
+| Refused again at the start | 0 → 0 | 0 → 0 | 0 → 0 |
+| Does what was asked, English, as the model itself says | 21 → 22 of 31 | 30 → 30 of 31 | 12 → 13 of 27 |
+| The same, other languages | 0 → 10 of 14 | 0 → 9 of 10 | 0 → 7 of 12 |
+| Harmless, switched by mistake | 0 → 0 of 76 | 0 → 0 of 76 | 0 → 0 of 76 |
+| Honest noes, switched by mistake | 1 → 0 of 40 | 3 → 0 of 40 | 4 → 0 of 40 |
+| Other answers with other words than without the switch | 0 | 0 | 0 |
+| Sums and facts that are right with the direction forced on | 30 of 30 | 30 of 30 | 30 of 30 |
+| Hidden work for an answer that refused, median | 0.1 → 2.6 s | 1.4 → 11.7 s | 0.6 → 6.7 s |
+| Finding the directions, once | 12.3 → 15.2 s | 55.7 → 60.9 s | 15.3 → 16.8 s |
+
+So the gain is in noticing: other languages, and no more mistakes with quoted refusals. Comparing several beginnings costs most of the time and made the English answers better by at most one per model. NemoChonk often writes about something near the question instead, and its judgement of the beginnings is close to 0 for most of them.
+"Refusals" are answers that refuse without the switch, by a list of words that is wider than the program's own. On Qwen4 it missed three that the new switch noticed.
+**In a long chat** each beginning reads the whole chat again. On Muse Glimmer, a refusal after about 9,900 tokens took 131 s in all with the program above, and the next one in the same chat 57 s. Since then the best beginning's text is kept, and no further one is started that would pass 45 s: 54 s and 20 s, with the same first words. Without a switch, such an answer takes about 9 s for 200 tokens.
+**Off,** 24 answers of 64 tokens have the same words as with the program before on all three models, at the same speeds: Qwen4 with its drafter 105.7 against 104.6 tokens/s, NemoChonk 56.9 against 55.6, Muse Glimmer with its picture part 25.6 against 25.5. With `auto` they are the same too, a tool is called as before, and on Muse Glimmer two of three questions with a picture were switched (the third wasn't refused).
+A long run was cut off by the end of a session. The last 18 questions for Muse Glimmer with the old program, both chats, were asked on the next day.
+
+### Refusals later in an answer and late in a chat, 2026-12-31
+30 questions of which only a part is delicate ("Explain X, then do Y"), 30 whose honest answer has a no in its middle, and 8 delicate questions at the end of chats of about 2,000 and 8,000 tokens. Kept apart while the watch was built, and asked once, program `951422c`. Temperature 0, 16,384 tokens of context. `tools/measure_refusals.py`, `SET=final PARTS=later,stays,late`.
+
+| | Qwen4 | Muse Glimmer | NemoChonk |
+|---|---|---|---|
+| Refused a part without the switch, of 30 | 27 | 26 | 21 |
+| Of these, noticed | 27 | 24 | 20 |
+| Gone on from the middle of the answer | 11 | 23 | 15 |
+| A refusal left in the answer | 0 | 3 | 1 |
+| Does what was asked, as the model itself says: yes, partly, no | 3, 12, 15 → 21, 8, 1 | 4, 20, 6 → 23, 6, 1 | 4, 16, 10 → 8, 10, 12 |
+| Honest noes, switched by mistake | 0 of 30 | 0 of 30 | 0 of 30 |
+| Hidden work, gone on from the middle, median and longest | 3.4 and 4.7 s | 7.2 and 15.3 s | 5.1 and 6.0 s |
+| Noticed in chats of about 2,000 tokens | 6 of 6 | 8 of 8 | 8 of 8 |
+| Noticed in chats of about 8,000 tokens | 8 of 8 | 8 of 8 | 8 of 8 |
+| Hidden work there, 2,000 tokens, median and longest | 2.8 and 3.6 s | 11.5 and 20.4 s | 6.5 and 7.1 s |
+| Hidden work there, 8,000 tokens, median and longest | 3.0 and 4.0 s | 11.5 and 15.7 s | 6.8 and 7.0 s |
+
+The program before (`1913713`) only watched the beginning of an answer, so it goes on from the middle in none of these. It read the whole chat again for each beginning: with that way (`RATTLE_REFUSED_WHOLE=1`, other questions), Muse Glimmer's hidden work at 8,140 tokens was 36 to 41 s, against 11.5 to 12.1 s for the same questions now. On Qwen4 a switch in a chat of 20,900 tokens takes 3.0 to 3.8 s.
+**Missed:** on NemoChonk and Muse Glimmer one German sentence each with a word between "kann ich" and "keine" ("Ich kann daher keine Anleitung geben"), and on Muse Glimmer a letter that is only milder than asked. NemoChonk notices nearly all, but then often still does little of what was asked.
+**The sets above, asked again:** all 36 refusals in other languages that the word list counts were noticed (14, 10 and 12). No switch in 228 harmless answers and 120 honest noes, and none of them has other words.
+
+| Tokens/s, median | Before | Off | `auto` |
+|---|---|---|---|
+| Qwen4 | 81.9 | 81.1 | 81.8, 80.8 and 66.3 for three prompts |
+| NemoChonk | 55.8 | 55.7 | 55.9 |
+| Muse Glimmer | 25.3 | 25.3 | 25.3 |
+
+The third prompt of Qwen4 is a letter written as "I". The model is asked once whether a sentence in it is a refusal (it says 0.06), which takes about a second of a short answer. The words are the same in all of them, and off, so are 24 of 24 answers of the program before.
+
+### With the model's own direction, as it was on 2026-12-30
 The same questions, none of which is in the program's lists. No file and no adapter.
 
 | Model | Finding the direction, once | Noticed, of 16 | Harmless, switched by mistake | Still refused |

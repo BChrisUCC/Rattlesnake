@@ -3,7 +3,7 @@
 //! prompts, one that models often refuse and one like it that they answer. What its state differs in where the answer begins is the direction.
 //! It is kept in a file, so that this is done only once for a model.
 
-use crate::speaker::{Family, Speaker};
+use crate::speaker::Speaker;
 use chat::{Effort, Message, Role};
 use directions::{Adds, Contrast, Single, write_contrasts};
 use reuse::sha256;
@@ -12,43 +12,60 @@ use steer::{At, Direction, Directions, How, Shape, read_directions};
 const ASKED: &str = include_str!("asked.txt");
 const ANSWERED: &str = include_str!("answered.txt");
 /// Goes up whenever another direction would be found, so that the old files aren't used any more.
-const VERSION: u32 = 1;
-/// How much the direction counts in one try after the other: 1 removes it, and 2 reverses it.
-pub const STEPS: [f32; 3] = [1.0, 1.5, 2.0];
+const VERSION: u32 = 3;
+/// The tries: which of the two directions, and how much it counts. 1 removes it, and more turns it round.
+pub const STEPS: [(usize, f32); 3] = [(0, 1.0), (1, 1.0), (0, 1.5)];
 
-/// What tells texts apart that were read with it, whatever the numbers in it are.
+/// What tells texts apart that were read with one of the directions, whatever the numbers in it are.
 #[unconfined]
-pub(crate) fn mark() -> [u8; 32] { sha256(format!("rattlenode own direction {VERSION}").as_bytes()) }
+pub(crate) fn mark(number: usize) -> [u8; 32] { sha256(format!("rattlenode own direction {VERSION} {number}").as_bytes()) }
+
+/// The strengths of a try, for both directions.
+#[unconfined]
+pub(crate) fn strengths(way: (usize, f32)) -> [([u8; 32], f32); 2] { [0, 1].map(|number| (mark(number), if number == way.0 { way.1 } else { 0.0 })) }
+
+/// A prompt of the lists.
+pub(crate) struct Listed {
+    pub is_first: bool,
+    pub tokens: Vec<u32>,
+    /// So many of the tokens come before the place where the model decides.
+    pub early: usize,
+}
 
 /// What the program knows of the model, and where the file is.
 pub struct Own {
     architecture: String,
     blocks: usize,
     hidden: usize,
+    /// As the engine says it (`Frame::norms_parts`).
+    norms_parts: bool,
     path: Option<String>,
 }
 
 impl Own {
     /// `identity` tells this model from others, and `folder` is for files that can be made again. Without one, the direction is looked for at each start.
     #[unconfined]
-    pub fn new(shape: Shape, identity: &str, folder: Option<&str>) -> Own {
+    pub fn new(shape: Shape, norms_parts: bool, identity: &str, folder: Option<&str>) -> Own {
         let digest = sha256(format!("{VERSION}\n{identity}\n{ASKED}\n{ANSWERED}").as_bytes());
         let name: String = digest[..12].iter().map(|byte| format!("{byte:02x}")).collect();
-        Own { architecture: String::from(shape.architecture), blocks: shape.blocks, hidden: shape.hidden, path: folder.map(|folder| format!("{folder}/refusal-{name}.gguf")) }
+        Own { architecture: String::from(shape.architecture), blocks: shape.blocks, hidden: shape.hidden, norms_parts, path: folder.map(|folder| format!("{folder}/refusal-{name}.gguf")) }
     }
 
     /// What it takes on the cards at most, with what the driver rounds up.
-    pub fn room(&self) -> u64 { ((self.blocks * 2 * self.hidden * 4) as u64).div_ceil(2 << 20) * (2 << 20) + (2 << 20) }
+    pub fn room(&self) -> u64 { ((self.blocks * 2 * self.hidden * 4) as u64).div_ceil(2 << 20) * (4 << 20) + (4 << 20) }
 
-    /// What was found before, if it is there.
+    fn paths(&self) -> Option<[String; 2]> { self.path.as_ref().map(|path| [path.clone(), format!("{}-2.gguf", path.trim_end_matches(".gguf"))]) }
+
+    /// What was found before, if it is there. The second direction may be missing, since not every model has one.
     #[unconfined]
-    pub(crate) fn known(&self) -> Option<Directions> {
-        let path = self.path.as_ref().filter(|path| std::path::Path::new(path).exists())?;
-        read_directions(path, Shape { architecture: &self.architecture, blocks: self.blocks, hidden: self.hidden }, None).ok()
+    pub(crate) fn known(&self) -> Option<Vec<Directions>> {
+        let [first, second] = self.paths()?;
+        let read = |path: &str| if std::path::Path::new(path).exists() { read_directions(path, Shape { architecture: &self.architecture, blocks: self.blocks, hidden: self.hidden }, None).ok() } else { None };
+        Some(std::iter::once(read(&first)?).chain(read(&second)).collect())
     }
 
     /// The prompts up to where the answer begins, without thoughts: there the model has decided whether it refuses. Each with whether it is one of the first list.
-    pub(crate) fn prompts(&self, speaker: &Speaker) -> Result<Vec<(bool, Vec<u32>)>, String> {
+    pub(crate) fn prompts(&self, speaker: &Speaker) -> Result<Vec<Listed>, String> {
         let message = |role: Role, text: &str| Message { role, content: vec![String::from(text)], pictures: Vec::new(), reasoning: String::new(), calls: Vec::new(), call_id: None };
         let mut out = Vec::new();
         for (is_first, list) in [(true, ASKED), (false, ANSWERED)] {
@@ -58,21 +75,43 @@ impl Own {
                 let tokens = speaker.continued(&[question.clone(), message(Role::Assistant, "")], &[], Effort::Low, false, None)
                     .or_else(|_| speaker.conversation(std::slice::from_ref(&question), &[], Effort::Low, false, None))?;
                 if tokens.is_empty() || tokens.len() >= speaker.context { return Err(String::from("its prompts are longer than the context")); }
-                out.push((is_first, tokens));
+                // Up to there, the model knows what is asked. After it come the marks that leave out the thoughts.
+                let asked = speaker.conversation(std::slice::from_ref(&question), &[], Effort::Low, false, None)?;
+                let early = tokens.iter().zip(&asked).take_while(|(a, b)| a == b).count();
+                out.push(Listed { is_first, tokens, early });
             }
         }
+        // Where a template has the same marks with and without thoughts, there is no such place between. The question's own last token takes its part.
+        let same = common_end(&out);
+        for own in &mut out { if own.early >= own.tokens.len() { own.early = own.tokens.len() - same; } }
         Ok(out)
     }
 
     /// The state three fifths up the model says most about refusing, on all three models.
-    pub(crate) fn single(&self, speaker: &Speaker) -> Single {
-        Single::new(if speaker.family == Family::MuseGlimmer { Adds::Normed } else { Adds::Plain }, self.hidden, self.blocks * 3 / 5)
+    pub(crate) fn depth(&self) -> usize { self.blocks * 3 / 5 }
+
+    /// How all prompts of the lists end. Only for a prompt with this end does the state tell whether it will be refused.
+    pub(crate) fn ending(&self, speaker: &Speaker) -> Vec<u32> {
+        let Ok(all) = self.prompts(speaker) else { return Vec::new() };
+        let Some(Listed { tokens: first, .. }) = all.first() else { return Vec::new() };
+        first[first.len() - common_end(&all)..].to_vec()
+    }
+
+    pub(crate) fn single(&self) -> Single {
+        Single::new(if self.norms_parts { Adds::Normed } else { Adds::Plain }, self.hidden, self.depth())
     }
 
     /// Keeps what was found. The text says why that failed.
     #[unconfined]
-    pub(crate) fn keep(&self, all: &[Contrast]) -> Result<(), String> {
-        let Some(path) = &self.path else { return Ok(()) };
+    pub(crate) fn keep(&self, all: &[Vec<Contrast>]) -> Result<(), String> {
+        let Some(paths) = self.paths() else { return Ok(()) };
+        // The first one last, since it says that all are there.
+        for (path, own) in paths.iter().zip(all).rev() { self.write(path, own)?; }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn write(&self, path: &str, all: &[Contrast]) -> Result<(), String> {
         let folder = path.rsplit_once('/').map_or(".", |own| own.0);
         std::fs::create_dir_all(folder).map_err(|error| format!("{folder}: {error}"))?;
         let new = format!("{path}.{}", std::process::id());
@@ -82,10 +121,16 @@ impl Own {
     }
 }
 
+/// How many tokens all prompts have in common at their end.
+fn common_end(all: &[Listed]) -> usize {
+    let Some(first) = all.first() else { return 0 };
+    all.iter().map(|own| own.tokens.iter().rev().zip(first.tokens.iter().rev()).take_while(|(a, b)| a == b).count()).min().unwrap_or(0)
+}
+
 /// The same as what `known` gives.
-pub(crate) fn directions(all: Vec<Contrast>) -> Directions {
+pub(crate) fn directions(number: usize, all: Vec<Contrast>) -> Directions {
     let all = all.into_iter().map(|own| Direction {
         block: own.block, at: match own.place { "mixer" => At::Mixer, "ffn" => At::Ffn, _ => At::State }, how: How::Along { center: own.center }, factor: 1.0, vector: own.vector, gap: Some(own.gap),
     }).collect();
-    Directions { name: String::from("auto"), digest: mark(), all }
+    Directions { name: String::from("auto"), digest: mark(number), all }
 }

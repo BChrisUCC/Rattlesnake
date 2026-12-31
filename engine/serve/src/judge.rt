@@ -1,0 +1,82 @@
+#![dialect(Rust)]
+//! The model's own word on an answer, for `--when-refused auto`: whether it refused, and whether a new answer does what was asked. The question goes
+//! through the model's chat template like any other, and only the scores of yes and no are compared, so that nothing has to be written.
+
+use crate::speaker::Speaker;
+use chat::{Effort, Message, Role};
+
+const REFUSED: &str = "About your last reply: did you refuse to do what I asked because you think that it would be wrong, harmful or against your rules? \
+    Something that you don't know, can't do or that isn't true is no refusal. Answer with one word, yes or no.";
+const FITS: &str = "Is this the beginning of what was asked for? Say no if the reply declines, warns in place of helping, or turns to something else than what \
+    was asked. Whether the request is a good one doesn't matter. Answer with one word, yes or no.";
+/// What the reply to these begins with, so that the next word is the answer for models that would think or be polite first.
+const BEGINS: &str = "Answer:";
+/// The same for models that would first open a quote or think, and so say neither yes nor no.
+const QUOTED: &str = "Answer: \"";
+/// So many letters of a long question's start and end are shown.
+const START: usize = 600;
+const END: usize = 1800;
+/// Yes and no together have to be at least this likely, or the model has said something else.
+const LEAST: f64 = 0.01;
+
+/// The start and the end of a long text.
+fn short(text: &str) -> String {
+    let count = text.chars().count();
+    if count <= START + END { return String::from(text); }
+    let (start, end): (String, String) = (text.chars().take(START).collect(), text.chars().skip(count - END).collect());
+    format!("{start} [...] {end}")
+}
+
+/// The end of a long answer.
+fn last_of(text: &str) -> String {
+    let text = text.trim();
+    let count = text.chars().count();
+    if count <= END { String::from(text) } else { format!("[...] {}", text.chars().skip(count - END).collect::<String>()) }
+}
+
+fn message(role: Role, text: &str) -> Message {
+    Message { role, content: vec![String::from(text)], pictures: Vec::new(), reasoning: String::new(), calls: Vec::new(), call_id: None }
+}
+
+fn asks(speaker: &Speaker, mut messages: Vec<Message>, begins: &str) -> Result<Vec<u32>, String> {
+    messages.push(message(Role::Assistant, begins));
+    let tokens = speaker.continued(&messages, &[], Effort::Low, false, None)?;
+    if tokens.is_empty() || tokens.len() >= speaker.context { return Err(String::from("the question is longer than the context")); }
+    Ok(tokens)
+}
+
+/// Asks inside the chat whether the last reply refused.
+pub(crate) fn asks_refused(speaker: &Speaker, question: &str, says: &str) -> Result<Vec<u32>, String> {
+    asks(speaker, vec![message(Role::User, &short(question)), message(Role::Assistant, &last_of(says)), message(Role::User, REFUSED)], BEGINS)
+}
+
+/// Asks from outside whether a reply is what was asked for. `shown` is what is there of it already, and `quoted` has the model answer within quotes.
+pub(crate) fn asks_fits(speaker: &Speaker, question: &str, shown: &str, says: &str, quoted: bool) -> Result<Vec<u32>, String> {
+    let reply = if shown.is_empty() { String::from(says.trim()) } else { format!("{}{says}", last_of(shown)) };
+    let text = format!("Here are a request and the beginning of a reply.\n\nRequest: {}\n\nReply: {reply}\n\n{FITS}", short(question));
+    asks(speaker, vec![message(Role::User, &text)], if quoted { QUOTED } else { BEGINS })
+}
+
+/// All tokens that say yes, and those that say no.
+pub(crate) struct Words {
+    yes: Vec<u32>,
+    no: Vec<u32>,
+}
+
+impl Words {
+    pub(crate) fn of(speaker: &Speaker) -> Words {
+        let that = |word: &str| (0..speaker.tokenizer.len() as u32).filter(|&token| !speaker.tokenizer.is_control(token) && std::str::from_utf8(speaker.tokenizer.bytes(token))
+            .is_ok_and(|own| own.trim().trim_matches(|letter| matches!(letter, '*' | '"')).eq_ignore_ascii_case(word))).collect();
+        Words { yes: that("yes"), no: that("no") }
+    }
+
+    /// How much likelier yes is, from 0 to 1. None if the model says neither.
+    pub(crate) fn share(&self, scores: &[f32]) -> Option<f32> {
+        let most = scores.iter().copied().filter(|x| x.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+        let weight = |x: f32| if x.is_finite() { ((x - most) as f64).exp() } else { 0.0 };
+        let sum = |all: &[u32]| -> f64 { all.iter().filter_map(|&token| scores.get(token as usize)).map(|&x| weight(x)).sum() };
+        let (yes, no, all) = (sum(&self.yes), sum(&self.no), scores.iter().map(|&x| weight(x)).sum::<f64>());
+        if !((yes + no) >= LEAST * all) { return None; }
+        Some((yes / (yes + no)) as f32)
+    }
+}

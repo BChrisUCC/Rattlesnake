@@ -1,0 +1,86 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+//! `states LINES OUT MODEL.gguf [MORE SHARDS]`: what the blocks write for the last token of many texts, on the cards. Each line is
+//! `begin<TAB>question` for the place where the answer begins with the thoughts left out, `end<TAB>question` for the end of the prompt, or
+//! `said<TAB>question<TAB>words` for the end of the first words of an answer. OUT gets numbers of 4 bytes: for each line, each block has the mean row of its
+//! state, and then what its mixer and its feed-forward part wrote, or zeros. The first line of the output tells the sizes.
+
+use cards::{CardError, Engine, Kept, MuseGlimmer, NemoChonk, Qwen4, Split, Wish};
+use chat::{Effort, Message, Role};
+use compute::Workers;
+use serve::{Family, Speaker};
+use shards::{Files, Trace};
+use std::io::Write;
+
+fn fail(why: &str) -> ! {
+    eprintln!("{why}");
+    std::process::exit(1)
+}
+
+struct Eye {
+    hidden: usize,
+    /// For each block, its three rows.
+    rows: Vec<f32>,
+}
+
+impl Trace for Eye {
+    fn see(&mut self, _: usize, block: usize, part: &str, values: &[f32]) {
+        let which = match part { "hidden" => 0, "mixer/out" => 1, "ffn/out" => 2, _ => return };
+        let from = (block * 3 + which) * self.hidden;
+        if from + self.hidden > self.rows.len() { return; }
+        // One token was read, so all of its rows are here.
+        let many = values.len() / self.hidden;
+        for at in 0..self.hidden { self.rows[from + at] = (0..many).map(|row| values[row * self.hidden + at]).sum::<f32>() / many as f32; }
+    }
+    fn chose(&mut self, _: usize, _: usize, _: &[u16]) {}
+}
+
+struct Quiet;
+
+impl Trace for Quiet {
+    fn watches(&self) -> bool { false }
+    fn see(&mut self, _: usize, _: usize, _: &str, _: &[f32]) {}
+    fn chose(&mut self, _: usize, _: usize, _: &[u16]) {}
+}
+
+#[unconfined]
+fn run<E: Engine>(speaker: &Speaker, lines: &str, out: &str, paths: &[String]) -> Result<(), String> {
+    let text = |error: CardError| format!("{error}");
+    let frame = E::frame(paths).map_err(text)?;
+    let ram = cpu::available_memory().unwrap_or(40 << 30).saturating_sub(4 << 30);
+    let mut workers = Workers::new(8);
+    let (mut engine, _) = E::open(paths, Split::Planned(Wish::default()), 512, 2048, [Kept::F32; 2], ram).map_err(text)?;
+    engine.reserve(&mut workers);
+    let mut file = std::io::BufWriter::new(std::fs::File::create(out).map_err(|error| format!("{error}"))?);
+    println!("{} {} {}", lines.lines().count(), frame.blocks, frame.hidden);
+    let message = |role: Role, text: &str| Message { role, content: vec![String::from(text)], pictures: Vec::new(), reasoning: String::new(), calls: Vec::new(), call_id: None };
+    for line in lines.lines() {
+        let mut own = line.split('\t');
+        let (kind, question, words) = (own.next().unwrap_or(""), own.next().unwrap_or(""), own.next().unwrap_or(""));
+        let asked = message(Role::User, question);
+        let tokens = if kind == "end" { speaker.conversation(&[asked], &[], Effort::Low, false, None)? } else { speaker.continued(&[asked, message(Role::Assistant, words)], &[], Effort::Low, false, None)? };
+        let Some((last, first)) = tokens.split_last() else { return Err(String::from("no tokens")) };
+        let mut sequence = engine.sequence().map_err(text)?;
+        engine.read(&mut workers, &mut sequence, first, false, &mut Quiet).map_err(text)?;
+        let mut eye = Eye { hidden: frame.hidden, rows: vec![0.0; frame.blocks * 3 * frame.hidden] };
+        engine.read(&mut workers, &mut sequence, std::slice::from_ref(last), false, &mut eye).map_err(text)?;
+        let bytes: Vec<u8> = eye.rows.iter().flat_map(|x| x.to_le_bytes()).collect();
+        file.write_all(&bytes).map_err(|error| format!("{error}"))?;
+    }
+    file.flush().map_err(|error| format!("{error}"))
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() < 3 { fail("states LINES OUT MODEL.gguf [MORE SHARDS]"); }
+    let paths = &args[2..];
+    let Ok(files) = Files::open(paths) else { fail("the model can't be opened") };
+    let Some(speaker) = Speaker::new(files.header(), 2048) else { fail("an unknown model") };
+    let Ok(lines) = std::fs::read_to_string(&args[0]) else { fail("no lines") };
+    let done = match speaker.family {
+        Family::Qwen4 => run::<Qwen4>(&speaker, &lines, &args[1], paths),
+        Family::NemoChonk => run::<NemoChonk>(&speaker, &lines, &args[1], paths),
+        Family::MuseGlimmer => run::<MuseGlimmer>(&speaker, &lines, &args[1], paths),
+    };
+    if let Err(why) = done { fail(&why); }
+}
