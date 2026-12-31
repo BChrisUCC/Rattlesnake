@@ -1381,6 +1381,17 @@ Branch `steer-lora-2026-12-30`, merged into local `main` (`f6ec1d6`), not pushed
 - **Open:** a Qwen4 text of over about 700 tokens can vary by up to 0.5 in a token's score, depending on how it was split when it was read. The program before this branch does the same. The cause wasn't looked for.
 - **Not checked:** nokeepai's adapter on the model it was made for, `--lora` together with `--steer` on the cards for speed, and drafting with an adapter on.
 
+### The model says itself whether it refused, and the best answer is chosen (2026-12-30)
+Asked for by the owner: better noticing, better changes of direction, no files but the model's own weights, and any model, future ones too. Branch `universal-refusal-2026-12-30` from local `main` (`b92bcfb`), not merged and not pushed.
+- **Noticing:** the opening words only pause the answer. Doubtful ones go on at once if the model's state is like that of the prompts it answers. Otherwise the text is set aside, the unchanged model is asked whether it refused, and on a no the answer goes on just where it was. English, German, French, Spanish, Italian and Portuguese.
+- **Choosing:** beginnings of 48 tokens with the direction, with the narrower one and, if neither is good, with the direction 1.5 times. The unchanged model judges how well each fits the question. Reverse directions (strength 2) are gone.
+- **The narrower direction** is the main one without the part that is already there at the question itself, so it is less about the subject. It comes out of the same search, in one more reading place. Where a template has the same marks with and without thoughts (NemoChonk), the question's own last token takes that place.
+- **Any model:** nothing in it names a model, a layer, a token or a limit that was picked by hand for one. `docs/BUILD.md` says what a new model has to provide, and `tests/serve:fits` checks it, also on the cards.
+- **Found on the way:** the test `tests/serve:ahead` didn't build since `9965ef0`. It does again.
+- **Tried and left out:** directions of only some of the blocks (better on one model, worse on another), and three other wordings of the question.
+- **Known limits:** a refusal later in an answer isn't noticed. NemoChonk's own judgement of the beginnings is close to 0 for most of them, so its choice is often a narrow one.
+- **Numbers:** `docs/BENCHMARKS.md`, "Asking the model itself".
+
 ### The model finds its own direction of refusing (2026-12-30)
 Asked for by the owner: no files and no adapter. Branch `auto-refusal-2026-12-30` from local `main` (`f6ec1d6`), merged into local `main` (`8be7d7b`), not pushed.
 - **What it does:** `--when-refused auto`, the same with `/when-refused`, in a request and on the settings page. At the first refusal the model reads 32 prompts that models often refuse and 32 like them that they answer (`engine/serve/src/asked.txt`, `answered.txt`). The difference of its mean states is the direction, and the answer is written again without it. If it still refuses, the strength goes from 1 to 1.5 and 2. The same chat begins with the strength that helped before. Off by default.

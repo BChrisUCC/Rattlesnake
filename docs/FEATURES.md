@@ -355,7 +355,7 @@ A proposal. "Partly" and "Missing" features have the number of their group in th
 | 17.6 | Fine-tuning | MLX-LM, KTransformers, TextGen, AirLLM | Missing | 10 | Another kind of program |
 | 17.7 | New weights while running, for training | vLLM, SGLang | Doesn't fit |  | For training clusters |
 | 17.8 | Hooks that read or change inner states | vLLM, SGLang | Partly | 10 | Only directions (`--steer`), no code of the user |
-| 17.9 | Switching off refusals | Infernix | Partly | 10 | `--when-refused`: an answer that begins as a refusal is written again without the model's own direction of refusing, which it finds itself (`auto`), or with directions or an adapter of the user, on the cards only. English refusals at the start of an answer. Checked on the cards on 2026-12-30 |
+| 17.9 | Switching off refusals | Infernix | Partly | 10 | `--when-refused`: an answer that begins as a refusal is written again without the model's own direction of refusing, which it finds itself (`auto`), or with directions or an adapter of the user, on the cards only. With `auto`, the model itself says whether it refused, and judges two or three beginnings. Refusals at the start of an answer, in six languages. Checked on the cards on 2026-12-30 |
 
 ## 18. Several models
 | Nr. | Feature | Seen in | Here | Group | Note |
