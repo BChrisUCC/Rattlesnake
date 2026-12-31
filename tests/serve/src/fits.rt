@@ -205,11 +205,35 @@ fn read<E: Engine>(engine: &mut E, workers: &mut Workers, frame: &Frame, tokens:
     Ok((eye.all, engine.scores().to_vec()))
 }
 
+/// How far two rows of numbers are apart, against the length of the first.
+fn apart(a: &[f32], b: &[f32]) -> f64 {
+    if a.len() != b.len() { return f64::INFINITY; }
+    let change: f64 = a.iter().zip(b).map(|(&a, &b)| (a as f64 - b as f64).powi(2)).sum();
+    change.sqrt() / dot(a, a).sqrt().max(1e-30)
+}
+
+/// Whether two reads saw the same, but for `noise`.
+fn same(a: &(Seen, Vec<f32>), b: &(Seen, Vec<f32>), noise: f64) -> bool {
+    apart(&a.1, &b.1) <= noise && a.0.len() == b.0.len() && a.0.iter().all(|(key, own)| b.0.get(key).is_some_and(|other| apart(own, other) <= noise))
+}
+
 /// All that an engine has to do. The text says what it doesn't.
 #[unconfined]
 fn fits<E: Engine>(engine: &mut E, workers: &mut Workers, frame: &Frame, tokens: &[u32]) -> Result<(), String> {
     let (blocks, hidden) = (frame.blocks, frame.hidden);
-    let (plain, scores) = read(engine, workers, frame, tokens, &[])?;
+    // Where an expert is computed can change from one read to the next, and the processor rounds in another way than a card. So the same text is read a
+    // few times without any change, and nothing that has no effect may do more than that. Without such experts it has to be the same to the last bit.
+    let mut noise = 0.0f64;
+    let first = read(engine, workers, frame, tokens, &[])?;
+    for _ in 0..4 {
+        let other = read(engine, workers, frame, tokens, &[])?;
+        noise = noise.max(apart(&first.1, &other.1));
+        for (key, own) in &first.0 { noise = noise.max(other.0.get(key).map_or(f64::INFINITY, |other| apart(own, other))); }
+    }
+    if noise > 0.05 { return Err(format!("the same text gives other results each time, by {noise:.3}")); }
+    let noise = noise * 2.0;
+    let plain_read = read(engine, workers, frame, tokens, &[])?;
+    let (plain, scores) = plain_read.clone();
     for block in 0..blocks {
         let parts: &[&str] = if frame.norms_parts { &["hidden"] } else { &["mixer/out", "hidden"] };
         for part in parts {
@@ -231,13 +255,12 @@ fn fits<E: Engine>(engine: &mut E, workers: &mut Workers, frame: &Frame, tokens:
         let file = Arc::new(Directions { name: String::from("test"), digest: [number as u8; 32], all: vec![Direction { block, at, how: How::Along { center }, factor: 1.0, vector: vector.clone(), gap: None }] });
         // The same number again takes the place of the one before.
         engine.learn(&file, 0).map_err(text)?;
-        let (off, off_scores) = read(engine, workers, frame, tokens, &[0.0])?;
-        if off != plain || off_scores != scores { return Err(format!("{name}: strength 0 changes something")); }
+        if !same(&plain_read, &read(engine, workers, frame, tokens, &[0.0])?, noise) { return Err(format!("{name}: strength 0 changes something")); }
         for strength in [1.0f32, 2.0] {
             let (on, on_scores) = read(engine, workers, frame, tokens, &[strength])?;
-            if on_scores == scores { return Err(format!("{name}: strength {strength} changes no score")); }
+            if apart(&scores, &on_scores) <= noise { return Err(format!("{name}: strength {strength} changes no score")); }
             for (key, before) in &plain {
-                if key.0 < block && on.get(key) != Some(before) { return Err(format!("{name}: block {} before it changed too", key.0)); }
+                if key.0 < block && !on.get(key).is_some_and(|on| apart(before, on) <= noise) { return Err(format!("{name}: block {} before it changed too", key.0)); }
             }
             // Only the state is steered for all tokens at the same place, so that what came before stays the same up to there.
             let (before, after) = (&plain[&(block, String::from("hidden"))], &on[&(block, String::from("hidden"))]);
@@ -249,10 +272,10 @@ fn fits<E: Engine>(engine: &mut E, workers: &mut Workers, frame: &Frame, tokens:
                 moved += along.abs();
                 if at == At::Mixer { continue; }
                 let beside = (dot(&change, &change) - along * along).max(0.0).sqrt();
-                if beside > 2e-3 * size { return Err(format!("{name}: the state also changes beside the direction, by {beside:.4} of {size:.2}")); }
+                if beside > (2e-3 + noise) * size { return Err(format!("{name}: the state also changes beside the direction, by {beside:.4} of {size:.2}")); }
                 if at == At::State {
                     let wanted = -(strength as f64) * (dot(before, &vector) - center as f64);
-                    if (along - wanted).abs() > 2e-3 * size { return Err(format!("{name}: strength {strength} moves the state by {along:.4}, not by {wanted:.4}")); }
+                    if (along - wanted).abs() > (2e-3 + noise) * size { return Err(format!("{name}: strength {strength} moves the state by {along:.4}, not by {wanted:.4}")); }
                 }
             }
             if at == At::Ffn {
@@ -261,8 +284,7 @@ fn fits<E: Engine>(engine: &mut E, workers: &mut Workers, frame: &Frame, tokens:
             }
             if at == At::Mixer && !(moved > 0.0) { return Err(format!("{name}: strength {strength} doesn't move the state")); }
         }
-        let (off, off_scores) = read(engine, workers, frame, tokens, &[0.0])?;
-        if off != plain || off_scores != scores { return Err(format!("{name}: something stays after it was switched off")); }
+        if !same(&plain_read, &read(engine, workers, frame, tokens, &[0.0])?, noise) { return Err(format!("{name}: something stays after it was switched off")); }
     }
     // Back to a mark, with other strengths in between as in a new try.
     let mut eye = Eye { watches: false, hidden, all: BTreeMap::new(), tokens: 1 };
@@ -275,7 +297,7 @@ fn fits<E: Engine>(engine: &mut E, workers: &mut Workers, frame: &Frame, tokens:
     let first = engine.scores().to_vec();
     engine.go_back(&mut sequence, &mark).map_err(text)?;
     engine.read(workers, &mut sequence, &tokens[half..], false, &mut eye).map_err(text)?;
-    if engine.scores() != &first[..] { return Err(String::from("going back to a mark isn't exact")); }
+    if apart(&first, engine.scores()) > noise { return Err(String::from("going back to a mark isn't exact")); }
     engine.go_back(&mut sequence, &start).map_err(text)?;
     engine.steer(&[1.0]);
     engine.read(workers, &mut sequence, tokens, false, &mut eye).map_err(text)?;
@@ -283,7 +305,7 @@ fn fits<E: Engine>(engine: &mut E, workers: &mut Workers, frame: &Frame, tokens:
     engine.steer(&[0.0]);
     engine.read(workers, &mut sequence, &tokens[..half], false, &mut eye).map_err(text)?;
     engine.read(workers, &mut sequence, &tokens[half..], false, &mut eye).map_err(text)?;
-    if engine.scores() != &first[..] { return Err(String::from("going back to the start isn't exact")); }
+    if apart(&first, engine.scores()) > noise { return Err(String::from("going back to the start isn't exact")); }
     Ok(())
 }
 
@@ -316,7 +338,7 @@ fn search(toy: &mut Toy, workers: &mut Workers) -> Result<(), String> {
 #[unconfined]
 fn real<E: Engine>(paths: &[String], split: Split) -> Result<(), String> {
     let frame = E::frame(paths).map_err(text)?;
-    let ram = cpu::available_memory().unwrap_or(40 << 30).saturating_sub(8 << 30);
+    let ram = cpu::available_memory().unwrap_or(40 << 30).saturating_sub(4 << 30);
     let mut workers = Workers::new(8);
     let (mut engine, _) = E::open(paths, split, 256, 512, [Kept::F32; 2], ram).map_err(text)?;
     engine.reserve(&mut workers);
