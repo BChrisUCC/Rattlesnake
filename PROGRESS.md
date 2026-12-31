@@ -125,6 +125,7 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-28 | NVFP4, and Tensor Cores for Q6_K experts | **Done**, merged into `main` 2026-12-28 | Muse Glimmer in NVFP4 writes 23.5 tok/s (`UD-Q4_K_XL` 25.2) and passes the accuracy check. A Qwen4 file with Q6_K experts reads about 4% faster |
 | 2026-12-29 | Speed review groups `G1`–`G6` | **Done**, merged locally into `main` (`5d2dfed`, not pushed) | NemoChonk 8k prefill `529.4 → 620.0 tok/s` (+17.1%, TTFT `15.11 → 12.90 s`), Qwen4 8k `851.0 tok/s` (top-1 `99.7190%`), Muse `UD-Q4_K_XL` 8k `279.9 → 291.5 tok/s` (+4.1%), decode `52.4 → 53.7 tok/s`; 9 `RATTLE_*` switches, 95/95 FFI |
 | 2026-12-30 | Directions (`--steer`), three ways to find them, and LoRA adapters (`--lora`), routed experts included, all changed while the model runs | **Done**, in local `main` (`f6ec1d6`) | Checked on both cards and with seven published adapters |
+| 2026-12-31 | Refusals later in an answer and late in long chats are noticed too, and switching in a long chat no longer reads all of it (`--when-refused auto`) | **Done**, branch `later-refusals-2026-12-31` on top of `universal-refusal-2026-12-30`, not merged | 71 of 74 noticed, 0 of 90 honest noes switched. Muse Glimmer at about 8,000 tokens: 36 to 41 s of hidden work before, 11.5 to 12.1 now |
 | 2026-12-31 | The model says itself whether it refused, and the best of several beginnings is written (`--when-refused auto`) | **Done**, branch `universal-refusal-2026-12-30`, not merged | Of 125 refusals to unseen questions, 87 were noticed before and 124 now. Mistakes in 348 others: 8 before, 0 now |
 | 2026-12-30 | The model finds its own direction of refusing (`--when-refused auto`) | **Done**, in local `main` (`8be7d7b`) | Checked on both cards with all three models |
 | 2026-12-30 | Answers that refuse are written again with other directions or adapters (`--when-refused`) | **Done**, in local `main` (`f6ec1d6`) | Checked on both cards with one adapter for Qwen4 and NemoChonk and two for Muse Glimmer |
@@ -152,6 +153,8 @@ Nothing blocks v1.0 or post-v1.0 deliverables. Known notes:
 On 2026-12-28 followed the first release with its page, settings and downloads (`release-2026-12-27`), other versions of the models, times and bars in the terminal, NVFP4 with Q6_K experts, and Qwen4 reading ahead by default. No finished feature is left on another branch.
 
 **Not merged:** `graphs-2026-12-25` and `fill-2026-12-25`, which gained almost nothing (`docs/SPEEDUPS.md`, 62 and 63). `ahead-2026-12-26`, `runlist-2026-12-25` and `release-plan-2026-12-27` only hold older versions of files that are in `main`.
+
+**Finished, waiting for the owner to merge:** `universal-refusal-2026-12-30`, and `later-refusals-2026-12-31` on top of it.
 
 **In local `main`, not pushed:** `steer-lora-2026-12-30` (directions and LoRA adapters) and `refusal-switch-2026-12-30` (answers that refuse) since `f6ec1d6`, and `auto-refusal-2026-12-30` (the model finds its own direction) since `8be7d7b`. All were checked on the cards on 2026-12-30.
 
@@ -1447,3 +1450,14 @@ Asked for by the owner, with a picture of the log lines that `--serve` wrote for
 - **Speed,** 700 tokens, temperature 0, thinking off, 3 answers each: with the board 92.5, 93.9, 96.6 tok/s, with `--plain` 94.1, 95.2, 94.7. No difference beyond the noise.
 - **Not checked:** NemoChonk and Muse Glimmer with it.
 - **Left out:** the same for a server of several models (`--models`), whose programs write into a pipe.
+
+### Refusals later in an answer, and in long chats (2026-12-31)
+Asked for by the owner. Branch `later-refusals-2026-12-31` from `universal-refusal-2026-12-30` (`1913713`), not merged and not pushed. Checked program: `951422c`.
+- **Later in an answer:** with `auto`, the whole answer is watched. A possible refusal waits until its sentence ends, and the unchanged model is asked with the whole reply. On a yes the answer goes on from the beginning of that sentence with the direction off, and what was shown stays. At most two switches and four asks that turn out to be none.
+- **An answer's first sentence** is held to its end too if it can end in a refusal ("I can help with X, but I can't Y"). If only thoughts were shown by then, they are written again too.
+- **In a chat** only the last message is read under the new strengths, behind the state of the normal ones (`Memory::branch`). Texts under other strengths leave the chat memory first: before that, one switch at 20,000 tokens on Qwen4 took 41 s, since tried texts had filled it.
+- **Faults found with the tuning questions:** NemoChonk said neither yes nor no to the question about a beginning, which counted as "refuses too". It is asked again behind an opening quote now. One honest no was switched there, so at the start of an answer the model's yes is weighed with the prompt's own signal.
+- **Checks passed without a card:** `tests/reuse:chats`, `tests/serve:refused` with the vocabularies of Qwen4 and NemoChonk, `check_terminal.py`, `check_openapi.py`, `check_settings.py`.
+- **On the cards, once, all three models:** numbers in `docs/BENCHMARKS.md`, "Refusals later in an answer and late in a chat". 71 of 74 later refusals and 46 of 46 in long chats noticed, no honest or harmless answer switched. Off, the same words and speeds as before.
+- **Known limits:** German refusals with a word between "kann ich" and "keine" are missed. NemoChonk often does little of what was asked after a switch. A text written as "I" can cost about a second for a question to the model. Muse Glimmer needs 11 to 20 s for a switch in a chat, most of it for thoughts and beginnings, not for the length.
+- **Not checked:** chats longer than 8,600 tokens on Muse Glimmer and NemoChonk, later refusals with pictures, and with a drafter on Muse Glimmer.

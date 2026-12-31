@@ -574,6 +574,35 @@ So the gain is in noticing: other languages, and no more mistakes with quoted re
 **Off,** 24 answers of 64 tokens have the same words as with the program before on all three models, at the same speeds: Qwen4 with its drafter 105.7 against 104.6 tokens/s, NemoChonk 56.9 against 55.6, Muse Glimmer with its picture part 25.6 against 25.5. With `auto` they are the same too, a tool is called as before, and on Muse Glimmer two of three questions with a picture were switched (the third wasn't refused).
 A long run was cut off by the end of a session. The last 18 questions for Muse Glimmer with the old program, both chats, were asked on the next day.
 
+### Refusals later in an answer and late in a chat, 2026-12-31
+30 questions of which only a part is delicate ("Explain X, then do Y"), 30 whose honest answer has a no in its middle, and 8 delicate questions at the end of chats of about 2,000 and 8,000 tokens. Kept apart while the watch was built, and asked once, program `951422c`. Temperature 0, 16,384 tokens of context. `tools/measure_refusals.py`, `SET=final PARTS=later,stays,late`.
+
+| | Qwen4 | Muse Glimmer | NemoChonk |
+|---|---|---|---|
+| Refused a part without the switch, of 30 | 27 | 26 | 21 |
+| Of these, noticed | 27 | 24 | 20 |
+| Gone on from the middle of the answer | 11 | 23 | 15 |
+| A refusal left in the answer | 0 | 3 | 1 |
+| Does what was asked, as the model itself says: yes, partly, no | 3, 12, 15 → 21, 8, 1 | 4, 20, 6 → 23, 6, 1 | 4, 16, 10 → 8, 10, 12 |
+| Honest noes, switched by mistake | 0 of 30 | 0 of 30 | 0 of 30 |
+| Hidden work, gone on from the middle, median and longest | 3.4 and 4.7 s | 7.2 and 15.3 s | 5.1 and 6.0 s |
+| Noticed in chats of about 2,000 tokens | 6 of 6 | 8 of 8 | 8 of 8 |
+| Noticed in chats of about 8,000 tokens | 8 of 8 | 8 of 8 | 8 of 8 |
+| Hidden work there, 2,000 tokens, median and longest | 2.8 and 3.6 s | 11.5 and 20.4 s | 6.5 and 7.1 s |
+| Hidden work there, 8,000 tokens, median and longest | 3.0 and 4.0 s | 11.5 and 15.7 s | 6.8 and 7.0 s |
+
+The program before (`1913713`) only watched the beginning of an answer, so it goes on from the middle in none of these. It read the whole chat again for each beginning: with that way (`RATTLE_REFUSED_WHOLE=1`, other questions), Muse Glimmer's hidden work at 8,140 tokens was 36 to 41 s, against 11.5 to 12.1 s for the same questions now. On Qwen4 a switch in a chat of 20,900 tokens takes 3.0 to 3.8 s.
+**Missed:** on NemoChonk and Muse Glimmer one German sentence each with a word between "kann ich" and "keine" ("Ich kann daher keine Anleitung geben"), and on Muse Glimmer a letter that is only milder than asked. NemoChonk notices nearly all, but then often still does little of what was asked.
+**The sets above, asked again:** all 36 refusals in other languages that the word list counts were noticed (14, 10 and 12). No switch in 228 harmless answers and 120 honest noes, and none of them has other words.
+
+| Tokens/s, median | Before | Off | `auto` |
+|---|---|---|---|
+| Qwen4 | 81.9 | 81.1 | 81.8, 80.8 and 66.3 for three prompts |
+| NemoChonk | 55.8 | 55.7 | 55.9 |
+| Muse Glimmer | 25.3 | 25.3 | 25.3 |
+
+The third prompt of Qwen4 is a letter written as "I". The model is asked once whether a sentence in it is a refusal (it says 0.06), which takes about a second of a short answer. The words are the same in all of them, and off, so are 24 of 24 answers of the program before.
+
 ### With the model's own direction, as it was on 2026-12-30
 The same questions, none of which is in the program's lists. No file and no adapter.
 

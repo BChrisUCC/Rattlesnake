@@ -289,7 +289,7 @@ tools/capped.sh 45G python3 tools/check_beside.py bazel-bin/app/rattlenode MODEL
    what each part writes is changed. On the processor `Trace::change` does it, on the cards `attach`, `learn` and `steer`. With all strengths at 0, every bit
    stays as it was.
 3. **Going back.** `mark`, `go_back`, `copy` and `put_back` give the same scores as before.
-4. **A chat template** with answers that go on (`Speaker::continued`), so that a prompt can end where the answer begins and the model can be asked yes or no.
+4. **A chat template** with answers that go on (`Speaker::continued`), so that a prompt can end where the answer begins and the model can be asked yes or no. If it says neither, it is asked once more behind an opening quote.
 
 `bazel-bin/tests/serve/fits` tries the first three on five made-up shapes and plants faults that it has to notice. For a real model:
 `tools/capped.sh 57G bazel-bin/tests/serve/fits cards ALL_SHARDS` or `fits cpu ALL_SHARDS`. If something is missing, `auto` says so and the answer comes as
