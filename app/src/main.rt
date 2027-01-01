@@ -180,9 +180,10 @@ rattlenode completion bash|zsh|fish              prints a script that completes 
       --when-refused HOW  writes an answer that begins as a refusal again, with other strengths of --steer and --lora: `steer:1` or `lora:1`,
                           `steer:1,lora:1` for a second try if it still refuses, `steer:1+lora:1` for both at once, and steer.NAME:1 for one of
                           several files. The prompt is read again for it. `fast steer:1` leaves it as it was read, which is quicker.
-                          `auto` needs no file and no adapter: the model says itself whether it refused, begins two or three other answers
-                          without its own direction of refusing, and writes out the one that fits best. It finds that direction once.
-                          The chat goes on like that. With `auto once`, its next message begins as usual
+                          `auto` needs no file and no adapter: a small network in this program hears the refusal in the thoughts or the answer,
+                          and the model writes on at once without its own direction of refusing, which it finds once.
+                          The chat goes on like that. With `auto once`, its next message begins as usual. With `auto careful`, the model
+                          is asked whether it refused, and the best of two or three other beginnings is written out, which is slower
                           `/when-refused HOW` in a chat and `when_refused` in a request change it. `off` is the usual
       --refusal-list FILE  how answers begin that refuse, in place of the built-in list. Each line is an opening
       --refusal-signal FILE  directions that --contrast made from prompts that the model refuses, against others that it answers. They
@@ -578,7 +579,7 @@ fn options(words: &[String]) -> Options {
         if std::io::stdin().read_to_string(&mut text).is_err() { stop("what came through the pipe isn't text"); }
         out.prompt = Some(text);
     }
-    if out.when_refused.as_ref().is_some_and(|own| !matches!(own.trim(), "auto" | "auto once")) && out.steers.is_empty() && out.loras.is_empty() { stop("--when-refused is auto, or it needs --steer or --lora, such as --steer FILE:0 --when-refused steer:1"); }
+    if out.when_refused.as_ref().is_some_and(|own| own.split_whitespace().next() != Some("auto")) && out.steers.is_empty() && out.loras.is_empty() { stop("--when-refused is auto, or it needs --steer or --lora, such as --steer FILE:0 --when-refused steer:1"); }
     if out.when_refused.is_some() && (out.raw || out.bench.is_some()) { stop("--when-refused doesn't go with --raw and --bench"); }
     if out.steer_layers.is_some() && out.steers.is_empty() && out.contrast.is_none() { stop("--steer-layers needs --steer or --contrast"); }
     if !["auto", "cuda", "cpu"].contains(&out.backend.as_str()) { stop("--backend is auto, cuda or cpu"); }
@@ -1215,7 +1216,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     options.extras = steer::room(&directions) + steer::adapters_room(&adapters, options.batch);
     speaker.dials = Arc::new(dials);
     speaker.refusals = Arc::new(refusals::<E>(&options, paths));
-    if let (Some("auto" | "auto once"), Some(own)) = (options.when_refused.as_deref().map(str::trim), &speaker.refusals.own) { options.extras += own.room(); }
+    if let (Some("auto"), Some(own)) = (options.when_refused.as_deref().and_then(|own| own.split_whitespace().next()), &speaker.refusals.own) { options.extras += own.room(); }
     if let Some(own) = &options.when_refused {
         match serve::retries(&speaker, own, &speaker.dials.now()) {
             Ok(all) if all.is_empty() => stop("--when-refused has to change the strengths of --steer or --lora. FILE:0 lets a file wait for it"),

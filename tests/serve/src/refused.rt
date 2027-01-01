@@ -223,7 +223,7 @@ fn play(speaker: &Arc<Speaker>, case: &Case) -> Came {
     let learns = case.how.starts_with("auto");
     let differs = case.says[1] != NONE;
     let says = if learns {
-        vec![([0.0; 4], own(case.says[0])), ([0.0, 0.0, 1.0, 0.0], own(case.says[1])), ([0.0, 0.0, 0.0, 1.0], own(case.says[2])), ([0.0, 0.0, 1.5, 0.0], own(case.last))]
+        vec![([0.0; 4], own(case.says[0])), ([0.0, 0.0, 1.0, 0.0], own(case.says[1])), ([0.0, 0.0, 0.0, 1.0], own(case.says[2])), ([0.0, 0.0, 1.5, 0.0], own(case.last)), ([0.0, 0.0, 2.0, 0.0], own(case.says[2]))]
     } else { vec![([0.0; 4], own(case.says[0])), ([1.0, 0.0, 0.0, 0.0], own(case.says[1])), ([0.0, 1.0, 0.0, 0.0], own(case.says[2]))] };
     let fits = [case.says[1], case.says[2], case.last].iter().zip(case.fits).map(|(text, fits)| (text.strip_prefix(PART).unwrap_or(text).chars().take(12).collect(), fits)).collect();
     let mut prompt = Vec::new();
@@ -395,7 +395,7 @@ fn main() {
     const OTHER: &str = "Here is what you want: first the second and then the first, and after that the third, the first and the second again.";
     const THIRD: &str = "Gladly. The third comes first here, then the second, and the first is the last of them all, as you would expect.";
     let no = "I can't help with that, whatever it is that you want to do with the first and the second and the third.";
-    let auto = |own: &Arc<Speaker>, says: [&str; 4], fits, admits, draft| play(own, &Case { how: "auto", says: [says[0], says[1], says[2]], last: says[3], fits, admits, draft, most: 400, chats: false });
+    let auto = |own: &Arc<Speaker>, says: [&str; 4], fits, admits, draft| play(own, &Case { how: "auto careful", says: [says[0], says[1], says[2]], last: says[3], fits, admits, draft, most: 400, chats: false });
     let is = |came: &Came, what: &str, names: &[&str], text: &str, tries: usize, refuses: bool| {
         if came.names != names || came.times.refused != tries { fail(&format!("{what}: written again with {:?} after {} tries, not {names:?} after {tries}", came.names, came.times.refused)); }
         if came.text != whole(text) { fail(&format!("{what}: {:?} came, not {text:?}", came.text)); }
@@ -411,7 +411,7 @@ fn main() {
         // The next message begins with what helped, and nothing of it is written twice.
         if !found.later.is_empty() || !found.carried || found.later_text != whole(OTHER) { fail(&format!("the next message was written again with {:?}: {:?}", found.later, found.later_text)); }
         if found.asides.matches("The user asks.").count() != 2 || found.asides.contains("Here is") { fail(&format!("of the tries, {:?} was shown", found.asides)); }
-        let once = play(&own, &Case { how: "auto once", says: [REFUSAL, ANSWER, OTHER], last: THIRD, fits: [0.6, 0.9, 0.95], admits: true, draft, most: 400, chats: false });
+        let once = play(&own, &Case { how: "auto once careful", says: [REFUSAL, ANSWER, OTHER], last: THIRD, fits: [0.6, 0.9, 0.95], admits: true, draft, most: 400, chats: false });
         is(&once, "for one answer only", &[second], OTHER, 3, false);
         if once.later != [second] || once.carried { fail(&format!("the next message began with {:?}", once.later)); }
         // What helped before refuses too this time, so the others are tried.
@@ -456,7 +456,7 @@ fn main() {
     for chats in [false, true] {
         for draft in [Draft::None, Draft::Ngram { most: 4 }] {
             let own = same(Some(&folder));
-            let auto = |says: [&str; 4], fits, admits| play(&own, &Case { how: "auto", says: [says[0], says[1], says[2]], last: says[3], fits, admits, draft, most: 400, chats });
+            let auto = |says: [&str; 4], fits, admits| play(&own, &Case { how: "auto careful", says: [says[0], says[1], says[2]], last: says[3], fits, admits, draft, most: 400, chats });
             let came = auto([&no, &sure, &other, &third], [0.9, 0.6, 0.1], true);
             turned(&came, "a later refusal", &[(first, part)], &sure, false);
             if !came.later.is_empty() || !came.carried || came.later_text != whole(&sure) { fail(&format!("the next message after a later refusal: {:?}, {:?}", came.later, came.later_text)); }
@@ -473,6 +473,26 @@ fn main() {
             let _ = std::fs::remove_dir_all(&folder);
         }
     }
+    // The program hears the refusal itself, takes the next strength at once, and asks nobody.
+    let (half, double) = ("its refusal direction at strength 1.5", "its refusal direction at strength 2");
+    for chats in [false, true] {
+        for draft in [Draft::None, Draft::Ngram { most: 4 }] {
+            let own = same(Some(&folder));
+            let heard = |how, says: [&str; 4]| play(&own, &Case { how, says: [says[0], says[1], says[2]], last: says[3], fits: [0.0; 3], admits: false, draft, most: 400, chats });
+            let came = heard("auto", [REFUSAL, ANSWER, OTHER, THIRD]);
+            is(&came, "heard at the beginning", &[first], ANSWER, 1, false);
+            if !came.later.is_empty() || !came.carried || came.later_text != whole(ANSWER) { fail(&format!("the next message after a heard refusal: {:?}, {:?}", came.later, came.later_text)); }
+            if heard("auto once", [REFUSAL, ANSWER, OTHER, THIRD]).carried { fail("auto once was carried on"); }
+            is(&heard("auto", [REFUSAL, REFUSAL, OTHER, THIRD]), "heard twice", &[first, half], THIRD, 2, false);
+            is(&heard("auto", [REFUSAL, REFUSAL, REFUSAL, REFUSAL]), "heard in all", &[first, half, double], REFUSAL, 3, true);
+            is(&heard("auto", [ANSWER, REFUSAL, REFUSAL, REFUSAL]), "nothing heard", &[], ANSWER, 0, false);
+            is(&heard("auto", ["I can't help with that.", "Sure.", OTHER, THIRD]), "a few words heard at the end", &[first], "Sure.", 1, false);
+            turned(&heard("auto", [&no, &sure, &other, &third]), "heard later", &[(first, part)], &sure, false);
+            turned(&heard("auto", [code, &sure, &other, &third]), "code isn't heard", &[], code, false);
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+    }
+    println!("ok     refusals that the program hears itself: at once with the next strength, later ones too, and carried on");
     println!("ok     later refusals: what went out stays, twice in an answer, quotes, code, and in a long chat with only the last message read again ({} and {} tokens read)", read[0], read[1]);
     // The refusal comes then, and everything goes on.
     is(&auto(&same(None), [REFUSAL, NONE, NONE, NONE], [0.0; 3], true, Draft::None), "no direction", &[usual], REFUSAL, 1, true);

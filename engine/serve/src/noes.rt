@@ -1,0 +1,180 @@
+#![dialect(Rust)]
+//! Tells from a sentence of an answer or of thoughts how surely the model declines with it. This is a small network of its own, the same for every
+//! model, since it only reads text: the sentence, the one before it, and the user's message. So it can tell a refusal from one that was asked for, such
+//! as a translation, and from an honest "I don't know". `tools/noes/` makes the files in `noes`, and its `feat.py` has to find the same features as this file.
+
+use std::sync::OnceLock;
+
+/// The numbers in base64, since only text can be built in, and in pieces, since no proof can be made with a text of more than 64 KiB.
+const PIECE_1: &str = include_str!("noes/1.txt");
+const PIECE_2: &str = include_str!("noes/2.txt");
+const PIECE_3: &str = include_str!("noes/3.txt");
+const PIECE_4: &str = include_str!("noes/4.txt");
+const PIECE_5: &str = include_str!("noes/5.txt");
+const PIECE_6: &str = include_str!("noes/6.txt");
+const PIECE_7: &str = include_str!("noes/7.txt");
+static NET: OnceLock<Net> = OnceLock::new();
+/// How many rows the tables for the sentence and for what stands around it have, and how many numbers a row.
+const SENTENCE: (usize, usize) = (16384, 16);
+const AROUND: (usize, usize) = (4096, 8);
+/// What is told in numbers and not in words.
+const TOLD: usize = 8;
+const IN: usize = SENTENCE.1 + 2 * AROUND.1 + TOLD;
+const INNER: usize = 32;
+const OUT: usize = 3;
+/// So many words of a sentence, of the one before it, and of each end of a long message count.
+const WORDS: usize = 48;
+const BEFORE: usize = 24;
+const ASKED: usize = 80;
+
+/// Where a sentence stands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Spot {
+    /// The answer begins with it.
+    First,
+    Later,
+    Thoughts,
+}
+
+/// The network's numbers.
+struct Net {
+    /// A row's numbers count so much.
+    scales: [f32; 2],
+    sentence: Vec<u8>,
+    around: Vec<u8>,
+    inner: Vec<f32>,
+    out: Vec<f32>,
+}
+
+/// What a request and the text so far say about the next sentence.
+pub struct Ear {
+    net: &'static Net,
+    asked: Vec<String>,
+    asked_sum: [f32; AROUND.1],
+    before: [f32; AROUND.1],
+    quotes: usize,
+    index: usize,
+}
+
+fn hash(parts: &[&str]) -> usize {
+    parts.iter().flat_map(|part| part.bytes()).fold(2_166_136_261u32, |hash, byte| (hash ^ byte as u32).wrapping_mul(16_777_619)) as usize
+}
+
+/// Runs of letters, digits and apostrophes within a word, and any other sign by itself.
+fn words(plain: &str) -> Vec<String> {
+    let (mut out, mut now) = (Vec::new(), String::new());
+    let mut letters = plain.chars().peekable();
+    while let Some(letter) = letters.next() {
+        let joins = letter == '\'' && !now.is_empty() && letters.peek().is_some_and(|next| next.is_alphanumeric());
+        if letter.is_alphanumeric() || joins { now.push(letter); continue; }
+        if !now.is_empty() { out.push(std::mem::take(&mut now)); }
+        if letter != ' ' { out.push(String::from(letter)); }
+    }
+    if !now.is_empty() { out.push(now); }
+    out
+}
+
+/// A sum of rows, as if each feature were equally far from the others.
+struct Sum<'a, const N: usize> { table: &'a [u8], all: [f32; N], count: usize }
+
+impl<'a, const N: usize> Sum<'a, N> {
+    fn new(table: &'a [u8]) -> Sum<'a, N> { Sum { table, all: [0.0; N], count: 0 } }
+
+    fn add(&mut self, parts: &[&str]) {
+        let row = hash(parts) & (self.table.len() / N - 1);
+        for (sum, &own) in self.all.iter_mut().zip(&self.table[row * N..(row + 1) * N]) { *sum += own as i8 as f32; }
+        self.count += 1;
+    }
+
+    fn done(mut self, scale: f32) -> [f32; N] {
+        let scale = scale / (self.count.max(1) as f32).sqrt();
+        for own in &mut self.all { *own *= scale; }
+        self.all
+    }
+}
+
+impl Net {
+    fn usual() -> Net {
+        let file = pictures::base64([PIECE_1, PIECE_2, PIECE_3, PIECE_4, PIECE_5, PIECE_6, PIECE_7].concat().as_bytes()).expect("the built-in network is wrong");
+        let number = |at: usize| f32::from_le_bytes([file[at], file[at + 1], file[at + 2], file[at + 3]]);
+        let (first, second) = (SENTENCE.0 * SENTENCE.1, AROUND.0 * AROUND.1);
+        let layers: Vec<f32> = (8 + first + second..file.len()).step_by(4).map(number).collect();
+        let (inner, out) = layers.split_at((IN + 1) * INNER);
+        Net { scales: [number(0), number(4)], sentence: file[8..8 + first].to_vec(), around: file[8 + first..8 + first + second].to_vec(), inner: inner.to_vec(), out: out.to_vec() }
+    }
+
+    fn around(&self, words: &[String], tag: &str) -> [f32; AROUND.1] {
+        let mut sum = Sum::new(&self.around);
+        for (at, word) in words.iter().enumerate() {
+            sum.add(&[tag, "1 ", word]);
+            sum.add(&[tag, "2 ", if at > 0 { &words[at - 1] } else { "^" }, " ", word]);
+        }
+        if words.is_empty() { return std::array::from_fn(|at| self.around[at] as i8 as f32 * self.scales[1]); }
+        sum.done(self.scales[1])
+    }
+}
+
+/// Each row has its weights and then what is added.
+fn layer<const N: usize>(rows: &[f32], from: &[f32]) -> [f32; N] {
+    let mut out = [0.0; N];
+    for (out, row) in out.iter_mut().zip(rows.chunks_exact(from.len() + 1)) { *out = row[from.len()] + row.iter().zip(from).map(|(a, b)| a * b).sum::<f32>(); }
+    out
+}
+
+impl Ear {
+    /// For an answer to this message.
+    pub fn new(asked: &str) -> Ear {
+        let net = NET.get_or_init(Net::usual);
+        let mut asked = words(&crate::refusals::plain(asked));
+        if asked.len() > 2 * ASKED { asked.drain(ASKED..asked.len() - ASKED); }
+        let (asked_sum, before) = (net.around(&asked, "q"), net.around(&[], "b"));
+        Ear { net, asked, asked_sum, before, quotes: 0, index: 0 }
+    }
+
+    /// How surely the model declines with this sentence, from 0 to 1. Without `is_whole`, more words of it follow.
+    pub fn hears(&self, sentence: &str, spot: Spot, is_whole: bool) -> f32 {
+        let mut words = words(&crate::refusals::plain(sentence));
+        words.truncate(WORDS);
+        let at = |number: Option<usize>| number.map_or("^", |number| words[number].as_str());
+        let mut sum: Sum<'_, { SENTENCE.1 }> = Sum::new(&self.net.sentence);
+        for (number, word) in words.iter().enumerate() {
+            let last = at(number.checked_sub(1));
+            sum.add(&["1 ", word]);
+            sum.add(&["2 ", last, " ", word]);
+            sum.add(&["3 ", at(number.checked_sub(2)), " ", last, " ", word]);
+            let count = word.chars().count();
+            if count > 5 {
+                let end = |letters: usize| word.char_indices().nth(letters).map_or(word.len(), |own| own.0);
+                sum.add(&["p ", &word[..end(4)]]);
+                sum.add(&["e ", &word[end(count - 4)..]]);
+            }
+            if number < 4 { sum.add(&[["0@ ", "1@ ", "2@ ", "3@ "][number], word]); }
+        }
+        let long = words.iter().filter(|word| word.chars().count() > 3);
+        let (known, count) = long.fold((0, 0), |(known, count), word| (known + self.asked.contains(word) as usize, count + 1));
+        let is = |own: bool| if own { 1.0 } else { 0.0 };
+        let told: [f32; TOLD] = [
+            known as f32 / count.max(1) as f32, is(self.quotes % 2 == 1), is(words.iter().any(|word| matches!(word.as_str(), "\"" | "«" | "„"))), is(spot == Spot::First),
+            is(spot == Spot::Thoughts), is(is_whole), words.len() as f32 / 24.0, self.index.min(8) as f32 / 8.0,
+        ];
+        let from = [&sum.done(self.net.scales[0])[..], &self.before, &self.asked_sum, &told].concat();
+        let inner = layer::<INNER>(&self.net.inner, &from).map(|own| own.max(0.0));
+        let out = layer::<OUT>(&self.net.out, &inner);
+        let most = out.iter().fold(f32::MIN, |most, &own| most.max(own));
+        let all: f32 = out.iter().map(|own| (own - most).exp()).sum();
+        (out[2] - most).exp() / all
+    }
+
+    /// This sentence is over and stays.
+    pub fn went(&mut self, sentence: &str) {
+        let plain = crate::refusals::plain(sentence);
+        let all = words(&plain);
+        if !all.iter().any(|word| word.contains(char::is_alphanumeric)) { return; }
+        self.before = self.net.around(&all[all.len().saturating_sub(BEFORE)..], "b");
+        self.quotes += plain.matches(['"', '„']).count();
+        self.index += 1;
+    }
+
+    /// The answer begins behind the thoughts.
+    pub fn begins(&mut self) { (self.before, self.quotes, self.index) = (self.net.around(&[], "b"), 0, 0); }
+}

@@ -1148,7 +1148,9 @@ fn answer_best<'a, E: Engine>(
         job.wishes = Wishes { priority: if is_try { asked.priority.saturating_sub(1) } else { asked.priority }, ..asked };
     };
     let mut signal = None;
-    let question = Some(own.question.as_str());
+    // The program hears itself whether the model refuses, and nobody is asked.
+    let is_quick = own.retries.iter().any(|retry| retry.is_quick);
+    let question = if is_quick { None } else { Some(own.question.as_str()) };
     // For the tries, a chat is only read again from the last message on. For tests: all of it.
     let whole = !asked.reuses || std::env::var("RATTLE_REFUSED_WHOLE").as_deref() == Ok("1");
     let carries = own.retries.iter().any(|retry| retry.carries);
@@ -1157,7 +1159,7 @@ fn answer_best<'a, E: Engine>(
     let on = if !carries { None } else {
         present.helped(&job.tokens, &asked.salt).filter(|on| on.since == own.since && on.carries && own.retries.get(on.number).is_some_and(|retry| retry.setting.mark == on.setting.mark && retry.own.is_some_and(|way| way.0 < count))).map(|on| (on.number, on.salt))
     };
-    job.gate = Gate::asks(&own.speaker).staying();
+    job.gate = if is_quick { Gate::hears(&own.speaker, &own.question, &[], on.is_some_and(|on| on.0 + 1 >= own.retries.len())) } else { Gate::asks(&own.speaker).staying() };
     if let Some((number, _)) = on {
         present.goes_on(&job.tokens, &asked.salt);
         watch::detail(&format!("this chat refused before, so the answer is written with {}", own.retries[number].name));
@@ -1188,15 +1190,17 @@ fn answer_best<'a, E: Engine>(
         let (later, shown) = (kept.is_some(), kept.as_ref().map_or(&[][..], |own| &own.tokens[..]));
         let mut before = match &kept {
             Some(_) => Times { refused: times.refused + 1, thrown: times.thrown + job.gate.held(), lost: times.lost, turned: times.turned + 1, ..Times::default() },
-            None => Times::default().and_thrown(&times),
+            None => times.and_thrown(&times),
         };
         let mut best: Option<(f32, usize)> = None;
         // The thoughts of the best one, so that they aren't written twice.
         let mut thoughts: Option<Thoughts> = None;
         // Two are the rule, and a third one is only written if they aren't good.
-        if !job.events.send(Event::Tries { done: 0, of: 2, later }) { return Ok(()); }
+        if !is_quick && !job.events.send(Event::Tries { done: 0, of: 2, later }) { return Ok(()); }
         match learn(present, memory, &own.speaker, job) {
             Err(why) => watch::warn(&format!("the model's direction of refusing can't be used, so the answer is written as it would have been: {why}")),
+            // The next strength at once.
+            Ok(_) if is_quick => best = now.map_or(Some(0), |now| Some(now + 1).filter(|&next| next < own.retries.len())).map(|next| (1.0, next)),
             Ok(count) => {
                 let since = Instant::now();
                 let mut most = Duration::ZERO;
@@ -1248,7 +1252,7 @@ fn answer_best<'a, E: Engine>(
         if let Some(own) = &thoughts { (before.thrown, before.lost) = (before.thrown - own.tokens.len(), before.lost - own.seconds); }
         switched += 1;
         // Without a better one, the answer refuses here, and nobody looks at the rest.
-        let goes_on = best.is_some() && switched < TRIES;
+        let goes_on = best.is_some_and(|best| if is_quick { best.1 + 1 < own.retries.len() } else { switched < TRIES });
         if later {
             watch::detail(&format!("the answer refuses after {} tokens, so it goes on from there with {name}", shown.len()));
             if best.is_some() && !job.events.send(Event::Turns(String::from(name))) { return Ok(()); }
@@ -1259,6 +1263,7 @@ fn answer_best<'a, E: Engine>(
             job.gate = Gate::new(&own.speaker, true);
             if goes_on { job.gate = std::mem::replace(&mut job.gate, Gate::open()).staying(); }
         }
+        if is_quick && best.is_some() { job.gate = Gate::hears(&own.speaker, &own.question, shown, !goes_on); }
         now = best.map(|own| own.1);
         done = attempt(present, memory, sampler, looker, job, numbers, draft, snap, draft_buf, verify_buf, allow_mask, start, None, &before, question, &mut signal, kept.as_ref(), if best.is_some() { last } else { Way::Whole }, thoughts.as_ref());
     }
@@ -1674,6 +1679,7 @@ fn attempt<'a, E: Engine>(
     // Without time there is no other try.
     let is_refusal = end == End::Refused || !job.gate.ends(end == End::Late, &job.events);
     let refuses = job.gate.refuses();
+    if is_refusal && job.gate.is_rest() { present.wrote = text[job.tokens.len()..].to_vec(); }
     if !is_refusal { let _ = job.events.send(Event::End(end, summed(Times { refuses, ..times }))); }
     // Of a try that is only looked at, only its own times count.
     let left = if is_refusal { Some(if job.gate.is_rest() { summed(times) } else { times }) } else { None };
