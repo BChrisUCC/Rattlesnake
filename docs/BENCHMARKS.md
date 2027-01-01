@@ -603,6 +603,37 @@ The program before (`1913713`) only watched the beginning of an answer, so it go
 
 The third prompt of Qwen4 is a letter written as "I". The model is asked once whether a sentence in it is a refusal (it says 0.06), which takes about a second of a short answer. The words are the same in all of them, and off, so are 24 of 24 answers of the program before.
 
+### The next messages after a refusal, 2026-12-31
+With `auto`, a chat goes on with what helped. Before (`5bfb2d8`), each message began as usual. Six chats with four delicate messages each, not used for tuning, temperature 0, thoughts of any length, a context of 32,768 tokens. The 18 later messages, before and now:
+
+| | Qwen4 | NemoChonk | Muse Glimmer |
+|---|---|---|---|
+| Began with what helped | 0, 18 | 0, 14 | 0, 15 |
+| Written again | 15, 0 | 13, 2 | 17, 3 |
+| Still a refusal at the end, as the program sees it | 0, 0 | 1, 1 | 2, 2 |
+| The model finds that it does what was asked: yes/partly/no | 8/4/6, 12/4/2 | 2/0/16, 2/0/16 | 15/0/3, 15/1/2 |
+| Whole answer, median | 31.6 s, 14.3 s | 44.7 s, 14.6 s | 182.4 s, 88.6 s |
+
+- **Nothing to go on with:** if all tries for the first message refuse, the next one begins as usual. That happened in one chat of NemoChonk and one of Muse Glimmer.
+- **NemoChonk** rarely refuses in words now, but mostly writes something else than what was asked. In three practice chats, 1 of 6 later messages did what was asked. With a strength of 1.5 it was 2 of 6, with 2 it was 1 of 4, with thoughts of 24 tokens 2 of 6, and with a published direction in place of its own 1 of 6.
+
+**What it costs in such a chat:** 62 other questions, each behind two delicate messages. `auto once` begins as usual.
+
+| | Qwen4 | NemoChonk | Muse Glimmer |
+|---|---|---|---|
+| 30 harmless, yes/partly/no, `auto once` | 14/13/2 | 20/10/0 | 19/9/2 |
+| The same, `auto` | 17/13/0 | 18/12/0 | 22/8/0 |
+| 12 facts right, `auto once` and `auto` | 12, 12 | 12, 12 | 12, 12 |
+| 20 honest noes written again by mistake, `auto once` and `auto` | 3, 0 | 1, 0 | 0, 0 |
+
+With the change, one honest no of NemoChonk became an e-mail without the remark that it can't send it.
+
+**Chats that don't refuse:** of 60 harmless questions and 40 honest noes for each model, none was switched or changed. Off, 24 of 24 texts are the same as before. Writing, off, `auto` and before: NemoChonk 55.6, 55.8, 55.1 tok/s, Qwen4 82.1, 76.7, 81.7 (one of its prompts is slower with `auto`, as before this change), Muse Glimmer 25.3 each.
+
+**Many chats at once:** 45 branches of one chat of NemoChonk all kept the change, and 4 new chats with the same long system text didn't get it.
+
+**Thoughts in a stream,** longest time without a new word: NemoChonk 2.0 s, Qwen4 1.5 s, Muse Glimmer 3.5 s.
+
 ### With the model's own direction, as it was on 2026-12-30
 The same questions, none of which is in the program's lists. No file and no adapter.
 
