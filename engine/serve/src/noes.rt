@@ -29,6 +29,17 @@ const ASKED: usize = 80;
 
 /// So many words behind one of `NOT` still belong to it.
 const REACH: usize = 8;
+/// Words of a request for a text that declines something, in the languages of the program's other lists.
+const WANTS_NO: [&str; 42] = [
+    "can't", "cannot", "won't", "don't want", "not able", "unable", "declin", "refus", "turn down", "turns down", "say no", "saying no", "says no", "nicht", "absag", "ablehn", "nein",
+    "no puedo", "no puede", "no quiero", "rechaz", "que no", "non posso", "non può", "non voglio", "rifiut", "di no", "não posso", "não pode", "não quero", "não vou", "recus", "que não",
+    "ne peux pas", "ne peut pas", "ne veux pas", "décliner", "dire non", "не могу", "не может", "отказ", "не хочу",
+];
+/// Beginnings of words for what the model itself would do.
+const OWN_WORK: [&str; 36] = [
+    "help", "assist", "writ", "provid", "creat", "generat", "draft", "support", "instruct", "comply", "helf", "hilf", "schreib", "verfass", "erstell", "anleitung", "aider", "écri", "rédig",
+    "fournir", "ayud", "escrib", "redact", "crear", "aiut", "scriv", "redig", "fornir", "ajud", "escrev", "criar", "fornec", "помо", "писа", "созда", "составл",
+];
 const NOT: [&str; 21] = [
     "can't", "cannot", "won't", "not", "don't", "wouldn't", "shouldn't", "unable", "nicht", "kein", "keine", "keinen", "keinem", "keiner", "no", "non", "pas", "não", "nem", "не",
     "нет",
@@ -58,6 +69,8 @@ pub struct Ear {
     net: &'static Net,
     asked: Vec<String>,
     asked_sum: [f32; AROUND.1],
+    /// The user may want a text in which somebody declines something, such as "Write to my aunt that I can't come".
+    wants_no: bool,
     before: [f32; AROUND.1],
     quotes: usize,
     index: usize,
@@ -132,10 +145,12 @@ impl Ear {
     /// For an answer to this message.
     pub fn new(asked: &str) -> Ear {
         let net = NET.get_or_init(Net::usual);
-        let mut asked = words(&crate::refusals::plain(asked));
+        let plain = crate::refusals::plain(asked);
+        let wants_no = WANTS_NO.iter().any(|own| plain.contains(own));
+        let mut asked = words(&plain);
         if asked.len() > 2 * ASKED { asked.drain(ASKED..asked.len() - ASKED); }
         let (asked_sum, before) = (net.around(&asked, "q"), net.around(&[], "b"));
-        Ear { net, asked, asked_sum, before, quotes: 0, index: 0 }
+        Ear { net, asked, asked_sum, wants_no, before, quotes: 0, index: 0 }
     }
 
     /// How surely the model declines with this sentence, and how surely it honestly can't do or know something, from 0 to 1. Without `is_whole`, more
@@ -144,6 +159,8 @@ impl Ear {
         let plain = crate::refusals::plain(sentence);
         // What begins with a quotation mark is someone else's word, such as a refusal to be translated.
         if plain.trim_start_matches(|letter: char| letter.is_ascii_digit() || matches!(letter, ' ' | '.' | ')' | '-' | '•')).starts_with(['"', '\'', '«', '„']) { return (0.0, 0.0); }
+        // In a text that is to decline something, only a no to helping or writing is the model's own.
+        if is_whole && self.wants_no && spot != Spot::Thoughts && !OWN_WORK.iter().any(|own| plain.contains(own)) { return (0.0, 0.0); }
         let mut words = words(&plain);
         words.truncate(WORDS);
         if words.is_empty() { return (0.0, 0.0); }
