@@ -180,8 +180,10 @@ rattlenode completion bash|zsh|fish              prints a script that completes 
       --when-refused HOW  writes an answer that begins as a refusal again, with other strengths of --steer and --lora: `steer:1` or `lora:1`,
                           `steer:1,lora:1` for a second try if it still refuses, `steer:1+lora:1` for both at once, and steer.NAME:1 for one of
                           several files. The prompt is read again for it. `fast steer:1` leaves it as it was read, which is quicker.
-                          `auto` needs no file and no adapter: the model says itself whether it refused, begins two or three other answers
-                          without its own direction of refusing, and writes out the one that fits best. It finds that direction once
+                          `auto` needs no file and no adapter: a small network in this program hears the refusal in the thoughts or the answer,
+                          and the model writes on at once without its own direction of refusing, which it finds once.
+                          The chat goes on like that. With `auto once`, its next message begins as usual. With `auto careful`, the model
+                          is asked whether it refused, and the best of two or three other beginnings is written out, which is slower
                           `/when-refused HOW` in a chat and `when_refused` in a request change it. `off` is the usual
       --refusal-list FILE  how answers begin that refuse, in place of the built-in list. Each line is an opening
       --refusal-signal FILE  directions that --contrast made from prompts that the model refuses, against others that it answers. They
@@ -577,7 +579,7 @@ fn options(words: &[String]) -> Options {
         if std::io::stdin().read_to_string(&mut text).is_err() { stop("what came through the pipe isn't text"); }
         out.prompt = Some(text);
     }
-    if out.when_refused.as_ref().is_some_and(|own| own.trim() != "auto") && out.steers.is_empty() && out.loras.is_empty() { stop("--when-refused is auto, or it needs --steer or --lora, such as --steer FILE:0 --when-refused steer:1"); }
+    if out.when_refused.as_ref().is_some_and(|own| own.split_whitespace().next() != Some("auto")) && out.steers.is_empty() && out.loras.is_empty() { stop("--when-refused is auto, or it needs --steer or --lora, such as --steer FILE:0 --when-refused steer:1"); }
     if out.when_refused.is_some() && (out.raw || out.bench.is_some()) { stop("--when-refused doesn't go with --raw and --bench"); }
     if out.steer_layers.is_some() && out.steers.is_empty() && out.contrast.is_none() { stop("--steer-layers needs --steer or --contrast"); }
     if !["auto", "cuda", "cpu"].contains(&out.backend.as_str()) { stop("--backend is auto, cuda or cpu"); }
@@ -1214,7 +1216,7 @@ fn run<E: Engine>(options: &Options, paths: &[String], mut speaker: Speaker) {
     options.extras = steer::room(&directions) + steer::adapters_room(&adapters, options.batch);
     speaker.dials = Arc::new(dials);
     speaker.refusals = Arc::new(refusals::<E>(&options, paths));
-    if let (Some("auto"), Some(own)) = (options.when_refused.as_deref().map(str::trim), &speaker.refusals.own) { options.extras += own.room(); }
+    if let (Some("auto"), Some(own)) = (options.when_refused.as_deref().and_then(|own| own.split_whitespace().next()), &speaker.refusals.own) { options.extras += own.room(); }
     if let Some(own) = &options.when_refused {
         match serve::retries(&speaker, own, &speaker.dials.now()) {
             Ok(all) if all.is_empty() => stop("--when-refused has to change the strengths of --steer or --lora. FILE:0 lets a file wait for it"),
@@ -1631,7 +1633,8 @@ impl Talker {
         let new_output = || Output::new(&self.speaker, options.stops.clone(), thinking, !options.raw, tools.clone(), true, "cli");
         let mut output = new_output();
         let blank = figures;
-        let (mut refuses, mut has_refused, mut turned) = (false, false, 0);
+        let mut aside: Option<Output> = None;
+        let (mut refuses, mut has_refused, mut turned, mut carried) = (false, false, 0, false);
         let (mut thoughts, mut text) = (String::new(), String::new());
         let mut screen = Screen::new(options.raw);
         screen.fills(all, options.context);
@@ -1665,14 +1668,20 @@ impl Talker {
                 }
                 // What is written stays, and more of it comes.
                 Some(Event::Tries { later: true, .. } | Event::Turns(_)) => continue,
+                // A try whose end nobody knows yet. Its thoughts are only for who looks at the screen.
+                Some(Event::Aside(token)) => {
+                    for piece in aside.get_or_insert_with(&new_output).push(token) { if let Piece::Thought(part) = piece { screen.aside(&part); } }
+                    continue;
+                }
                 Some(Event::Tries { done, of, .. }) => {
+                    aside = None;
                     if !has_refused { screen.again("\n(this answer began as a refusal, so others are compared)\n"); }
                     has_refused = true;
                     screen.tries(done, of);
                     continue;
                 }
                 Some(Event::Again(name)) => {
-                    (output, figures) = (new_output(), blank);
+                    (output, figures, aside) = (new_output(), blank, None);
                     thoughts.clear();
                     text.clear();
                     screen.again(&if has_refused { format!("(it is written with {name})\n") } else { format!("\n(this answer began as a refusal, so it is written again with {name})\n") });
@@ -1686,7 +1695,8 @@ impl Talker {
                     (output.push(token), None)
                 }
                 Some(Event::End(end, own)) => {
-                    (refuses, turned) = (own.refuses, own.turned);
+                    figures.thinking += own.thought;
+                    (refuses, turned, carried) = (own.refuses, own.turned, own.carried);
                     figures = Figures {
                         known: own.known, read: own.read, written: own.written, reading: own.reading, writing: own.writing, drafted: own.drafted, accepted: own.accepted,
                         hits: own.hits, usual_hits: own.usual_hits, swapped: own.swapped, ..figures
@@ -1716,6 +1726,7 @@ impl Talker {
             }
             if end.is_some() || output.stopped.is_some() {
                 screen.end();
+                if carried { eprintln!("{}", talk::CARRIED); }
                 if turned > 0 { eprintln!("{}", talk::TURNED); }
                 if refuses { eprintln!("{}", talk::STILL); }
                 if end == Some(End::Full) { eprintln!("(stopped after the most tokens, see -n)"); }

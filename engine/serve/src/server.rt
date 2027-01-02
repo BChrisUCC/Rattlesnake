@@ -1062,6 +1062,7 @@ impl Teller<'_> {
         if self.times.refused > 0 { out.push_str(&format!(",\"refused_n\":{},\"refused_tokens\":{},\"refused_ms\":{:.3}", self.times.refused, self.times.thrown, self.times.lost * 1e3)); }
         if self.times.turned > 0 { out.push_str(&format!(",\"turned_n\":{}", self.times.turned)); }
         if self.times.refuses { out.push_str(",\"refuses\":true"); }
+        if self.times.carried { out.push_str(",\"refusal_direction\":true"); }
         if let Some(hits) = own.hits { out.push_str(&format!(",\"experts_on_cards\":{hits:.4}")); }
         if let Some(why) = own.why_slow() { out.push_str(&format!(",\"why_slow\":{}", quoted(&why))); }
         out
@@ -1541,6 +1542,9 @@ fn one(
     let new_thought_chances = || ask.chances.filter(|_| ask.thought_chances).map(|_| Chances { speaker: &shared.speaker, form: ask.form, waiting: VecDeque::new(), came: 0, given: 0, ready: Vec::new() });
     let (mut chances, mut thought_chances) = (new_chances(), new_thought_chances());
     let (mut looked, mut spoke, mut is_timed) = (Instant::now(), Instant::now(), false);
+    // The thoughts of tries that nobody knows the end of yet go out too, unless each piece has to come with its numbers.
+    let shows_tries = ask.streams && ask.chances.is_none();
+    let (mut aside, mut is_told, mut has_aside, mut hides): (Option<Output>, bool, bool, bool) = (None, false, false, false);
     // The times of the answers before this one.
     let earlier = teller.times;
     let before_thoughts = teller.figures.thinking;
@@ -1589,6 +1593,18 @@ fn one(
             }
             Event::Tries { done, of, later } => {
                 shared.step(&running.id, Step::Tries { done, of, later });
+                (aside, is_told) = (None, false);
+                continue;
+            }
+            Event::Aside(token) => {
+                if !shows_tries { continue; }
+                for piece in aside.get_or_insert_with(new_output).push(token) {
+                    let Piece::Thought(text) = piece else { continue };
+                    if !is_told { teller.piece(&Piece::Thought(String::from(if has_aside { crate::api::ANOTHER } else { crate::api::TRIES })), None)?; }
+                    (is_told, has_aside) = (true, true);
+                    teller.piece(&Piece::Thought(text), None)?;
+                }
+                spoke = Instant::now();
                 continue;
             }
             Event::Turns(name) => {
@@ -1671,14 +1687,21 @@ fn one(
                 }
                 running.written.store(0, Ordering::Relaxed);
                 running.writes.store(false, Ordering::Relaxed);
-                if ask.streams || ask.form == Form::Responses { vec![Piece::Thought(format!("\n\n(This answer began as a refusal, so it is written again with {name}.)\n\n"))] } else { continue }
+                if has_aside {
+                    // The chosen one's thoughts were there already.
+                    teller.piece(&Piece::Thought(format!("{}{name}.)\n\n", crate::api::WRITTEN)), None)?;
+                    (aside, hides) = (None, true);
+                    continue;
+                }
+                if ask.streams || ask.form == Form::Responses { vec![Piece::Thought(format!("{}{name}.)\n\n", crate::api::AGAIN))] } else { continue }
             }
             Event::End(how, times) => {
                 end = how;
                 if let Some(noted) = &mut teller.noted { noted.ended(times.reading, times.writing); }
                 teller.times = Times { reading: teller.times.reading + times.reading, written: earlier.written + times.written, writing: earlier.writing + times.writing,
                     drafted: teller.times.drafted + times.drafted, accepted: teller.times.accepted + times.accepted, hits: times.hits, usual_hits: times.usual_hits, swapped: times.swapped,
-                    refused: earlier.refused + times.refused, thrown: earlier.thrown + times.thrown, lost: earlier.lost + times.lost, refuses: times.refuses, turned: earlier.turned + times.turned, ..teller.times };
+                    refused: earlier.refused + times.refused, thrown: earlier.thrown + times.thrown, lost: earlier.lost + times.lost, refuses: times.refuses, carried: times.carried, turned: earlier.turned + times.turned, ..teller.times };
+                teller.figures.thinking += times.thought;
                 is_timed = true;
                 teller.counted.since = None;
                 let mut last = Vec::new();
@@ -1715,6 +1738,10 @@ fn one(
         }
         if ask.streams || ask.form == Form::Responses {
             for piece in &new {
+                if hides {
+                    if matches!(piece, Piece::Thought(_)) { continue; }
+                    hides = false;
+                }
                 let own = match (&mut chances, piece) {
                     (Some(chances), Piece::Text(text)) => {
                         chances.give(text);

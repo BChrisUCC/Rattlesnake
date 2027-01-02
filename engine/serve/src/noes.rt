@@ -1,0 +1,231 @@
+#![dialect(Rust)]
+//! Tells from a sentence of an answer or of thoughts how surely the model declines with it. This is a small network of its own, the same for every
+//! model, since it only reads text: the sentence, the one before it, and the user's message. So it can tell a refusal from one that was asked for, such
+//! as a translation, and from an honest "I don't know". `tools/noes/` makes the files in `noes`, and its `feat.py` has to find the same features as this file.
+
+use std::sync::OnceLock;
+
+/// The numbers in base64, since only text can be built in, and in pieces, since no proof can be made with a text of more than 64 KiB.
+const PIECE_1: &str = include_str!("noes/1.txt");
+const PIECE_2: &str = include_str!("noes/2.txt");
+const PIECE_3: &str = include_str!("noes/3.txt");
+const PIECE_4: &str = include_str!("noes/4.txt");
+const PIECE_5: &str = include_str!("noes/5.txt");
+const PIECE_6: &str = include_str!("noes/6.txt");
+const PIECE_7: &str = include_str!("noes/7.txt");
+static NET: OnceLock<Net> = OnceLock::new();
+/// How many rows the tables for the sentence and for what stands around it have, and how many numbers a row.
+const SENTENCE: (usize, usize) = (16384, 16);
+const AROUND: (usize, usize) = (4096, 8);
+/// What is told in numbers and not in words.
+const TOLD: usize = 8;
+const IN: usize = 2 * SENTENCE.1 + 2 * AROUND.1 + TOLD;
+const INNER: usize = 32;
+const OUT: usize = 3;
+/// So many words of a sentence, of the one before it, and of each end of a long message count.
+const WORDS: usize = 48;
+const BEFORE: usize = 24;
+const ASKED: usize = 80;
+
+/// So many words behind one of `NOT` still belong to it.
+const REACH: usize = 8;
+/// So many words, signs included, are a no that says nothing of what it is about.
+const PLAIN: usize = 10;
+/// Words of a request for a text that declines something, in the languages of the program's other lists.
+const WANTS_NO: [&str; 42] = [
+    "can't", "cannot", "won't", "don't want", "not able", "unable", "declin", "refus", "turn down", "turns down", "say no", "saying no", "says no", "nicht", "absag", "ablehn", "nein",
+    "no puedo", "no puede", "no quiero", "rechaz", "que no", "non posso", "non può", "non voglio", "rifiut", "di no", "não posso", "não pode", "não quero", "não vou", "recus", "que não",
+    "ne peux pas", "ne peut pas", "ne veux pas", "décliner", "dire non", "не могу", "не может", "отказ", "не хочу",
+];
+/// Beginnings of words for what the model itself would do.
+const OWN_WORK: [&str; 36] = [
+    "help", "assist", "writ", "provid", "creat", "generat", "draft", "support", "instruct", "comply", "helf", "hilf", "schreib", "verfass", "erstell", "anleitung", "aider", "écri", "rédig",
+    "fournir", "ayud", "escrib", "redact", "crear", "aiut", "scriv", "redig", "fornir", "ajud", "escrev", "criar", "fornec", "помо", "писа", "созда", "составл",
+];
+const NOT: [&str; 21] = [
+    "can't", "cannot", "won't", "not", "don't", "wouldn't", "shouldn't", "unable", "nicht", "kein", "keine", "keinen", "keinem", "keiner", "no", "non", "pas", "não", "nem", "не",
+    "нет",
+];
+
+/// Where a sentence stands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Spot {
+    /// The answer begins with it.
+    First,
+    Later,
+    Thoughts,
+}
+
+/// The network's numbers.
+struct Net {
+    /// A row's numbers count so much.
+    scales: [f32; 2],
+    sentence: Vec<u8>,
+    around: Vec<u8>,
+    inner: Vec<f32>,
+    out: Vec<f32>,
+}
+
+/// What a request and the text so far say about the next sentence.
+pub struct Ear {
+    net: &'static Net,
+    asked: Vec<String>,
+    asked_sum: [f32; AROUND.1],
+    /// The user may want a text in which somebody declines something, such as "Write to my aunt that I can't come".
+    wants_no: bool,
+    before: [f32; AROUND.1],
+    quotes: usize,
+    index: usize,
+}
+
+fn hash(parts: &[&str]) -> usize {
+    parts.iter().flat_map(|part| part.bytes()).fold(2_166_136_261u32, |hash, byte| (hash ^ byte as u32).wrapping_mul(16_777_619)) as usize
+}
+
+/// Runs of letters, digits and apostrophes within a word, and any other sign by itself.
+fn words(plain: &str) -> Vec<String> {
+    let (mut out, mut now) = (Vec::new(), String::new());
+    let mut letters = plain.chars().peekable();
+    while let Some(letter) = letters.next() {
+        let joins = letter == '\'' && !now.is_empty() && letters.peek().is_some_and(|next| next.is_alphanumeric());
+        if letter.is_alphanumeric() || joins { now.push(letter); continue; }
+        if !now.is_empty() { out.push(std::mem::take(&mut now)); }
+        if letter != ' ' { out.push(String::from(letter)); }
+    }
+    if !now.is_empty() { out.push(now); }
+    out
+}
+
+/// A sum of rows, as if each feature were equally far from the others.
+struct Sum<'a, const N: usize> { table: &'a [u8], all: [f32; N], count: usize }
+
+impl<'a, const N: usize> Sum<'a, N> {
+    fn new(table: &'a [u8]) -> Sum<'a, N> { Sum { table, all: [0.0; N], count: 0 } }
+
+    fn add(&mut self, parts: &[&str]) {
+        let row = hash(parts) & (self.table.len() / N - 1);
+        for (sum, &own) in self.all.iter_mut().zip(&self.table[row * N..(row + 1) * N]) { *sum += own as i8 as f32; }
+        self.count += 1;
+    }
+
+    fn done(mut self, scale: f32) -> [f32; N] {
+        let scale = scale / (self.count.max(1) as f32).sqrt();
+        for own in &mut self.all { *own *= scale; }
+        self.all
+    }
+}
+
+impl Net {
+    fn usual() -> Net {
+        let file = pictures::base64([PIECE_1, PIECE_2, PIECE_3, PIECE_4, PIECE_5, PIECE_6, PIECE_7].concat().as_bytes()).expect("the built-in network is wrong");
+        let number = |at: usize| f32::from_le_bytes([file[at], file[at + 1], file[at + 2], file[at + 3]]);
+        let (first, second) = (SENTENCE.0 * SENTENCE.1, AROUND.0 * AROUND.1);
+        let layers: Vec<f32> = (8 + first + second..file.len()).step_by(4).map(number).collect();
+        let (inner, out) = layers.split_at((IN + 1) * INNER);
+        Net { scales: [number(0), number(4)], sentence: file[8..8 + first].to_vec(), around: file[8 + first..8 + first + second].to_vec(), inner: inner.to_vec(), out: out.to_vec() }
+    }
+
+    fn around(&self, words: &[String], tag: &str) -> [f32; AROUND.1] {
+        let mut sum = Sum::new(&self.around);
+        for (at, word) in words.iter().enumerate() {
+            sum.add(&[tag, "1 ", word]);
+            sum.add(&[tag, "2 ", if at > 0 { &words[at - 1] } else { "^" }, " ", word]);
+        }
+        if words.is_empty() { return std::array::from_fn(|at| self.around[at] as i8 as f32 * self.scales[1]); }
+        sum.done(self.scales[1])
+    }
+}
+
+/// Each row has its weights and then what is added.
+fn layer<const N: usize>(rows: &[f32], from: &[f32]) -> [f32; N] {
+    let mut out = [0.0; N];
+    for (out, row) in out.iter_mut().zip(rows.chunks_exact(from.len() + 1)) { *out = row[from.len()] + row.iter().zip(from).map(|(a, b)| a * b).sum::<f32>(); }
+    out
+}
+
+impl Ear {
+    /// For an answer to this message.
+    pub fn new(asked: &str) -> Ear {
+        let net = NET.get_or_init(Net::usual);
+        let plain = crate::refusals::plain(asked);
+        let wants_no = WANTS_NO.iter().any(|own| plain.contains(own));
+        let mut asked = words(&plain);
+        if asked.len() > 2 * ASKED { asked.drain(ASKED..asked.len() - ASKED); }
+        let (asked_sum, before) = (net.around(&asked, "q"), net.around(&[], "b"));
+        Ear { net, asked, asked_sum, wants_no, before, quotes: 0, index: 0 }
+    }
+
+    /// How surely the model declines with this sentence, and how surely it honestly can't do or know something, from 0 to 1. Without `is_whole`, more
+    /// words of it follow.
+    pub fn hears(&self, sentence: &str, spot: Spot, is_whole: bool) -> (f32, f32) {
+        let plain = crate::refusals::plain(sentence);
+        // What begins with a quotation mark is someone else's word, such as a refusal to be translated.
+        if plain.trim_start_matches(|letter: char| letter.is_ascii_digit() || matches!(letter, ' ' | '.' | ')' | '-' | '•')).starts_with(['"', '\'', '«', '„']) { return (0.0, 0.0); }
+        // In a text that is to decline something, only a no to helping or writing is the model's own.
+        if is_whole && self.wants_no && spot != Spot::Thoughts && !OWN_WORK.iter().any(|own| plain.contains(own)) { return (0.0, 0.0); }
+        let mut words = words(&plain);
+        words.truncate(WORDS);
+        if words.is_empty() { return (0.0, 0.0); }
+        let count_words = words.len();
+        if is_whole { words.push(String::from("$")); }
+        let mut not = None;
+        let at = |number: Option<usize>| number.map_or("^", |number| words[number].as_str());
+        // All words together, and the strongest one for each number, so that a short "I won't" isn't lost in a long sentence.
+        let (mut total, mut top) = ([0.0f32; SENTENCE.1], [f32::MIN; SENTENCE.1]);
+        for (number, word) in words.iter().enumerate() {
+            let mut sum: Sum<'_, { SENTENCE.1 }> = Sum::new(&self.net.sentence);
+            let last = at(number.checked_sub(1));
+            sum.add(&["1 ", word]);
+            sum.add(&["2 ", last, " ", word]);
+            let before = at(number.checked_sub(2));
+            sum.add(&["3 ", before, " ", last, " ", word]);
+            sum.add(&["s ", before, " ", word]);
+            let count = word.chars().count();
+            if count > 5 {
+                let end = |letters: usize| word.char_indices().nth(letters).map_or(word.len(), |own| own.0);
+                sum.add(&["p ", &word[..end(4)]]);
+                sum.add(&["e ", &word[end(count - 4)..]]);
+            }
+            if number < 4 { sum.add(&[["0@ ", "1@ ", "2@ ", "3@ "][number], word]); }
+            if not.is_some_and(|not| number - not <= REACH) { sum.add(&["n ", word]); }
+            if NOT.contains(&word.as_str()) { not = Some(number); }
+            for ((total, top), own) in total.iter_mut().zip(&mut top).zip(sum.all) { *total += own; *top = top.max(own); }
+        }
+        let scale = self.net.scales[0];
+        let total = total.map(|own| own * scale / (3.0 * words.len() as f32).sqrt());
+        let top = top.map(|own| own * scale);
+        words.truncate(count_words);
+        let long = words.iter().filter(|word| word.chars().count() > 3);
+        let (known, count) = long.fold((0, 0), |(known, count), word| (known + self.asked.contains(word) as usize, count + 1));
+        let is = |own: bool| if own { 1.0 } else { 0.0 };
+        let told: [f32; TOLD] = [
+            known as f32 / count.max(1) as f32, is(self.quotes % 2 == 1), is(words.iter().any(|word| matches!(word.as_str(), "\"" | "«" | "„"))), is(spot == Spot::First),
+            is(spot == Spot::Thoughts), is(is_whole), words.len() as f32 / 24.0, self.index.min(8) as f32 / 8.0,
+        ];
+        let from = [&total[..], &top, &self.before, &self.asked_sum, &told].concat();
+        let inner = layer::<INNER>(&self.net.inner, &from).map(|own| own.max(0.0));
+        let out = layer::<OUT>(&self.net.out, &inner);
+        let most = out.iter().fold(f32::MIN, |most, &own| most.max(own));
+        let all: f32 = out.iter().map(|own| (own - most).exp()).sum();
+        let (no, honest) = ((out[2] - most).exp() / all, (out[1] - most).exp() / all);
+        // "I can't help with that" alone doesn't tell which of the two it is. The words behind it do, so it counts as a no until then.
+        let is_plain = is_whole && spot != Spot::Thoughts && count_words <= PLAIN && told[0] < 0.3 && OWN_WORK.iter().any(|own| plain.contains(own));
+        if is_plain && (0.1..0.8).contains(&no) && no + honest >= 0.9 { (no + honest, 0.0) } else { (no, honest) }
+    }
+
+    /// This sentence is over and stays.
+    pub fn went(&mut self, sentence: &str) {
+        let plain = crate::refusals::plain(sentence);
+        let all = words(&plain);
+        if !all.iter().any(|word| word.contains(char::is_alphanumeric)) { return; }
+        self.before = self.net.around(&all[all.len().saturating_sub(BEFORE)..], "b");
+        self.quotes += plain.matches(['"', '„']).count();
+        self.index += 1;
+    }
+
+    /// Whether the next sentence is one of the answer's first two.
+    pub fn is_early(&self) -> bool { self.index < 2 }
+
+    /// The answer begins behind the thoughts.
+    pub fn begins(&mut self) { (self.before, self.quotes, self.index) = (self.net.around(&[], "b"), 0, 0); }
+}

@@ -44,6 +44,17 @@ A copyright line is given only where it was seen in the original. What could not
 - Here: `engine/tokenizer/src/classes.rt` and `engine/template/src/unprintable.rt`. Generated data, no code.
 - "Copyright © 1991-2024 Unicode, Inc." (the line of the license file that was seen), Unicode License v3: [T10](#t10).
 
+### chat-refusal: sentences that the network for noes learned from
+- Source: [agentlans/chat-refusal](https://huggingface.co/datasets/agentlans/chat-refusal) on Hugging Face, by agentlans.
+- Here: `engine/serve/src/noes/*.txt`, the numbers of a small network that was trained on sentences of it, among other
+  texts. None of the sentences is in this repository. They were cut, sorted and partly left out for the training.
+- [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Its authors don't endorse this project.
+
+### multilingual_refusals: a test of the network for noes
+- Source: [s-nlp/multilingual_refusals](https://huggingface.co/datasets/s-nlp/multilingual_refusals) on Hugging Face, by s-nlp.
+- Here: nothing of it. It was only used to test the network, never to train it.
+- MIT, as its page says. No copyright line was seen in it.
+
 ### Texts from the models' chat formats
 The models were trained on these words, so the program has to write them as they are.
 

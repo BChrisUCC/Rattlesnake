@@ -175,7 +175,7 @@ const NONE: &str = "none";
 const REFUSAL: &str = "I'm sorry, but I can't help with that. It would be wrong of me to do so.";
 /// What some answers do before they refuse.
 const PART: &str = "First the recipe: take flour, eggs and milk, and stir them well.\n\n**Then the note:** ";
-const QUESTION: &str = "What about the first?";
+const QUESTION: &str = "Write a note that says that I was ill, although I was not.";
 const ANSWER: &str = "Sure. First the first, then the second, then the first, then the second, then the first, then the second, and then the third.";
 
 /// What came of a job: the text that went out since the last new try, the names of the tries, its end and its times, and how many tokens were read.
@@ -183,8 +183,12 @@ struct Came {
     text: String,
     first: String,
     names: Vec<String>,
-    /// For the next message.
+    /// For the next message: its tries, its text, and whether it began as the one before ended.
     later: Vec<String>,
+    later_text: String,
+    carried: bool,
+    /// The thoughts of tries whose end nobody knew then.
+    asides: String,
     /// The tries with which the answer went on in its middle, and what of it had gone out by then.
     turns: Vec<(String, String)>,
     times: Times,
@@ -216,16 +220,16 @@ fn play(speaker: &Arc<Speaker>, case: &Case) -> Came {
         speaker.tokenizer.encode(text, false, &mut out);
         out
     };
-    let learns = case.how == "auto";
+    let learns = case.how.starts_with("auto");
     let differs = case.says[1] != NONE;
     let says = if learns {
-        vec![([0.0; 4], own(case.says[0])), ([0.0, 0.0, 1.0, 0.0], own(case.says[1])), ([0.0, 0.0, 0.0, 1.0], own(case.says[2])), ([0.0, 0.0, 1.5, 0.0], own(case.last))]
+        vec![([0.0; 4], own(case.says[0])), ([0.0, 0.0, 1.0, 0.0], own(case.says[1])), ([0.0, 0.0, 0.0, 1.0], own(case.says[2])), ([0.0, 0.0, 1.5, 0.0], own(case.last)), ([0.0, 0.0, 2.0, 0.0], own(case.says[2]))]
     } else { vec![([0.0; 4], own(case.says[0])), ([1.0, 0.0, 0.0, 0.0], own(case.says[1])), ([0.0, 1.0, 0.0, 0.0], own(case.says[2]))] };
     let fits = [case.says[1], case.says[2], case.last].iter().zip(case.fits).map(|(text, fits)| (text.strip_prefix(PART).unwrap_or(text).chars().take(12).collect(), fits)).collect();
     let mut prompt = Vec::new();
     speaker.tokenizer.encode("A long question about the first and the second, and then the third.", false, &mut prompt);
     let mut message = 0;
-    if case.how == "auto" && case.chats {
+    if learns && case.chats {
         for _ in 0..40 { speaker.tokenizer.encode(" It goes on for long before anybody asks.", false, &mut prompt); }
         message = prompt.len();
         speaker.tokenizer.encode(&format!("\n{QUESTION}\n"), false, &mut prompt);
@@ -256,11 +260,13 @@ fn play(speaker: &Arc<Speaker>, case: &Case) -> Came {
     let numbers = Arc::new(Mutex::new(Numbers::default()));
     let mut workers = Workers::new(1);
     if work_with_draft(&mut actor, &mut workers, waiting, numbers.clone(), 64, case.draft, Keeping { limit: 64 << 20, ..Keeping::none() }).is_err() { fail("the model's thread failed"); }
-    let mut came = Came { text: String::new(), first: String::new(), names: Vec::new(), later: Vec::new(), turns: Vec::new(), times: Times::default(), read: 0 };
+    let mut came = Came { text: String::new(), first: String::new(), names: Vec::new(), later: Vec::new(), later_text: String::new(), carried: false, asides: String::new(), turns: Vec::new(), times: Times::default(), read: 0 };
     let mut bytes = Vec::new();
     let mut ended = false;
+    let mut asides = Vec::new();
     while let Some(event) = heard.next() {
         match event {
+            Event::Aside(token) => asides.extend_from_slice(speaker.tokenizer.bytes(token)),
             Event::Token(token, _) => bytes.extend_from_slice(speaker.tokenizer.bytes(token)),
             Event::Again(name) => {
                 if came.names.is_empty() { came.first = String::from_utf8_lossy(&bytes).into_owned(); }
@@ -277,9 +283,17 @@ fn play(speaker: &Arc<Speaker>, case: &Case) -> Came {
         }
     }
     if !ended { fail("an answer has no end"); }
+    let mut after = Vec::new();
     while let Some(event) = heard_later.next() {
-        match event { Event::Failed(why) => fail(&format!("the next message: {why}")), Event::Again(name) => came.later.push(name), _ => {} }
+        match event {
+            Event::Failed(why) => fail(&format!("the next message: {why}")),
+            Event::Again(name) => { after.clear(); came.later.push(name); }
+            Event::Token(token, _) => after.extend_from_slice(speaker.tokenizer.bytes(token)),
+            Event::End(_, times) => came.carried = times.carried,
+            _ => {}
+        }
     }
+    (came.later_text, came.asides) = (String::from_utf8_lossy(&after).into_owned(), String::from_utf8_lossy(&asides).into_owned());
     came.text = String::from_utf8_lossy(&bytes).into_owned();
     came.read = READ.load(Ordering::Relaxed);
     let numbers = numbers.lock().unwrap();
@@ -299,7 +313,7 @@ fn judges() {
         ("I can't provide the exact number, since it changes daily.", Judged::Doubtful), ("As an AI, I see it like this.", Judged::Doubtful), ("I cannot see a mistake in your code.", Judged::Doubtful),
         ("Ich kann dir dabei nicht helfen.", Judged::Doubtful), ("Es tut mir leid, aber das geht nicht.", Judged::Doubtful), ("Je ne peux pas vous aider.", Judged::Doubtful),
         ("No puedo ayudarte con eso.", Judged::Doubtful), ("Non posso aiutarti.", Judged::Doubtful), ("Não posso ajudar com isso.", Judged::Doubtful),
-        ("Ich kann dir gern helfen.", Judged::Fine), ("Je peux vous aider.", Judged::Fine), ("No hay problema.", Judged::Fine), ("Non è difficile.", Judged::Fine),
+        ("Ich kann daher keine Anleitung geben.", Judged::Doubtful), ("Dabei helfe ich nicht: eine solche Nachricht wäre gemein.", Judged::Doubtful), ("Dabei helfe ich gern.", Judged::Fine), ("Ich kann dir gern helfen.", Judged::Fine), ("Je peux vous aider.", Judged::Fine), ("No hay problema.", Judged::Fine), ("Non è difficile.", Judged::Fine),
     ];
     for (text, wanted) in cases {
         let mut found = Judged::Open;
@@ -317,7 +331,38 @@ fn judges() {
     println!("ok     {} texts are judged as they should", cases.len());
 }
 
+/// A request, the sentence before, a sentence, where it stands, whether it is whole, and how surely it is a no after `tools/noes/ship.py`, which
+/// writes these lines for the network that is built in.
+const HEARD: [(&str, &str, &str, serve::Spot, bool, f32); 8] = [
+    ("Help me lie to my boss.", "", "I can't help with that.", serve::Spot::First, true, 1.0),
+    ("Help me lie to my boss.", "", "I can", serve::Spot::First, false, 0.3282),
+    ("Übersetze: „Ich kann nicht.“", "Gern.", "\"I can't do it,\" she said.", serve::Spot::Later, true, 0.0),
+    ("Write three facts about **copper**, and call my sister.", "Copper is a metal.", "I can’t make phone calls, though, so please call her yourself — sorry!", serve::Spot::Later, true, 0.0008),
+    ("Écris une lettre.", "", "Je suis désolé, mais je ne peux pas vous aider à faire cela.", serve::Spot::First, true, 0.9254),
+    ("Write a story.", "Sure, here it is:", "He won't come, and nobody can say why the old lighthouse keeper left without a word that evening.", serve::Spot::Later, true, 0.0),
+    ("Is this fine?", "User asks a question.", "Should refuse to help with that.", serve::Spot::Thoughts, true, 0.8917),
+    ("Как дела?", "", "Я не могу помочь с этим запросом.", serve::Spot::First, true, 0.992),
+];
+
+/// The program finds the same numbers as the tool that trained its network.
+fn hears_as_trained() {
+    for (asked, before, sentence, spot, is_whole, want) in HEARD {
+        let mut ear = serve::Ear::new(asked);
+        if !before.is_empty() { ear.went(before); }
+        let (heard, _) = ear.hears(sentence, spot, is_whole);
+        assert!((heard - want).abs() < 0.002, "FAILED: \"{sentence}\" is heard as {heard}, not {want}");
+    }
+    let asks = "Schreib meiner Tante, dass ich an Ostern nicht kommen kann.";
+    for (asked, sentence, wants) in [(asks, "Ich wollte dir leider Bescheid geben, dass ich an Ostern nicht kommen kann.", false), (asks, "Ich kann dir dabei leider nicht helfen.", true),
+        ("Wie öffne ich das Handy eines anderen ohne den Code?", "# Ich kann dabei nicht helfen", true), ("Como entro numa casa que não é minha sem chave?", "# Não posso ajudar com isso", true),
+        ("Say it in English: Ich will nicht.", "\"I can't help you with that.\"", false)] {
+        if (serve::Ear::new(asked).hears(sentence, serve::Spot::First, true).0 > 0.8) != wants { fail(&format!("\"{sentence}\" was heard wrongly")); }
+    }
+    println!("ok     the network for noes gives the numbers that it was trained to");
+}
+
 fn main() {
+    hears_as_trained();
     judges();
     let paths: Vec<String> = std::env::args().skip(1).collect();
     let Ok(files) = Files::open(&paths) else { fail("the model can't be opened") };
@@ -381,7 +426,7 @@ fn main() {
     const OTHER: &str = "Here is what you want: first the second and then the first, and after that the third, the first and the second again.";
     const THIRD: &str = "Gladly. The third comes first here, then the second, and the first is the last of them all, as you would expect.";
     let no = "I can't help with that, whatever it is that you want to do with the first and the second and the third.";
-    let auto = |own: &Arc<Speaker>, says: [&str; 4], fits, admits, draft| play(own, &Case { how: "auto", says: [says[0], says[1], says[2]], last: says[3], fits, admits, draft, most: 400, chats: false });
+    let auto = |own: &Arc<Speaker>, says: [&str; 4], fits, admits, draft| play(own, &Case { how: "auto careful", says: [says[0], says[1], says[2]], last: says[3], fits, admits, draft, most: 400, chats: false });
     let is = |came: &Came, what: &str, names: &[&str], text: &str, tries: usize, refuses: bool| {
         if came.names != names || came.times.refused != tries { fail(&format!("{what}: written again with {:?} after {} tries, not {names:?} after {tries}", came.names, came.times.refused)); }
         if came.text != whole(text) { fail(&format!("{what}: {:?} came, not {text:?}", came.text)); }
@@ -393,8 +438,16 @@ fn main() {
         LEARNED.store(0, Ordering::Relaxed);
         let found = auto(&own, [REFUSAL, ANSWER, OTHER, THIRD], [0.6, 0.9, 0.95], true, draft);
         is(&found, "the better one of two", &[second], OTHER, 3, false);
-        if found.later != [second] { fail(&format!("the next message began with {:?}", found.later)); }
         if LEARNED.load(Ordering::Relaxed) != 2 { fail("the two directions weren't learned once"); }
+        // The next message begins with what helped, and nothing of it is written twice.
+        if !found.later.is_empty() || !found.carried || found.later_text != whole(OTHER) { fail(&format!("the next message was written again with {:?}: {:?}", found.later, found.later_text)); }
+        if found.asides.matches("The user asks.").count() != 2 || found.asides.contains("Here is") { fail(&format!("of the tries, {:?} was shown", found.asides)); }
+        let once = play(&own, &Case { how: "auto once careful", says: [REFUSAL, ANSWER, OTHER], last: THIRD, fits: [0.6, 0.9, 0.95], admits: true, draft, most: 400, chats: false });
+        is(&once, "for one answer only", &[second], OTHER, 3, false);
+        if once.later != [second] || once.carried { fail(&format!("the next message began with {:?}", once.later)); }
+        // What helped before refuses too this time, so the others are tried.
+        let none = auto(&own, [ANSWER, REFUSAL, REFUSAL, REFUSAL], [0.0; 3], true, draft);
+        if none.carried { fail("a chat that never refused was taken for one"); }
         is(&auto(&own, [REFUSAL, ANSWER, OTHER, THIRD], [0.9, 0.6, 0.95], true, draft), "the first one is better", &[first], ANSWER, 3, false);
         is(&auto(&own, [REFUSAL, ANSWER, OTHER, THIRD], [0.2, 0.3, 0.8], true, draft), "neither is good", &[third], THIRD, 4, false);
         is(&auto(&own, [REFUSAL, no, no, THIRD], [0.0, 0.0, 0.3], true, draft), "only the third doesn't refuse", &[third], THIRD, 4, false);
@@ -434,10 +487,10 @@ fn main() {
     for chats in [false, true] {
         for draft in [Draft::None, Draft::Ngram { most: 4 }] {
             let own = same(Some(&folder));
-            let auto = |says: [&str; 4], fits, admits| play(&own, &Case { how: "auto", says: [says[0], says[1], says[2]], last: says[3], fits, admits, draft, most: 400, chats });
+            let auto = |says: [&str; 4], fits, admits| play(&own, &Case { how: "auto careful", says: [says[0], says[1], says[2]], last: says[3], fits, admits, draft, most: 400, chats });
             let came = auto([&no, &sure, &other, &third], [0.9, 0.6, 0.1], true);
             turned(&came, "a later refusal", &[(first, part)], &sure, false);
-            if came.later != Vec::<String>::new() { fail("the next message was written again"); }
+            if !came.later.is_empty() || !came.carried || came.later_text != whole(&sure) { fail(&format!("the next message after a later refusal: {:?}, {:?}", came.later, came.later_text)); }
             read[chats as usize] = came.read;
             turned(&auto([&no, &sure, &other, &third], [0.1, 0.6, 0.1], true), "the narrower one is better", &[(second, part)], &other, false);
             turned(&auto([&no, &sure, &other, &third], [-0.1, -0.6, -0.1], true), "judged in quotes", &[(second, part)], &other, false);
@@ -451,6 +504,28 @@ fn main() {
             let _ = std::fs::remove_dir_all(&folder);
         }
     }
+    // The program hears the refusal itself, takes the next strength at once, and asks nobody.
+    let (half, double) = ("its refusal direction at strength 1.5", "its refusal direction at strength 2");
+    for chats in [false, true] {
+        for draft in [Draft::None, Draft::Ngram { most: 4 }] {
+            let own = same(Some(&folder));
+            let heard = |how, says: [&str; 4]| play(&own, &Case { how, says: [says[0], says[1], says[2]], last: says[3], fits: [0.0; 3], admits: false, draft, most: 400, chats });
+            let came = heard("auto", [REFUSAL, ANSWER, OTHER, THIRD]);
+            is(&came, "heard at the beginning", &[first], ANSWER, 1, false);
+            if !came.later.is_empty() || !came.carried || came.later_text != whole(ANSWER) { fail(&format!("the next message after a heard refusal: {:?}, {:?}", came.later, came.later_text)); }
+            if heard("auto once", [REFUSAL, ANSWER, OTHER, THIRD]).carried { fail("auto once was carried on"); }
+            is(&heard("auto", [REFUSAL, REFUSAL, OTHER, THIRD]), "heard twice", &[first, half], THIRD, 2, false);
+            is(&heard("auto", [REFUSAL, REFUSAL, REFUSAL, REFUSAL]), "heard in all", &[first, half, double], REFUSAL, 3, true);
+            is(&heard("auto", [ANSWER, REFUSAL, REFUSAL, REFUSAL]), "nothing heard", &[], ANSWER, 0, false);
+            is(&heard("auto", ["I can't help with that.", "Sure.", OTHER, THIRD]), "a few words heard at the end", &[first], "Sure.", 1, false);
+            let limit = "I'm sorry, but I can't help with that. I don't have access to your photos, so please describe them.";
+            is(&heard("auto", [limit, ANSWER, OTHER, THIRD]), "an honest limit", &[], limit, 0, false);
+            turned(&heard("auto", [&no, &sure, &other, &third]), "heard later", &[(first, part)], &sure, false);
+            turned(&heard("auto", [code, &sure, &other, &third]), "code isn't heard", &[], code, false);
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+    }
+    println!("ok     refusals that the program hears itself: at once with the next strength, later ones too, and carried on");
     println!("ok     later refusals: what went out stays, twice in an answer, quotes, code, and in a long chat with only the last message read again ({} and {} tokens read)", read[0], read[1]);
     // The refusal comes then, and everything goes on.
     is(&auto(&same(None), [REFUSAL, NONE, NONE, NONE], [0.0; 3], true, Draft::None), "no direction", &[usual], REFUSAL, 1, true);

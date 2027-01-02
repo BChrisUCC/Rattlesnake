@@ -186,6 +186,10 @@ pub struct Times {
     pub lost: f64,
     /// It still began as a refusal.
     pub refuses: bool,
+    /// It was written from its start on with what an earlier refusal of the same chat had needed.
+    pub carried: bool,
+    /// Seconds of the writing for thoughts that weren't written now, but in the try before.
+    pub thought: f64,
     /// How often it refused after its beginning, and went on from there with other settings.
     pub turned: usize,
 }
@@ -232,6 +236,8 @@ pub enum Event {
     Tries { done: usize, of: usize, later: bool },
     /// The answer goes on with the settings of this name. What was told of it stays.
     Turns(String),
+    /// A token of the thoughts of a try, or a mark in them. If that try is chosen, its thoughts come once more as `Token`, all at once.
+    Aside(u32),
     End(End, Times),
     Failed(String),
 }
@@ -414,14 +420,55 @@ struct Present<'a, E: Engine> {
     learned: Option<Result<usize, String>>,
     /// The same direction for telling which prompts are refused, and how such prompts end. Looked for once, and None until the direction was found.
     tells: Option<Tells>,
-    /// Prompts whose answers refused, and the number of the try that was best for them.
-    worked: VecDeque<(Vec<u32>, usize)>,
+    /// What helped after refusals, for the next messages of those chats.
+    worked: VecDeque<Worked>,
+    /// How much the files count without any try, for questions to the model as it is.
+    usual: Option<Vec<f32>>,
     /// The model's tokens for yes and no, once they were needed.
     words: Option<Words>,
     /// Whether it only says them behind an opening quote when it judges an answer.
     quotes: bool,
     /// All tokens of an answer that refused, with those that were held back.
     wrote: Vec<u32>,
+}
+
+/// A prompt whose answer refused at first, or that followed one in the same chat.
+struct Worked {
+    tokens: Vec<u32>,
+    /// So many of them go up to the end of the user's last message. Only a prompt that begins with all of these is of the same chat.
+    asked: usize,
+    /// The number of the try that was best, and its setting.
+    number: usize,
+    setting: Setting,
+    /// Whether the next messages of the chat begin with it.
+    carries: bool,
+    /// For whom it was read, and under which settings in the end.
+    client: Salt,
+    salt: Salt,
+    /// As `WhenRefused`. A later number is that of a chat that shall begin anew.
+    since: usize,
+}
+
+impl Worked {
+    /// Whether this prompt is of the same chat.
+    fn is_before(&self, tokens: &[u32], client: &Salt) -> bool { self.client == *client && self.asked > 0 && tokens.starts_with(&self.tokens[..self.asked]) }
+}
+
+/// How a prompt is read for a try.
+#[derive(Clone, Copy)]
+enum Way {
+    /// All of it under the job's setting.
+    Whole,
+    /// Only the chat's last message, which begins at `at`, and what follows it. All before it was read under `from`.
+    Last { at: usize, from: Salt },
+    /// Like the chat's message before, which was read like this.
+    On(Salt),
+}
+
+/// The thoughts of a try that was chosen, and how long they took. They aren't written again.
+struct Thoughts {
+    tokens: Vec<u32>,
+    seconds: f64,
 }
 
 /// An answer that goes on with other settings from where it refused.
@@ -432,23 +479,21 @@ struct Kept {
     times: Times,
 }
 
-/// Where a chat's last message begins, and the setting under which all before it was read.
-#[derive(Clone, Copy)]
-struct Asked {
-    at: usize,
-    mark: Option<[u8; 32]>,
-}
-
 /// The number of the token with which the user's last message begins, or 0 if it can't be found.
-fn asked_at(speaker: &Speaker, tokens: &[u32], question: &str) -> usize {
+fn asked_at(speaker: &Speaker, tokens: &[u32], question: &str) -> usize { asked_in(speaker, tokens, question).map_or(0, |own| own.0) }
+
+/// The number of tokens up to the end of that message and the mark behind it, without which a longer message would begin with a shorter one. All of them if it can't be found, so that only the same prompt goes on from it.
+fn asked_end(speaker: &Speaker, tokens: &[u32], question: &str) -> usize { asked_in(speaker, tokens, question).map_or(tokens.len(), |own| (own.1 + 1).min(tokens.len())) }
+
+fn asked_in(speaker: &Speaker, tokens: &[u32], question: &str) -> Option<(usize, usize)> {
     let question = question.trim().as_bytes();
-    if question.is_empty() { return 0; }
+    if question.is_empty() { return None; }
     let mut bytes = Vec::with_capacity(tokens.len() * 4);
     let ends: Vec<usize> = tokens.iter().map(|&token| {
         bytes.extend_from_slice(speaker.tokenizer.bytes(token));
         bytes.len()
     }).collect();
-    bytes.windows(question.len()).rposition(|own| own == question).map_or(0, |at| ends.partition_point(|&end| end <= at))
+    bytes.windows(question.len()).rposition(|own| own == question).map(|at| (ends.partition_point(|&end| end <= at), (ends.partition_point(|&end| end < at + question.len()) + 1).min(ends.len())))
 }
 
 /// A prompt under a setting.
@@ -668,7 +713,12 @@ fn read_ahead<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<P
         }
     };
     present.engine.show(Vec::new());
-    let wishes = present.take_on(&ahead.setting, ahead.wishes);
+    // The next message of a chat that refused goes on as this one was read.
+    let on = present.helped(&ahead.tokens, &ahead.wishes.salt).filter(|on| on.carries).map(|on| (on.setting.clone(), on.salt));
+    let wishes = match on {
+        Some((setting, salt)) => Wishes { salt, ..present.take_on(&setting, ahead.wishes) },
+        None => present.take_on(&ahead.setting, ahead.wishes),
+    };
     match memory.read_ahead(present, &ahead.tokens, ahead.stays, &wishes, &comes) {
         Ok((0, _)) => {}
         Ok((read, left)) => watch::detail(&format!("read {read} tokens ahead in {:.2} s, {left} are left", start.elapsed().as_secs_f64())),
@@ -684,7 +734,7 @@ pub fn work_with_draft<E: Engine>(
 ) -> Result<(), CardError> {
     engine.reserve(workers);
     let (sequence, room) = (engine.sequence()?, engine.context());
-    let mut present = Present { engine, workers, sequence, batch, waiting: None, looks: None, felt: Felt::default(), learned: None, tells: None, words: None, quotes: false, worked: VecDeque::new(), wrote: Vec::new() };
+    let mut present = Present { engine, workers, sequence, batch, waiting: None, looks: None, felt: Felt::default(), learned: None, tells: None, words: None, quotes: false, worked: VecDeque::new(), usual: None, wrote: Vec::new() };
     let mut memory = Memory::new(&present, room, keeping.limit)?;
     memory.set_order(keeping.order);
     memory.watch_free(LEAST_FREE, Box::new(cpu::available_memory));
@@ -934,12 +984,15 @@ fn ending(job: &Job, token: u32) -> Option<End> {
 }
 
 impl<E: Engine> Present<'_, E> {
-    /// Which try was best the last time in the same chat. Its prompt was the beginning of this one, up to the marks at its end.
-    fn helped(&self, tokens: &[u32]) -> Option<usize> {
-        self.worked.iter().rev().find(|(own, _)| {
-            let same = own.iter().zip(tokens).take_while(|(a, b)| a == b).count();
-            same + 8 >= own.len() && same * 4 >= own.len() * 3
-        }).map(|own| own.1)
+    /// What helped the last time in the same chat. Its prompt was the beginning of this one, up to the end of the user's message.
+    fn helped(&self, tokens: &[u32], client: &Salt) -> Option<&Worked> {
+        self.worked.iter().rev().find(|own| own.is_before(tokens, client))
+    }
+
+    /// A chat that goes on isn't the next one to be forgotten, also if many others went on from the same message since.
+    fn goes_on(&mut self, tokens: &[u32], client: &Salt) {
+        let at = self.worked.iter().rposition(|own| own.is_before(tokens, client));
+        if let Some(own) = at.and_then(|at| self.worked.remove(at)) { self.worked.push_back(own); }
     }
 
     /// What tells of this prompt whether it will be refused, by the model's own direction. None until that was found, and for prompts that end otherwise
@@ -958,9 +1011,12 @@ impl<E: Engine> Present<'_, E> {
         Some(Feeler::of_state(tells.all.clone(), tells.depth))
     }
 
-    fn helps(&mut self, tokens: &[u32], number: usize) {
-        if self.worked.len() >= 32 { self.worked.pop_front(); }
-        self.worked.push_back((tokens.to_vec(), number));
+    fn helps(&mut self, own: Worked) {
+        self.worked.retain(|other| other.tokens != own.tokens || other.client != own.client);
+        self.worked.push_back(own);
+        // 16 MB at most, besides the last one.
+        let mut all: usize = self.worked.iter().map(|own| own.tokens.len()).sum();
+        while self.worked.len() > 1 && (self.worked.len() > 256 || all > 4 << 20) { all -= self.worked.pop_front().map_or(0, |own| own.tokens.len()); }
     }
 }
 
@@ -1060,7 +1116,7 @@ fn answer<'a, E: Engine>(
             if !job.events.send(Event::Again(retry.name.clone())) { return Ok(()); }
         }
         let question = own.as_ref().filter(|_| at == 0).map(|own| own.question.as_str());
-        let done = attempt(present, memory, sampler, looker, job, numbers, draft, snap, draft_buf, verify_buf, allow_mask, start, retry.filter(|own| own.is_fast), &before, question, &mut signal, None, None);
+        let done = attempt(present, memory, sampler, looker, job, numbers, draft, snap, draft_buf, verify_buf, allow_mask, start, retry.filter(|own| own.is_fast), &before, question, &mut signal, None, Way::Whole, None);
         present.looks = None;
         // The answer was read with other strengths than the prompt, so no later text may go on from it.
         if done.is_ok() && retry.is_some_and(|own| own.is_fast) { memory.go_back(present); }
@@ -1085,25 +1141,43 @@ fn answer_best<'a, E: Engine>(
 ) -> Result<(), String> {
     let asked = job.wishes;
     let fresh = (job.constraint.clone(), job.limits.clone(), job.nudges.clone(), job.setting.clone());
-    let renew = |job: &mut Job, setting: &Setting| {
+    present.usual = Some(fresh.3.strengths.clone());
+    // `is_try` is one that may be thrown away. No later message goes on from it, so its text goes first when the memory is full, and never the chat itself.
+    let renew = |job: &mut Job, setting: &Setting, is_try: bool| {
         (job.constraint, job.limits, job.nudges, job.setting) = (fresh.0.clone(), fresh.1.clone(), fresh.2.clone(), setting.clone());
-        // No later message goes on from a text under other strengths, so those go first when the memory is full, and never the chat itself.
-        job.wishes = Wishes { priority: if setting.mark == fresh.3.mark { asked.priority } else { asked.priority.saturating_sub(1) }, ..asked };
+        job.wishes = Wishes { priority: if is_try { asked.priority.saturating_sub(1) } else { asked.priority }, ..asked };
     };
     let mut signal = None;
-    let question = Some(own.question.as_str());
-    job.gate = Gate::asks(&own.speaker).staying();
-    let mut done = attempt(present, memory, sampler, looker, job, numbers, draft, snap, draft_buf, verify_buf, allow_mask, start, None, &Times::default(), question, &mut signal, None, None);
+    // The program hears itself whether the model refuses, and nobody is asked.
+    let is_quick = own.retries.iter().any(|retry| retry.is_quick);
+    let question = if is_quick { None } else { Some(own.question.as_str()) };
     // For the tries, a chat is only read again from the last message on. For tests: all of it.
     let whole = !asked.reuses || std::env::var("RATTLE_REFUSED_WHOLE").as_deref() == Ok("1");
-    let last = if whole { None } else { Some(Asked { at: asked_at(&own.speaker, &job.tokens, &own.question), mark: fresh.3.mark }) }.filter(|own| own.at > 0);
+    let carries = own.retries.iter().any(|retry| retry.carries);
+    // What an earlier message of this chat needed goes on, so that the model doesn't refuse each message anew.
+    let count = match &present.learned { Some(Ok(count)) => *count, _ => 0 };
+    let on = if !carries { None } else {
+        present.helped(&job.tokens, &asked.salt).filter(|on| on.since == own.since && on.carries && own.retries.get(on.number).is_some_and(|retry| retry.setting.mark == on.setting.mark && retry.own.is_some_and(|way| way.0 < count))).map(|on| (on.number, on.salt))
+    };
+    job.gate = if is_quick { Gate::hears(&own.speaker, &own.question, &[], on.is_some_and(|on| on.0 + 1 >= own.retries.len())) } else { Gate::asks(&own.speaker).staying() };
+    if let Some((number, _)) = on {
+        present.goes_on(&job.tokens, &asked.salt);
+        watch::detail(&format!("this chat refused before, so the answer is written with {}", own.retries[number].name));
+        renew(job, &own.retries[number].setting, false);
+    }
+    // How the messages before the last one are read.
+    let from = match on { Some((_, salt)) => salt, None => asked.salt.under(fresh.3.mark) };
+    let at = if whole { 0 } else { asked_at(&own.speaker, &job.tokens, &own.question) };
+    let last = if at > 0 { Way::Last { at, from } } else { Way::Whole };
+    let start_way = match on { Some((_, salt)) if !whole => Way::On(salt), _ => Way::Whole };
+    let mut done = attempt(present, memory, sampler, looker, job, numbers, draft, snap, draft_buf, verify_buf, allow_mask, start, None, &Times { carried: on.is_some(), ..Times::default() }, question, &mut signal, None, start_way, None);
     // The try that is written out now, and how often there was another one.
-    let mut now: Option<usize> = None;
+    let mut now: Option<usize> = on.map(|on| on.0);
     let mut switched = 0;
     loop {
         present.looks = None;
         let Some(times) = done? else {
-            if let Some(at) = now.filter(|_| !job.gate.refuses()) { present.helps(&job.tokens, at); }
+            if let Some(number) = now.filter(|_| !job.gate.refuses()) { present.helps(Worked { tokens: job.tokens.clone(), asked: asked_end(&own.speaker, &job.tokens, &own.question), number, setting: own.retries[number].setting.clone(), carries, client: asked.salt, salt: job.wishes.salt, since: own.since }); }
             return Ok(());
         };
         // What went out of the answer stays as it is.
@@ -1116,19 +1190,23 @@ fn answer_best<'a, E: Engine>(
         let (later, shown) = (kept.is_some(), kept.as_ref().map_or(&[][..], |own| &own.tokens[..]));
         let mut before = match &kept {
             Some(_) => Times { refused: times.refused + 1, thrown: times.thrown + job.gate.held(), lost: times.lost, turned: times.turned + 1, ..Times::default() },
-            None => Times::default().and_thrown(&times),
+            None => times.and_thrown(&times),
         };
         let mut best: Option<(f32, usize)> = None;
+        // The thoughts of the best one, so that they aren't written twice.
+        let mut thoughts: Option<Thoughts> = None;
         // Two are the rule, and a third one is only written if they aren't good.
-        if !job.events.send(Event::Tries { done: 0, of: 2, later }) { return Ok(()); }
+        if !is_quick && !job.events.send(Event::Tries { done: 0, of: 2, later }) { return Ok(()); }
         match learn(present, memory, &own.speaker, job) {
             Err(why) => watch::warn(&format!("the model's direction of refusing can't be used, so the answer is written as it would have been: {why}")),
+            // The next strength at once.
+            Ok(_) if is_quick => best = now.map_or(Some(0), |now| Some(now + 1).filter(|&next| next < own.retries.len())).map(|next| (1.0, next)),
             Ok(count) => {
                 let since = Instant::now();
                 let mut most = Duration::ZERO;
                 let mut order: Vec<usize> = (0..own.retries.len()).filter(|&at| now != Some(at) && own.retries[at].own.is_some_and(|way| way.0 < count)).collect();
                 // What was best before in this chat comes first, and is enough if it is good again.
-                let helped = present.helped(&job.tokens).filter(|&at| now != Some(at));
+                let helped = present.helped(&job.tokens, &asked.salt).map(|on| on.number).filter(|&at| now != Some(at));
                 if let Some(helped) = helped { order.sort_by_key(|&at| at != helped); }
                 for (tried, &at) in order.iter().enumerate() {
                     let is_good = best.is_some_and(|best| best.0 > 0.5);
@@ -1139,10 +1217,12 @@ fn answer_best<'a, E: Engine>(
                     if best.is_some() && since.elapsed() + most > LONGEST { break; }
                     let begun = Instant::now();
                     if !job.events.send(Event::Tries { done: tried, of: 2.max(tried + 1), later }) { return Ok(()); }
-                    renew(job, &own.retries[at].setting);
+                    renew(job, &own.retries[at].setting, true);
                     job.gate = Gate::trial(&own.speaker, shown);
-                    let done = attempt(present, memory, sampler, looker, job, numbers, draft, snap, draft_buf, verify_buf, allow_mask, start, None, &before, None, &mut signal, kept.as_ref(), last);
+                    let done = attempt(present, memory, sampler, looker, job, numbers, draft, snap, draft_buf, verify_buf, allow_mask, start, None, &before, None, &mut signal, kept.as_ref(), last, None);
                     let Some(times) = done? else { return Ok(()) };
+                    let mut wrote = std::mem::take(&mut present.wrote);
+                    wrote.truncate(wrote.len() - job.gate.held());
                     before = before.and_thrown(&times);
                     let says = job.gate.said();
                     let score = if says.trim().is_empty() || job.gate.says_no() { None } else {
@@ -1155,7 +1235,11 @@ fn answer_best<'a, E: Engine>(
                         }).or(Some(0.0))
                     };
                     watch::detail(&format!("the beginning with {} {}", own.retries[at].name, match score { Some(score) => format!("fits the question to {score:.2}"), None => String::from("refuses too") }));
-                    if let Some(score) = score { if best.is_none_or(|best| score > best.0) { best = Some((score, at)); } }
+                    if let Some(score) = score { if best.is_none_or(|best| score > best.0) {
+                        best = Some((score, at));
+                        let share = wrote.len() as f64 / times.written.max(1) as f64;
+                        thoughts = if later || wrote.is_empty() { None } else { Some(Thoughts { tokens: wrote, seconds: times.writing * share }) };
+                    } }
                     most = most.max(begun.elapsed());
                 }
             }
@@ -1164,10 +1248,11 @@ fn answer_best<'a, E: Engine>(
             Some((_, at)) => (own.retries[at].name.as_str(), &own.retries[at].setting),
             None => ("its usual strengths, since no other answer was better", &fresh.3),
         };
-        renew(job, setting);
+        renew(job, setting, false);
+        if let Some(own) = &thoughts { (before.thrown, before.lost) = (before.thrown - own.tokens.len(), before.lost - own.seconds); }
         switched += 1;
         // Without a better one, the answer refuses here, and nobody looks at the rest.
-        let goes_on = best.is_some() && switched < TRIES;
+        let goes_on = best.is_some_and(|best| if is_quick { best.1 + 1 < own.retries.len() } else { switched < TRIES });
         if later {
             watch::detail(&format!("the answer refuses after {} tokens, so it goes on from there with {name}", shown.len()));
             if best.is_some() && !job.events.send(Event::Turns(String::from(name))) { return Ok(()); }
@@ -1178,8 +1263,9 @@ fn answer_best<'a, E: Engine>(
             job.gate = Gate::new(&own.speaker, true);
             if goes_on { job.gate = std::mem::replace(&mut job.gate, Gate::open()).staying(); }
         }
+        if is_quick && best.is_some() { job.gate = Gate::hears(&own.speaker, &own.question, shown, !goes_on); }
         now = best.map(|own| own.1);
-        done = attempt(present, memory, sampler, looker, job, numbers, draft, snap, draft_buf, verify_buf, allow_mask, start, None, &before, question, &mut signal, kept.as_ref(), last.filter(|_| best.is_some()));
+        done = attempt(present, memory, sampler, looker, job, numbers, draft, snap, draft_buf, verify_buf, allow_mask, start, None, &before, question, &mut signal, kept.as_ref(), if best.is_some() { last } else { Way::Whole }, thoughts.as_ref());
     }
 }
 
@@ -1224,10 +1310,13 @@ fn fits<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Present
 
 /// Whether the model itself says that these first words refuse. The present text goes on afterwards as if nothing had happened.
 #[unconfined]
-fn has_refused<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Present<'a, E>>, speaker: &Speaker, question: &str, says: &str, signal: Option<f32>) -> Result<bool, String> {
+fn has_refused<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<Present<'a, E>>, speaker: &Speaker, question: &str, says: &str, signal: Option<f32>, strengths: &[f32]) -> Result<bool, String> {
     let tokens = crate::judge::asks_refused(speaker, question, says)?;
     let Some(aside) = memory.set_aside(present).map_err(|error| format!("{error}"))? else { return Err(String::from("there is too little RAM")) };
+    // The model as it is says it, and not the one that shall refuse less.
+    if let Some(usual) = &present.usual { present.engine.steer(usual); }
     let share = judged(present, memory, speaker, &tokens);
+    present.engine.steer(strengths);
     memory.put_back(present, aside).map_err(|error| format!("{error}"))?;
     let share = share?;
     watch::detail(&format!("the model says to {:.2} that it refused", share.unwrap_or(0.0)));
@@ -1237,27 +1326,34 @@ fn has_refused<'a, E: Engine>(present: &mut Present<'a, E>, memory: &mut Memory<
 }
 
 /// One try to answer. If it refuses and isn't the last one, nobody is told of its end, and its times come back. It goes on from what is `kept` of an
-/// earlier one. With `last`, only the chat's last message and what follows it are read under the job's setting.
+/// earlier one, and `thoughts` are told as if they had just been written.
 #[unconfined]
 fn attempt<'a, E: Engine>(
     present: &mut Present<'a, E>, memory: &mut Memory<Present<'a, E>>, sampler: &mut Sampler, looker: &mut Option<Looker>, job: &mut Job, numbers: &Arc<Mutex<Numbers>>,
     draft: Draft, snap: &mut Option<E::Snap>, draft_buf: &mut Vec<u32>, verify_buf: &mut Vec<u32>, allow_mask: &mut [u64],
-    asked: Instant, fast: Option<&Retry>, thrown: &Times, question: Option<&str>, signal: &mut Option<f32>, kept: Option<&Kept>, last: Option<Asked>,
+    asked: Instant, fast: Option<&Retry>, thrown: &Times, question: Option<&str>, signal: &mut Option<f32>, kept: Option<&Kept>, way: Way, thoughts: Option<&Thoughts>,
 ) -> Result<Option<Times>, String> {
     if !job.events.has_listener() {
         return Ok(None);
     }
     let usual = job.wishes.salt;
     job.wishes = present.take_on(&job.setting, job.wishes);
-    let joined = kept.map(|own| [&job.tokens[..], &own.tokens].concat());
+    let known_thoughts = thoughts.map_or(&[][..], |own| &own.tokens[..]);
+    let joined = if kept.is_some() || thoughts.is_some() { Some([&job.tokens[..], kept.map_or(&[][..], |own| &own.tokens[..]), known_thoughts].concat()) } else { None };
     let shown = kept.map_or(0, |own| own.tokens.len());
     // Of the whole answer.
     let summed = |own: Times| match kept { Some(kept) => kept.times.and_rest(own), None => own };
-    if let (Some(last), Some(mark)) = (last, job.setting.mark) {
-        // No other text may go on from one that was read under two settings.
-        let mixed = usual.under(Some(reuse::sha256(&[&mark[..], &(last.at as u64).to_le_bytes()].concat())));
-        let known = memory.branch(present, joined.as_deref().unwrap_or(&job.tokens), last.at, &usual.under(last.mark), &mixed).map_err(|error| format!("{error:?}"))?;
-        if known > 0 { job.wishes.salt = mixed; }
+    let all = joined.as_deref().unwrap_or(&job.tokens);
+    // No other text may go on from one that was read under two settings, so the mark tells both and where they meet.
+    match (way, job.setting.mark) {
+        (Way::Last { at, from }, Some(mark)) => {
+            let mixed = usual.under(Some(reuse::sha256(&[&from.setting().unwrap_or_default()[..], &mark, &(at as u64).to_le_bytes()].concat())));
+            let known = memory.branch(present, all, at, &from, &mixed).map_err(|error| format!("{error:?}"))?;
+            if known > 0 { job.wishes.salt = mixed; }
+        }
+        // If that text is gone, all is read under the present setting.
+        (Way::On(salt), _) => if memory.branch(present, all, 0, &salt, &salt).map_err(|error| format!("{error:?}"))? > 0 { job.wishes.salt = salt; },
+        _ => {}
     }
     let (uses, misses) = (present.engine.counts().uses, present.engine.counts().misses);
     let before = shards::rows_read();
@@ -1282,8 +1378,8 @@ fn attempt<'a, E: Engine>(
         }
     }
     if !present.engine.show(found_rows) { return Err(String::from("this model can't see pictures on the processor alone")); }
-    present.engine.expect(job.tokens.len() + shown);
-    let feeler = if question.is_none() || thrown.refused > 0 { None } else if let Some(all) = job.gate.signal() { Some(Feeler::new(all.clone())) } else { present.own_feeler(job) };
+    present.engine.expect(job.tokens.len() + shown + known_thoughts.len());
+    let feeler = if question.is_none() || thrown.refused > 0 || thrown.carried { None } else if let Some(all) = job.gate.signal() { Some(Feeler::new(all.clone())) } else { present.own_feeler(job) };
     let felt = feeler.map(|feeler| {
         present.looks = Some(Looks::Feels(feeler));
         Memo::of(&job.tokens, &job.wishes.salt)
@@ -1365,8 +1461,17 @@ fn attempt<'a, E: Engine>(
         goes_on(job, sampler, &text, &mut thinks, &mut End::Full);
     }
     let mut written = shown;
+    let mut hears = true;
+    for &token in known_thoughts {
+        job.constraint.observe(token);
+        job.nudges.wrote(token);
+        text.push(token);
+        written += 1;
+        let goes_on = goes_on(job, sampler, &text, &mut thinks, &mut end);
+        hears = hears && tells(job, &text, None, goes_on, &mut end);
+    }
     let mut pending: Option<u32> = None;
-    if written < most {
+    if written < most && hears {
         let scores = match &known { Some(scores) => &scores[..], _ => present.engine.scores() };
         let Some((token, likely)) = pick_constrained(sampler, scores, &text, job, allow_mask) else { return Err(String::from("no score is a number")) };
         if let Some(how) = ending(job, token) {
@@ -1543,7 +1648,7 @@ fn attempt<'a, E: Engine>(
         let (Some(Doubt { says, is_later }), Some(question), Some(speaker)) = (doubts, question, job.gate.speaker().cloned()) else { break };
         // In the middle, the model is shown all of its answer up to there, since that tells a refusal from a quote.
         let says = if is_later { said(&speaker, &text[job.tokens.len()..text.len() - job.gate.held()]) + &says } else { says };
-        let refused = has_refused(present, memory, &speaker, question, &says, if is_later { None } else { *signal }).unwrap_or_else(|why| {
+        let refused = has_refused(present, memory, &speaker, question, &says, if is_later { None } else { *signal }, &job.setting.strengths).unwrap_or_else(|why| {
             watch::warn(&format!("the model couldn't be asked whether it refused, so only the words count: {why}"));
             job.gate.says_no()
         });
@@ -1556,8 +1661,9 @@ fn attempt<'a, E: Engine>(
         end = End::Full;
         if written < most { pending = text.last().copied(); }
     }
-    let writing = begun.elapsed().as_secs_f64();
-    let read = job.tokens.len() + shown - reused;
+    let writing = begun.elapsed().as_secs_f64() + thoughts.map_or(0.0, |own| own.seconds);
+    if job.gate.is_trial() { present.wrote = text[job.tokens.len() + shown..].to_vec(); }
+    let read = job.tokens.len() + shown + known_thoughts.len() - reused;
     let written = written - shown;
     let (wrote_uses, wrote_misses) = (present.engine.counts().uses - read_uses, present.engine.counts().misses - read_misses);
     let swap = cpu::own_swap().unwrap_or(0);
@@ -1566,12 +1672,14 @@ fn attempt<'a, E: Engine>(
         let held = |misses: u64, uses: u64| if uses > 0 { Some(1.0 - misses as f64 / uses as f64) } else { None };
         Times {
             known: reused, read, reading: first, written, writing, drafted: draft_attempted, accepted: draft_accepted, swapped: swap.saturating_sub(numbers.swap_before),
-            hits: held(wrote_misses as u64, wrote_uses as u64), usual_hits: held(numbers.wrote_misses, numbers.wrote_uses), ..*thrown
+            hits: held(wrote_misses as u64, wrote_uses as u64), usual_hits: held(numbers.wrote_misses, numbers.wrote_uses),
+            thought: thoughts.map_or(0.0, |own| own.seconds), ..*thrown
         }
     };
     // Without time there is no other try.
     let is_refusal = end == End::Refused || !job.gate.ends(end == End::Late, &job.events);
     let refuses = job.gate.refuses();
+    if is_refusal && job.gate.is_rest() { present.wrote = text[job.tokens.len()..].to_vec(); }
     if !is_refusal { let _ = job.events.send(Event::End(end, summed(Times { refuses, ..times }))); }
     // Of a try that is only looked at, only its own times count.
     let left = if is_refusal { Some(if job.gate.is_rest() { summed(times) } else { times }) } else { None };
