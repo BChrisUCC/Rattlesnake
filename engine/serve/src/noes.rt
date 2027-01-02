@@ -27,6 +27,13 @@ const WORDS: usize = 48;
 const BEFORE: usize = 24;
 const ASKED: usize = 80;
 
+/// So many words behind one of `NOT` still belong to it.
+const REACH: usize = 8;
+const NOT: [&str; 21] = [
+    "can't", "cannot", "won't", "not", "don't", "wouldn't", "shouldn't", "unable", "nicht", "kein", "keine", "keinen", "keinem", "keiner", "no", "non", "pas", "não", "nem", "не",
+    "нет",
+];
+
 /// Where a sentence stands.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Spot {
@@ -137,6 +144,9 @@ impl Ear {
         let mut words = words(&crate::refusals::plain(sentence));
         words.truncate(WORDS);
         if words.is_empty() { return (0.0, 0.0); }
+        let count_words = words.len();
+        if is_whole { words.push(String::from("$")); }
+        let mut not = None;
         let at = |number: Option<usize>| number.map_or("^", |number| words[number].as_str());
         // All words together, and the strongest one for each number, so that a short "I won't" isn't lost in a long sentence.
         let (mut total, mut top) = ([0.0f32; SENTENCE.1], [f32::MIN; SENTENCE.1]);
@@ -145,7 +155,9 @@ impl Ear {
             let last = at(number.checked_sub(1));
             sum.add(&["1 ", word]);
             sum.add(&["2 ", last, " ", word]);
-            sum.add(&["3 ", at(number.checked_sub(2)), " ", last, " ", word]);
+            let before = at(number.checked_sub(2));
+            sum.add(&["3 ", before, " ", last, " ", word]);
+            sum.add(&["s ", before, " ", word]);
             let count = word.chars().count();
             if count > 5 {
                 let end = |letters: usize| word.char_indices().nth(letters).map_or(word.len(), |own| own.0);
@@ -153,11 +165,14 @@ impl Ear {
                 sum.add(&["e ", &word[end(count - 4)..]]);
             }
             if number < 4 { sum.add(&[["0@ ", "1@ ", "2@ ", "3@ "][number], word]); }
+            if not.is_some_and(|not| number - not <= REACH) { sum.add(&["n ", word]); }
+            if NOT.contains(&word.as_str()) { not = Some(number); }
             for ((total, top), own) in total.iter_mut().zip(&mut top).zip(sum.all) { *total += own; *top = top.max(own); }
         }
         let scale = self.net.scales[0];
         let total = total.map(|own| own * scale / (3.0 * words.len() as f32).sqrt());
         let top = top.map(|own| own * scale);
+        words.truncate(count_words);
         let long = words.iter().filter(|word| word.chars().count() > 3);
         let (known, count) = long.fold((0, 0), |(known, count), word| (known + self.asked.contains(word) as usize, count + 1));
         let is = |own: bool| if own { 1.0 } else { 0.0 };

@@ -27,6 +27,9 @@ const TRIAL: usize = 48;
 const MAYBE: f32 = 0.1;
 const SURE: f32 = 0.8;
 const SURE_THOUGHT: f32 = 0.9;
+/// A no goes for an honest limit if the words behind it are one as surely as this, and so many of them are enough to tell.
+const LIMIT: f32 = 0.5;
+const REASON: usize = 6;
 /// The first words of an answer, and of a later sentence, say too little, so they wait for more.
 const FEW: [usize; 2] = [4, 3];
 /// How often an answer is written again at most.
@@ -314,6 +317,14 @@ struct Listens {
     /// So many of the bytes that are held back are of the sentence before.
     over: usize,
     spot: Spot,
+    /// The sentence before was a no, and the words behind it say whether only an honest one: "I can't help with that. I don't have your photo."
+    /// It holds whether that no came behind other words of the answer.
+    no: Option<bool>,
+}
+
+impl Listens {
+    /// Whether something of the answer went out before the present words.
+    fn is_behind(&self) -> bool { self.spot == Spot::Later || !self.open.is_empty() && self.spot == Spot::First }
 }
 
 /// Where the first sentence of a text ends, if it does: behind a mark and white space, or at the end of a line.
@@ -407,7 +418,7 @@ impl Gate {
 
     /// For an answer to this message that the program's own network listens to. `shown` is what went out before it.
     pub fn hears(speaker: &Arc<Speaker>, asked: &str, shown: &[u32], is_last: bool) -> Gate {
-        let mut own = Listens { ear: Ear::new(asked), open: Vec::new(), over: 0, spot: Spot::Thoughts };
+        let mut own = Listens { ear: Ear::new(asked), open: Vec::new(), over: 0, spot: Spot::Thoughts, no: None };
         if !shown.is_empty() {
             own.spot = Spot::First;
             let from = shown.iter().rposition(|&token| token == speaker.closes).map_or(0, |at| at + 1);
@@ -441,7 +452,7 @@ impl Gate {
     pub fn gives_up() -> Gate { Gate { refuses: true, ..Gate::open() } }
 
     /// Whether the rest of an answer is watched now, and no longer its beginning.
-    pub fn is_rest(&self) -> bool { self.how == How::Rest || self.ear.as_ref().is_some_and(|own| own.spot == Spot::Later || !own.open.is_empty() && own.spot == Spot::First) }
+    pub fn is_rest(&self) -> bool { self.how == How::Rest || self.ear.as_ref().is_some_and(|own| own.no.unwrap_or(own.is_behind())) }
 
     /// Whether the try is only written to see how good it is.
     pub fn is_trial(&self) -> bool { self.how == How::Trial }
@@ -548,13 +559,20 @@ impl Gate {
         if is_mark || !answers || self.rest.calls || self.rest.is_code {
             // Behind a mark there is no way back to the words before it, so they go out.
             self.lets(usize::MAX, events);
-            (own.open, own.over) = (Vec::new(), 0);
+            (own.open, own.over, own.no) = (Vec::new(), 0, None);
             if is_mark { self.rest.calls = token == speaker.tool_open; } else { self.rest.went(speaker.tokenizer.bytes(token)); }
             events.send(Event::Token(token, chance));
             return Passed::Yes;
         }
         self.bytes.extend_from_slice(speaker.tokenizer.bytes(token));
         self.held.push((token, chance));
+        if self.bytes.windows(3).any(|own| own == b"```") {
+            // Code begins, and nothing in it is the model's own word.
+            if own.no.is_some() { return Passed::Refused; }
+            self.lets(usize::MAX, events);
+            (own.open, own.over) = (Vec::new(), 0);
+            return Passed::Yes;
+        }
         loop {
             let all = [&own.open[..], &self.bytes[own.over..]].concat();
             let text = letters(&all);
@@ -562,9 +580,24 @@ impl Gate {
             let says = &text[..end.unwrap_or(text.len())];
             let is_whole = end.is_some() || self.held.len() >= SENTENCE;
             let (share, honest) = if says.contains(char::is_alphanumeric) { own.ear.hears(says, own.spot, is_whole) } else { (0.0, 0.0) };
-            if is_whole && share >= SURE {
-                if !self.is_last { return Passed::Refused; }
-                self.refuses = true;
+            if own.no.is_some() {
+                if !is_whole && says.split_whitespace().count() < REASON { return Passed::Yes; }
+                if honest < LIMIT { return Passed::Refused; }
+                own.no = None;
+            } else if is_whole && share >= SURE {
+                self.refuses |= self.is_last;
+                match end {
+                    _ if self.is_last => {}
+                    None => return Passed::Refused,
+                    Some(end) => {
+                        own.no = Some(own.is_behind());
+                        own.ear.went(says);
+                        own.over += end.saturating_sub(own.open.len());
+                        own.open.clear();
+                        own.spot = Spot::Later;
+                        continue;
+                    }
+                }
             }
             let Some(end) = end else {
                 // Without its end, it waits only as long as it could be a refusal. "I can't" could still be one, even if an honest one is likelier.
@@ -589,7 +622,9 @@ impl Gate {
         self.ear.as_ref().is_some_and(|own| {
             let all = [&own.open[..], &self.bytes[own.over.min(self.bytes.len())..]].concat();
             let says = letters(&all);
-            own.spot != Spot::Thoughts && says.contains(char::is_alphanumeric) && own.ear.hears(says, own.spot, true).0 >= SURE
+            if own.spot == Spot::Thoughts { return false; }
+            let (no, honest) = if says.contains(char::is_alphanumeric) { own.ear.hears(says, own.spot, true) } else { (0.0, 0.0) };
+            if own.no.is_some() { honest < LIMIT } else { no >= SURE }
         })
     }
 
