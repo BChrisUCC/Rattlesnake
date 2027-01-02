@@ -125,8 +125,8 @@ Post-milestone & post-`v1.0` work (details in `## Detailed chronological log` be
 | 2026-12-28 | NVFP4, and Tensor Cores for Q6_K experts | **Done**, merged into `main` 2026-12-28 | Muse Glimmer in NVFP4 writes 23.5 tok/s (`UD-Q4_K_XL` 25.2) and passes the accuracy check. A Qwen4 file with Q6_K experts reads about 4% faster |
 | 2026-12-29 | Speed review groups `G1`–`G6` | **Done**, merged locally into `main` (`5d2dfed`, not pushed) | NemoChonk 8k prefill `529.4 → 620.0 tok/s` (+17.1%, TTFT `15.11 → 12.90 s`), Qwen4 8k `851.0 tok/s` (top-1 `99.7190%`), Muse `UD-Q4_K_XL` 8k `279.9 → 291.5 tok/s` (+4.1%), decode `52.4 → 53.7 tok/s`; 9 `RATTLE_*` switches, 95/95 FFI |
 | 2026-12-30 | Directions (`--steer`), three ways to find them, and LoRA adapters (`--lora`), routed experts included, all changed while the model runs | **Done**, in `main` (`f6ec1d6`) | Checked on both cards and with seven published adapters |
-| 2027-01-01 | A small network in the program, the same for every model, hears refusals, and the answer goes on without asking the model (`--when-refused auto`; the way before is `auto careful`) | **Done**, local branch `universal-detector-2027-01-01`, not merged | Qwen4: 0.2 s thrown away for a switch instead of 2.7. On new questions 26 of 27 refusals noticed, honest noes switched by mistake 2 of 40 instead of 1 |
-| 2026-12-31 | After a switched refusal, the chat goes on with what helped, and the thoughts of all tries are shown live (`--when-refused auto`) | **Done**, local branch `carry-direction-2026-12-31`, not merged | Later messages written again, before and now: Qwen4 15 and 0 of 18, NemoChonk 13 and 2, Muse Glimmer 17 and 3. They take about half the time or less |
+| 2027-01-01 | A small network in the program, the same for every model, hears refusals, and the answer goes on without asking the model (`--when-refused auto`; the way before is `auto careful`) | **Done**, merged into `main` (`f39b75d`) | Qwen4: 0.2 s thrown away for a switch instead of 2.7. On new questions 26 of 27 refusals noticed, honest noes switched by mistake 2 of 40 instead of 1 |
+| 2026-12-31 | After a switched refusal, the chat goes on with what helped, and the thoughts of all tries are shown live (`--when-refused auto`) | **Done**, merged into `main` (`f39b75d`) | Later messages written again, before and now: Qwen4 15 and 0 of 18, NemoChonk 13 and 2, Muse Glimmer 17 and 3. They take about half the time or less |
 | 2026-12-31 | Refusals later in an answer and late in long chats are noticed too, and switching in a long chat no longer reads all of it (`--when-refused auto`) | **Done**, merged into `main` (`3abfb16`) | 71 of 74 noticed, 0 of 90 honest noes switched. Muse Glimmer at about 8,000 tokens: 36 to 41 s of hidden work before, 11.5 to 12.1 now |
 | 2026-12-31 | The model says itself whether it refused, and the best of several beginnings is written (`--when-refused auto`) | **Done**, merged into `main` (`3abfb16`) | Of 125 refusals to unseen questions, 87 were noticed before and 124 now. Mistakes in 348 others: 8 before, 0 now |
 | 2026-12-30 | The model finds its own direction of refusing (`--when-refused auto`) | **Done**, in `main` (`8be7d7b`) | Checked on both cards with all three models |
@@ -157,6 +157,8 @@ On 2026-12-28 followed the first release with its page, settings and downloads (
 **Not merged:** `graphs-2026-12-25` and `fill-2026-12-25`, which gained almost nothing (`docs/SPEEDUPS.md`, 62 and 63). `ahead-2026-12-26`, `runlist-2026-12-25` and `release-plan-2026-12-27` only hold older versions of files that are in `main`.
 
 **Merged into `main` and pushed on 2026-12-31:** `universal-refusal-2026-12-30` and `later-refusals-2026-12-31` (`3abfb16`), `terminal-2026-12-30` (`3cb9b22`), `steer-lora-2026-12-30` (directions and LoRA adapters) and `refusal-switch-2026-12-30` (answers that refuse) since `f6ec1d6`, and `auto-refusal-2026-12-30` (the model finds its own direction) since `8be7d7b`. All were checked on the cards on 2026-12-30.
+
+**Merged into `main` on 2027-01-02** (`f39b75d`): `universal-detector-2027-01-01` with `carry-direction-2026-12-31`. Both were checked on the cards before the merge, which changed nothing in them.
 
 **No result in this log yet:**
 - `BOTH=0 tools/check_lending.py PROGRAM MUSE DFLASH`: a text past the real limit of Muse Glimmer's drafter (about 20 minutes).
@@ -1463,7 +1465,7 @@ Asked for by the owner. Branch `later-refusals-2026-12-31` from `universal-refus
 - **Not checked:** chats longer than 8,600 tokens on Muse Glimmer and NemoChonk, later refusals with pictures, and with a drafter on Muse Glimmer.
 
 ### The next messages after a refusal, and live thoughts (2026-12-31)
-Asked for by the owner: NemoChonk refused the next message again after a first answer was switched. Branch `carry-direction-2026-12-31` from `5bfb2d8`, not merged.
+Asked for by the owner: NemoChonk refused the next message again after a first answer was switched. Branch `carry-direction-2026-12-31` from `5bfb2d8`, merged into `main` (`f39b75d`).
 - **Cause:** each message began anew with the normal model, so each had to be noticed again. Earlier measurements cut thoughts to 24 tokens and mostly looked at single messages, so they didn't show it.
 - **Now:** the server remembers what helped, for a prompt that begins with all tokens of the earlier one up to the mark behind its last user message, from the same client and with the same setting. At most 256 entries and 4 million tokens. `auto once` leaves it out, `/when-refused auto` forgets it, `timings.refusal_direction` tells of it.
 - **Thoughts of all tries** go out as they are written, in the terminal and in streams, each behind a line that says so. If they come back with the next message, those of tries that weren't chosen are left out.
@@ -1475,7 +1477,7 @@ Asked for by the owner: NemoChonk refused the next message again after a first a
 - **Not checked:** chats with pictures, and with a drafter on Muse Glimmer.
 
 ### One detector of refusals for every model (2027-01-01)
-Asked for by the owner: a universal detector, and only the reversed direction, without asking the model. Branch `universal-detector-2027-01-01` from `carry-direction-2026-12-31` (`3c50f08`), not merged.
+Asked for by the owner: a universal detector, and only the reversed direction, without asking the model. Branch `universal-detector-2027-01-01` from `carry-direction-2026-12-31` (`3c50f08`), merged into `main` (`f39b75d`) on 2027-01-02.
 - **What it is:** hashed words and word pairs of a sentence, the one before and the request, 32 inner numbers, three results (fine, honest limit, no). About 300,000 numbers in 8 bits, in the program, on the processor (`engine/serve/src/noes.rt`). Training and sources: `tools/noes/README.md`.
 - **What happens:** a no goes back to where its sentence began, and the answer goes on at strength 1, then 1.5, then 2. A no whose next words are an honest limit ("I can't help with that. I don't have your photo.") stays.
 - **Data:** 1,250 answers of the three models, 893 of them marked by Claude after Qwen4's own marks had turned out unreliable, wordings by Qwen4 and by templates, and a public set (CC BY 4.0, `THIRD_PARTY_NOTICES.md`). Another public set was used only as a test.
