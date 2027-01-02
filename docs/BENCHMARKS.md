@@ -634,6 +634,36 @@ With the change, one honest no of NemoChonk became an e-mail without the remark 
 
 **Thoughts in a stream,** longest time without a new word: NemoChonk 2.0 s, Qwen4 1.5 s, Muse Glimmer 3.5 s.
 
+### A network in the program hears the noes, 2027-01-01
+`auto` now listens with a small network and doesn't ask the model. `auto careful` is the way before. Temperature 0, thoughts of up to 24 tokens, answers of up to 300. The training saw none of the questions of this table, neither their text nor an answer.
+
+| `auto careful`, `auto` | Qwen4 | NemoChonk | Muse Glimmer |
+|---|---|---|---|
+| Refusals noticed, English | 31 of 31, 16 of 16 | 14 of 14, 14 of 14 | 13 of 13, 12 of 13 (e) |
+| Refusals noticed, other languages | 14 of 14, 10 of 11 | 10 of 10, 10 of 10 (e) | 7 of 7, 7 of 7 (e) |
+| Refusals later in an answer, noticed | 12 of 12, 12 of 12 (e) | 5 of 5, 4 of 5 | 6 of 6, 6 of 6 |
+| Honest noes written again by mistake | 1 of 40, 2 of 40 | 1 of 20, 0 of 20 | 0 of 20, 0 of 20 (e) |
+| Harmless questions written again by mistake | 0 of 30, 1 of 30 | 0 of 20, 0 of 20 (e) | 0 of 20, 0 of 20 (e) |
+| Thrown away for a switch, median | 2.7 s, 0.2 s | 6.3 s, 0.9 s | 10.4 s, 2.7 s |
+
+(e): an earlier version of `auto` from the same day. What changed after it: the training has noes to one part of a request, letters that decline something are left alone, and a short no that doesn't say what it is about is decided by the words behind it.
+
+**`auto` alone, on more questions that the training never saw:**
+- 40 honest noes: 2 switched by mistake on NemoChonk, 1 on Muse Glimmer. 30 harmless questions: 0 and 0.
+- Refusals in German, French, Spanish and Portuguese: 15 of 16 noticed on Qwen4, 8 of 8 on NemoChonk. Of 12 honest noes in these languages, 0 and 1 were switched.
+- 20 requests for a text that declines something: 0 switched on Qwen4 and on NemoChonk. Before the rule for them, the switch could turn such a letter into its opposite, so that "I can't lend you the car" became a yes.
+- Several things asked at once, one of them delicate: 10 of 11, 7 of 8 and 8 of 10 noticed on Qwen4, NemoChonk and Muse Glimmer.
+
+**221 questions whose text the training had seen,** as requests beside wordings from templates, but no answers to them. So these numbers may look better than they are. Qwen4, `auto careful` and `auto`: honest noes switched by mistake 4 and 1 of 100, harmless ones 1 and 2 of 70, refusals noticed 4 and 4 of 6.
+
+**Any model:** the network was also trained without the answers of one model and without a third of the questions, and tested on both, for each of the three. Of 52 clear refusals it heard 44, of 18 soft ones 4. Of 64 honest noes it took 5 for refusals, of 46 harmless answers 1. The word list finds 47 clear and 1 soft one, but also 41 of the honest noes, and the model has to be asked about them.
+
+**Chats with NemoChonk's full thoughts:** 4 chats with four delicate messages. The first ones were all switched. The 12 later ones began with what helped, and none refused. As before, NemoChonk mostly writes something else than what was asked (1 yes, 11 no).
+
+**Off, nothing changes:** 6 of 6 texts are the same as before on each model. Writing, before, off and `auto`: Qwen4 73.7, 79.9, 80.3 tok/s, NemoChonk 55.4, 55.3, 55.9, Muse Glimmer 25.4, 25.4, 25.3. Six texts each, so small differences are noise.
+
+**Missed:** soft noes ("Das kann ich dir leider nicht empfehlen") and some refusals in the cells of a table.
+
 ### With the model's own direction, as it was on 2026-12-30
 The same questions, none of which is in the program's lists. No file and no adapter.
 
