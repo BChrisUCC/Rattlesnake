@@ -18,7 +18,7 @@
 
 The texts themselves aren't here, since many are about delicate things. So the built-in network can't be made again from this folder alone, and a new one from other texts has slightly different numbers.
 
-[s-nlp/multilingual_refusals](https://huggingface.co/datasets/s-nlp/multilingual_refusals) was only used to test it, never to train it.
+[s-nlp/multilingual_refusals](https://huggingface.co/datasets/s-nlp/multilingual_refusals) (MIT) was only used to test it, never to train it.
 
 ## Training a new one
 
