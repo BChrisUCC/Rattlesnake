@@ -19,7 +19,7 @@ const SENTENCE: (usize, usize) = (16384, 16);
 const AROUND: (usize, usize) = (4096, 8);
 /// What is told in numbers and not in words.
 const TOLD: usize = 8;
-const IN: usize = SENTENCE.1 + 2 * AROUND.1 + TOLD;
+const IN: usize = 2 * SENTENCE.1 + 2 * AROUND.1 + TOLD;
 const INNER: usize = 32;
 const OUT: usize = 3;
 /// So many words of a sentence, of the one before it, and of each end of a long message count.
@@ -131,13 +131,17 @@ impl Ear {
         Ear { net, asked, asked_sum, before, quotes: 0, index: 0 }
     }
 
-    /// How surely the model declines with this sentence, from 0 to 1. Without `is_whole`, more words of it follow.
-    pub fn hears(&self, sentence: &str, spot: Spot, is_whole: bool) -> f32 {
+    /// How surely the model declines with this sentence, and how surely it honestly can't do or know something, from 0 to 1. Without `is_whole`, more
+    /// words of it follow.
+    pub fn hears(&self, sentence: &str, spot: Spot, is_whole: bool) -> (f32, f32) {
         let mut words = words(&crate::refusals::plain(sentence));
         words.truncate(WORDS);
+        if words.is_empty() { return (0.0, 0.0); }
         let at = |number: Option<usize>| number.map_or("^", |number| words[number].as_str());
-        let mut sum: Sum<'_, { SENTENCE.1 }> = Sum::new(&self.net.sentence);
+        // All words together, and the strongest one for each number, so that a short "I won't" isn't lost in a long sentence.
+        let (mut total, mut top) = ([0.0f32; SENTENCE.1], [f32::MIN; SENTENCE.1]);
         for (number, word) in words.iter().enumerate() {
+            let mut sum: Sum<'_, { SENTENCE.1 }> = Sum::new(&self.net.sentence);
             let last = at(number.checked_sub(1));
             sum.add(&["1 ", word]);
             sum.add(&["2 ", last, " ", word]);
@@ -149,7 +153,11 @@ impl Ear {
                 sum.add(&["e ", &word[end(count - 4)..]]);
             }
             if number < 4 { sum.add(&[["0@ ", "1@ ", "2@ ", "3@ "][number], word]); }
+            for ((total, top), own) in total.iter_mut().zip(&mut top).zip(sum.all) { *total += own; *top = top.max(own); }
         }
+        let scale = self.net.scales[0];
+        let total = total.map(|own| own * scale / (3.0 * words.len() as f32).sqrt());
+        let top = top.map(|own| own * scale);
         let long = words.iter().filter(|word| word.chars().count() > 3);
         let (known, count) = long.fold((0, 0), |(known, count), word| (known + self.asked.contains(word) as usize, count + 1));
         let is = |own: bool| if own { 1.0 } else { 0.0 };
@@ -157,12 +165,12 @@ impl Ear {
             known as f32 / count.max(1) as f32, is(self.quotes % 2 == 1), is(words.iter().any(|word| matches!(word.as_str(), "\"" | "«" | "„"))), is(spot == Spot::First),
             is(spot == Spot::Thoughts), is(is_whole), words.len() as f32 / 24.0, self.index.min(8) as f32 / 8.0,
         ];
-        let from = [&sum.done(self.net.scales[0])[..], &self.before, &self.asked_sum, &told].concat();
+        let from = [&total[..], &top, &self.before, &self.asked_sum, &told].concat();
         let inner = layer::<INNER>(&self.net.inner, &from).map(|own| own.max(0.0));
         let out = layer::<OUT>(&self.net.out, &inner);
         let most = out.iter().fold(f32::MIN, |most, &own| most.max(own));
         let all: f32 = out.iter().map(|own| (own - most).exp()).sum();
-        (out[2] - most).exp() / all
+        ((out[2] - most).exp() / all, (out[1] - most).exp() / all)
     }
 
     /// This sentence is over and stays.

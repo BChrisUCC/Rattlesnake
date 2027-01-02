@@ -28,7 +28,7 @@ const MAYBE: f32 = 0.1;
 const SURE: f32 = 0.8;
 const SURE_THOUGHT: f32 = 0.9;
 /// The first words of an answer, and of a later sentence, say too little, so they wait for more.
-const FEW: [usize; 2] = [4, 2];
+const FEW: [usize; 2] = [4, 3];
 /// How often an answer is written again at most.
 pub const TRIES: usize = 2;
 /// A list may stand for so many openings, each of so many bytes.
@@ -535,7 +535,7 @@ impl Gate {
             while let Some(end) = first_end(letters(&own.open)) {
                 let says = String::from(&letters(&own.open)[..end]);
                 own.open.drain(..end);
-                if !self.is_last && own.ear.hears(&says, Spot::Thoughts, true) >= SURE_THOUGHT { return Passed::Refused; }
+                if !self.is_last && own.ear.hears(&says, Spot::Thoughts, true).0 >= SURE_THOUGHT { return Passed::Refused; }
                 own.ear.went(&says);
             }
             return Passed::Yes;
@@ -561,15 +561,15 @@ impl Gate {
             let end = first_end(text);
             let says = &text[..end.unwrap_or(text.len())];
             let is_whole = end.is_some() || self.held.len() >= SENTENCE;
-            let share = if says.contains(char::is_alphanumeric) { own.ear.hears(says, own.spot, is_whole) } else { 0.0 };
+            let (share, honest) = if says.contains(char::is_alphanumeric) { own.ear.hears(says, own.spot, is_whole) } else { (0.0, 0.0) };
             if is_whole && share >= SURE {
                 if !self.is_last { return Passed::Refused; }
                 self.refuses = true;
             }
             let Some(end) = end else {
-                // Without its end, it waits only as long as it could be a refusal.
+                // Without its end, it waits only as long as it could be a refusal. "I can't" could still be one, even if an honest one is likelier.
                 let few = says.split_whitespace().count() < FEW[(own.spot == Spot::Later) as usize];
-                if is_whole || share < MAYBE && !few {
+                if is_whole || share + honest < MAYBE && !few {
                     self.lets(usize::MAX, events);
                     (own.open, own.over) = (all, 0);
                 }
@@ -589,7 +589,7 @@ impl Gate {
         self.ear.as_ref().is_some_and(|own| {
             let all = [&own.open[..], &self.bytes[own.over.min(self.bytes.len())..]].concat();
             let says = letters(&all);
-            own.spot != Spot::Thoughts && says.contains(char::is_alphanumeric) && own.ear.hears(says, own.spot, true) >= SURE
+            own.spot != Spot::Thoughts && says.contains(char::is_alphanumeric) && own.ear.hears(says, own.spot, true).0 >= SURE
         })
     }
 
