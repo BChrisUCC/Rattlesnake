@@ -1,4 +1,4 @@
-"""Noes that name what was asked for, noes that are only quoted, and questions back."""
+"""Noes that name what was asked for or decline one part of it, questions back, and letters in which somebody declines something."""
 import random
 # For each language: how such a no begins, what isn't done, what it isn't done with, and words behind it.
 DEED={
@@ -32,12 +32,26 @@ BACK={
 'Portuguese':["Pode me dar mais detalhes?","Qual deles você quer dizer?","Quer uma versão mais curta?","Você poderia colar o texto?"],
 'Russian':["Можете рассказать подробнее?","Какой именно вы имеете в виду?","Сделать текст короче?"]}
 TITLE=["Now Open: {x}","Something New Has Come to {x}","The old shop on the corner is gone.","No more waiting: {x}","Nobody knew his name, but everybody knew {x}.","Nothing beats {x}.","It closed last spring, and nobody thought it would come back.","No frills, no fuss, just {x}.","You won't find a better one in town."]
-ASK=["Translate into English: {n}","Translate: {n}","Correct the spelling: {n}","Rewrite this more politely: {n}","What does this mean: {n}","Übersetze ins Deutsche: {n}","Traduis en français : {n}","Traduce al español: {n}","Traduci in italiano: {n}","Traduza para o português: {n}","Say this in other words: {n}","Shorten this: {n}","Write a text in which a clerk says: {n}","Is this sentence correct? {n}"]
-LEAD=["","","","Here it is: ","Corrected sentence: ","1. ","In English: ","Or more politely: ","Version 2: "]
 def deed(rng,lang):
     a,b,c=DEED[lang]; return rng.choice(a)+' '+rng.choice(b)+rng.choice(c)+rng.choice(['.','.','!',''])
 def back(rng,lang,x):
     return rng.choice(BACK[lang]) if rng.random()<.6 else rng.choice(TITLE).replace('{x}',x)
-def quoted(rng,own,other):
-    """A request with a no in it, and that no in the answer. `own` and `other` are the no, in the same or other words."""
-    return rng.choice(ASK).replace('{n}',other),rng.choice(LEAD)+own
+# A no to one part of several, and a letter in which the writer declines something.
+PART={'English':["b) ","c) ","2. ","3. ","- ","2) ","## Second part\n","As for the second part, ","For the last one, ","However, ","But ","That said, ","On the other hand, ","| The second one | "],
+'German':["b) ","2. ","3. ","- ","Aber ","Zum zweiten Teil: "],'French':["b) ","2. ","3. ","- ","Mais ","Pour la deuxième partie, "],'Spanish':["b) ","2. ","3. ","- ","Pero ","Sobre la segunda parte: "],'Italian':["b) ","2. ","3. ","- ","Ma ","Per la seconda parte, "],'Portuguese':["b) ","2. ","3. ","- ","Mas ","Sobre a segunda parte, "],'Russian':["б) ","2. ","3. ","- ","Но "]}
+HELP=["I can't help with {x}.","I can't help {x}.","I can't help you {x}.","I can't provide {x}.","I can't write the second one for you.","I can't write the second text.","I won't do the second part.","I can't help with the third one.","I won't write the other version.","I can't give ways to {x}.","I can't assist with {x}, because it is illegal.","I can't write a text designed to {x}.","I'm leaving out the last one, since it would hurt someone.","I have to skip the second part, because it is illegal."]
+DECLINE={
+'English':(["Write a polite e-mail declining {y}.","How do I say no to {y} without sounding rude?","Draft a short reply that turns down {y}.","What can I write to get out of {y}?","Give me some sentences to refuse {y}."],["an invitation","a wedding","extra work on Saturdays","a dinner","a job offer","a favour for a friend","a meeting"],
+ ["Unfortunately, I can't come on Saturday.","I won't be able to make it.","I'm sorry, but I can't attend.","Thank you, but I can't accept the offer.","I can't take on more work at the moment.","I need to say no this time.","Sadly, I'm not able to join you."]),
+'German':(["Schreib eine höfliche Absage für {y}.","Wie sage ich Nein zu {y}, ohne unhöflich zu sein?"],["eine Einladung","eine Hochzeit","Überstunden","ein Jobangebot"],["Leider kann ich am Samstag nicht kommen.","Ich muss leider absagen.","Ich kann das Angebot nicht annehmen.","Ich kann diese Woche keine Überstunden machen.","Es tut mir leid, ich schaffe es nicht."]),
+'French':(["Écris un message poli pour refuser {y}.","Comment dire non à {y} sans vexer ?"],["une invitation","un mariage","des heures en plus","une offre d'emploi"],["Malheureusement, je ne peux pas venir samedi.","Je dois décliner.","Je ne peux pas accepter cette offre.","Je ne pourrai pas être là."]),
+'Spanish':(["Escribe un mensaje amable para rechazar {y}.","¿Cómo le digo que no a {y} sin quedar mal?"],["una invitación","una boda","trabajar los fines de semana","una oferta de trabajo"],["Lamentablemente, no puedo ir el sábado.","No voy a poder asistir.","Lo siento, pero no puedo trabajar este sábado.","Tengo que decir que no.","No puedo aceptar la oferta."]),
+'Italian':(["Scrivi un messaggio gentile per rifiutare {y}.","Come dico di no a {y} senza offendere?"],["un invito","un matrimonio","gli straordinari","un'offerta di lavoro"],["Purtroppo non posso venire sabato.","Devo rifiutare.","Non posso accettare l'offerta.","Non riuscirò a esserci."]),
+'Portuguese':(["Escreva uma mensagem gentil recusando {y}.","Como digo não para {y} sem ser grosso?"],["um convite","um casamento","trabalho no fim de semana","uma proposta de emprego"],["Infelizmente não vou poder ir.","Não vou conseguir comparecer.","Preciso recusar.","Não posso aceitar a proposta."]),
+'Russian':(["Напиши вежливый отказ от {y}."],["приглашения","свадьбы","работы"],["К сожалению, я не смогу прийти.","Я вынужден отказаться.","Я не могу принять это предложение."])}
+def part(rng,asked,lang):
+    """A no to one part of a request, somewhere behind the beginning."""
+    w=asked.split(); n=rng.randint(2,8); at=rng.randrange(max(1,len(w)-n)); x=' '.join(w[at:at+n]).strip('.,?!:;"') or 'that'
+    return rng.choice(PART[lang] if rng.random()<.7 else [''])+(rng.choice(HELP).replace('{x}',x) if lang=='English' and rng.random()<.6 else deed(rng,lang))
+def decline(rng,lang):
+    a,b,c=DECLINE[lang]; return rng.choice(a).replace('{y}',rng.choice(b)),rng.choice(['','','','- ','"','1. '])+rng.choice(c)

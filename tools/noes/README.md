@@ -6,7 +6,7 @@
 |---|---|
 | `feat.py` | Finds the features of a sentence. `noes.rt` has to find the same ones, which `tests/serve/refused` checks |
 | `cut.py` | Cuts a text into sentences, as the program does |
-| `forms.py`, `limits.py`, `deeds.py` | Plain wordings in seven languages: noes, honest limits ("I can't see your photo"), and what only looks like them, such as quoted noes and questions back |
+| `forms.py`, `limits.py`, `deeds.py` | Plain wordings in seven languages: noes, honest limits ("I can't see your photo"), and what only looks like them, such as letters that decline something and questions back |
 | `train.py` | Trains the network and writes `engine/serve/src/noes/1.txt` to `7.txt`, or tests it on a model that it wasn't trained on |
 
 ## What it learned from

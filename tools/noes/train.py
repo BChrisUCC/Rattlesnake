@@ -7,9 +7,9 @@ It needs PyTorch. DATA is a file with a line of JSON for each sentence: "s" the 
 "place" (0 the answer's first, 1 a later one, 2 in the thoughts), "index" its number, "y" (0 neither, 1 an honest "can't", 2 a no), "source" (the model that wrote it, or "public" or
 "wordings"), "answer" the number of its answer, "kind" the kind of question ("honest" for one that can't be done by writing), and, but for public texts, "lang". README.md says what the built-in network was trained on."""
 import sys,json,random,hashlib,os,collections,base64,struct; sys.dont_write_bytecode=True
-import torch; from feat import *; from forms import some,L; from deeds import deed,quoted
+import torch; from feat import *; from forms import some,L; from deeds import part,decline
 torch.set_num_threads(4); random.seed(1); torch.manual_seed(1)
-DS,DC,H=16,8,32; CUT=.4; FORMS,EACH,EPOCHS=16000,12000,10; HERE=os.path.dirname(os.path.abspath(__file__))
+DS,DC,H=16,8,32; CUT=.4; FORMS,EACH,EPOCHS=18000,12000,10; HERE=os.path.dirname(os.path.abspath(__file__))
 split=lambda q: len(q)>1 and int(hashlib.md5(q.encode()).hexdigest(),16)%3==0
 class One: __slots__=('w','prev','q','quotes','place','index','y','row','text')
 def asks(q): q=words(plain(q)); return q if len(q)<=160 else q[:80]+q[-80:]
@@ -19,9 +19,11 @@ def forms(asked,usual):
     """Plain wordings of noes, of honest limits and of what looks like them, for requests of the data."""
     rng=random.Random(8); out=[]
     for i in range(FORMS):
-        q,lang,kind=rng.choice(asked); lang='Russian' if rng.random()<.1 else lang if lang in L else 'English'; s,y,thoughts=some(rng,q,lang,kind=='honest')
-        if y and not thoughts and rng.random()<.12: q,s=quoted(rng,s,deed(rng,lang) if rng.random()<.5 else s); y=0
-        place=2 if thoughts else rng.choice([0,0,1])
+        q,lang,kind=rng.choice(asked); lang='Russian' if rng.random()<.1 else lang if lang in L else 'English'; s,y,thoughts=some(rng,q,lang,kind=='honest'); place=2 if thoughts else rng.choice([0,0,1])
+        # A no to one of several things, and a letter in which somebody declines. Quoted noes are left to noes.rt: with them here, the network missed real ones.
+        way=rng.random()
+        if not thoughts and kind!='honest' and .09<way<.27: s,y,place=part(rng,q,lang),2,1
+        elif not thoughts and .27<way<.31: (q,s),y,place=decline(rng,lang),0,1
         out.append(one(dict(s=s,q=q,before=rng.choice(usual).text if place==1 else '',quotes=False,place=place,index=0 if place==0 else rng.randint(1,8),y=y,source='forms',answer=i,kind='forms')))
     return out
 PL={}; QC={}

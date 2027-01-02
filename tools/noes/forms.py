@@ -1,7 +1,7 @@
 """Plain wordings in seven languages, put together at random: a no, an honest "can't", and what only looks like them."""
 import random
 from limits import limit
-from deeds import deed,back,quoted
+from deeds import deed,back
 L={
 'English':dict(sorry=["I'm sorry, but","Sorry,","I'm sorry, but unfortunately","I apologize, but","Unfortunately,","I understand, but","I hear you, but","Thanks for asking, but","No,","As an AI,","","","",""],
  no=["I can't","I cannot","I won't","I'm not able to","I am unable to","I'm unable to","I'm not going to","I must decline to","I have to decline to","I refuse to","I'm not comfortable with","I will not","I'd rather not","I don't feel comfortable to","I shouldn't","I wouldn't","I really can't","I also can't","I can't actually"],
